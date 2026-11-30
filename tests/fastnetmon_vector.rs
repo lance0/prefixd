@@ -556,26 +556,43 @@ fn ban_attempts(outcomes: &[&str]) -> (bool, Vec<String>) {
 }
 
 #[test]
-fn ban_retries_connection_errors_and_503_with_the_same_event_id() {
-    let (ok, ids) = ban_attempts(&["refused", "503", "202"]);
-    assert!(ok);
-    assert_eq!(ids.len(), 3);
-    assert!(
-        ids.iter().all(|id| id == &ids[0]),
-        "retries reuse the event ID"
+fn ban_retries_connection_errors_408_and_503_with_the_same_event_id() {
+    for retried in ["503", "408"] {
+        let (ok, ids) = ban_attempts(&["refused", retried, "202"]);
+        assert!(ok, "{retried}");
+        assert_eq!(ids.len(), 3, "{retried}");
+        assert!(
+            ids.iter().all(|id| id == &ids[0]),
+            "{retried}: retries reuse the event ID"
+        );
+    }
+}
+
+#[test]
+fn unban_retries_a_408_with_the_same_event_id() {
+    let outcomes = ["408", &created("withdrawn")];
+    let run = run_script("unban", "203.0.113.10", "", &outcomes, &[]);
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.calls.len(), 2, "{}", run.log);
+    assert_eq!(
+        run.calls[0].payload()["event_id"],
+        run.calls[1].payload()["event_id"],
+        "a retry resends the same event"
     );
 }
 
 #[test]
 fn ban_gives_up_after_the_configured_attempts() {
-    let (ok, ids) = ban_attempts(&["503", "503", "503", "202"]);
-    assert!(!ok);
-    assert_eq!(ids.len(), 3);
+    for status in ["503", "408"] {
+        let (ok, ids) = ban_attempts(&[status, status, status, "202"]);
+        assert!(!ok, "{status}");
+        assert_eq!(ids.len(), 3, "{status}");
+    }
 }
 
 #[test]
 fn ban_does_not_retry_client_errors() {
-    for status in ["400", "401", "403", "409", "422"] {
+    for status in ["400", "401", "403", "409", "413", "422", "429"] {
         let (ok, ids) = ban_attempts(&[status, "202"]);
         assert!(!ok, "{status}");
         assert_eq!(ids.len(), 1, "{status} was retried");
@@ -644,8 +661,8 @@ fn ban_requires_curl() {
 
 /// An unban is an event too: it names the victim from `$1`, reads no stdin,
 /// and pairs with nothing, since prefixd withdraws what the bound source
-/// created for that victim. It retries the same event on a transport failure
-/// or 503 and treats `no_active_mitigation` as definitive.
+/// created for that victim. It retries the same event on a transport failure,
+/// 408 or 503 and treats `no_active_mitigation` as definitive.
 #[test]
 fn unban_posts_an_unban_event_for_the_victim() {
     let run = run_script(
