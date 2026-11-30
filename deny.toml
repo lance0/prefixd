@@ -6,10 +6,16 @@
 # transitive dependency of testcontainers, which requires ^0.6; the maintained
 # 0.7.1 release has an incompatible requirement. Revisit when testcontainers
 # accepts 0.7 or replaces the crate.
+# RUSTSEC-2026-0543: chrono is unmaintained and has no patched release, so no
+# update clears it. prefixd, sqlx-core and sqlx-postgres compile it. Lockfile
+# only: sqlx-mysql and sqlx-sqlite are never compiled, and serde_with (tests
+# only) is built without its optional chrono support. Revisit if a maintained
+# release appears, or when both prefixd and sqlx can drop chrono. Any new chrono
+# advisory has its own ID and still fails.
 # The separate full-lock cargo-audit gate retains the explicit exceptions for
 # rsa (optional SQLx MySQL, no patched release) and libsqlite3-sys (optional
 # SQLx SQLite, capped below the patched 0.39.0 by sqlx).
-ignore = ["RUSTSEC-2026-0440"]
+ignore = ["RUSTSEC-2026-0440", "RUSTSEC-2026-0543"]
 
 [licenses]
 # prefixd is MIT. SPDX OR expressions may select an allowed alternative;
