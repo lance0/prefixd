@@ -10,8 +10,8 @@
 # update clears it. prefixd, sqlx-core and sqlx-postgres compile it. Lockfile
 # only: sqlx-mysql and sqlx-sqlite are never compiled, and serde_with (tests
 # only) is built without its optional chrono support. Revisit if a maintained
-# release appears, or when both prefixd and sqlx can drop chrono. Any new chrono
-# advisory has its own ID and still fails.
+# release appears, or when prefixd replaces chrono and drops sqlx's `chrono`
+# feature. Any new chrono advisory has its own ID and still fails.
 # The separate full-lock cargo-audit gate retains the explicit exceptions for
 # rsa (optional SQLx MySQL, no patched release) and libsqlite3-sys (optional
 # SQLx SQLite, capped below the patched 0.39.0 by sqlx).
