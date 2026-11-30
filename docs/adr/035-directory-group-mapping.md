@@ -78,7 +78,7 @@ The block is `http.auth.oidc`:
 | `issuer` | HTTPS URL of at most 1024 bytes, equal to the issuer's `iss` byte for byte |
 | `client_id` | required |
 | `client_secret_env` | name of the environment variable that holds the secret |
-| `redirect_uri` | HTTPS URL registered with the issuer |
+| `redirect_uri` | HTTPS URL registered with the issuer, with a path that ends exactly in `/v1/auth/oidc/callback` |
 | `extra_scopes` | optional; `openid` and `profile` are always requested |
 | `role_claim` | top-level ID token claim that holds an array of strings |
 | `role_mappings` | exact, case-sensitive claim value to role; at least one |
@@ -87,7 +87,10 @@ The block is `http.auth.oidc`:
 Startup and `prefixd --check` refuse an invalid block, and also a missing,
 empty or non-UTF-8 client secret. The error names the key and variable, never
 the value. Neither contacts the issuer, so an issuer outage cannot stop the
-controller from starting.
+controller from starting. A prefix before the callback path is allowed, such as
+`/api/prefixd`. Anything after it, including a trailing slash, is refused. The
+check covers the configured text, which is what the issuer receives, and the
+parsed URL.
 
 `config_hash` is the SHA-256 of the whole serialized block. It covers the name
 of the secret variable but not its value, so rotating the secret ends no
@@ -113,15 +116,19 @@ means a field added later is covered by default.
 writes the dashboard session, so starting or abandoning a directory sign-in
 cannot change or end an existing session.
 
-After discovery, it stores one row and redirects to the issuer:
+After discovery, it stores one row and redirects to the issuer. A sign-in starts
+when this row takes its number. The browser cannot reach the issuer for this
+sign-in before the row is committed.
 
 ```sql
+CREATE SEQUENCE oidc_sign_in_order AS BIGINT CACHE 1 NO CYCLE;
 CREATE TABLE oidc_logins (
     state_hash    BYTEA PRIMARY KEY CHECK (octet_length(state_hash) = 32),
     browser_hash  BYTEA NOT NULL CHECK (octet_length(browser_hash) = 32),
     config_hash   BYTEA NOT NULL CHECK (octet_length(config_hash) = 32),
     nonce         TEXT NOT NULL,
     pkce_verifier TEXT NOT NULL,
+    start_order   BIGINT NOT NULL DEFAULT nextval('oidc_sign_in_order'),
     expires_at    TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX ON oidc_logins (expires_at);
@@ -139,7 +146,7 @@ looks at `error` or `code`:
 DELETE FROM oidc_logins
 WHERE state_hash = $1 AND browser_hash = $2 AND config_hash = $3
   AND expires_at > NOW()
-RETURNING nonce, pkce_verifier;
+RETURNING nonce, pkce_verifier, start_order;
 ```
 
 - **Replay.** Exactly one of two identical callbacks gets the row, on whichever
@@ -149,8 +156,13 @@ RETURNING nonce, pkce_verifier;
   someone else's browser, or cancel someone else's. A leaked callback URL is
   not enough to sign in, because it contains neither the cookie nor the
   verifier.
-- **Several tabs.** A second sign-in replaces the cookie. The first tab's
-  callback then fails, but the second still works.
+- **Several tabs.** A second sign-in replaces the cookie. If the first tab's
+  callback has not been sent yet, it fails, and the second still works. No
+  callback clears the cookie: a slow response could otherwise delete a newer
+  tab's. A leftover cookie is harmless. It grants nothing by itself, works only
+  with the matching state and an unclaimed row, and its row works once. The
+  browser drops it after 5 minutes, and the row's own expiry does not depend on
+  that.
 
 ### 5. Directory identities and audit actors
 
@@ -163,14 +175,15 @@ CREATE TABLE oidc_identities (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_login_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     deleted_at    TIMESTAMPTZ,
+    sign_in_cutoff BIGINT NOT NULL DEFAULT 0 CHECK (sign_in_cutoff >= 0),
     UNIQUE (issuer, subject)
 );
 ```
 
 The row is both the account and its permanent audit identity. No code path
-deletes it. Deleting the account sets `deleted_at`. The next successful sign-in
-for the same issuer and subject clears it and keeps the same ID. The identity
-has no role.
+deletes it. Deleting the account sets `deleted_at` and raises `sign_in_cutoff`,
+which is never cleared or lowered. A later sign-in that started after the cutoff
+clears `deleted_at` and keeps the same ID. The identity has no role.
 
 **Actor.** The actor is `oidc:<identity_id>` (41 characters). It serves as the
 username for every existing audit write, `created_by` field and log line, so no
@@ -231,7 +244,7 @@ account:
   the account UUID, so the `user.id` log field keeps its meaning.
 - The backend's user type becomes `SessionUser`. It holds the `SessionId`, an
   effective `Operator`, the display name and an optional deadline.
-- For a local ID, `get_user` reads `operators` as it does today. For a
+- For a local ID, `get_user` reads the account from `operators`. For a
   directory ID, it needs a grant that matches both IDs and this controller's
   `config_hash`, with `expires_at > NOW()`. It builds the effective `Operator`
   from the identity and that grant's role.
@@ -266,9 +279,14 @@ The callback claims the pending row, calls the issuer, verifies the token and
 maps the role before it writes to the dashboard session. One transaction then:
 
 1. inserts the identity, or on an `(issuer, subject)` conflict updates its
-   display name and last sign-in and clears `deleted_at`; either way, it holds
-   the row lock until commit;
+   display name and last sign-in and clears `deleted_at`, but only
+   `WHERE oidc_identities.sign_in_cutoff < $start_order`; PostgreSQL checks this
+   after it locks the row, and the lock is held until the transaction ends;
 2. inserts the grant.
+
+If step 1 returns no row, the transaction rolls back and nothing changes. The
+sign-in fails as `login_expired`, at stage `grant` with reason
+`account_deleted`.
 
 After the commit, one helper shared with password sign-in:
 
@@ -311,9 +329,14 @@ again. The new grant cannot be reached and expires normally.
   route that writes to a session must preserve this. Deleting the account still
   deletes these grants, because it finds them by identity.
 - **`DELETE /v1/sso-accounts/{id}`** needs an Admin session and refuses the
-  caller's own account. In one transaction, it sets `deleted_at` (locking the
-  identity), then deletes every grant and the notification preferences. It
-  returns `404` if the account is unknown or already deleted.
+  caller's own account. One transaction:
+  1. locks the active identity with `SELECT ... FOR UPDATE`, or returns `404` if
+     the account is unknown or already deleted;
+  2. takes a number with `SELECT nextval('oidc_sign_in_order')`, as a separate
+     statement;
+  3. sets `deleted_at`, and `sign_in_cutoff` to the larger of its current value
+     and that number;
+  4. deletes every grant, then the notification preferences.
 - **Cleanup** runs every minute and deletes expired sessions, pending sign-ins
   and grants. The two `oidc_` deletes use `FOR UPDATE SKIP LOCKED`, so they
   never wait for a sign-in or an account deletion. A failed pass is logged and
@@ -324,21 +347,55 @@ again. The new grant cannot be reached and expires normally.
 | --- | --- |
 | Two sign-ins for one new user | The unique key and row lock give both the same identity. Each gets its own grant. |
 | Sign-in commits, then deletion | Deletion waits for the identity lock. Its next statement sees the new grant and removes it. |
-| Deletion commits, then sign-in | Sign-in reactivates the account with the same ID. Old grants stay gone. |
+| Deletion commits, then a sign-in that started before its number | The sign-in waits for the lock, then sees the cutoff and is refused, even if its callback was claimed earlier. |
+| A newer sign-in reactivates the account, then an older one finishes | The cutoff is unchanged, so the older one is still refused. |
+| A sign-in starts after the deletion takes its number | It has a higher number. It waits if the deletion has not committed, then reactivates the account with the same ID. Old grants stay gone. |
+| Deletion rolls back | The cutoff is unchanged. The skipped number does no harm. |
 | Identical callbacks | The atomic claim lets only one reach the issuer. |
 | Sign-ins on two devices or POPs | Each grant keeps its own role, configuration and deadline. |
 
-Deletion is not a ban. A user who still has a mapped group can sign in again.
-To remove access, remove the directory assignment first, then delete the
-account to end current grants.
+**Why the order holds.** With `CACHE 1`, every connection takes its next number
+from the same counter. If one `nextval` call returns before another starts, it
+returns the lower number, whatever the clocks say. Deletion takes its number
+while it holds the identity lock:
 
-As with local accounts today, logging out or deleting an account does not close
-a WebSocket that is already open. A directory WebSocket still closes at its
-grant's deadline.
+- A sign-in that finished earlier had a lower number, and deletion waited for
+  it, so it removes that grant.
+- A pending sign-in that took its number first, even during that wait, is at or
+  below the cutoff.
+- A sign-in that starts after deletion commits has a higher number.
+
+A single `UPDATE ... SET sign_in_cutoff = nextval(...)` is not safe. PostgreSQL
+can call `nextval` before it waits for the row, so a sign-in that starts during
+the wait would be above the cutoff. A sign-in that starts after deletion takes
+its number but before it commits counts as later. Its browser reaches the
+issuer only after that point.
+
+**Crashes and restores.** Rollback never returns a number, so numbers can be
+skipped. A sequence change is logged before any commit that uses its number, so
+crash recovery or a physical restore that keeps the row also keeps the
+sequence past it. PostgreSQL does not document when `pg_dump` reads a sequence
+relative to its snapshot, so make logical backups with every controller stopped.
+Logical replication does not copy sequence values. Do not restore or replicate
+these tables without the sequence, and do not reset it. A restore to a time
+before a deletion also loses its cutoff and can bring back access. Stop every
+controller for the restore, then repeat every later removal.
+
+**What a cutoff cannot cover.** A first sign-in has no identity row yet. For an
+account that is already deleted, `DELETE` returns `404` and does not raise the
+cutoff, so a sign-in that started after the earlier deletion can still
+reactivate it. The second check in [section 14](#14-removing-access) covers
+both.
+
+Deletion is not a ban. A user who still has a mapped group can sign in again.
+
+Logging out or deleting an account, local or directory, does not close a
+WebSocket that is already open. A directory feed closes at its grant's
+deadline. A local feed has no deadline.
 
 ### 9. Connections to the issuer
 
-The controller uses its existing reqwest 0.13 client for issuer requests.
+The controller uses reqwest 0.13 for issuer requests.
 `openidconnect` is built without its default features, which removes reqwest
 0.12 and its bundled public CA list. The optional parsers for RFC 3339
 timestamps and string booleans are enabled, because some issuers use those
@@ -356,6 +413,29 @@ forms in `profile` claims. Each sign-in step:
 There is no option to disable these checks. Discovery and keys are fetched for
 each step, so key rotation needs no cache invalidation. Both routes use the
 existing `auth` rate limit.
+
+**One client.** All steps share one HTTP client, but each has its own 10-second
+deadline. The controller builds the client while creating its state, and only
+if OIDC is configured. Building it can fail, for example if no CA certificate
+loads. The controller then logs an error at stage `configuration` with reason
+`http_client` and keeps running, so mitigation and local sign-in still work.
+Directory sign-in returns `internal_error` until the controller restarts. The
+client loads the trust store only once, so a CA change also needs a restart.
+
+**Concurrent requests.** At most 16 sign-in starts and 16 callbacks can contact
+the issuer at once. Each kind has its own slots, so starts cannot block
+callbacks. Nothing waits for a slot. If none is free, the step fails
+immediately as `rate_limited`, at stage `provider` with reason `issuer_busy`.
+
+- A start takes its slot before discovery. If refused, it stores no pending
+  sign-in.
+- A callback takes its slot after the claim and before discovery. If refused,
+  its sign-in is already used, so the user must start again. Issuer errors and
+  malformed callbacks do not need a slot.
+- A slot belongs to the request's future and is released after its last issuer
+  request, before any grant is stored. An error, a timeout or a dropped request
+  also releases it. If the server does not notice a disconnect, the 10-second
+  deadline still applies.
 
 **Adding a private CA.**
 
@@ -382,12 +462,12 @@ away.
 | Code | Meaning |
 | --- | --- |
 | `not_enabled` | OIDC is not configured |
-| `login_expired` | no matching pending sign-in: it expired, was already used, or belongs to another browser or configuration |
+| `login_expired` | no matching pending sign-in: it expired, was already used, or belongs to another browser or configuration; or the account was deleted after the sign-in started |
 | `provider_error` | the issuer returned an OAuth error for a claimed sign-in |
 | `provider_unavailable` | discovery, the key fetch or the token exchange failed, or the issuer advertises no supported signing algorithm |
 | `invalid_response` | the callback was malformed, or the ID token was missing or failed verification |
 | `no_role` | the role claim was missing, malformed, incomplete or had no mapped value |
-| `rate_limited` | the rate limiter refused the request |
+| `rate_limited` | the rate limiter refused the request, or no issuer slot was free |
 | `internal_error` | a database, session or other internal operation failed |
 
 The callback accepts an issuer error without a code. It first claims the row,
@@ -440,18 +520,16 @@ debug output is redacted.
 
 - The controller has no request-URI trace layer. Its HTTP metrics use the route
   pattern.
-- The shipped nginx configuration inherits an access log that includes the
-  query string, and nginx error entries include the full request line. Both
-  callback paths, through the dashboard and direct, will log without the query
-  string. They will also discard nginx error entries, whose format cannot be
+- By default, nginx access logs include the query string, and nginx error
+  entries include the full request line. In the shipped configuration, both
+  callback paths, through the dashboard and direct, log without the query
+  string. They also discard nginx error entries, whose format cannot be
   changed. Controller failures on these paths are logged by the controller;
   nginx connection failures still show up on every other path.
-- The dashboard proxy logs whole error objects today. If its API URL is
-  invalid, that includes the callback query. It will log only a fixed message
-  and a known error code.
-- The proxy also keeps only the last `Set-Cookie` header of a response. The
-  callback sets the session cookie and clears the sign-in cookie, so the proxy
-  must forward both.
+- The dashboard proxy logs only a fixed message and a known error code. An
+  error object could include the callback query.
+
+The proxy also forwards every `Set-Cookie` header of a response.
 
 Operators must also remove the callback query from the logs of any TLS proxy in
 front of prefixd. The sign-in cookie and the server-held verifier still protect
@@ -461,9 +539,10 @@ a callback URL that leaks.
 
 `DELETE /v1/operators/{id}` uses one `READ COMMITTED` transaction:
 
-1. lock every local admin with `SELECT operator_id FROM operators WHERE role =
-   'admin' ORDER BY operator_id FOR UPDATE`;
-2. return `409` if the target is the only row returned;
+1. lock every local Admin and the target, which may not be an Admin, in one
+   statement: `SELECT operator_id, role FROM operators WHERE role = 'admin' OR
+   operator_id = $1 ORDER BY operator_id FOR UPDATE`;
+2. return `404` if the target is missing, or `409` if it is the only Admin;
 3. delete the operator's notification preferences, then the operator.
 
 Two simultaneous deletes take the locks in the same order. The second one
@@ -471,7 +550,210 @@ waits, and PostgreSQL then leaves the deleted row out of its result. It sees
 one remaining admin and refuses to delete it. If an admin was added while it
 waited, it may refuse a safe delete, and a retry succeeds. Directory accounts
 are never in `operators`, so they are never counted. Self-deletion is still
-refused. This protects the API; it cannot stop direct SQL changes.
+refused. This protects the API; it cannot stop direct SQL changes. Locking the
+Admins first and then deleting a non-Admin target could deadlock with another
+transaction that locks the same rows in ID order.
+
+### 12. Writes that create lasting access
+
+A session can end after a request is authorized but before its body arrives, or
+while its write waits for a lock. Three writes create access that outlasts the
+session: creating an operator, changing a password and creating an API token.
+All three use one repository helper, which checks the session again in the same
+transaction as the write.
+
+`AuthPrincipal` gives the helper the facts the session was loaded with:
+
+- **Local session:** the operator ID and password hash. axum-login has already
+  matched this hash to the one stored at sign-in.
+- **Directory session:** the account ID, grant ID and `config_hash`.
+
+These values are never logged, and the type's debug output shows only the
+account ID. The hash is compared in Rust, so this check does not send it to
+PostgreSQL as a query parameter. The helper runs in `READ COMMITTED`,
+PostgreSQL's default:
+
+1. **Lock** in the order below. For a directory session, lock the active
+   identity, then the matching grant. Then lock any local actor and any target,
+   using one `SELECT ... WHERE operator_id = ANY($1) ORDER BY operator_id FOR
+   UPDATE`.
+2. **Check** the values read after locking. A local session needs its row, the
+   same hash and the required role. A directory session needs its identity,
+   grant, `config_hash` and required role. A separate statement then checks
+   `expires_at > clock_timestamp()`. `NOW()` would be the transaction's start
+   time.
+3. **Write.** A missing target returns `404`. Inserts use `ON CONFLICT` on the
+   name with `DO NOTHING`, so a duplicate does not abort the transaction.
+4. **Check expiry again** as the last statement before `COMMIT`. After step 2,
+   the insert can still wait for another transaction that is using the same
+   name.
+
+If either check fails, the transaction rolls back and returns `401`, even if the
+name was a duplicate. Otherwise, a duplicate returns `409` and writes nothing.
+The required role is Admin, or any role when changing your own password. Expiry
+is decided just before `COMMIT`, so a slow commit can finish after the deadline.
+
+Argon2 runs before the transaction. When changing their own password, the user's
+current password is checked against the hash the session was loaded with. Step 2
+then confirms that hash has not changed. An Admin reset does not check the
+target's hash. For two resets of the same target, the last commit wins.
+
+`prefixdctl` creates tokens through the same repository method, using an explicit
+local CLI variant that no HTTP handler uses.
+
+**Other writes.**
+
+| Write | Why it does not use the helper |
+| --- | --- |
+| Directory sign-in | It creates a grant, and [section 8](#8-logout-deletion-and-cleanup) covers it. |
+| Password sign-in | It needs the password, not a session. Each later request refuses the new session if the account was deleted or its hash changed. |
+| Account deletion, token revocation and logout | They remove access and have no body. |
+| Last sign-in, token last use and notification preferences | They grant no access. Preferences need the body limit. |
+| Configuration reload | It has no body and reads files on the server. It cannot change `http.auth`, which needs a restart. |
+| Playbooks, alerting and safelist | They cannot create a credential. They need the body limit. Removal checks must review them separately. |
+| Correlation settings | A webhook adapter names a server environment variable but cannot set its value. Someone who already knows that secret could use it under a new source name. They need the body limit, and removal checks must review adapters. |
+| `prefixdctl` and direct SQL | They need database credentials, not a session. |
+
+**Lock order.** Transactions only move down this list:
+
+1. one directory identity;
+2. its grants;
+3. local operators, all in one statement, in ascending ID order;
+4. notification preferences;
+5. unique keys, when inserting an operator or token.
+
+| Transaction | Locks, in order |
+| --- | --- |
+| Directory sign-in | identity (upsert, which also waits for another first sign-in by the same user), then the new grant. The grant's foreign key needs `KEY SHARE` on the identity, which this transaction has already locked. |
+| Directory account deletion | identity; `nextval` (no row lock); every grant; preferences |
+| Protected write, directory session | identity; its grant; the target operator, for a password reset only; the write |
+| Protected write, local session | the actor, plus the target for a password change; the write |
+| Local account deletion | every Admin plus the target; preferences; the delete, on a row already locked |
+| Last sign-in update | one operator |
+| Logout, or revoking a replaced grant | one grant |
+| Start, or claim | one pending sign-in |
+| Preferences update | one preferences row, with no operator lock because migration 027 drops the foreign key |
+| Token revocation | one token. Its audit insert waits for none of these locks. |
+| Token last-use update and OIDC cleanup | only rows they can lock without waiting (`SKIP LOCKED`) |
+| Session store | one session row per statement, outside these transactions |
+| `prefixdctl` creation | a unique key only |
+
+Only a transaction that holds the identity can lock several of its grants or
+take another lock after a grant. Everything else that locks a grant takes that
+one lock or never waits. Operator rows are always locked in ID order, and IDs
+never change. An insert that waits for a name waits for a transaction that has
+already taken all its other locks. `operators` and `api_tokens` have no foreign
+keys, and after migration 027 none point to them. So no cycle is possible among
+these transactions. Direct SQL can still break this order.
+
+| Race | Outcome |
+| --- | --- |
+| Deletion, a directory logout or a password reset commits first | The write waits, reads the new state and returns `401`. |
+| The write commits first | The other transaction waits. A review after it commits sees the new account, password change or token. |
+| A grant expires during a lock or unique-key wait | Step 2 or 4 rolls the write back. |
+| Two Admins reset each other's passwords | Both lock the two rows in ID order. The first succeeds. The second sees its own hash changed and returns `401`. |
+| Two sessions change the same user's password | The first succeeds and the second returns `401`. |
+| An Admin reset and that user's own change | If the reset commits first, the user's change returns `401`. Otherwise, the reset replaces the new password. |
+| An Admin deletes another, who is resetting the first one's password | If the deletion commits first, the reset returns `401`. Otherwise both succeed, so the first Admin's password must be reset. |
+| Deletions in either direction, or of a non-Admin | Every operator lock uses ID order, so one waits for the other. Two Admins can delete each other only while another Admin remains. |
+
+Dropping a request rolls back the transaction, unless PostgreSQL already has the
+`COMMIT`. In that case, the row locks still enforce the order.
+
+The final check does not cover local logout, which removes only the session row.
+A request that was already authorized can still finish.
+
+### 13. Request body deadline
+
+Every route allows 30 seconds in total to read a request body. Receiving data
+does not extend it. The limit uses tower-http's `DeadlineBody`, whose one timer
+starts when the request reaches the layer. `TimeoutBody` restarts its timer
+after each frame, so it would not set a total limit.
+
+From outermost to innermost, the layers are CORS, OIDC failure redirects, rate
+limit, 1 MiB size limit, response headers, metrics, request ID, **body
+deadline**, Bearer cookie removal, the session layer, the handler's
+authorization, and body reading. Webhook HMAC checks need the whole body, so
+they run after it is read. The outer layers never wait, so the timer starts when
+the controller has the request's headers. Session or token lookup counts toward
+it. If PostgreSQL is slow, even a body that arrived quickly can time out.
+
+- **Memory.** The layer wraps the body but does not read it. Buffering every
+  body first would let clients without a login hold 1 MiB each. For the same
+  reason, operator routes refuse a missing credential before they read a body.
+  Their shared `AuthPrincipal` extractor returns `401`, as the ingest extractor
+  does. A request with no credential and an invalid body therefore gets `401`,
+  not a body error. Password sign-in needs the body, and webhook routes read it
+  before they authenticate. Both rely on the size limit, rate limit and
+  deadline.
+- **Response.** The client gets `408` with the fixed JSON body
+  `{"error":"request body timed out"}`. The layer returns it only if its own
+  timer ended the body read. The usual headers, request ID and metrics still
+  apply.
+- **Size errors.** The layer must keep axum's error nesting, or an oversized
+  chunked body would return `400` instead of `413`.
+- **Connection.** HTTP/1 responses include `Connection: close`, and the server
+  closes the connection because the body was not fully read. HTTP/2 has no such
+  header, and only that request should end.
+- **No changes.** Handlers read a body only through axum's `Json` or `Bytes`
+  extractors, which collect all of it before the handler runs. The three
+  configuration handlers that also receive extraction errors return before
+  changing anything. Authentication can still remove an invalid session or
+  record a token's last use before the body is read.
+- **Not affected.** The limit stops only body reads, so it does not stop a
+  handler that keeps working after its body is read. WebSocket upgrades have no
+  body to read.
+
+**Clients.** A `408` means nothing was accepted, so the same event can be sent
+again with the same event ID. The bundled FastNetMon script gives up on each
+attempt after 15 seconds by default and retries with the same event ID. It
+normally gives up before a `408`, but does not retry one. Other detectors need
+their own retry rule for `408`. By default, nginx reads the whole body before it
+contacts the controller, so a slow client waits there under nginx's own limits.
+The dashboard proxy streams the body instead.
+
+### 14. Removing access
+
+A pending sign-in can finish after the group is removed if the issuer has
+already issued its code with the old membership. A row can be claimed for 5
+minutes. The callback then has 10 seconds for issuer requests and up to 30
+seconds to get a database connection. That is 5 minutes 40 seconds, **plus time
+spent in PostgreSQL, which has no fixed limit** because these statements have no
+lock or statement timeout. So there is no fixed maximum.
+
+1. Remove the assignment and make sure the issuer uses the new membership.
+   Directory sync, caches and existing issuer sessions can delay this. The
+   waiting time below starts only after the issuer stops using the old
+   membership.
+2. Delete the account. It may be missing or already deleted. If the removal is
+   urgent, also do steps 4 and 5 now, then repeat them after step 3.
+3. Wait at least 10 minutes. If PostgreSQL was slow or unavailable, wait at
+   least 10 minutes after it recovers, and use `pg_stat_activity` to make sure
+   no older prefixd transaction is still running. Then list the accounts again,
+   and delete this one if it is active. This catches a first sign-in and an
+   account that was already deleted.
+4. Do the final review only after step 3. Reset the password of every local
+   account the person could have changed, starting with the emergency Admin. An
+   Admin could have changed any of them, and logs alone cannot rule that out.
+5. Use `created_by` in `GET /v1/operators` and `GET /v1/tokens` to find
+   everything the person created. Include accounts whose passwords they knew or
+   could have reset. Do the same for each account found, until nothing new turns
+   up. `prefixdctl` accounts have no `created_by`, and `prefixdctl` tokens have
+   no person's name, so review those too. Delete accounts or reset their
+   passwords, and revoke tokens. After each deletion or reset, check again for
+   anything that account created. A write covered by
+   [section 12](#12-writes-that-create-lasting-access) either committed before
+   it, and is visible now, or cannot commit.
+6. Review configuration, including webhook adapters, and replace any webhook
+   secret the person knew. These writes do not check the session again. A
+   request that was already authorized has up to 30 seconds to read its body,
+   then may keep working with no total limit. Do the final review after these
+   requests have finished.
+7. End open WebSockets. A directory feed ends at its grant's deadline. A local
+   feed has no deadline. Restarting only the proxy does not end direct
+   connections. To end every feed, restart each controller that could have one,
+   following the upgrade guide's lease guidance. Leases are limited while a
+   controller is stopped, and unleased rules can outlive their TTL.
 
 ## Alternatives
 
@@ -483,6 +765,10 @@ refused. This protects the API; it cannot stop direct SQL changes.
   lose a foreign key.
 - **The grant only in the session data.** An account deletion could not find or
   revoke every grant, and later session saves could change the expiry.
+- **Clock times for the deletion cutoff.** Clock changes could put an old
+  sign-in after the deletion.
+- **Three separate session checks.** They could drift apart or use different
+  lock orders.
 - **The pending sign-in in the dashboard session.** Starting a sign-in would
   change an existing session, abandoned ones would last seven days, and
   concurrent callbacks could both read the same row.
@@ -518,11 +804,15 @@ refused. This protects the API; it cannot stop direct SQL changes.
 
 ## Consequences
 
-- A removed group can still give access until the grant expires, which is at
-  most `max_session_seconds` after sign-in.
-- An Admin with a directory session can create API tokens and local accounts.
-  These outlast the session and the directory assignment. When an admin leaves,
-  review rows whose `created_by` is that person's actor.
+- A removed group can still give access. The issuer may keep using the old
+  membership for a while. After it stops, a pending sign-in can still create a
+  grant, as [section 14](#14-removing-access) explains. Unless it is deleted,
+  that grant lasts up to `max_session_seconds`.
+- An Admin with a directory session can create API tokens and local accounts,
+  and reset local passwords. These outlast the session and the directory
+  assignment, so removing access also needs the review in section 14.
+- A busy issuer can use all 16 slots of one kind. Extra users must try again,
+  and refused callbacks must start over.
 - A new issuer URL creates new identities. So does a new client registration,
   if the issuer scopes subjects to a client as
   [Entra does](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference).
@@ -544,8 +834,12 @@ refused. This protects the API; it cannot stop direct SQL changes.
 
 ### Compatibility and upgrade
 
-- **Schema.** Migration 027 adds the three tables and drops the foreign key
-  from `notification_preferences` to `operators`. Preferences can then belong
+- **Schema.** Migration 027 adds three tables, including
+  `oidc_logins.start_order` and `oidc_identities.sign_in_cutoff`. It also adds
+  the `oidc_sign_in_order` sequence and drops the foreign key from
+  `notification_preferences` to `operators`. No release has included this
+  migration, so it is edited in place. Any database that ran an earlier draft
+  must be recreated. There is no repair code. Preferences can now belong
   to either kind of account. Each account's delete transaction removes them.
   A preferences update that was already authorized can recreate a row after
   deletion. That row grants no access, and a returning directory user may see
@@ -565,7 +859,11 @@ refused. This protects the API; it cannot stop direct SQL changes.
 - **API.** New: `GET /v1/auth/oidc/login`, `GET /v1/auth/oidc/callback`,
   `GET /v1/sso-accounts` and `DELETE /v1/sso-accounts/{id}`. `/v1/auth/me` can
   include an optional `display_name`, and `/v1/health` an optional
-  `oidc_enabled`. Deleting the last local admin returns `409`.
+  `oidc_enabled`. Deleting the last local admin returns `409`. Any route that
+  reads a body can return `408`, and operator routes refuse a missing
+  credential before they read a body. The three writes in
+  [section 12](#12-writes-that-create-lasting-access) return `401` if the session
+  ended first.
   Password changes still apply only to local accounts.
 
 ## Evidence and limits
@@ -576,6 +874,22 @@ form, received a viewer session stored in PostgreSQL and got `403` from the
 admin operator list. Those checks used loopback HTTP and called the Rust routes
 directly. They predate the grants, audit identities, issuer client and failure
 handling in this ADR, so they are not evidence for any of them.
+
+On 2026-11-30, experiments outside prefixd checked the library and database
+behavior behind sections 8, 12 and 13. They do not test the implementation:
+
+- **PostgreSQL 16.16:** the order of `nextval` and lock waits, the conditional
+  upsert, values read after a lock wait, `clock_timestamp()`, and unique-key
+  waits with and without `ON CONFLICT DO NOTHING`. The old deletion order
+  deadlocked and the new one did not. The sequence kept its order after one
+  forced kill.
+- **axum 0.8.9, tower-http 0.7.1 and hyper 1.12.0:** total and per-frame
+  deadlines, work before and after the body, oversized chunked bodies, and an
+  HTTP/1 connection closing after a timeout. HTTP/2 and WebSockets were not
+  tested.
+
+Failover, replication, restores and `pg_dump` were not tested. The claims about
+physical recovery rely on the order of PostgreSQL's write-ahead log.
 
 These remain untested:
 
