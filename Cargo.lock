@@ -2801,6 +2801,7 @@ dependencies = [
  "getrandom 0.4.1",
  "hex",
  "hmac 0.13.0",
+ "http-body",
  "hyper-util",
  "inquire",
  "ipnet",

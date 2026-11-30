@@ -78,6 +78,9 @@ pub struct MockRepository {
     /// Every API token read fails, as an unavailable database does.
     #[cfg(test)]
     pub fail_token_reads: std::sync::atomic::AtomicBool,
+    /// How long a session or token lookup takes, as with a slow database.
+    #[cfg(test)]
+    pub lookup_delay: Mutex<std::time::Duration>,
     /// Every `last_used_at` stamp fails.
     #[cfg(test)]
     pub fail_token_touches: std::sync::atomic::AtomicBool,
@@ -198,6 +201,12 @@ impl MockRepository {
     }
 
     /// [`MockRepository::insert_token`] with a fresh secret, which it returns.
+    #[cfg(test)]
+    async fn wait_for_lookup(&self) {
+        let delay = *self.lookup_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+    }
+
     pub fn mint_token_for_test(
         &self,
         name: &str,
@@ -253,6 +262,8 @@ impl MockRepository {
             fail_diversion_saves: Default::default(),
             #[cfg(test)]
             fail_token_reads: Default::default(),
+            #[cfg(test)]
+            lookup_delay: Default::default(),
             #[cfg(test)]
             fail_token_touches: Default::default(),
             mitigations: Mutex::new(Vec::new()),
@@ -1915,6 +1926,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn get_operator_by_id(&self, id: Uuid) -> Result<Option<Operator>> {
+        #[cfg(test)]
+        self.wait_for_lookup().await;
         let operators = self.operators.lock().unwrap();
         Ok(operators.iter().find(|o| o.operator_id == id).cloned())
     }
@@ -2072,6 +2085,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {
+        #[cfg(test)]
+        self.wait_for_lookup().await;
         #[cfg(test)]
         if self
             .fail_token_reads

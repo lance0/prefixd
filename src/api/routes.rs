@@ -214,6 +214,10 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
 /// Common layers applied to both production and test routers
 fn common_layers(router: Router, state: &AppState) -> Router {
     let router = router
+        // Inside the metrics, headers and size limit, so they cover its `408`.
+        .layer(axum::middleware::from_fn(
+            super::body_deadline::body_deadline,
+        ))
         .layer(axum::middleware::from_fn(super::request_id::request_id))
         .layer(axum::middleware::from_fn(super::metrics::http_metrics))
         .layer(SetResponseHeaderLayer::overriding(
