@@ -34,7 +34,8 @@ use crate::{
     AppState,
     config::OidcConfig,
     domain::{
-        NewOidcGrant, NewOidcLogin, OidcLoginSecrets, OperatorRole, SecretString, Sha256Hash,
+        ClaimedOidcLogin, NewOidcGrant, NewOidcLogin, OidcLoginSecrets, OperatorRole, SecretString,
+        Sha256Hash,
     },
     error::PrefixdError,
 };
@@ -752,7 +753,7 @@ pub async fn callback(
 
 struct Claimed<'a> {
     config: &'a OidcConfig,
-    secrets: OidcLoginSecrets,
+    login: ClaimedOidcLogin,
     params: CallbackParams,
 }
 
@@ -769,7 +770,7 @@ async fn claim<'a>(
     let Query(params) = query.map_err(|_| malformed("malformed_query"))?;
     let csrf = params.state.as_ref().ok_or_else(|| malformed("no_state"))?;
     let browser = browser_hash(headers).ok_or_else(|| expired("no_cookie"))?;
-    let secrets = state
+    let login = state
         .repo
         .claim_oidc_login(
             &sha256(csrf.expose_secret().as_bytes()),
@@ -781,7 +782,7 @@ async fn claim<'a>(
         .ok_or_else(|| expired("no_match"))?;
     Ok(Claimed {
         config,
-        secrets,
+        login,
         params,
     })
 }
@@ -794,7 +795,10 @@ async fn finish(
 ) -> Result<(), Failure> {
     let Claimed {
         config,
-        secrets,
+        login: ClaimedOidcLogin {
+            secrets,
+            start_order,
+        },
         params,
     } = claimed;
     let code = match (params.code, params.error) {
@@ -840,9 +844,11 @@ async fn finish(
             role,
             config_hash: config.config_hash(),
             lifetime: Duration::from_secs(config.max_session_seconds.into()),
+            start_order,
         })
         .await
-        .map_err(|error| Failure::database("grant", &error))?;
+        .map_err(|error| Failure::database("grant", &error))?
+        .ok_or_else(|| Failure::new(Code::LoginExpired, "grant", "account_deleted"))?;
     let user = SessionUser::directory(grant, read_at);
     establish_session(&mut auth, &user)
         .await

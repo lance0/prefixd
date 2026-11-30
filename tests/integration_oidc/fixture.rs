@@ -231,6 +231,8 @@ pub enum Fault {
     },
     /// Answer normally after a delay.
     Slow(Duration),
+    /// Answer normally once the test adds a permit.
+    Gate(Arc<tokio::sync::Semaphore>),
 }
 
 struct Code {
@@ -384,6 +386,10 @@ async fn fault(behavior: &Mutex<Behavior>, endpoint: &str) -> Option<Response> {
         Fault::Redirect => axum::response::Redirect::temporary("/followed").into_response(),
         Fault::Slow(delay) => {
             tokio::time::sleep(delay).await;
+            return None;
+        }
+        Fault::Gate(gate) => {
+            gate.acquire().await.unwrap().forget();
             return None;
         }
         Fault::Stall => std::future::pending().await,
@@ -561,6 +567,19 @@ impl Issuer {
 
     pub fn behavior(&self) -> MutexGuard<'_, Behavior> {
         self.behavior.lock().unwrap()
+    }
+
+    /// Wait until `endpoint` has received `count` requests since the hits were
+    /// last cleared.
+    pub async fn received(&self, endpoint: &str, count: usize) {
+        let wait = async {
+            while self.behavior().hits.get(endpoint).copied().unwrap_or(0) < count {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(9), wait)
+            .await
+            .unwrap_or_else(|_| panic!("{endpoint} never received {count} requests"));
     }
 
     /// The public key for `signing`, with a `kid` if given.

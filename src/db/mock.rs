@@ -13,8 +13,8 @@ use crate::correlation::engine::{
     SignalGroupStatus,
 };
 use crate::domain::{
-    ApiToken, AttackEvent, Mitigation, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant,
-    OidcLoginSecrets, Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
+    ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation, MitigationStatus, NewOidcGrant,
+    NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
 };
 use crate::error::{PrefixdError, Result};
 use crate::observability::AuditEntry;
@@ -1955,11 +1955,11 @@ impl RepositoryTrait for MockRepository {
         _state_hash: &Sha256Hash,
         _browser_hash: &Sha256Hash,
         _config_hash: &Sha256Hash,
-    ) -> Result<Option<OidcLoginSecrets>> {
+    ) -> Result<Option<ClaimedOidcLogin>> {
         Ok(None)
     }
 
-    async fn create_oidc_grant(&self, _grant: &NewOidcGrant<'_>) -> Result<OidcGrant> {
+    async fn create_oidc_grant(&self, _grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>> {
         Err(PrefixdError::Internal("SSO needs PostgreSQL".into()))
     }
 

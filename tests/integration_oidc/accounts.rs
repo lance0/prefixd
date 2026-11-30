@@ -7,7 +7,7 @@ use prefixd::domain::{OperatorRole, TokenScope};
 use serde_json::{Value, json};
 
 use crate::common::{self, TestContext};
-use crate::fixture::{Browser, CALLBACK, LOGIN, World, issuer_test, router};
+use crate::fixture::{Browser, CALLBACK, Fault, LOGIN, Reply, World, issuer_test, router};
 
 async fn token(app: &Router, secret: &str, method: &str, uri: &str) -> StatusCode {
     let request = axum::http::Request::builder()
@@ -291,3 +291,71 @@ async fn every_mode_without_oidc_refuses_the_sign_in_and_account_routes() {
         assert!(health.get("oidc_enabled").is_none(), "{mode:?}");
     }
 }
+
+// The fixture issuer keeps sending the same groups, like an issuer that fixed
+// them when it issued the code, before the group was removed.
+issuer_test!(an_old_sign_in_cannot_restore_a_deleted_account, |env| {
+    let w = World::new(&env).await;
+    let app = w.app().await;
+    w.local("root", OperatorRole::Admin).await;
+    let mut root = Browser::default();
+    root.password(&app, "root").await;
+    w.user("ann", &["admins"]);
+    let mut ann = Browser::default();
+    let account = ann.sign_in(&app, &w.issuer).await["operator_id"].clone();
+    let path = format!("/v1/sso-accounts/{}", account.as_str().unwrap());
+
+    // Approved before the deletion, not sent back yet.
+    let (mut held, mut older) = (Browser::default(), Browser::default());
+    let held_callback = w.issuer.approve(&held.start(&app).await);
+    let older_callback = w.issuer.approve(&older.start(&app).await);
+    // Claimed before the deletion, and still waiting for the issuer.
+    let mut claimed = Browser::default();
+    let claimed_callback = w.issuer.approve(&claimed.start(&app).await);
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    w.issuer.behavior().hits.clear();
+    w.issuer
+        .behavior()
+        .faults
+        .insert("token", Fault::Gate(gate.clone()));
+    let finishing = {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let reply = claimed.get(&app, &claimed_callback).await;
+            (claimed, reply)
+        })
+    };
+    w.issuer.received("token", 1).await;
+    w.issuer.behavior().faults.clear();
+
+    let reply = root.call(&app, "DELETE", &path, Value::Null).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{reply:?}");
+    w.logs.clear();
+    gate.add_permits(1);
+    let (mut claimed, reply) = finishing.await.unwrap();
+    let refused = async |case: &str, browser: &mut Browser, reply: &Reply| {
+        assert_eq!(reply.sso_error(), "login_expired", "{case}");
+        let failures = w.logs.failures();
+        assert_eq!(failures.len(), 1, "{case}: {failures:?}");
+        assert_eq!(failures[0]["stage"], "grant", "{case}");
+        assert_eq!(failures[0]["reason"], "account_deleted", "{case}");
+        assert!(browser.me(&app).await.is_none(), "{case}");
+        w.logs.clear();
+    };
+    refused("claimed", &mut claimed, &reply).await;
+    let reply = held.get(&app, &held_callback).await;
+    refused("held", &mut held, &reply).await;
+    assert_eq!(w.count("oidc_grants").await, 0);
+    let listed = root.get(&app, "/v1/sso-accounts").await.json();
+    assert!(listed["accounts"][0]["deleted_at"].is_string(), "{listed}");
+
+    // A sign-in that starts after the deletion works, and keeps the same ID.
+    let mut newer = Browser::default();
+    assert_eq!(newer.sign_in(&app, &w.issuer).await["operator_id"], account);
+    // It does not make an older sign-in work again.
+    w.logs.clear();
+    let reply = older.get(&app, &older_callback).await;
+    refused("older than a newer sign-in", &mut older, &reply).await;
+    assert_eq!(w.count("oidc_grants").await, 1);
+    assert!(newer.me(&app).await.is_some());
+});

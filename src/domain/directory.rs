@@ -39,6 +39,13 @@ pub struct OidcLoginSecrets {
     pub pkce_verifier: SecretString,
 }
 
+/// A sign-in its callback has consumed.
+#[derive(Clone, Debug)]
+pub struct ClaimedOidcLogin {
+    pub secrets: OidcLoginSecrets,
+    pub start_order: i64,
+}
+
 /// A verified directory user and the role its sign-in maps to.
 #[derive(Clone, Debug)]
 pub struct NewOidcGrant<'a> {
@@ -48,6 +55,8 @@ pub struct NewOidcGrant<'a> {
     pub role: OperatorRole,
     pub config_hash: Sha256Hash,
     pub lifetime: Duration,
+    /// When this sign-in started, in the order it shares with deletions
+    pub start_order: i64,
 }
 
 /// One unexpired sign-in and the account it belongs to.
@@ -76,6 +85,6 @@ pub struct SsoAccount {
     pub display_name: Option<String>,
     pub first_login_at: DateTime<Utc>,
     pub last_login_at: DateTime<Utc>,
-    /// Set while the account is deleted; the next sign-in clears it
+    /// Set while the account is deleted; a sign-in that starts later clears it
     pub deleted_at: Option<DateTime<Utc>>,
 }

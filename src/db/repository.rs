@@ -13,9 +13,9 @@ use crate::correlation::engine::{
     CorroboratingSignal, EventDimensions, SignalGroup, SignalGroupEvent, SignalGroupFilter,
 };
 use crate::domain::{
-    ActionType, ApiToken, AttackEvent, Mitigation, MitigationRow, MitigationStatus, NewOidcGrant,
-    NewOidcLogin, OidcGrant, OidcLoginSecrets, Operator, OperatorRole, Sha256Hash, SsoAccount,
-    WithdrawalRequest,
+    ActionType, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation, MitigationRow,
+    MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, OidcLoginSecrets, Operator,
+    OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
 use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PARSE_ERRORS};
@@ -1955,13 +1955,13 @@ impl RepositoryTrait for Repository {
         state_hash: &Sha256Hash,
         browser_hash: &Sha256Hash,
         config_hash: &Sha256Hash,
-    ) -> Result<Option<OidcLoginSecrets>> {
-        let row: Option<(String, String)> = sqlx::query_as(
+    ) -> Result<Option<ClaimedOidcLogin>> {
+        let row: Option<(String, String, i64)> = sqlx::query_as(
             r#"
             DELETE FROM oidc_logins
             WHERE state_hash = $1 AND browser_hash = $2 AND config_hash = $3
               AND expires_at > NOW()
-            RETURNING nonce, pkce_verifier
+            RETURNING nonce, pkce_verifier, start_order
             "#,
         )
         .bind(&state_hash[..])
@@ -1969,30 +1969,42 @@ impl RepositoryTrait for Repository {
         .bind(&config_hash[..])
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|(nonce, pkce_verifier)| OidcLoginSecrets {
-            nonce: nonce.into(),
-            pkce_verifier: pkce_verifier.into(),
-        }))
+        Ok(
+            row.map(|(nonce, pkce_verifier, start_order)| ClaimedOidcLogin {
+                secrets: OidcLoginSecrets {
+                    nonce: nonce.into(),
+                    pkce_verifier: pkce_verifier.into(),
+                },
+                start_order,
+            }),
+        )
     }
 
-    async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<OidcGrant> {
+    async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>> {
         let mut tx = self.pool.begin().await?;
         // Either branch holds the row lock until commit, so a concurrent
         // account deletion sees this grant or runs entirely before it.
-        let identity_id: Uuid = sqlx::query_scalar(
+        // PostgreSQL locks the row before it checks the WHERE, so a deletion
+        // that ran first has already raised the cutoff.
+        let identity_id: Option<Uuid> = sqlx::query_scalar(
             r#"
             INSERT INTO oidc_identities (issuer, subject, display_name)
             VALUES ($1, $2, $3)
             ON CONFLICT (issuer, subject) DO UPDATE SET
                 display_name = EXCLUDED.display_name, last_login_at = NOW(), deleted_at = NULL
+            WHERE oidc_identities.sign_in_cutoff < $4
             RETURNING identity_id
             "#,
         )
         .bind(grant.issuer)
         .bind(grant.subject)
         .bind(grant.display_name)
-        .fetch_one(&mut *tx)
+        .bind(grant.start_order)
+        .fetch_optional(&mut *tx)
         .await?;
+        let Some(identity_id) = identity_id else {
+            return Ok(None);
+        };
         let grant_id: Uuid = sqlx::query_scalar(
             r#"
             INSERT INTO oidc_grants (identity_id, role, config_hash, expires_at)
@@ -2014,7 +2026,7 @@ impl RepositoryTrait for Repository {
             .await?;
         let row = row.try_into()?;
         tx.commit().await?;
-        Ok(row)
+        Ok(Some(row))
     }
 
     async fn get_oidc_grant(
@@ -2056,27 +2068,40 @@ impl RepositoryTrait for Repository {
     async fn delete_sso_account(&self, identity_id: Uuid) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         // Lock the account before deleting grants: a sign-in that holds the
-        // lock commits first, and the next statement then sees its grant.
-        let deleted = sqlx::query(
-            "UPDATE oidc_identities SET deleted_at = NOW() WHERE identity_id = $1 AND deleted_at IS NULL",
+        // lock commits first, and a later statement then sees its grant.
+        let locked = sqlx::query(
+            "SELECT 1 FROM oidc_identities WHERE identity_id = $1 AND deleted_at IS NULL FOR UPDATE",
         )
         .bind(identity_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            > 0;
-        if deleted {
-            sqlx::query("DELETE FROM oidc_grants WHERE identity_id = $1")
-                .bind(identity_id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM notification_preferences WHERE operator_id = $1")
-                .bind(identity_id)
-                .execute(&mut *tx)
-                .await?;
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            return Ok(false);
         }
+        // Its own statement, after the lock. An UPDATE can call nextval before
+        // it waits for the row, and a sign-in that started during the wait
+        // would then be above the cutoff.
+        let cutoff: i64 = sqlx::query_scalar("SELECT nextval('oidc_sign_in_order')")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE oidc_identities SET deleted_at = NOW(), \
+             sign_in_cutoff = GREATEST(sign_in_cutoff, $2) WHERE identity_id = $1",
+        )
+        .bind(identity_id)
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM oidc_grants WHERE identity_id = $1")
+            .bind(identity_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM notification_preferences WHERE operator_id = $1")
+            .bind(identity_id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
-        Ok(deleted)
+        Ok(true)
     }
 
     async fn delete_expired_oidc(&self) -> Result<()> {

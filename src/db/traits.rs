@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use crate::correlation::engine::{SignalGroup, SignalGroupEvent, SignalGroupFilter};
 use crate::domain::{
-    ApiToken, AttackEvent, Mitigation, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant,
-    OidcLoginSecrets, Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
+    ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation, MitigationStatus, NewOidcGrant,
+    NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
 };
 use crate::error::Result;
 use crate::observability::AuditEntry;
@@ -435,10 +435,11 @@ pub trait RepositoryTrait: Send + Sync {
         state_hash: &Sha256Hash,
         browser_hash: &Sha256Hash,
         config_hash: &Sha256Hash,
-    ) -> Result<Option<OidcLoginSecrets>>;
+    ) -> Result<Option<ClaimedOidcLogin>>;
     /// Create or reactivate the account and add one grant, in one transaction
-    /// that holds the account's row lock.
-    async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<OidcGrant>;
+    /// that holds the account's row lock. `None`, with nothing written, when the
+    /// account was deleted after this sign-in started.
+    async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>>;
     /// The grant when both IDs and the configuration match and it has not
     /// expired by the database clock.
     async fn get_oidc_grant(
@@ -451,8 +452,9 @@ pub trait RepositoryTrait: Send + Sync {
     /// Every directory account, deleted ones included.
     async fn list_sso_accounts(&self) -> Result<Vec<SsoAccount>>;
     /// Mark the account deleted and remove all its grants, under any
-    /// configuration, and its notification preferences. `false` when it is
-    /// unknown or already deleted.
+    /// configuration, and its notification preferences. No sign-in that has
+    /// already started can use the account again. `false` when it is unknown or
+    /// already deleted.
     async fn delete_sso_account(&self, identity_id: Uuid) -> Result<bool>;
     /// Remove expired pending sign-ins and grants. Expiry never depends on it.
     async fn delete_expired_oidc(&self) -> Result<()>;

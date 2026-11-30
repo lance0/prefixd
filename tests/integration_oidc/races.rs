@@ -13,7 +13,21 @@ use crate::common::TestContext;
 
 const CONFIG: [u8; 32] = [7; 32];
 
+/// Take the number a sign-in gets when it starts.
+async fn start(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT nextval('oidc_sign_in_order')")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Finish a sign-in that started after every deletion.
 async fn sign_in(repo: &dyn RepositoryTrait) -> OidcGrant {
+    finish(repo, i64::MAX).await.unwrap()
+}
+
+/// Finish a sign-in, or `None` when its account was deleted after it started.
+async fn finish(repo: &dyn RepositoryTrait, start_order: i64) -> Option<OidcGrant> {
     repo.create_oidc_grant(&NewOidcGrant {
         issuer: "https://sso.example.org",
         subject: "user-1",
@@ -21,9 +35,17 @@ async fn sign_in(repo: &dyn RepositoryTrait) -> OidcGrant {
         role: OperatorRole::Admin,
         config_hash: CONFIG,
         lifetime: Duration::from_secs(600),
+        start_order,
     })
     .await
     .unwrap()
+}
+
+async fn cutoff(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT sign_in_cutoff FROM oidc_identities")
+        .fetch_one(pool)
+        .await
+        .unwrap()
 }
 
 /// Wait until exactly `count` sessions are blocked on a lock.
@@ -53,7 +75,7 @@ async fn pause(pool: &PgPool, event: &str) -> sqlx::Transaction<'static, sqlx::P
     sqlx::raw_sql(&format!(
         "CREATE FUNCTION pause() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
-             PERFORM pg_advisory_xact_lock_shared(3240);
+             PERFORM pg_advisory_xact_lock_shared(35);
              IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
              RETURN NEW;
          END $$;
@@ -64,7 +86,7 @@ async fn pause(pool: &PgPool, event: &str) -> sqlx::Transaction<'static, sqlx::P
     .await
     .unwrap();
     let mut gate = pool.begin().await.unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock(3240)")
+    sqlx::query("SELECT pg_advisory_xact_lock(35)")
         .execute(&mut *gate)
         .await
         .unwrap();
@@ -108,22 +130,35 @@ async fn deletion_waits_for_a_sign_in_and_removes_its_grant() {
 }
 
 #[tokio::test]
-async fn a_sign_in_waits_for_deletion_and_reactivates_the_same_account() {
+async fn sign_ins_that_wait_for_a_deletion_are_ordered_by_their_start() {
     let ctx = TestContext::new().await;
     let old = sign_in(ctx.repo.as_ref()).await;
+    let before = start(&ctx.pool).await;
     let gate = pause(&ctx.pool, "DELETE").await;
-    // The deletion holds the account's lock and has not removed the grant.
+    // The deletion holds the account's lock, has taken its number and has not
+    // removed the grant.
     let repo = ctx.repo.clone();
     let deleting = tokio::spawn(async move { repo.delete_sso_account(old.identity_id).await });
     blocked(&ctx.pool, 1).await;
     let repo = ctx.repo.clone();
-    let signing_in = tokio::spawn(async move { sign_in(repo.as_ref()).await });
+    let earlier = tokio::spawn(async move { finish(repo.as_ref(), before).await });
     blocked(&ctx.pool, 2).await;
     gate.rollback().await.unwrap();
 
     assert!(deleting.await.unwrap().unwrap());
-    let new = signing_in.await.unwrap();
+    let earlier = earlier.await.unwrap();
+    assert!(
+        earlier.is_none(),
+        "an earlier sign-in used a deleted account"
+    );
+    assert_eq!(accounts(&ctx.pool).await, (1, 1, 0), "nothing was written");
+
+    // One that starts after the deletion reactivates the account. The earlier
+    // one is still refused.
+    let after = start(&ctx.pool).await;
+    let new = finish(ctx.repo.as_ref(), after).await.unwrap();
     assert_eq!(new.identity_id, old.identity_id);
+    assert!(finish(ctx.repo.as_ref(), before).await.is_none());
     assert_eq!(accounts(&ctx.pool).await, (1, 0, 1));
     for (grant, live) in [(old.grant_id, false), (new.grant_id, true)] {
         let found = ctx
@@ -133,6 +168,96 @@ async fn a_sign_in_waits_for_deletion_and_reactivates_the_same_account() {
             .unwrap();
         assert_eq!(found.is_some(), live);
     }
+}
+
+#[tokio::test]
+async fn a_sign_in_that_starts_after_the_deletions_number_counts_as_later() {
+    let ctx = TestContext::new().await;
+    let old = sign_in(ctx.repo.as_ref()).await;
+    let gate = pause(&ctx.pool, "DELETE").await;
+    let repo = ctx.repo.clone();
+    let deleting = tokio::spawn(async move { repo.delete_sso_account(old.identity_id).await });
+    blocked(&ctx.pool, 1).await;
+    // The deletion has its number but has not committed.
+    let between = start(&ctx.pool).await;
+    let repo = ctx.repo.clone();
+    let signing_in = tokio::spawn(async move { finish(repo.as_ref(), between).await });
+    blocked(&ctx.pool, 2).await;
+    gate.rollback().await.unwrap();
+
+    assert!(deleting.await.unwrap().unwrap());
+    let new = signing_in.await.unwrap().unwrap();
+    assert_eq!(new.identity_id, old.identity_id);
+    assert_eq!(
+        accounts(&ctx.pool).await,
+        (1, 0, 1),
+        "the old grant is gone"
+    );
+}
+
+#[tokio::test]
+async fn a_sign_in_that_starts_while_a_deletion_waits_is_refused() {
+    let ctx = TestContext::new().await;
+    let account = sign_in(ctx.repo.as_ref()).await.identity_id;
+    // Only lock the row. After an update, PostgreSQL would evaluate a waiting
+    // UPDATE again, with a new number, and hide one taken before the wait.
+    let mut gate = ctx.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM oidc_identities FOR UPDATE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let repo = ctx.repo.clone();
+    let deleting = tokio::spawn(async move { repo.delete_sso_account(account).await });
+    blocked(&ctx.pool, 1).await;
+    let during = start(&ctx.pool).await;
+    gate.rollback().await.unwrap();
+
+    assert!(deleting.await.unwrap().unwrap());
+    assert!(finish(ctx.repo.as_ref(), during).await.is_none());
+    assert_eq!(accounts(&ctx.pool).await, (1, 1, 0));
+}
+
+#[tokio::test]
+async fn nothing_lowers_the_cutoff() {
+    let ctx = TestContext::new().await;
+    let account = sign_in(ctx.repo.as_ref()).await.identity_id;
+    for _ in 0..5 {
+        start(&ctx.pool).await;
+    }
+    let old = start(&ctx.pool).await;
+    assert!(ctx.repo.delete_sso_account(account).await.unwrap());
+    let first = cutoff(&ctx.pool).await;
+    assert!(first > old);
+    sign_in(ctx.repo.as_ref()).await;
+    assert_eq!(
+        cutoff(&ctx.pool).await,
+        first,
+        "reactivation changed the cutoff"
+    );
+    // Even if someone resets the sequence, the next deletion keeps the cutoff.
+    sqlx::query("SELECT setval('oidc_sign_in_order', 1)")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(ctx.repo.delete_sso_account(account).await.unwrap());
+    assert_eq!(
+        cutoff(&ctx.pool).await,
+        first,
+        "a deletion lowered the cutoff"
+    );
+    assert!(finish(ctx.repo.as_ref(), old).await.is_none());
+
+    let sequence: (i64, bool) = sqlx::query_as(
+        "SELECT cache_size, cycle FROM pg_sequences WHERE sequencename = 'oidc_sign_in_order'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sequence,
+        (1, false),
+        "every connection must share one counter"
+    );
 }
 
 #[tokio::test]

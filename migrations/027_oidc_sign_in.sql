@@ -2,6 +2,10 @@
 -- table: a local row always has a password and a role, and a directory role
 -- exists only on the grant one sign-in created.
 
+-- Orders sign-in starts and account deletions, whatever the clocks say. The
+-- order needs CACHE 1, so every connection takes its numbers from one counter.
+CREATE SEQUENCE oidc_sign_in_order AS BIGINT CACHE 1 NO CYCLE;
+
 -- A sign-in waiting for its callback. Only hashes of the state and of the
 -- browser's cookie are stored.
 CREATE TABLE oidc_logins (
@@ -10,12 +14,15 @@ CREATE TABLE oidc_logins (
     config_hash   BYTEA NOT NULL CHECK (octet_length(config_hash) = 32),
     nonce         TEXT NOT NULL,
     pkce_verifier TEXT NOT NULL,
+    start_order   BIGINT NOT NULL DEFAULT nextval('oidc_sign_in_order'),
     expires_at    TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX ON oidc_logins (expires_at);
 
 -- The account and its permanent audit identity. No code path deletes a row, so
--- the audit actor `oidc:<identity_id>` can always be looked up.
+-- the audit actor `oidc:<identity_id>` can always be looked up. A sign-in whose
+-- start_order is not above sign_in_cutoff cannot use the account. Deleting the
+-- account raises the cutoff, and nothing clears or lowers it.
 CREATE TABLE oidc_identities (
     identity_id   UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     issuer        TEXT NOT NULL CHECK (octet_length(issuer) BETWEEN 1 AND 1024),
@@ -24,6 +31,7 @@ CREATE TABLE oidc_identities (
     created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_login_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     deleted_at    TIMESTAMPTZ,
+    sign_in_cutoff BIGINT NOT NULL DEFAULT 0 CHECK (sign_in_cutoff >= 0),
     UNIQUE (issuer, subject)
 );
 
