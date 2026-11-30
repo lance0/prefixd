@@ -95,4 +95,4 @@ proxy. These bindings do not restrict other processes on the host.
 
 ### Dependencies
 
-We use `cargo audit` in CI to check for known vulnerabilities. Current advisories are documented in the CI workflow with justification for any ignores.
+We use `cargo audit` and `cargo deny` in CI to check dependencies against known advisories. Exceptions are explained in [the CI workflow](.github/workflows/ci.yml) for `cargo audit` and in [`deny.toml`](deny.toml) for `cargo deny`.

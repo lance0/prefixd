@@ -36,6 +36,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard's proxy error log now has only `Proxy request failed:` and an error
   code. Update any log rule that matches `Proxy error:`.
 
+### Security
+
+- **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
+  1.2.3 update it requires, and cookie 0.18.1 → 0.18.3 in both lockfiles. They
+  fix a stack overflow in `Url::origin()` on nested `blob:` URLs
+  (RUSTSEC-2026-0592) and nonce reuse in `PrivateJar` after a process forks
+  (RUSTSEC-2026-0594). A source search of the Linux build found no calls to
+  `Url::origin()` outside `url`, and `cookie` is built without private cookies.
+- **chrono** — Added a cargo-deny exception for RUSTSEC-2026-0543. The crate is
+  unmaintained and has no patched release; prefixd, SQLx, openidconnect and
+  oauth2 still use it.
+- **rsa** — openidconnect now compiles rsa to check ID token signatures with public
+  keys, so cargo-deny also excepts RUSTSEC-2023-0071. The advisory is about leaking
+  private keys, and this code has none. A new rule rejects any other crate that uses
+  that rsa version.
+
 ### Added
 
 - **Dashboard sign-in through OpenID Connect.** In `credentials` mode, the new
