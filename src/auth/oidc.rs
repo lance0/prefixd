@@ -19,9 +19,9 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use openidconnect::{
     AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, DiscoveryError,
     EndpointMaybeSet, EndpointNotSet, EndpointSet, ExtraTokenFields, HttpRequest, HttpResponse,
-    IdToken, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError,
-    Scope, SignatureVerificationError, StandardErrorResponse, StandardTokenResponse, TokenResponse,
-    core::*,
+    IdToken, IssuerUrl, JsonWebKey, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
+    RequestTokenError, Scope, SignatureVerificationError, StandardErrorResponse,
+    StandardTokenResponse, TokenResponse, core::*,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -63,6 +63,10 @@ const SIGNING_ALGORITHMS: [CoreJwsSigningAlgorithm; 9] = [
     CoreJwsSigningAlgorithm::EcdsaP384Sha384,
     CoreJwsSigningAlgorithm::EdDsa,
 ];
+
+/// The smallest RSA modulus that may verify an ID token. The RSA library sets
+/// a maximum of 4096 bits and no minimum.
+const MIN_RSA_BITS: usize = 2048;
 
 /// What the login page is told. It maps each code to fixed text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,24 +210,12 @@ impl HttpError {
 
 impl From<reqwest::Error> for HttpError {
     fn from(error: reqwest::Error) -> Self {
-        // The TLS error is inside an `io::Error`, whose `source` skips it.
-        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
-        while let Some(current) = cause {
-            let tls = current.downcast_ref::<rustls::Error>().or_else(|| {
-                current
-                    .downcast_ref::<std::io::Error>()
-                    .and_then(|io| io.get_ref())
-                    .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-            });
+        Self::new(if let Some(tls) = tls_error(&error) {
             match tls {
-                Some(rustls::Error::InvalidCertificate(_)) => {
-                    return Self::new("untrusted_certificate");
-                }
-                Some(_) => return Self::new("tls"),
-                None => cause = current.source(),
+                rustls::Error::InvalidCertificate(_) => "untrusted_certificate",
+                _ => "tls",
             }
-        }
-        Self::new(if error.is_builder() {
+        } else if error.is_builder() {
             // `https_only` refuses an HTTP URL before connecting.
             "insecure_endpoint"
         } else if error.is_connect() {
@@ -231,6 +223,21 @@ impl From<reqwest::Error> for HttpError {
         } else {
             "request"
         })
+    }
+}
+
+/// The TLS failure behind an HTTP error. It sits inside nested `io::Error`s,
+/// and an `io::Error`'s `source` skips the error it wraps.
+fn tls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+    if let Some(tls) = error.downcast_ref() {
+        return Some(tls);
+    }
+    let wrapped = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(std::io::Error::get_ref);
+    match wrapped {
+        Some(inner) => tls_error(inner),
+        None => error.source().and_then(tls_error),
     }
 }
 
@@ -359,6 +366,46 @@ struct Provider {
     client: Client,
     http: IssuerHttp,
     algorithms: Vec<CoreJwsSigningAlgorithm>,
+    removed: RemovedKeys,
+}
+
+/// How many RSA signing keys were left out, by fixed reason.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RemovedKeys {
+    too_small: usize,
+    invalid: usize,
+}
+
+/// The bit length of an RSA key's modulus, or `None` when it is missing, empty,
+/// zero or not base64url. `openidconnect` exposes `n` only by serializing the
+/// key. Leading zeros do not count: padding must not make a key look larger.
+fn rsa_modulus_bits(key: &CoreJsonWebKey) -> Option<usize> {
+    let key = serde_json::to_value(key).ok()?;
+    let modulus = URL_SAFE_NO_PAD.decode(key.get("n")?.as_str()?).ok()?;
+    let start = modulus.iter().position(|byte| *byte != 0)?;
+    Some((modulus.len() - start) * 8 - modulus[start].leading_zeros() as usize)
+}
+
+/// Leave out RSA keys that are too small or have no usable modulus, and keep
+/// every other key. One bad key must not block tokens the others signed.
+fn usable_keys(keys: &[CoreJsonWebKey]) -> (Vec<CoreJsonWebKey>, RemovedKeys) {
+    let mut removed = RemovedKeys::default();
+    let usable = keys
+        .iter()
+        .filter(|key| {
+            if *key.key_type() != CoreJsonWebKeyType::RSA {
+                return true;
+            }
+            match rsa_modulus_bits(key) {
+                Some(bits) if bits >= MIN_RSA_BITS => return true,
+                Some(_) => removed.too_small += 1,
+                None => removed.invalid += 1,
+            }
+            false
+        })
+        .cloned()
+        .collect();
+    (usable, removed)
 }
 
 impl Provider {
@@ -404,8 +451,11 @@ impl Provider {
                 .map(Vec::as_slice),
         )
         .ok_or_else(|| unavailable("no_supported_client_authentication"))?;
+        // The client copies its keys from the metadata, so replacing them here
+        // leaves the verifier only the usable ones.
+        let (keys, removed) = usable_keys(metadata.jwks().keys());
         let client = Client::from_provider_metadata(
-            metadata,
+            metadata.set_jwks(CoreJsonWebKeySet::new(keys)),
             ClientId::new(config.client_id.clone()),
             Some(ClientSecret::new(secret.expose_secret().to_owned())),
         )
@@ -415,6 +465,7 @@ impl Provider {
             client,
             http,
             algorithms,
+            removed,
         })
     }
 
@@ -466,8 +517,11 @@ impl Provider {
                     ClaimsVerificationError::InvalidAudience(_) => "wrong_audience",
                     ClaimsVerificationError::InvalidIssuer(_) => "wrong_issuer",
                     ClaimsVerificationError::InvalidNonce(_) => "wrong_nonce",
+                    // `openidconnect` refuses `none` before it checks the list.
                     ClaimsVerificationError::SignatureVerification(
-                        SignatureVerificationError::DisallowedAlg(_),
+                        SignatureVerificationError::DisallowedAlg(_)
+                        | SignatureVerificationError::UnsupportedAlg(_)
+                        | SignatureVerificationError::NoSignature,
                     ) => "disallowed_algorithm",
                     ClaimsVerificationError::SignatureVerification(_) => "bad_signature",
                     _ => "other",
@@ -757,6 +811,14 @@ async fn finish(
         }
     };
     let provider = Provider::discover(config).await?;
+    // Only here: anyone can start a sign-in, so logging there could be abused.
+    if provider.removed != RemovedKeys::default() {
+        tracing::warn!(
+            rsa_key_too_small = provider.removed.too_small,
+            rsa_key_invalid = provider.removed.invalid,
+            "ignored unusable SSO issuer signing keys"
+        );
+    }
     let token = provider
         .exchange(
             code.expose_secret().to_owned(),
@@ -819,4 +881,79 @@ pub async fn redirect_failures(request: Request, next: Next) -> Response {
         HeaderValue::from_static(failure.code.location()),
     );
     Response::from_parts(parts, axum::body::Body::empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn rsa(modulus: Vec<u8>) -> CoreJsonWebKey {
+        CoreJsonWebKey::new_rsa(modulus, vec![1, 0, 1], None)
+    }
+
+    /// A modulus whose top set bit makes it exactly `bits` long.
+    fn modulus(bits: usize) -> Vec<u8> {
+        let mut modulus = vec![0xff; bits.div_ceil(8)];
+        modulus[0] = 0xff >> (modulus.len() * 8 - bits);
+        modulus
+    }
+
+    #[test]
+    fn rsa_keys_need_a_real_2048_bit_modulus() {
+        for bits in [1024, 2040, 2041, 2047, 2048, 2049, 3072, 4096] {
+            assert_eq!(rsa_modulus_bits(&rsa(modulus(bits))), Some(bits));
+        }
+        // 1024 real bits in 256 bytes, and 2048 real bits after a sign byte.
+        let mut padded = vec![0; 128];
+        padded.extend(modulus(1024));
+        assert_eq!(padded.len(), 256);
+        assert_eq!(rsa_modulus_bits(&rsa(padded.clone())), Some(1024));
+        let mut signed = vec![0];
+        signed.extend(modulus(2048));
+        assert_eq!(rsa_modulus_bits(&rsa(signed.clone())), Some(2048));
+
+        let removed = |too_small, invalid| RemovedKeys { too_small, invalid };
+        for (key, expected) in [
+            (rsa(modulus(2047)), removed(1, 0)),
+            (rsa(padded), removed(1, 0)),
+            (rsa(vec![]), removed(0, 1)),
+            (rsa(vec![0; 256]), removed(0, 1)),
+            (rsa(modulus(2048)), removed(0, 0)),
+            (rsa(signed), removed(0, 0)),
+        ] {
+            let (kept, removed) = usable_keys(std::slice::from_ref(&key));
+            assert_eq!(removed, expected);
+            assert_eq!(kept.is_empty(), expected != RemovedKeys::default());
+        }
+        for key in [
+            json!({"kty": "RSA", "e": "AQAB"}),
+            json!({"kty": "RSA", "e": "AQAB", "n": null}),
+            json!({"kty": "RSA", "e": "AQAB", "n": ""}),
+            json!({"kty": "RSA", "e": "AQAB", "n": 42}),
+            json!({"kty": "RSA", "e": "AQAB", "n": "not base64!"}),
+        ] {
+            let parsed: CoreJsonWebKey = serde_json::from_value(key.clone()).unwrap();
+            assert_eq!(usable_keys(&[parsed]), (vec![], removed(0, 1)), "{key}");
+        }
+    }
+
+    #[test]
+    fn filtering_keeps_the_other_keys_in_order() {
+        let ec = CoreJsonWebKey::new_ec(vec![1; 32], vec![2; 32], CoreJsonCurveType::P256, None);
+        let good = rsa(modulus(2048));
+        let keys = [rsa(modulus(1024)), ec.clone(), rsa(vec![]), good.clone()];
+        let (kept, removed) = usable_keys(&keys);
+        assert_eq!(kept, [ec, good]);
+        assert_eq!((removed.too_small, removed.invalid), (1, 1));
+    }
+
+    #[test]
+    fn only_registered_oauth_errors_are_named() {
+        assert_eq!(standard_oauth_error("access_denied"), "access_denied");
+        assert_eq!(standard_oauth_error("invalid_client"), "invalid_client");
+        for text in ["", "ACCESS_DENIED", "access_denied ", "provider text"] {
+            assert_eq!(standard_oauth_error(text), "other", "{text}");
+        }
+    }
 }

@@ -1092,13 +1092,6 @@ impl Settings {
         if let Err(error) = self.http.validate_auth_transport() {
             errors.push(error.to_string());
         }
-        // Read here, not at sign-in, so startup and `--check` refuse a missing
-        // secret. Neither contacts the issuer.
-        if let Some(oidc) = &self.http.auth.oidc
-            && let Err(error) = oidc.client_secret()
-        {
-            errors.push(error.to_string());
-        }
         if let Err(error) = self.blackhole.validate() {
             errors.push(error.to_string());
         }

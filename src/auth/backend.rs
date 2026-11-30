@@ -75,13 +75,23 @@ impl std::fmt::Display for SessionId {
 
 /// A signed-in user. `operator` is the effective one: its role comes from the
 /// `operators` row or from this session's own grant.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionUser {
     pub id: SessionId,
     pub operator: Operator,
     pub display_name: Option<String>,
     /// When a directory session ends. Monotonic, so clock changes cannot move it.
     pub deadline: Option<Instant>,
+}
+
+/// Only the account. axum-login logs the whole user at debug level, and a
+/// display name is never logged.
+impl std::fmt::Debug for SessionUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SessionUser")
+            .field(&format_args!("{}", self.id))
+            .finish()
+    }
 }
 
 impl SessionUser {
