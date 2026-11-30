@@ -55,6 +55,11 @@ one controller's mapping, for a limited time:
   itself. If no advertised algorithm is on the list, the sign-in step fails as
   `provider_unavailable`, at stage `discovery` with reason
   `no_supported_signing_algorithm`.
+- RSA signing keys must have a modulus of at least 2048 bits. After fetching the
+  issuer's keys, the controller removes smaller RSA keys before it verifies the
+  ID token, so they can never verify one. An undersized key that did not sign
+  the token does not block sign-in. The RSA library refuses keys larger than
+  4096 bits.
 - Local and directory accounts live in separate tables and are never linked.
   A matching username, display name or email has no effect. Password sign-in
   never contacts the issuer and works while the issuer is down.
@@ -418,6 +423,13 @@ Each failure the controller handles logs a fixed `stage` and `reason`:
 - Issuer and HTTP-library errors are never formatted into logs. Some contain
   provider text, and a token parse error holds the raw response body.
 
+If the callback removes any RSA signing keys, it logs one warning with a count
+for each fixed reason: `rsa_key_too_small`, or `rsa_key_invalid` when the modulus
+is missing, empty or invalid. The warning has no key IDs or key contents, and
+starting a sign-in does not log it. A token signed by a removed key still fails
+as `invalid_response` at `id_token`, with the usual reason for how verification
+failed.
+
 Success logs only the actor and role. The code, state, nonce, PKCE verifier,
 tokens, client secret and cookies never appear in logs, errors or responses.
 The authorization URL and callback necessarily carry the state, and the
@@ -523,6 +535,9 @@ refused. This protects the API; it cannot stop direct SQL changes.
   That includes issuers that use only HMAC, ES512 or EdDSA with Ed448. Issuers
   that encrypt ID tokens, or give the role claim as a lone string, cannot
   connect either.
+- An issuer cannot connect if it signs ID tokens with an RSA key smaller than
+  2048 bits or larger than 4096 bits. Neither RSA nor the elliptic-curve
+  algorithms on the list are quantum-safe.
 - An issuer also cannot connect if its ID tokens have another standard claim of
   a type that `openidconnect` refuses, beyond the two alternate forms
   [section 9](#9-connections-to-the-issuer) allows.
