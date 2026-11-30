@@ -15,7 +15,7 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [005](005-nginx-single-origin.md) | Nginx reverse proxy as single entrypoint | Accepted | 2026-02-18 |
 | [006](006-runtime-url-derivation.md) | Derive frontend URLs at runtime, not build time | Accepted | 2026-02-18 |
 | [007](007-trait-based-bgp-abstraction.md) | Trait-based BGP abstraction for testing | Accepted | 2026-01-15 |
-| [008](008-session-auth-plus-bearer.md) | Hybrid auth: session cookies + bearer tokens | Accepted; amended by [034](034-source-bound-api-tokens.md) | 2026-01-28 |
+| [008](008-session-auth-plus-bearer.md) | Hybrid auth: session cookies + bearer tokens | Accepted; amended by [034](034-source-bound-api-tokens.md) and [035](035-directory-group-mapping.md) | 2026-01-28 |
 | [009](009-postgresql-over-sqlite.md) | PostgreSQL over SQLite | Accepted | 2026-01-20 |
 | [010](010-signal-driven-architecture.md) | Signal-driven architecture (detectors signal, prefixd decides) | Accepted | 2026-01-15 |
 | [011](011-reconciliation-loop.md) | Reconciliation loop (desired vs actual state) | Accepted | 2026-01-20 |
@@ -42,6 +42,6 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [032](032-vpn-flowspec-scope.md) | Scoped VPN FlowSpec origination | Accepted (implementation in progress) | 2026-11-08 |
 | [033](033-detector-prefix-mitigations.md) | Guarded detector-driven prefix mitigations | Accepted; router qualification pending; amended by [034](034-source-bound-api-tokens.md) | 2026-11-13 |
 | [034](034-source-bound-api-tokens.md) | Source-bound scoped API tokens | Accepted (design only) | 2026-11-15 |
-| [035](035-directory-group-mapping.md) | Map directory groups to dashboard roles | Proposed | 2026-11-19 |
+| [035](035-directory-group-mapping.md) | Map directory groups to dashboard roles | Accepted (implementation in progress) | 2026-11-30 |
 
 ADRs are numbered sequentially as written. Retroactive ADRs (009-013) were documented on 2026-02-18 but dated to when the decision was originally made.
