@@ -54,15 +54,16 @@ export function UserMenu() {
     <>
       {namedOperator ? <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <Button ref={preferencesTrigger} variant="ghost" size="sm" className="h-11 gap-2 sm:h-8" aria-label={`Operator menu for ${namedOperator.username}`}>
+          <Button ref={preferencesTrigger} variant="ghost" size="sm" className="h-11 gap-2 sm:h-8" aria-label={`Operator menu for ${namedOperator.displayName ?? namedOperator.username}`}>
             <User className="h-4 w-4" />
-            <span className="hidden max-w-32 truncate sm:inline">{namedOperator.username}</span>
+            <span className="hidden max-w-32 truncate sm:inline"><bdi>{namedOperator.displayName ?? namedOperator.username}</bdi></span>
           </Button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-56">
           <DropdownMenuLabel className="font-normal">
             <div className="flex flex-col space-y-1">
-              <p className="text-sm font-medium">{namedOperator.username}</p>
+              {namedOperator.displayName && <p className="text-sm font-medium"><bdi>{namedOperator.displayName}</bdi></p>}
+              <p className={namedOperator.displayName ? "break-all font-mono text-xs text-muted-foreground" : "text-sm font-medium"}>{namedOperator.username}</p>
               <p className="text-xs text-muted-foreground flex items-center gap-1">
                 <Shield className="h-3 w-3" />
                 {namedOperator.role}

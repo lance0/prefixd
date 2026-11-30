@@ -1,7 +1,8 @@
 "use client"
 
-import { useState, useEffect } from "react"
-import { useRouter } from "next/navigation"
+import { Suspense, useState, useEffect } from "react"
+import Link from "next/link"
+import { useRouter, useSearchParams } from "next/navigation"
 import { useAuth } from "@/hooks/use-auth"
 import { useHealth } from "@/hooks/use-api"
 import { Button } from "@/components/ui/button"
@@ -10,7 +11,21 @@ import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { AlertCircle, Loader2 } from "lucide-react"
 
-export default function LoginPage() {
+/** The controller's fixed SSO error codes. The query value only selects one of these and is never shown. */
+const SSO_ERRORS = new Map([
+  ["not_enabled", "SSO is not enabled on this controller. Sign in with a local account."],
+  ["login_expired", "That SSO sign-in expired or was already used. Start again."],
+  ["provider_error", "The identity provider did not complete the sign-in. Try again, or contact its administrator."],
+  ["provider_unavailable", "The identity provider could not be used. Try again, or sign in with a local account."],
+  ["invalid_response", "The identity provider's response could not be verified. Contact your prefixd administrator."],
+  ["no_role", "Your directory account has no prefixd role. Ask your directory administrator for access."],
+  ["rate_limited", "Too many sign-in attempts. Wait a moment, then try again."],
+  ["internal_error", "prefixd could not complete the SSO sign-in. Try again, or contact your prefixd administrator."],
+])
+
+const UNKNOWN_SSO_ERROR = "SSO sign-in failed. Try again."
+
+function LoginForm() {
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [error, setError] = useState<string | null>(null)
@@ -20,13 +35,19 @@ export default function LoginPage() {
   const settled = !authLoading && !healthLoading && !!health
   const authDisabled = health?.auth_mode === "none"
   const router = useRouter()
+  const ssoCode = useSearchParams().get("sso_error")
+  const ssoError = ssoCode === null ? null : SSO_ERRORS.get(ssoCode) ?? UNKNOWN_SSO_ERROR
+  // A failed SSO attempt leaves an existing session alone. Show why before leaving the page,
+  // unless the user has signed in since.
+  const [signedIn, setSignedIn] = useState(false)
+  const showSignedInError = settled && isAuthenticated && !authDisabled && ssoError !== null && !signedIn
 
   // Redirect if already authenticated or auth is disabled
   useEffect(() => {
-    if (settled && (isAuthenticated || authDisabled)) {
+    if (settled && (isAuthenticated || authDisabled) && !showSignedInError) {
       router.push("/")
     }
-  }, [settled, isAuthenticated, authDisabled, router])
+  }, [settled, isAuthenticated, authDisabled, showSignedInError, router])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -34,9 +55,11 @@ export default function LoginPage() {
     setIsLoading(true)
 
     try {
+      setSignedIn(true)
       await login({ username, password })
       router.push("/")
     } catch (err) {
+      setSignedIn(false)
       setError(err instanceof Error ? err.message : "Login failed")
     } finally {
       setIsLoading(false)
@@ -58,8 +81,21 @@ export default function LoginPage() {
             Use your operator account to manage mitigations.
           </CardDescription>
         </CardHeader>
-        <CardContent>
-          {!settled || authDisabled || isAuthenticated ? (
+        <CardContent className="space-y-4">
+          {ssoError && settled && (
+            <div role="alert" className="flex items-center gap-2 rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+              <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+              {ssoError}
+            </div>
+          )}
+          {showSignedInError ? (
+            <>
+              <p className="text-sm text-muted-foreground">You are still signed in.</p>
+              <Button asChild className="w-full">
+                <Link href="/">Continue to the dashboard</Link>
+              </Button>
+            </>
+          ) : !settled || authDisabled || isAuthenticated ? (
             <p role="status" className="text-sm text-muted-foreground">
               {healthLoading || authLoading
                 ? "Checking authentication…"
@@ -120,5 +156,14 @@ export default function LoginPage() {
         </CardContent>
       </Card>
     </div>
+  )
+}
+
+export default function LoginPage() {
+  // Reading the query string needs a Suspense boundary in a prerendered page.
+  return (
+    <Suspense fallback={null}>
+      <LoginForm />
+    </Suspense>
   )
 }

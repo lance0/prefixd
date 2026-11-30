@@ -12,6 +12,21 @@ function upstreamPath(path: string[], search = ""): string {
   return "/" + path.map(encodeURIComponent).join("/") + search
 }
 
+// The browser visits these directly, so it needs their redirects and cookies.
+const SSO_ROUTES = ["/v1/auth/oidc/login", "/v1/auth/oidc/callback"]
+
+const KNOWN_ERRORS = [
+  "ECONNREFUSED", "ECONNRESET", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EPIPE", "ETIMEDOUT",
+  "ERR_INVALID_URL", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET",
+]
+
+/** A known code from the error or its cause. The error itself can hold the request URL, with an SSO callback's code and state. */
+function errorCode(error: Error & { code?: string }): string {
+  const cause: Partial<Error & { code: string }> = error.cause instanceof Error ? error.cause : {}
+
+  return KNOWN_ERRORS.find((code) => code === error.code || code === cause.code) ?? "unknown"
+}
+
 async function proxyRequest(request: NextRequest, path: string) {
   // Forward headers, excluding host
   const headers = new Headers()
@@ -31,7 +46,7 @@ async function proxyRequest(request: NextRequest, path: string) {
     }
 
     const response = await fetch(url, {
-      redirect: url.pathname.startsWith("/v1/auth/oidc/") ? "manual" : "follow",
+      redirect: SSO_ROUTES.includes(url.pathname) ? "manual" : "follow",
       method: request.method,
       headers,
       body: request.body,
@@ -44,7 +59,8 @@ async function proxyRequest(request: NextRequest, path: string) {
     response.headers.forEach((value, key) => {
       // Don't forward these headers
       if (!["content-encoding", "transfer-encoding"].includes(key.toLowerCase())) {
-        responseHeaders.set(key, value)
+        // Each Set-Cookie arrives on its own, and set() would keep only the last.
+        responseHeaders.append(key, value)
       }
     })
 
@@ -54,7 +70,15 @@ async function proxyRequest(request: NextRequest, path: string) {
       headers: responseHeaders,
     })
   } catch (error) {
-    console.error("Proxy error:", error)
+    console.error("Proxy request failed:", error instanceof Error ? errorCode(error) : "unknown")
+
+    // A fixed location: nothing from the request is copied into it.
+    if (SSO_ROUTES.includes(path.split("?")[0])) {
+      return new NextResponse(null, {
+        status: 303,
+        headers: { location: "/login?sso_error=internal_error", "cache-control": "no-store" },
+      })
+    }
 
     return NextResponse.json(
       { error: "Failed to connect to backend" },

@@ -163,6 +163,11 @@ export function useOperators(enabled = true) {
   )
 }
 
+/** Directory accounts, deleted ones included (Admin session only); `enabled: false` skips the request. */
+export function useSsoAccounts(enabled = true) {
+  return useSWR(enabled ? "sso-accounts" : null, api.getSsoAccounts, { refreshInterval: 0, revalidateOnFocus: true })
+}
+
 /** API tokens (Admin session only); `enabled: false` skips the request. The list never holds a secret. */
 export function useApiTokens(enabled = true) {
   return useSWR(enabled ? "api-tokens" : null, api.getApiTokens, { refreshInterval: 0, revalidateOnFocus: true })

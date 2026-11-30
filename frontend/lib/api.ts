@@ -1304,6 +1304,30 @@ export async function changePassword(
   })
 }
 
+// Directory accounts (ADR 035). Both calls need an Admin session; tokens, mTLS and `none` mode get 403.
+
+export interface SsoAccount {
+  account_id: string
+  /** The audit actor, `oidc:<account_id>`. It never changes. */
+  actor: string
+  issuer: string
+  subject: string
+  display_name: string | null
+  first_login_at: string
+  last_login_at: string
+  deleted_at: string | null
+}
+
+export async function getSsoAccounts(): Promise<SsoAccount[]> {
+  const response = await fetchApi<{ accounts: SsoAccount[]; count: number }>("/v1/sso-accounts")
+
+  return response.accounts
+}
+
+export async function deleteSsoAccount(id: string): Promise<void> {
+  await fetchApi(`/v1/sso-accounts/${id}`, { method: "DELETE" })
+}
+
 // API tokens (ADR 034). Every call needs an Admin session; tokens, mTLS and `none` mode get 403.
 
 export type TokenScope = "ingest" | "operator" | "admin"
