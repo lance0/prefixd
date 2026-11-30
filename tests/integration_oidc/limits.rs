@@ -33,6 +33,19 @@ async fn approved(w: &World, app: &Router, count: usize) -> Vec<(Browser, String
     callbacks
 }
 
+/// Every step is still waiting at the gate, so it still holds its slot. Nothing
+/// has been let through, and none has reached its deadline.
+#[track_caller]
+fn all_held(gate: &Semaphore, steps: &[JoinHandle<(Browser, Reply)>]) {
+    assert_eq!(steps.len(), LIMIT);
+    assert_eq!(gate.available_permits(), 0);
+    assert!(
+        steps.iter().all(|step| !step.is_finished()),
+        "a slot was released"
+    );
+}
+
+/// Refused for want of a slot. The HTTP rate limiter logs stage `request`.
 #[track_caller]
 fn busy(w: &World, reply: &Reply) {
     assert_eq!(reply.sso_error(), "rate_limited");
@@ -63,6 +76,7 @@ issuer_test!(starts_and_callbacks_have_separate_limits, |env| {
     // Another start is refused at once and stores nothing.
     let reply = Browser::default().get(&app, LOGIN).await;
     busy(&w, &reply);
+    all_held(&gate, &starts);
     assert_eq!(w.count("oidc_logins").await, pending);
 
     // With every start slot in use, every callback slot is still free.
@@ -73,6 +87,8 @@ issuer_test!(starts_and_callbacks_have_separate_limits, |env| {
     w.issuer.received("discovery", 2 * LIMIT).await;
     let reply = extra.get(&app, &extra_callback).await;
     busy(&w, &reply);
+    all_held(&gate, &starts);
+    all_held(&gate, &finishing);
     // The refused callback was claimed first, so its sign-in is used up. Every
     // other callback was too, so no pending sign-in is left.
     assert_eq!(w.count("oidc_logins").await, 0);
