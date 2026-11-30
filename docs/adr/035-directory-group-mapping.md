@@ -420,7 +420,10 @@ if OIDC is configured. Building it can fail, for example if no CA certificate
 loads. The controller then logs an error at stage `configuration` with reason
 `http_client` and keeps running, so mitigation and local sign-in still work.
 Directory sign-in returns `internal_error` until the controller restarts. The
-client loads the trust store only once, so a CA change also needs a restart.
+client loads the trust store only once, so a CA change also needs a restart. It
+keeps no idle connections between steps. Otherwise, a connection the issuer had
+already closed could fail the token request. That request is never retried,
+because the code works only once.
 
 **Concurrent requests.** At most 16 sign-in starts and 16 callbacks can contact
 the issuer at once. Each kind has its own slots, so starts cannot block
@@ -660,23 +663,31 @@ these transactions. Direct SQL can still break this order.
 Dropping a request rolls back the transaction, unless PostgreSQL already has the
 `COMMIT`. In that case, the row locks still enforce the order.
 
-The final check does not cover local logout, which removes only the session row.
-A request that was already authorized can still finish.
+**Limits.** The final check does not cover local logout, which removes only the
+session row, so a request that was already authorized can still finish. Account
+deletion and token revocation do not check the session again. Expiry is checked
+just before `COMMIT`, so a slow commit can finish after the deadline.
 
 ### 13. Request body deadline
 
-Every route allows 30 seconds in total to read a request body. Receiving data
-does not extend it. The limit uses tower-http's `DeadlineBody`, whose one timer
-starts when the request reaches the layer. `TimeoutBody` restarts its timer
-after each frame, so it would not set a total limit.
+Every route allows 30 seconds in total to read a request body, starting when the
+controller first polls it. Receiving data does not extend the limit. A small
+body wrapper sets one deadline on that first poll and never resets it. On every
+poll, it compares the clock with the deadline before it reads the inner body. It
+also keeps one `Sleep`, so a stalled body is woken at the deadline. The `Sleep`
+alone is not enough: if a body always has data ready, the timer may never get a
+chance to fire. A body that is already known to be empty, or is never polled,
+starts no timer.
 
 From outermost to innermost, the layers are CORS, OIDC failure redirects, rate
 limit, 1 MiB size limit, response headers, metrics, request ID, **body
 deadline**, Bearer cookie removal, the session layer, the handler's
-authorization, and body reading. Webhook HMAC checks need the whole body, so
-they run after it is read. The outer layers never wait, so the timer starts when
-the controller has the request's headers. Session or token lookup counts toward
-it. If PostgreSQL is slow, even a body that arrived quickly can time out.
+authorization, and body reading. The layer only wraps the body. On routes that
+use a session or API token, authorization finishes before the first poll, so a
+slow lookup uses none of the 30 seconds. A slow database therefore cannot reject
+a detector event that arrived on time. Password sign-in and webhooks start the
+timer when their extractor first reads the body. Webhook HMAC checks need the
+whole body, so they run after it is read.
 
 - **Memory.** The layer wraps the body but does not read it. Buffering every
   body first would let clients without a login hold 1 MiB each. For the same
@@ -688,10 +699,11 @@ it. If PostgreSQL is slow, even a body that arrived quickly can time out.
   deadline.
 - **Response.** The client gets `408` with the fixed JSON body
   `{"error":"request body timed out"}`. The layer returns it only if its own
-  timer ended the body read. The usual headers, request ID and metrics still
+  deadline ended the body read. The usual headers, request ID and metrics still
   apply.
-- **Size errors.** The layer must keep axum's error nesting, or an oversized
-  chunked body would return `400` instead of `413`.
+- **Size errors.** The wrapper passes through `is_end_stream` and `size_hint`.
+  It also keeps axum's error nesting, or an oversized chunked body would return
+  `400` instead of `413`.
 - **Connection.** HTTP/1 responses include `Connection: close`, and the server
   closes the connection because the body was not fully read. HTTP/2 has no such
   header, and only that request should end.
@@ -704,11 +716,12 @@ it. If PostgreSQL is slow, even a body that arrived quickly can time out.
   handler that keeps working after its body is read. WebSocket upgrades have no
   body to read.
 
-**Clients.** A `408` means nothing was accepted, so the same event can be sent
-again with the same event ID. The bundled FastNetMon script gives up on each
-attempt after 15 seconds by default and retries with the same event ID. It
-normally gives up before a `408`, but does not retry one. Other detectors need
-their own retry rule for `408`. By default, nginx reads the whole body before it
+**Clients.** A `408` from this layer means nothing was accepted, so the same
+event can be sent again with the same event ID. The bundled FastNetMon script
+handles it like `503`: it retries with the same event ID, up to the same attempt
+limit. By default, the script gives up on each attempt after 15 seconds, so it
+normally never sees a `408`. Other detectors need their own retry rule for
+`408`. By default, nginx reads the whole body before it
 contacts the controller, so a slow client waits there under nginx's own limits.
 The dashboard proxy streams the body instead.
 
@@ -719,7 +732,8 @@ already issued its code with the old membership. A row can be claimed for 5
 minutes. The callback then has 10 seconds for issuer requests and up to 30
 seconds to get a database connection. That is 5 minutes 40 seconds, **plus time
 spent in PostgreSQL, which has no fixed limit** because these statements have no
-lock or statement timeout. So there is no fixed maximum.
+lock or statement timeout. So there is no fixed maximum, and the 10 minutes
+below is a practical minimum, not a guarantee.
 
 1. Remove the assignment and make sure the issuer uses the new membership.
    Directory sync, caches and existing issuer sessions can delay this. The
@@ -745,10 +759,12 @@ lock or statement timeout. So there is no fixed maximum.
    [section 12](#12-writes-that-create-lasting-access) either committed before
    it, and is visible now, or cannot commit.
 6. Review configuration, including webhook adapters, and replace any webhook
-   secret the person knew. These writes do not check the session again. A
-   request that was already authorized has up to 30 seconds to read its body,
-   then may keep working with no total limit. Do the final review after these
-   requests have finished.
+   secret the person knew. These writes do not check the session again. Once
+   authorized, a request has up to 30 seconds to read its body, starting when
+   the controller first reads it. It may then keep working with no total limit.
+   A lookup before that read has no fixed limit either. After a local logout, a
+   request that was already authorized can also still finish. Do the final
+   review after these requests have finished.
 7. End open WebSockets. A directory feed ends at its grant's deadline. A local
    feed has no deadline. Restarting only the proxy does not end direct
    connections. To end every feed, restart each controller that could have one,
@@ -767,6 +783,13 @@ lock or statement timeout. So there is no fixed maximum.
   revoke every grant, and later session saves could change the expiry.
 - **Clock times for the deletion cutoff.** Clock changes could put an old
   sign-in after the deletion.
+- **A body timer that starts on arrival or restarts per frame.** Starting on
+  arrival, as tower-http's `DeadlineBody` does, counts session and token lookups.
+  A slow database could then reject a detector event that arrived on time.
+  Reading the inner body before checking that timer does not reliably fix this,
+  because the first poll can still be pending. One example is HTTP/1 with
+  `Expect: 100-continue`. `TimeoutBody` restarts its timer after each frame, so
+  a slow client could hold a request open far longer than the limit.
 - **Three separate session checks.** They could drift apart or use different
   lock orders.
 - **The pending sign-in in the dashboard session.** Starting a sign-in would
@@ -883,10 +906,12 @@ behavior behind sections 8, 12 and 13. They do not test the implementation:
   waits with and without `ON CONFLICT DO NOTHING`. The old deletion order
   deadlocked and the new one did not. The sequence kept its order after one
   forced kill.
-- **axum 0.8.9, tower-http 0.7.1 and hyper 1.12.0:** total and per-frame
-  deadlines, work before and after the body, oversized chunked bodies, and an
-  HTTP/1 connection closing after a timeout. HTTP/2 and WebSockets were not
-  tested.
+- **axum 0.8.9, tower-http 0.7.1 and hyper 1.12.0:** deadlines from arrival,
+  from the first poll and per frame; bodies that always have data ready, with and
+  without the clock check; empty and unread bodies; work before and after the
+  body; oversized chunked bodies; HTTP/1 first polls with and without
+  `Expect: 100-continue`; and, with the arrival timer, an HTTP/1 connection
+  closing after a timeout. HTTP/2 and WebSockets were not tested.
 
 Failover, replication, restores and `pg_dump` were not tested. The claims about
 physical recovery rely on the order of PostgreSQL's write-ahead log.
