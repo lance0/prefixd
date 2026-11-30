@@ -5,7 +5,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-config=${1:-$root/configs/nginx.conf}
+config=$(realpath "${1:-$root/configs/nginx.conf}")
 image=nginx@sha256:fed7e14be83cbd2661a75cdc5b872d936cf155d46c327084d30b8df19ae88d72
 name=prefixd-nginx-logs-$$
 work=$(mktemp -d)
@@ -46,12 +46,13 @@ docker network create "$name" >/dev/null
 "${run[@]}" --name "$name-proxy" \
   --volume "$config:/etc/nginx/conf.d/default.conf:ro" "$image" >/dev/null
 
-# Print "<status> <body>" for one request to the proxy, and keep its headers.
+# Print "<body> <status>" for one request to the proxy, and keep its headers.
+# A request that times out prints status 000, so the caller reports the failure.
 request() {
-  docker exec "$name-proxy" curl --silent --max-time 45 \
+  { docker exec "$name-proxy" curl --silent --max-time 45 \
     --dump-header /tmp/headers --write-out ' %{http_code}' \
     --cookie '__Host-prefixd-oidc=seed-secret-cookie' \
-    --user-agent "seed-agent-$2" "http://127.0.0.1$1" | tr '\n' ' '
+    --user-agent "seed-agent-$2" "http://127.0.0.1$1" || true; } | tr '\n' ' '
 }
 
 ready=
@@ -92,12 +93,11 @@ for _ in $(seq 50); do
 done
 check refused 502
 docker rm --force "$name-upstream" >/dev/null
-# nginx caches each upstream address for up to 10 seconds.
-for _ in $(seq 60); do
-  request /v1/ready removing >/dev/null
-  docker logs "$name-proxy" 2>&1 | grep -q 'prefixd could not be resolved' && break
-  sleep 0.5
-done
+# Each nginx worker keeps its own copy of an upstream address, for the 10
+# seconds set by the configuration's resolver. Let them all expire: a worker that
+# still has one would wait to connect to the removed container instead. The
+# control's error log entry below proves what happened, not this wait.
+sleep 11
 check unresolved 502
 
 docker logs "$name-proxy" > "$work/access" 2> "$work/error"
