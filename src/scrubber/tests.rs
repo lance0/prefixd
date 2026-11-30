@@ -1018,6 +1018,36 @@ async fn profile_shares_windows_within_the_speaker_cap_and_refuses_retargeting()
     );
 }
 
+/// Without its client, readiness is an error and never "ready". Diversions
+/// saved earlier still refuse a startup with scrubbers disabled.
+#[tokio::test]
+async fn a_missing_readiness_client_fails_closed() {
+    let (mut state, _repo, fake) = fixture(OperationMode::Enforced).await;
+    ready(&state).await;
+    let row = state
+        .scrubber
+        .create(&state, &confirmed(&state, "a", 20).await, "admin")
+        .await
+        .unwrap();
+    assert_eq!(row.status, DiversionStatus::Active);
+    let writes = fake.writes.load(SeqCst);
+
+    let state = Arc::get_mut(&mut state).unwrap();
+    state.scrubber.client = None;
+    let error = state.scrubber.probe(&profile("a")).await.err().unwrap();
+    assert_eq!(
+        error.to_string(),
+        PrefixdError::Internal("scrubber readiness client unavailable".into()).to_string()
+    );
+    let armed = state.scrubber.arm(state, "a", "fixture-v1", "admin").await;
+    assert!(armed.is_err(), "a profile was armed without a probe");
+
+    state.settings.scrubber.enabled = false;
+    let error = ScrubberController::check_startup(state).await.unwrap_err();
+    assert!(error.to_string().contains("drain enforced diversions"));
+    assert_eq!(fake.writes.load(SeqCst), writes, "nothing was written");
+}
+
 #[path = "../../tests/common/tls.rs"]
 mod fixture_tls;
 

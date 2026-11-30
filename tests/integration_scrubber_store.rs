@@ -96,6 +96,62 @@ fn ordinary(pop: &str, prefix: &str) -> Mitigation {
     row
 }
 
+/// With no CA certificates, the real controller can start without disabled
+/// scrubbers' readiness client. It must still refuse while a diversion is saved.
+#[tokio::test]
+async fn saved_diversions_still_refuse_startup_with_scrubbers_disabled() {
+    let context = common::TestContext::new().await;
+    let settings = &context.state.settings;
+    assert!(!settings.scrubber.enabled);
+    let target = SpeakerTarget::from_config(&settings.bgp).unwrap();
+    context
+        .repo
+        .register_speaker_target(&settings.pop, &target, false)
+        .await
+        .unwrap();
+    let saved = diversion(&settings.pop, 41);
+    context
+        .repo
+        .admit_diversion(&saved, &profile(), &settings.quotas)
+        .await
+        .unwrap();
+
+    let directory = tempfile::tempdir().unwrap();
+    for (name, yaml) in [
+        ("prefixd.yaml", serde_saphyr::to_string(settings).unwrap()),
+        (
+            "inventory.yaml",
+            serde_saphyr::to_string(&common::test_inventory()).unwrap(),
+        ),
+        (
+            "playbooks.yaml",
+            serde_saphyr::to_string(&common::test_playbooks()).unwrap(),
+        ),
+        ("empty.pem", String::new()),
+    ] {
+        common::write_yaml(directory.path(), name, &yaml);
+    }
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"));
+    command
+        .arg("--config")
+        .arg(directory.path())
+        .env("DATABASE_URL", &settings.storage.connection_string)
+        .env("SSL_CERT_FILE", directory.path().join("empty.pem"))
+        .env_remove("SSL_CERT_DIR")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), command.output())
+        .await
+        .expect("startup refuses promptly")
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("drain enforced diversions"), "{text}");
+    let kept = context.repo.get_diversion(saved.id).await.unwrap().unwrap();
+    assert_eq!(kept.status, DiversionStatus::Pending);
+}
+
 #[tokio::test]
 async fn postgres_serializes_diversion_conflicts_and_preserves_immutable_snapshots() {
     let context = common::TestContext::new().await;

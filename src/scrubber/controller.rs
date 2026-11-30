@@ -241,7 +241,7 @@ fn lifecycle(row: &Diversion) -> Lifecycle {
 pub struct ScrubberController {
     incarnation: Uuid,
     runtime: Mutex<Runtime>,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
     tokens: HashMap<String, String>,
 }
 
@@ -419,9 +419,17 @@ impl ScrubberController {
             })?;
             client = client.add_root_certificate(certificate);
         }
-        let client = client.build().map_err(|_| {
-            PrefixdError::Config("cannot initialize scrubber readiness client".into())
-        })?;
+        // Building it can fail, for example when no CA certificate loads. Only
+        // enabled scrubbers need it, so otherwise that must not stop startup.
+        let client = match client.build() {
+            Ok(client) => Some(client),
+            Err(_) if !settings.scrubber.enabled => None,
+            Err(_) => {
+                return Err(PrefixdError::Config(
+                    "cannot initialize scrubber readiness client".into(),
+                ));
+            }
+        };
         Ok(Self {
             incarnation: Uuid::new_v4(),
             runtime: Mutex::new(runtime),
@@ -450,8 +458,10 @@ impl ScrubberController {
             .tokens
             .get(&profile.id)
             .ok_or_else(|| PrefixdError::Config("readiness credential unavailable".into()))?;
-        let mut response = self
-            .client
+        let client = self.client.as_ref().ok_or_else(|| {
+            PrefixdError::Internal("scrubber readiness client unavailable".into())
+        })?;
+        let mut response = client
             .get(&profile.readiness_url)
             .bearer_auth(token)
             .send()
