@@ -6,6 +6,7 @@ mod common;
 #[path = "../common/tls.rs"]
 mod tls;
 
+mod access;
 mod accounts;
 mod failures;
 mod fixture;

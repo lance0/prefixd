@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 use crate::config::AuthMode;
 use crate::db::RepositoryTrait;
-use crate::domain::{OidcGrant, Operator, SecretString, Sha256Hash, directory_actor};
+use crate::domain::{
+    ActingSession, OidcGrant, Operator, SecretString, Sha256Hash, directory_actor,
+};
 
 static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
     Argon2::default()
@@ -80,6 +82,8 @@ pub struct SessionUser {
     pub id: SessionId,
     pub operator: Operator,
     pub display_name: Option<String>,
+    /// What a write that creates lasting access checks again.
+    pub session: ActingSession,
     /// When a directory session ends. Monotonic, so clock changes cannot move it.
     pub deadline: Option<Instant>,
 }
@@ -95,10 +99,15 @@ impl std::fmt::Debug for SessionUser {
 }
 
 impl SessionUser {
-    /// `read_at` is a time before the grant was read, so a slow query can only
-    /// bring the deadline forward.
-    pub fn directory(grant: OidcGrant, read_at: Instant) -> Self {
+    /// `config_hash` is the one the grant matched. `read_at` is a time before
+    /// the grant was read, so a slow query can only bring the deadline forward.
+    pub fn directory(grant: OidcGrant, config_hash: Sha256Hash, read_at: Instant) -> Self {
         Self {
+            session: ActingSession::Directory {
+                identity_id: grant.identity_id,
+                grant_id: grant.grant_id,
+                config_hash,
+            },
             id: SessionId::Directory {
                 account: grant.identity_id,
                 grant: grant.grant_id,
@@ -129,6 +138,10 @@ impl From<Operator> for SessionUser {
     fn from(operator: Operator) -> Self {
         Self {
             id: SessionId::Local(operator.operator_id),
+            session: ActingSession::Local {
+                operator_id: operator.operator_id,
+                password_hash: operator.password_hash.clone(),
+            },
             operator,
             display_name: None,
             deadline: None,
@@ -240,7 +253,7 @@ impl AuthnBackend for AuthBackend {
                 self.repo
                     .get_oidc_grant(account, grant, config)
                     .await
-                    .map(|grant| grant.map(|grant| SessionUser::directory(grant, read_at)))
+                    .map(|grant| grant.map(|grant| SessionUser::directory(grant, *config, read_at)))
             }
         };
         // No user refuses the session but keeps it. A different auth hash would

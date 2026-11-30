@@ -15,7 +15,7 @@ use super::AppError;
 use crate::AppState;
 use crate::api::auth::{AuthPrincipal, require_admin_session};
 use crate::auth::token::NewToken;
-use crate::domain::ApiToken;
+use crate::domain::{AccessWriter, ApiToken};
 
 /// The created token. `token` is the only time the plaintext appears.
 #[derive(Serialize, ToSchema)]
@@ -60,11 +60,12 @@ pub async fn create_token(
     principal: AuthPrincipal,
     Json(request): Json<NewToken>,
 ) -> impl IntoResponse {
-    let admin = require_admin_session(&principal).map_err(AppError)?;
+    let (admin, session) = require_admin_session(&principal).map_err(AppError)?;
     let (record, token) = crate::auth::token::create(
         state.repo.as_ref(),
         request,
         &admin.username,
+        &AccessWriter::Session(session),
         chrono::Utc::now(),
     )
     .await
@@ -114,7 +115,7 @@ pub async fn revoke_token(
     principal: AuthPrincipal,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    let admin = require_admin_session(&principal).map_err(AppError)?;
+    let (admin, _) = require_admin_session(&principal).map_err(AppError)?;
     let token = crate::auth::token::revoke(
         state.repo.as_ref(),
         &name,

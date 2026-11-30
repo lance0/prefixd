@@ -1274,7 +1274,13 @@ mod tests {
             .to_string();
         fixture
             .repo
-            .create_operator("preview-viewer", &hash, OperatorRole::Viewer, None)
+            .create_operator(
+                "preview-viewer",
+                &hash,
+                OperatorRole::Viewer,
+                None,
+                &crate::domain::AccessWriter::LocalCli,
+            )
             .await
             .unwrap();
         fixture.seeded_operators.fetch_add(1, SeqCst);

@@ -3995,7 +3995,15 @@ mod tests {
                 .hash_password_with_salt(b"blackhole-password", salt)
                 .unwrap()
                 .to_string();
-            repo.create_operator(name, &hash, role, None).await.unwrap();
+            repo.create_operator(
+                name,
+                &hash,
+                role,
+                None,
+                &crate::domain::AccessWriter::LocalCli,
+            )
+            .await
+            .unwrap();
             let (status, body) = send(
                 app,
                 "/v1/auth/login",

@@ -13,8 +13,9 @@ use crate::correlation::engine::{
     SignalGroupStatus,
 };
 use crate::domain::{
-    ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation, MitigationStatus, NewOidcGrant,
-    NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
+    AccessWriter, ActingSession, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
+    MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash,
+    SsoAccount, WithdrawalRequest,
 };
 use crate::error::{PrefixdError, Result};
 use crate::observability::AuditEntry;
@@ -298,6 +299,34 @@ impl MockRepository {
             .iter()
             .map(|event| event.event_id)
             .collect()
+    }
+}
+
+/// The repository's acting session check, without its locks. This mock holds no
+/// directory accounts, so a directory session has always ended.
+fn check_access_writer(
+    operators: &[Operator],
+    writer: &AccessWriter,
+    required: &OperatorRole,
+) -> Result<()> {
+    let live = match writer {
+        AccessWriter::LocalCli => true,
+        AccessWriter::Session(ActingSession::Directory { .. }) => false,
+        AccessWriter::Session(ActingSession::Local {
+            operator_id,
+            password_hash,
+        }) => operators.iter().any(|op| {
+            op.operator_id == *operator_id
+                && op.password_hash.expose_secret() == password_hash.expose_secret()
+                && op.role.has_permission(required)
+        }),
+    };
+    if live {
+        Ok(())
+    } else {
+        Err(PrefixdError::Unauthorized(
+            "the session has ended; sign in again".into(),
+        ))
     }
 }
 
@@ -1896,7 +1925,13 @@ impl RepositoryTrait for MockRepository {
         password_hash: &str,
         role: OperatorRole,
         created_by: Option<&str>,
+        writer: &AccessWriter,
     ) -> Result<Operator> {
+        let mut operators = self.operators.lock().unwrap();
+        check_access_writer(&operators, writer, &OperatorRole::Admin)?;
+        if operators.iter().any(|op| op.username == username) {
+            return Err(PrefixdError::Conflict("username already exists".into()));
+        }
         let op = Operator {
             operator_id: Uuid::new_v4(),
             username: username.to_string(),
@@ -1906,7 +1941,7 @@ impl RepositoryTrait for MockRepository {
             created_by: created_by.map(String::from),
             last_login_at: None,
         };
-        self.operators.lock().unwrap().push(op.clone());
+        operators.push(op.clone());
         Ok(op)
     }
 
@@ -1918,12 +1953,25 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
-    async fn update_operator_password(&self, id: Uuid, password_hash: &str) -> Result<()> {
+    async fn update_operator_password(
+        &self,
+        id: Uuid,
+        password_hash: &str,
+        session: &ActingSession,
+    ) -> Result<bool> {
         let mut operators = self.operators.lock().unwrap();
-        if let Some(op) = operators.iter_mut().find(|o| o.operator_id == id) {
-            op.password_hash = password_hash.into();
-        }
-        Ok(())
+        let own = matches!(session, ActingSession::Local { operator_id, .. } if *operator_id == id);
+        let required = if own {
+            OperatorRole::Viewer
+        } else {
+            OperatorRole::Admin
+        };
+        let writer = AccessWriter::Session(session.clone());
+        check_access_writer(&operators, &writer, &required)?;
+        let target = operators.iter_mut().find(|o| o.operator_id == id);
+        Ok(target
+            .map(|op| op.password_hash = password_hash.into())
+            .is_some())
     }
 
     async fn delete_operator(&self, id: Uuid) -> Result<bool> {
@@ -2001,7 +2049,13 @@ impl RepositoryTrait for MockRepository {
         token: &ApiToken,
         token_hash: &[u8; 32],
         audit: &AuditEntry,
+        writer: &AccessWriter,
     ) -> Result<()> {
+        check_access_writer(
+            &self.operators.lock().unwrap(),
+            writer,
+            &OperatorRole::Admin,
+        )?;
         let mut tokens = self.api_tokens.lock().unwrap();
         if tokens.iter().any(|(stored, _)| stored.name == token.name) {
             return Err(PrefixdError::Conflict(format!(

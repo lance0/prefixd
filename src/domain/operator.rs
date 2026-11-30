@@ -2,7 +2,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::SecretString;
+use super::{SecretString, Sha256Hash};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Operator {
@@ -14,6 +14,46 @@ pub struct Operator {
     pub created_at: DateTime<Utc>,
     pub created_by: Option<String>,
     pub last_login_at: Option<DateTime<Utc>>,
+}
+
+/// What a session was signed in with when its request loaded it (ADR 035 §12).
+/// A write that creates lasting access checks these again as it commits.
+#[derive(Clone)]
+pub enum ActingSession {
+    Local {
+        operator_id: Uuid,
+        password_hash: SecretString,
+    },
+    Directory {
+        identity_id: Uuid,
+        grant_id: Uuid,
+        config_hash: Sha256Hash,
+    },
+}
+
+/// Only the account.
+impl std::fmt::Debug for ActingSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Local {
+            operator_id: account,
+            ..
+        }
+        | Self::Directory {
+            identity_id: account,
+            ..
+        }) = self;
+        f.debug_tuple("ActingSession")
+            .field(&format_args!("{account}"))
+            .finish()
+    }
+}
+
+/// Who makes a write that creates access outlasting a session.
+#[derive(Clone, Debug)]
+pub enum AccessWriter {
+    Session(ActingSession),
+    /// `prefixdctl` on the local database. No HTTP handler may use it.
+    LocalCli,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

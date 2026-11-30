@@ -20,14 +20,16 @@ use super::handlers::AppError;
 use crate::AppState;
 use crate::auth::AuthSession;
 use crate::config::AuthMode;
-use crate::domain::{ApiToken, Operator, OperatorRole, TOKEN_ACTOR_PREFIX, TokenScope};
+use crate::domain::{
+    ActingSession, ApiToken, Operator, OperatorRole, TOKEN_ACTOR_PREFIX, TokenScope,
+};
 use crate::error::PrefixdError;
 use crate::observability::{ActorType, CreationActor};
 
 /// How an operator-equivalent principal authenticated.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum Credential {
-    Session,
+    Session(ActingSession),
     Token,
     Mtls,
     Anonymous,
@@ -153,7 +155,12 @@ impl AuthPrincipal {
             AuthMode::Credentials => match bearer(headers) {
                 None => session
                     .and_then(|session| session.user.as_ref())
-                    .map(|user| Principal::Operator(user.operator.clone(), Credential::Session)),
+                    .map(|user| {
+                        Principal::Operator(
+                            user.operator.clone(),
+                            Credential::Session(user.session.clone()),
+                        )
+                    }),
                 Some(None) => {
                     return Err(PrefixdError::Unauthorized(
                         "send exactly one Authorization header".into(),
@@ -443,18 +450,22 @@ pub const WEBHOOK_ACTOR_PREFIX: &str = "webhook:";
 /// `none` mode: a stolen admin token that could mint a token, create an Admin
 /// operator or reset a password could sign in and survive its own revocation.
 /// `prefixdctl` on the local database is the other path.
+///
+/// The session ended if its account, grant or password changed since. A write
+/// that creates lasting access passes the returned session to the repository,
+/// which checks it again.
 pub fn require_session(
     principal: &AuthPrincipal,
     required_role: OperatorRole,
-) -> Result<Operator, PrefixdError> {
+) -> Result<(Operator, ActingSession), PrefixdError> {
     match &principal.0 {
         None => Err(PrefixdError::Unauthorized("authentication required".into())),
-        Some(Principal::Operator(operator, Credential::Session))
+        Some(Principal::Operator(operator, Credential::Session(session)))
             if operator.role.has_permission(&required_role) =>
         {
-            Ok(operator.clone())
+            Ok((operator.clone(), session.clone()))
         }
-        Some(Principal::Operator(operator, Credential::Session)) => {
+        Some(Principal::Operator(operator, Credential::Session(_))) => {
             tracing::warn!(
                 username = %operator.username,
                 role = %operator.role,
@@ -472,7 +483,9 @@ pub fn require_session(
 }
 
 /// [`require_session`] with the Admin role: tokens and operator accounts.
-pub fn require_admin_session(principal: &AuthPrincipal) -> Result<Operator, PrefixdError> {
+pub fn require_admin_session(
+    principal: &AuthPrincipal,
+) -> Result<(Operator, ActingSession), PrefixdError> {
     require_session(principal, OperatorRole::Admin)
 }
 
@@ -519,6 +532,32 @@ mod tests {
         assert_eq!(bearer(&headers(&["Basic a", "Basic b"])), None);
     }
 
+    fn session() -> Credential {
+        Credential::Session(ActingSession::Local {
+            operator_id: uuid::Uuid::nil(),
+            password_hash: "seed-acting-hash".into(),
+        })
+    }
+
+    #[test]
+    fn an_acting_session_prints_only_its_account() {
+        let account = uuid::Uuid::new_v4();
+        for session in [
+            ActingSession::Local {
+                operator_id: account,
+                password_hash: "seed-acting-hash".into(),
+            },
+            ActingSession::Directory {
+                identity_id: account,
+                grant_id: uuid::Uuid::new_v4(),
+                config_hash: [7; 32],
+            },
+        ] {
+            let text = format!("{session:?}");
+            assert_eq!(text, format!("ActingSession({account})"));
+        }
+    }
+
     fn operator(role: OperatorRole, credential: Credential) -> AuthPrincipal {
         let mut operator = synthetic("someone");
         operator.role = role;
@@ -555,19 +594,19 @@ mod tests {
             require_ingest(&none),
             Err(PrefixdError::Unauthorized(_))
         ));
-        let viewer = operator(OperatorRole::Viewer, Credential::Session);
+        let viewer = operator(OperatorRole::Viewer, session());
         assert!(matches!(
             require_ingest(&viewer),
             Err(PrefixdError::Forbidden(_))
         ));
-        for credential in [Credential::Session, Credential::Token] {
+        for credential in [session(), Credential::Token] {
             assert!(matches!(
                 require_ingest(&operator(OperatorRole::Operator, credential)),
                 Err(PrefixdError::Forbidden(_))
             ));
         }
         for credential in [
-            Credential::Session,
+            session(),
             Credential::Token,
             Credential::Mtls,
             Credential::Anonymous,
@@ -578,18 +617,18 @@ mod tests {
 
     #[test]
     fn token_management_needs_an_admin_session() {
-        assert!(require_admin_session(&operator(OperatorRole::Admin, Credential::Session)).is_ok());
+        assert!(require_admin_session(&operator(OperatorRole::Admin, session())).is_ok());
         for credential in [Credential::Token, Credential::Mtls, Credential::Anonymous] {
             assert!(
                 matches!(
-                    require_admin_session(&operator(OperatorRole::Admin, credential)),
+                    require_admin_session(&operator(OperatorRole::Admin, credential.clone())),
                     Err(PrefixdError::Forbidden(_))
                 ),
                 "{credential:?}"
             );
         }
         assert!(matches!(
-            require_admin_session(&operator(OperatorRole::Operator, Credential::Session)),
+            require_admin_session(&operator(OperatorRole::Operator, session())),
             Err(PrefixdError::Forbidden(_))
         ));
     }

@@ -184,9 +184,15 @@ async fn login(app: &Router, repo: &MockRepository, username: &str, role: Operat
         .hash_password_with_salt(PASSWORD.as_bytes(), b"source-binding-tests")
         .unwrap()
         .to_string();
-    repo.create_operator(username, &hash, role, None)
-        .await
-        .unwrap();
+    repo.create_operator(
+        username,
+        &hash,
+        role,
+        None,
+        &prefixd::domain::AccessWriter::LocalCli,
+    )
+    .await
+    .unwrap();
     let response = app
         .clone()
         .oneshot(
@@ -1108,6 +1114,7 @@ async fn detector_unban_never_crosses_pops() {
             expires_at: None,
         },
         "admin",
+        &prefixd::domain::AccessWriter::LocalCli,
         chrono::Utc::now(),
     )
     .await

@@ -641,7 +641,13 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
         .to_string();
     context
         .repo
-        .create_operator("postgres-auditor", &hash, OperatorRole::Operator, None)
+        .create_operator(
+            "postgres-auditor",
+            &hash,
+            OperatorRole::Operator,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
         .await
         .unwrap();
     let mut targets = Vec::new();
@@ -7154,7 +7160,13 @@ async fn test_authenticated_timeseries_duration_overflow_matches_postgres_bounds
         .unwrap()
         .to_string();
     ctx.repo
-        .create_operator("timeseries-reader", &hash, OperatorRole::Viewer, None)
+        .create_operator(
+            "timeseries-reader",
+            &hash,
+            OperatorRole::Viewer,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
         .await
         .unwrap();
     let mut settings = ctx.state.settings.clone();
@@ -8114,6 +8126,7 @@ mod api_tokens {
                 Some("pop-a"),
             ),
             "admin",
+            &prefixd::domain::AccessWriter::LocalCli,
             now,
         )
         .await
@@ -8139,6 +8152,7 @@ mod api_tokens {
             repo,
             request("automation", TokenScope::Operator, None, None),
             "other",
+            &prefixd::domain::AccessWriter::LocalCli,
             now,
         )
         .await
@@ -8203,6 +8217,7 @@ mod api_tokens {
             repo,
             request("fnm-pop1", TokenScope::Operator, None, None),
             "admin",
+            &prefixd::domain::AccessWriter::LocalCli,
             now,
         )
         .await
@@ -8287,6 +8302,7 @@ mod api_tokens {
             ctx.repo.as_ref(),
             request("pop-a-only", TokenScope::Operator, None, Some("pop-a")),
             "admin",
+            &prefixd::domain::AccessWriter::LocalCli,
             now,
         )
         .await
@@ -8295,6 +8311,7 @@ mod api_tokens {
             ctx.repo.as_ref(),
             request("any-pop", TokenScope::Operator, None, None),
             "admin",
+            &prefixd::domain::AccessWriter::LocalCli,
             now,
         )
         .await
@@ -8380,6 +8397,7 @@ mod api_tokens {
             ctx.repo.as_ref(),
             request("automation", TokenScope::Operator, None, None),
             "admin",
+            &prefixd::domain::AccessWriter::LocalCli,
             Utc::now(),
         )
         .await
@@ -9079,6 +9097,7 @@ async fn an_extending_source_cannot_unban_the_creators_mitigation_on_postgres() 
             expires_at: None,
         },
         "admin",
+        &prefixd::domain::AccessWriter::LocalCli,
         chrono::Utc::now(),
     )
     .await

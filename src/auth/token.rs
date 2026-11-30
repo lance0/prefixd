@@ -14,7 +14,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::db::RepositoryTrait;
-use crate::domain::{ApiToken, TokenScope, is_valid_token_name, is_valid_token_source};
+use crate::domain::{
+    AccessWriter, ApiToken, TokenScope, is_valid_token_name, is_valid_token_source,
+};
 use crate::error::{PrefixdError, Result};
 use crate::observability::{ActorType, AuditEntry};
 
@@ -106,11 +108,13 @@ fn audit(actor: &str, action: &str, token: &ApiToken) -> AuditEntry {
 
 /// Validate and store a new token with its `api_token.create` audit row, and
 /// return the record with the plaintext. `actor` is the Admin session's
-/// username or `prefixdctl`.
+/// username or `prefixdctl`, and `writer` is that session or the CLI. A session
+/// that has ended stores nothing and is `Unauthorized`.
 pub async fn create(
     repo: &dyn RepositoryTrait,
     request: NewToken,
     actor: &str,
+    writer: &AccessWriter,
     now: DateTime<Utc>,
 ) -> Result<(ApiToken, String)> {
     let invalid = |message: &str| Err(PrefixdError::InvalidRequest(message.into()));
@@ -153,8 +157,13 @@ pub async fn create(
         revoked_at: None,
         revoked_by: None,
     };
-    repo.create_api_token(&token, &hash, &audit(actor, "api_token.create", &token))
-        .await?;
+    repo.create_api_token(
+        &token,
+        &hash,
+        &audit(actor, "api_token.create", &token),
+        writer,
+    )
+    .await?;
     tracing::info!(token = %token.name, scope = %token.scope, created_by = %actor, "API token created");
     Ok((token, plaintext))
 }
@@ -340,9 +349,15 @@ mod tests {
                 "only an ingest",
             ),
         ] {
-            let error = create(&repo, request(name, scope, source), "admin", at(0))
-                .await
-                .unwrap_err();
+            let error = create(
+                &repo,
+                request(name, scope, source),
+                "admin",
+                &AccessWriter::LocalCli,
+                at(0),
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&error, PrefixdError::InvalidRequest(m) if m.contains(message)),
                 "{name}: {error}"
@@ -350,10 +365,18 @@ mod tests {
         }
         let mut bad_pop = request("ops", TokenScope::Operator, None);
         bad_pop.pop = Some("pop 1".into());
-        assert!(create(&repo, bad_pop, "admin", at(0)).await.is_err());
+        assert!(
+            create(&repo, bad_pop, "admin", &AccessWriter::LocalCli, at(0))
+                .await
+                .is_err()
+        );
         let mut past = request("ops", TokenScope::Operator, None);
         past.expires_at = Some(at(0));
-        assert!(create(&repo, past, "admin", at(0)).await.is_err());
+        assert!(
+            create(&repo, past, "admin", &AccessWriter::LocalCli, at(0))
+                .await
+                .is_err()
+        );
         assert!(repo.list_api_tokens(None).await.unwrap().is_empty());
 
         let longest = "a".repeat(58);
@@ -361,6 +384,7 @@ mod tests {
             &repo,
             request(&longest, TokenScope::Ingest, Some("fastnetmon")),
             "admin",
+            &AccessWriter::LocalCli,
             at(0),
         )
         .await
@@ -382,6 +406,7 @@ mod tests {
             &repo,
             request(&longest, TokenScope::Operator, None),
             "admin",
+            &AccessWriter::LocalCli,
             at(2),
         )
         .await
@@ -396,6 +421,7 @@ mod tests {
             &repo,
             request("fnm-pop1", TokenScope::Ingest, Some("fastnetmon")),
             "admin",
+            &AccessWriter::LocalCli,
             at(0),
         )
         .await
@@ -447,7 +473,7 @@ mod tests {
             let mut request = request(name, TokenScope::Operator, None);
             request.pop = pop.map(Into::into);
             request.expires_at = expires.map(at);
-            create(&repo, request, "admin", at(0))
+            create(&repo, request, "admin", &AccessWriter::LocalCli, at(0))
         };
         let (_, any_pop) = mint("any-pop", None, None).await.unwrap();
         let (_, pop_a) = mint("pop-a", Some("pop-a"), None).await.unwrap();
@@ -528,6 +554,7 @@ mod tests {
             &repo,
             request("ops", TokenScope::Operator, None),
             "admin",
+            &AccessWriter::LocalCli,
             at(0),
         )
         .await

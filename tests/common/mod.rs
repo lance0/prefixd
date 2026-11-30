@@ -38,10 +38,16 @@ pub async fn mint_token(
         pop: None,
         expires_at: None,
     };
-    prefixd::auth::token::create(repo, request, "fixture", chrono::Utc::now())
-        .await
-        .expect("mint a fixture token")
-        .1
+    prefixd::auth::token::create(
+        repo,
+        request,
+        "fixture",
+        &prefixd::domain::AccessWriter::LocalCli,
+        chrono::Utc::now(),
+    )
+    .await
+    .expect("mint a fixture token")
+    .1
 }
 
 pub struct TestContext {

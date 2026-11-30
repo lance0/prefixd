@@ -668,6 +668,7 @@ async fn a_session_stored_by_v0_28_0_still_works() {
             "$argon2id$released",
             OperatorRole::Operator,
             None,
+            &prefixd::domain::AccessWriter::LocalCli,
         )
         .await
         .unwrap();
@@ -691,8 +692,9 @@ async fn a_session_stored_by_v0_28_0_still_works() {
     );
     assert_eq!(browser.get(&app, "/v1/audit").await.status, StatusCode::OK);
     // A changed password still ends it.
-    ctx.repo
-        .update_operator_password(operator.operator_id, "$argon2id$changed")
+    sqlx::query("UPDATE operators SET password_hash = '$argon2id$changed' WHERE operator_id = $1")
+        .bind(operator.operator_id)
+        .execute(&ctx.pool)
         .await
         .unwrap();
     assert!(browser.me(&app).await.is_none());

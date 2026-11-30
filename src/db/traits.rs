@@ -6,8 +6,9 @@ use uuid::Uuid;
 
 use crate::correlation::engine::{SignalGroup, SignalGroupEvent, SignalGroupFilter};
 use crate::domain::{
-    ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation, MitigationStatus, NewOidcGrant,
-    NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
+    AccessWriter, ActingSession, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
+    MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash,
+    SsoAccount, WithdrawalRequest,
 };
 use crate::error::Result;
 use crate::observability::AuditEntry;
@@ -411,15 +412,28 @@ pub trait RepositoryTrait: Send + Sync {
     // Operators
     async fn get_operator_by_username(&self, username: &str) -> Result<Option<Operator>>;
     async fn get_operator_by_id(&self, id: Uuid) -> Result<Option<Operator>>;
+    // `create_operator`, `update_operator_password` and `create_api_token`
+    // create access that outlasts a session (ADR 035 §12). Each checks the
+    // acting session again in the write's transaction. If it has ended, the
+    // result is `Unauthorized` and nothing is written.
+    /// A username already in use is a `Conflict`.
     async fn create_operator(
         &self,
         username: &str,
         password_hash: &str,
         role: OperatorRole,
         created_by: Option<&str>,
+        writer: &AccessWriter,
     ) -> Result<Operator>;
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()>;
-    async fn update_operator_password(&self, id: Uuid, password_hash: &str) -> Result<()>;
+    /// An account may change its own password; any other needs an Admin.
+    /// `false` when the operator does not exist.
+    async fn update_operator_password(
+        &self,
+        id: Uuid,
+        password_hash: &str,
+        session: &ActingSession,
+    ) -> Result<bool>;
     /// Delete a local operator and its notification preferences. Deleting the
     /// last local Admin is a `Conflict`, even when two deletes run at once.
     async fn delete_operator(&self, id: Uuid) -> Result<bool>;
@@ -467,6 +481,7 @@ pub trait RepositoryTrait: Send + Sync {
         token: &ApiToken,
         token_hash: &[u8; 32],
         audit: &AuditEntry,
+        writer: &AccessWriter,
     ) -> Result<()>;
     /// The token whose SHA-256 is `token_hash`, revoked and expired ones included.
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>>;

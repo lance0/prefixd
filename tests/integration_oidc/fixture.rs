@@ -704,7 +704,13 @@ impl World {
             .to_string();
         self.ctx
             .repo
-            .create_operator(username, &hash, role, None)
+            .create_operator(
+                username,
+                &hash,
+                role,
+                None,
+                &prefixd::domain::AccessWriter::LocalCli,
+            )
             .await
             .unwrap();
     }

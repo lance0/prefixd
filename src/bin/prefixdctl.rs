@@ -1938,9 +1938,15 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), Stri
                     .transpose()?,
             };
             // Database access already outranks Admin, as for `operators create`.
-            let (token, secret) = prefixd::auth::token::create(&repo, request, "prefixdctl", now)
-                .await
-                .map_err(|e| e.to_string())?;
+            let (token, secret) = prefixd::auth::token::create(
+                &repo,
+                request,
+                "prefixdctl",
+                &prefixd::domain::AccessWriter::LocalCli,
+                now,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             match format {
                 OutputFormat::Json => {
                     let mut value = serde_json::to_value(&token).map_err(|e| e.to_string())?;

@@ -14,7 +14,8 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::db::NotificationPreferences;
-use crate::domain::{SecretString, is_valid_username};
+use crate::domain::{AccessWriter, SecretString, is_valid_username};
+use crate::error::PrefixdError;
 
 const LOGIN_MAX_ATTEMPTS: u32 = 5;
 
@@ -68,6 +69,21 @@ async fn clear_login_attempts(key: &str) {
 }
 
 const MAX_PASSWORD_LEN: usize = 256;
+
+/// The status for a failed write that creates lasting access: `401` when the
+/// session ended first, or `409` for a username already in use.
+fn access_write_failed(write: &'static str, error: PrefixdError) -> StatusCode {
+    match error {
+        PrefixdError::Unauthorized(_) | PrefixdError::Conflict(_) => {
+            tracing::warn!(target: "prefixd::api::handlers", error = %error, write, "write refused");
+            error.status_code()
+        }
+        _ => {
+            tracing::error!(target: "prefixd::api::handlers", error = %error, write, "write failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
 
 // Authentication handlers
 
@@ -303,7 +319,7 @@ pub async fn create_operator(
     use argon2::{Argon2, PasswordHasher};
 
     // Identity management: an Admin session only, never a token.
-    let admin =
+    let (admin, session) =
         crate::api::auth::require_admin_session(&principal).map_err(|error| error.status_code())?;
 
     // Validate role
@@ -321,18 +337,8 @@ pub async fn create_operator(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Check if username exists
-    if state
-        .repo
-        .get_operator_by_username(&req.username)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .is_some()
-    {
-        return Err(StatusCode::CONFLICT);
-    }
-
-    // Hash password
+    // Hash the password before the transaction. The insert finds a username
+    // that is already in use, after checking the session again.
     let password_hash = Argon2::default()
         .hash_password(req.password.expose_secret().as_bytes())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -340,12 +346,15 @@ pub async fn create_operator(
 
     let operator = state
         .repo
-        .create_operator(&req.username, &password_hash, role, Some(&admin.username))
+        .create_operator(
+            &req.username,
+            &password_hash,
+            role,
+            Some(&admin.username),
+            &AccessWriter::Session(session),
+        )
         .await
-        .map_err(|e| {
-            tracing::error!(target: "prefixd::api::handlers", error = %e, "create_operator failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        .map_err(|e| access_write_failed("create_operator", e))?;
 
     tracing::info!(target: "prefixd::api::handlers",
         username = %operator.username,
@@ -389,7 +398,7 @@ pub async fn delete_operator(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, StatusCode> {
     // Identity management: an Admin session only, never a token.
-    let admin =
+    let (admin, _) =
         crate::api::auth::require_admin_session(&principal).map_err(|error| error.status_code())?;
 
     // Prevent self-deletion
@@ -439,7 +448,7 @@ pub async fn change_password(
 
     // Allow self or admin to change password, from a session only: no token,
     // mTLS client or `none` mode sets or resets a password.
-    let caller = crate::api::auth::require_session(&principal, OperatorRole::Viewer)
+    let (caller, session) = crate::api::auth::require_session(&principal, OperatorRole::Viewer)
         .map_err(|error| error.status_code())?;
 
     let is_self = caller.operator_id == id;
@@ -456,21 +465,14 @@ pub async fn change_password(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    // Check operator exists
-    let target = state
-        .repo
-        .get_operator_by_id(id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(if is_self {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::NOT_FOUND
-        })?;
-
-    // Verify current password (required for self-change, skipped for admin reset of other users)
+    // Verify current password (required for self-change, skipped for admin reset of other users).
+    // Use the hash this session signed in with. The write checks that it has not changed.
     if is_self {
-        let parsed_hash = match PasswordHash::new(target.password_hash.expose_secret()) {
+        let crate::domain::ActingSession::Local { password_hash, .. } = &session else {
+            // A directory account has no password here.
+            return Err(StatusCode::BAD_REQUEST);
+        };
+        let parsed_hash = match PasswordHash::new(password_hash.expose_secret()) {
             Ok(h) => h,
             Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
         };
@@ -491,18 +493,17 @@ pub async fn change_password(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .to_string();
 
-    state
+    let changed = state
         .repo
-        .update_operator_password(id, &password_hash)
+        .update_operator_password(id, &password_hash, &session)
         .await
-        .map_err(|e| {
-            tracing::error!(target: "prefixd::api::handlers", error = %e, "change_password failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
+        .map_err(|e| access_write_failed("change_password", e))?;
+    if !changed {
+        return Err(StatusCode::NOT_FOUND);
+    }
 
     tracing::info!(target: "prefixd::api::handlers",
         operator_id = %id,
-        username = %target.username,
         changed_by = %caller.username,
         "password changed"
     );
@@ -530,7 +531,7 @@ pub async fn get_notification_preferences(
 ) -> Result<Json<NotificationPreferences>, StatusCode> {
     // Preferences belong to an operator account, so only a signed-in session
     // has them: a token, mTLS client or `none` mode gets 403.
-    let operator =
+    let (operator, _) =
         crate::api::auth::require_session(&principal, crate::domain::OperatorRole::Viewer)
             .map_err(|error| error.status_code())?;
 
@@ -563,7 +564,7 @@ pub async fn update_notification_preferences(
 ) -> Result<StatusCode, StatusCode> {
     // Preferences belong to an operator account, so only a signed-in session
     // has them: a token, mTLS client or `none` mode gets 403.
-    let operator =
+    let (operator, _) =
         crate::api::auth::require_session(&principal, crate::domain::OperatorRole::Viewer)
             .map_err(|error| error.status_code())?;
 

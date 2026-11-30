@@ -849,7 +849,7 @@ async fn finish(
         .await
         .map_err(|error| Failure::database("grant", &error))?
         .ok_or_else(|| Failure::new(Code::LoginExpired, "grant", "account_deleted"))?;
-    let user = SessionUser::directory(grant, read_at);
+    let user = SessionUser::directory(grant, config.config_hash(), read_at);
     establish_session(&mut auth, &user)
         .await
         .map_err(|_| Failure::new(Code::InternalError, "session", "session_store"))?;

@@ -11,7 +11,7 @@ use sqlx::PgPool;
 
 use crate::common::TestContext;
 
-const CONFIG: [u8; 32] = [7; 32];
+pub const CONFIG: [u8; 32] = [7; 32];
 
 /// Take the number a sign-in gets when it starts.
 async fn start(pool: &PgPool) -> i64 {
@@ -22,7 +22,7 @@ async fn start(pool: &PgPool) -> i64 {
 }
 
 /// Finish a sign-in that started after every deletion.
-async fn sign_in(repo: &dyn RepositoryTrait) -> OidcGrant {
+pub async fn sign_in(repo: &dyn RepositoryTrait) -> OidcGrant {
     finish(repo, i64::MAX).await.unwrap()
 }
 
@@ -49,7 +49,7 @@ async fn cutoff(pool: &PgPool) -> i64 {
 }
 
 /// Wait until exactly `count` sessions are blocked on a lock.
-async fn blocked(pool: &PgPool, count: i64) {
+pub async fn blocked(pool: &PgPool, count: i64) {
     let wait = async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
@@ -69,9 +69,13 @@ async fn blocked(pool: &PgPool, count: i64) {
         .unwrap_or_else(|_| panic!("never saw {count} blocked sessions"));
 }
 
-/// Make each `event` on `oidc_grants` wait for a lock this test holds, and
+/// Make each `event` on `table` wait for a lock this test holds, and
 /// return the transaction that holds it.
-async fn pause(pool: &PgPool, event: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+pub async fn pause(
+    pool: &PgPool,
+    event: &str,
+    table: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
     sqlx::raw_sql(&format!(
         "CREATE FUNCTION pause() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -79,7 +83,7 @@ async fn pause(pool: &PgPool, event: &str) -> sqlx::Transaction<'static, sqlx::P
              IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
              RETURN NEW;
          END $$;
-         CREATE TRIGGER pause BEFORE {event} ON oidc_grants
+         CREATE TRIGGER pause BEFORE {event} ON {table}
              FOR EACH ROW EXECUTE FUNCTION pause();"
     ))
     .execute(pool)
@@ -108,7 +112,7 @@ async fn accounts(pool: &PgPool) -> (i64, i64, i64) {
 async fn deletion_waits_for_a_sign_in_and_removes_its_grant() {
     let ctx = TestContext::new().await;
     let account = sign_in(ctx.repo.as_ref()).await.identity_id;
-    let gate = pause(&ctx.pool, "INSERT").await;
+    let gate = pause(&ctx.pool, "INSERT", "oidc_grants").await;
     // The sign-in holds the account's lock and has not stored its grant.
     let repo = ctx.repo.clone();
     let signing_in = tokio::spawn(async move { sign_in(repo.as_ref()).await });
@@ -134,7 +138,7 @@ async fn sign_ins_that_wait_for_a_deletion_are_ordered_by_their_start() {
     let ctx = TestContext::new().await;
     let old = sign_in(ctx.repo.as_ref()).await;
     let before = start(&ctx.pool).await;
-    let gate = pause(&ctx.pool, "DELETE").await;
+    let gate = pause(&ctx.pool, "DELETE", "oidc_grants").await;
     // The deletion holds the account's lock, has taken its number and has not
     // removed the grant.
     let repo = ctx.repo.clone();
@@ -174,7 +178,7 @@ async fn sign_ins_that_wait_for_a_deletion_are_ordered_by_their_start() {
 async fn a_sign_in_that_starts_after_the_deletions_number_counts_as_later() {
     let ctx = TestContext::new().await;
     let old = sign_in(ctx.repo.as_ref()).await;
-    let gate = pause(&ctx.pool, "DELETE").await;
+    let gate = pause(&ctx.pool, "DELETE", "oidc_grants").await;
     let repo = ctx.repo.clone();
     let deleting = tokio::spawn(async move { repo.delete_sso_account(old.identity_id).await });
     blocked(&ctx.pool, 1).await;
@@ -263,7 +267,7 @@ async fn nothing_lowers_the_cutoff() {
 #[tokio::test]
 async fn two_first_sign_ins_share_one_account() {
     let ctx = TestContext::new().await;
-    let gate = pause(&ctx.pool, "INSERT").await;
+    let gate = pause(&ctx.pool, "INSERT", "oidc_grants").await;
     let mut tasks = Vec::new();
     for waiting in 1..=2 {
         let repo = ctx.repo.clone();
@@ -327,7 +331,13 @@ async fn simultaneous_deletes_leave_one_local_admin() {
     for name in ["first", "second"] {
         let operator = ctx
             .repo
-            .create_operator(name, "hash", OperatorRole::Admin, None)
+            .create_operator(
+                name,
+                "hash",
+                OperatorRole::Admin,
+                None,
+                &prefixd::domain::AccessWriter::LocalCli,
+            )
             .await
             .unwrap();
         ids.push(operator.operator_id);
@@ -360,7 +370,13 @@ async fn simultaneous_deletes_leave_one_local_admin() {
     // Alone, the last local Admin is refused and a non-Admin is not.
     let viewer = ctx
         .repo
-        .create_operator("viewer", "hash", OperatorRole::Viewer, None)
+        .create_operator(
+            "viewer",
+            "hash",
+            OperatorRole::Viewer,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
         .await
         .unwrap();
     let last = ctx.repo.delete_operator(remaining[0].operator_id).await;

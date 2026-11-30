@@ -70,7 +70,7 @@ pub(crate) async fn delete_sso_account(
     principal: AuthPrincipal,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    let admin = require_admin_session(&principal).map_err(AppError)?;
+    let (admin, _) = require_admin_session(&principal).map_err(AppError)?;
     if admin.operator_id == id {
         return Err(AppError(PrefixdError::InvalidRequest(
             "you cannot delete your own account".into(),

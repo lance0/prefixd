@@ -100,9 +100,15 @@ async fn login(app: &Router, repo: &MockRepository, username: &str, role: Operat
         .hash_password_with_salt(PASSWORD.as_bytes(), b"api-token-tests")
         .unwrap()
         .to_string();
-    repo.create_operator(username, &hash, role, None)
-        .await
-        .unwrap();
+    repo.create_operator(
+        username,
+        &hash,
+        role,
+        None,
+        &prefixd::domain::AccessWriter::LocalCli,
+    )
+    .await
+    .unwrap();
     let response = app
         .clone()
         .oneshot(
@@ -981,6 +987,7 @@ async fn pop_bound_tokens_work_only_on_their_pop() {
                 expires_at: None,
             },
             "admin",
+            &prefixd::domain::AccessWriter::LocalCli,
             chrono::Utc::now(),
         )
         .await
@@ -1170,7 +1177,12 @@ async fn seeded_token_secrets_never_leave_the_create_response() {
     );
     fixture
         .repo
-        .create_api_token(&record, &hash, &audit)
+        .create_api_token(
+            &record,
+            &hash,
+            &audit,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
         .await
         .unwrap();
     secrets.push(expired.clone());
@@ -1267,7 +1279,13 @@ async fn identity_routes_need_a_session() {
         let fixture = fixture(mode);
         let target = fixture
             .repo
-            .create_operator("target", "x", OperatorRole::Operator, None)
+            .create_operator(
+                "target",
+                "x",
+                OperatorRole::Operator,
+                None,
+                &prefixd::domain::AccessWriter::LocalCli,
+            )
             .await
             .unwrap()
             .operator_id
@@ -1317,7 +1335,13 @@ async fn identity_routes_need_a_session() {
     let cookie = login(&fixture.app, &fixture.repo, "admin", OperatorRole::Admin).await;
     let target = fixture
         .repo
-        .create_operator("target", "x", OperatorRole::Operator, None)
+        .create_operator(
+            "target",
+            "x",
+            OperatorRole::Operator,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
         .await
         .unwrap()
         .operator_id
