@@ -214,6 +214,40 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     assert_ne!(bob["username"], actor);
 });
 
+issuer_test!(
+    a_standby_accepts_sign_ins_but_refuses_account_deletion,
+    |env| {
+        let w = World::new(&env).await;
+        let fence = std::sync::Arc::new(prefixd::fence::ControllerFence::new(false));
+        let state = w.state(w.config()).with_fence(fence).unwrap();
+        let app = router(&w.ctx, state).await;
+        w.local("local", OperatorRole::Admin).await;
+
+        let (mut sso, mut local) = (Browser::default(), Browser::default());
+        let me = sso.sign_in(&app, &w.issuer).await;
+        assert_eq!(local.password(&app, "local").await.status, StatusCode::OK);
+        assert_eq!(
+            local.get(&app, "/v1/sso-accounts").await.status,
+            StatusCode::OK
+        );
+        let uri = format!("/v1/sso-accounts/{}", me["operator_id"].as_str().unwrap());
+        let refused = local.call(&app, "DELETE", &uri, Value::Null).await;
+        assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(sso.me(&app).await.is_some());
+        // Signing out is not an API write either.
+        let mut other = Browser::default();
+        other.sign_in(&app, &w.issuer).await;
+        assert_eq!(other.logout(&app).await.status, StatusCode::OK);
+        assert!(other.me(&app).await.is_none());
+
+        // The same request works on an active controller with the same database.
+        let active = w.app().await;
+        let deleted = local.call(&active, "DELETE", &uri, Value::Null).await;
+        assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+        assert!(sso.me(&app).await.is_none());
+    }
+);
+
 #[tokio::test]
 async fn every_mode_without_oidc_refuses_the_sign_in_and_account_routes() {
     let ctx = TestContext::new().await;

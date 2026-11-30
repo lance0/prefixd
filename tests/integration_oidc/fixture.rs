@@ -33,6 +33,7 @@ use crate::common::{self, TestContext};
 
 const CHILD: &str = "PREFIXD_OIDC_TEST_CHILD";
 const DIRECTORY: &str = "PREFIXD_OIDC_TEST_DIR";
+const DATABASE: &str = "PREFIXD_OIDC_TEST_DATABASE";
 pub const SECRET_ENV: &str = "PREFIXD_OIDC_TEST_SECRET";
 pub const SECRET: &str = "seed-client-secret-7b1f";
 pub const CLIENT: &str = "prefixd-test";
@@ -96,50 +97,40 @@ impl Logs {
 /// What a child process starts with.
 pub struct Env {
     pub directory: PathBuf,
+    /// The parent owns this database's container.
+    pub database: String,
     pub logs: Logs,
+}
+
+/// This process's environment, if it is the child for `test`.
+pub fn child(test: &str) -> Option<Env> {
+    if !std::env::var(CHILD).is_ok_and(|child| child == test) {
+        return None;
+    }
+    let logs = Logs::default();
+    let writer = logs.clone();
+    tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .init();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    Some(Env {
+        directory: std::env::var_os(DIRECTORY).unwrap().into(),
+        database: std::env::var(DATABASE).unwrap(),
+        logs,
+    })
 }
 
 /// In the child, return its environment. In the parent, run the child, check
 /// that exactly this test ran and passed, and return `None`.
 pub async fn enter(path: &str, trust: bool) -> Option<Env> {
     let test = path.split_once("::").unwrap().1;
-    if std::env::var(CHILD).is_ok_and(|child| child == test) {
-        let logs = Logs::default();
-        let writer = logs.clone();
-        tracing_subscriber::fmt()
-            .json()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .init();
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        return Some(Env {
-            directory: std::env::var_os(DIRECTORY).unwrap().into(),
-            logs,
-        });
+    if let Some(env) = child(test) {
+        return Some(env);
     }
-    let directory = tempfile::tempdir().unwrap();
-    let (ca, certificate, key) = crate::tls::loopback_certificates();
-    let (other_ca, ..) = crate::tls::loopback_certificates();
-    let trusted = if trust { ca } else { other_ca };
-    for (name, value) in [("ca", trusted), ("cert", certificate), ("key", key)] {
-        std::fs::write(directory.path().join(format!("{name}.pem")), value).unwrap();
-    }
-    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
-    command
-        .args([test, "--exact", "--nocapture", "--test-threads=1"])
-        .env(CHILD, test)
-        .env(DIRECTORY, directory.path())
-        .env(SECRET_ENV, SECRET)
-        .env("SSL_CERT_FILE", directory.path().join("ca.pem"))
-        .env_remove("SSL_CERT_DIR")
-        .kill_on_drop(true);
-    for proxy in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
-        command.env_remove(proxy);
-    }
-    let output = tokio::time::timeout(Duration::from_secs(240), command.output())
-        .await
-        .expect("the child test timed out")
-        .unwrap();
+    let limit = tokio::time::sleep(Duration::from_secs(240));
+    let output = run_child(test, trust, None, limit).await;
     // Prefixed, so the child's own summary is never read as this run's.
     let text = [&output.stdout, &output.stderr]
         .into_iter()
@@ -156,6 +147,49 @@ pub async fn enter(path: &str, trust: bool) -> Option<Env> {
         output.status
     );
     None
+}
+
+/// Run `test` in a child process, and kill it if `limit` ends first. `started`
+/// receives the database container's ID and URL.
+///
+/// This process owns that container. A killed child runs no cleanup, so a
+/// container it owned would be left running.
+pub async fn run_child(
+    test: &str,
+    trust: bool,
+    started: Option<tokio::sync::oneshot::Sender<(String, String)>>,
+    limit: impl Future<Output = ()>,
+) -> std::process::Output {
+    let (container, database) = common::start_postgres().await;
+    if let Some(started) = started {
+        started
+            .send((container.id().to_owned(), database.clone()))
+            .unwrap();
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let (ca, certificate, key) = crate::tls::loopback_certificates();
+    let (other_ca, ..) = crate::tls::loopback_certificates();
+    let trusted = if trust { ca } else { other_ca };
+    for (name, value) in [("ca", trusted), ("cert", certificate), ("key", key)] {
+        std::fs::write(directory.path().join(format!("{name}.pem")), value).unwrap();
+    }
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD, test)
+        .env(DIRECTORY, directory.path())
+        .env(DATABASE, &database)
+        .env(SECRET_ENV, SECRET)
+        .env("SSL_CERT_FILE", directory.path().join("ca.pem"))
+        .env_remove("SSL_CERT_DIR")
+        .kill_on_drop(true);
+    for proxy in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        command.env_remove(proxy);
+    }
+    tokio::select! {
+        output = command.output() => output.unwrap(),
+        () = limit => panic!("the child test timed out"),
+    }
 }
 
 /// How the fixture signs an ID token.
@@ -575,7 +609,7 @@ pub struct World {
 impl World {
     pub async fn new(env: &Env) -> Self {
         Self {
-            ctx: TestContext::new().await,
+            ctx: TestContext::connect(env.database.clone()).await,
             issuer: Issuer::start(env).await,
             logs: env.logs.clone(),
         }

@@ -48,28 +48,41 @@ pub struct TestContext {
     pub state: Arc<AppState>,
     pub repo: Arc<dyn RepositoryTrait>,
     pub pool: PgPool,
-    _container: ContainerAsync<Postgres>,
+    /// `None` when something else owns the database.
+    _container: Option<ContainerAsync<Postgres>>,
+}
+
+/// Start PostgreSQL and return its container and URL. Dropping the container
+/// removes it, so whoever holds it must outlive everything that uses it.
+pub async fn start_postgres() -> (ContainerAsync<Postgres>, String) {
+    let container = Postgres::default()
+        .with_tag("16-alpine")
+        .with_host_config_modifier(|config| {
+            config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
+        })
+        .start()
+        .await
+        .expect("Failed to start Postgres container");
+    let host = container.get_host().await.expect("Failed to get host");
+    let port = container
+        .get_host_port_ipv4(5432)
+        .await
+        .expect("Failed to get port");
+    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    (container, url)
 }
 
 impl TestContext {
     pub async fn new() -> Self {
-        let container = Postgres::default()
-            .with_tag("16-alpine")
-            .with_host_config_modifier(|config| {
-                config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
-            })
-            .start()
-            .await
-            .expect("Failed to start Postgres container");
+        let (container, connection_string) = start_postgres().await;
+        Self {
+            _container: Some(container),
+            ..Self::connect(connection_string).await
+        }
+    }
 
-        let host = container.get_host().await.expect("Failed to get host");
-        let port = container
-            .get_host_port_ipv4(5432)
-            .await
-            .expect("Failed to get port");
-
-        let connection_string = format!("postgres://postgres:postgres@{}:{}/postgres", host, port);
-
+    /// Use a database whose container something else owns.
+    pub async fn connect(connection_string: String) -> Self {
         let pool = init_postgres_pool(&connection_string)
             .await
             .expect("Failed to init pool");
@@ -94,7 +107,7 @@ impl TestContext {
             state,
             repo,
             pool,
-            _container: container,
+            _container: None,
         }
     }
 
@@ -111,22 +124,7 @@ impl TestContext {
 
     /// Create a test context with a custom config directory for hot-reload testing
     pub async fn with_config_dir(config_dir: &Path) -> Self {
-        let container = Postgres::default()
-            .with_tag("16-alpine")
-            .with_host_config_modifier(|config| {
-                config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
-            })
-            .start()
-            .await
-            .expect("Failed to start Postgres container");
-
-        let host = container.get_host().await.expect("Failed to get host");
-        let port = container
-            .get_host_port_ipv4(5432)
-            .await
-            .expect("Failed to get port");
-
-        let connection_string = format!("postgres://postgres:postgres@{}:{}/postgres", host, port);
+        let (container, connection_string) = start_postgres().await;
 
         let pool = init_postgres_pool(&connection_string)
             .await
@@ -167,7 +165,7 @@ impl TestContext {
             state,
             repo,
             pool,
-            _container: container,
+            _container: Some(container),
         }
     }
 }

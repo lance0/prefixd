@@ -9,7 +9,7 @@ use prefixd::error::PrefixdError;
 use serde_json::json;
 use sqlx::PgPool;
 use std::sync::Arc;
-use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
+use testcontainers::ContainerAsync;
 use testcontainers_modules::postgres::Postgres;
 
 use crate::common;
@@ -21,17 +21,7 @@ const RELEASED: usize = 26;
 /// An empty database with the released migrations applied by their own SQL, so
 /// nothing later can be in it.
 async fn released() -> (ContainerAsync<Postgres>, String, PgPool) {
-    let container = Postgres::default()
-        .with_tag("16-alpine")
-        .with_host_config_modifier(|config| {
-            config.cpuset_cpus = std::env::var("PREFIXD_TEST_CPUSET").ok();
-        })
-        .start()
-        .await
-        .unwrap();
-    let host = container.get_host().await.unwrap();
-    let port = container.get_host_port_ipv4(5432).await.unwrap();
-    let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
+    let (container, url) = common::start_postgres().await;
     let pool = PgPool::connect(&url).await.unwrap();
     let history = &MIGRATIONS[..RELEASED];
     assert_eq!(history.last().unwrap().0 as usize, RELEASED);

@@ -9,6 +9,7 @@ mod tls;
 mod accounts;
 mod failures;
 mod fixture;
+mod harness;
 mod races;
 mod sessions;
 mod tokens;
