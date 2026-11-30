@@ -996,6 +996,16 @@ To reach an OIDC issuer that uses a private CA:
    chmod 644 configs/ca-bundle.pem
    ```
 
+   **Check the bundle before you use it:**
+
+   ```bash
+   openssl storeutl -noout -certs configs/ca-bundle.pem
+   ```
+
+   `Total found` must be one more than for the host's bundle, or more if your file
+   has several certificates. **Read the count.** The command succeeds even when it
+   finds none.
+
 2. Mount it in the controller service you use, in a Compose override file:
 
    ```yaml
@@ -1007,18 +1017,52 @@ To reach an OIDC issuer that uses a private CA:
          - ./configs/ca-bundle.pem:/etc/ssl/prefixd-ca-bundle.pem:ro
    ```
 
-3. Recreate the controller:
+3. Check the configuration with the controller's own environment and mounts:
 
    ```bash
-   docker compose --profile rustbgpd up -d --force-recreate prefixd-rustbgpd
+   docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check --config /etc/prefixd
    ```
 
-   For GoBGP, use the `gobgp` profile and `prefixd-gobgp`.
+   If you use a separate override file, include it here and in the next step with
+   the same `-f` options. A check run on the host, or without `SSL_CERT_FILE`, may
+   use a different CA store and miss the problem.
+
+4. Recreate only the controller. Its leased rules are withdrawn if it is stopped for
+   longer than the remaining lease, and unleased rules can outlive their TTL. Read
+   [controller restart](upgrading.md#controller-restart) first.
+
+   ```bash
+   docker compose --profile rustbgpd up -d --no-deps --no-build --force-recreate prefixd-rustbgpd
+   ```
+
+   For GoBGP, use the `gobgp` profile and `prefixd-gobgp` in both commands. These
+   options keep the speaker and the other services running, and use the image you
+   already have.
 
 **Include the public CAs.** `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system
 store instead of adding to it. They also affect the controller's other connections
 that use that store, such as alert webhooks and some rustbgpd TLS connections.
 Rebuild the bundle when you update the host's CA certificates.
+
+#### What stops without CA certificates
+
+If the file is empty, unreadable or in the wrong place, the controller may load no
+CA certificates. Mitigation and local sign-in still work, **unless scrubbers are
+enabled or rustbgpd uses `https://`**. In either case, startup and `--check` refuse
+to run. The controller reads CA certificates only at startup, so fix the file and
+restart.
+
+| Feature | With no CA certificates |
+| --- | --- |
+| Directory sign-in | Fails with `internal_error`. The log has `http_client` |
+| Alerts | Every delivery fails and is not retried. If any are configured, the log says `alerts cannot be sent` |
+| Enabled scrubbers | **The controller does not start,** even in dry-run mode: `cannot initialize scrubber readiness client` |
+| rustbgpd over `https://` | **The controller does not start:** `invalid rustbgpd TLS configuration`. Setting `ca_cert_path` alone is not enough, because the system CAs load first |
+
+**Before every restart, check the bundle and run `--check` with the same
+environment and mounts as the controller,** as shown above. On bare metal, use the
+service's environment and user. `--check` finds only the last two problems. It does
+not test the directory sign-in or alert clients, so check the bundle too.
 
 ### mTLS (Mutual TLS)
 

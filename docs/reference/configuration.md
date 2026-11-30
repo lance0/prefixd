@@ -113,7 +113,7 @@ http:
 | `issuer` | required | HTTPS URL of at most 1024 bytes that matches the issuer's `iss` exactly |
 | `client_id` | required | Not empty |
 | `client_secret_env` | required | Name of the environment variable that holds the client secret: letters, digits and underscores |
-| `redirect_uri` | required | The HTTPS callback URL registered with the issuer |
+| `redirect_uri` | required | The HTTPS callback URL registered with the issuer. Its path must end exactly in `/v1/auth/oidc/callback`, with no trailing slash; a prefix before it is allowed |
 | `extra_scopes` | `[]` | Requested along with `openid` and `profile` |
 | `role_claim` | required | Top-level ID token claim that holds an array of strings |
 | `role_mappings` | required | Exact, case-sensitive claim value to `viewer`, `operator` or `admin`; the highest match wins |

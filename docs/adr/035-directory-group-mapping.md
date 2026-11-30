@@ -194,8 +194,8 @@ actor cannot collide.
 if `preferred_username` is missing or unusable. The username comes first because
 the display name mainly helps an Admin match an actor to a person, and full
 names are often shared. A usable value is not empty after cleaning. Cleaning
-removes control characters, Unicode line and paragraph separators and
-bidirectional controls, then trims the value and cuts it to 128 characters. If
+removes control characters, Unicode line and paragraph separators,
+bidirectional controls, U+200B, U+2060 and U+FEFF, then trims the value and cuts it to 128 characters. If
 both claims are missing, null or empty after cleaning, the name is null and
 sign-in still succeeds. If either claim is present but is neither a string nor
 null, the ID token is invalid and sign-in fails as `invalid_response`. Each
@@ -418,12 +418,34 @@ existing `auth` rate limit.
 deadline. The controller builds the client while creating its state, and only
 if OIDC is configured. Building it can fail, for example if no CA certificate
 loads. The controller then logs an error at stage `configuration` with reason
-`http_client` and keeps running, so mitigation and local sign-in still work.
-Directory sign-in returns `internal_error` until the controller restarts. The
-client loads the trust store only once, so a CA change also needs a restart. It
-keeps no idle connections between steps. Otherwise, a connection the issuer had
-already closed could fail the token request. That request is never retried,
-because the code works only once.
+`http_client` and keeps running. Directory sign-in returns `internal_error` until
+the controller restarts. The client loads the trust store only once, so a CA
+change also needs a restart. Its connection pool is turned off, so each request
+uses a new connection. Otherwise, a connection the issuer had already closed
+could fail the token request. That request is never retried, because the code
+works only once.
+
+**No CA certificates.** A mistake in `SSL_CERT_FILE` can leave the controller with
+no CA certificates. Mitigation and local sign-in still work, **unless scrubbers
+are enabled or rustbgpd uses `https://`**. In either case, startup and
+`prefixd --check` refuse to run:
+
+- **Alerts:** each delivery fails with a fixed error and is not retried. If any
+  destinations are configured, startup logs an error.
+- **Disabled scrubbers:** startup does not need their readiness client. Without
+  it, a readiness check returns an error and never "ready". Profile, credential
+  and readiness CA file checks do not change, and saved diversions still refuse
+  startup.
+- **Enabled scrubbers:** startup is refused, in dry-run mode too. Diversion needs
+  a working readiness check.
+- **rustbgpd over HTTPS:** startup is refused, because the controller could not
+  verify its speaker. `ca_cert_path` alone is not enough: the system CAs load
+  first, and the TLS setup fails if there are none. Unix sockets and loopback
+  HTTP do not use TLS.
+
+`prefixd --check` does not build the directory sign-in or alert clients, so it
+cannot find their failures. Run it with the controller's own environment and
+mounts. Otherwise, it may use a different CA store.
 
 **Concurrent requests.** At most 16 sign-in starts and 16 callbacks can contact
 the issuer at once. Each kind has its own slots, so starts cannot block
@@ -439,6 +461,12 @@ immediately as `rate_limited`, at stage `provider` with reason `issuer_busy`.
   request, before any grant is stored. An error, a timeout or a dropped request
   also releases it. If the server does not notice a disconnect, the 10-second
   deadline still applies.
+
+In [one test](#evidence-and-limits), a stalled issuer used up the controller's
+file descriptors without this limit. With it, a detector event and a new
+database connection still worked. The limit covers only issuer requests. Client
+connections also use descriptors and are not limited here, so they can still use
+them up.
 
 **Adding a private CA.**
 
@@ -499,7 +527,7 @@ Each failure the controller handles logs a fixed `stage` and `reason`:
   `discovery`, `token_exchange`, `id_token`, `role`, `grant`, `session` and
   `request`.
 - **Reasons** come from fixed sets, such as `timeout`, `connect`,
-  `untrusted_certificate`, `http_status`, `response_too_large`,
+  `untrusted_certificate`, `http_status`, `unexpected_content_type`, `response_too_large`,
   `no_supported_signing_algorithm`, `bad_signature` and `database`. A numeric
   HTTP status or SQLSTATE may be added. OAuth error codes are logged only if
   they are standard, and otherwise as `other`.
@@ -912,6 +940,17 @@ behavior behind sections 8, 12 and 13. They do not test the implementation:
   body; oversized chunked bodies; HTTP/1 first polls with and without
   `Expect: 100-continue`; and, with the arrival timer, an HTTP/1 connection
   closing after a timeout. HTTP/2 and WebSockets were not tested.
+
+On the same day, one run on one test host sent 600 sign-in starts to a controller
+whose issuer had stalled. It used the default rate limit and a limit of 1,024
+descriptors for the controller's process. Before the issuer limit was added, the
+controller ran out of descriptors. A detector event got no reply in 3 seconds and
+a new database connection failed. Both worked again once the clients
+disconnected. After the limit was added, the same run opened 16 connections to
+the issuer. The most descriptors seen open was 636, of which 600 were incoming
+connections that this design does not limit. The event and the new connection
+both worked. The run could not separate refusals by the issuer limit from
+refusals by the HTTP rate limiter. This is not a capacity test.
 
 Failover, replication, restores and `pg_dump` were not tested. The claims about
 physical recovery rely on the order of PostgreSQL's write-ahead log.

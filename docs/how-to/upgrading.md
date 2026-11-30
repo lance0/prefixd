@@ -32,15 +32,33 @@ upgrade is not safe. An older controller cannot read directory sessions, and its
 account deletion does not protect the last local Admin or remove the account's
 notification preferences.
 
-1. Back up the database.
-2. Stop every controller that shares it.
-3. Upgrade all of them, then start them.
-4. To use SSO, follow the [setup guide](oidc.md) after every controller is
-   upgraded.
+1. Prepare the new release on every host, including any image pull, while the old
+   controllers are still running.
+2. Pause detectors and other inputs.
+3. Stop every controller that shares the database, **including standbys**. Keep
+   PostgreSQL and the speaker running, and do not use `docker compose down`.
+4. Take the final backup now. If it fails, start the old controllers again, check
+   that their leases are renewing, and stop the upgrade.
+5. Install the new release on every host, then start the controllers.
+6. Resume the inputs. To use SSO, follow the [setup guide](oidc.md) after every
+   controller is upgraded.
+
+**Plan for the lease.** Count the whole stop against the remaining lease, from the
+first controller's shutdown until each new controller first extends its lease. That
+includes the backup, install, migration and startup. If it takes longer than the
+remaining lease, rustbgpd withdraws the leased rules until a controller adds them
+again. Unleased rules, including every GoBGP rule, can outlive their TTL during the
+stop. [Controller restart](#controller-restart) explains how much lease can remain.
 
 To roll back, follow the
 [database downgrade procedure](#database-schema-version-and-downgrade). Restoring
-the backup also removes directory accounts and their audit IDs.
+the backup also removes directory accounts and their audit IDs, and brings back
+access removed after it was taken. **Do not use an earlier backup.** It can also
+bring back mitigations that were withdrawn after it was taken. Stop every controller
+before you restore, then repeat every later account deletion, password reset and
+token revocation. Restore the whole database, because a deleted account's protection
+depends on the `oidc_sign_in_order` sequence as well as its tables. If you restore
+or copy the tables without it, an old sign-in could work again.
 
 **Custom nginx or proxy configuration.** If you do not use the shipped
 `configs/nginx.conf`, update your configuration before you enable SSO so it
@@ -48,6 +66,18 @@ the backup also removes directory accounts and their audit IDs.
 
 **Other changes:**
 
+- With no CA certificates, mitigation and local sign-in still work, unless scrubbers
+  are enabled or rustbgpd uses `https://`. In either case, startup and `--check`
+  refuse to run. See
+  [what stops without CA certificates](deployment.md#what-stops-without-ca-certificates).
+- A request body has 30 seconds in total to arrive, starting when the controller
+  first reads it. After that, the request gets `408` and nothing is accepted. Give
+  any custom detector a retry for `408` that sends the same event ID. Reinstall the
+  bundled FastNetMon script to get this.
+- A request with no credential now gets `401` before its body, query or path values
+  are checked. If any of those are also invalid, it no longer gets that error.
+- Creating an operator or API token, or changing a password, returns `401` if the
+  session ended before the change was saved.
 - `DELETE /v1/operators/{id}` returns `409` for the last local Admin, even when two
   deletes run at once.
 - Every password sign-in now gets a new session ID, including when it replaces an

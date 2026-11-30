@@ -155,6 +155,13 @@ store. You cannot turn this check off.
   `update-ca-trust` (RHEL, Fedora), then restart prefixd.
 - **Compose:** see [add a private CA](deployment.md#add-a-private-ca-with-compose).
 
+**Before you restart, check the CA certificates, and run `prefixd --check` with the
+same environment and mounts as the controller.** If no certificates load,
+mitigation and local sign-in still work, **unless scrubbers are enabled or rustbgpd
+uses `https://`**. In either case, startup and `--check` refuse to run. `--check`
+does not test directory sign-in or alerts. See
+[what stops without CA certificates](deployment.md#what-stops-without-ca-certificates).
+
 ## Sessions and roles
 
 - **Roles:** if several groups are mapped, the highest role wins: `admin`, then
@@ -172,31 +179,83 @@ store. You cannot turn this check off.
   client secret's value does not.
 - **Sign out:** this ends the prefixd session in this browser only. It does not
   sign the user out of the identity provider, so **Sign in with SSO** may not ask
-  for a password next time.
+  for a password next time. It does not close a live event feed that is already
+  open. See [live event feeds](#live-event-feeds).
 
 ## Remove access
 
-prefixd checks groups only at sign-in. Someone whose group is removed keeps
-their current session until it ends, which is up to 8 hours with the default
-setting. Deleting their account alone does not keep them out, because they can
-sign in again while they still have a mapped group.
+prefixd checks groups only at sign-in. Someone whose group is removed keeps their
+current session until it ends, up to 8 hours with the default setting. They may
+also finish a sign-in they had already started, which begins another session of up
+to that length. Anything they created, and any password they changed, keeps
+working after that.
+
+Follow these steps in order. If the removal is urgent, do steps 4 and 5 right after
+step 2, then **repeat them after step 3**.
 
 1. **At the identity provider, remove the mapped group or app assignment, or
-   disable the user.**
-2. In prefixd, open **Administration → Users → Directory accounts** and delete
-   the account. This ends all its sessions on every controller that shares the
-   database. A live event feed that is already open stays open until its session
-   would have ended.
-3. Review the API tokens and local accounts the person created. These keep
-   working after the account is deleted. Use the account's audit ID from the
-   same table:
+   disable the user.** Make sure the issuer uses the change. Directory sync, caches
+   and existing sign-ins at the issuer can delay it. Otherwise the person can
+   sign in again.
+2. In prefixd, open **Administration → Users → Directory accounts** and delete the
+   account. This ends all its sessions on every controller that shares the
+   database. Sign-ins that started before the deletion cannot use the account. If
+   the account is not listed, or is already deleted, go on to the next step.
+3. **Wait at least 10 minutes after the issuer starts using the change, then check
+   the list again. If the account is active, delete it.** A person who had never
+   signed in, or whose account was already deleted, may have had a sign-in in
+   progress. It can take up to 5 minutes and 40 seconds, **plus time spent in
+   PostgreSQL, which has no fixed limit**. So 10 minutes is not a guarantee. If
+   PostgreSQL was slow or unavailable, wait 10 minutes after it recovers. Then use
+   `pg_stat_activity` to make sure no older prefixd transaction is still running.
+4. **Reset the password of every local account the person could have changed,
+   starting with the emergency Admin.** Someone who was an Admin could have changed
+   any of them. Do not rely on logs alone to rule that out.
+5. **Review every account and API token the person could have created or used.**
+   Find them by the account's audit ID, shown in the same table:
 
    ```bash
    prefixdctl tokens list --created-by oidc:ACCOUNT-ID
    ```
 
-   In the operator list, check `created_by` for the same value. Revoke or
-   replace what you find.
+   In `GET /v1/operators`, check `created_by` for the same value. For each local
+   account you find, and each account whose password the person knew or could have
+   changed, look for the accounts and tokens **it** created. Repeat until you find
+   nothing new. Accounts made with `prefixdctl` have no `created_by`, and tokens
+   made with it do not name a person, so review those too.
+
+   Delete those accounts or reset their passwords, and revoke the tokens. After
+   each deletion or password reset, check again for anything that account created.
+   prefixd checks the session again before it creates an account or API token, or
+   changes a password. So these changes were either saved before that account's
+   session ended, and you can see them now, or were refused.
+6. **Review the configuration, including webhook adapters.** Replace any webhook
+   secret the person knew. They could have used it under a new source name.
+   Configuration changes do not check the session again.
+7. Deal with [live event feeds](#live-event-feeds).
+
+**When to do the final review.** A request that was already authorized can still
+finish, even after a local user signs out. prefixd allows 30 seconds to read its
+body, starting with the first read, but the database lookup before that and the
+work after it have no fixed limit. Do the final review of configuration and
+mitigations after these requests have finished. A request to delete an account or
+revoke a token can also still finish, because neither checks the session again. If
+a session expires while one of the checked changes is being saved, that change can
+still finish just after the deadline.
+
+### Live event feeds
+
+Signing out or deleting an account does not close a live event feed (WebSocket)
+that is already open. The feed is read-only.
+
+- **Directory accounts:** the feed closes when that sign-in's session would have
+  ended.
+- **Local accounts:** the feed has no end time. Restarting only nginx or the
+  dashboard does not end feeds connected directly to the controller. To end them
+  all, restart every controller that could have one, one at a time. Follow the
+  [controller restart](upgrading.md#controller-restart) steps. Start each
+  controller again before the remaining lease runs out, or its leased rules are
+  withdrawn. Unleased rules can outlive their TTL while the controller is stopped.
 
 ## Accounts and audit
 
@@ -228,13 +287,13 @@ text.
 | `sso_error` in the URL | What to check |
 | --- | --- |
 | `not_enabled` | The controller has no `oidc` block. |
-| `login_expired` | The sign-in took more than 5 minutes, was used twice, or was replaced in another tab. The browser may also have blocked its cookie, or controllers behind one hostname may have different `oidc` blocks. |
+| `login_expired` | The sign-in took more than 5 minutes, was used twice, or was replaced in another tab. `account_deleted` at the `grant` stage means the account was deleted after this sign-in started; sign in again. The browser may also have blocked its cookie, or controllers behind one hostname may have different `oidc` blocks. |
 | `provider_error` | The issuer returned an error. `oauth_error` in the log has the code if it is a standard one. |
-| `provider_unavailable` | `reason` has the cause. `untrusted_certificate` means the [CA is missing](#private-ca). `issuer_mismatch` means `issuer` is not an exact match. `oauth_error: invalid_client` means the client ID or secret is wrong. `timeout` means the issuer took more than 10 seconds in total. `no_supported_signing_algorithm` is covered under [signing algorithms](#signing-algorithms). |
+| `provider_unavailable` | `reason` has the cause. `untrusted_certificate` means the [CA is missing](#private-ca). `issuer_mismatch` means `issuer` is not an exact match. `oauth_error: invalid_client` means the client ID or secret is wrong. `timeout` means the issuer took more than 10 seconds in total. `unexpected_content_type` means the response was not JSON, such as an error page. `no_supported_signing_algorithm` is covered under [signing algorithms](#signing-algorithms). |
 | `invalid_response` | At the `id_token` stage, check the clock, client ID and signing key. `malformed` can mean a name claim is not a string, or another standard claim has the wrong type. |
 | `no_role` | `missing_claim`, `malformed_claim`, `incomplete_claim` or `no_mapped_role`. Check the claim and the mappings. |
-| `rate_limited` | Too many sign-in attempts. Wait, then try again. |
-| `internal_error` | The controller, its database or the dashboard's connection to it failed. Check the controller and dashboard logs. |
+| `rate_limited` | Too many sign-in attempts. `issuer_busy` means 16 sign-ins of the same kind, starting or finishing, were already waiting for the issuer. Wait, then start again. |
+| `internal_error` | The controller, its database or the dashboard's connection to it failed. Check the controller and dashboard logs. `http_client` means no [CA certificate](#private-ca) loaded when the controller started. |
 
 If the issuer publishes an RSA key that prefixd cannot use, the log also has
 `ignored unusable SSO issuer signing keys`. `rsa_key_too_small` and

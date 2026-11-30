@@ -2460,7 +2460,8 @@ They are not for API clients. Both answer `303`, whether they succeed or fail:
 
 - `login` redirects to the identity provider and sets a 5-minute cookie that ties
   the sign-in to that browser.
-- `callback` signs the browser in and redirects to `/`.
+- `callback` signs the browser in and redirects to `/`. It does not change that
+  cookie, so a newer sign-in in another tab still works.
 - After a failure, both redirect to `/login?sso_error=<code>`. The code is
   `not_enabled`, `login_expired`, `provider_error`, `provider_unavailable`,
   `invalid_response`, `no_role`, `rate_limited` or `internal_error`. See
@@ -2481,7 +2482,10 @@ POST /v1/auth/logout
 
 Ends this browser's session only. Other devices stay signed in, and directory
 users stay signed in to their identity provider. Open WebSocket connections are
-not closed; a directory user's closes when its session would have ended.
+not closed. A directory user's closes when its session would have ended, but a
+local user's has no end time; see
+[live event feeds](../how-to/oidc.md#live-event-feeds). A request from the same
+session that was already authorized can still finish.
 
 Deletes the stored session and clears its cookie. This endpoint remains available
 in `none` mode so clients can remove a session retained from another mode.
@@ -2696,6 +2700,7 @@ Content-Type: application/json
 | Status | Reason |
 |--------|--------|
 | 400 | Invalid username or role, or password outside 8–256 UTF-8 bytes |
+| 401 | Not authenticated, or the session ended before the operator was saved |
 | 403 | Not an Admin session (every token, mTLS client and `none` mode is refused) |
 | 409 | Username already exists |
 
@@ -2706,6 +2711,10 @@ DELETE /v1/operators/{id}
 ```
 
 **Response (204 No Content)**
+
+This does not close WebSocket connections that are already open. A local
+account's connection has no end time, so see
+[live event feeds](../how-to/oidc.md#live-event-feeds) to end it safely.
 
 **Error Responses:**
 
@@ -2739,7 +2748,7 @@ Content-Type: application/json
 | `current_password` | string | required for self-change, optional for admin reset | Current password. Must match the operator's existing password when changing own password. Ignored for admin resets of other operators. |
 | `new_password` | string | yes | New password, 8–256 UTF-8 bytes. |
 
-Admins can change any operator's password without supplying the current password (admin reset). Non-admins can only change their own password and must provide `current_password`, which is verified against the stored hash before the change is applied.
+Admins can change any operator's password without supplying the current password (admin reset). Non-admins can only change their own password and must provide `current_password`, which is verified against the password hash the session signed in with. If that password has changed since, the request gets `401`.
 
 **Response (204 No Content)**
 
@@ -2748,7 +2757,7 @@ Admins can change any operator's password without supplying the current password
 | Status | Reason |
 |--------|--------|
 | 400 | New password outside 8–256 UTF-8 bytes or incorrect current password |
-| 401 | Not authenticated |
+| 401 | Not authenticated, or the session ended before the password was saved |
 | 403 | Not a session (every token, mTLS client and `none` mode is refused), or a non-admin session changing another operator's password |
 | 404 | Operator not found |
 
@@ -2790,7 +2799,7 @@ GET /v1/sso-accounts
 | `actor` | The permanent audit ID, used in audit entries, `created_by` and similar fields |
 | `issuer`, `subject` | Together, they identify the account |
 | `display_name` | The name from the latest sign-in, or null. Users may be able to choose it |
-| `deleted_at` | When the account was deleted, or null. The next sign-in clears it |
+| `deleted_at` | When the account was deleted, or null. A sign-in that starts after the deletion clears it |
 
 Deleted accounts stay in the list, so their audit entries can still be matched.
 There is no `role` field, because each sign-in has its own role.
@@ -2808,8 +2817,9 @@ deletes its notification preferences. It does not close WebSocket connections th
 are already open; each one closes when its session would have ended. API tokens
 and local accounts the user created keep working.
 
-**Deletion is not a ban.** A user who still has a mapped group can sign in again
-and gets the same account. [Remove access at the identity provider
+Sign-ins that started before the deletion cannot use the account again, even if
+a newer sign-in has reactivated it. **Deletion is not a ban.** A user who still has
+a mapped group can start a new sign-in and gets the same account. [Remove access at the identity provider
 first](../how-to/oidc.md#remove-access).
 
 | Status | Reason |
@@ -4096,14 +4106,33 @@ Some handlers intentionally return status-only errors (no JSON body), especially
 | Status | Description |
 |--------|-------------|
 | 400 | Invalid request payload or validation failure |
-| 401 | Missing or invalid authentication, including an unknown, malformed, revoked or expired API token |
+| 401 | Missing or invalid authentication, including an unknown, malformed, revoked or expired API token, or a session that ended before a new operator, password or API token was saved. A missing credential is refused before the body is read, except on password sign-in and webhook routes |
 | 403 | Insufficient permissions, an API token bound to another POP, an ingest token outside the ingest routes, or an ingest request claiming a source its credential is not bound to |
 | 404 | Resource not found |
+| 408 | The request body took more than 30 seconds to arrive, starting when the controller first read it; nothing was accepted |
 | 409 | Conflict (duplicate resource/event) |
 | 422 | Guardrail rejection |
 | 429 | Too many requests (includes `retry_after_seconds`) |
 | 500 | Internal server error |
 | 503 | Service unavailable, including a standby controller and an unreadable token store |
+
+### Request body timeout
+
+A body has 30 seconds in total to arrive, starting when the controller first reads
+it. Sending more data does not extend the limit. On routes that use a session or
+API token, that is after authorization, so a slow lookup uses none of it. After 30
+seconds, the request gets `408` with a fixed body:
+
+```json
+{"error": "request body timed out"}
+```
+
+Nothing was accepted, so it is safe to send the same request again. Detectors should
+retry with the same event ID and a limit on attempts, as they do for `503`. The
+bundled FastNetMon script does this. Over HTTP/1, the controller also closes the
+connection. The limit applies only to reading the body, so it does not affect
+WebSocket connections or a handler that is still working. A proxy can have its own
+limits. By default, nginx reads the whole body before it contacts prefixd.
 
 ### Standby controller
 
