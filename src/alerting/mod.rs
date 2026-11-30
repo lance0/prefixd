@@ -1820,25 +1820,65 @@ mod tests {
     }
 
     /// Building the client fails when no CA certificate loads. That must fail
-    /// only deliveries, with an error that names no destination.
+    /// only deliveries, to every kind of destination. Each fails at once, with
+    /// an error that shows no URL or token, and releases its slot.
     #[tokio::test(start_paused = true)]
     async fn a_missing_http_client_fails_only_the_delivery() {
-        let svc = AlertingService {
+        let url = "https://alerts.example.org/seed-alert-secret";
+        let kinds = [
+            "slack",
+            "discord",
+            "teams",
+            "telegram",
+            "pagerduty",
+            "opsgenie",
+            "generic",
+        ];
+        let destinations = serde_json::from_value(serde_json::json!([
+            {"type": "slack", "webhook_url": url},
+            {"type": "discord", "webhook_url": url},
+            {"type": "teams", "webhook_url": url},
+            {"type": "telegram", "bot_token": "seed-alert-secret", "chat_id": "1"},
+            {"type": "pagerduty", "routing_key": "seed-alert-secret", "events_url": url},
+            {"type": "opsgenie", "api_key": "seed-alert-secret", "region": "us"},
+            {"type": "generic", "url": url, "secret": "seed-alert-secret"},
+        ]))
+        .unwrap();
+        let svc = Arc::new(AlertingService {
             config: AlertingConfig {
-                destinations: vec![test_dest()],
+                destinations,
                 events: vec![],
             },
             http_client: None,
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
-        };
+        });
+        let failed = || kinds.map(|kind| ALERTS_SENT.with_label_values(&[kind, "error"]).get());
+        let before = failed();
         let start = tokio::time::Instant::now();
         let results = svc.dispatch(&Alert::test_alert()).await;
-        let error = results[0].2.as_ref().unwrap_err();
-        assert_eq!(
-            error,
-            "the HTTP client could not be built; check the CA certificates"
-        );
-        assert!(start.elapsed().is_zero(), "it was retried");
+        assert!(start.elapsed().is_zero(), "a delivery was retried");
+        assert_eq!(results.len(), kinds.len());
+        for ((_, kind, result), expected) in results.iter().zip(kinds) {
+            assert_eq!(kind, expected);
+            // The exact text, so nothing from the destination is in it.
+            assert_eq!(
+                result.as_ref().unwrap_err(),
+                "the HTTP client could not be built; check the CA certificates"
+            );
+        }
+        for ((kind, before), after) in kinds.iter().zip(before).zip(failed()) {
+            assert!(after > before, "{kind}: the failure was not counted");
+        }
+
+        for _ in 0..3 {
+            svc.notify(Alert::test_alert());
+        }
+        let in_use = MAX_IN_FLIGHT_ALERT_TASKS - svc.in_flight.available_permits();
+        assert_eq!(in_use, 3);
+        while svc.in_flight.available_permits() < MAX_IN_FLIGHT_ALERT_TASKS {
+            tokio::task::yield_now().await;
+        }
+        assert!(start.elapsed().is_zero(), "a slot was held for a retry");
     }
 
     #[test]

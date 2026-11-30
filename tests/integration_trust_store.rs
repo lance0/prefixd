@@ -188,7 +188,10 @@ async fn no_ca_certificates_stop_neither_mitigation_nor_local_sign_in() {
             alert.contains("the HTTP client could not be built"),
             "{alert}"
         );
-        // Reload builds the alerting service again, which must not panic.
+        // With this file, reload builds the alerting service again. It must not
+        // panic, and its deliveries must fail the same way.
+        let yaml = serde_saphyr::to_string(&settings.alerting).unwrap();
+        common::write_yaml(directory.path(), "alerting.yaml", &yaml);
         let reply = http
             .post(url("/v1/config/reload"))
             .header("cookie", cookie)
@@ -196,6 +199,16 @@ async fn no_ca_certificates_stop_neither_mitigation_nor_local_sign_in() {
             .await
             .unwrap();
         assert_eq!(reply.status().as_u16(), 200, "{}", logs());
+        let reply: Value = reply.json().await.unwrap();
+        let reloaded = reply["reloaded"].as_array().unwrap();
+        assert!(reloaded.contains(&json!("alerting")), "{reply}");
+        let reply = http
+            .post(url("/v1/config/alerting/test"))
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.text().await.unwrap(), alert, "after a reload");
         let reply = http.get(url("/v1/auth/oidc/login")).send().await.unwrap();
         let error = if sso { "internal_error" } else { "not_enabled" };
         assert_eq!(
@@ -206,7 +219,8 @@ async fn no_ca_certificates_stop_neither_mitigation_nor_local_sign_in() {
         assert!(child.try_wait().unwrap().is_none(), "{}", logs());
         child.kill().await.unwrap();
         let text = logs();
-        assert!(text.contains("alerts cannot be sent"), "{text}");
+        let errors = text.matches("alerts cannot be sent").count();
+        assert_eq!(errors, 2, "one at startup and one at reload: {text}");
         assert_eq!(text.contains("SSO sign-in does not work"), sso, "{text}");
         assert!(!text.contains("panicked"), "{text}");
         for secret in [
