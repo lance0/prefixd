@@ -7,16 +7,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use axum_server::Handle;
+use axum_server::tls_rustls::RustlsConfig;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use openidconnect::PrivateSigningKey;
@@ -27,6 +30,7 @@ use prefixd::config::{AuthMode, OidcConfig};
 use prefixd::domain::OperatorRole;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 use crate::common::{self, TestContext};
@@ -259,6 +263,8 @@ pub struct Behavior {
     pub token_fields: Value,
     pub faults: HashMap<&'static str, Fault>,
     pub hits: HashMap<String, usize>,
+    /// The client address of each request, which shows reused connections.
+    pub clients: Vec<SocketAddr>,
     pub token_requests: Vec<HashMap<String, String>>,
     codes: HashMap<String, Code>,
 }
@@ -267,6 +273,10 @@ pub struct Issuer {
     pub url: String,
     behavior: Arc<Mutex<Behavior>>,
     signing_keys: Arc<Keys>,
+    address: SocketAddr,
+    router: Router,
+    tls: RustlsConfig,
+    server: Mutex<(Handle<SocketAddr>, JoinHandle<()>)>,
 }
 
 struct Keys {
@@ -516,8 +526,8 @@ async fn token(
 impl Issuer {
     pub async fn start(env: &Env) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let url = format!("https://{}", listener.local_addr().unwrap());
+        let address = listener.local_addr().unwrap();
+        let url = format!("https://{address}");
         let behavior = Arc::new(Mutex::new(Behavior {
             metadata: json!({}),
             claims: json!({}),
@@ -529,6 +539,7 @@ impl Issuer {
             token_fields: json!({}),
             faults: HashMap::new(),
             hits: HashMap::new(),
+            clients: Vec::new(),
             token_requests: Vec::new(),
             codes: HashMap::new(),
         }));
@@ -547,22 +558,60 @@ impl Issuer {
                 ),
             )
             .with_state((url.clone(), behavior.clone(), signing_keys.clone()));
-        let tls = axum_server::tls_rustls::RustlsConfig::from_pem_file(
+        let clients = behavior.clone();
+        let router = router.layer(axum::middleware::from_fn(
+            move |ConnectInfo(client): ConnectInfo<SocketAddr>,
+                  request: Request<Body>,
+                  next: axum::middleware::Next| {
+                clients.lock().unwrap().clients.push(client);
+                next.run(request)
+            },
+        ));
+        let tls = RustlsConfig::from_pem_file(
             env.directory.join("cert.pem"),
             env.directory.join("key.pem"),
         )
         .await
         .unwrap();
-        tokio::spawn(
-            axum_server::from_tcp_rustls(listener, tls)
-                .unwrap()
-                .serve(router.into_make_service()),
-        );
+        let server = Mutex::new(Self::serve(listener, &tls, &router));
         Self {
             url,
             behavior,
             signing_keys,
+            address,
+            router,
+            tls,
+            server,
         }
+    }
+
+    fn serve(
+        listener: std::net::TcpListener,
+        tls: &RustlsConfig,
+        router: &Router,
+    ) -> (Handle<SocketAddr>, JoinHandle<()>) {
+        listener.set_nonblocking(true).unwrap();
+        let handle = Handle::new();
+        let server = axum_server::from_tcp_rustls(listener, tls.clone())
+            .unwrap()
+            .handle(handle.clone());
+        let service = router
+            .clone()
+            .into_make_service_with_connect_info::<SocketAddr>();
+        let task = tokio::spawn(async move { server.serve(service).await.unwrap() });
+        (handle, task)
+    }
+
+    /// Close every connection, then listen on the same address again.
+    pub async fn restart(&self) {
+        let stopped = {
+            let mut server = self.server.lock().unwrap();
+            server.0.shutdown();
+            std::mem::replace(&mut server.1, tokio::spawn(async {}))
+        };
+        stopped.await.unwrap();
+        let listener = std::net::TcpListener::bind(self.address).unwrap();
+        *self.server.lock().unwrap() = Self::serve(listener, &self.tls, &self.router);
     }
 
     pub fn behavior(&self) -> MutexGuard<'_, Behavior> {

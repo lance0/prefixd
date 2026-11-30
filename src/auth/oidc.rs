@@ -26,6 +26,7 @@ use openidconnect::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use tower_sessions::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
 
@@ -50,6 +51,9 @@ const LOGIN_LIFETIME: Duration = Duration::from_secs(5 * 60);
 /// For all issuer requests of one sign-in step, response bodies included.
 const ISSUER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// How many starts, and separately how many callbacks, can contact the issuer
+/// at once.
+const MAX_ISSUER_STEPS: usize = 16;
 
 /// The asymmetric algorithms `openidconnect` can verify. By default it allows
 /// whatever the issuer advertises and checks HMAC with the client secret.
@@ -242,6 +246,58 @@ fn tls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rus
     }
 }
 
+/// What every sign-in on this controller shares: one HTTP client, and the slots
+/// that limit how many steps can contact the issuer at once. Starts and
+/// callbacks have their own slots, so starts cannot block callbacks.
+pub struct IssuerAccess {
+    /// `None` when it could not be built, for example with no readable CA.
+    client: Option<reqwest::Client>,
+    starts: Semaphore,
+    callbacks: Semaphore,
+}
+
+impl IssuerAccess {
+    /// Never fails, so a bad trust store cannot stop the controller. Sign-ins
+    /// fail instead, until a restart.
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            // Turns off the pool, for HTTP/2 too. The issuer may already have
+            // closed a kept connection, and a failed token request cannot be
+            // retried, because its code works only once.
+            .pool_max_idle_per_host(0)
+            .build()
+            .ok();
+        if client.is_none() {
+            tracing::error!(
+                stage = "configuration",
+                reason = "http_client",
+                "SSO sign-in does not work until the controller restarts; check its CA certificates"
+            );
+        }
+        Self {
+            client,
+            starts: Semaphore::new(MAX_ISSUER_STEPS),
+            callbacks: Semaphore::new(MAX_ISSUER_STEPS),
+        }
+    }
+}
+
+impl Default for IssuerAccess {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Take a slot, or refuse the step at once. Dropping the slot releases it, so
+/// an error, a timeout or a dropped request does too.
+fn issuer_slot(slots: &Semaphore) -> Result<SemaphorePermit<'_>, Failure> {
+    slots
+        .try_acquire()
+        .map_err(|_| Failure::new(Code::RateLimited, "provider", "issuer_busy"))
+}
+
 /// Issuer requests for one sign-in step: HTTPS only, the system trust store, no
 /// redirects, one deadline for all of them, and a bounded body.
 #[derive(Clone)]
@@ -251,12 +307,11 @@ struct IssuerHttp {
 }
 
 impl IssuerHttp {
-    fn new() -> Result<Self, Failure> {
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| Failure::new(Code::InternalError, "configuration", "http_client"))?;
+    fn new(access: &IssuerAccess) -> Result<Self, Failure> {
+        let client = access
+            .client
+            .clone()
+            .ok_or_else(|| Failure::new(Code::InternalError, "configuration", "http_client"))?;
         Ok(Self {
             client,
             deadline: Instant::now() + ISSUER_TIMEOUT,
@@ -410,7 +465,7 @@ fn usable_keys(keys: &[CoreJsonWebKey]) -> (Vec<CoreJsonWebKey>, RemovedKeys) {
 }
 
 impl Provider {
-    async fn discover(config: &OidcConfig) -> Result<Self, Failure> {
+    async fn discover(config: &OidcConfig, access: &IssuerAccess) -> Result<Self, Failure> {
         let invalid = |reason| Failure::new(Code::InternalError, "configuration", reason);
         let unavailable = |reason| Failure::new(Code::ProviderUnavailable, "discovery", reason);
         let secret = config
@@ -419,7 +474,7 @@ impl Provider {
         let issuer = IssuerUrl::new(config.issuer.clone()).map_err(|_| invalid("issuer"))?;
         let redirect =
             RedirectUrl::new(config.redirect_uri.clone()).map_err(|_| invalid("redirect_uri"))?;
-        let http = IssuerHttp::new()?;
+        let http = IssuerHttp::new(access)?;
 
         let metadata =
             CoreProviderMetadata::discover_async(issuer, &|request| http.clone().send(request))
@@ -643,13 +698,10 @@ fn browser_hash(headers: &HeaderMap) -> Option<Sha256Hash> {
     (secret.len() == 32).then(|| sha256(&secret))
 }
 
-fn enabled(state: &AppState) -> Result<&OidcConfig, Failure> {
-    state
-        .settings
-        .http
-        .auth
-        .oidc
-        .as_ref()
+fn enabled(state: &AppState) -> Result<(&OidcConfig, &IssuerAccess), Failure> {
+    let config = state.settings.http.auth.oidc.as_ref();
+    config
+        .zip(state.issuer.as_ref())
         .ok_or_else(|| Failure::new(Code::NotEnabled, "configuration", "not_enabled"))
 }
 
@@ -665,8 +717,10 @@ pub async fn start(State(state): State<Arc<AppState>>) -> Response {
 }
 
 async fn begin(state: &AppState) -> Result<Response, Failure> {
-    let config = enabled(state)?;
-    let provider = Provider::discover(config).await?;
+    let (config, access) = enabled(state)?;
+    let slot = issuer_slot(&access.starts)?;
+    let provider = Provider::discover(config, access).await?;
+    drop(slot);
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let mut request = provider
         .client
@@ -753,6 +807,7 @@ pub async fn callback(
 
 struct Claimed<'a> {
     config: &'a OidcConfig,
+    access: &'a IssuerAccess,
     login: ClaimedOidcLogin,
     params: CallbackParams,
 }
@@ -764,7 +819,7 @@ async fn claim<'a>(
     headers: &HeaderMap,
     query: Result<Query<CallbackParams>, QueryRejection>,
 ) -> Result<Claimed<'a>, Failure> {
-    let config = enabled(state)?;
+    let (config, access) = enabled(state)?;
     let malformed = |reason| Failure::new(Code::InvalidResponse, "claim_login", reason);
     let expired = |reason| Failure::new(Code::LoginExpired, "claim_login", reason);
     let Query(params) = query.map_err(|_| malformed("malformed_query"))?;
@@ -782,6 +837,7 @@ async fn claim<'a>(
         .ok_or_else(|| expired("no_match"))?;
     Ok(Claimed {
         config,
+        access,
         login,
         params,
     })
@@ -795,6 +851,7 @@ async fn finish(
 ) -> Result<(), Failure> {
     let Claimed {
         config,
+        access,
         login: ClaimedOidcLogin {
             secrets,
             start_order,
@@ -814,7 +871,9 @@ async fn finish(
             ));
         }
     };
-    let provider = Provider::discover(config).await?;
+    // After the claim, so a refused callback uses up its sign-in.
+    let slot = issuer_slot(&access.callbacks)?;
+    let provider = Provider::discover(config, access).await?;
     // Only here: anyone can start a sign-in, so logging there could be abused.
     if provider.removed != RemovedKeys::default() {
         tracing::warn!(
@@ -829,6 +888,7 @@ async fn finish(
             secrets.pkce_verifier.expose_secret().to_owned(),
         )
         .await?;
+    drop(slot);
     let verified = provider.verify(&token, secrets.nonce.expose_secret().to_owned())?;
     let role = mapped_role(config, &verified.claims)
         .map_err(|reason| Failure::new(Code::NoRole, "role", reason))?;
