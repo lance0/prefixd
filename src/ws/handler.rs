@@ -20,7 +20,6 @@ use crate::config::AuthMode;
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     auth_session: AuthSession,
-    session: tower_sessions::Session,
     State(state): State<Arc<AppState>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let auth_disabled = matches!(state.settings.http.auth.mode, AuthMode::None);
@@ -33,38 +32,21 @@ pub async fn ws_handler(
     let username = auth_session
         .user
         .as_ref()
-        .map(|u| u.username.clone())
+        .map(|user| user.operator.username.clone())
         .unwrap_or_else(|| "anonymous".to_string());
 
     tracing::info!(username = %username, "WebSocket connection established");
 
-    let deadline = if auth_session
-        .user
-        .as_ref()
-        .is_some_and(|op| op.password_hash.expose_secret().starts_with("oidc:"))
-    {
-        Some(
-            session
-                .get::<i64>("oidc.deadline")
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .ok_or(StatusCode::UNAUTHORIZED)?,
-        )
-    } else {
-        None
-    };
-    Ok(ws.on_upgrade(move |socket| async move {
-        let connection = handle_socket(socket, state, username);
-        if let Some(end) = deadline {
-            let seconds = end.saturating_sub(chrono::Utc::now().timestamp()).max(0) as u64;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(seconds), connection).await;
-        } else {
-            connection.await;
-        }
-    }))
+    let deadline = auth_session.user.as_ref().and_then(|user| user.deadline);
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, username, deadline)))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    username: String,
+    deadline: Option<tokio::time::Instant>,
+) {
     let mut rx = state.ws_broadcast.subscribe();
     let (mut sender, mut receiver) = socket.split();
 
@@ -122,10 +104,19 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: String
         }
     };
 
-    // Wait for either task to complete
+    // Only a directory session has a deadline. It is polled beside the sender,
+    // so a client that stops reading cannot hold the socket open past it.
+    let expired = async {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    };
+
     tokio::select! {
         _ = send_task => {},
         _ = recv_task => {},
+        _ = expired => tracing::info!(username = %username, "WebSocket session expired"),
     }
 
     tracing::info!(username = %username, "WebSocket connection closed");

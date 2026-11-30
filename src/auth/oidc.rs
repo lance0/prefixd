@@ -1,25 +1,350 @@
-//! Dashboard sign-in against the deployment's configured OIDC issuer.
+//! Directory sign-in through one OpenID Connect issuer (ADR 035).
+//!
+//! `start` stores a pending sign-in and sends the browser to the issuer.
+//! `callback` claims it, verifies the issuer's ID token, maps its role and
+//! signs the browser in with a new grant. Every failure becomes a redirect to
+//! the login page with a fixed code, and a log line with a fixed stage and
+//! reason. Library errors are never formatted: some hold provider text, and a
+//! token parse error holds the whole response body.
+
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{
-    extract::{Query, State},
-    http::StatusCode,
-    response::Redirect,
+    extract::{MatchedPath, Query, Request, State, rejection::QueryRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Redirect, Response},
 };
-use chrono::Utc;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use openidconnect::{
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
-    EndpointSet, IdToken, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl,
-    Scope, TokenResponse, core::*, reqwest,
+    AuthorizationCode, ClaimsVerificationError, ClientId, ClientSecret, CsrfToken, DiscoveryError,
+    EndpointMaybeSet, EndpointNotSet, EndpointSet, ExtraTokenFields, HttpRequest, HttpResponse,
+    IdToken, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RequestTokenError,
+    Scope, SignatureVerificationError, StandardErrorResponse, StandardTokenResponse, TokenResponse,
+    core::*,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use tower_sessions::{Expiry, Session, cookie::time::OffsetDateTime};
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
+use tower_sessions::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
 
-use super::AuthSession;
-use crate::{AppState, config::OidcConfig, domain::OperatorRole};
+use super::{AuthSession, SessionUser, establish_session};
+use crate::{
+    AppState,
+    config::OidcConfig,
+    domain::{
+        NewOidcGrant, NewOidcLogin, OidcLoginSecrets, OperatorRole, SecretString, Sha256Hash,
+    },
+    error::PrefixdError,
+};
 
-type Client = CoreClient<
+pub const LOGIN_PATH: &str = "/v1/auth/oidc/login";
+pub const CALLBACK_PATH: &str = "/v1/auth/oidc/callback";
+
+/// Ties a pending sign-in to one browser. `__Host-` stops another host on the
+/// same domain from setting it.
+const COOKIE: &str = "__Host-prefixd-oidc";
+const LOGIN_LIFETIME: Duration = Duration::from_secs(5 * 60);
+/// For all issuer requests of one sign-in step, response bodies included.
+const ISSUER_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// The asymmetric algorithms `openidconnect` can verify. By default it allows
+/// whatever the issuer advertises and checks HMAC with the client secret.
+const SIGNING_ALGORITHMS: [CoreJwsSigningAlgorithm; 9] = [
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha384,
+    CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha512,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha256,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha384,
+    CoreJwsSigningAlgorithm::RsaSsaPssSha512,
+    CoreJwsSigningAlgorithm::EcdsaP256Sha256,
+    CoreJwsSigningAlgorithm::EcdsaP384Sha384,
+    CoreJwsSigningAlgorithm::EdDsa,
+];
+
+/// What the login page is told. It maps each code to fixed text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Code {
+    NotEnabled,
+    LoginExpired,
+    ProviderError,
+    ProviderUnavailable,
+    InvalidResponse,
+    NoRole,
+    RateLimited,
+    InternalError,
+}
+
+impl Code {
+    fn location(self) -> &'static str {
+        match self {
+            Self::NotEnabled => "/login?sso_error=not_enabled",
+            Self::LoginExpired => "/login?sso_error=login_expired",
+            Self::ProviderError => "/login?sso_error=provider_error",
+            Self::ProviderUnavailable => "/login?sso_error=provider_unavailable",
+            Self::InvalidResponse => "/login?sso_error=invalid_response",
+            Self::NoRole => "/login?sso_error=no_role",
+            Self::RateLimited => "/login?sso_error=rate_limited",
+            Self::InternalError => "/login?sso_error=internal_error",
+        }
+    }
+}
+
+/// A failed step. `stage` and `reason` are fixed strings by type, so nothing
+/// the issuer or browser sent can reach the log through them.
+#[derive(Debug)]
+struct Failure {
+    code: Code,
+    stage: &'static str,
+    reason: &'static str,
+    http_status: Option<u16>,
+    oauth_error: Option<&'static str>,
+    sqlstate: Option<String>,
+}
+
+impl Failure {
+    fn new(code: Code, stage: &'static str, reason: &'static str) -> Self {
+        Self {
+            code,
+            stage,
+            reason,
+            http_status: None,
+            oauth_error: None,
+            sqlstate: None,
+        }
+    }
+
+    fn http(mut self, status: Option<StatusCode>) -> Self {
+        self.http_status = status.map(|status| status.as_u16());
+        self
+    }
+
+    fn oauth(mut self, error: &str) -> Self {
+        self.oauth_error = Some(standard_oauth_error(error));
+        self
+    }
+
+    fn database(stage: &'static str, error: &PrefixdError) -> Self {
+        let mut failure = Self::new(Code::InternalError, stage, "database");
+        if let PrefixdError::Database(sqlx::Error::Database(error)) = error {
+            failure.sqlstate = error.code().map(Into::into);
+        }
+        failure
+    }
+
+    /// A refused or unreachable issuer request.
+    fn issuer(stage: &'static str, error: &HttpError) -> Self {
+        Self::new(Code::ProviderUnavailable, stage, error.reason).http(error.status)
+    }
+
+    fn log(&self) {
+        tracing::warn!(
+            stage = self.stage,
+            reason = self.reason,
+            http_status = self.http_status,
+            oauth_error = self.oauth_error,
+            sqlstate = self.sqlstate.as_deref(),
+            "SSO sign-in failed"
+        );
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        self.log();
+        Redirect::to(self.code.location()).into_response()
+    }
+}
+
+/// The registered OAuth and OpenID Connect error codes. Anything else is
+/// provider text.
+fn standard_oauth_error(error: &str) -> &'static str {
+    const STANDARD: [&str; 18] = [
+        "access_denied",
+        "account_selection_required",
+        "consent_required",
+        "interaction_required",
+        "invalid_client",
+        "invalid_grant",
+        "invalid_request",
+        "invalid_request_object",
+        "invalid_request_uri",
+        "invalid_scope",
+        "login_required",
+        "request_not_supported",
+        "request_uri_not_supported",
+        "server_error",
+        "temporarily_unavailable",
+        "unauthorized_client",
+        "unsupported_grant_type",
+        "unsupported_response_type",
+    ];
+    STANDARD
+        .into_iter()
+        .find(|standard| *standard == error)
+        .unwrap_or("other")
+}
+
+/// Why an issuer request failed, without the library's own message.
+#[derive(Debug, thiserror::Error)]
+#[error("issuer request failed: {reason}")]
+struct HttpError {
+    reason: &'static str,
+    status: Option<StatusCode>,
+}
+
+impl HttpError {
+    fn new(reason: &'static str) -> Self {
+        Self {
+            reason,
+            status: None,
+        }
+    }
+}
+
+impl From<reqwest::Error> for HttpError {
+    fn from(error: reqwest::Error) -> Self {
+        // The TLS error is inside an `io::Error`, whose `source` skips it.
+        let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+        while let Some(current) = cause {
+            let tls = current.downcast_ref::<rustls::Error>().or_else(|| {
+                current
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(|io| io.get_ref())
+                    .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+            });
+            match tls {
+                Some(rustls::Error::InvalidCertificate(_)) => {
+                    return Self::new("untrusted_certificate");
+                }
+                Some(_) => return Self::new("tls"),
+                None => cause = current.source(),
+            }
+        }
+        Self::new(if error.is_builder() {
+            // `https_only` refuses an HTTP URL before connecting.
+            "insecure_endpoint"
+        } else if error.is_connect() {
+            "connect"
+        } else {
+            "request"
+        })
+    }
+}
+
+/// Issuer requests for one sign-in step: HTTPS only, the system trust store, no
+/// redirects, one deadline for all of them, and a bounded body.
+#[derive(Clone)]
+struct IssuerHttp {
+    client: reqwest::Client,
+    deadline: Instant,
+}
+
+impl IssuerHttp {
+    fn new() -> Result<Self, Failure> {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| Failure::new(Code::InternalError, "configuration", "http_client"))?;
+        Ok(Self {
+            client,
+            deadline: Instant::now() + ISSUER_TIMEOUT,
+        })
+    }
+
+    async fn send(self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        tokio::time::timeout_at(self.deadline, self.exchange(request))
+            .await
+            .map_err(|_| HttpError::new("timeout"))?
+    }
+
+    async fn exchange(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let mut response = self.client.execute(request.try_into()?).await?;
+        // A token endpoint reports OAuth errors with these two.
+        let status = response.status();
+        if !matches!(
+            status,
+            StatusCode::OK | StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED
+        ) {
+            return Err(HttpError {
+                reason: "http_status",
+                status: Some(status),
+            });
+        }
+        // Count what arrives. `Content-Length` may be missing or wrong.
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
+                return Err(HttpError::new("response_too_large"));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let mut result = HttpResponse::new(body);
+        *result.status_mut() = status;
+        *result.headers_mut() = std::mem::take(response.headers_mut());
+        Ok(result)
+    }
+}
+
+/// Every ID token claim that is not a standard one, including the role claim.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Claims(BTreeMap<String, Value>);
+impl openidconnect::AdditionalClaims for Claims {}
+
+type ClaimsToken =
+    IdToken<Claims, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm>;
+
+/// Keeps the ID token as an opaque string while the token response is parsed.
+/// `openidconnect`'s own field parses it there, so a bad ID token would look
+/// like a malformed response, in an error that holds every token.
+#[derive(Debug, Deserialize, Serialize)]
+struct RawIdToken {
+    #[serde(default, skip_serializing, deserialize_with = "opaque")]
+    id_token: Option<SecretString>,
+}
+impl ExtraTokenFields for RawIdToken {}
+
+/// A value that is not a string is a bad ID token, not a bad response. It
+/// becomes an empty string, which no ID token parses from.
+fn opaque<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SecretString>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::Null => None,
+        Value::String(token) => Some(token.into()),
+        _ => Some(SecretString::default()),
+    })
+}
+
+type RawTokenResponse = StandardTokenResponse<RawIdToken, CoreTokenType>;
+
+/// Required by the client type. The ID token is read only by [`verify`].
+impl
+    TokenResponse<
+        Claims,
+        CoreGenderClaim,
+        CoreJweContentEncryptionAlgorithm,
+        CoreJwsSigningAlgorithm,
+    > for RawTokenResponse
+{
+    fn id_token(&self) -> Option<&ClaimsToken> {
+        None
+    }
+}
+
+type Client = openidconnect::Client<
+    Claims,
+    CoreAuthDisplay,
+    CoreGenderClaim,
+    CoreJweContentEncryptionAlgorithm,
+    CoreJsonWebKey,
+    CoreAuthPrompt,
+    StandardErrorResponse<CoreErrorResponseType>,
+    RawTokenResponse,
+    CoreTokenIntrospectionResponse,
+    CoreRevocableToken,
+    CoreRevocationErrorResponse,
     EndpointSet,
     EndpointNotSet,
     EndpointNotSet,
@@ -27,305 +352,471 @@ type Client = CoreClient<
     EndpointMaybeSet,
     EndpointMaybeSet,
 >;
-type ClaimsToken =
-    IdToken<Claims, CoreGenderClaim, CoreJweContentEncryptionAlgorithm, CoreJwsSigningAlgorithm>;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct Claims(BTreeMap<String, Value>);
-impl openidconnect::AdditionalClaims for Claims {}
-
-#[derive(Serialize, Deserialize)]
-struct Pending {
-    state: String,
-    nonce: String,
-    verifier: String,
-    expires: i64,
-    config_version: String,
+/// The issuer as discovered for one sign-in step. Nothing is cached, so key
+/// rotation needs no invalidation.
+struct Provider {
+    client: Client,
+    http: IssuerHttp,
+    algorithms: Vec<CoreJwsSigningAlgorithm>,
 }
 
-#[derive(Deserialize)]
-pub struct Callback {
-    state: String,
-    code: String,
-}
+impl Provider {
+    async fn discover(config: &OidcConfig) -> Result<Self, Failure> {
+        let invalid = |reason| Failure::new(Code::InternalError, "configuration", reason);
+        let unavailable = |reason| Failure::new(Code::ProviderUnavailable, "discovery", reason);
+        let secret = config
+            .client_secret()
+            .map_err(|_| invalid("client_secret"))?;
+        let issuer = IssuerUrl::new(config.issuer.clone()).map_err(|_| invalid("issuer"))?;
+        let redirect =
+            RedirectUrl::new(config.redirect_uri.clone()).map_err(|_| invalid("redirect_uri"))?;
+        let http = IssuerHttp::new()?;
 
-fn token_auth_method(
-    methods: Option<&[CoreClientAuthMethod]>,
-) -> anyhow::Result<openidconnect::AuthType> {
-    use CoreClientAuthMethod::{ClientSecretBasic, ClientSecretPost};
-    match methods {
-        None => Ok(openidconnect::AuthType::BasicAuth),
-        Some(methods) if methods.contains(&ClientSecretBasic) => {
-            Ok(openidconnect::AuthType::BasicAuth)
+        let metadata =
+            CoreProviderMetadata::discover_async(issuer, &|request| http.clone().send(request))
+                .await
+                .map_err(|error| match error {
+                    DiscoveryError::Request(error) => Failure::issuer("discovery", &error),
+                    DiscoveryError::Response(status, ..) => {
+                        unavailable("http_status").http(Some(status))
+                    }
+                    DiscoveryError::Parse(_) => unavailable("malformed_response"),
+                    DiscoveryError::Validation(_) => unavailable("issuer_mismatch"),
+                    _ => unavailable("other"),
+                })?;
+        // The browser follows this one, so the client's HTTPS rule misses it.
+        if metadata.authorization_endpoint().url().scheme() != "https" {
+            return Err(unavailable("insecure_endpoint"));
         }
-        Some(methods) if methods.contains(&ClientSecretPost) => {
-            Ok(openidconnect::AuthType::RequestBody)
+        let algorithms: Vec<_> = metadata
+            .id_token_signing_alg_values_supported()
+            .iter()
+            .filter(|advertised| SIGNING_ALGORITHMS.contains(advertised))
+            .cloned()
+            .collect();
+        if algorithms.is_empty() {
+            return Err(unavailable("no_supported_signing_algorithm"));
         }
-        _ => anyhow::bail!("issuer does not advertise a supported token authentication method"),
+        let auth_type = token_auth_method(
+            metadata
+                .token_endpoint_auth_methods_supported()
+                .map(Vec::as_slice),
+        )
+        .ok_or_else(|| unavailable("no_supported_client_authentication"))?;
+        let client = Client::from_provider_metadata(
+            metadata,
+            ClientId::new(config.client_id.clone()),
+            Some(ClientSecret::new(secret.expose_secret().to_owned())),
+        )
+        .set_auth_type(auth_type)
+        .set_redirect_uri(redirect);
+        Ok(Self {
+            client,
+            http,
+            algorithms,
+        })
+    }
+
+    /// Exchange the code for the raw ID token.
+    async fn exchange(&self, code: String, verifier: String) -> Result<SecretString, Failure> {
+        let unavailable =
+            |reason| Failure::new(Code::ProviderUnavailable, "token_exchange", reason);
+        let response = self
+            .client
+            .exchange_code(AuthorizationCode::new(code))
+            .map_err(|_| unavailable("missing_token_endpoint"))?
+            .set_pkce_verifier(PkceCodeVerifier::new(verifier))
+            .request_async(&|request| self.http.clone().send(request))
+            .await
+            .map_err(|error| match error {
+                RequestTokenError::Request(error) => Failure::issuer("token_exchange", &error),
+                RequestTokenError::ServerResponse(response) => {
+                    unavailable("oauth_error").oauth(response.error().as_ref())
+                }
+                RequestTokenError::Parse(..) | RequestTokenError::Other(_) => {
+                    unavailable("malformed_response")
+                }
+            })?;
+        response
+            .extra_fields()
+            .id_token
+            .clone()
+            .ok_or_else(|| Failure::new(Code::InvalidResponse, "id_token", "missing"))
+    }
+
+    /// Parse the ID token once and verify its signature, issuer, audience,
+    /// expiry and nonce.
+    fn verify(&self, token: &SecretString, nonce: String) -> Result<Verified, Failure> {
+        let invalid = |reason| Failure::new(Code::InvalidResponse, "id_token", reason);
+        // Serde errors can quote claim values, so this one is dropped.
+        let token: ClaimsToken = token
+            .expose_secret()
+            .parse()
+            .map_err(|_| invalid("malformed"))?;
+        let verifier = self
+            .client
+            .id_token_verifier()
+            .set_allowed_algs(self.algorithms.iter().cloned());
+        let claims = token
+            .claims(&verifier, &Nonce::new(nonce))
+            .map_err(|error| {
+                invalid(match error {
+                    ClaimsVerificationError::Expired(_) => "expired",
+                    ClaimsVerificationError::InvalidAudience(_) => "wrong_audience",
+                    ClaimsVerificationError::InvalidIssuer(_) => "wrong_issuer",
+                    ClaimsVerificationError::InvalidNonce(_) => "wrong_nonce",
+                    ClaimsVerificationError::SignatureVerification(
+                        SignatureVerificationError::DisallowedAlg(_),
+                    ) => "disallowed_algorithm",
+                    ClaimsVerificationError::SignatureVerification(_) => "bad_signature",
+                    _ => "other",
+                })
+            })?;
+        let subject = claims.subject().as_str();
+        // PostgreSQL text cannot hold a NUL, and the index needs a bound.
+        if !(1..=1024).contains(&subject.len()) || subject.contains('\0') {
+            return Err(invalid("invalid_subject"));
+        }
+        Ok(Verified {
+            subject: subject.to_owned(),
+            display_name: claims
+                .preferred_username()
+                .and_then(|name| clean_name(name))
+                .or_else(|| {
+                    claims
+                        .name()
+                        .and_then(|names| names.get(None))
+                        .and_then(|name| clean_name(name))
+                }),
+            claims: claims.additional_claims().clone(),
+        })
     }
 }
 
-fn requires_https(issuer: &IssuerUrl) -> bool {
-    issuer.url().scheme() == "https"
+/// The parts of a verified ID token that a sign-in uses.
+struct Verified {
+    subject: String,
+    display_name: Option<String>,
+    claims: Claims,
 }
 
-async fn client(config: &OidcConfig) -> anyhow::Result<(Client, reqwest::Client)> {
-    let secret = std::env::var(&config.client_secret_env)?;
-    anyhow::ensure!(!secret.is_empty());
-    let issuer = IssuerUrl::new(config.issuer.clone())?;
-    let https = requires_https(&issuer);
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .https_only(https)
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    let metadata = CoreProviderMetadata::discover_async(issuer, &http).await?;
-    anyhow::ensure!(metadata.authorization_endpoint().url().scheme() == "https" || !https);
-    let method = token_auth_method(
-        metadata
-            .token_endpoint_auth_methods_supported()
-            .map(Vec::as_slice),
-    )?;
-    let client = CoreClient::from_provider_metadata(
-        metadata,
-        ClientId::new(config.client_id.clone()),
-        Some(ClientSecret::new(secret)),
-    )
-    .set_auth_type(method)
-    .set_redirect_uri(RedirectUrl::new(config.redirect_uri.clone())?);
-    Ok((client, http))
+fn token_auth_method(methods: Option<&[CoreClientAuthMethod]>) -> Option<openidconnect::AuthType> {
+    use CoreClientAuthMethod::{ClientSecretBasic, ClientSecretPost};
+    match methods {
+        None => Some(openidconnect::AuthType::BasicAuth),
+        Some(methods) if methods.contains(&ClientSecretBasic) => {
+            Some(openidconnect::AuthType::BasicAuth)
+        }
+        Some(methods) if methods.contains(&ClientSecretPost) => {
+            Some(openidconnect::AuthType::RequestBody)
+        }
+        _ => None,
+    }
 }
 
-#[utoipa::path(get, path = "/v1/auth/oidc/login", tag = "auth", responses(
-    (status = 303, description = "Redirect to the configured identity provider"),
-    (status = 404, description = "OIDC is disabled"),
-    (status = 503, description = "OIDC provider unavailable")
-))]
-pub async fn start(
-    State(state): State<Arc<AppState>>,
-    session: Session,
-) -> Result<Redirect, StatusCode> {
-    let config = state
+/// A display name with nothing in it that could reorder or hide text. `None`
+/// when that leaves it empty.
+fn clean_name(name: &str) -> Option<String> {
+    let kept: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c,
+                    // Line and paragraph separators.
+                    '\u{2028}' | '\u{2029}'
+                    // Bidirectional marks, embeddings, overrides and isolates.
+                    | '\u{061C}' | '\u{200E}' | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    let name: String = kept.trim().chars().take(128).collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The highest role the claim's values map to. An incomplete or malformed
+/// claim is refused, because it could hide a membership.
+fn mapped_role(config: &OidcConfig, claims: &Claims) -> Result<OperatorRole, &'static str> {
+    let Claims(claims) = claims;
+    let distributed = claims
+        .get("_claim_names")
+        .and_then(|names| names.get(&config.role_claim))
+        .is_some();
+    if distributed || (config.role_claim == "groups" && claims.contains_key("hasgroups")) {
+        return Err("incomplete_claim");
+    }
+    let values = claims
+        .get(&config.role_claim)
+        .ok_or("missing_claim")?
+        .as_array()
+        .ok_or("malformed_claim")?;
+    let mut role = None;
+    for value in values {
+        let value = value.as_str().ok_or("malformed_claim")?;
+        role = role.max(config.role_mappings.get(value));
+    }
+    role.cloned().ok_or("no_mapped_role")
+}
+
+fn sha256(value: &[u8]) -> Sha256Hash {
+    Sha256::digest(value).into()
+}
+
+fn browser_cookie(value: String, lifetime: CookieDuration) -> HeaderValue {
+    Cookie::build((COOKIE, value))
+        .path("/")
+        .secure(true)
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .max_age(lifetime)
+        .build()
+        .to_string()
+        .parse()
+        .expect("the sign-in cookie is plain ASCII")
+}
+
+/// The hash of this browser's sign-in cookie.
+fn browser_hash(headers: &HeaderMap) -> Option<Sha256Hash> {
+    let value = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|header| header.to_str().ok())
+        .flat_map(Cookie::split_parse)
+        .flatten()
+        .find(|cookie| cookie.name() == COOKIE)?;
+    let secret = URL_SAFE_NO_PAD.decode(value.value()).ok()?;
+    (secret.len() == 32).then(|| sha256(&secret))
+}
+
+fn enabled(state: &AppState) -> Result<&OidcConfig, Failure> {
+    state
         .settings
         .http
         .auth
         .oidc
         .as_ref()
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let (client, _) = client(config)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        .ok_or_else(|| Failure::new(Code::NotEnabled, "configuration", "not_enabled"))
+}
+
+/// Start directory sign-in (browser only)
+#[utoipa::path(get, path = "/v1/auth/oidc/login", tag = "auth", responses(
+    (status = 303, description = "Redirect to the identity provider, or to `/login?sso_error=<code>` when sign-in cannot start")
+))]
+pub async fn start(State(state): State<Arc<AppState>>) -> Response {
+    match begin(&state).await {
+        Ok(response) => response,
+        Err(failure) => failure.into_response(),
+    }
+}
+
+async fn begin(state: &AppState) -> Result<Response, Failure> {
+    let config = enabled(state)?;
+    let provider = Provider::discover(config).await?;
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
-    let mut auth = client
+    let mut request = provider
+        .client
         .authorize_url(
             CoreAuthenticationFlow::AuthorizationCode,
             CsrfToken::new_random,
             Nonce::new_random,
         )
-        .set_pkce_challenge(challenge);
+        .set_pkce_challenge(challenge)
+        .add_scope(Scope::new("profile".into()));
     for scope in &config.extra_scopes {
-        auth = auth.add_scope(Scope::new(scope.clone()));
-    }
-    let (url, token, nonce) = auth.url();
-    session
-        .insert(
-            "oidc.pending",
-            Pending {
-                state: token.secret().clone(),
-                nonce: nonce.secret().clone(),
-                verifier: verifier.secret().clone(),
-                expires: Utc::now().timestamp() + 300,
-                config_version: config.session_prefix(),
-            },
-        )
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Redirect::to(url.as_str()))
-}
-
-fn mapped_role(config: &OidcConfig, claims: &Claims) -> Result<OperatorRole, &'static str> {
-    if claims
-        .0
-        .get("_claim_names")
-        .and_then(|v| v.get(&config.role_claim))
-        .is_some()
-        || (config.role_claim == "groups" && claims.0.contains_key("hasgroups"))
-    {
-        return Err("incomplete role claim");
-    }
-    let values = claims
-        .0
-        .get(&config.role_claim)
-        .ok_or("missing role claim")?
-        .as_array()
-        .ok_or("role claim must be a string array")?;
-    let mut role = None;
-    for value in values {
-        let name = value.as_str().ok_or("invalid role claim element")?;
-        if let Some(next) = config.role_mappings.get(name) {
-            if role.is_some_and(|prior| prior != next) {
-                return Err("conflicting mapped roles");
-            }
-            role = Some(next);
+        if scope != "openid" && scope != "profile" {
+            request = request.add_scope(Scope::new(scope.clone()));
         }
     }
-    role.cloned().ok_or("no mapped role")
+    let (url, csrf, nonce) = request.url();
+
+    let mut secret = [0u8; 32];
+    getrandom::fill(&mut secret)
+        .map_err(|_| Failure::new(Code::InternalError, "store_login", "random"))?;
+    state
+        .repo
+        .create_oidc_login(&NewOidcLogin {
+            state_hash: sha256(csrf.secret().as_bytes()),
+            browser_hash: sha256(&secret),
+            config_hash: config.config_hash(),
+            secrets: OidcLoginSecrets {
+                nonce: nonce.secret().as_str().into(),
+                pkce_verifier: verifier.secret().as_str().into(),
+            },
+            lifetime: LOGIN_LIFETIME,
+        })
+        .await
+        .map_err(|error| Failure::database("store_login", &error))?;
+
+    let mut response = Redirect::to(url.as_str()).into_response();
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        browser_cookie(
+            URL_SAFE_NO_PAD.encode(secret),
+            CookieDuration::seconds(LOGIN_LIFETIME.as_secs() as i64),
+        ),
+    );
+    Ok(response)
 }
 
+/// `error_description` and `error_uri` are provider text and are never read.
+#[derive(Deserialize)]
+pub struct CallbackParams {
+    state: Option<SecretString>,
+    code: Option<SecretString>,
+    error: Option<String>,
+}
+
+/// Finish directory sign-in (browser only)
 #[utoipa::path(get, path = "/v1/auth/oidc/callback", tag = "auth", params(
-    ("state" = String, Query, description = "Browser login state"),
-    ("code" = String, Query, description = "Single-use authorization code")
+    ("state" = String, Query, description = "Value from the sign-in request"),
+    ("code" = Option<String>, Query, description = "Single-use authorization code"),
+    ("error" = Option<String>, Query, description = "OAuth error code, instead of `code`")
 ), responses(
-    (status = 303, description = "Dashboard session created"),
-    (status = 401, description = "Invalid OIDC response or expired login"),
-    (status = 403, description = "Role mapping denied access"),
-    (status = 404, description = "OIDC is disabled"),
-    (status = 503, description = "OIDC provider unavailable")
+    (status = 303, description = "Redirect to the dashboard when signed in, or to `/login?sso_error=<code>`")
 ))]
 pub async fn callback(
     State(state): State<Arc<AppState>>,
-    session: Session,
-    mut auth: AuthSession,
-    Query(query): Query<Callback>,
-) -> Result<Redirect, StatusCode> {
-    let config = state
-        .settings
-        .http
-        .auth
-        .oidc
-        .as_ref()
-        .ok_or(StatusCode::NOT_FOUND)?;
-    let pending: Pending = session
-        .remove("oidc.pending")
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::UNAUTHORIZED)?;
-    if query.state != pending.state
-        || Utc::now().timestamp() >= pending.expires
-        || pending.config_version != config.session_prefix()
-    {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let (client, http) = client(config)
-        .await
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let tokens = client
-        .exchange_code(AuthorizationCode::new(query.code))
-        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .set_pkce_verifier(PkceCodeVerifier::new(pending.verifier))
-        .request_async(&http)
-        .await
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    // Deserialize the signed token with the deployment-specific additional claims.
-    let token: ClaimsToken = tokens
-        .id_token()
-        .ok_or(StatusCode::UNAUTHORIZED)?
-        .to_string()
-        .parse()
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let claims = token
-        .claims(&client.id_token_verifier(), &Nonce::new(pending.nonce))
-        .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let role = mapped_role(config, claims.additional_claims()).map_err(|reason| {
-        tracing::warn!(reason, "OIDC login denied");
-        StatusCode::FORBIDDEN
-    })?;
-    let expires = claims
-        .expiration()
-        .min(Utc::now() + chrono::Duration::hours(1));
-    let expiry = expires.timestamp();
-    let deadline =
-        OffsetDateTime::from_unix_timestamp(expiry).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    let version = format!("{}{}", pending.config_version, uuid::Uuid::new_v4());
-    let operator = state
-        .repo
-        .upsert_oidc_operator(
-            &config.issuer,
-            claims.subject().as_str(),
-            role,
-            &version,
-            expires,
-        )
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    auth.login(&operator)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    session.set_expiry(Some(Expiry::AtDateTime(deadline)));
-    // The store's absolute expiry also bounds any upgraded WebSocket.
-    session
-        .insert("oidc.deadline", expiry)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Redirect::to("/"))
+    headers: HeaderMap,
+    query: Result<Query<CallbackParams>, QueryRejection>,
+    auth: AuthSession,
+) -> Response {
+    let claimed = match claim(&state, &headers, query).await {
+        Ok(claimed) => claimed,
+        // Nothing was claimed, so this browser's sign-in may still finish.
+        Err(failure) => return failure.into_response(),
+    };
+    let mut response = match finish(&state, claimed, auth).await {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(failure) => failure.into_response(),
+    };
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        browser_cookie(String::new(), CookieDuration::ZERO),
+    );
+    response
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
+struct Claimed<'a> {
+    config: &'a OidcConfig,
+    secrets: OidcLoginSecrets,
+    params: CallbackParams,
+}
 
-    #[test]
-    fn accepted_https_spellings_enforce_tls_on_provider_endpoints() {
-        for scheme in ["https", "HTTPS", "hTtPs"] {
-            let issuer = IssuerUrl::new(format!("{scheme}://sso.example.org")).unwrap();
-            assert!(requires_https(&issuer));
+/// Consume the pending sign-in before looking at what the issuer sent. It
+/// stays consumed whatever happens next.
+async fn claim<'a>(
+    state: &'a AppState,
+    headers: &HeaderMap,
+    query: Result<Query<CallbackParams>, QueryRejection>,
+) -> Result<Claimed<'a>, Failure> {
+    let config = enabled(state)?;
+    let malformed = |reason| Failure::new(Code::InvalidResponse, "claim_login", reason);
+    let expired = |reason| Failure::new(Code::LoginExpired, "claim_login", reason);
+    let Query(params) = query.map_err(|_| malformed("malformed_query"))?;
+    let csrf = params.state.as_ref().ok_or_else(|| malformed("no_state"))?;
+    let browser = browser_hash(headers).ok_or_else(|| expired("no_cookie"))?;
+    let secrets = state
+        .repo
+        .claim_oidc_login(
+            &sha256(csrf.expose_secret().as_bytes()),
+            &browser,
+            &config.config_hash(),
+        )
+        .await
+        .map_err(|error| Failure::database("claim_login", &error))?
+        .ok_or_else(|| expired("no_match"))?;
+    Ok(Claimed {
+        config,
+        secrets,
+        params,
+    })
+}
+
+/// Nothing here touches the browser's session until the grant is committed.
+async fn finish(
+    state: &AppState,
+    claimed: Claimed<'_>,
+    mut auth: AuthSession,
+) -> Result<(), Failure> {
+    let Claimed {
+        config,
+        secrets,
+        params,
+    } = claimed;
+    let code = match (params.code, params.error) {
+        (Some(code), None) => code,
+        (None, Some(error)) => {
+            return Err(Failure::new(Code::ProviderError, "provider", "oauth_error").oauth(&error));
         }
-    }
-
-    #[test]
-    fn token_authentication_uses_supported_secret_methods() {
-        use CoreClientAuthMethod::{ClientSecretBasic, ClientSecretPost, PrivateKeyJwt};
-        use openidconnect::AuthType;
-        assert!(matches!(token_auth_method(None), Ok(AuthType::BasicAuth)));
-        assert!(matches!(
-            token_auth_method(Some(&[ClientSecretPost, ClientSecretBasic])),
-            Ok(AuthType::BasicAuth)
-        ));
-        assert!(matches!(
-            token_auth_method(Some(&[ClientSecretPost])),
-            Ok(AuthType::RequestBody)
-        ));
-        assert!(token_auth_method(Some(&[PrivateKeyJwt])).is_err());
-        assert!(token_auth_method(Some(&[])).is_err());
-    }
-
-    #[test]
-    fn directory_assignments_must_resolve_to_one_role() {
-        let config = OidcConfig {
-            issuer: "https://sso.example.org".into(),
-            client_id: "prefixd".into(),
-            client_secret_env: "OIDC_SECRET".into(),
-            redirect_uri: "https://prefixd.example.org/callback".into(),
-            extra_scopes: vec![],
-            role_claim: "groups".into(),
-            role_mappings: [
-                ("audit".into(), OperatorRole::Viewer),
-                ("engineering".into(), OperatorRole::Viewer),
-                ("admin".into(), OperatorRole::Admin),
-                ("ops".into(), OperatorRole::Operator),
-            ]
-            .into(),
-        };
-        for (value, expected) in [
-            (
-                json!({"groups":["audit","engineering"]}),
-                Some(OperatorRole::Viewer),
-            ),
-            (json!({"groups":["admin"]}), Some(OperatorRole::Admin)),
-            (json!({"groups":["ops"]}), Some(OperatorRole::Operator)),
-            (json!({"groups":["admin","ops"]}), None),
-            (json!({"groups":["ADMIN"]}), None),
-            (json!({"groups":"ops"}), None),
-            (json!({}), None),
-            (json!({"groups":["admin",42]}), None),
-            (
-                json!({"groups":["admin"],"_claim_names":{"groups":"source"}}),
-                None,
-            ),
-        ] {
-            let claims = serde_json::from_value(value).unwrap();
-            assert_eq!(mapped_role(&config, &claims).ok(), expected);
+        _ => {
+            return Err(Failure::new(
+                Code::InvalidResponse,
+                "provider",
+                "malformed_callback",
+            ));
         }
+    };
+    let provider = Provider::discover(config).await?;
+    let token = provider
+        .exchange(
+            code.expose_secret().to_owned(),
+            secrets.pkce_verifier.expose_secret().to_owned(),
+        )
+        .await?;
+    let verified = provider.verify(&token, secrets.nonce.expose_secret().to_owned())?;
+    let role = mapped_role(config, &verified.claims)
+        .map_err(|reason| Failure::new(Code::NoRole, "role", reason))?;
+
+    let read_at = Instant::now();
+    let grant = state
+        .repo
+        .create_oidc_grant(&NewOidcGrant {
+            // The verifier checked that the token's issuer is this exact string.
+            issuer: &config.issuer,
+            subject: &verified.subject,
+            display_name: verified.display_name.as_deref(),
+            role,
+            config_hash: config.config_hash(),
+            lifetime: Duration::from_secs(config.max_session_seconds.into()),
+        })
+        .await
+        .map_err(|error| Failure::database("grant", &error))?;
+    let user = SessionUser::directory(grant, read_at);
+    establish_session(&mut auth, &user)
+        .await
+        .map_err(|_| Failure::new(Code::InternalError, "session", "session_store"))?;
+    tracing::info!(
+        actor = %user.operator.username,
+        role = %user.operator.role,
+        "SSO sign-in succeeded"
+    );
+    Ok(())
+}
+
+/// Turn any other response from the two browser routes into the same redirect,
+/// such as a `429` or a session-store failure outside the handler. Its other
+/// headers are kept.
+pub async fn redirect_failures(request: Request, next: Next) -> Response {
+    let browser_route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| matches!(path.as_str(), LOGIN_PATH | CALLBACK_PATH));
+    let response = next.run(request).await;
+    if !browser_route || response.status().is_redirection() {
+        return response;
     }
+    let failure = match response.status() {
+        StatusCode::TOO_MANY_REQUESTS => Failure::new(Code::RateLimited, "request", "rate_limited"),
+        status => Failure::new(Code::InternalError, "request", "http_status").http(Some(status)),
+    };
+    failure.log();
+    let (mut parts, _) = response.into_parts();
+    parts.status = StatusCode::SEE_OTHER;
+    parts.headers.remove(header::CONTENT_TYPE);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::LOCATION,
+        HeaderValue::from_static(failure.code.location()),
+    );
+    Response::from_parts(parts, axum::body::Body::empty())
 }

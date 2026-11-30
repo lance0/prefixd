@@ -6,7 +6,8 @@ use uuid::Uuid;
 
 use crate::correlation::engine::{SignalGroup, SignalGroupEvent, SignalGroupFilter};
 use crate::domain::{
-    ApiToken, AttackEvent, Mitigation, MitigationStatus, Operator, OperatorRole, WithdrawalRequest,
+    ApiToken, AttackEvent, Mitigation, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant,
+    OidcLoginSecrets, Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
 };
 use crate::error::Result;
 use crate::observability::AuditEntry;
@@ -408,18 +409,6 @@ pub trait RepositoryTrait: Send + Sync {
     async fn list_mitigations_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<Mitigation>>;
 
     // Operators
-    async fn upsert_oidc_operator(
-        &self,
-        _issuer: &str,
-        _subject: &str,
-        _role: OperatorRole,
-        _version: &str,
-        _expires: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Operator> {
-        Err(crate::error::PrefixdError::Config(
-            "OIDC identity storage unavailable".into(),
-        ))
-    }
     async fn get_operator_by_username(&self, username: &str) -> Result<Option<Operator>>;
     async fn get_operator_by_id(&self, id: Uuid) -> Result<Option<Operator>>;
     async fn create_operator(
@@ -431,8 +420,42 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<Operator>;
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()>;
     async fn update_operator_password(&self, id: Uuid, password_hash: &str) -> Result<()>;
+    /// Delete a local operator and its notification preferences. Deleting the
+    /// last local Admin is a `Conflict`, even when two deletes run at once.
     async fn delete_operator(&self, id: Uuid) -> Result<bool>;
     async fn list_operators(&self) -> Result<Vec<Operator>>;
+
+    // Directory sign-in (ADR 035). Directory accounts are never `operators`
+    // rows, and a role exists only on one sign-in's grant.
+    async fn create_oidc_login(&self, login: &NewOidcLogin) -> Result<()>;
+    /// Consume a pending sign-in. Only one of two identical callbacks gets it,
+    /// and a mismatch or an expired row consumes nothing.
+    async fn claim_oidc_login(
+        &self,
+        state_hash: &Sha256Hash,
+        browser_hash: &Sha256Hash,
+        config_hash: &Sha256Hash,
+    ) -> Result<Option<OidcLoginSecrets>>;
+    /// Create or reactivate the account and add one grant, in one transaction
+    /// that holds the account's row lock.
+    async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<OidcGrant>;
+    /// The grant when both IDs and the configuration match and it has not
+    /// expired by the database clock.
+    async fn get_oidc_grant(
+        &self,
+        identity_id: Uuid,
+        grant_id: Uuid,
+        config_hash: &Sha256Hash,
+    ) -> Result<Option<OidcGrant>>;
+    async fn delete_oidc_grant(&self, grant_id: Uuid) -> Result<()>;
+    /// Every directory account, deleted ones included.
+    async fn list_sso_accounts(&self) -> Result<Vec<SsoAccount>>;
+    /// Mark the account deleted and remove all its grants, under any
+    /// configuration, and its notification preferences. `false` when it is
+    /// unknown or already deleted.
+    async fn delete_sso_account(&self, identity_id: Uuid) -> Result<bool>;
+    /// Remove expired pending sign-ins and grants. Expiry never depends on it.
+    async fn delete_expired_oidc(&self) -> Result<()>;
 
     // API tokens (ADR 034). The plaintext is never stored; rows hold its SHA-256.
     /// Store a token and its creation audit entry in one transaction. A name

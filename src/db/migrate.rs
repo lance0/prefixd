@@ -153,8 +153,8 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
     ),
     (
         27,
-        "oidc_operators",
-        include_str!("../../migrations/027_oidc_operators.sql"),
+        "oidc_sign_in",
+        include_str!("../../migrations/027_oidc_sign_in.sql"),
     ),
 ];
 

@@ -18,7 +18,7 @@ use super::{
     ratelimit::{RateLimiter, rate_limit_middleware},
 };
 use crate::AppState;
-use crate::auth::AuthBackend;
+use crate::auth::{AuthBackend, oidc};
 use crate::ws;
 
 /// Public routes that never read the session. They sit outside the auth
@@ -30,14 +30,16 @@ fn sessionless_routes() -> Router<Arc<AppState>> {
         .route("/v1/ready", get(handlers::ready))
         .route("/metrics", get(handlers::metrics))
         .route("/openapi.json", get(openapi_json))
+        // Outside the session layer, so starting or abandoning a directory
+        // sign-in cannot change or end an existing session.
+        .route("/v1/auth/oidc/login", get(oidc::start))
 }
 
 /// Public routes that read the session (no auth required to reach them)
 fn public_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/health/detail", get(handlers::health_detail))
-        .route("/v1/auth/oidc/login", get(crate::auth::oidc::start))
-        .route("/v1/auth/oidc/callback", get(crate::auth::oidc::callback))
+        .route("/v1/auth/oidc/callback", get(oidc::callback))
         .route("/v1/auth/login", post(handlers::login))
 }
 
@@ -151,6 +153,11 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/v1/operators/{id}",
             axum::routing::delete(handlers::delete_operator),
         )
+        .route("/v1/sso-accounts", get(handlers::list_sso_accounts))
+        .route(
+            "/v1/sso-accounts/{id}",
+            axum::routing::delete(handlers::delete_sso_account),
+        )
         .route(
             "/v1/tokens",
             get(handlers::list_tokens).post(handlers::create_token),
@@ -225,10 +232,14 @@ fn common_layers(router: Router, state: &AppState) -> Router {
 
     // Apply rate limiting middleware (always configured — RateLimitConfig has defaults)
     let limiter = RateLimiter::new(state.settings.http.rate_limit.clone());
-    router.layer(axum::middleware::from_fn_with_state(
-        limiter,
-        rate_limit_middleware,
-    ))
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            limiter,
+            rate_limit_middleware,
+        ))
+        // Outside the session and rate-limit layers, whose own failures would
+        // otherwise leave a browser on a blank page.
+        .layer(axum::middleware::from_fn(oidc::redirect_failures))
 }
 
 /// Create the production router with PostgreSQL session store

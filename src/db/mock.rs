@@ -13,7 +13,8 @@ use crate::correlation::engine::{
     SignalGroupStatus,
 };
 use crate::domain::{
-    ApiToken, AttackEvent, Mitigation, MitigationStatus, Operator, OperatorRole, WithdrawalRequest,
+    ApiToken, AttackEvent, Mitigation, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant,
+    OidcLoginSecrets, Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
 };
 use crate::error::{PrefixdError, Result};
 use crate::observability::AuditEntry;
@@ -1917,13 +1918,64 @@ impl RepositoryTrait for MockRepository {
 
     async fn delete_operator(&self, id: Uuid) -> Result<bool> {
         let mut operators = self.operators.lock().unwrap();
+        let mut admins = operators.iter().filter(|o| o.role == OperatorRole::Admin);
+        if admins.next().is_some_and(|o| o.operator_id == id) && admins.next().is_none() {
+            return Err(PrefixdError::Conflict(
+                "the last local admin cannot be deleted".into(),
+            ));
+        }
         let len_before = operators.len();
         operators.retain(|o| o.operator_id != id);
+        self.notification_prefs.lock().unwrap().remove(&id);
         Ok(operators.len() < len_before)
     }
 
     async fn list_operators(&self) -> Result<Vec<Operator>> {
         Ok(self.operators.lock().unwrap().clone())
+    }
+
+    // Directory sign-in depends on PostgreSQL's row locks and clock, so it is
+    // tested against PostgreSQL. This mock holds no directory accounts.
+    async fn create_oidc_login(&self, _login: &NewOidcLogin) -> Result<()> {
+        Err(PrefixdError::Internal("SSO needs PostgreSQL".into()))
+    }
+
+    async fn claim_oidc_login(
+        &self,
+        _state_hash: &Sha256Hash,
+        _browser_hash: &Sha256Hash,
+        _config_hash: &Sha256Hash,
+    ) -> Result<Option<OidcLoginSecrets>> {
+        Ok(None)
+    }
+
+    async fn create_oidc_grant(&self, _grant: &NewOidcGrant<'_>) -> Result<OidcGrant> {
+        Err(PrefixdError::Internal("SSO needs PostgreSQL".into()))
+    }
+
+    async fn get_oidc_grant(
+        &self,
+        _identity_id: Uuid,
+        _grant_id: Uuid,
+        _config_hash: &Sha256Hash,
+    ) -> Result<Option<OidcGrant>> {
+        Ok(None)
+    }
+
+    async fn delete_oidc_grant(&self, _grant_id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn list_sso_accounts(&self) -> Result<Vec<SsoAccount>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_sso_account(&self, _identity_id: Uuid) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn delete_expired_oidc(&self) -> Result<()> {
+        Ok(())
     }
 
     async fn create_api_token(

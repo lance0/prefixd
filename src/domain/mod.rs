@@ -1,6 +1,7 @@
 mod api_token;
 mod blackhole;
 mod destination;
+mod directory;
 mod event;
 mod export_evidence;
 mod flowspec;
@@ -16,6 +17,7 @@ mod withdrawal;
 pub use api_token::*;
 pub use blackhole::*;
 pub use destination::*;
+pub use directory::*;
 pub use event::*;
 pub use export_evidence::*;
 pub use flowspec::*;

@@ -13169,7 +13169,7 @@ mod anonymous_auth {
         let backend = AuthBackend::new(repo.clone(), AuthMode::None);
         assert!(
             backend
-                .get_user(&operator.operator_id)
+                .get_user(&prefixd::auth::SessionId::Local(operator.operator_id))
                 .await
                 .unwrap()
                 .is_none()

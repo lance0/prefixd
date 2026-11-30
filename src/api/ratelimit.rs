@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::auth::oidc;
 use crate::config::RateLimitConfig;
 use crate::observability::metrics::HTTP_RATE_LIMITED;
 
@@ -25,7 +26,7 @@ pub enum RateLimitClass {
     Mutation,
     /// `GET` and other safe methods on matched routes.
     Read,
-    /// `POST /v1/auth/login` and unmatched routes of any method, so a login
+    /// `POST /v1/auth/login`, both directory sign-in routes and unmatched routes of any method, so a login
     /// storm or junk requests through a shared proxy never reach `mutation`.
     Auth,
 }
@@ -53,7 +54,7 @@ impl RateLimitClass {
     fn of(method: &Method, route: Option<&str>) -> Option<Self> {
         let route = match route {
             Some("/v1/health" | "/v1/ready" | "/metrics") => return None,
-            None | Some("/v1/auth/login" | "/v1/auth/oidc/login" | "/v1/auth/oidc/callback") => {
+            None | Some("/v1/auth/login" | oidc::LOGIN_PATH | oidc::CALLBACK_PATH) => {
                 return Some(Self::Auth);
             }
             Some(route) => route,
@@ -269,6 +270,8 @@ mod tests {
                 Some(Mutation),
             ),
             (Method::POST, Some("/v1/auth/login"), Some(Auth)),
+            (Method::GET, Some(oidc::LOGIN_PATH), Some(Auth)),
+            (Method::GET, Some(oidc::CALLBACK_PATH), Some(Auth)),
             (
                 Method::DELETE,
                 Some("/v1/safelist/{*prefix}"),

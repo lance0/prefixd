@@ -79,7 +79,9 @@ urlencoding = "2"
 
 # OpenAPI
 utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
-openidconnect = "4.1.0"
+# No default features: those add reqwest 0.12 with a bundled CA list. Issuer
+# requests use the reqwest above and the system trust store (ADR 035).
+openidconnect = { version = "4.1.0", default-features = false, features = ["accept-rfc3339-timestamps", "accept-string-booleans"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"], optional = true }

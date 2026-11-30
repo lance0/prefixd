@@ -152,8 +152,8 @@ impl AuthPrincipal {
             )),
             AuthMode::Credentials => match bearer(headers) {
                 None => session
-                    .and_then(|session| session.user.clone())
-                    .map(|operator| Principal::Operator(operator, Credential::Session)),
+                    .and_then(|session| session.user.as_ref())
+                    .map(|user| Principal::Operator(user.operator.clone(), Credential::Session)),
                 Some(None) => {
                     return Err(PrefixdError::Unauthorized(
                         "send exactly one Authorization header".into(),
@@ -437,8 +437,8 @@ pub fn authorize_webhook_hmac(
 /// The audit actor prefix of an HMAC webhook adapter, `webhook:<adapter>`.
 pub const WEBHOOK_ACTOR_PREFIX: &str = "webhook:";
 
-/// Identity management needs a session: an operator signed in with a
-/// password. It covers API tokens, operator accounts and passwords. No token
+/// Identity management needs a session: someone signed in with a password or
+/// through the directory. It covers API tokens, accounts and passwords. No token
 /// can reach it, admin tokens included, and neither can an mTLS client or
 /// `none` mode: a stolen admin token that could mint a token, create an Admin
 /// operator or reset a password could sign in and survive its own revocation.

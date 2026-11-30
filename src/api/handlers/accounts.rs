@@ -83,6 +83,20 @@ pub struct LoginResponse {
     pub operator_id: Uuid,
     pub username: String,
     pub role: String,
+    /// A directory user's own display name, when the issuer sent one
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+
+impl From<crate::auth::SessionUser> for LoginResponse {
+    fn from(user: crate::auth::SessionUser) -> Self {
+        Self {
+            operator_id: user.operator.operator_id,
+            username: user.operator.username,
+            role: user.operator.role.to_string(),
+            display_name: user.display_name,
+        }
+    }
 }
 
 /// Login with username and password
@@ -126,24 +140,22 @@ pub async fn login(
         password: req.password,
     };
 
-    let operator = match auth_session.authenticate(creds).await {
-        Ok(Some(op)) => op,
+    let user = match auth_session.authenticate(creds).await {
+        Ok(Some(user)) => user,
         Ok(None) => return Err(StatusCode::UNAUTHORIZED),
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
-    auth_session.login(&operator).await.map_err(|e| {
-        tracing::error!(target: "prefixd::api::handlers", error = %e, "login failed");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    crate::auth::establish_session(&mut auth_session, &user)
+        .await
+        .map_err(|e| {
+            tracing::error!(target: "prefixd::api::handlers", error = %e, "login failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     clear_login_attempts(&username).await;
 
-    Ok(Json(LoginResponse {
-        operator_id: operator.operator_id,
-        username: operator.username,
-        role: operator.role.to_string(),
-    }))
+    Ok(Json(user.into()))
 }
 
 /// Logout current session
@@ -156,6 +168,15 @@ pub async fn login(
     )
 )]
 pub async fn logout(mut auth_session: crate::auth::AuthSession) -> StatusCode {
+    // For a directory session either deletion ends access. The grant goes first
+    // so a session that another request saves again has nothing to use.
+    let grant = auth_session
+        .user
+        .as_ref()
+        .and_then(crate::auth::SessionUser::grant);
+    if let Some(grant) = grant {
+        auth_session.backend.revoke_grant(grant).await;
+    }
     if let Err(e) = auth_session.logout().await {
         tracing::warn!(target: "prefixd::api::handlers", error = %e, "logout failed");
     }
@@ -175,12 +196,8 @@ pub async fn logout(mut auth_session: crate::auth::AuthSession) -> StatusCode {
 pub async fn get_me(
     auth_session: crate::auth::AuthSession,
 ) -> Result<Json<LoginResponse>, StatusCode> {
-    let operator = auth_session.user.ok_or(StatusCode::UNAUTHORIZED)?;
-    Ok(Json(LoginResponse {
-        operator_id: operator.operator_id,
-        username: operator.username,
-        role: operator.role.to_string(),
-    }))
+    let user = auth_session.user.ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(Json(user.into()))
 }
 
 // Operator management handlers (admin only)
@@ -362,7 +379,8 @@ pub async fn create_operator(
         (status = 204, description = "Operator deleted"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Requires a signed-in session (Admin, or the operator itself for its own password); tokens, mTLS clients and auth mode none are refused"),
-        (status = 404, description = "Operator not found")
+        (status = 404, description = "Operator not found"),
+        (status = 409, description = "The last local Admin cannot be deleted")
     )
 )]
 pub async fn delete_operator(
@@ -382,7 +400,7 @@ pub async fn delete_operator(
 
     let deleted = state.repo.delete_operator(id).await.map_err(|e| {
         tracing::error!(target: "prefixd::api::handlers", error = %e, "delete_operator failed");
-        StatusCode::INTERNAL_SERVER_ERROR
+        e.status_code()
     })?;
 
     if deleted {
@@ -449,10 +467,6 @@ pub async fn change_password(
         } else {
             StatusCode::NOT_FOUND
         })?;
-
-    if target.password_hash.expose_secret().starts_with("oidc:") {
-        return Err(StatusCode::FORBIDDEN);
-    }
 
     // Verify current password (required for self-change, skipped for admin reset of other users)
     if is_self {

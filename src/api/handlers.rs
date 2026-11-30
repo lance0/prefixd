@@ -70,6 +70,12 @@ pub use manual_flowspec::{
 };
 pub use vpn_flowspec::*;
 
+mod sso_accounts;
+pub use sso_accounts::SsoAccountListResponse;
+pub(crate) use sso_accounts::{
+    __path_delete_sso_account, __path_list_sso_accounts, delete_sso_account, list_sso_accounts,
+};
+
 mod tokens;
 pub use tokens::{
     __path_create_token, __path_list_tokens, __path_revoke_token, CreatedToken, TokenListResponse,
