@@ -173,16 +173,17 @@ audit write changes. Local usernames cannot contain `:`, so the two kinds of
 actor cannot collide.
 
 **Display name.** It comes from the ID token's `preferred_username`, or `name`
-if `preferred_username` is missing or unusable. The username comes first
-because the display name mainly helps an Admin match an actor to a person, and
-full names are often shared. A usable value is a string that is not empty
-after cleaning. Cleaning removes control characters, Unicode line and
-paragraph separators and bidirectional controls, then trims the value and cuts
-it to 128 characters. If neither claim is usable, the name is null and sign-in
-still succeeds. Each sign-in replaces the stored name. The name is never used
-for authorization or written to audit rows or logs. The issuer may let users
-choose their own name, so always show the ID beside it. Entra needs the
-`profile` scope to include
+if `preferred_username` is missing or unusable. The username comes first because
+the display name mainly helps an Admin match an actor to a person, and full
+names are often shared. A usable value is not empty after cleaning. Cleaning
+removes control characters, Unicode line and paragraph separators and
+bidirectional controls, then trims the value and cuts it to 128 characters. If
+both claims are missing, null or empty after cleaning, the name is null and
+sign-in still succeeds. If either claim is present but is neither a string nor
+null, the ID token is invalid and sign-in fails as `invalid_response`. Each
+sign-in replaces the stored name. The name is never used for authorization or
+written to audit rows or logs. The issuer may let users choose their own name,
+so always show the ID beside it. Entra needs the `profile` scope to include
 [these claims](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference).
 
 | Surface | Shows | Who |
@@ -522,6 +523,9 @@ refused. This protects the API; it cannot stop direct SQL changes.
   That includes issuers that use only HMAC, ES512 or EdDSA with Ed448. Issuers
   that encrypt ID tokens, or give the role claim as a lone string, cannot
   connect either.
+- An issuer also cannot connect if its ID tokens have another standard claim of
+  a type that `openidconnect` refuses, beyond the two alternate forms
+  [section 9](#9-connections-to-the-issuer) allows.
 
 ### Compatibility and upgrade
 
