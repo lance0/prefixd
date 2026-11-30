@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
+  1.2.3 update it requires, and cookie 0.18.1 → 0.18.3 in both lockfiles. They
+  fix a stack overflow in `Url::origin()` on nested `blob:` URLs
+  (RUSTSEC-2026-0592) and nonce reuse in `PrivateJar` after a process forks
+  (RUSTSEC-2026-0594). A source search of the Linux build found no calls to
+  `Url::origin()` outside `url`, and `cookie` is built without private cookies.
+- **chrono** — Added a cargo-deny exception for RUSTSEC-2026-0543. The crate is
+  unmaintained and has no patched release; prefixd and SQLx still use it.
+
 ## [0.28.0] - 2026-11-16
 
 ### Upgrade notes
