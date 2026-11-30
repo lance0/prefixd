@@ -466,6 +466,9 @@ jobs:
           # Cache export failures must not fail an otherwise successful build.
           cache-to: type=gha,scope=${{ matrix.image }},mode=max,ignore-error=true
 
+      - name: Check that the SSO callback query stays out of nginx logs
+        run: scripts/test-nginx-logs.sh
+
       - name: Check Compose profiles, inventory mounts and configuration persistence
         if: matrix.image == 'prefixd'
         env:
