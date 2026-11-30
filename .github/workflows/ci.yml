@@ -375,8 +375,10 @@ jobs:
           # Everything else is resolved by bumping the dependency in Cargo.lock
           # -- or by dropping our own use of it (rustls-pemfile was replaced by
           # rustls-pki-types).
-          # RUSTSEC-2023-0071: OIDC uses RSA public keys for token verification.
-          # The private-key timing advisory is also present through optional SQLx MySQL.
+          # RUSTSEC-2023-0071: rsa private-key timing. The fix needs rsa 0.10, but
+          #   openidconnect 4.1.0 requires 0.9 and uses it here only to check
+          #   signatures with public keys. Also locked through sqlx's optional
+          #   mysql driver, which is never compiled (postgres only).
           # RUSTSEC-2026-0459: libsqlite3-sys - fixed in 0.39.0, but
           #   sqlx-sqlite 0.8.6 requires ^0.30.1 and 0.9.0 still caps <0.38.0,
           #   so the patch is unreachable; the sqlite driver is optional and

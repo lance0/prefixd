@@ -7,12 +7,15 @@
 # 0.7.1 release has an incompatible requirement. Revisit when testcontainers
 # accepts 0.7 or replaces the crate.
 # The separate full-lock cargo-audit gate retains the explicit exceptions for
-# rsa (OIDC public-key verification and optional SQLx MySQL) and libsqlite3-sys (optional
-# SQLx SQLite, capped below the patched 0.39.0 by sqlx).
-# Chrono has no maintained 0.4 release. It is part of our SQLx timestamp and
-# OIDC interfaces. Revisit when those APIs can migrate to time or jiff.
-# The RSA finding concerns private-key operations. The OIDC client only
-# verifies issuer signatures. The bans rule below rejects new consumers.
+# rsa (OIDC signature checks and optional SQLx MySQL) and libsqlite3-sys
+# (optional SQLx SQLite, capped below the patched 0.39.0 by sqlx).
+# RUSTSEC-2026-0543: chrono is unmaintained and has no patched release. prefixd,
+# sqlx-postgres and openidconnect all use its types. Revisit when they can move
+# to time or jiff.
+# RUSTSEC-2023-0071: rsa can leak a private key through operation timing. The fix
+# needs 0.10, but openidconnect 4.1.0 requires 0.9. prefixd has no RSA private
+# key in this path: it only checks issuer signatures with public keys. The bans
+# rule below rejects any other user of rsa.
 ignore = ["RUSTSEC-2026-0440", "RUSTSEC-2026-0543", "RUSTSEC-2023-0071"]
 
 [licenses]
@@ -45,7 +48,7 @@ exceptions = [
 multiple-versions = "warn"
 wildcards = "deny"
 deny = [
-    { crate = "rsa:<0.10", wrappers = ["openidconnect"], reason = "Only OIDC verification may use the advisory-affected RSA implementation" },
+    { crate = "rsa:<0.10", wrappers = ["openidconnect"], reason = "only openidconnect may use this rsa, to check signatures with public keys" },
 ]
 
 [sources]
