@@ -91,9 +91,11 @@ command palette still need complete pagination.
 
 ## Later work
 
-[Directory group mapping](docs/adr/035-directory-group-mapping.md) is proposed
-for dashboard access. The draft uses one configurable OIDC issuer per installation.
-See the [dashboard SSO guide](docs/how-to/oidc.md).
+[Directory sign-in](docs/adr/035-directory-group-mapping.md) for the dashboard is
+accepted, with implementation in progress, and uses one OIDC issuer per
+installation. Live Entra, AD FS, production HTTPS and a full sign-in through nginx
+and the dashboard still need testing. Accepting a single string as the role claim
+also depends on what those issuers send. See the [setup guide](docs/how-to/oidc.md).
 
 Provider-scoped upstream RTBH for saturated transit or exchange ports is
 an accepted design in [ADR 029](docs/adr/029-upstream-blackholing.md), with no

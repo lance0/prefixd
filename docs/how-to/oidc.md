@@ -1,77 +1,274 @@
-# Connect a dashboard to an OpenID Connect provider
+# Sign in to the dashboard with a directory account
 
-Register prefixd as a confidential web application with the installation's
-identity provider. Register the exact callback URL below, replacing
-`prefixd.example.org` with the dashboard's public HTTPS hostname. The browser
-and controller both need to reach the issuer. Set the client secret in the
-controller process environment. For Compose, pass the variable to the selected
-controller service and recreate that service.
+prefixd can sign dashboard users in through one OpenID Connect issuer, such as
+Microsoft Entra ID or Keycloak, and take their role from directory groups. Local
+accounts keep working beside it. [ADR 035](../adr/035-directory-group-mapping.md)
+explains the design.
 
-Add one `oidc` block under the existing `http.auth` in `prefixd.yaml`:
+[Before you start](#before-you-start) · [Configure prefixd](#configure-prefixd) ·
+[Issuers](#issuers) · [Private CA](#private-ca) ·
+[Sessions and roles](#sessions-and-roles) · [Remove access](#remove-access) ·
+[Accounts and audit](#accounts-and-audit) · [Failed sign-ins](#failed-sign-ins) ·
+[Callback logs](#callback-logs) · [What has been tested](#what-has-been-tested)
 
-```yaml
-http:
-  auth:
-    mode: credentials
-    oidc:
-      issuer: https://login.microsoftonline.com/YOUR-TENANT-ID/v2.0
-      client_id: YOUR-APPLICATION-ID
-      client_secret_env: PREFIXD_OIDC_SECRET
-      redirect_uri: https://prefixd.example.org/api/prefixd/v1/auth/oidc/callback
-      role_claim: roles
-      role_mappings:
-        prefixd.viewer: viewer
-        prefixd.operator: operator
-        prefixd.admin: admin
-```
+## Before you start
 
-**Entra ID.** Define app roles with the three values above in the app
-registration. Under Enterprise applications, assign each directory group to
-its intended app role. Entra sends these assignments in the ID token's
-`roles` array. Group-based assignment requires an eligible Entra license.
-[Microsoft app role setup](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-app-roles-in-apps)
+- Use `http.auth.mode: credentials` and serve the dashboard over HTTPS with
+  secure cookies. Both are required.
+- Keep at least one local Admin account. Local sign-in does not contact the
+  issuer, so it still works when the issuer is down. prefixd refuses to delete
+  the last local Admin, and directory accounts do not count toward it.
+- Keep the controller's clock synchronized. ID token expiry is checked with no
+  allowance for clock differences.
+- Make sure the controller can reach the issuer over HTTPS. The browser must be
+  able to reach it too.
+- Upgrade every controller that shares the database first. The
+  [schema change is one-way](upgrading.md#dashboard-sso-and-schema-version-27).
 
-**Keycloak.** Create an OpenID Connect client with client authentication and
-standard flow enabled. Register the same callback. Add a Group Membership
-mapper on the client's dedicated scope with token claim name `groups`,
-inclusion in the ID token enabled and full group path enabled. Replace the
-issuer with the realm issuer (such as `https://sso.example.org/realms/network`),
-supply the Keycloak client ID and secret, and use the following mapping in
-the connection:
+## Configure prefixd
 
-```yaml
-role_claim: groups
-role_mappings:
-  /netops/audit: viewer
-  /netops/on-call: operator
-```
+1. Register prefixd with the issuer as a confidential web application that uses
+   the authorization code flow.
 
-A provider that requires an optional scope to emit the claim can request it
-with `extra_scopes: [groups]`. A claim name alone does not imply a scope.
-The controller always requests `openid`.
+2. Register this exact callback, with your dashboard's public hostname:
 
-Restart prefixd and choose **Sign in with SSO** on the dashboard. After
-login, inspect the account menu or `GET /v1/auth/me` for the effective role.
-The controller log distinguishes a missing or malformed claim, no matching
-group, and conflicting roles. Use a top-level ID token claim containing an
-array of strings. Matching is exact and case-sensitive. Multiple matching
-values must grant the same role.
+   ```text
+   https://prefixd.example.org/api/prefixd/v1/auth/oidc/callback
+   ```
 
-The issuer and subject identify the operator. Its generated `oidc:` username
-is stable across subsequent logins. The session expires at the earlier of
-the ID token expiry and one hour after login. A successful new login replaces that operator's
-previous HTTP session grant with the current role. Removing all mapped groups
-denies the next login. An already-issued grant can last until its deadline. An already-open feed closes by its original
-deadline. Changing or removing the OIDC configuration invalidates existing SSO
-sessions on restart. Local credential login remains available for recovery.
+   This path goes through the dashboard, so a user still gets back to the login
+   page if the dashboard cannot reach the controller. The shipped nginx
+   configuration also sends `/v1/auth/oidc/callback` straight to the controller.
+   If that connection fails, the user sees an nginx error page instead.
 
-**LDAP via Dex.** Point prefixd at the Dex issuer, configure the LDAP
-connector's user and group searches in Dex, and set `extra_scopes: [groups]`
-and `role_claim: groups` in prefixd. Map the exact group values Dex emits.
-[Dex LDAP connector](https://dexidp.io/docs/connectors/ldap/)
+3. Put the client secret in the controller's environment. With Compose, add the
+   variable to the controller service. With systemd, use
+   `/etc/default/prefixd`.
 
-On 2026-11-19, separate local fixtures exercised Keycloak 26.4.0 and Dex
-2.43.1 with OpenLDAP. Each issuer authenticated a user through its login form.
-The controller created a PostgreSQL-backed viewer session and returned 403
-from the admin operator list. These checks used loopback HTTP and exercised
-the Rust routes directly. The Entra setup above still needs a tenant test.
+4. Add one `oidc` block to `prefixd.yaml`:
+
+   ```yaml
+   http:
+     auth:
+       mode: credentials
+       oidc:
+         issuer: https://sso.example.org/realms/network
+         client_id: prefixd
+         client_secret_env: PREFIXD_OIDC_SECRET
+         redirect_uri: https://prefixd.example.org/api/prefixd/v1/auth/oidc/callback
+         role_claim: groups
+         role_mappings:
+           /netops/audit: viewer
+           /netops/on-call: operator
+           /netops/leads: admin
+   ```
+
+   `issuer` must match the issuer's own `iss` value exactly, including any
+   trailing slash. The [configuration reference](../reference/configuration.md#directory-sign-in)
+   lists every key.
+
+5. Check the configuration in the same environment, then restart prefixd:
+
+   ```bash
+   prefixd --check --config /etc/prefixd
+   ```
+
+   The check and startup both refuse a missing or empty client secret. Neither
+   contacts the issuer.
+
+6. Open the dashboard and choose **Sign in with SSO**. The account menu shows
+   your role.
+
+### Signing algorithms
+
+Where your issuer supports it, configure this client's ID tokens to be signed
+with ES256, ES384 or EdDSA (Ed25519). RS256 with an RSA key of at least 2048
+bits is also supported, as are RS384, RS512, PS256, PS384 and PS512. The issuer
+must also advertise the algorithm it uses.
+
+prefixd refuses `none` and every HMAC algorithm, such as HS256. It ignores RSA
+keys smaller than 2048 bits, so a token signed by one is refused. The RSA
+library refuses keys larger than 4096 bits. These rules apply only to the keys
+that sign ID tokens. None of these algorithms is quantum-safe.
+
+## Issuers
+
+### Microsoft Entra ID
+
+Entra signs ID tokens with RS256, which prefixd supports, so no algorithm change
+is needed.
+
+1. In the app registration, define one app role for each prefixd role, such as
+   `prefixd.viewer`, `prefixd.operator` and `prefixd.admin`.
+2. Under **Enterprise applications**, assign each directory group to its app
+   role. Assigning groups needs a license that supports it
+   ([Microsoft's guide](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-app-roles-in-apps)).
+3. Use your tenant's own issuer, and map the role values:
+
+   ```yaml
+   issuer: https://login.microsoftonline.com/YOUR-TENANT-ID/v2.0
+   role_claim: roles
+   role_mappings:
+     prefixd.viewer: viewer
+     prefixd.operator: operator
+     prefixd.admin: admin
+   ```
+
+Prefer app roles to the `groups` claim. When a user is in too many groups, Entra
+leaves the list out of the token, and prefixd then denies the sign-in. Entra
+also gives each application its own subject for a user. If you replace the app
+registration, every user gets a new prefixd account and audit ID.
+
+### Keycloak
+
+1. Create an OpenID Connect client with client authentication and the standard
+   flow enabled.
+2. On the client's dedicated scope, add a **Group Membership** mapper. Set the
+   token claim name to `groups`, include it in the ID token, and turn on the full
+   group path.
+3. In the client's advanced settings, choose an ID token signature algorithm
+   from [the list above](#signing-algorithms), and make sure the realm has an
+   active key for it.
+
+The configuration above matches this setup. Keycloak's short access token
+lifetime does not shorten prefixd sessions.
+
+### AD or LDAP without OIDC
+
+prefixd does not connect to LDAP, SAML or RADIUS. Put an OIDC issuer in front of
+the directory:
+
+- **LDAP or Active Directory:** use Keycloak with LDAP user federation, or Dex
+  with its [LDAP connector](https://dexidp.io/docs/connectors/ldap/). For Dex,
+  set `extra_scopes: [groups]` and `role_claim: groups`.
+- **SAML:** use Keycloak as an identity broker.
+
+That issuer searches the groups, so check that it includes nested groups and
+each user's primary group if your roles depend on them.
+
+## Private CA
+
+prefixd checks the issuer's certificate against the operating system's trust
+store. You cannot turn this check off.
+
+- **Bare metal:** add the CA with `update-ca-certificates` (Debian, Ubuntu) or
+  `update-ca-trust` (RHEL, Fedora), then restart prefixd.
+- **Compose:** see [add a private CA](deployment.md#add-a-private-ca-with-compose).
+
+## Sessions and roles
+
+- **Roles:** if several groups are mapped, the highest role wins: `admin`, then
+  `operator`, then `viewer`. Values must match exactly, including case.
+- **Denied sign-ins:** sign-in is denied when no value is mapped, or when the
+  claim is missing, is not an array of strings, or is incomplete. A single
+  string is not accepted as an array.
+- **Length:** a session lasts up to `max_session_seconds`, 8 hours by default.
+  Activity does not extend it, and the ID token's expiry does not shorten it.
+  The live event feed closes at the same time.
+- **Several devices or controllers:** each sign-in has its own role and end
+  time. Signing in somewhere else does not change a session you already have.
+- **Configuration changes:** changing anything in the `oidc` block, or removing
+  it, ends that controller's directory sessions when it restarts. Changing the
+  client secret's value does not.
+- **Sign out:** this ends the prefixd session in this browser only. It does not
+  sign the user out of the identity provider, so **Sign in with SSO** may not ask
+  for a password next time.
+
+## Remove access
+
+prefixd checks groups only at sign-in. Someone whose group is removed keeps
+their current session until it ends, which is up to 8 hours with the default
+setting. Deleting their account alone does not keep them out, because they can
+sign in again while they still have a mapped group.
+
+1. **At the identity provider, remove the mapped group or app assignment, or
+   disable the user.**
+2. In prefixd, open **Administration → Users → Directory accounts** and delete
+   the account. This ends all its sessions on every controller that shares the
+   database. A live event feed that is already open stays open until its session
+   would have ended.
+3. Review the API tokens and local accounts the person created. These keep
+   working after the account is deleted. Use the account's audit ID from the
+   same table:
+
+   ```bash
+   prefixdctl tokens list --created-by oidc:ACCOUNT-ID
+   ```
+
+   In the operator list, check `created_by` for the same value. Revoke or
+   replace what you find.
+
+## Accounts and audit
+
+The issuer and subject identify each account. prefixd never links accounts by
+username or email, so a local account with the same name stays separate.
+
+Audit entries and `created_by` use the actor `oidc:ACCOUNT-ID`. It never changes,
+even if the person's name changes or the account is deleted and they sign in
+again. Admins can match it to an issuer, subject and display name under
+**Directory accounts**, which also lists deleted accounts, or with
+[`GET /v1/sso-accounts`](../reference/api.md#directory-accounts-admin-session-only).
+Both need a signed-in Admin session.
+
+The display name is `preferred_username`, or `name` if that is empty. It is never
+used for authorization. Some issuers let users choose it, so identify people by
+the audit ID, issuer and subject.
+
+**Personal data.** prefixd keeps each account's issuer, subject and display name
+after deletion, so old audit entries can still be matched to a person. There is
+no setting that removes them. Cover this in your retention policy and database
+backups.
+
+## Failed sign-ins
+
+After a failed sign-in, the login page shows a fixed message. The controller logs
+`SSO sign-in failed` with a `stage` and a `reason`. It never logs the issuer's own
+text.
+
+| `sso_error` in the URL | What to check |
+| --- | --- |
+| `not_enabled` | The controller has no `oidc` block. |
+| `login_expired` | The sign-in took more than 5 minutes, was used twice, or was replaced in another tab. The browser may also have blocked its cookie, or controllers behind one hostname may have different `oidc` blocks. |
+| `provider_error` | The issuer returned an error. `oauth_error` in the log has the code if it is a standard one. |
+| `provider_unavailable` | `reason` has the cause. `untrusted_certificate` means the [CA is missing](#private-ca). `issuer_mismatch` means `issuer` is not an exact match. `oauth_error: invalid_client` means the client ID or secret is wrong. `timeout` means the issuer took more than 10 seconds in total. `no_supported_signing_algorithm` is covered under [signing algorithms](#signing-algorithms). |
+| `invalid_response` | At the `id_token` stage, check the clock, client ID and signing key. `malformed` can mean a name claim is not a string, or another standard claim has the wrong type. |
+| `no_role` | `missing_claim`, `malformed_claim`, `incomplete_claim` or `no_mapped_role`. Check the claim and the mappings. |
+| `rate_limited` | Too many sign-in attempts. Wait, then try again. |
+| `internal_error` | The controller, its database or the dashboard's connection to it failed. Check the controller and dashboard logs. |
+
+If the issuer publishes an RSA key that prefixd cannot use, the log also has
+`ignored unusable SSO issuer signing keys`. `rsa_key_too_small` and
+`rsa_key_invalid` count those keys. Sign-ins still work if the issuer signs with
+another key.
+
+If nginx cannot reach the dashboard, the user sees an nginx error, because nothing
+can serve the login page.
+
+## Callback logs
+
+The callback URL contains a one-time code and state. The shipped nginx
+configuration leaves them out of its logs. If you use your own nginx
+configuration, or have another proxy or load balancer in front of prefixd, change
+its logging too. See
+[keep the SSO callback out of proxy logs](deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+
+## What has been tested
+
+Automated tests run the real sign-in routes, PostgreSQL storage and issuer client
+against a test issuer that uses HTTPS and a private CA. A separate test checks the
+shipped nginx configuration's logs.
+
+**Not tested:**
+
+- a live Entra tenant, including app roles and large group lists;
+- AD FS, including how it sends a single group;
+- production HTTPS, or an issuer with a production private CA;
+- a full sign-in through nginx, the dashboard and the controller together;
+- current Keycloak or Dex releases with this version of sign-in.
+
+**Earlier draft, 2026-11-19.** Separate local fixtures exercised an earlier draft
+with Keycloak 26.4.0, and with Dex 2.43.1 and OpenLDAP. Each issuer authenticated
+a user through its login form. The controller created a PostgreSQL-backed viewer
+session and returned `403` from the admin operator list. Those checks used
+loopback HTTP and called the Rust routes directly. Sign-in has been rewritten
+since, so they do not qualify this version.

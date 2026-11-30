@@ -570,9 +570,11 @@ Real-time visibility into mitigation state:
 
 ### Authentication
 
-- **Session-based** - Login with username/password
+- **Session-based** - Login with username/password, or through one OpenID Connect
+  issuer with roles from directory groups ([setup guide](docs/how-to/oidc.md))
 - **Secure cookies** - HttpOnly, SameSite=Lax, Secure by default (`http.secure_cookies: false` for plain-HTTP access)
-- **Session expiry** - PostgreSQL-backed inactivity expiry
+- **Session expiry** - PostgreSQL-backed inactivity expiry; directory sessions
+  have a fixed end time
 
 ### Real-Time Updates
 
@@ -636,7 +638,8 @@ Account administration and self-service password changes are described in the
 ### Security Features
 
 - **Argon2 password hashing** - Memory-hard, resistant to GPU attacks
-- **Session storage** - PostgreSQL-backed, seven-day inactivity expiry
+- **Session storage** - PostgreSQL-backed, seven-day inactivity expiry; directory
+  sessions last up to a fixed limit, 8 hours by default
 - **CORS configuration** - Whitelist dashboard origins
 - **Request size limits** - 1MB body limit
 - **Rate limiting** - Shared HTTP token bucket, plus login-attempt throttling

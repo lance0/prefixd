@@ -74,7 +74,7 @@ stops; GoBGP and unleased rules have no such cleanup. See
 | Mode | Behavior |
 |------|----------|
 | `none` | Bypasses authentication and role checks. Use only in an isolated development or test environment. |
-| `credentials` | Operator passwords and PostgreSQL-backed sessions with viewer, operator and administrator roles, plus named API tokens stored as hashes, scoped to `ingest`, `operator` or `admin`, optionally bound to a POP and revocable at once. |
+| `credentials` | Operator passwords and PostgreSQL-backed sessions with viewer, operator and administrator roles, optional [directory sign-in](docs/how-to/oidc.md) through one OpenID Connect issuer, plus named API tokens stored as hashes, scoped to `ingest`, `operator` or `admin`, optionally bound to a POP and revocable at once. |
 | `mtls` | Requires native TLS and verified client certificates; accepted clients receive administrator access. Forwarded certificate headers do not authenticate a client. |
 
 Use TLS for credentials, session cookies and API tokens. See the

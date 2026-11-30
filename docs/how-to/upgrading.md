@@ -17,14 +17,45 @@ From v0.23.0, follow [v0.23.0 → 0.23.1](#v0230--0231) first; from v0.22.1,
 [v0.20.0 → 0.21.0](#v0200--0210) before that; and from v0.19.1,
 [v0.19.1 → 0.20.0](#v0191--0200) before that.
 
-## Dashboard OIDC and schema version 27
+## Dashboard SSO and schema version 27
 
-Migration 027 adds issuer, subject and grant expiry to the operators table
-and reserves an audit username for directory identities. It runs on startup
-even when OIDC is disabled. Existing local account names and password hashes
-are preserved. Stop older controllers before the migration and follow the
-[database downgrade procedure](#database-schema-version-and-downgrade) for
-rollback. To enable SSO, [configure one OIDC provider](oidc.md).
+Migration 027 adds tables for [directory sign-in](oidc.md). It runs at startup
+even if you do not configure SSO. It drops the foreign key from
+`notification_preferences` to `operators`, so preferences can belong to a local
+or a directory account. The `operators` table does not change. Existing accounts,
+preferences and local sessions are kept. The migration briefly locks
+`notification_preferences` and `operators`, within the usual migration lock
+timeout.
+
+**Upgrade with every controller stopped.** This upgrade is one-way, and a rolling
+upgrade is not safe. An older controller cannot read directory sessions, and its
+account deletion does not protect the last local Admin or remove the account's
+notification preferences.
+
+1. Back up the database.
+2. Stop every controller that shares it.
+3. Upgrade all of them, then start them.
+4. To use SSO, follow the [setup guide](oidc.md) after every controller is
+   upgraded.
+
+To roll back, follow the
+[database downgrade procedure](#database-schema-version-and-downgrade). Restoring
+the backup also removes directory accounts and their audit IDs.
+
+**Custom nginx or proxy configuration.** If you do not use the shipped
+`configs/nginx.conf`, update your configuration before you enable SSO so it
+[keeps the callback out of its logs](deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+
+**Other changes:**
+
+- `DELETE /v1/operators/{id}` returns `409` for the last local Admin, even when two
+  deletes run at once.
+- Every password sign-in now gets a new session ID, including when it replaces an
+  existing session.
+- The controller now retries expired-session cleanup after a database error.
+  Before, one error stopped it until the next restart.
+- The dashboard's proxy error log now has only a fixed message and a known error
+  code. Update any log rule that matches `Proxy error:`.
 
 ## Interrupted detector bans
 

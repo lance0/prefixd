@@ -2440,12 +2440,36 @@ Content-Type: application/json
 }
 ```
 
-Sets a session cookie for subsequent requests.
+Sets a session cookie for subsequent requests. Every sign-in gets a new session
+ID, including when it replaces an existing session.
 
 **Response (401 Unauthorized):** Invalid credentials.
 
 **Response (403 Forbidden):** `http.auth.mode: none` disables named login. The
 request is rejected before operator lookup or the username login throttle.
+
+### Directory Sign-in
+
+```http
+GET /v1/auth/oidc/login
+GET /v1/auth/oidc/callback
+```
+
+A browser opens these to [sign in with a directory account](../how-to/oidc.md).
+They are not for API clients. Both answer `303`, whether they succeed or fail:
+
+- `login` redirects to the identity provider and sets a 5-minute cookie that ties
+  the sign-in to that browser.
+- `callback` signs the browser in and redirects to `/`.
+- After a failure, both redirect to `/login?sso_error=<code>`. The code is
+  `not_enabled`, `login_expired`, `provider_error`, `provider_unavailable`,
+  `invalid_response`, `no_role`, `rate_limited` or `internal_error`. See
+  [failed sign-ins](../how-to/oidc.md#failed-sign-ins).
+
+Each callback works once, and only in the browser that started the sign-in. The
+callback ignores cookies on a request with an `Authorization: Bearer` header, so
+it cannot sign that request in. `GET /v1/health` returns `"oidc_enabled": true`
+when directory sign-in is configured, and otherwise leaves the field out.
 
 ### Logout
 
@@ -2454,6 +2478,10 @@ POST /v1/auth/logout
 ```
 
 **Response (200 OK)**
+
+Ends this browser's session only. Other devices stay signed in, and directory
+users stay signed in to their identity provider. Open WebSocket connections are
+not closed; a directory user's closes when its session would have ended.
 
 Deletes the stored session and clears its cookie. This endpoint remains available
 in `none` mode so clients can remove a session retained from another mode.
@@ -2473,6 +2501,10 @@ GET /v1/auth/me
   "role": "admin"
 }
 ```
+
+For a directory user, `operator_id` is the account ID, `username` is the audit
+actor `oidc:<account_id>` and `role` is this session's role. `display_name` is
+included if the issuer sent a usable name. It is never used for authorization.
 
 **Response (401 Unauthorized):** Not logged in, or authentication mode is `none`.
 Anonymous access does not create an authenticated operator profile.
@@ -2596,6 +2628,9 @@ in, and keep access after the token is revoked. Automation that manages
 operators uses `prefixdctl operators` on the local database or an Admin
 session. Listing operators stays open to every Admin principal.
 
+Operators are local accounts. [Directory accounts](#directory-accounts-admin-session-only)
+are listed separately. They have no password or fixed role.
+
 ### List Operators
 
 ```http
@@ -2679,6 +2714,7 @@ DELETE /v1/operators/{id}
 | 400 | Cannot delete self |
 | 403 | Not an Admin session (every token, mTLS client and `none` mode is refused) |
 | 404 | Operator not found |
+| 409 | The last local Admin cannot be deleted; directory accounts do not count |
 
 ### Change Password
 
@@ -2715,6 +2751,74 @@ Admins can change any operator's password without supplying the current password
 | 401 | Not authenticated |
 | 403 | Not a session (every token, mTLS client and `none` mode is refused), or a non-admin session changing another operator's password |
 | 404 | Operator not found |
+
+## Directory Accounts (Admin Session Only)
+
+These are the people who have [signed in through the directory](../how-to/oidc.md).
+Both routes need a signed-in Admin session. The list holds personal data, so it is
+stricter than `GET /v1/operators`: every API token, mTLS client and `none` mode
+gets `403`, admin tokens included.
+
+### List Directory Accounts
+
+```http
+GET /v1/sso-accounts
+```
+
+**Response:**
+
+```json
+{
+  "accounts": [
+    {
+      "account_id": "6f1c0f0e-6d0b-4c5f-9a55-2f1f4f0f7a10",
+      "actor": "oidc:6f1c0f0e-6d0b-4c5f-9a55-2f1f4f0f7a10",
+      "issuer": "https://sso.example.org/realms/network",
+      "subject": "248289761001",
+      "display_name": "jsmith",
+      "first_login_at": "2026-12-01T08:00:00Z",
+      "last_login_at": "2026-12-02T08:00:00Z",
+      "deleted_at": null
+    }
+  ],
+  "count": 1
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `actor` | The permanent audit ID, used in audit entries, `created_by` and similar fields |
+| `issuer`, `subject` | Together, they identify the account |
+| `display_name` | The name from the latest sign-in, or null. Users may be able to choose it |
+| `deleted_at` | When the account was deleted, or null. The next sign-in clears it |
+
+Deleted accounts stay in the list, so their audit entries can still be matched.
+There is no `role` field, because each sign-in has its own role.
+
+### Delete Directory Account
+
+```http
+DELETE /v1/sso-accounts/{id}
+```
+
+**Response (204 No Content)**
+
+Ends every sign-in for the account on all controllers that share the database, and
+deletes its notification preferences. It does not close WebSocket connections that
+are already open; each one closes when its session would have ended. API tokens
+and local accounts the user created keep working.
+
+**Deletion is not a ban.** A user who still has a mapped group can sign in again
+and gets the same account. [Remove access at the identity provider
+first](../how-to/oidc.md#remove-access).
+
+| Status | Reason |
+|--------|--------|
+| 400 | Cannot delete your own account |
+| 401 | Not authenticated |
+| 403 | Not an Admin session |
+| 404 | Unknown or already deleted account |
+| 503 | Controller is in standby |
 
 ---
 
@@ -4098,12 +4202,15 @@ or a probe:
 | `signals` | `POST /v1/signals/*` |
 | `mutation` | Every other `POST`, `PUT` and `DELETE`, including withdrawals |
 | `read` | `GET` requests, including `GET /v1/health/detail` |
-| `auth` | `POST /v1/auth/login` and requests to unknown routes, whatever the method |
+| `auth` | `POST /v1/auth/login`, `GET /v1/auth/oidc/login`, `GET /v1/auth/oidc/callback` and requests to unknown routes, whatever the method |
 | exempt | `GET /v1/health`, `GET /v1/ready`, `GET /metrics` |
 
 The client is the TCP peer address; IPv6 peers share one bucket per /64.
 Clients behind a reverse proxy share the proxy's bucket for each class.
 Responses carry no rate-limit headers.
+
+The two `/v1/auth/oidc/` routes redirect to `/login?sso_error=rate_limited`
+instead. Other routes return:
 
 **429 Response:**
 
