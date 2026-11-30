@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::fixture::{Browser, Fault, Issuer, LOGIN, World, issuer_test};
+use crate::fixture::{Browser, Fault, Issuer, LOGIN, World, issuer_test, leak};
 
 issuer_test!(
     /// The same sign-in that works everywhere else fails when the child does
@@ -106,7 +106,7 @@ issuer_test!(redirects_bad_statuses_and_large_bodies_are_refused, |env| {
             assert_eq!(failures[0]["reason"], reason, "{case}");
             let logged = failures[0].get("http_status").cloned().unwrap_or_default();
             assert_eq!(logged, status, "{case}");
-            assert!(!w.logs.text().contains(text), "{case}");
+            assert_eq!(leak(&w.logs.text(), text), None, "{case}");
         }
     }
     assert!(!w.issuer.behavior().hits.contains_key("followed"));

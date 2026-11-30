@@ -657,6 +657,29 @@ impl World {
     }
 }
 
+/// The forms a secret could take in a log, including how a byte slice prints.
+/// `RequestTokenError` prints a whole response body that way.
+pub fn forms(value: &str) -> [String; 5] {
+    [
+        value.to_owned(),
+        urlencoding::encode(value).into_owned(),
+        STANDARD.encode(value),
+        hex::encode(value),
+        value
+            .bytes()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    ]
+}
+
+/// The first line of `text` that contains `secret` in any form.
+pub fn leak<'a>(text: &'a str, secret: &str) -> Option<&'a str> {
+    let forms = forms(secret);
+    text.lines()
+        .find(|line| forms.iter().any(|form| line.contains(form)))
+}
+
 pub const PASSWORD: &str = "seed-local-password";
 
 pub async fn router(ctx: &TestContext, state: Arc<AppState>) -> Router {

@@ -10,7 +10,7 @@ use prefixd::domain::OperatorRole;
 use serde_json::json;
 
 use crate::common;
-use crate::fixture::{Browser, LOGIN, SECRET, SECRET_ENV, World, issuer_test, query, router};
+use crate::fixture::{Browser, LOGIN, SECRET, SECRET_ENV, World, issuer_test, leak, query, router};
 
 issuer_test!(
     storage_session_and_request_failures_have_fixed_codes,
@@ -238,20 +238,6 @@ issuer_test!(no_seeded_secret_reaches_logs_or_responses, |env| {
         ]
         .map(String::from),
     );
-    let forms = |value: &str| {
-        [
-            value.to_owned(),
-            urlencoding::encode(value).into_owned(),
-            STANDARD.encode(value),
-            hex::encode(value),
-            // How a byte slice or vector is formatted.
-            value
-                .bytes()
-                .map(|b| b.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ]
-    };
     assert!(
         logs.contains("seed-control-18"),
         "control: trace is captured"
@@ -271,10 +257,8 @@ issuer_test!(no_seeded_secret_reaches_logs_or_responses, |env| {
     }
     for secret in &secrets {
         assert!(secret.len() >= 10, "too short to search for: {secret}");
-        for form in forms(secret) {
-            if let Some(line) = logs.lines().find(|line| line.contains(&form)) {
-                panic!("{secret} was logged: {line}");
-            }
+        if let Some(line) = leak(&logs, secret) {
+            panic!("{secret} was logged: {line}");
         }
     }
     let session_cookies: Vec<_> = secrets.iter().filter(|s| s.len() == 22).collect();

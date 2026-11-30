@@ -4,7 +4,7 @@
 use axum::Router;
 use serde_json::{Value, json};
 
-use crate::fixture::{Browser, CALLBACK, Reply, Signing, World, issuer_test, query};
+use crate::fixture::{Browser, CALLBACK, Reply, Signing, World, issuer_test, leak, query};
 
 /// Assert the one failure since the last `clear`, then clear.
 #[track_caller]
@@ -234,7 +234,7 @@ issuer_test!(a_malformed_token_response_is_not_a_bad_id_token, |env| {
         w.issuer.behavior().token_body = Some(body.clone());
         w.logs.clear();
         let reply = Browser::default().attempt(&app, &w.issuer).await;
-        assert!(!w.logs.text().contains("seed-body-marker-55"), "{body}");
+        assert_eq!(leak(&w.logs.text(), "seed-body-marker-55"), None, "{body}");
         assert!(!format!("{reply:?}").contains("seed-body-marker-55"));
         failed(
             &w,
@@ -268,7 +268,7 @@ issuer_test!(name_claims_of_the_wrong_type_refuse_the_token, |env| {
                 "8412077351",
                 "seed-response-marker-44",
             ] {
-                assert!(!logs.contains(marker), "{case}: {marker} was logged");
+                assert_eq!(leak(&logs, marker), None, "{case}");
                 assert!(!reply.contains(marker), "{case}: {marker} was returned");
             }
             refused(&w, &app, &mut browser, "malformed", &case).await;
@@ -558,7 +558,11 @@ issuer_test!(a_provider_error_consumes_a_valid_state, |env| {
             .clone()
             .get(&app, &format!("{base}&{extra}&{TEXT}"))
             .await;
-        assert!(!w.logs.text().contains("seed-provider-text-66"), "{extra}");
+        assert_eq!(
+            leak(&w.logs.text(), "seed-provider-text-66"),
+            None,
+            "{extra}"
+        );
         assert!(!format!("{reply:?}").contains("seed-provider-text-66"));
         let failure = failed(&w, &reply, code, "provider", reason);
         assert_eq!(
