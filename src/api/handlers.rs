@@ -2824,7 +2824,7 @@ pub async fn create_mitigation(
 ) -> Result<impl IntoResponse, StatusCode> {
     // Only a blackhole may omit protocol. A discard or police request without it
     // keeps the 422 it got when the field was required by the body schema, before
-    // authentication.
+    // the role check.
     if req.action != "blackhole" && req.protocol.is_none() {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,

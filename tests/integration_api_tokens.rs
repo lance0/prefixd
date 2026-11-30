@@ -145,6 +145,116 @@ const INGEST_ROUTES: [(&str, &str); 6] = [
     ("post", "/v1/signals/corroborator"),
 ];
 
+/// Send a JSON request whose body records whether anything read it.
+async fn send_watched(
+    app: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, bool) {
+    let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = read.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Not valid JSON, so no handler can act on it.
+        Ok::<_, std::io::Error>("{")
+    }));
+    let mut request = Request::builder()
+        .method(method.to_uppercase().as_str())
+        .uri(path)
+        .header("content-type", "application/json");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(body).unwrap())
+        .await
+        .unwrap();
+    let read = read.load(std::sync::atomic::Ordering::SeqCst);
+    (response.status(), read)
+}
+
+/// Operations that take a body and need an operator-equivalent principal get
+/// 401 without a credential before the body is read (ADR 035 §13). A valid
+/// credential, and a mode that needs none here, reads it. A new documented
+/// route with a body joins this sweep automatically.
+#[tokio::test]
+async fn a_missing_credential_is_refused_before_the_body_is_read() {
+    let doc = serde_json::to_value(prefixd::api::ApiDoc::openapi()).unwrap();
+    let mut operations = Vec::new();
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            if operation["requestBody"].is_object() && path != "/v1/auth/login" {
+                let concrete = path
+                    .replace("{id}", "00000000-0000-0000-0000-000000000000")
+                    .replace("{name}", "fnm-pop1")
+                    .replace("{profile}", "a");
+                let ingest = INGEST_ROUTES.contains(&(method.as_str(), path.as_str()));
+                // Webhook adapters authenticate the whole body.
+                if path != "/v1/signals/webhook/{name}" {
+                    operations.push((method.clone(), concrete, ingest));
+                }
+            }
+        }
+    }
+    let count = |ingest| operations.iter().filter(|o| o.2 == ingest).count();
+    assert_eq!((count(false), count(true)), (24, 5), "{operations:#?}");
+
+    let credentials = fixture(AuthMode::Credentials);
+    let admin = credentials
+        .repo
+        .mint_token_for_test("admin", TokenScope::Admin, None);
+    let session = login(
+        &credentials.app,
+        &credentials.repo,
+        "root",
+        OperatorRole::Admin,
+    )
+    .await;
+    let (admin, unknown) = (bearer(&admin), bearer("prefixd_unknown"));
+    let (none, mtls) = (fixture(AuthMode::None), fixture(AuthMode::Mtls));
+    let mut wrong = Vec::new();
+    for (method, path, _) in &operations {
+        for (case, app, headers, allowed) in [
+            ("no credential", &credentials.app, vec![], false),
+            (
+                "an unknown token",
+                &credentials.app,
+                vec![("authorization", unknown.as_str())],
+                false,
+            ),
+            (
+                "a session cookie that is not signed in",
+                &credentials.app,
+                vec![("cookie", "id=unknown")],
+                false,
+            ),
+            (
+                "an Admin token",
+                &credentials.app,
+                vec![("authorization", admin.as_str())],
+                true,
+            ),
+            (
+                "an Admin session",
+                &credentials.app,
+                vec![("cookie", session.as_str())],
+                true,
+            ),
+            ("mode none", &none.app, vec![], true),
+            ("mode mtls", &mtls.app, vec![], true),
+        ] {
+            let (status, read) = send_watched(app, method, path, &headers).await;
+            let refused = status == StatusCode::UNAUTHORIZED;
+            if read != allowed || refused == allowed {
+                wrong.push(format!("{case}: {method} {path}: {status}, read={read}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// Every documented `/v1` operation refuses an ingest token with 403 before it
 /// reads the body, except the ingest routes, the public liveness and readiness
 /// routes, and the session routes. The OpenAPI test proves the document lists

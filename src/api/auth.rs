@@ -211,10 +211,11 @@ async fn extract(parts: &mut Parts, state: &AppState) -> Result<AuthPrincipal, P
     Ok(resolved)
 }
 
-/// Every route except the ingest routes extracts this. It refuses an ingest
-/// token with 403 before the body is read, so a route reaches ingest tokens
-/// only by extracting [`IngestPrincipal`] instead; `require_auth` and
-/// `require_role` refuse them again.
+/// Every route except the ingest routes extracts this. Before the body is read,
+/// it refuses a missing credential with 401 and an ingest token with 403. A
+/// client without a credential then cannot make the controller hold its body,
+/// and a route reaches ingest tokens only by extracting [`IngestPrincipal`]
+/// instead. `require_auth` and `require_role` refuse both again.
 impl FromRequestParts<Arc<AppState>> for AuthPrincipal {
     type Rejection = Response;
 
@@ -225,14 +226,15 @@ impl FromRequestParts<Arc<AppState>> for AuthPrincipal {
         let resolved = extract(parts, state)
             .await
             .map_err(|error| AppError(error).into_response())?;
-        if let Some(Principal::Ingest { token, .. }) = &resolved.0 {
-            tracing::warn!(token = %token, "ingest token refused outside the ingest routes");
-            return Err(AppError(PrefixdError::Forbidden(
-                "an ingest token reaches only the ingest routes".into(),
-            ))
-            .into_response());
-        }
-        Ok(resolved)
+        let refused = match &resolved.0 {
+            Some(Principal::Operator(..)) => return Ok(resolved),
+            Some(Principal::Ingest { token, .. }) => {
+                tracing::warn!(token = %token, "ingest token refused outside the ingest routes");
+                PrefixdError::Forbidden("an ingest token reaches only the ingest routes".into())
+            }
+            None => PrefixdError::Unauthorized("authentication required".into()),
+        };
+        Err(AppError(refused).into_response())
     }
 }
 

@@ -14951,14 +14951,20 @@ mod reason_and_bulk_validation {
                 );
             }
             let payload = json!({"mitigation_ids": [targets[0].mitigation_id, "invalid"], "reason": "extractor first"});
-            for authorized in [false, true] {
+            for (authorized, expected) in [
+                (false, StatusCode::UNAUTHORIZED),
+                (true, StatusCode::UNPROCESSABLE_ENTITY),
+            ] {
                 assert_eq!(
                     fixture.post(&path, &payload, authorized).await.status(),
-                    StatusCode::UNPROCESSABLE_ENTITY
+                    expected
                 );
             }
         }
-        for authorized in [false, true] {
+        for (authorized, expected) in [
+            (false, StatusCode::UNAUTHORIZED),
+            (true, StatusCode::BAD_REQUEST),
+        ] {
             assert_eq!(
                 fixture
                     .post(
@@ -14968,7 +14974,7 @@ mod reason_and_bulk_validation {
                     )
                     .await
                     .status(),
-                StatusCode::BAD_REQUEST
+                expected
             );
         }
         assert_eq!(fixture.snapshot().await, before);
@@ -15266,10 +15272,11 @@ mod query_router_validator_boundaries {
                     .oneshot(request.body(Body::from(prefs.to_string())).unwrap())
                     .await
                     .unwrap();
-                let status = if !authenticated && expected == StatusCode::BAD_REQUEST {
-                    StatusCode::UNAUTHORIZED
-                } else {
+                // A missing credential is refused before the body is read.
+                let status = if authenticated {
                     expected
+                } else {
+                    StatusCode::UNAUTHORIZED
                 };
                 assert_eq!(
                     response.status(),
@@ -15293,7 +15300,10 @@ mod query_router_validator_boundaries {
                 serde_json::json!({"muted_events": [], "quiet_hours_start": 23, "quiet_hours_end": 23})
             );
         }
-        for authenticated in [false, true] {
+        for (authenticated, expected) in [
+            (false, StatusCode::UNAUTHORIZED),
+            (true, StatusCode::BAD_REQUEST),
+        ] {
             let mut request =
                 Request::put("/v1/preferences").header("content-type", "application/json");
             if authenticated {
@@ -15304,7 +15314,7 @@ mod query_router_validator_boundaries {
                 .oneshot(request.body(Body::from("{")).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), expected);
         }
         for method in ["GET", "PUT"] {
             let response = app
@@ -15327,23 +15337,17 @@ mod query_router_validator_boundaries {
     async fn incident_report_selector_and_query_extractor_boundaries() {
         let app = setup_app_with_bearer().await;
         let missing_id = Uuid::new_v4();
-        for (query, expected, extracted) in [
-            ("ip=203.0.113.10".to_owned(), StatusCode::OK, true),
-            (
-                format!("mitigation_id={missing_id}"),
-                StatusCode::NOT_FOUND,
-                true,
-            ),
+        for (query, expected) in [
+            ("ip=203.0.113.10".to_owned(), StatusCode::OK),
+            (format!("mitigation_id={missing_id}"), StatusCode::NOT_FOUND),
             (
                 format!("mitigation_id={missing_id}&ip=203.0.113.10"),
                 StatusCode::BAD_REQUEST,
-                true,
             ),
-            ("ip=not-an-ip".to_owned(), StatusCode::BAD_REQUEST, true),
+            ("ip=not-an-ip".to_owned(), StatusCode::BAD_REQUEST),
             (
                 "mitigation_id=not-a-uuid".to_owned(),
                 StatusCode::BAD_REQUEST,
-                false,
             ),
         ] {
             for authenticated in [false, true] {
@@ -15356,10 +15360,11 @@ mod query_router_validator_boundaries {
                     .oneshot(request.body(Body::empty()).unwrap())
                     .await
                     .unwrap();
-                let status = if !authenticated && extracted {
-                    StatusCode::UNAUTHORIZED
-                } else {
+                // A missing credential is refused before the query is parsed.
+                let status = if authenticated {
                     expected
+                } else {
+                    StatusCode::UNAUTHORIZED
                 };
                 assert_eq!(
                     response.status(),
