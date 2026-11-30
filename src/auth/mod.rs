@@ -106,3 +106,69 @@ pub async fn create_auth_layer(
     // Build the auth manager layer
     AuthManagerLayerBuilder::new(backend, session_layer).build()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tower_sessions::{
+        SessionStore,
+        session::{Id, Record},
+        session_store,
+    };
+
+    /// A store whose first `failing` cleanups fail.
+    #[derive(Debug, Clone)]
+    struct Store {
+        cleanups: Arc<AtomicUsize>,
+        failing: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionStore for Store {
+        async fn save(&self, _: &Record) -> session_store::Result<()> {
+            Ok(())
+        }
+        async fn load(&self, _: &Id) -> session_store::Result<Option<Record>> {
+            Ok(None)
+        }
+        async fn delete(&self, _: &Id) -> session_store::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExpiredDeletion for Store {
+        async fn delete_expired(&self) -> session_store::Result<()> {
+            if self.cleanups.fetch_add(1, SeqCst) < self.failing {
+                return Err(session_store::Error::Backend("unavailable".into()));
+            }
+            Ok(())
+        }
+    }
+
+    /// Both kinds of cleanup keep running after either fails, and one failing
+    /// does not skip the other in the same pass. Time is paused, so the passes
+    /// are exact: one at once, then one per period.
+    #[tokio::test(start_paused = true)]
+    async fn cleanup_continues_after_errors() {
+        for (failing_sessions, failing_oidc) in [(2, 0), (0, 2), (2, 2)] {
+            let cleanups = Arc::new(AtomicUsize::new(0));
+            let store = Store {
+                cleanups: cleanups.clone(),
+                failing: failing_sessions,
+            };
+            let repo = Arc::new(crate::db::MockRepository::new());
+            repo.failing_oidc_cleanups.store(failing_oidc, SeqCst);
+            let period = Duration::from_secs(60);
+            let task = tokio::spawn(delete_expired_forever(store, repo.clone(), period));
+            for pass in 1..=4 {
+                tokio::time::sleep(Duration::from_secs(if pass == 1 { 1 } else { 60 })).await;
+                assert!(!task.is_finished(), "cleanup stopped");
+                assert_eq!(cleanups.load(SeqCst), pass);
+                assert_eq!(repo.oidc_cleanups.load(SeqCst), pass);
+            }
+            task.abort();
+        }
+    }
+}

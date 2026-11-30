@@ -49,6 +49,12 @@ pub struct MockRepository {
     mitigation_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pending_reads: std::sync::atomic::AtomicUsize,
+    /// How many times expired sign-ins were cleaned up, and how many of the
+    /// first of those fail.
+    #[cfg(test)]
+    pub oidc_cleanups: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pub failing_oidc_cleanups: std::sync::atomic::AtomicUsize,
     /// Every safelist lookup fails, as an unavailable database does.
     #[cfg(test)]
     pub fail_safelist: std::sync::atomic::AtomicBool,
@@ -226,6 +232,10 @@ impl MockRepository {
             mitigation_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             pending_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            oidc_cleanups: Default::default(),
+            #[cfg(test)]
+            failing_oidc_cleanups: Default::default(),
             #[cfg(test)]
             fail_safelist: Default::default(),
             #[cfg(test)]
@@ -1975,6 +1985,14 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn delete_expired_oidc(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let run = self.oidc_cleanups.fetch_add(1, SeqCst);
+            if run < self.failing_oidc_cleanups.load(SeqCst) {
+                return Err(PrefixdError::Internal("cleanup unavailable".into()));
+            }
+        }
         Ok(())
     }
 

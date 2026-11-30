@@ -13,3 +13,4 @@ mod races;
 mod sessions;
 mod tokens;
 mod transport;
+mod upgrade;
