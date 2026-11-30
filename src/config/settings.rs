@@ -222,6 +222,13 @@ impl OidcConfig {
                     && url.fragment().is_none()
             })
         };
+        // The issuer gets the configured text, and the browser follows it as
+        // parsed, so check both. Parsing removes tabs and resolves dots.
+        let callback = |value: &str| {
+            let path = crate::auth::oidc::CALLBACK_PATH;
+            value.ends_with(path)
+                && reqwest::Url::parse(value).is_ok_and(|url| url.path().ends_with(path))
+        };
         let variable = |name: &str| {
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         };
@@ -235,9 +242,9 @@ impl OidcConfig {
             Some(
                 "http.auth.oidc.client_secret_env must name an environment variable (letters, digits and underscores)",
             )
-        } else if !https(&self.redirect_uri) {
+        } else if !https(&self.redirect_uri) || !callback(&self.redirect_uri) {
             Some(
-                "http.auth.oidc.redirect_uri must be an HTTPS URL without credentials, a query or a fragment",
+                "http.auth.oidc.redirect_uri must be an HTTPS URL without credentials, a query or a fragment, and its path must end exactly in /v1/auth/oidc/callback",
             )
         } else if self.role_claim.trim().is_empty() {
             Some("http.auth.oidc.role_claim must not be empty")

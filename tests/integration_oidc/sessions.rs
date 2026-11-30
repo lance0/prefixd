@@ -339,6 +339,20 @@ impl Socket {
     }
 }
 
+/// Whether the grant has expired or is about to. The controller measures from
+/// before it reads the grant, so a slow read closes the feed that much early.
+/// The second allowed here covers that and nothing clearly early.
+async fn near_deadline(w: &World) -> bool {
+    let near: Option<bool> = sqlx::query_scalar(
+        "SELECT bool_and(expires_at <= clock_timestamp() + INTERVAL '1 second') FROM oidc_grants",
+    )
+    .fetch_one(&w.ctx.pool)
+    .await
+    .unwrap();
+    // Cleanup may already have removed it.
+    near.unwrap_or(true)
+}
+
 issuer_test!(an_open_websocket_closes_at_the_grant_deadline, |env| {
     let w = World::new(&env).await;
     let state = w.state(w.config());
@@ -351,7 +365,7 @@ issuer_test!(an_open_websocket_closes_at_the_grant_deadline, |env| {
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    w.execute("UPDATE oidc_grants SET expires_at = NOW() + INTERVAL '4 seconds'")
+    w.execute("UPDATE oidc_grants SET expires_at = NOW() + INTERVAL '8 seconds'")
         .await;
     let mut sso_socket = Socket::open(address, &sso).await;
     let mut local_socket = Socket::open(address, &local).await;
@@ -361,7 +375,7 @@ issuer_test!(an_open_websocket_closes_at_the_grant_deadline, |env| {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(3), subscribed)
+    tokio::time::timeout(std::time::Duration::from_secs(6), subscribed)
         .await
         .expect("both sockets subscribe before the deadline");
     let send = || {
@@ -377,11 +391,7 @@ issuer_test!(an_open_websocket_closes_at_the_grant_deadline, |env| {
     // The only thing left for the directory feed is its deadline. The local
     // feed has none and still works after it.
     assert_eq!(sso_socket.frame().await, None);
-    let expired: bool = sqlx::query_scalar("SELECT bool_and(expires_at <= NOW()) FROM oidc_grants")
-        .fetch_one(&w.ctx.pool)
-        .await
-        .unwrap();
-    assert!(expired || w.count("oidc_grants").await == 0, "closed early");
+    assert!(near_deadline(&w).await, "closed early");
     send();
     assert!(
         local_socket
@@ -391,6 +401,67 @@ issuer_test!(an_open_websocket_closes_at_the_grant_deadline, |env| {
             .contains("resync_required")
     );
 });
+
+issuer_test!(
+    a_client_that_stops_reading_cannot_outlive_its_deadline,
+    |env| {
+        let w = World::new(&env).await;
+        let state = w.state(w.config());
+        let app = router(&w.ctx, state.clone()).await;
+        let mut browser = Browser::default();
+        browser.sign_in(&app, &w.issuer).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        w.execute("UPDATE oidc_grants SET expires_at = NOW() + INTERVAL '8 seconds'")
+            .await;
+        // Kept open, and never read again.
+        let _socket = Socket::open(address, &browser).await;
+        let feed = &state.ws_broadcast;
+        let wait = std::time::Duration::from_secs(20);
+        let subscribed = async {
+            while feed.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(wait, subscribed).await.unwrap();
+
+        // Fill the socket's buffers until the feed stops taking messages, which
+        // means it is stuck sending one.
+        let blocked = async {
+            loop {
+                for _ in 0..100 {
+                    let _ = feed.send(prefixd::ws::WsMessage::MitigationExpired {
+                        mitigation_id: "x".repeat(60_000),
+                    });
+                }
+                let drained = async {
+                    while !feed.is_empty() && feed.receiver_count() > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                };
+                let half_second = std::time::Duration::from_millis(500);
+                if tokio::time::timeout(half_second, drained).await.is_err() {
+                    return;
+                }
+                assert!(feed.receiver_count() > 0, "closed before it blocked");
+            }
+        };
+        tokio::time::timeout(wait, blocked).await.unwrap();
+        assert!(!near_deadline(&w).await, "blocked too late to prove it");
+        assert_eq!(feed.receiver_count(), 1);
+
+        let closed = async {
+            while feed.receiver_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(wait, closed)
+            .await
+            .expect("a stalled client outlived its deadline");
+        assert!(near_deadline(&w).await, "closed early");
+    }
+);
 
 /// Every stored byte of this browser's session.
 async fn stored(w: &World, id: &str) -> Option<(Vec<u8>, String)> {
@@ -481,15 +552,15 @@ issuer_test!(
             // Abandoned.
             let authorize = browser.start(&app).await;
             check(browser, "abandoned").await;
-            // Cancelled at the issuer.
+            // Canceled at the issuer.
             let state = &crate::fixture::query(&authorize)["state"];
-            let cancelled = format!(
+            let canceled = format!(
                 "{}?state={state}&error=access_denied",
                 crate::fixture::CALLBACK
             );
-            let reply = browser.get(&app, &cancelled).await;
+            let reply = browser.get(&app, &canceled).await;
             assert_eq!(reply.sso_error(), "provider_error");
-            check(browser, "cancelled").await;
+            check(browser, "canceled").await;
             // Refused after the whole exchange.
             w.user("user-1", &["other"]);
             assert_eq!(

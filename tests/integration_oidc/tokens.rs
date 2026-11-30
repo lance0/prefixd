@@ -4,7 +4,9 @@
 use axum::Router;
 use serde_json::{Value, json};
 
-use crate::fixture::{Browser, CALLBACK, Reply, Signing, World, issuer_test, leak, query};
+use crate::fixture::{
+    Browser, CALLBACK, CLIENT, Fault, Reply, Signing, World, issuer_test, leak, query,
+};
 
 /// Assert the one failure since the last `clear`, then clear.
 #[track_caller]
@@ -194,6 +196,11 @@ issuer_test!(every_id_token_check_refuses_a_bad_token, |env| {
     for (claims, reason) in [
         (json!({"iss": "https://other.example.org"}), "wrong_issuer"),
         (json!({"aud": "another-client"}), "wrong_audience"),
+        (json!({"aud": [CLIENT, "another-client"]}), "wrong_audience"),
+        (
+            json!({"aud": [CLIENT, "another-client"], "azp": CLIENT}),
+            "wrong_audience",
+        ),
         (json!({"nonce": "another-nonce"}), "wrong_nonce"),
         (json!({"nonce": null}), "wrong_nonce"),
         (json!({"exp": now - 60}), "expired"),
@@ -296,6 +303,16 @@ issuer_test!(missing_null_and_empty_names_fall_back, |env| {
             json!("  a\u{202e}n\u{2066}n\u{200f}\u{061c}\u{2028}\u{2029}\n\u{0000}\u{0085} b  "),
             json!(null),
             json!("ann b"),
+        ),
+        (
+            json!("\u{200b}\u{2060}\u{feff}"),
+            json!("Ann"),
+            json!("Ann"),
+        ),
+        (
+            json!("a\u{200b}n\u{2060}n\u{feff}"),
+            json!(null),
+            json!("ann"),
         ),
         (
             json!("\u{e9}".repeat(200)),
@@ -477,7 +494,11 @@ issuer_test!(
 
         // So the right browser can still finish.
         assert_eq!(browser.get(&app, &callback).await.location(), "/");
-        assert_eq!(browser.cookies.keys().collect::<Vec<_>>(), ["id"]);
+        // The sign-in cookie stays, but its sign-in is used up.
+        let names: Vec<_> = browser.cookies.keys().cloned().collect();
+        assert_eq!(names, ["__Host-prefixd-oidc", "id"]);
+        let reply = browser.clone().get(&app, &callback).await;
+        assert_eq!(reply.sso_error(), "login_expired");
 
         // A second tab replaces the first tab's cookie.
         let mut tabs = Browser::default();
@@ -585,4 +606,44 @@ issuer_test!(a_provider_error_consumes_a_valid_state, |env| {
     assert_eq!(reply.sso_error(), "login_expired");
     assert_eq!(browser.get(&app, &callback).await.location(), "/");
     assert!(w.issuer.behavior().token_requests.len() == 1);
+});
+
+issuer_test!(a_callback_keeps_a_newer_tabs_cookie, |env| {
+    let w = World::new(&env).await;
+    let app = w.app().await;
+    // Both tabs share one cookie jar.
+    let mut jar = Browser::default();
+    let first = w.issuer.approve(&jar.start(&app).await);
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    w.issuer.behavior().hits.clear();
+    w.issuer
+        .behavior()
+        .faults
+        .insert("token", Fault::Gate(gate.clone()));
+    let finishing = {
+        let (app, mut tab) = (app.clone(), jar.clone());
+        tokio::spawn(async move { tab.get(&app, &first).await })
+    };
+    w.issuer.received("token", 1).await;
+    w.issuer.behavior().faults.clear();
+
+    // The second tab replaces the cookie, and only then does the first finish.
+    let second = w.issuer.approve(&jar.start(&app).await);
+    gate.add_permits(1);
+    let reply = finishing.await.unwrap();
+    assert_eq!(reply.location(), "/");
+    let set: Vec<_> = reply.headers.get_all("set-cookie").iter().collect();
+    assert_eq!(set.len(), 1, "{set:?}");
+    assert!(set[0].to_str().unwrap().starts_with("id="), "{set:?}");
+    assert_eq!(jar.get(&app, &second).await.location(), "/");
+
+    // A failed callback leaves the cookie alone too, and it cannot be used
+    // again: its sign-in is already claimed.
+    let callback = w.issuer.approve(&jar.start(&app).await);
+    w.issuer.behavior().claims = json!({"groups": []});
+    let reply = jar.get(&app, &callback).await;
+    assert_eq!(reply.sso_error(), "no_role");
+    assert!(!reply.headers.contains_key("set-cookie"), "{reply:?}");
+    let reply = jar.get(&app, &callback).await;
+    assert_eq!(reply.sso_error(), "login_expired");
 });

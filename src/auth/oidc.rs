@@ -298,6 +298,15 @@ fn issuer_slot(slots: &Semaphore) -> Result<SemaphorePermit<'_>, Failure> {
         .map_err(|_| Failure::new(Code::RateLimited, "provider", "issuer_busy"))
 }
 
+/// Every type `openidconnect` accepts for metadata, keys or tokens, and no
+/// narrower: it does its own check for each response.
+fn is_json(content_type: &HeaderValue) -> bool {
+    content_type.to_str().is_ok_and(|kind| {
+        let kind = kind.trim_start().to_ascii_lowercase();
+        kind.starts_with("application/json") || kind.starts_with("application/jwk-set+json")
+    })
+}
+
 /// Issuer requests for one sign-in step: HTTPS only, the system trust store, no
 /// redirects, one deadline for all of them, and a bounded body.
 #[derive(Clone)]
@@ -336,6 +345,12 @@ impl IssuerHttp {
                 reason: "http_status",
                 status: Some(status),
             });
+        }
+        // The library refuses these too, but with an error that covers other
+        // failures. A missing type is allowed, as it is there.
+        let content_type = response.headers().get(header::CONTENT_TYPE);
+        if status == StatusCode::OK && content_type.is_some_and(|kind| !is_json(kind)) {
+            return Err(HttpError::new("unexpected_content_type"));
         }
         // Count what arrives. `Content-Length` may be missing or wrong.
         let mut body = Vec::new();
@@ -481,6 +496,10 @@ impl Provider {
                 .await
                 .map_err(|error| match error {
                     DiscoveryError::Request(error) => Failure::issuer("discovery", &error),
+                    // A refused content type keeps its 200 status.
+                    DiscoveryError::Response(StatusCode::OK, ..) => {
+                        unavailable("unexpected_content_type")
+                    }
                     DiscoveryError::Response(status, ..) => {
                         unavailable("http_status").http(Some(status))
                     }
@@ -625,8 +644,10 @@ fn token_auth_method(methods: Option<&[CoreClientAuthMethod]>) -> Option<openidc
     }
 }
 
-/// A display name with nothing in it that could reorder or hide text. `None`
-/// when that leaves it empty.
+/// A display name without control characters, line separators, bidirectional
+/// controls or the zero-width characters listed here. `None` when that leaves
+/// it empty. Other invisible or look-alike characters can remain, so the
+/// account ID is always shown beside it.
 fn clean_name(name: &str) -> Option<String> {
     let kept: String = name
         .chars()
@@ -637,7 +658,9 @@ fn clean_name(name: &str) -> Option<String> {
                     '\u{2028}' | '\u{2029}'
                     // Bidirectional marks, embeddings, overrides and isolates.
                     | '\u{061C}' | '\u{200E}' | '\u{200F}'
-                    | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                    | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                    // Zero-width space, word joiner and byte order mark.
+                    | '\u{200B}' | '\u{2060}' | '\u{FEFF}')
         })
         .collect();
     let name: String = kept.trim().chars().take(128).collect();
@@ -672,13 +695,13 @@ fn sha256(value: &[u8]) -> Sha256Hash {
     Sha256::digest(value).into()
 }
 
-fn browser_cookie(value: String, lifetime: CookieDuration) -> HeaderValue {
+fn browser_cookie(value: String) -> HeaderValue {
     Cookie::build((COOKIE, value))
         .path("/")
         .secure(true)
         .http_only(true)
         .same_site(SameSite::Lax)
-        .max_age(lifetime)
+        .max_age(CookieDuration::seconds(LOGIN_LIFETIME.as_secs() as i64))
         .build()
         .to_string()
         .parse()
@@ -759,10 +782,7 @@ async fn begin(state: &AppState) -> Result<Response, Failure> {
     let mut response = Redirect::to(url.as_str()).into_response();
     response.headers_mut().append(
         header::SET_COOKIE,
-        browser_cookie(
-            URL_SAFE_NO_PAD.encode(secret),
-            CookieDuration::seconds(LOGIN_LIFETIME.as_secs() as i64),
-        ),
+        browser_cookie(URL_SAFE_NO_PAD.encode(secret)),
     );
     Ok(response)
 }
@@ -794,15 +814,12 @@ pub async fn callback(
         // Nothing was claimed, so this browser's sign-in may still finish.
         Err(failure) => return failure.into_response(),
     };
-    let mut response = match finish(&state, claimed, auth).await {
+    // Leave the sign-in cookie alone. Another tab may have replaced it since
+    // this one started. Once claimed, a leftover cookie matches nothing.
+    match finish(&state, claimed, auth).await {
         Ok(()) => Redirect::to("/").into_response(),
         Err(failure) => failure.into_response(),
-    };
-    response.headers_mut().append(
-        header::SET_COOKIE,
-        browser_cookie(String::new(), CookieDuration::ZERO),
-    );
-    response
+    }
 }
 
 struct Claimed<'a> {

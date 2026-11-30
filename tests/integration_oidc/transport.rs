@@ -173,3 +173,28 @@ issuer_test!(one_deadline_covers_every_request_and_body, |env| {
         .insert("keys", Fault::Slow(Duration::from_secs(2)));
     Browser::default().sign_in(&app, &w.issuer).await;
 });
+
+issuer_test!(a_wrong_content_type_has_its_own_reason, |env| {
+    let w = World::new(&env).await;
+    let app = w.app().await;
+    for (endpoint, stage) in [
+        ("discovery", "discovery"),
+        ("keys", "discovery"),
+        ("token", "token_exchange"),
+    ] {
+        for kind in ["text/html", "text/plain; charset=seed-provider-text"] {
+            let mut browser = Browser::default();
+            let callback = w.issuer.approve(&browser.start(&app).await);
+            let fault = Fault::ContentType(kind);
+            w.issuer.behavior().faults.insert(endpoint, fault);
+            w.logs.clear();
+            let reply = browser.get(&app, &callback).await;
+            assert_eq!(reply.sso_error(), "provider_unavailable", "{endpoint}");
+            let failures = w.logs.failures();
+            assert_eq!(failures[0]["stage"], stage, "{endpoint}");
+            assert_eq!(failures[0]["reason"], "unexpected_content_type");
+            assert_eq!(leak(&w.logs.text(), "seed-provider-text"), None);
+            w.issuer.behavior().faults.clear();
+        }
+    }
+});

@@ -224,6 +224,8 @@ impl Signing {
 #[derive(Clone, Debug)]
 pub enum Fault {
     Status(u16, String),
+    /// Answer 200 with this `Content-Type` and a JSON body.
+    ContentType(&'static str),
     Redirect,
     /// Accept the request and never answer.
     Stall,
@@ -393,6 +395,7 @@ async fn fault(behavior: &Mutex<Behavior>, endpoint: &str) -> Option<Response> {
             body,
         )
             .into_response(),
+        Fault::ContentType(kind) => ([(header::CONTENT_TYPE, kind)], "{}").into_response(),
         Fault::Redirect => axum::response::Redirect::temporary("/followed").into_response(),
         Fault::Slow(delay) => {
             tokio::time::sleep(delay).await;

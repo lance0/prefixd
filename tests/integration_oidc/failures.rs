@@ -426,6 +426,37 @@ async fn a_missing_secret_fails_check_and_startup_without_contacting_the_issuer(
     child.kill().await.unwrap();
 }
 
+#[tokio::test]
+async fn a_redirect_uri_with_a_trailing_slash_fails_check_and_startup() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut settings = oidc_settings("https://sso.example.org");
+    settings.http.auth.oidc.as_mut().unwrap().redirect_uri =
+        "https://prefixd.example.org/v1/auth/oidc/callback/".into();
+    write(directory.path(), &settings);
+    for check in [true, false] {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"));
+        if check {
+            command.arg("--check");
+        }
+        command
+            .arg("--config")
+            .arg(directory.path())
+            .env("DATABASE_URL", "postgres://u:p@127.0.0.1:1/d")
+            .env(SECRET_ENV, SECRET)
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(20), command.output())
+            .await
+            .expect("refuses promptly")
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "check={check}: {text}");
+        assert!(
+            text.contains("http.auth.oidc.redirect_uri"),
+            "check={check}: {text}"
+        );
+    }
+}
+
 #[test]
 fn each_invalid_setting_is_refused_by_name() {
     let directory = tempfile::tempdir().unwrap();
@@ -460,6 +491,28 @@ fn each_invalid_setting_is_refused_by_name() {
     ] {
         oidc!("issuer", issuer = url.into());
         oidc!("redirect_uri", redirect_uri = url.into());
+    }
+    // The path must end exactly in the callback route, as configured and as
+    // parsed. Tabs and line breaks are removed by parsing.
+    for url in [
+        "https://prefixd.example.org",
+        "https://prefixd.example.org/v1/auth/oidc/callback/",
+        "https://prefixd.example.org/v1/auth/oidc/callback/more",
+        "https://prefixd.example.org/v1/auth/oidc/callback\t",
+        "https://prefixd.example.org/v1/auth/oidc/callback/.",
+        "https://prefixd.example.org/v1/auth/oidc/Callback",
+        "https://prefixd.example.org/v1/auth/oidc\\callback",
+        "https://prefixd.example.org/x-v1/auth/oidc/callback",
+    ] {
+        oidc!("redirect_uri", redirect_uri = url.into());
+    }
+    for url in [
+        "https://prefixd.example.org/v1/auth/oidc/callback",
+        "https://prefixd.example.org:8443/api/prefixd/v1/auth/oidc/callback",
+    ] {
+        let mut settings = valid.clone();
+        settings.http.auth.oidc.as_mut().unwrap().redirect_uri = url.into();
+        load(&settings).expect(url);
     }
     let long = |length: usize| {
         let base = "https://sso.example.org/";
