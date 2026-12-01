@@ -788,3 +788,30 @@ async fn a_write_waits_for_its_account_and_then_checks_it() {
         assert_eq!(reset, !deleted, "deleted={deleted}");
     }
 }
+
+/// Both wait for the target's row, the reset first. If the deletion locked the
+/// Admins before the target, it would already hold the row the reset needs next.
+#[tokio::test]
+async fn a_deletion_that_waits_for_its_target_holds_no_other_row() {
+    let ctx = TestContext::new().await;
+    let (target, _) = local(&ctx, 1, "viewer").await;
+    let (_, admin) = local(&ctx, 2, "admin").await;
+    let mut gate = ctx.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM operators WHERE operator_id = $1 FOR UPDATE")
+        .bind(target)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let resetting = Write::Password(target).spawn(&ctx, &admin);
+    blocked(&ctx.pool, 1).await;
+    let repo = ctx.repo.clone();
+    let deleting = tokio::spawn(async move { repo.delete_operator(target).await });
+    blocked(&ctx.pool, 2).await;
+    gate.rollback().await.unwrap();
+    let (reset, deleted) = (resetting.await.unwrap(), deleting.await.unwrap());
+    assert!(
+        matches!((&reset, &deleted), (Ok(true), Ok(true))),
+        "reset: {reset:?}, deleted: {deleted:?}"
+    );
+    assert_eq!(hash(&ctx, target).await, None);
+}

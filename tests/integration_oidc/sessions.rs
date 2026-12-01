@@ -155,6 +155,33 @@ issuer_test!(
     }
 );
 
+issuer_test!(changing_the_block_refuses_a_session_but_keeps_it, |env| {
+    let w = World::new(&env).await;
+    let mut browser = Browser::default();
+    let me = browser.sign_in(&w.app().await, &w.issuer).await;
+    let account = me["operator_id"].as_str().unwrap();
+
+    // Each controller here starts again with the same database, and the same
+    // browser keeps whatever cookies it is sent.
+    let mut changed = w.config();
+    changed.max_session_seconds -= 1;
+    let changed = w.controller(changed).await;
+    assert!(browser.me(&changed).await.is_none());
+    assert_eq!(w.count("oidc_grants").await, 1);
+    let restored = w.app().await;
+    assert_eq!(browser.me(&restored).await, Some(me.clone()));
+
+    // Deleting the account ends it, even for the old block.
+    w.local("root", OperatorRole::Admin).await;
+    let mut root = Browser::default();
+    root.password(&changed, "root").await;
+    let uri = format!("/v1/sso-accounts/{account}");
+    let deleted = root.call(&changed, "DELETE", &uri, Value::Null).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(w.count("oidc_grants").await, 0);
+    assert!(browser.me(&w.app().await).await.is_none());
+});
+
 issuer_test!(a_matching_local_username_is_never_linked, |env| {
     let w = World::new(&env).await;
     let app = w.app().await;

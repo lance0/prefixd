@@ -4,6 +4,8 @@
 //! so this proves startup, admission and stored intent, not a route.
 
 mod common;
+#[path = "common/tls.rs"]
+mod tls;
 
 use std::path::Path;
 use std::process::Stdio;
@@ -292,6 +294,13 @@ async fn enabled_scrubbers_still_need_their_readiness_client() {
     // The same settings do not get that error with a bundle that loads.
     let (_, text) = run(&settings, true, false).await;
     assert!(!text.contains(SCRUBBER_ERROR), "{text}");
+    // With a readiness CA of its own, the client needs no system CAs. The check
+    // then passes, although sign-in and alerts would still fail.
+    let readiness_ca = directory.path().join("readiness-ca.pem");
+    std::fs::write(&readiness_ca, tls::loopback_certificates().0).unwrap();
+    settings.scrubber.readiness_ca_cert = Some(readiness_ca);
+    let (passed, text) = run(&settings, true, true).await;
+    assert!(passed, "{text}");
     // Disabled scrubbers pass the check with no CA.
     assert!(!ctx.state.settings.scrubber.enabled);
     let (passed, text) = run(&ctx.state.settings, true, true).await;
