@@ -54,6 +54,9 @@ pub struct MockRepository {
     /// first of those fail.
     #[cfg(test)]
     pub oidc_cleanups: std::sync::atomic::AtomicUsize,
+    /// Pending sign-ins, so tests can start and claim one. They never expire.
+    #[cfg(test)]
+    pub oidc_logins: Mutex<Vec<NewOidcLogin>>,
     #[cfg(test)]
     pub failing_oidc_cleanups: std::sync::atomic::AtomicUsize,
     /// Every safelist lookup fails, as an unavailable database does.
@@ -244,6 +247,8 @@ impl MockRepository {
             pending_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             oidc_cleanups: Default::default(),
+            #[cfg(test)]
+            oidc_logins: Default::default(),
             #[cfg(test)]
             failing_oidc_cleanups: Default::default(),
             #[cfg(test)]
@@ -2008,6 +2013,12 @@ impl RepositoryTrait for MockRepository {
     // Directory sign-in depends on PostgreSQL's row locks and clock, so it is
     // tested against PostgreSQL. This mock holds no directory accounts.
     async fn create_oidc_login(&self, _login: &NewOidcLogin) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.oidc_logins.lock().unwrap().push(_login.clone());
+            Ok(())
+        }
+        #[cfg(not(test))]
         Err(PrefixdError::Internal("SSO needs PostgreSQL".into()))
     }
 
@@ -2017,6 +2028,20 @@ impl RepositoryTrait for MockRepository {
         _browser_hash: &Sha256Hash,
         _config_hash: &Sha256Hash,
     ) -> Result<Option<ClaimedOidcLogin>> {
+        #[cfg(test)]
+        {
+            let mut logins = self.oidc_logins.lock().unwrap();
+            let found = logins.iter().position(|login| {
+                login.state_hash == *_state_hash
+                    && login.browser_hash == *_browser_hash
+                    && login.config_hash == *_config_hash
+            });
+            Ok(found.map(|index| ClaimedOidcLogin {
+                secrets: logins.remove(index).secrets,
+                start_order: 1,
+            }))
+        }
+        #[cfg(not(test))]
         Ok(None)
     }
 

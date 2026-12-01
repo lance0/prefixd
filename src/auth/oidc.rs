@@ -971,6 +971,126 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A start and a callback are refused at once when every slot of their kind
+    /// is taken. Time is paused, so any wait at all would have to move it.
+    #[tokio::test(start_paused = true)]
+    async fn a_refused_step_never_waits_for_a_slot() {
+        use crate::db::{MockRepository, RepositoryTrait};
+        use tower::ServiceExt;
+
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.bgp.mode = crate::config::BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings.http.auth.mode = crate::config::AuthMode::Credentials;
+        settings.http.secure_cookies = Some(true);
+        settings.http.auth.oidc = serde_json::from_value(json!({
+            // Nothing listens here, and nothing here may contact it.
+            "issuer": "https://127.0.0.1:1", "client_id": "prefixd",
+            "client_secret_env": "PATH",
+            "redirect_uri": "https://prefixd.example.org/v1/auth/oidc/callback",
+            "role_claim": "groups", "role_mappings": {"admins": "admin"},
+        }))
+        .unwrap();
+        let config_hash = settings.http.auth.oidc.as_ref().unwrap().config_hash();
+        let repo = Arc::new(MockRepository::new());
+        let state = AppState::new(
+            settings,
+            crate::config::Inventory::new(vec![]),
+            crate::config::Playbooks { playbooks: vec![] },
+            repo.clone(),
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+        let app = crate::api::create_test_router(state.clone());
+        let access = state.issuer.as_ref().unwrap();
+        let cookie = [7; 32];
+        let pending = NewOidcLogin {
+            state_hash: sha256(b"state-1"),
+            browser_hash: sha256(&cookie),
+            config_hash,
+            secrets: OidcLoginSecrets {
+                nonce: "nonce".into(),
+                pkce_verifier: "verifier".into(),
+            },
+            lifetime: LOGIN_LIFETIME,
+        };
+
+        for (path, full, other) in [
+            (LOGIN_PATH.to_owned(), &access.starts, &access.callbacks),
+            (
+                format!("{CALLBACK_PATH}?state=state-1&code=code-1"),
+                &access.callbacks,
+                &access.starts,
+            ),
+        ] {
+            let callback = path.starts_with(CALLBACK_PATH);
+            if callback {
+                repo.create_oidc_login(&pending).await.unwrap();
+            }
+            let held = full.try_acquire_many(MAX_ISSUER_STEPS as u32).unwrap();
+            assert_eq!(full.available_permits(), 0, "{path}: every slot is held");
+
+            let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let writer = logs.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .json()
+                .with_writer(move || LogWriter(writer.clone()))
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            let request = Request::get(&path)
+                .header(
+                    "cookie",
+                    format!("{COOKIE}={}", URL_SAFE_NO_PAD.encode(cookie)),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let start = Instant::now();
+            // Waiting for a slot would end here, after an hour of paused time.
+            let reply =
+                tokio::time::timeout(Duration::from_secs(60 * 60), app.clone().oneshot(request))
+                    .await
+                    .unwrap_or_else(|_| panic!("{path}: waited for a slot"))
+                    .unwrap();
+            drop(guard);
+            assert_eq!(start.elapsed(), Duration::ZERO, "{path}: time passed");
+            assert_eq!(full.available_permits(), 0, "{path}: a slot was released");
+            assert_eq!(other.available_permits(), MAX_ISSUER_STEPS, "{path}");
+
+            assert_eq!(
+                reply.headers()[header::LOCATION],
+                Code::RateLimited.location(),
+                "{path}"
+            );
+            // The HTTP rate limiter would log stage `request`.
+            let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+            let failures: Vec<Value> = logs
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+                .filter(|fields| fields["message"] == "SSO sign-in failed")
+                .collect();
+            assert_eq!(failures.len(), 1, "{path}: {logs}");
+            assert_eq!(failures[0]["stage"], "provider", "{path}");
+            assert_eq!(failures[0]["reason"], "issuer_busy", "{path}");
+            // A start stored nothing, and a callback used up its sign-in.
+            assert!(repo.oidc_logins.lock().unwrap().is_empty(), "{path}");
+            drop(held);
+        }
+    }
+
+    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn rsa(modulus: Vec<u8>) -> CoreJsonWebKey {
         CoreJsonWebKey::new_rsa(modulus, vec![1, 0, 1], None)
     }
