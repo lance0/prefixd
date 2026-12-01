@@ -224,6 +224,17 @@ async fn a_sign_in_that_starts_while_a_deletion_waits_is_refused() {
 #[tokio::test]
 async fn nothing_lowers_the_cutoff() {
     let ctx = TestContext::new().await;
+    let sequence: (i64, bool) = sqlx::query_as(
+        "SELECT cache_size, cycle FROM pg_sequences WHERE sequencename = 'oidc_sign_in_order'",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        sequence,
+        (1, false),
+        "every connection must share one counter"
+    );
     let account = sign_in(ctx.repo.as_ref()).await.identity_id;
     for _ in 0..5 {
         start(&ctx.pool).await;
@@ -249,19 +260,13 @@ async fn nothing_lowers_the_cutoff() {
         first,
         "a deletion lowered the cutoff"
     );
+    // A number at the cutoff is refused too. The next one is not.
     assert!(finish(ctx.repo.as_ref(), old).await.is_none());
-
-    let sequence: (i64, bool) = sqlx::query_as(
-        "SELECT cache_size, cycle FROM pg_sequences WHERE sequencename = 'oidc_sign_in_order'",
-    )
-    .fetch_one(&ctx.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        sequence,
-        (1, false),
-        "every connection must share one counter"
+    assert!(
+        finish(ctx.repo.as_ref(), first).await.is_none(),
+        "at the cutoff"
     );
+    assert!(finish(ctx.repo.as_ref(), first + 1).await.is_some());
 }
 
 #[tokio::test]
