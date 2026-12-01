@@ -94,10 +94,13 @@ check covers the configured text, which is what the issuer receives, and the
 parsed URL.
 
 `config_hash` is the SHA-256 of the whole serialized block. It covers the name
-of the secret variable but not its value, so rotating the secret ends no
-session. Any other change, including a shorter session limit, ends existing
-directory sessions on that controller when it restarts. Hashing the whole block
-means a field added later is covered by default.
+of the secret variable but not its value, so rotating the secret does not affect
+sessions. After any other change, including a shorter session limit, and a
+restart, the controller refuses directory sessions made under the old block.
+**This does not end them.** The sessions and their grants are kept. Restoring the
+old block makes the unexpired ones work again, and other controllers that still
+use it keep accepting them. To end a person's sessions, delete their account.
+Hashing the whole block means a field added later is covered by default.
 
 ### 3. Roles
 
@@ -427,9 +430,10 @@ could fail the token request. That request is never retried, because the code
 works only once.
 
 **No CA certificates.** A mistake in `SSL_CERT_FILE` can leave the controller with
-no CA certificates. Mitigation and local sign-in still work, **unless scrubbers
-are enabled or rustbgpd uses `https://`**. In either case, startup and
-`prefixd --check` refuse to run:
+no CA certificates. Mitigation and local sign-in still work, and so does
+`prefixdctl` with an `http://` API. Startup and `prefixd --check` refuse to run
+**only if rustbgpd uses `https://`, or scrubbers are enabled and their readiness
+client cannot be built**:
 
 - **Alerts:** each delivery fails with a fixed error and is not retried. If any
   destinations are configured, startup logs an error.
@@ -437,12 +441,27 @@ are enabled or rustbgpd uses `https://`**. In either case, startup and
   it, a readiness check returns an error and never "ready". Profile, credential
   and readiness CA file checks do not change, and saved diversions still refuse
   startup.
-- **Enabled scrubbers:** startup is refused, in dry-run mode too. Diversion needs
-  a working readiness check.
+- **Enabled scrubbers:** startup is refused if the readiness client cannot be
+  built, in dry-run mode too, because diversion needs a working readiness check.
+  With a valid `readiness_ca_cert`, the client can be built with no system CAs.
+  Startup and `--check` can then succeed while directory sign-in and alerts
+  still fail.
 - **rustbgpd over HTTPS:** startup is refused, because the controller could not
   verify its speaker. `ca_cert_path` alone is not enough: the system CAs load
   first, and the TLS setup fails if there are none. Unix sockets and loopback
   HTTP do not use TLS.
+
+- **`prefixdctl`:** `operators`, `tokens` and `migrations` use only the database, so
+  they do not build an HTTP client. If other commands cannot build the normal one,
+  they use one that trusts no CAs. Requests to an `http://` API still work. With an
+  `https://` API, or a redirect to one, the command fails with an error.
+  Certificate checks are never turned off. If that client cannot be built either,
+  the command fails with an error. Nothing panics. When CAs load, nothing changes.
+
+**When CA changes take effect.** Directory sign-in and scrubbers read the CA
+certificates only at startup. Alerting reads them again each time its
+configuration is saved or reloaded, so a broken bundle can stop alerts while the
+controller is running.
 
 `prefixd --check` does not build the directory sign-in or alert clients, so it
 cannot find their failures. Run it with the controller's own environment and
@@ -462,6 +481,14 @@ immediately as `rate_limited`, at stage `provider` with reason `issuer_busy`.
   request, before any grant is stored. An error, a timeout or a dropped request
   also releases it. If the server does not notice a disconnect, the 10-second
   deadline still applies.
+
+**Accepted limit: callback slots can be filled without signing in.** Someone with
+no account can start real sign-ins, then use each one's state and cookie with a
+made-up code. Each callback claims its own pending row and holds a slot until its
+issuer requests finish, for up to 10 seconds. While the slots are full, other
+people's callbacks get `rate_limited`, and those people must start again. The HTTP
+rate limiter still applies, and local sign-in is not affected. This was not
+tested as an attack.
 
 In [one test](#evidence-and-limits), a stalled issuer used up the controller's
 file descriptors without this limit. With it, a detector event and a new
@@ -708,7 +735,8 @@ alone is not enough: if a body always has data ready, the timer may never get a
 chance to fire. A body that is already known to be empty, or is never polled,
 starts no timer.
 
-From outermost to innermost, the layers are CORS, OIDC failure redirects, rate
+From outermost to innermost, the layers are **connection close**
+([below](#unread-bodies-and-connection-reuse)), CORS, OIDC failure redirects, rate
 limit, 1 MiB size limit, response headers, metrics, request ID, **body
 deadline**, Bearer cookie removal, the session layer, the handler's
 authorization, and body reading. The layer only wraps the body. On routes that
@@ -733,9 +761,8 @@ whole body, so they run after it is read.
 - **Size errors.** The wrapper passes through `is_end_stream` and `size_hint`.
   It also keeps axum's error nesting, or an oversized chunked body would return
   `400` instead of `413`.
-- **Connection.** HTTP/1 responses include `Connection: close`, and the server
-  closes the connection because the body was not fully read. HTTP/2 has no such
-  header, and only that request should end.
+- **Connection.** The body was not fully read, so on HTTP/1 the connection close
+  layer adds its header. On HTTP/2, only that request should end.
 - **No changes.** Handlers read a body only through axum's `Json` or `Bytes`
   extractors, which collect all of it before the handler runs. The three
   configuration handlers that also receive extraction errors return before
@@ -753,6 +780,40 @@ normally never sees a `408`. Other detectors need their own retry rule for
 `408`. By default, nginx reads the whole body before it
 contacts the controller, so a slow client waits there under nginx's own limits.
 The dashboard proxy streams the body instead.
+
+#### Unread bodies and connection reuse
+
+After an HTTP/1 response, hyper closes the connection if the rest of the request
+body is not already there to read. A client that is not told can send its next
+request on the closing connection, and that request fails. Ingest routes already
+had this problem. Refusing a missing credential before the body is read adds it to
+more routes.
+
+One middleware is outside every other layer, including CORS and the rate limiter,
+in both the production and test routers. It wraps the request body and records
+when the body has been fully read: it starts out empty, reaches the end of its
+stream after a frame, or returns `None`. A body error does not count. If an HTTP/1
+response is ready and the body has not been fully read, the middleware adds
+`Connection: close`. hyper then closes the connection after the response.
+
+- **Covered:** early `401`, `403`, `404`, `408`, `413`, `429` and standby `503`
+  responses, and successful responses from handlers that do not read the body. This
+  replaces a special case for `408`. It must be outside the rate and size limits,
+  because they refuse requests before any layer inside them runs.
+- **No header:** HTTP/2, empty bodies, fully read bodies and WebSocket upgrades. A
+  `101` response needs its own `Connection: upgrade`.
+- **Unchanged:** the body deadline, size-limit errors (including `413` for an
+  oversized chunked body), other response headers, metrics and request IDs.
+- **Cost:** hyper could have kept some of these connections open, when a small unread
+  body had already arrived. They now close too.
+- **Routes that never read a body.** If a client sends one anyway, the connection now
+  closes after the response: every `GET`, `POST /v1/auth/logout`,
+  `POST /v1/config/reload`, `POST /v1/config/alerting/test`,
+  `POST /v1/tokens/{name}/revoke`, `DELETE /v1/operators/{id}`,
+  `DELETE /v1/sso-accounts/{id}` and `DELETE /v1/safelist/{prefix}`.
+- **Known limit.** A client that is still sending a large body when an early response
+  arrives can lose that response. This header might not prevent that. It is also not
+  evidence that any dashboard error is fixed.
 
 ### 14. Removing access
 
@@ -864,7 +925,10 @@ below is a practical minimum, not a guarantee.
   and reset local passwords. These outlast the session and the directory
   assignment, so removing access also needs the review in section 14.
 - A busy issuer can use all 16 slots of one kind. Extra users must try again,
-  and refused callbacks must start over.
+  and refused callbacks must start over. Someone with no account can also fill
+  the callback slots ([section 9](#9-connections-to-the-issuer)).
+- Changing the `oidc` block does not remove anyone's access. It only makes that
+  controller refuse sessions from the old block ([section 2](#2-configuration)).
 - A new issuer URL creates new identities. So does a new client registration,
   if the issuer scopes subjects to a client as
   [Entra does](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference).
@@ -913,7 +977,8 @@ below is a practical minimum, not a guarantee.
   include an optional `display_name`, and `/v1/health` an optional
   `oidc_enabled`. Deleting the last local admin returns `409`. Any route that
   reads a body can return `408`, and operator routes refuse a missing
-  credential before they read a body. The three writes in
+  credential before they read a body. On HTTP/1, any response sent before the body
+  is fully read includes `Connection: close`. The three writes in
   [section 12](#12-writes-that-create-lasting-access) return `401` if the session
   ended first.
   Password changes still apply only to local accounts.
@@ -952,6 +1017,20 @@ the issuer. The most descriptors seen open was 636, of which 600 were incoming
 connections that this design does not limit. The event and the new connection
 both worked. The run could not separate refusals by the issuer limit from
 refusals by the HTTP rate limiter. This is not a capacity test.
+
+During review on 2026-11-30, clients connected directly to the controller and
+reused connections after early refusals, before the connection close layer was
+added:
+
+- **Connection reuse:** with Bun 1.4.4, the next request failed with `ECONNRESET` in
+  39 to 47 of 100 tries after a small refused body, and 97 to 99 of 100 after a
+  100 KB body. None failed when the body was read first, or when the `401` included
+  `Connection: close`. None failed with Node 24.
+- **Through the dashboard:** the problem was not confirmed. One run had 1 unexplained
+  `502` in 1,628 requests. A second run, whose pass rule was set first, had none in
+  20,862.
+- **Large bodies:** Node's `fetch` lost the `401` with `EPIPE` in 23 and 16 of 60
+  tries at 900 KB. It always got the `401` at 300 KB or less.
 
 Failover, replication, restores and `pg_dump` were not tested. The claims about
 physical recovery rely on the order of PostgreSQL's write-ahead log.
