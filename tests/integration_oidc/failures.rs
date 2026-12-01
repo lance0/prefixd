@@ -503,6 +503,8 @@ fn each_invalid_setting_is_refused_by_name() {
         "https://prefixd.example.org/v1/auth/oidc/Callback",
         "https://prefixd.example.org/v1/auth/oidc\\callback",
         "https://prefixd.example.org/x-v1/auth/oidc/callback",
+        // Ends in the route as text, but `v1` is parsed as the host.
+        "https:///v1/auth/oidc/callback",
     ] {
         oidc!("redirect_uri", redirect_uri = url.into());
     }

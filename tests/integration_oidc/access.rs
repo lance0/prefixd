@@ -373,6 +373,13 @@ async fn each_fact_about_the_acting_session_is_checked() {
     let grant = sign_in(ctx.repo.as_ref()).await;
     let other = sign_in(ctx.repo.as_ref()).await;
     let (account, grant_id) = (grant.identity_id, grant.grant_id);
+    let second: Uuid = sqlx::query_scalar(
+        "INSERT INTO oidc_identities (issuer, subject) \
+         VALUES ('https://sso.example.org', 'user-2') RETURNING identity_id",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
     let session = |identity_id, grant_id, config_hash| ActingSession::Directory {
         identity_id,
         grant_id,
@@ -382,9 +389,10 @@ async fn each_fact_about_the_acting_session_is_checked() {
     for write in writes {
         for (case, session) in [
             (
-                "another account's grant",
+                "an unknown account",
                 session(Uuid::new_v4(), grant_id, CONFIG),
             ),
+            ("another account's grant", session(second, grant_id, CONFIG)),
             ("an unknown grant", session(account, Uuid::new_v4(), CONFIG)),
             ("another configuration", session(account, grant_id, [8; 32])),
             (
@@ -431,6 +439,10 @@ async fn each_fact_about_the_acting_session_is_checked() {
             sqlx::raw_sql(&change).execute(&ctx.pool).await.unwrap();
             let outcome = write.run(ctx.repo.as_ref(), &directory(&grant)).await;
             ended(outcome, &format!("{write:?} {case}"));
+            // The session is checked before the target, so this is not a 404.
+            let missing = Write::Password(Uuid::new_v4());
+            let outcome = missing.run(ctx.repo.as_ref(), &directory(&grant)).await;
+            ended(outcome, &format!("missing target, {case}"));
             sqlx::raw_sql(undo).execute(&ctx.pool).await.unwrap();
         }
         assert_eq!(created(&ctx).await, (0, 0, 0), "{write:?}");

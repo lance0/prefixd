@@ -206,7 +206,14 @@ mod tests {
     }
 
     async fn send(app: &Router, request: Request) -> (StatusCode, axum::http::HeaderMap, Value) {
-        let (parts, body) = app.clone().oneshot(request).await.unwrap().into_parts();
+        // Without this, a body that is never woken would hang the test.
+        let hour = Duration::from_secs(60 * 60);
+        let reply = tokio::time::timeout(hour, app.clone().oneshot(request));
+        let (parts, body) = reply
+            .await
+            .expect("the request never finished")
+            .unwrap()
+            .into_parts();
         let body = axum::body::to_bytes(body, 1 << 20).await.unwrap();
         let json = serde_json::from_slice(&body).unwrap_or(Value::Null);
         (parts.status, parts.headers, json)

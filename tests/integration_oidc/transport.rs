@@ -197,4 +197,12 @@ issuer_test!(a_wrong_content_type_has_its_own_reason, |env| {
             w.issuer.behavior().faults.clear();
         }
     }
+    // A key set type is JSON, but the library refuses it for discovery.
+    let fault = Fault::ContentType("application/jwk-set+json");
+    w.issuer.behavior().faults.insert("discovery", fault);
+    w.logs.clear();
+    let reply = Browser::default().get(&app, LOGIN).await;
+    assert_eq!(reply.sso_error(), "provider_unavailable");
+    let reason = &w.logs.failures()[0]["reason"];
+    assert_eq!(reason, "unexpected_content_type", "key set type");
 });

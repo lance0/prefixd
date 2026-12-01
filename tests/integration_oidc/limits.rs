@@ -110,24 +110,47 @@ issuer_test!(starts_and_callbacks_have_separate_limits, |env| {
     // Success released every slot.
     w.issuer.behavior().faults.clear();
     extra.sign_in(&app, &w.issuer).await;
+
+    // A callback keeps its slot until the token exchange, its last request.
+    let mut callbacks = approved(&w, &app, LIMIT + 1).await;
+    let (mut extra, extra_callback) = callbacks.pop().unwrap();
+    w.issuer.behavior().hits.clear();
+    w.issuer
+        .behavior()
+        .faults
+        .insert("token", Fault::Gate(gate.clone()));
+    let finishing: Vec<_> = callbacks
+        .iter()
+        .map(|(browser, callback)| spawn_get(&app, browser, callback))
+        .collect();
+    w.issuer.received("token", LIMIT).await;
+    let reply = extra.get(&app, &extra_callback).await;
+    busy(&w, &reply);
+    all_held(&gate, &finishing);
+    gate.add_permits(LIMIT);
+    for finished in finishing {
+        assert_eq!(finished.await.unwrap().1.location(), "/");
+    }
 });
 
 issuer_test!(a_slot_is_released_however_its_step_ends, |env| {
     let w = World::new(&env).await;
     let app = w.app().await;
-    // Errors: more than the limit, one after another.
-    for (browser, callback) in approved(&w, &app, LIMIT + 1).await {
-        for endpoint in ["discovery", "token"] {
+    // Errors: more than the limit, one after another, at each request a step
+    // can fail on.
+    for endpoint in ["discovery", "token"] {
+        for (mut browser, callback) in approved(&w, &app, LIMIT + 1).await {
             let failed = Fault::Status(500, "{}".into());
             w.issuer.behavior().faults.insert(endpoint, failed);
+            if endpoint == "discovery" {
+                let reply = Browser::default().get(&app, LOGIN).await;
+                assert_eq!(reply.sso_error(), "provider_unavailable", "start");
+            }
+            let reply = browser.get(&app, &callback).await;
+            assert_eq!(reply.sso_error(), "provider_unavailable", "{endpoint}");
         }
-        let reply = Browser::default().get(&app, LOGIN).await;
-        assert_eq!(reply.sso_error(), "provider_unavailable");
-        w.issuer.behavior().faults.remove("discovery");
-        let reply = browser.clone().get(&app, &callback).await;
-        assert_eq!(reply.sso_error(), "provider_unavailable");
+        w.issuer.behavior().faults.clear();
     }
-    w.issuer.behavior().faults.clear();
 
     // Disconnects: fill each kind of slot over real sockets, then hang up. The
     // slots come back well before the 10-second issuer deadline.
