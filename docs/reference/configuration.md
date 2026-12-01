@@ -1739,9 +1739,11 @@ startup also runs at that point:
   nonempty `bgp.gobgp_grpc` without userinfo or a path for GoBGP, and the
   rustbgpd transport rules (plaintext only to a literal loopback address, a set
   `bearer_token_env`, no TLS options on a Unix socket, a client certificate only
-  with its key, readable TLS files).
+  with its key, readable TLS files). With `https://`, it also needs at least one
+  system CA certificate, even if `ca_cert_path` is set.
 - Scrubber readiness credentials (`readiness_token_env`) and the readiness CA
-  file.
+  file. With scrubbers enabled, it also builds the readiness HTTP client, which
+  fails if no CA certificate loads.
 - The playbook checks against settings: match opt-ins, `max_ports`, blackhole
   enablement and TTL cap, and VPN default scope. They assume a speaker that
   supports every FlowSpec match component and the injection lease.

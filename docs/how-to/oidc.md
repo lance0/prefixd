@@ -323,6 +323,7 @@ shipped nginx configuration's logs.
 - AD FS, including how it sends a single group;
 - production HTTPS, or an issuer with a production private CA;
 - a full sign-in through nginx, the dashboard and the controller together;
+- a slow request body through nginx or the dashboard;
 - current Keycloak or Dex releases with this version of sign-in.
 
 **Earlier draft, 2026-11-19.** Separate local fixtures exercised an earlier draft

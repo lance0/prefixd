@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed 2026-11-19 and accepted 2026-11-30. Implementation is in progress.
+Proposed 2026-11-19, accepted 2026-11-30 and implemented. No release includes it
+yet.
 This ADR amends the session half of
 [ADR 008](008-session-auth-plus-bearer.md). Machine credentials stay under
 [ADR 034](034-source-bound-api-tokens.md).
@@ -960,10 +961,12 @@ These remain untested:
 - production HTTPS, including an issuer that uses a private CA;
 - a live Entra tenant, including app roles and overage markers;
 - AD FS, including how it sends a single group;
-- a complete sign-in through the dashboard proxy and nginx.
+- a complete sign-in through the dashboard proxy and nginx;
+- a slow request body through nginx or the dashboard proxy.
 
-Implementation must test each rule in this ADR and show that each new check
-fails when its protection is removed. HTTPS tests must use the real client with
-a private CA. Races must use controlled interleavings, and the WebSocket
-deadline must be tested on a live socket. Fixture results must not be described
-as Entra, AD FS or production qualification.
+The automated tests use the real issuer client over HTTPS with a private CA. They
+control the order of each race, and test the WebSocket deadline on a live socket.
+`openidconnect` checks the ID token's signature, issuer, audience and expiry, and
+the types of its name claims. Tests cover those checks, but prefixd has no code of
+its own to remove for a negative control. These fixture results do not qualify
+Entra, AD FS or production use.

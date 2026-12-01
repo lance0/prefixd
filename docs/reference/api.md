@@ -2599,7 +2599,7 @@ revoked ones included, oldest first. No secret or hash is returned.
 | `scope` | `ingest`, `operator` or `admin` |
 | `source` | Bound source of an ingest token, otherwise null |
 | `pop` | Bound POP, or null for every POP sharing the database |
-| `created_at`, `created_by` | Creation time and the Admin username or `prefixdctl` |
+| `created_at`, `created_by` | Creation time, and the local Admin's username, a directory Admin's `oidc:<account_id>` or `prefixdctl` |
 | `expires_at` | Expiry, or null |
 | `last_used_at` | Last successful use, written at most once a minute |
 | `revoked_at`, `revoked_by` | Revocation time and actor, or null |
