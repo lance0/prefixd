@@ -427,13 +427,13 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<Operator>;
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()>;
     /// An account may change its own password; any other needs an Admin.
-    /// `false` when the operator does not exist.
+    /// Returns the operator's username, or `None` when it does not exist.
     async fn update_operator_password(
         &self,
         id: Uuid,
         password_hash: &str,
         session: &ActingSession,
-    ) -> Result<bool>;
+    ) -> Result<Option<String>>;
     /// Delete a local operator and its notification preferences. Deleting the
     /// last local Admin is a `Conflict`, even when two deletes run at once.
     async fn delete_operator(&self, id: Uuid) -> Result<bool>;

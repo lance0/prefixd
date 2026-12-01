@@ -2001,7 +2001,7 @@ impl RepositoryTrait for Repository {
         id: Uuid,
         password_hash: &str,
         session: &ActingSession,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let own = matches!(session, ActingSession::Local { operator_id, .. } if *operator_id == id);
         let required = if own {
             OperatorRole::Viewer
@@ -2011,16 +2011,18 @@ impl RepositoryTrait for Repository {
         let writer = AccessWriter::Session(session.clone());
         let mut tx = self.pool.begin().await?;
         if !Self::lock_access_writer(&mut tx, &writer, &required, Some(id)).await? {
-            return Ok(false);
+            return Ok(None);
         }
-        sqlx::query("UPDATE operators SET password_hash = $1 WHERE operator_id = $2")
-            .bind(password_hash)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        let username = sqlx::query_scalar(
+            "UPDATE operators SET password_hash = $1 WHERE operator_id = $2 RETURNING username",
+        )
+        .bind(password_hash)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
         Self::check_access_writer(&mut tx, &writer).await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(Some(username))
     }
 
     async fn delete_operator(&self, id: Uuid) -> Result<bool> {

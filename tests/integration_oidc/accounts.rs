@@ -359,3 +359,40 @@ issuer_test!(an_old_sign_in_cannot_restore_a_deleted_account, |env| {
     assert_eq!(w.count("oidc_grants").await, 1);
     assert!(newer.me(&app).await.is_some());
 });
+
+issuer_test!(a_password_change_logs_its_target_and_actor, |env| {
+    let w = World::new(&env).await;
+    let app = w.app().await;
+    w.local("log-admin", OperatorRole::Admin).await;
+    w.local("log-target", OperatorRole::Viewer).await;
+    let mut admin = Browser::default();
+    admin.password(&app, "log-admin").await;
+    let target = w
+        .ctx
+        .repo
+        .get_operator_by_username("log-target")
+        .await
+        .unwrap()
+        .unwrap()
+        .operator_id
+        .to_string();
+    let uri = format!("/v1/operators/{target}/password");
+    let body = json!({"current_password": "", "new_password": "another-password"});
+    let reply = admin.call(&app, "PUT", &uri, body).await;
+    assert_eq!(reply.status, StatusCode::NO_CONTENT, "{reply:?}");
+    let logged: Vec<Value> = w
+        .logs
+        .text()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|line| line["fields"].clone())
+        .filter(|fields| fields["message"] == "password changed")
+        .collect();
+    let expected = json!({
+        "message": "password changed",
+        "operator_id": target,
+        "username": "log-target",
+        "changed_by": "log-admin",
+    });
+    assert_eq!(logged, [expected]);
+});

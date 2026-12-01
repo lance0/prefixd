@@ -203,13 +203,13 @@ impl MockRepository {
             .push((token, crate::auth::token::hash(secret)));
     }
 
-    /// [`MockRepository::insert_token`] with a fresh secret, which it returns.
     #[cfg(test)]
     async fn wait_for_lookup(&self) {
         let delay = *self.lookup_delay.lock().unwrap();
         tokio::time::sleep(delay).await;
     }
 
+    /// [`MockRepository::insert_token`] with a fresh secret, which it returns.
     pub fn mint_token_for_test(
         &self,
         name: &str,
@@ -1976,7 +1976,7 @@ impl RepositoryTrait for MockRepository {
         id: Uuid,
         password_hash: &str,
         session: &ActingSession,
-    ) -> Result<bool> {
+    ) -> Result<Option<String>> {
         let mut operators = self.operators.lock().unwrap();
         let own = matches!(session, ActingSession::Local { operator_id, .. } if *operator_id == id);
         let required = if own {
@@ -1987,9 +1987,10 @@ impl RepositoryTrait for MockRepository {
         let writer = AccessWriter::Session(session.clone());
         check_access_writer(&operators, &writer, &required)?;
         let target = operators.iter_mut().find(|o| o.operator_id == id);
-        Ok(target
-            .map(|op| op.password_hash = password_hash.into())
-            .is_some())
+        Ok(target.map(|op| {
+            op.password_hash = password_hash.into();
+            op.username.clone()
+        }))
     }
 
     async fn delete_operator(&self, id: Uuid) -> Result<bool> {

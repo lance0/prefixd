@@ -281,8 +281,10 @@ impl Write {
                 .await
                 .map(|_| true),
             Self::Password(target) => {
-                repo.update_operator_password(target, "reset-hash", session)
-                    .await
+                let username = repo
+                    .update_operator_password(target, "reset-hash", session)
+                    .await;
+                username.map(|username| username.is_some())
             }
             Self::Token => {
                 let request = prefixd::auth::token::NewToken {
@@ -705,7 +707,8 @@ async fn a_local_session_and_its_end_commit_in_either_order() {
                     let ended = if delete {
                         repo.delete_operator(actor).await
                     } else {
-                        repo.update_operator_password(actor, "ended", &root).await
+                        let username = repo.update_operator_password(actor, "ended", &root);
+                        username.await.map(|username| username.is_some())
                     };
                     assert!(ended.unwrap());
                 })

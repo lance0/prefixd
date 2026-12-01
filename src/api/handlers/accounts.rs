@@ -493,17 +493,16 @@ pub async fn change_password(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .to_string();
 
-    let changed = state
+    let username = state
         .repo
         .update_operator_password(id, &password_hash, &session)
         .await
-        .map_err(|e| access_write_failed("change_password", e))?;
-    if !changed {
-        return Err(StatusCode::NOT_FOUND);
-    }
+        .map_err(|e| access_write_failed("change_password", e))?
+        .ok_or(StatusCode::NOT_FOUND)?;
 
     tracing::info!(target: "prefixd::api::handlers",
         operator_id = %id,
+        username = %username,
         changed_by = %caller.username,
         "password changed"
     );
