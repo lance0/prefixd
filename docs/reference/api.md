@@ -2440,12 +2440,37 @@ Content-Type: application/json
 }
 ```
 
-Sets a session cookie for subsequent requests.
+Sets a session cookie for subsequent requests. Every sign-in gets a new session
+ID, including when it replaces an existing session.
 
 **Response (401 Unauthorized):** Invalid credentials.
 
 **Response (403 Forbidden):** `http.auth.mode: none` disables named login. The
 request is rejected before operator lookup or the username login throttle.
+
+### Directory Sign-in
+
+```http
+GET /v1/auth/oidc/login
+GET /v1/auth/oidc/callback
+```
+
+A browser opens these to [sign in with a directory account](../how-to/oidc.md).
+They are not for API clients. Both answer `303`, whether they succeed or fail:
+
+- `login` redirects to the identity provider and sets a 5-minute cookie that ties
+  the sign-in to that browser.
+- `callback` signs the browser in and redirects to `/`. It does not change that
+  cookie, so a newer sign-in in another tab still works.
+- After a failure, both redirect to `/login?sso_error=<code>`. The code is
+  `not_enabled`, `login_expired`, `provider_error`, `provider_unavailable`,
+  `invalid_response`, `no_role`, `rate_limited` or `internal_error`. See
+  [failed sign-ins](../how-to/oidc.md#failed-sign-ins).
+
+Each callback works once, and only in the browser that started the sign-in. The
+callback ignores cookies on a request with an `Authorization: Bearer` header, so
+it cannot sign that request in. `GET /v1/health` returns `"oidc_enabled": true`
+when directory sign-in is configured, and otherwise leaves the field out.
 
 ### Logout
 
@@ -2454,6 +2479,13 @@ POST /v1/auth/logout
 ```
 
 **Response (200 OK)**
+
+Ends this browser's session only. Other devices stay signed in, and directory
+users stay signed in to their identity provider. Open WebSocket connections are
+not closed. A directory user's closes when its session would have ended, but a
+local user's has no end time; see
+[live event feeds](../how-to/oidc.md#live-event-feeds). A request from the same
+session that was already authorized can still finish.
 
 Deletes the stored session and clears its cookie. This endpoint remains available
 in `none` mode so clients can remove a session retained from another mode.
@@ -2473,6 +2505,10 @@ GET /v1/auth/me
   "role": "admin"
 }
 ```
+
+For a directory user, `operator_id` is the account ID, `username` is the audit
+actor `oidc:<account_id>` and `role` is this session's role. `display_name` is
+included if the issuer sent a usable name. It is never used for authorization.
 
 **Response (401 Unauthorized):** Not logged in, or authentication mode is `none`.
 Anonymous access does not create an authenticated operator profile.
@@ -2563,7 +2599,7 @@ revoked ones included, oldest first. No secret or hash is returned.
 | `scope` | `ingest`, `operator` or `admin` |
 | `source` | Bound source of an ingest token, otherwise null |
 | `pop` | Bound POP, or null for every POP sharing the database |
-| `created_at`, `created_by` | Creation time and the Admin username or `prefixdctl` |
+| `created_at`, `created_by` | Creation time, and the local Admin's username, a directory Admin's `oidc:<account_id>` or `prefixdctl` |
 | `expires_at` | Expiry, or null |
 | `last_used_at` | Last successful use, written at most once a minute |
 | `revoked_at`, `revoked_by` | Revocation time and actor, or null |
@@ -2595,6 +2631,9 @@ admin token could create an Admin operator or reset an Admin's password, sign
 in, and keep access after the token is revoked. Automation that manages
 operators uses `prefixdctl operators` on the local database or an Admin
 session. Listing operators stays open to every Admin principal.
+
+Operators are local accounts. [Directory accounts](#directory-accounts-admin-session-only)
+are listed separately. They have no password or fixed role.
 
 ### List Operators
 
@@ -2661,6 +2700,7 @@ Content-Type: application/json
 | Status | Reason |
 |--------|--------|
 | 400 | Invalid username or role, or password outside 8–256 UTF-8 bytes |
+| 401 | Not authenticated, or the session ended before the operator was saved |
 | 403 | Not an Admin session (every token, mTLS client and `none` mode is refused) |
 | 409 | Username already exists |
 
@@ -2672,6 +2712,10 @@ DELETE /v1/operators/{id}
 
 **Response (204 No Content)**
 
+This does not close WebSocket connections that are already open. A local
+account's connection has no end time, so see
+[live event feeds](../how-to/oidc.md#live-event-feeds) to end it safely.
+
 **Error Responses:**
 
 | Status | Reason |
@@ -2679,6 +2723,7 @@ DELETE /v1/operators/{id}
 | 400 | Cannot delete self |
 | 403 | Not an Admin session (every token, mTLS client and `none` mode is refused) |
 | 404 | Operator not found |
+| 409 | The last local Admin cannot be deleted; directory accounts do not count |
 
 ### Change Password
 
@@ -2703,7 +2748,7 @@ Content-Type: application/json
 | `current_password` | string | required for self-change, optional for admin reset | Current password. Must match the operator's existing password when changing own password. Ignored for admin resets of other operators. |
 | `new_password` | string | yes | New password, 8–256 UTF-8 bytes. |
 
-Admins can change any operator's password without supplying the current password (admin reset). Non-admins can only change their own password and must provide `current_password`, which is verified against the stored hash before the change is applied.
+Admins can change any operator's password without supplying the current password (admin reset). Non-admins can only change their own password and must provide `current_password`, which is verified against the password hash the session signed in with. If that password has changed since, the request gets `401`.
 
 **Response (204 No Content)**
 
@@ -2712,9 +2757,78 @@ Admins can change any operator's password without supplying the current password
 | Status | Reason |
 |--------|--------|
 | 400 | New password outside 8–256 UTF-8 bytes or incorrect current password |
-| 401 | Not authenticated |
+| 401 | Not authenticated, or the session ended before the password was saved |
 | 403 | Not a session (every token, mTLS client and `none` mode is refused), or a non-admin session changing another operator's password |
 | 404 | Operator not found |
+
+## Directory Accounts (Admin Session Only)
+
+These are the people who have [signed in through the directory](../how-to/oidc.md).
+Both routes need a signed-in Admin session. The list holds personal data, so it is
+stricter than `GET /v1/operators`: every API token, mTLS client and `none` mode
+gets `403`, admin tokens included.
+
+### List Directory Accounts
+
+```http
+GET /v1/sso-accounts
+```
+
+**Response:**
+
+```json
+{
+  "accounts": [
+    {
+      "account_id": "6f1c0f0e-6d0b-4c5f-9a55-2f1f4f0f7a10",
+      "actor": "oidc:6f1c0f0e-6d0b-4c5f-9a55-2f1f4f0f7a10",
+      "issuer": "https://sso.example.org/realms/network",
+      "subject": "248289761001",
+      "display_name": "jsmith",
+      "first_login_at": "2026-12-01T08:00:00Z",
+      "last_login_at": "2026-12-02T08:00:00Z",
+      "deleted_at": null
+    }
+  ],
+  "count": 1
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `actor` | The permanent audit ID, used in audit entries, `created_by` and similar fields |
+| `issuer`, `subject` | Together, they identify the account |
+| `display_name` | The name from the latest sign-in, or null. Users may be able to choose it |
+| `deleted_at` | When the account was deleted, or null. A sign-in that starts after the deletion clears it |
+
+Deleted accounts stay in the list, so their audit entries can still be matched.
+There is no `role` field, because each sign-in has its own role.
+
+### Delete Directory Account
+
+```http
+DELETE /v1/sso-accounts/{id}
+```
+
+**Response (204 No Content)**
+
+Ends every sign-in for the account on all controllers that share the database, and
+deletes its notification preferences. It does not close WebSocket connections that
+are already open; each one closes when its session would have ended. API tokens
+and local accounts the user created keep working.
+
+Sign-ins that started before the deletion cannot use the account again, even if
+a newer sign-in has reactivated it. **Deletion is not a ban.** A user who still has
+a mapped group can start a new sign-in and gets the same account. [Remove access at the identity provider
+first](../how-to/oidc.md#remove-access).
+
+| Status | Reason |
+|--------|--------|
+| 400 | Cannot delete your own account |
+| 401 | Not authenticated |
+| 403 | Not an Admin session |
+| 404 | Unknown or already deleted account |
+| 503 | Controller is in standby |
 
 ---
 
@@ -3992,14 +4106,53 @@ Some handlers intentionally return status-only errors (no JSON body), especially
 | Status | Description |
 |--------|-------------|
 | 400 | Invalid request payload or validation failure |
-| 401 | Missing or invalid authentication, including an unknown, malformed, revoked or expired API token |
+| 401 | Missing or invalid authentication, including an unknown, malformed, revoked or expired API token, or a session that ended before a new operator, password or API token was saved. A missing credential is refused before the body is read, except on password sign-in and webhook routes |
 | 403 | Insufficient permissions, an API token bound to another POP, an ingest token outside the ingest routes, or an ingest request claiming a source its credential is not bound to |
 | 404 | Resource not found |
+| 408 | The request body took more than 30 seconds to arrive, starting when the controller first read it; nothing was accepted |
 | 409 | Conflict (duplicate resource/event) |
 | 422 | Guardrail rejection |
 | 429 | Too many requests (includes `retry_after_seconds`) |
 | 500 | Internal server error |
 | 503 | Service unavailable, including a standby controller and an unreadable token store |
+
+### Request body timeout
+
+A body has 30 seconds in total to arrive, starting when the controller first reads
+it. Sending more data does not extend the limit. On routes that use a session or
+API token, that is after authorization, so a slow lookup uses none of it. After 30
+seconds, the request gets `408` with a fixed body:
+
+```json
+{"error": "request body timed out"}
+```
+
+Nothing was accepted, so it is safe to send the same request again. Detectors should
+retry with the same event ID and a limit on attempts, as they do for `503`. The
+bundled FastNetMon script does this. Over HTTP/1, the connection
+[closes](#connection-reuse). The limit applies only to reading the body, so it does not affect
+WebSocket connections or a handler that is still working. A proxy can have its own
+limits. By default, nginx reads the whole body before it contacts prefixd.
+
+### Connection reuse
+
+Over HTTP/1, if the request body has not been fully read when the response is
+ready, the response includes `Connection: close` and the connection closes. Send the
+next request on a new connection. This can happen with any status, such as an early
+`401`, `403`, `404`, `408`, `413`, `429` or standby `503`. HTTP/2, requests with no
+body, fully read bodies and WebSocket upgrades do not get this header.
+
+These routes never read a request body. If you send one anyway, the connection
+closes after the response: every `GET`, `POST /v1/auth/logout`,
+`POST /v1/config/reload`, `POST /v1/config/alerting/test`,
+`POST /v1/tokens/{name}/revoke`, `DELETE /v1/operators/{id}`,
+`DELETE /v1/sso-accounts/{id}` and `DELETE /v1/safelist/{prefix}`.
+
+The dashboard proxy passes the header on, so the client's connection to the
+dashboard closes too.
+
+**Known limit:** a client that is still sending a large body when an early response
+arrives can lose that response. This header might not prevent that.
 
 ### Standby controller
 
@@ -4098,12 +4251,15 @@ or a probe:
 | `signals` | `POST /v1/signals/*` |
 | `mutation` | Every other `POST`, `PUT` and `DELETE`, including withdrawals |
 | `read` | `GET` requests, including `GET /v1/health/detail` |
-| `auth` | `POST /v1/auth/login` and requests to unknown routes, whatever the method |
+| `auth` | `POST /v1/auth/login`, `GET /v1/auth/oidc/login`, `GET /v1/auth/oidc/callback` and requests to unknown routes, whatever the method |
 | exempt | `GET /v1/health`, `GET /v1/ready`, `GET /metrics` |
 
 The client is the TCP peer address; IPv6 peers share one bucket per /64.
 Clients behind a reverse proxy share the proxy's bucket for each class.
 Responses carry no rate-limit headers.
+
+The two `/v1/auth/oidc/` routes redirect to `/login?sso_error=rate_limited`
+instead. Other routes return:
 
 **429 Response:**
 

@@ -7,6 +7,8 @@ export interface Operator {
   id: string
   username: string
   role: OperatorRole
+  /** A directory user's name. The issuer may let users choose it, so show the username beside it. */
+  displayName?: string
 }
 
 export interface LoginRequest {
@@ -19,6 +21,7 @@ export interface OperatorResponse {
   operator_id: string
   username: string
   role: OperatorRole
+  display_name?: string
 }
 
 export interface AuthState {
@@ -76,7 +79,7 @@ export async function getCurrentUser(): Promise<Operator | null> {
       return null
     }
 
-    return { id: data.operator_id, username: data.username, role: data.role }
+    return { id: data.operator_id, username: data.username, role: data.role, displayName: data.display_name }
   } catch {
     return null
   }

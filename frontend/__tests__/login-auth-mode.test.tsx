@@ -49,6 +49,69 @@ describe("login authentication mode", () => {
     expect(controller.calls("POST", "/v1/auth/login")).toHaveLength(0)
   })
 
+  it("offers one SSO link when the controller has an issuer", async () => {
+    session({ mode: "credentials" })
+    controller.route("GET", "/v1/health", () => json({ status: "ok", auth_mode: "credentials", oidc_enabled: true }))
+    renderApp(<LoginPage />)
+    expect(await screen.findByRole("link", { name: "Sign in with SSO" })).toHaveAttribute("href", "/api/prefixd/v1/auth/oidc/login")
+  })
+
+  it("offers no SSO link without an issuer", async () => {
+    session({ mode: "credentials" })
+    renderApp(<LoginPage />)
+    await screen.findByRole("textbox", { name: "Username" })
+    expect(screen.queryByRole("link", { name: "Sign in with SSO" })).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ["not_enabled", /SSO is not enabled/],
+    ["login_expired", /expired or was already used/],
+    ["provider_error", /did not complete the sign-in/],
+    ["provider_unavailable", /could not be used/],
+    ["invalid_response", /could not be verified/],
+    ["no_role", /no prefixd role/],
+    ["rate_limited", /Too many sign-in attempts/],
+    ["internal_error", /prefixd could not complete/],
+  ])("explains the %s SSO error beside a working form", async (code, text) => {
+    session({ mode: "credentials" })
+    renderApp(<LoginPage />, { url: `/login?sso_error=${code}` })
+    expect(await screen.findByRole("alert")).toHaveTextContent(text)
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled()
+  })
+
+  it.each(["seed-provider-text", "%3Cb%3Eseed-provider-text%3C%2Fb%3E", "", "constructor", "NO_ROLE"])(
+    "shows fixed text for the unknown SSO error %j",
+    async (code) => {
+      session({ mode: "credentials" })
+      renderApp(<LoginPage />, { url: `/login?sso_error=${code}&error_description=seed-provider-text` })
+      expect((await screen.findByRole("alert")).textContent).toBe("SSO sign-in failed. Try again.")
+      expect(document.body.textContent).not.toContain("seed-provider-text")
+    },
+  )
+
+  it("shows an SSO error to a signed-in user instead of leaving the page", async () => {
+    session({ mode: "credentials", authenticated: true })
+    const { router } = renderApp(<LoginPage />, { url: "/login?sso_error=no_role" })
+    expect(await screen.findByRole("alert")).toHaveTextContent("no prefixd role")
+    const link = screen.getByRole("link", { name: "Continue to the dashboard" })
+    expect(link).toHaveAttribute("href", "/")
+    link.focus()
+    expect(link).toHaveFocus()
+    expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument()
+    await settle()
+    expect(router.push).not.toHaveBeenCalled()
+  })
+
+  it("opens the dashboard after a password sign-in that follows an SSO error", async () => {
+    session({ mode: "credentials" })
+    const { router } = renderApp(<LoginPage />, { url: "/login?sso_error=no_role" })
+    fireEvent.change(await screen.findByRole("textbox", { name: "Username" }), { target: { value: "alice" } })
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "correct-password" } })
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
+    await waitFor(() => expect(router.push).toHaveBeenCalledWith("/"))
+    expect(screen.queryByText("You are still signed in.")).not.toBeInTheDocument()
+  })
+
   it("preserves password sign in for credentials mode", async () => {
     session({ mode: "credentials" })
     const { router } = renderApp(<LoginPage />)

@@ -13,7 +13,9 @@ use crate::correlation::engine::{
     SignalGroupStatus,
 };
 use crate::domain::{
-    ApiToken, AttackEvent, Mitigation, MitigationStatus, Operator, OperatorRole, WithdrawalRequest,
+    AccessWriter, ActingSession, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
+    MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash,
+    SsoAccount, WithdrawalRequest,
 };
 use crate::error::{PrefixdError, Result};
 use crate::observability::AuditEntry;
@@ -48,6 +50,15 @@ pub struct MockRepository {
     mitigation_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pending_reads: std::sync::atomic::AtomicUsize,
+    /// How many times expired sign-ins were cleaned up, and how many of the
+    /// first of those fail.
+    #[cfg(test)]
+    pub oidc_cleanups: std::sync::atomic::AtomicUsize,
+    /// Pending sign-ins, so tests can start and claim one. They never expire.
+    #[cfg(test)]
+    pub oidc_logins: Mutex<Vec<NewOidcLogin>>,
+    #[cfg(test)]
+    pub failing_oidc_cleanups: std::sync::atomic::AtomicUsize,
     /// Every safelist lookup fails, as an unavailable database does.
     #[cfg(test)]
     pub fail_safelist: std::sync::atomic::AtomicBool,
@@ -70,6 +81,9 @@ pub struct MockRepository {
     /// Every API token read fails, as an unavailable database does.
     #[cfg(test)]
     pub fail_token_reads: std::sync::atomic::AtomicBool,
+    /// How long a session or token lookup takes, as with a slow database.
+    #[cfg(test)]
+    pub lookup_delay: Mutex<std::time::Duration>,
     /// Every `last_used_at` stamp fails.
     #[cfg(test)]
     pub fail_token_touches: std::sync::atomic::AtomicBool,
@@ -189,6 +203,12 @@ impl MockRepository {
             .push((token, crate::auth::token::hash(secret)));
     }
 
+    #[cfg(test)]
+    async fn wait_for_lookup(&self) {
+        let delay = *self.lookup_delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
+    }
+
     /// [`MockRepository::insert_token`] with a fresh secret, which it returns.
     pub fn mint_token_for_test(
         &self,
@@ -226,6 +246,12 @@ impl MockRepository {
             #[cfg(test)]
             pending_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
+            oidc_cleanups: Default::default(),
+            #[cfg(test)]
+            oidc_logins: Default::default(),
+            #[cfg(test)]
+            failing_oidc_cleanups: Default::default(),
+            #[cfg(test)]
             fail_safelist: Default::default(),
             #[cfg(test)]
             fail_quota_reads: Default::default(),
@@ -241,6 +267,8 @@ impl MockRepository {
             fail_diversion_saves: Default::default(),
             #[cfg(test)]
             fail_token_reads: Default::default(),
+            #[cfg(test)]
+            lookup_delay: Default::default(),
             #[cfg(test)]
             fail_token_touches: Default::default(),
             mitigations: Mutex::new(Vec::new()),
@@ -287,6 +315,34 @@ impl MockRepository {
             .iter()
             .map(|event| event.event_id)
             .collect()
+    }
+}
+
+/// The repository's acting session check, without its locks. This mock holds no
+/// directory accounts, so a directory session has always ended.
+fn check_access_writer(
+    operators: &[Operator],
+    writer: &AccessWriter,
+    required: &OperatorRole,
+) -> Result<()> {
+    let live = match writer {
+        AccessWriter::LocalCli => true,
+        AccessWriter::Session(ActingSession::Directory { .. }) => false,
+        AccessWriter::Session(ActingSession::Local {
+            operator_id,
+            password_hash,
+        }) => operators.iter().any(|op| {
+            op.operator_id == *operator_id
+                && op.password_hash.expose_secret() == password_hash.expose_secret()
+                && op.role.has_permission(required)
+        }),
+    };
+    if live {
+        Ok(())
+    } else {
+        Err(PrefixdError::Unauthorized(
+            "the session has ended; sign in again".into(),
+        ))
     }
 }
 
@@ -1875,6 +1931,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn get_operator_by_id(&self, id: Uuid) -> Result<Option<Operator>> {
+        #[cfg(test)]
+        self.wait_for_lookup().await;
         let operators = self.operators.lock().unwrap();
         Ok(operators.iter().find(|o| o.operator_id == id).cloned())
     }
@@ -1885,7 +1943,13 @@ impl RepositoryTrait for MockRepository {
         password_hash: &str,
         role: OperatorRole,
         created_by: Option<&str>,
+        writer: &AccessWriter,
     ) -> Result<Operator> {
+        let mut operators = self.operators.lock().unwrap();
+        check_access_writer(&operators, writer, &OperatorRole::Admin)?;
+        if operators.iter().any(|op| op.username == username) {
+            return Err(PrefixdError::Conflict("username already exists".into()));
+        }
         let op = Operator {
             operator_id: Uuid::new_v4(),
             username: username.to_string(),
@@ -1895,7 +1959,7 @@ impl RepositoryTrait for MockRepository {
             created_by: created_by.map(String::from),
             last_login_at: None,
         };
-        self.operators.lock().unwrap().push(op.clone());
+        operators.push(op.clone());
         Ok(op)
     }
 
@@ -1907,18 +1971,39 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
-    async fn update_operator_password(&self, id: Uuid, password_hash: &str) -> Result<()> {
+    async fn update_operator_password(
+        &self,
+        id: Uuid,
+        password_hash: &str,
+        session: &ActingSession,
+    ) -> Result<Option<String>> {
         let mut operators = self.operators.lock().unwrap();
-        if let Some(op) = operators.iter_mut().find(|o| o.operator_id == id) {
+        let own = matches!(session, ActingSession::Local { operator_id, .. } if *operator_id == id);
+        let required = if own {
+            OperatorRole::Viewer
+        } else {
+            OperatorRole::Admin
+        };
+        let writer = AccessWriter::Session(session.clone());
+        check_access_writer(&operators, &writer, &required)?;
+        let target = operators.iter_mut().find(|o| o.operator_id == id);
+        Ok(target.map(|op| {
             op.password_hash = password_hash.into();
-        }
-        Ok(())
+            op.username.clone()
+        }))
     }
 
     async fn delete_operator(&self, id: Uuid) -> Result<bool> {
         let mut operators = self.operators.lock().unwrap();
+        let mut admins = operators.iter().filter(|o| o.role == OperatorRole::Admin);
+        if admins.next().is_some_and(|o| o.operator_id == id) && admins.next().is_none() {
+            return Err(PrefixdError::Conflict(
+                "the last local admin cannot be deleted".into(),
+            ));
+        }
         let len_before = operators.len();
         operators.retain(|o| o.operator_id != id);
+        self.notification_prefs.lock().unwrap().remove(&id);
         Ok(operators.len() < len_before)
     }
 
@@ -1926,12 +2011,90 @@ impl RepositoryTrait for MockRepository {
         Ok(self.operators.lock().unwrap().clone())
     }
 
+    // Directory sign-in depends on PostgreSQL's row locks and clock, so it is
+    // tested against PostgreSQL. This mock holds no directory accounts.
+    async fn create_oidc_login(&self, _login: &NewOidcLogin) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.oidc_logins.lock().unwrap().push(_login.clone());
+            Ok(())
+        }
+        #[cfg(not(test))]
+        Err(PrefixdError::Internal("SSO needs PostgreSQL".into()))
+    }
+
+    async fn claim_oidc_login(
+        &self,
+        _state_hash: &Sha256Hash,
+        _browser_hash: &Sha256Hash,
+        _config_hash: &Sha256Hash,
+    ) -> Result<Option<ClaimedOidcLogin>> {
+        #[cfg(test)]
+        {
+            let mut logins = self.oidc_logins.lock().unwrap();
+            let found = logins.iter().position(|login| {
+                login.state_hash == *_state_hash
+                    && login.browser_hash == *_browser_hash
+                    && login.config_hash == *_config_hash
+            });
+            Ok(found.map(|index| ClaimedOidcLogin {
+                secrets: logins.remove(index).secrets,
+                start_order: 1,
+            }))
+        }
+        #[cfg(not(test))]
+        Ok(None)
+    }
+
+    async fn create_oidc_grant(&self, _grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>> {
+        Err(PrefixdError::Internal("SSO needs PostgreSQL".into()))
+    }
+
+    async fn get_oidc_grant(
+        &self,
+        _identity_id: Uuid,
+        _grant_id: Uuid,
+        _config_hash: &Sha256Hash,
+    ) -> Result<Option<OidcGrant>> {
+        Ok(None)
+    }
+
+    async fn delete_oidc_grant(&self, _grant_id: Uuid) -> Result<()> {
+        Ok(())
+    }
+
+    async fn list_sso_accounts(&self) -> Result<Vec<SsoAccount>> {
+        Ok(Vec::new())
+    }
+
+    async fn delete_sso_account(&self, _identity_id: Uuid) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn delete_expired_oidc(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let run = self.oidc_cleanups.fetch_add(1, SeqCst);
+            if run < self.failing_oidc_cleanups.load(SeqCst) {
+                return Err(PrefixdError::Internal("cleanup unavailable".into()));
+            }
+        }
+        Ok(())
+    }
+
     async fn create_api_token(
         &self,
         token: &ApiToken,
         token_hash: &[u8; 32],
         audit: &AuditEntry,
+        writer: &AccessWriter,
     ) -> Result<()> {
+        check_access_writer(
+            &self.operators.lock().unwrap(),
+            writer,
+            &OperatorRole::Admin,
+        )?;
         let mut tokens = self.api_tokens.lock().unwrap();
         if tokens.iter().any(|(stored, _)| stored.name == token.name) {
             return Err(PrefixdError::Conflict(format!(
@@ -1948,6 +2111,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {
+        #[cfg(test)]
+        self.wait_for_lookup().await;
         #[cfg(test)]
         if self
             .fail_token_reads

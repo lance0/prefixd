@@ -32,20 +32,26 @@ pub async fn ws_handler(
     let username = auth_session
         .user
         .as_ref()
-        .map(|u| u.username.clone())
+        .map(|user| user.operator.username.clone())
         .unwrap_or_else(|| "anonymous".to_string());
 
     tracing::info!(username = %username, "WebSocket connection established");
 
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, username)))
+    let deadline = auth_session.user.as_ref().and_then(|user| user.deadline);
+    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, username, deadline)))
 }
 
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: String) {
+async fn handle_socket(
+    socket: WebSocket,
+    state: Arc<AppState>,
+    username: String,
+    deadline: Option<tokio::time::Instant>,
+) {
     let mut rx = state.ws_broadcast.subscribe();
     let (mut sender, mut receiver) = socket.split();
 
     // Send task: forward broadcast messages to client
-    let send_task = tokio::spawn(async move {
+    let send_task = async move {
         loop {
             match rx.recv().await {
                 Ok(msg) => {
@@ -74,10 +80,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: String
                 }
             }
         }
-    });
+    };
 
     // Recv task: handle client messages (ping/pong handled automatically by axum)
-    let recv_task = tokio::spawn(async move {
+    let recv_task = async move {
         while let Some(msg) = receiver.next().await {
             match msg {
                 Ok(Message::Close(_)) => {
@@ -96,12 +102,21 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>, username: String
                 }
             }
         }
-    });
+    };
 
-    // Wait for either task to complete
+    // Only a directory session has a deadline. It is polled beside the sender,
+    // so a client that stops reading cannot hold the socket open past it.
+    let expired = async {
+        match deadline {
+            Some(deadline) => tokio::time::sleep_until(deadline).await,
+            None => std::future::pending().await,
+        }
+    };
+
     tokio::select! {
         _ = send_task => {},
         _ = recv_task => {},
+        _ = expired => tracing::info!(username = %username, "WebSocket session expired"),
     }
 
     tracing::info!(username = %username, "WebSocket connection closed");

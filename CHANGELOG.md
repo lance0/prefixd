@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Stop every controller that shares the database before upgrading.** Migration
+  027 runs even if you do not use SSO. It is one-way, and a rolling upgrade is not
+  safe. Prepare and pull the release, pause inputs, and stop every controller,
+  including standbys. Then take the final backup, upgrade and start. If the backup
+  fails, start the old controllers again. Keep the speaker running. Count the whole
+  stop, including the backup, against the remaining lease. Unleased rules can
+  outlive their TTL. See [dashboard SSO and schema version 27](docs/how-to/upgrading.md#dashboard-sso-and-schema-version-27).
+
+- **Custom nginx and proxy configurations need a change before you enable SSO.**
+  The SSO callback URL contains a one-time code and state. The shipped
+  `configs/nginx.conf` keeps them out of its logs. Copy its rules, and check every
+  other proxy in front of prefixd. See
+  [keep the SSO callback out of proxy logs](docs/how-to/deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+
+- **SSO access does not end when a group is removed.** Groups are checked only at
+  sign-in. A current session lasts up to 8 hours by default, and a sign-in already
+  in progress can start another. To remove someone, change their access at the
+  identity provider, delete their directory account, and check for it again later.
+  Then reset passwords, and review the accounts, API tokens and configuration they
+  could have changed. See [remove access](docs/how-to/oidc.md#remove-access).
+
+- **Directory account data is kept after deletion.** The issuer, subject and
+  display name stay in the database so audit entries can be matched to a person.
+  Cover this in your retention policy.
+
+- **Request bodies have a 30-second total limit,** starting when the controller
+  first reads them. After that, the request gets `408` and nothing is accepted.
+  Reinstall the bundled FastNetMon script, which now retries `408` with the same
+  event ID. Custom detectors need a retry for it too.
+
+- **Over HTTP/1, a response sent before the request body was fully read now includes
+  `Connection: close`,** and the connection closes. Clients must open a new one. This
+  includes early errors, and requests with a body to routes that never read one. See
+  [connection reuse](docs/reference/api.md#connection-reuse).
+
+- **Changing or removing the `oidc` block does not remove access.** The controller
+  then refuses sessions made under the old block, but does not end them. If the old
+  block is restored, the unexpired ones work again. To end a person's sessions,
+  delete their account.
+
+- A request with no credential now gets `401` before its body, query or path values
+  are checked. If any of those are also invalid, it no longer gets that error.
+  Password sign-in and webhook routes still read the body first.
+
+- `DELETE /v1/operators/{id}` now returns `409` for the last local Admin.
+
+- The dashboard's proxy error log now has only `Proxy request failed:` and an error
+  code. Update any log rule that matches `Proxy error:`.
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -16,7 +67,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (RUSTSEC-2026-0594). A source search of the Linux build found no calls to
   `Url::origin()` outside `url`, and `cookie` is built without private cookies.
 - **chrono** — Added a cargo-deny exception for RUSTSEC-2026-0543. The crate is
-  unmaintained and has no patched release; prefixd and SQLx still use it.
+  unmaintained and has no patched release; prefixd, SQLx, openidconnect and
+  oauth2 still use it.
+- **rsa** — openidconnect now compiles rsa to check ID token signatures with public
+  keys, so cargo-deny also excepts RUSTSEC-2023-0071. The advisory is about leaking
+  private keys, and this code has none. A new rule rejects any other crate that uses
+  that rsa version.
+
+### Added
+
+- **Dashboard sign-in through OpenID Connect.** In `credentials` mode, the new
+  `http.auth.oidc` settings add sign-in through one issuer, such as Entra ID or
+  Keycloak, with roles from directory groups. The highest mapped role wins. Each
+  sign-in has its own role and end time: 8 hours by default, never extended by
+  activity and not tied to the ID token's expiry. Signing in on another device or
+  POP does not change a session you already have. A sign-in that started before an
+  account was deleted cannot bring it back. At most 16 sign-in starts and 16
+  callbacks can contact the issuer at once. Local sign-in works while the issuer is
+  down. ID tokens must use an allowed asymmetric algorithm, and RSA keys
+  must be at least 2048 bits. Live Entra, AD FS and production HTTPS have not been
+  tested. See the [setup guide](docs/how-to/oidc.md).
+
+- **Permanent audit IDs for directory accounts.** Their actions are recorded as
+  `oidc:<account_id>`. The ID stays the same if the person's name changes, or if
+  the account is deleted and they sign in again. Admins with a signed-in session
+  can match it to an issuer, subject and name in the dashboard or with
+  `GET /v1/sso-accounts`, and can end an account's sessions with
+  `DELETE /v1/sso-accounts/{id}`. No API token can use either route.
+
+### Fixed
+
+- A request whose session ends while it waits for its body or for the database can
+  no longer create an operator or API token, or change a password. It gets `401`.
+- Having no CA certificates no longer stops the controller because of alerts or
+  disabled scrubbers. Alert deliveries fail instead. Mitigation and local sign-in
+  still work. Startup and `--check` refuse to run only if rustbgpd uses `https://`,
+  or scrubbers are enabled and their readiness client cannot be built. Alerting reads
+  the CA certificates again each time its configuration is saved or reloaded. See
+  [what stops without CA certificates](docs/how-to/deployment.md#what-stops-without-ca-certificates).
+- `prefixdctl` no longer crashes when no CA certificates load. Database commands and
+  commands with an `http://` API work. With an `https://` API, or a redirect to one,
+  they fail with an error. Certificate checks are never skipped.
+- Over HTTP/1, clients are now told when their connection closes because the request
+  body was not fully read. Before, a client could reuse it, and its next request
+  could fail.
+- Creating two operators with the same name at the same time now returns `409` for
+  the second one, not `500`.
+- A clash between deleting an operator and another account change can no longer
+  cause a deadlock.
+- Two simultaneous deletes can no longer remove every local Admin.
+- A password sign-in that replaces an existing session now always gets a new
+  session ID.
+- Expired-session cleanup now continues after a database error. Before, one error
+  stopped it until the controller restarted.
+- The dashboard proxy now forwards every `Set-Cookie` header, not just the last
+  one, and no longer logs request URLs when its API URL is invalid.
+- The Users tab now shows an error when deleting an operator fails.
 
 ## [0.28.0] - 2026-11-16
 

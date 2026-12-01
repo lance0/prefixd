@@ -18,7 +18,7 @@ use super::{
     ratelimit::{RateLimiter, rate_limit_middleware},
 };
 use crate::AppState;
-use crate::auth::AuthBackend;
+use crate::auth::{AuthBackend, oidc};
 use crate::ws;
 
 /// Public routes that never read the session. They sit outside the auth
@@ -30,12 +30,16 @@ fn sessionless_routes() -> Router<Arc<AppState>> {
         .route("/v1/ready", get(handlers::ready))
         .route("/metrics", get(handlers::metrics))
         .route("/openapi.json", get(openapi_json))
+        // Outside the session layer, so starting or abandoning a directory
+        // sign-in cannot change or end an existing session.
+        .route("/v1/auth/oidc/login", get(oidc::start))
 }
 
 /// Public routes that read the session (no auth required to reach them)
 fn public_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/health/detail", get(handlers::health_detail))
+        .route("/v1/auth/oidc/callback", get(oidc::callback))
         .route("/v1/auth/login", post(handlers::login))
 }
 
@@ -149,6 +153,11 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/v1/operators/{id}",
             axum::routing::delete(handlers::delete_operator),
         )
+        .route("/v1/sso-accounts", get(handlers::list_sso_accounts))
+        .route(
+            "/v1/sso-accounts/{id}",
+            axum::routing::delete(handlers::delete_sso_account),
+        )
         .route(
             "/v1/tokens",
             get(handlers::list_tokens).post(handlers::create_token),
@@ -205,6 +214,10 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
 /// Common layers applied to both production and test routers
 fn common_layers(router: Router, state: &AppState) -> Router {
     let router = router
+        // Inside the metrics, headers and size limit, so they cover its `408`.
+        .layer(axum::middleware::from_fn(
+            super::body_deadline::body_deadline,
+        ))
         .layer(axum::middleware::from_fn(super::request_id::request_id))
         .layer(axum::middleware::from_fn(super::metrics::http_metrics))
         .layer(SetResponseHeaderLayer::overriding(
@@ -223,9 +236,21 @@ fn common_layers(router: Router, state: &AppState) -> Router {
 
     // Apply rate limiting middleware (always configured — RateLimitConfig has defaults)
     let limiter = RateLimiter::new(state.settings.http.rate_limit.clone());
-    router.layer(axum::middleware::from_fn_with_state(
-        limiter,
-        rate_limit_middleware,
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            limiter,
+            rate_limit_middleware,
+        ))
+        // Outside the session and rate-limit layers, whose own failures would
+        // otherwise leave a browser on a blank page.
+        .layer(axum::middleware::from_fn(oidc::redirect_failures))
+}
+
+/// Outside every other layer, because any of them can respond before the body
+/// is read.
+fn outermost_layer(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(
+        super::connection_close::connection_close,
     ))
 }
 
@@ -245,7 +270,7 @@ pub fn create_router(
         .merge(sessionless_routes())
         .with_state(state.clone());
 
-    common_layers(router, &state).layer(if let Some(origin) = &state.settings.http.cors_origin {
+    let cors = if let Some(origin) = &state.settings.http.cors_origin {
         match origin.parse::<HeaderValue>() {
             Ok(parsed) => CorsLayer::new()
                 .allow_origin(parsed)
@@ -259,7 +284,8 @@ pub fn create_router(
         }
     } else {
         CorsLayer::new()
-    })
+    };
+    outermost_layer(common_layers(router, &state).layer(cors))
 }
 
 async fn openapi_json() -> impl IntoResponse {
@@ -280,7 +306,8 @@ pub fn create_test_router_with_session_store(
 ) -> Router {
     let session_layer =
         crate::auth::session_layer(session_store, state.settings.http.secure_cookies());
-    let backend = crate::auth::AuthBackend::new(state.repo.clone(), state.settings.http.auth.mode);
+    let backend =
+        crate::auth::AuthBackend::new(state.repo.clone(), state.settings.http.auth.clone());
     let auth_layer = axum_login::AuthManagerLayerBuilder::new(backend, session_layer).build();
 
     let router = public_routes()
@@ -294,5 +321,5 @@ pub fn create_test_router_with_session_store(
         .merge(sessionless_routes())
         .with_state(state.clone());
 
-    common_layers(router, &state)
+    outermost_layer(common_layers(router, &state))
 }

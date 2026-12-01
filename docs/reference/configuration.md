@@ -86,6 +86,52 @@ sets either is refused at startup, on reload and by `prefixd --check` (see
 [Removed keys](#removed-keys) and
 [Source-bound ingest tokens](../how-to/upgrading.md#source-bound-ingest-tokens)).
 
+#### Directory sign-in
+
+`http.auth.oidc` is optional. It adds dashboard sign-in through one OpenID
+Connect issuer. [The setup guide](../how-to/oidc.md) covers issuers, sessions
+and removing access.
+
+```yaml
+http:
+  auth:
+    mode: credentials
+    oidc:
+      issuer: https://sso.example.org/realms/network
+      client_id: prefixd
+      client_secret_env: PREFIXD_OIDC_SECRET
+      redirect_uri: https://prefixd.example.org/api/prefixd/v1/auth/oidc/callback
+      extra_scopes: []
+      role_claim: groups
+      role_mappings:
+        /netops/on-call: operator
+      max_session_seconds: 28800
+```
+
+| Key | Default | Rule |
+| --- | --- | --- |
+| `issuer` | required | HTTPS URL of at most 1024 bytes that matches the issuer's `iss` exactly |
+| `client_id` | required | Not empty |
+| `client_secret_env` | required | Name of the environment variable that holds the client secret: letters, digits and underscores |
+| `redirect_uri` | required | The HTTPS callback URL registered with the issuer. Its path must end exactly in `/v1/auth/oidc/callback`, with no trailing slash; a prefix before it is allowed |
+| `extra_scopes` | `[]` | Requested along with `openid` and `profile` |
+| `role_claim` | required | Top-level ID token claim that holds an array of strings |
+| `role_mappings` | required | Exact, case-sensitive claim value to `viewer`, `operator` or `admin`; the highest match wins |
+| `max_session_seconds` | `28800` | Session length from `300` (5 minutes) to `86400` (24 hours); activity does not extend it |
+
+Both URLs must have no credentials, query or fragment. The block needs `mode:
+credentials` and secure cookies. Startup and `prefixd --check` refuse an invalid
+block, and a client secret that is missing, empty or not UTF-8. They name the key
+and variable, never the value, and do not contact the issuer.
+
+Restart prefixd to apply a change. **Changing or removing the block does not remove
+access.** The controller then refuses sessions made under the old block, but keeps
+them and their grants. If the old block is restored, the unexpired ones work again,
+and other controllers that still use it keep accepting them. To end a person's
+sessions, [delete their account](../how-to/oidc.md#remove-access). Changing only the
+secret's value does not affect sessions.
+`GET /v1/config/settings` does not return this block.
+
 ### TLS
 
 ```yaml
@@ -1697,9 +1743,11 @@ startup also runs at that point:
   nonempty `bgp.gobgp_grpc` without userinfo or a path for GoBGP, and the
   rustbgpd transport rules (plaintext only to a literal loopback address, a set
   `bearer_token_env`, no TLS options on a Unix socket, a client certificate only
-  with its key, readable TLS files).
+  with its key, readable TLS files). With `https://`, it also needs at least one
+  system CA certificate, even if `ca_cert_path` is set.
 - Scrubber readiness credentials (`readiness_token_env`) and the readiness CA
-  file.
+  file. With scrubbers enabled, it also builds the readiness HTTP client. If no
+  system CA certificate loads, that fails unless `readiness_ca_cert` is valid.
 - The playbook checks against settings: match opt-ins, `max_ports`, blackhole
   enablement and TTL cap, and VPN default scope. They assume a speaker that
   supports every FlowSpec match component and the injection lease.

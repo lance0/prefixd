@@ -61,6 +61,30 @@ describe("dashboard API proxy boundary", () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ["login", "", "https://sso.example.org/authorize?state=abc", "sid=pending"],
+    ["callback", "?state=abc&code=a%2Bb", "/", "sid=authenticated"],
+  ])("returns the OIDC %s redirect and cookie to the browser", async (route, query, location, session) => {
+    const path = ["v1", "auth", "oidc", route]
+    const target = "/" + path.join("/") + query
+    const cookie = session + "; Path=/; HttpOnly; Secure; SameSite=Lax"
+
+    fetchMock.mockResolvedValue(new Response(null, {
+      status: 303, headers: { location, "set-cookie": cookie },
+    }))
+
+    const response = await routes.GET(new NextRequest("https://dashboard/api/prefixd" + target), {
+      params: Promise.resolve({ path }),
+    })
+
+    const [url, options] = fetchMock.mock.calls[0]
+    expect(url.toString()).toBe("http://prefixd:8080" + target)
+    expect(options?.redirect).toBe("manual")
+    expect(response.status).toBe(303)
+    expect(response.headers.get("location")).toBe(location)
+    expect(response.headers.get("set-cookie")).toBe(cookie)
+  })
+
   it("forwards the checked normalized API URL and GET query", async () => {
     await routes.GET(
       new NextRequest("http://dashboard/api/prefixd/v1/health?detail=1&pop=iad1"),
@@ -120,6 +144,94 @@ describe("dashboard API proxy boundary", () => {
 
     expect(fetchMock.mock.calls[0][0].toString()).toBe("http://prefixd:8080/v1/%252e%252e/metrics")
     expect(response.status).toBe(404)
+  })
+
+  it("forwards every Set-Cookie header", async () => {
+    const cookies = [
+      "id=session; Path=/; HttpOnly; Secure; SameSite=Lax",
+      "__Host-prefixd-oidc=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax",
+    ]
+
+    const headers = new Headers({ location: "/" })
+
+    for (const cookie of cookies) headers.append("set-cookie", cookie)
+    fetchMock.mockResolvedValue(new Response(null, { status: 303, headers }))
+
+    const response = await routes.GET(
+      new NextRequest("https://dashboard/api/prefixd/v1/auth/oidc/callback?state=a&code=b"),
+      { params: Promise.resolve({ path: ["v1", "auth", "oidc", "callback"] }) },
+    )
+
+    expect(response.status).toBe(303)
+    expect(response.headers.getSetCookie()).toEqual(cookies)
+  })
+
+  describe("when the controller cannot be reached", () => {
+    const QUERY = "?state=seed-state-1&code=seed-code-2"
+    const COOKIE = "__Host-prefixd-oidc=seed-cookie-3"
+
+    const failures = {
+      refused: () => Object.assign(new TypeError(`fetch failed ${QUERY}`), { cause: Object.assign(new Error(QUERY), { code: "ECONNREFUSED" }) }),
+      unknown: () => Object.assign(new Error(QUERY), { code: "seed-code-2" }),
+    }
+
+    async function request(path: string[]) {
+      const target = `/${path.join("/")}${QUERY}`
+      const logged = vi.spyOn(console, "error").mockImplementation(() => {})
+
+      try {
+        const response = await routes.GET(
+          new NextRequest(`https://dashboard/api/prefixd${target}`, { headers: { cookie: COOKIE } }),
+          { params: Promise.resolve({ path }) },
+        )
+
+        return { response, body: await response.text(), log: logged.mock.calls }
+      } finally {
+        logged.mockRestore()
+      }
+    }
+
+    it.each([
+      ["login", "refused", "ECONNREFUSED"],
+      ["callback", "refused", "ECONNREFUSED"],
+      ["callback", "unknown", "unknown"],
+    ] as const)("redirects the SSO %s route after a %s failure without any request value", async (route, kind, code) => {
+      fetchMock.mockRejectedValue(failures[kind]())
+      const { response, body, log } = await request(["v1", "auth", "oidc", route])
+
+      expect(response.status).toBe(303)
+      expect([...response.headers]).toEqual([
+        ["cache-control", "no-store"],
+        ["location", "/login?sso_error=internal_error"],
+      ])
+      expect(body).toBe("")
+      expect(log).toEqual([["Proxy request failed:", code]])
+    })
+
+    it.each([
+      ["v1", "health"],
+      ["v1", "auth", "me"],
+      ["v1", "auth", "oidc"],
+      ["v1", "auth", "oidc", "callback", "extra"],
+    ])("still answers 502 for %s/%s", async (...path) => {
+      fetchMock.mockRejectedValue(failures.refused())
+      const { response, body, log } = await request(path.filter(Boolean))
+
+      expect(response.status).toBe(502)
+      expect(body).toBe(JSON.stringify({ error: "Failed to connect to backend" }))
+      expect(log).toEqual([["Proxy request failed:", "ECONNREFUSED"]])
+    })
+
+    it("does not log the callback when the API URL is invalid", async () => {
+      vi.resetModules()
+      vi.stubEnv("PREFIXD_API", "://invalid")
+      routes = await import("@/app/api/prefixd/[...path]/route")
+      const { response, log } = await request(["v1", "auth", "oidc", "callback"])
+
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(response.headers.get("location")).toBe("/login?sso_error=internal_error")
+      expect(log).toEqual([["Proxy request failed:", "ERR_INVALID_URL"]])
+    })
   })
 
   it("keeps upstream connection failures as 502 responses", async () => {

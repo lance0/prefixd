@@ -251,8 +251,9 @@ fi
 log "Sending $API_ACTION for $IP ($VECTOR, ${PPS} pps, event_id=$EVENT_ID)"
 
 # FastNetMon runs the script once per ban and once per unban and never repeats
-# it. Retry transport failures and retryable 503 responses with the same event_id;
-# any 4xx is final. Each attempt is bounded by the connect and total timeouts.
+# it. Retry transport failures, 408 (the request body took too long, so nothing
+# was accepted) and retryable 503 responses with the same event_id; any other 4xx
+# is final. Each attempt is bounded by the connect and total timeouts.
 ATTEMPT=1
 while true; do
     CURL_STATUS=0
@@ -297,7 +298,7 @@ while true; do
             exit 0
         fi
     fi
-    if [[ ( "$CURL_STATUS" -ne 0 || "$HTTP_CODE" == "503" ) && "$ATTEMPT" -lt "$EVENT_POST_ATTEMPTS" ]]; then
+    if [[ ( "$CURL_STATUS" -ne 0 || "$HTTP_CODE" == "408" || "$HTTP_CODE" == "503" ) && "$ATTEMPT" -lt "$EVENT_POST_ATTEMPTS" ]]; then
         log "${API_ACTION^} for $IP not accepted (curl=$CURL_STATUS, http=$HTTP_CODE), attempt $ATTEMPT/$EVENT_POST_ATTEMPTS; retrying in ${EVENT_POST_DELAY_SECONDS}s"
         sleep "$EVENT_POST_DELAY_SECONDS"
         ATTEMPT=$((ATTEMPT + 1))

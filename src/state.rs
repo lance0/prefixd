@@ -53,6 +53,8 @@ pub struct AppState {
     /// FlowSpec uses the same epoch-fenced snapshot contract as blackholes.
     pub flowspec_export_evidence: crate::domain::ExportEvidenceStore,
     pub scrubber: crate::scrubber::ScrubberController,
+    /// Set only when directory sign-in is configured.
+    pub issuer: Option<crate::auth::oidc::IssuerAccess>,
     /// Bounded VPN family probes shared by health and admission pre-checks.
     pub vpn_probes: crate::bgp::VpnProbeCache,
     /// Directory containing config files (for hot-reload)
@@ -91,6 +93,12 @@ impl AppState {
 
         let correlation_config = settings.correlation.clone();
         let scrubber = crate::scrubber::ScrubberController::new(&settings)?;
+        let issuer = settings
+            .http
+            .auth
+            .oidc
+            .as_ref()
+            .map(|_| crate::auth::oidc::IssuerAccess::new());
 
         Ok(Arc::new(Self {
             settings,
@@ -113,6 +121,7 @@ impl AppState {
             export_evidence: Default::default(),
             flowspec_export_evidence: Default::default(),
             scrubber,
+            issuer,
             db_pool,
             config_dir,
             vpn_probes: Default::default(),

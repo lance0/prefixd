@@ -1,4 +1,6 @@
 pub(crate) mod auth;
+mod body_deadline;
+mod connection_close;
 pub mod handlers;
 mod metrics;
 mod openapi;

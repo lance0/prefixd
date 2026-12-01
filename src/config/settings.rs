@@ -142,6 +142,20 @@ impl HttpConfig {
 
     /// mTLS authorization trusts the native listener to verify client certificates.
     pub(crate) fn validate_auth_transport(&self) -> crate::error::Result<()> {
+        if let Some(oidc) = &self.auth.oidc {
+            let error = if self.auth.mode != AuthMode::Credentials {
+                Some("http.auth.oidc requires http.auth.mode: credentials")
+            } else if !self.secure_cookies() {
+                Some(
+                    "http.auth.oidc requires secure session cookies; remove http.secure_cookies: false",
+                )
+            } else {
+                oidc.error()
+            };
+            if let Some(error) = error {
+                return Err(crate::error::PrefixdError::Config(error.into()));
+            }
+        }
         if self.auth.mode != AuthMode::Mtls {
             return Ok(());
         }
@@ -166,6 +180,115 @@ impl HttpConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthConfig {
     pub mode: AuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oidc: Option<OidcConfig>,
+}
+
+/// Directory sign-in through one OpenID Connect issuer (ADR 035).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcConfig {
+    /// HTTPS URL, equal to the issuer's `iss` byte for byte.
+    pub issuer: String,
+    pub client_id: String,
+    /// Name of the environment variable that holds the client secret.
+    pub client_secret_env: String,
+    pub redirect_uri: String,
+    /// `openid` and `profile` are always requested.
+    #[serde(default)]
+    pub extra_scopes: Vec<String>,
+    /// Top-level ID token claim that holds an array of strings.
+    pub role_claim: String,
+    pub role_mappings: std::collections::BTreeMap<String, crate::domain::OperatorRole>,
+    /// How long one sign-in lasts. Activity never extends it, and the ID
+    /// token's own expiry does not affect it.
+    #[serde(default = "default_max_session_seconds")]
+    pub max_session_seconds: u32,
+}
+
+fn default_max_session_seconds() -> u32 {
+    8 * 60 * 60
+}
+
+impl OidcConfig {
+    /// The first invalid setting, named without its value.
+    fn error(&self) -> Option<&'static str> {
+        let https = |value: &str| {
+            reqwest::Url::parse(value).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url.host().is_some()
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+        };
+        // The issuer gets the configured text, and the browser follows it as
+        // parsed, so check both. Parsing removes tabs and resolves dots.
+        let callback = |value: &str| {
+            let path = crate::auth::oidc::CALLBACK_PATH;
+            value.ends_with(path)
+                && reqwest::Url::parse(value).is_ok_and(|url| url.path().ends_with(path))
+        };
+        let variable = |name: &str| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        };
+        if !https(&self.issuer) || self.issuer.len() > 1024 {
+            Some(
+                "http.auth.oidc.issuer must be an HTTPS URL of at most 1024 bytes, without credentials, a query or a fragment",
+            )
+        } else if self.client_id.trim().is_empty() {
+            Some("http.auth.oidc.client_id must not be empty")
+        } else if !variable(&self.client_secret_env) {
+            Some(
+                "http.auth.oidc.client_secret_env must name an environment variable (letters, digits and underscores)",
+            )
+        } else if !https(&self.redirect_uri) || !callback(&self.redirect_uri) {
+            Some(
+                "http.auth.oidc.redirect_uri must be an HTTPS URL without credentials, a query or a fragment, and its path must end exactly in /v1/auth/oidc/callback",
+            )
+        } else if self.role_claim.trim().is_empty() {
+            Some("http.auth.oidc.role_claim must not be empty")
+        } else if self.role_mappings.is_empty()
+            || self
+                .role_mappings
+                .keys()
+                .any(|value| value.trim().is_empty())
+        {
+            Some("http.auth.oidc.role_mappings needs at least one entry and no empty claim value")
+        } else if !(300..=86_400).contains(&self.max_session_seconds) {
+            Some("http.auth.oidc.max_session_seconds must be from 300 to 86400")
+        } else {
+            None
+        }
+    }
+
+    /// The client secret. The error names the key and variable, never a value.
+    pub(crate) fn client_secret(&self) -> crate::error::Result<crate::domain::SecretString> {
+        std::env::var(&self.client_secret_env)
+            .ok()
+            .filter(|secret| !secret.trim().is_empty())
+            .map(Into::into)
+            .ok_or_else(|| {
+                crate::error::PrefixdError::Config(format!(
+                    "http.auth.oidc.client_secret_env names environment variable '{}', which is not set, empty or not UTF-8",
+                    self.client_secret_env
+                ))
+            })
+    }
+
+    /// Binds pending sign-ins and grants to the whole block, so a field added
+    /// later is covered. It includes the secret variable's name, not its value.
+    pub(crate) fn config_hash(&self) -> crate::domain::Sha256Hash {
+        use sha2::{Digest, Sha256};
+        let config = serde_json::to_vec(self).expect("OIDC configuration is serializable");
+        Sha256::digest(config).into()
+    }
+}
+
+impl From<AuthMode> for AuthConfig {
+    fn from(mode: AuthMode) -> Self {
+        Self { mode, oidc: None }
+    }
 }
 
 /// The controller no longer reads this variable; `prefixdctl` reads

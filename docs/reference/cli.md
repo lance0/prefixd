@@ -85,6 +85,11 @@ typing the token. Only commands that call the API read it; the local database
 commands (`operators`, `tokens` and `migrations`) ignore it, so it neither
 consumes the stdin of `tokens verify` nor blocks them when unreadable.
 
+If no CA certificates load, the database commands still work, and so does every
+command with an `http://` API, such as the one inside the controller container.
+With an `https://` API, or a redirect to one, a command fails with an error and
+exit code 1. Certificate checks are never skipped.
+
 Help output names these variables but never prints their values. prefixdctl
 never sends both credentials: a token and a session cookie together, from flags
 or the environment, is a usage error (exit 2) before any request. So is a token

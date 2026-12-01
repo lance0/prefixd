@@ -473,6 +473,7 @@ async fn login_set_cookie(secure_cookies: Option<bool>) -> String {
         &hash,
         prefixd::domain::OperatorRole::Viewer,
         None,
+        &prefixd::domain::AccessWriter::LocalCli,
     )
     .await
     .unwrap();
@@ -547,9 +548,15 @@ async fn test_authenticated_single_and_bulk_withdrawals_record_session_actor() {
         .hash_password_with_salt(b"audit-test-password", salt)
         .unwrap()
         .to_string();
-    repo.create_operator("withdraw-auditor", &hash, OperatorRole::Operator, None)
-        .await
-        .unwrap();
+    repo.create_operator(
+        "withdraw-auditor",
+        &hash,
+        OperatorRole::Operator,
+        None,
+        &prefixd::domain::AccessWriter::LocalCli,
+    )
+    .await
+    .unwrap();
     let speaker = Arc::new(MockAnnouncer::new());
     let mut targets = vec![];
     for suffix in [10, 11] {
@@ -1123,6 +1130,7 @@ fn test_settings() -> Settings {
         http: HttpConfig {
             listen: "127.0.0.1:0".to_string(),
             auth: AuthConfig {
+                oidc: None,
                 mode: AuthMode::None,
             },
             rate_limit: RateLimitConfig::default(),
@@ -10152,9 +10160,15 @@ async fn admin_session_app() -> (axum::Router, String) {
     // The login throttle counts per username across tests, so each fixture
     // signs in as its own operator.
     let username = format!("session-admin-{}", uuid::Uuid::new_v4().simple());
-    repo.create_operator(&username, &hash, OperatorRole::Admin, None)
-        .await
-        .unwrap();
+    repo.create_operator(
+        &username,
+        &hash,
+        OperatorRole::Admin,
+        None,
+        &prefixd::domain::AccessWriter::LocalCli,
+    )
+    .await
+    .unwrap();
     let mut settings = test_settings();
     settings.http.auth.mode = AuthMode::Credentials;
     let state = AppState::new(
@@ -12237,9 +12251,15 @@ mod anonymous_auth {
             .hash_password_with_salt(PASSWORD.as_bytes(), salt)
             .unwrap()
             .to_string();
-        repo.create_operator(username, &hash, OperatorRole::Admin, None)
-            .await
-            .unwrap()
+        repo.create_operator(
+            username,
+            &hash,
+            OperatorRole::Admin,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap()
     }
 
     async fn viewer(repo: &MockRepository, username: &str) -> prefixd::domain::Operator {
@@ -12248,9 +12268,15 @@ mod anonymous_auth {
             .hash_password_with_salt(PASSWORD.as_bytes(), salt)
             .unwrap()
             .to_string();
-        repo.create_operator(username, &hash, OperatorRole::Viewer, None)
-            .await
-            .unwrap()
+        repo.create_operator(
+            username,
+            &hash,
+            OperatorRole::Viewer,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap()
     }
 
     async fn request(
@@ -12458,6 +12484,7 @@ mod anonymous_auth {
                         seed.password_hash.expose_secret(),
                         OperatorRole::Viewer,
                         None,
+                        &prefixd::domain::AccessWriter::LocalCli,
                     )
                     .await
                     .unwrap();
@@ -12517,7 +12544,13 @@ mod anonymous_auth {
                     .to_string();
                 let username = format!("credential-login-byte-{index}");
                 let stored = repo
-                    .create_operator(&username, &hash, OperatorRole::Viewer, None)
+                    .create_operator(
+                        &username,
+                        &hash,
+                        OperatorRole::Viewer,
+                        None,
+                        &prefixd::domain::AccessWriter::LocalCli,
+                    )
                     .await
                     .unwrap();
                 let response = request(
@@ -12574,9 +12607,15 @@ mod anonymous_auth {
                 ("credential-management-operator", OperatorRole::Operator),
                 ("credential-management-viewer", OperatorRole::Viewer),
             ] {
-                repo.create_operator(username, admin.password_hash.expose_secret(), role, None)
-                    .await
-                    .unwrap();
+                repo.create_operator(
+                    username,
+                    admin.password_hash.expose_secret(),
+                    role,
+                    None,
+                    &prefixd::domain::AccessWriter::LocalCli,
+                )
+                .await
+                .unwrap();
                 callers.push((Some(login(&app, username).await), StatusCode::FORBIDDEN));
             }
             for (cookie, status) in callers {
@@ -12700,6 +12739,7 @@ mod anonymous_auth {
                         seed.password_hash.expose_secret(),
                         role.clone(),
                         None,
+                        &prefixd::domain::AccessWriter::LocalCli,
                     )
                     .await
                     .unwrap();
@@ -12825,6 +12865,7 @@ mod anonymous_auth {
                     admin.password_hash.expose_secret(),
                     OperatorRole::Operator,
                     None,
+                    &prefixd::domain::AccessWriter::LocalCli,
                 )
                 .await
                 .unwrap();
@@ -12834,9 +12875,15 @@ mod anonymous_auth {
                 ("credential-foreign-viewer", OperatorRole::Viewer),
                 ("credential-foreign-operator", OperatorRole::Operator),
             ] {
-                repo.create_operator(username, admin.password_hash.expose_secret(), role, None)
-                    .await
-                    .unwrap();
+                repo.create_operator(
+                    username,
+                    admin.password_hash.expose_secret(),
+                    role,
+                    None,
+                    &prefixd::domain::AccessWriter::LocalCli,
+                )
+                .await
+                .unwrap();
                 let cookie = login(&app, username).await;
                 let response = request(&app, "PUT", &path, Some(&cookie), Some(
                     serde_json::json!({"current_password":PASSWORD,"new_password":"foreign-change-marker"})
@@ -13168,7 +13215,7 @@ mod anonymous_auth {
         let backend = AuthBackend::new(repo.clone(), AuthMode::None);
         assert!(
             backend
-                .get_user(&operator.operator_id)
+                .get_user(&prefixd::auth::SessionId::Local(operator.operator_id))
                 .await
                 .unwrap()
                 .is_none()
@@ -13350,9 +13397,15 @@ mod anonymous_auth {
                 .is_some()
         }
         let repo = Arc::new(MockRepository::new());
-        repo.create_operator("legacy", ARGON2_0_5_RANDOM_SALT, OperatorRole::Admin, None)
-            .await
-            .unwrap();
+        repo.create_operator(
+            "legacy",
+            ARGON2_0_5_RANDOM_SALT,
+            OperatorRole::Admin,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
         let fresh = Argon2::default()
             .hash_password(b"new-password-123")
             .unwrap()
@@ -13361,9 +13414,15 @@ mod anonymous_auth {
             fresh.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
             "{fresh}"
         );
-        repo.create_operator("fresh", &fresh, OperatorRole::Viewer, None)
-            .await
-            .unwrap();
+        repo.create_operator(
+            "fresh",
+            &fresh,
+            OperatorRole::Viewer,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
         let backend = AuthBackend::new(repo, AuthMode::Credentials);
         assert!(accepts(&backend, "legacy", "correct horse battery").await);
         assert!(!accepts(&backend, "legacy", "wrong horse battery").await);
@@ -13458,9 +13517,15 @@ mod anonymous_auth {
                 .hash_password_with_salt(PASSWORD.as_bytes(), b"anonymous-auth-test")
                 .unwrap()
                 .to_string();
-            repo.create_operator(&username, &hash, role.clone(), None)
-                .await
-                .unwrap();
+            repo.create_operator(
+                &username,
+                &hash,
+                role.clone(),
+                None,
+                &prefixd::domain::AccessWriter::LocalCli,
+            )
+            .await
+            .unwrap();
             let app = router(AuthMode::Credentials, repo.clone(), MemoryStore::default());
             let cookie = login(&app, &username).await;
             for path in ["/v1/scrubbers", "/v1/diversions"] {
@@ -14073,9 +14138,15 @@ mod list_filter_validation {
             .hash_password_with_salt(password.as_bytes(), b"list-filter-test")
             .unwrap()
             .to_string();
-        repo.create_operator("filter-viewer", &hash, OperatorRole::Viewer, None)
-            .await
-            .unwrap();
+        repo.create_operator(
+            "filter-viewer",
+            &hash,
+            OperatorRole::Viewer,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
         let viewer = router(repo, AuthMode::Credentials);
         let login = viewer
             .clone()
@@ -14880,14 +14951,20 @@ mod reason_and_bulk_validation {
                 );
             }
             let payload = json!({"mitigation_ids": [targets[0].mitigation_id, "invalid"], "reason": "extractor first"});
-            for authorized in [false, true] {
+            for (authorized, expected) in [
+                (false, StatusCode::UNAUTHORIZED),
+                (true, StatusCode::UNPROCESSABLE_ENTITY),
+            ] {
                 assert_eq!(
                     fixture.post(&path, &payload, authorized).await.status(),
-                    StatusCode::UNPROCESSABLE_ENTITY
+                    expected
                 );
             }
         }
-        for authorized in [false, true] {
+        for (authorized, expected) in [
+            (false, StatusCode::UNAUTHORIZED),
+            (true, StatusCode::BAD_REQUEST),
+        ] {
             assert_eq!(
                 fixture
                     .post(
@@ -14897,7 +14974,7 @@ mod reason_and_bulk_validation {
                     )
                     .await
                     .status(),
-                StatusCode::BAD_REQUEST
+                expected
             );
         }
         assert_eq!(fixture.snapshot().await, before);
@@ -15195,10 +15272,11 @@ mod query_router_validator_boundaries {
                     .oneshot(request.body(Body::from(prefs.to_string())).unwrap())
                     .await
                     .unwrap();
-                let status = if !authenticated && expected == StatusCode::BAD_REQUEST {
-                    StatusCode::UNAUTHORIZED
-                } else {
+                // A missing credential is refused before the body is read.
+                let status = if authenticated {
                     expected
+                } else {
+                    StatusCode::UNAUTHORIZED
                 };
                 assert_eq!(
                     response.status(),
@@ -15222,7 +15300,10 @@ mod query_router_validator_boundaries {
                 serde_json::json!({"muted_events": [], "quiet_hours_start": 23, "quiet_hours_end": 23})
             );
         }
-        for authenticated in [false, true] {
+        for (authenticated, expected) in [
+            (false, StatusCode::UNAUTHORIZED),
+            (true, StatusCode::BAD_REQUEST),
+        ] {
             let mut request =
                 Request::put("/v1/preferences").header("content-type", "application/json");
             if authenticated {
@@ -15233,7 +15314,7 @@ mod query_router_validator_boundaries {
                 .oneshot(request.body(Body::from("{")).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), expected);
         }
         for method in ["GET", "PUT"] {
             let response = app
@@ -15256,23 +15337,17 @@ mod query_router_validator_boundaries {
     async fn incident_report_selector_and_query_extractor_boundaries() {
         let app = setup_app_with_bearer().await;
         let missing_id = Uuid::new_v4();
-        for (query, expected, extracted) in [
-            ("ip=203.0.113.10".to_owned(), StatusCode::OK, true),
-            (
-                format!("mitigation_id={missing_id}"),
-                StatusCode::NOT_FOUND,
-                true,
-            ),
+        for (query, expected) in [
+            ("ip=203.0.113.10".to_owned(), StatusCode::OK),
+            (format!("mitigation_id={missing_id}"), StatusCode::NOT_FOUND),
             (
                 format!("mitigation_id={missing_id}&ip=203.0.113.10"),
                 StatusCode::BAD_REQUEST,
-                true,
             ),
-            ("ip=not-an-ip".to_owned(), StatusCode::BAD_REQUEST, true),
+            ("ip=not-an-ip".to_owned(), StatusCode::BAD_REQUEST),
             (
                 "mitigation_id=not-a-uuid".to_owned(),
                 StatusCode::BAD_REQUEST,
-                false,
             ),
         ] {
             for authenticated in [false, true] {
@@ -15285,10 +15360,11 @@ mod query_router_validator_boundaries {
                     .oneshot(request.body(Body::empty()).unwrap())
                     .await
                     .unwrap();
-                let status = if !authenticated && extracted {
-                    StatusCode::UNAUTHORIZED
-                } else {
+                // A missing credential is refused before the query is parsed.
+                let status = if authenticated {
                     expected
+                } else {
+                    StatusCode::UNAUTHORIZED
                 };
                 assert_eq!(
                     response.status(),

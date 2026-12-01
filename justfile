@@ -115,10 +115,10 @@ browser-smoke:
     python3 scripts/test-browser.py --self-test
     python3 scripts/test-browser.py
 
-# Audit both locked graphs with CI's explicit exceptions: rsa has no patched
-# release, and sqlx caps libsqlite3-sys below its patched 0.39.0. Both are
-# optional, uncompiled sqlx driver dependencies. Other vulnerabilities fail;
-# warnings stay visible.
+# Audit both lockfiles with CI's explicit exceptions. openidconnect uses rsa only
+# to check signatures with public keys, and requires a version below the fix. SQLx
+# also locks rsa and libsqlite3-sys for optional drivers that are never compiled.
+# Other vulnerabilities fail; warnings stay visible.
 audit-rust:
     cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459
     cargo audit --file fuzz/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459

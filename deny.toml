@@ -7,15 +7,22 @@
 # 0.7.1 release has an incompatible requirement. Revisit when testcontainers
 # accepts 0.7 or replaces the crate.
 # RUSTSEC-2026-0543: chrono is unmaintained and has no patched release, so no
-# update clears it. prefixd, sqlx-core and sqlx-postgres compile it. Lockfile
-# only: sqlx-mysql and sqlx-sqlite are never compiled, and serde_with (tests
-# only) is built without its optional chrono support. Revisit if a maintained
-# release appears, or when prefixd replaces chrono and drops sqlx's `chrono`
-# feature. Any new chrono advisory has its own ID and still fails.
-# The separate full-lock cargo-audit gate retains the explicit exceptions for
-# rsa (optional SQLx MySQL, no patched release) and libsqlite3-sys (optional
-# SQLx SQLite, capped below the patched 0.39.0 by sqlx).
-ignore = ["RUSTSEC-2026-0440", "RUSTSEC-2026-0543"]
+# update clears it. prefixd, sqlx-core, sqlx-postgres, openidconnect and oauth2
+# compile it. Lockfile only: sqlx-mysql and sqlx-sqlite are never compiled, and
+# serde_with is compiled, but without its optional chrono support. Revisit if a
+# maintained release appears. To remove chrono, prefixd must replace it and drop
+# sqlx's `chrono` feature, which prefixd turns on, so SQLx itself need not
+# change. openidconnect 4.1.0 and oauth2 5.0.0 must also stop requiring it.
+# Any new chrono advisory has its own ID and still fails.
+# RUSTSEC-2023-0071: rsa can leak a private key through operation timing. The fix
+# needs 0.10, but openidconnect 4.1.0 requires 0.9. prefixd has no RSA private
+# key in this path: it only checks issuer signatures with public keys. The bans
+# rule below rejects any other user of rsa.
+# The separate full-lock cargo-audit gate also keeps explicit exceptions for rsa
+# (openidconnect's signature checks and SQLx's optional MySQL driver) and
+# libsqlite3-sys (SQLx's optional SQLite driver, capped below the patched 0.39.0
+# by sqlx). The drivers are never compiled.
+ignore = ["RUSTSEC-2026-0440", "RUSTSEC-2026-0543", "RUSTSEC-2023-0071"]
 
 [licenses]
 # prefixd is MIT. SPDX OR expressions may select an allowed alternative;
@@ -46,6 +53,9 @@ exceptions = [
 # Existing dependency majors coexist; retain visible duplicate warnings.
 multiple-versions = "warn"
 wildcards = "deny"
+deny = [
+    { crate = "rsa:<0.10", wrappers = ["openidconnect"], reason = "only openidconnect may use this rsa, to check signatures with public keys" },
+]
 
 [sources]
 unknown-registry = "deny"

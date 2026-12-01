@@ -1012,7 +1012,13 @@ async fn released_vpn_five_actions_use_authenticated_admission_and_exact_peer_by
         .to_string();
     database
         .repo
-        .create_operator("action-admin", &hash, OperatorRole::Admin, None)
+        .create_operator(
+            "action-admin",
+            &hash,
+            OperatorRole::Admin,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
         .await
         .unwrap();
     let app = create_test_router(state.clone());

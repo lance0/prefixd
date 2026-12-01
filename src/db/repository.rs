@@ -13,8 +13,9 @@ use crate::correlation::engine::{
     CorroboratingSignal, EventDimensions, SignalGroup, SignalGroupEvent, SignalGroupFilter,
 };
 use crate::domain::{
-    ActionType, ApiToken, AttackEvent, Mitigation, MitigationRow, MitigationStatus, Operator,
-    OperatorRole, WithdrawalRequest,
+    AccessWriter, ActingSession, ActionType, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
+    MitigationRow, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, OidcLoginSecrets,
+    Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
 use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PARSE_ERRORS};
@@ -402,6 +403,107 @@ impl Repository {
         .execute(connection)
         .await?;
         Ok(())
+    }
+
+    /// Lock and check who makes a write that creates lasting access, before
+    /// anything is written (ADR 035 §12). Returns whether `target` exists.
+    ///
+    /// Lock order, which every transaction on these rows follows: the directory
+    /// identity, its grant, then every operator row in one statement in ID
+    /// order. These values are read after the locks, and nothing can change
+    /// them before the transaction ends. Only expiry can still come after.
+    async fn lock_access_writer(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        writer: &AccessWriter,
+        required: &OperatorRole,
+        target: Option<Uuid>,
+    ) -> Result<bool> {
+        let permitted = |role: &str| {
+            role.parse::<OperatorRole>()
+                .is_ok_and(|role| role.has_permission(required))
+        };
+        if let AccessWriter::Session(ActingSession::Directory {
+            identity_id,
+            grant_id,
+            config_hash,
+        }) = writer
+        {
+            sqlx::query(
+                "SELECT 1 FROM oidc_identities \
+                 WHERE identity_id = $1 AND deleted_at IS NULL FOR UPDATE",
+            )
+            .bind(identity_id)
+            .fetch_optional(&mut **tx)
+            .await?
+            .ok_or_else(session_ended)?;
+            let role: Option<String> = sqlx::query_scalar(
+                "SELECT role FROM oidc_grants \
+                 WHERE grant_id = $1 AND identity_id = $2 AND config_hash = $3 FOR UPDATE",
+            )
+            .bind(grant_id)
+            .bind(identity_id)
+            .bind(&config_hash[..])
+            .fetch_optional(&mut **tx)
+            .await?;
+            if !role.is_some_and(|role| permitted(&role)) {
+                return Err(session_ended());
+            }
+        }
+        let actor = match writer {
+            AccessWriter::Session(ActingSession::Local {
+                operator_id,
+                password_hash,
+            }) => Some((*operator_id, password_hash)),
+            _ => None,
+        };
+        let ids: Vec<Uuid> = actor.iter().map(|(id, _)| *id).chain(target).collect();
+        let locked: Vec<(Uuid, String, String)> = if ids.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(
+                "SELECT operator_id, password_hash, role FROM operators \
+                 WHERE operator_id = ANY($1) ORDER BY operator_id FOR UPDATE",
+            )
+            .bind(&ids)
+            .fetch_all(&mut **tx)
+            .await?
+        };
+        if let Some((actor, signed_in_with)) = actor {
+            // Compared here, so the hash is not a query parameter, which
+            // PostgreSQL can log.
+            let current = locked.iter().any(|(id, hash, role)| {
+                *id == actor && hash == signed_in_with.expose_secret() && permitted(role)
+            });
+            if !current {
+                return Err(session_ended());
+            }
+        }
+        Self::check_access_writer(tx, writer).await?;
+        Ok(target.is_none_or(|target| locked.iter().any(|(id, ..)| *id == target)))
+    }
+
+    /// Check the acting session's expiry after the latest lock wait. A write
+    /// calls this again as its last statement before `COMMIT`, because an insert
+    /// can wait for another transaction that uses the same name. `NOW()` would
+    /// be the transaction's start time.
+    async fn check_access_writer(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        writer: &AccessWriter,
+    ) -> Result<()> {
+        let AccessWriter::Session(ActingSession::Directory { grant_id, .. }) = writer else {
+            return Ok(());
+        };
+        let live: Option<bool> = sqlx::query_scalar(
+            "SELECT expires_at > clock_timestamp() FROM oidc_grants WHERE grant_id = $1",
+        )
+        .bind(grant_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if live == Some(true) {
+            Ok(())
+        } else {
+            Err(session_ended())
+        }
     }
 
     async fn insert_audit_on(connection: &mut PgConnection, entry: &AuditEntry) -> Result<()> {
@@ -1858,11 +1960,16 @@ impl RepositoryTrait for Repository {
         password_hash: &str,
         role: OperatorRole,
         created_by: Option<&str>,
+        writer: &AccessWriter,
     ) -> Result<Operator> {
+        let mut tx = self.pool.begin().await?;
+        Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
+        // Keeps the transaction usable, so an ended session is reported first.
         let row = sqlx::query_as::<_, OperatorRow>(
             r#"
             INSERT INTO operators (username, password_hash, role, created_by)
             VALUES ($1, $2, $3, $4)
+            ON CONFLICT (username) DO NOTHING
             RETURNING operator_id, username, password_hash, role, created_at, created_by, last_login_at
             "#,
         )
@@ -1870,9 +1977,15 @@ impl RepositoryTrait for Repository {
         .bind(password_hash)
         .bind(role.to_string())
         .bind(created_by)
-        .fetch_one(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?;
-        row.try_into()
+        Self::check_access_writer(&mut tx, writer).await?;
+        let Some(row) = row else {
+            return Err(PrefixdError::Conflict("username already exists".into()));
+        };
+        let operator = row.try_into()?;
+        tx.commit().await?;
+        Ok(operator)
     }
 
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()> {
@@ -1883,21 +1996,66 @@ impl RepositoryTrait for Repository {
         Ok(())
     }
 
-    async fn update_operator_password(&self, id: Uuid, password_hash: &str) -> Result<()> {
-        sqlx::query("UPDATE operators SET password_hash = $1 WHERE operator_id = $2")
-            .bind(password_hash)
-            .bind(id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    async fn update_operator_password(
+        &self,
+        id: Uuid,
+        password_hash: &str,
+        session: &ActingSession,
+    ) -> Result<Option<String>> {
+        let own = matches!(session, ActingSession::Local { operator_id, .. } if *operator_id == id);
+        let required = if own {
+            OperatorRole::Viewer
+        } else {
+            OperatorRole::Admin
+        };
+        let writer = AccessWriter::Session(session.clone());
+        let mut tx = self.pool.begin().await?;
+        if !Self::lock_access_writer(&mut tx, &writer, &required, Some(id)).await? {
+            return Ok(None);
+        }
+        let username = sqlx::query_scalar(
+            "UPDATE operators SET password_hash = $1 WHERE operator_id = $2 RETURNING username",
+        )
+        .bind(password_hash)
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        Self::check_access_writer(&mut tx, &writer).await?;
+        tx.commit().await?;
+        Ok(Some(username))
     }
 
     async fn delete_operator(&self, id: Uuid) -> Result<bool> {
-        let result = sqlx::query("DELETE FROM operators WHERE operator_id = $1")
+        // READ COMMITTED, so a row another delete removed while this statement
+        // waited for its lock drops out of the result. The target may not be an
+        // Admin. Locking it here too keeps every operator lock in ID order, so
+        // two of these transactions cannot deadlock.
+        let mut tx = self.pool.begin().await?;
+        let locked: Vec<(Uuid, String)> = sqlx::query_as(
+            "SELECT operator_id, role FROM operators WHERE role = 'admin' OR operator_id = $1 \
+             ORDER BY operator_id FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !locked.iter().any(|(operator, _)| *operator == id) {
+            return Ok(false);
+        }
+        if locked == [(id, OperatorRole::Admin.to_string())] {
+            return Err(PrefixdError::Conflict(
+                "the last local admin cannot be deleted".into(),
+            ));
+        }
+        sqlx::query("DELETE FROM notification_preferences WHERE operator_id = $1")
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
-        Ok(result.rows_affected() > 0)
+        sqlx::query("DELETE FROM operators WHERE operator_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     async fn list_operators(&self) -> Result<Vec<Operator>> {
@@ -1912,18 +2070,218 @@ impl RepositoryTrait for Repository {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    async fn create_oidc_login(&self, login: &NewOidcLogin) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO oidc_logins
+                (state_hash, browser_hash, config_hash, nonce, pkce_verifier, expires_at)
+            VALUES ($1, $2, $3, $4, $5, NOW() + make_interval(secs => $6))
+            "#,
+        )
+        .bind(&login.state_hash[..])
+        .bind(&login.browser_hash[..])
+        .bind(&login.config_hash[..])
+        .bind(login.secrets.nonce.expose_secret())
+        .bind(login.secrets.pkce_verifier.expose_secret())
+        .bind(login.lifetime.as_secs_f64())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn claim_oidc_login(
+        &self,
+        state_hash: &Sha256Hash,
+        browser_hash: &Sha256Hash,
+        config_hash: &Sha256Hash,
+    ) -> Result<Option<ClaimedOidcLogin>> {
+        let row: Option<(String, String, i64)> = sqlx::query_as(
+            r#"
+            DELETE FROM oidc_logins
+            WHERE state_hash = $1 AND browser_hash = $2 AND config_hash = $3
+              AND expires_at > NOW()
+            RETURNING nonce, pkce_verifier, start_order
+            "#,
+        )
+        .bind(&state_hash[..])
+        .bind(&browser_hash[..])
+        .bind(&config_hash[..])
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(
+            row.map(|(nonce, pkce_verifier, start_order)| ClaimedOidcLogin {
+                secrets: OidcLoginSecrets {
+                    nonce: nonce.into(),
+                    pkce_verifier: pkce_verifier.into(),
+                },
+                start_order,
+            }),
+        )
+    }
+
+    async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>> {
+        let mut tx = self.pool.begin().await?;
+        // Either branch holds the row lock until commit, so a concurrent
+        // account deletion sees this grant or runs entirely before it.
+        // PostgreSQL locks the row before it checks the WHERE, so a deletion
+        // that ran first has already raised the cutoff.
+        let identity_id: Option<Uuid> = sqlx::query_scalar(
+            r#"
+            INSERT INTO oidc_identities (issuer, subject, display_name)
+            VALUES ($1, $2, $3)
+            ON CONFLICT (issuer, subject) DO UPDATE SET
+                display_name = EXCLUDED.display_name, last_login_at = NOW(), deleted_at = NULL
+            WHERE oidc_identities.sign_in_cutoff < $4
+            RETURNING identity_id
+            "#,
+        )
+        .bind(grant.issuer)
+        .bind(grant.subject)
+        .bind(grant.display_name)
+        .bind(grant.start_order)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(identity_id) = identity_id else {
+            return Ok(None);
+        };
+        let grant_id: Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO oidc_grants (identity_id, role, config_hash, expires_at)
+            VALUES ($1, $2, $3, NOW() + make_interval(secs => $4))
+            RETURNING grant_id
+            "#,
+        )
+        .bind(identity_id)
+        .bind(grant.role.to_string())
+        .bind(&grant.config_hash[..])
+        .bind(grant.lifetime.as_secs_f64())
+        .fetch_one(&mut *tx)
+        .await?;
+        let row = sqlx::query_as::<_, OidcGrantRow>(OIDC_GRANT)
+            .bind(identity_id)
+            .bind(grant_id)
+            .bind(&grant.config_hash[..])
+            .fetch_one(&mut *tx)
+            .await?;
+        let row = row.try_into()?;
+        tx.commit().await?;
+        Ok(Some(row))
+    }
+
+    async fn get_oidc_grant(
+        &self,
+        identity_id: Uuid,
+        grant_id: Uuid,
+        config_hash: &Sha256Hash,
+    ) -> Result<Option<OidcGrant>> {
+        sqlx::query_as::<_, OidcGrantRow>(OIDC_GRANT)
+            .bind(identity_id)
+            .bind(grant_id)
+            .bind(&config_hash[..])
+            .fetch_optional(&self.pool)
+            .await?
+            .map(TryInto::try_into)
+            .transpose()
+    }
+
+    async fn delete_oidc_grant(&self, grant_id: Uuid) -> Result<()> {
+        sqlx::query("DELETE FROM oidc_grants WHERE grant_id = $1")
+            .bind(grant_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_sso_accounts(&self) -> Result<Vec<SsoAccount>> {
+        let rows = sqlx::query_as::<_, SsoAccountRow>(
+            r#"
+            SELECT identity_id, issuer, subject, display_name, created_at, last_login_at, deleted_at
+            FROM oidc_identities ORDER BY created_at, identity_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn delete_sso_account(&self, identity_id: Uuid) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        // Lock the account before deleting grants: a sign-in that holds the
+        // lock commits first, and a later statement then sees its grant.
+        let locked = sqlx::query(
+            "SELECT 1 FROM oidc_identities WHERE identity_id = $1 AND deleted_at IS NULL FOR UPDATE",
+        )
+        .bind(identity_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if locked.is_none() {
+            return Ok(false);
+        }
+        // Its own statement, after the lock. An UPDATE can call nextval before
+        // it waits for the row, and a sign-in that started during the wait
+        // would then be above the cutoff.
+        let cutoff: i64 = sqlx::query_scalar("SELECT nextval('oidc_sign_in_order')")
+            .fetch_one(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE oidc_identities SET deleted_at = NOW(), \
+             sign_in_cutoff = GREATEST(sign_in_cutoff, $2) WHERE identity_id = $1",
+        )
+        .bind(identity_id)
+        .bind(cutoff)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM oidc_grants WHERE identity_id = $1")
+            .bind(identity_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM notification_preferences WHERE operator_id = $1")
+            .bind(identity_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn delete_expired_oidc(&self) -> Result<()> {
+        // SKIP LOCKED: cleanup never waits for a sign-in or account deletion.
+        sqlx::query(
+            r#"
+            DELETE FROM oidc_logins WHERE state_hash IN (
+                SELECT state_hash FROM oidc_logins WHERE expires_at <= NOW()
+                FOR UPDATE SKIP LOCKED)
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            r#"
+            DELETE FROM oidc_grants WHERE grant_id IN (
+                SELECT grant_id FROM oidc_grants WHERE expires_at <= NOW()
+                FOR UPDATE SKIP LOCKED)
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn create_api_token(
         &self,
         token: &ApiToken,
         token_hash: &[u8; 32],
         audit: &AuditEntry,
+        writer: &AccessWriter,
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
+        // Keeps the transaction usable, so an ended session is reported first.
         let inserted = sqlx::query(
             r#"
             INSERT INTO api_tokens (token_id, name, token_hash, scope, source, pop,
                 created_at, created_by, expires_at)
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (name) DO NOTHING
             "#,
         )
         .bind(token.token_id)
@@ -1936,21 +2294,19 @@ impl RepositoryTrait for Repository {
         .bind(&token.created_by)
         .bind(token.expires_at)
         .execute(&mut *tx)
-        .await;
-        match inserted {
-            Ok(_) => {}
-            Err(sqlx::Error::Database(error))
-                if error.code().as_deref() == Some("23505")
-                    && error.constraint() == Some("api_tokens_name_key") =>
-            {
-                return Err(PrefixdError::Conflict(format!(
-                    "token name {:?} is already used; names are never reused",
-                    token.name
-                )));
-            }
-            Err(error) => return Err(error.into()),
+        .await?
+        .rows_affected()
+            > 0;
+        if inserted {
+            Self::insert_audit_on(&mut tx, audit).await?;
         }
-        Self::insert_audit_on(&mut tx, audit).await?;
+        Self::check_access_writer(&mut tx, writer).await?;
+        if !inserted {
+            return Err(PrefixdError::Conflict(format!(
+                "token name {:?} is already used; names are never reused",
+                token.name
+            )));
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -2858,6 +3214,80 @@ struct OperatorRow {
     created_by: Option<String>,
     #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     last_login_at: Option<DateTime<Utc>>,
+}
+
+fn session_ended() -> PrefixdError {
+    PrefixdError::Unauthorized("the session has ended; sign in again".into())
+}
+
+/// The one way to read a grant: both IDs, this controller's configuration and
+/// the deadline, all in the query.
+const OIDC_GRANT: &str = "SELECT g.grant_id, g.identity_id, g.role, i.display_name, i.created_at, \
+    i.last_login_at, EXTRACT(EPOCH FROM g.expires_at - NOW())::float8 AS remaining \
+    FROM oidc_grants g JOIN oidc_identities i USING (identity_id) \
+    WHERE g.identity_id = $1 AND g.grant_id = $2 AND g.config_hash = $3 AND g.expires_at > NOW()";
+
+#[derive(FromRow)]
+struct OidcGrantRow {
+    grant_id: Uuid,
+    identity_id: Uuid,
+    role: String,
+    display_name: Option<String>,
+    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
+    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
+    last_login_at: DateTime<Utc>,
+    remaining: f64,
+}
+
+impl TryFrom<OidcGrantRow> for OidcGrant {
+    type Error = PrefixdError;
+
+    /// An unknown role or a nonsensical remaining time fails closed.
+    fn try_from(row: OidcGrantRow) -> Result<Self> {
+        Ok(Self {
+            grant_id: row.grant_id,
+            identity_id: row.identity_id,
+            role: row
+                .role
+                .parse()
+                .map_err(|_| PrefixdError::Internal("SSO grant has an unknown role".into()))?,
+            display_name: row.display_name,
+            created_at: row.created_at,
+            last_login_at: row.last_login_at,
+            remaining: std::time::Duration::try_from_secs_f64(row.remaining)
+                .map_err(|_| PrefixdError::Internal("SSO grant has an invalid deadline".into()))?,
+        })
+    }
+}
+
+#[derive(FromRow)]
+struct SsoAccountRow {
+    identity_id: Uuid,
+    issuer: String,
+    subject: String,
+    display_name: Option<String>,
+    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
+    created_at: DateTime<Utc>,
+    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
+    last_login_at: DateTime<Utc>,
+    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
+    deleted_at: Option<DateTime<Utc>>,
+}
+
+impl From<SsoAccountRow> for SsoAccount {
+    fn from(row: SsoAccountRow) -> Self {
+        Self {
+            account_id: row.identity_id,
+            actor: crate::domain::directory_actor(row.identity_id),
+            issuer: row.issuer,
+            subject: row.subject,
+            display_name: row.display_name,
+            first_login_at: row.created_at,
+            last_login_at: row.last_login_at,
+            deleted_at: row.deleted_at,
+        }
+    }
 }
 
 const API_TOKEN_COLUMNS: &str = "token_id, name, scope, source, pop, created_at, created_by, \

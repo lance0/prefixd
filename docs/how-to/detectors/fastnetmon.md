@@ -193,7 +193,7 @@ PREFIXD_TOKEN_FILE="/etc/prefixd/fastnetmon.token"
 # Log file location (optional)
 PREFIXD_LOG="/var/log/prefixd-fastnetmon.log"
 
-# Delivery attempts for a ban or unban on a connection error or 503 (optional)
+# Delivery attempts for a ban or unban on a connection error, 408 or 503 (optional)
 EVENT_POST_ATTEMPTS="3"
 EVENT_POST_DELAY_SECONDS="1"
 
@@ -221,10 +221,13 @@ config on stdin (`curl -K -`), so the token never appears in `ps` or
 
 FastNetMon runs the script once per ban and once per unban and never repeats
 it. The script therefore retries the same event, with the same `event_id`,
-when prefixd cannot be reached or answers `503` (including a standby or draining
-controller, or a mitigation that changed during admission). It stops after
+when prefixd cannot be reached, or answers `408` or `503`. A `408` means the
+request body took longer than 30 seconds to arrive, so prefixd accepted nothing.
+A `503` includes a standby or draining controller, and a mitigation that changed
+during admission. By default, the script gives up on an attempt after 15 seconds,
+so it normally never sees a `408`. It stops after
 `EVENT_POST_ATTEMPTS` attempts in total, each bounded by the two timeouts.
-After a successful curl transfer, a `4xx` ends retries. A retried ban meeting
+After a successful curl transfer, any other `4xx` ends retries. A retried ban meeting
 its own event ID as `409` counts as recorded intent only when
 curl completes and the valid JSON identifies that event, `event_outcome` says
 `mitigated`, `extended` or `dry_run`, and every listed mitigation ID is a complete
@@ -267,8 +270,8 @@ sudo systemctl restart fastnetmon
 3. Script generates a unique UUID `event_id` for each ban occurrence. The
    victim always comes from `$1`: a manual IPv6 ban's stdin says
    `IP: 0.0.0.0`.
-4. Sends `POST /v1/events` with `action: "ban"` and numeric `confidence: 0.9`, retrying a connection error or
-   `503` up to `EVENT_POST_ATTEMPTS` times with the same `event_id`
+4. Sends `POST /v1/events` with `action: "ban"` and numeric `confidence: 0.9`, retrying a connection error,
+   `408` or `503` up to `EVENT_POST_ATTEMPTS` times with the same `event_id`
 5. prefixd stores the event, applies ownership, correlation and playbook gates,
    then admits a mitigation and attempts the announcement; any gate can stop the
    ban without a mitigation
@@ -298,6 +301,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
 | 400 | `error` | invalid event, or a VPN default scope refused a blackhole | error text; `default_scope`/`vpn_scopes` |
 | 403 | `error` | the token is not bound to `fastnetmon`, or is bound to another POP | `prefixdctl tokens list` |
+| 408 | `error` | the request body took longer than 30 seconds to arrive; nothing was accepted | the script retries the same event ID; check the network path |
 | 422 | `error` | guardrail or VPN scope refused; the event may still be recorded | error text: safelist, quota, `l3vpn` capability |
 | 429 | `error` | event rate limit | `http.rate_limit`; wait |
 | 409 | `error`, optional `event_outcome` | completed duplicate, historical unknown outcome, speaker binding or owner conflict | recorded outcome and mitigation IDs; unknown historical admission needs operator inspection |
@@ -326,7 +330,7 @@ controller (or use the dashboard editors). See the
 1. FastNetMon attack subsides
 2. Calls script with args: `$1=IP $2=direction $3=pps $4=unban`; no attack details are sent
 3. Script sends `POST /v1/events` with `action: "unban"`, `source: "fastnetmon"`
-   and the victim from `$1`, retrying a connection error or `503` like a ban
+   and the victim from `$1`, retrying a connection error, `408` or `503` like a ban
 4. prefixd withdraws every live mitigation for that victim on its POP that
    `fastnetmon` created, comparing the address in canonical form, and answers
    `withdrawn` with their IDs. With none left it answers

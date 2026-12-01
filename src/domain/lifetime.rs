@@ -758,7 +758,15 @@ mod tests {
             ("viewer", OperatorRole::Viewer),
             ("alice", OperatorRole::Operator),
         ] {
-            repo.create_operator(name, &hash, role, None).await.unwrap();
+            repo.create_operator(
+                name,
+                &hash,
+                role,
+                None,
+                &crate::domain::AccessWriter::LocalCli,
+            )
+            .await
+            .unwrap();
         }
         let state = state(repo.clone(), Arc::new(MockAnnouncer::new()), |s| {
             s.http.auth.mode = AuthMode::Credentials

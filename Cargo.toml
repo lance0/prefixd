@@ -13,6 +13,7 @@ tokio = { version = "1", features = ["full", "sync"] }
 # HTTP server
 axum = { version = "0.8", features = ["macros", "ws"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
+http-body = "1"
 tower = { version = "0.5", features = ["util", "limit"] }
 tower-http = { version = "0.7", features = ["trace", "cors", "set-header", "limit"] }
 
@@ -79,6 +80,9 @@ urlencoding = "2"
 
 # OpenAPI
 utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
+# No default features: those add reqwest 0.12 with a bundled CA list. Issuer
+# requests use the reqwest above and the system trust store (ADR 035).
+openidconnect = { version = "4.1.0", default-features = false, features = ["accept-rfc3339-timestamps", "accept-string-booleans"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"], optional = true }
@@ -95,6 +99,7 @@ criterion = { version = "0.8", features = ["async_tokio"] }
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }
 proptest = "1"
+rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 
 [[bench]]
 name = "benchmarks"

@@ -943,11 +943,133 @@ nginx:
     - "80:80"
 ```
 
+This example has no SSO rules. Before you enable SSO, add the ones in
+[the next section](#keep-the-sso-callback-out-of-proxy-logs).
+
 Once browsers reach prefixd over HTTPS, delete `secure_cookies: false` from
 `configs/prefixd.yaml` (or `configs/prefixd-gobgp.yaml` for the GoBGP profile)
 and restart the controller, so session cookies carry the `Secure` attribute.
 
 > **Let's Encrypt**: For automated certificate renewal, use certbot with the nginx plugin or mount certificates from an external certbot container.
+
+### Keep the SSO callback out of proxy logs
+
+With [directory sign-in](oidc.md), the callback URL's query contains a one-time
+code and state. Keep it out of the logs of every proxy, load balancer and web
+application firewall in front of prefixd:
+
+- leave the query string out of access logs for both callback paths:
+  `/api/prefixd/v1/auth/oidc/callback` and `/v1/auth/oidc/callback`;
+- keep the full request line out of error logs for those paths;
+- send `Referrer-Policy: no-referrer` with every response on those paths,
+  including errors. Otherwise, an error page shown there can send the full URL
+  with later requests, such as the one for `/favicon.ico`.
+
+The shipped [`configs/nginx.conf`](../../configs/nginx.conf) does all three. To
+use the same rules in your own nginx configuration, copy its `log_format
+without_query` outside the `server` block, and both `location = …/callback`
+blocks inside the HTTPS `server` block. With the example above, also set
+`X-Forwarded-Proto` to `https` in those blocks. nginx does not inherit the
+server's `add_header` lines into a location that has its own, so repeat your
+`Strict-Transport-Security` header in each block too. An nginx error entry always
+includes the full request line, so these blocks discard error entries. The
+controller still logs its own sign-in failures.
+
+An HTTP-to-HTTPS redirect server also logs the URLs it receives. Register only the
+`https://` callback with your issuer, so the code never goes to that server.
+
+To check the shipped file, run `scripts/test-nginx-logs.sh`. To check another
+file, pass its path. The test needs Docker, port 80 in the container, and the
+`dashboard:3000` and `prefixd:8080` upstream names.
+
+### Add a private CA with Compose
+
+The controller checks certificates against the operating system's trust store.
+To reach an OIDC issuer that uses a private CA:
+
+1. On a Debian or Ubuntu host with the `ca-certificates` package, build a bundle
+   with the public CAs and your own. Other systems keep their public CA bundle at
+   a different path.
+
+   ```bash
+   cat /etc/ssl/certs/ca-certificates.crt your-ca.pem > configs/ca-bundle.pem
+   chmod 644 configs/ca-bundle.pem
+   ```
+
+   **Check the bundle before you use it:**
+
+   ```bash
+   openssl storeutl -noout -certs configs/ca-bundle.pem
+   ```
+
+   `Total found` must be one more than for the host's bundle, or more if your file
+   has several certificates. **Read the count.** The command succeeds even when it
+   finds none.
+
+2. Mount it in the controller service you use, in a Compose override file:
+
+   ```yaml
+   services:
+     prefixd-rustbgpd: # or prefixd-gobgp
+       environment:
+         SSL_CERT_FILE: /etc/ssl/prefixd-ca-bundle.pem
+       volumes:
+         - ./configs/ca-bundle.pem:/etc/ssl/prefixd-ca-bundle.pem:ro
+   ```
+
+3. Check the configuration with the controller's own environment and mounts:
+
+   ```bash
+   docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check --config /etc/prefixd
+   ```
+
+   If you use a separate override file, include it here and in the next step with
+   the same `-f` options. A check run on the host, or without `SSL_CERT_FILE`, may
+   use a different CA store and miss the problem.
+
+4. Recreate only the controller. Its leased rules are withdrawn if it is stopped for
+   longer than the remaining lease, and unleased rules can outlive their TTL. Read
+   [controller restart](upgrading.md#controller-restart) first.
+
+   ```bash
+   docker compose --profile rustbgpd up -d --no-deps --no-build --force-recreate prefixd-rustbgpd
+   ```
+
+   For GoBGP, use the `gobgp` profile and `prefixd-gobgp` in both commands. These
+   options keep the speaker and the other services running, and use the image you
+   already have.
+
+**Include the public CAs.** `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system
+store instead of adding to it. They also affect the controller's other connections
+that use that store, such as alert webhooks and some rustbgpd TLS connections.
+Rebuild the bundle when you update the host's CA certificates.
+
+#### What stops without CA certificates
+
+If the file is empty, unreadable or in the wrong place, the controller may load no
+CA certificates. Mitigation and local sign-in still work, and so does `prefixdctl`
+with an `http://` API. Startup and `--check` refuse to run **only if rustbgpd uses
+`https://`, or scrubbers are enabled and their readiness client cannot be built**.
+
+**When CA changes take effect.** Directory sign-in and scrubbers read the CA
+certificates only at startup, so fix the file and restart. Alerting reads them
+again each time its configuration is saved or reloaded, so **a broken bundle can
+stop alerts while the controller is running**.
+
+| Feature | With no CA certificates |
+| --- | --- |
+| Directory sign-in | Fails with `internal_error`. The log has `http_client` |
+| Alerts | Every delivery fails and is not retried. If any are configured, the log says `alerts cannot be sent` |
+| Enabled scrubbers, if the readiness client cannot be built | **The controller does not start,** even in dry-run mode: `cannot initialize scrubber readiness client`. With a valid `readiness_ca_cert`, the client can be built with no system CAs |
+| rustbgpd over `https://` | **The controller does not start:** `invalid rustbgpd TLS configuration`. Setting `ca_cert_path` alone is not enough, because the system CAs load first |
+| `prefixdctl` | Works with an `http://` API, and for the database commands (`operators`, `tokens` and `migrations`). With an `https://` API, or a redirect to one, the command fails with an error. It never skips certificate checks |
+
+**Before every restart, check the bundle and run `--check` with the same
+environment and mounts as the controller,** as shown above. On bare metal, use the
+service's environment and user. `--check` finds only the two problems that stop the
+controller from starting. It does not test the directory sign-in or alert clients,
+and with a valid `readiness_ca_cert` it can pass while both fail. **Check the bundle
+too.**
 
 ### mTLS (Mutual TLS)
 

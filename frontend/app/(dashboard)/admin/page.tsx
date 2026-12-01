@@ -19,7 +19,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog"
 import { useHealthDetail, useSafelist, useStats, usePops, useOperators } from "@/hooks/use-api"
-import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, type OperatorInfo, type ReloadStatus } from "@/lib/api"
+import { addSafelist, removeSafelist, reloadConfig, reloadStatus, reloadStatusClass, createOperator, deleteOperator, changePassword, apiErrorStatus, type OperatorInfo, type ReloadStatus } from "@/lib/api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useAuth } from "@/hooks/use-auth"
 import { useTabParam } from "@/hooks/use-tab-param"
@@ -49,6 +49,7 @@ import {
 } from "lucide-react"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { ApiTokensPanel } from "@/components/dashboard/api-tokens"
+import { SsoAccountsPanel } from "@/components/dashboard/sso-accounts"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Tag } from "@/components/dashboard/status-pill"
 import { MISSING } from "@/lib/format"
@@ -133,6 +134,7 @@ export default function AdminPage() {
   const [newRole, setNewRole] = useState<"admin" | "operator" | "viewer">("operator")
   const [isCreatingUser, setIsCreatingUser] = useState(false)
   const [userError, setUserError] = useState<string | null>(null)
+  const [deleteUserError, setDeleteUserError] = useState<string | null>(null)
 
   // Change password state
   const [passwordTarget, setPasswordTarget] = useState<OperatorInfo | null>(null)
@@ -207,12 +209,17 @@ export default function AdminPage() {
   }
 
   const handleDeleteUser = async (op: OperatorInfo) => {
+    setDeleteUserError(null)
+
     try {
       await deleteOperator(op.operator_id)
-      await mutateOperators()
     } catch (err) {
-      setUserError(err instanceof Error ? err.message : "Failed to delete user")
+      setDeleteUserError(err instanceof Error && apiErrorStatus(err) === 409
+        ? `${op.username} is the last local Admin and cannot be deleted. SSO accounts do not count.`
+        : `${op.username} could not be deleted. Try again.`)
     }
+
+    await mutateOperators()
   }
 
   const handleChangePassword = async () => {
@@ -513,7 +520,7 @@ export default function AdminPage() {
 
         {/* Users Tab (admin only) */}
         {permissions.canListOperators && (
-          <TabsContent value="users" className="mt-4">
+          <TabsContent value="users" className="mt-4 space-y-4">
             <Card>
               <CardHeader>
                 <div className="flex items-center justify-between">
@@ -596,6 +603,12 @@ export default function AdminPage() {
                 </div>
               </CardHeader>
               <CardContent className="space-y-4">
+                {deleteUserError && (
+                  <div role="alert" className="flex items-center gap-2 rounded-md bg-destructive/10 p-3 text-sm text-destructive">
+                    <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+                    {deleteUserError}
+                  </div>
+                )}
                 {operatorsLoading ? (
                   <LoadingRows label="Loading operators" rows={3} />
                 ) : operatorsError ? (
@@ -690,6 +703,7 @@ export default function AdminPage() {
                 )}
               </CardContent>
             </Card>
+            {permissions.canManageIdentity && <SsoAccountsPanel />}
           </TabsContent>
         )}
 

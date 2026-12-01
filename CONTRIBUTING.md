@@ -87,7 +87,7 @@ Use `just --list` for focused checks such as `just fmt`, `just python`, `just sh
 `just frontend`. Recipes expose ordinary commands, and CI shares them while
 retaining separate jobs and speaker versions.
 The Rust advisory recipe audits both the controller and separate fuzz lockfiles
-with CI's explicit unfixed `rsa` exception; warnings remain visible.
+with CI's explicit `rsa` and `libsqlite3-sys` exceptions; warnings remain visible.
 
 Pull requests changing only the known root documentation files, Markdown under
 `docs/`, images under `docs/images/`, `lab/README.md`, or the two vendored-lint
@@ -214,13 +214,17 @@ Install `cargo-deny` and run
 for the backend dependency gate. `deny.toml` checks development/build dependencies,
 licenses and sources, rejects wildcard requirements, and keeps duplicate versions
 visible as warnings. Reassess the exact certificate-data license exceptions on
-version changes. It ignores two unmaintained-crate advisories, with reasons in the
-file: `astral-tokio-tar` (RUSTSEC-2026-0440) and `chrono` (RUSTSEC-2026-0543). The
-separate full-lock Rust advisory audit reports unmaintained crates as warnings. It
-retains the `rsa` (RUSTSEC-2023-0071) and `libsqlite3-sys` (RUSTSEC-2026-0459)
-exceptions for SQLx's optional, uncompiled MySQL and SQLite drivers. Cargo-deny's
-selected graph does not currently include those two crates; passing cargo-deny is
-not an exception-free full-lock audit.
+version changes. It ignores three advisories, with reasons in the file. Two are
+for unmaintained crates: `astral-tokio-tar` (RUSTSEC-2026-0440) and `chrono`
+(RUSTSEC-2026-0543). The third is for `rsa` (RUSTSEC-2023-0071), which
+`openidconnect` compiles to check ID token signatures with public keys. A bans
+rule rejects any other crate that uses that `rsa` version. The separate full-lock
+Rust advisory audit reports unmaintained crates as warnings and has two
+exceptions. The `rsa` exception covers `openidconnect` and SQLx's optional MySQL
+driver. The `libsqlite3-sys` exception (RUSTSEC-2026-0459) covers SQLx's optional
+SQLite driver. Neither driver is compiled, and cargo-deny's selected graph does
+not include `libsqlite3-sys`. Passing cargo-deny is not an exception-free full-lock
+audit.
 The Rust advisory checks cover both `Cargo.lock` and `fuzz/Cargo.lock`; they
 and the frontend `bun audit` check remain required in CI.
 

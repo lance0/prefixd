@@ -1350,7 +1350,9 @@ fn is_ipv6_documentation(v6: std::net::Ipv6Addr) -> bool {
 /// The alerting service that dispatches to all configured destinations
 pub struct AlertingService {
     config: AlertingConfig,
-    http_client: reqwest::Client,
+    /// `None` when it could not be built, for example with no readable CA. Every
+    /// delivery then fails, but the controller keeps running.
+    http_client: Option<reqwest::Client>,
     in_flight: Arc<Semaphore>,
 }
 
@@ -1359,7 +1361,13 @@ impl AlertingService {
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
-            .unwrap_or_default();
+            .ok();
+        if http_client.is_none() && !config.destinations.is_empty() {
+            tracing::error!(
+                reason = "http_client",
+                "alerts cannot be sent; check the controller's CA certificates and restart it"
+            );
+        }
 
         Arc::new(Self {
             config,
@@ -1464,6 +1472,9 @@ impl AlertingService {
     }
 
     async fn send_once(&self, dest: &DestinationConfig, alert: &Alert) -> Result<(), Failure> {
+        let client = self.http_client.as_ref().ok_or_else(|| {
+            Failure::permanent("the HTTP client could not be built; check the CA certificates")
+        })?;
         match dest {
             DestinationConfig::Slack {
                 webhook_url,
@@ -1473,7 +1484,7 @@ impl AlertingService {
             } => {
                 let webhook_url =
                     resolve_secret(webhook_url, webhook_url_env).map_err(Failure::permanent)?;
-                slack::send(&self.http_client, &webhook_url, channel.as_deref(), alert).await
+                slack::send(client, &webhook_url, channel.as_deref(), alert).await
             }
             DestinationConfig::Discord {
                 webhook_url,
@@ -1482,7 +1493,7 @@ impl AlertingService {
             } => {
                 let webhook_url =
                     resolve_secret(webhook_url, webhook_url_env).map_err(Failure::permanent)?;
-                discord::send(&self.http_client, &webhook_url, alert).await
+                discord::send(client, &webhook_url, alert).await
             }
             DestinationConfig::Teams {
                 webhook_url,
@@ -1491,7 +1502,7 @@ impl AlertingService {
             } => {
                 let webhook_url =
                     resolve_secret(webhook_url, webhook_url_env).map_err(Failure::permanent)?;
-                teams::send(&self.http_client, &webhook_url, alert).await
+                teams::send(client, &webhook_url, alert).await
             }
             DestinationConfig::Telegram {
                 bot_token,
@@ -1501,7 +1512,7 @@ impl AlertingService {
             } => {
                 let bot_token =
                     resolve_secret(bot_token, bot_token_env).map_err(Failure::permanent)?;
-                telegram::send(&self.http_client, &bot_token, chat_id, alert).await
+                telegram::send(client, &bot_token, chat_id, alert).await
             }
             DestinationConfig::Pagerduty {
                 routing_key,
@@ -1511,7 +1522,7 @@ impl AlertingService {
             } => {
                 let routing_key =
                     resolve_secret(routing_key, routing_key_env).map_err(Failure::permanent)?;
-                pagerduty::send(&self.http_client, events_url, &routing_key, alert).await
+                pagerduty::send(client, events_url, &routing_key, alert).await
             }
             DestinationConfig::Opsgenie {
                 api_key,
@@ -1520,7 +1531,7 @@ impl AlertingService {
                 ..
             } => {
                 let api_key = resolve_secret(api_key, api_key_env).map_err(Failure::permanent)?;
-                opsgenie::send(&self.http_client, &api_key, region, alert).await
+                opsgenie::send(client, &api_key, region, alert).await
             }
             DestinationConfig::Generic {
                 url,
@@ -1535,7 +1546,7 @@ impl AlertingService {
                     Some(_) => Some(resolve_secret("", secret_env).map_err(Failure::permanent)?),
                     None => secret.clone(),
                 };
-                generic::send(&self.http_client, &url, secret.as_deref(), headers, alert).await
+                generic::send(client, &url, secret.as_deref(), headers, alert).await
             }
         }
     }
@@ -1545,7 +1556,7 @@ impl Default for AlertingService {
     fn default() -> Self {
         Self {
             config: AlertingConfig::default(),
-            http_client: reqwest::Client::new(),
+            http_client: reqwest::Client::builder().build().ok(),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
         }
     }
@@ -1758,7 +1769,7 @@ mod tests {
         };
         let svc = AlertingService {
             config,
-            http_client: reqwest::Client::new(),
+            http_client: Some(reqwest::Client::new()),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
         };
         let dest = test_dest();
@@ -1777,7 +1788,7 @@ mod tests {
         };
         let svc = AlertingService {
             config,
-            http_client: reqwest::Client::new(),
+            http_client: Some(reqwest::Client::new()),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
         };
         // Dest overrides global: only escalated
@@ -1800,12 +1811,74 @@ mod tests {
         };
         let svc = AlertingService {
             config,
-            http_client: reqwest::Client::new(),
+            http_client: Some(reqwest::Client::new()),
             in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
         };
         let dest = test_dest(); // events: vec![] -> inherits global
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationExpired));
+    }
+
+    /// Building the client fails when no CA certificate loads. That must fail
+    /// only deliveries, to every kind of destination. Each fails at once, with
+    /// an error that shows no URL or token, and releases its slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_http_client_fails_only_the_delivery() {
+        let url = "https://alerts.example.org/seed-alert-secret";
+        let kinds = [
+            "slack",
+            "discord",
+            "teams",
+            "telegram",
+            "pagerduty",
+            "opsgenie",
+            "generic",
+        ];
+        let destinations = serde_json::from_value(serde_json::json!([
+            {"type": "slack", "webhook_url": url},
+            {"type": "discord", "webhook_url": url},
+            {"type": "teams", "webhook_url": url},
+            {"type": "telegram", "bot_token": "seed-alert-secret", "chat_id": "1"},
+            {"type": "pagerduty", "routing_key": "seed-alert-secret", "events_url": url},
+            {"type": "opsgenie", "api_key": "seed-alert-secret", "region": "us"},
+            {"type": "generic", "url": url, "secret": "seed-alert-secret"},
+        ]))
+        .unwrap();
+        let svc = Arc::new(AlertingService {
+            config: AlertingConfig {
+                destinations,
+                events: vec![],
+            },
+            http_client: None,
+            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
+        });
+        let failed = || kinds.map(|kind| ALERTS_SENT.with_label_values(&[kind, "error"]).get());
+        let before = failed();
+        let start = tokio::time::Instant::now();
+        let results = svc.dispatch(&Alert::test_alert()).await;
+        assert!(start.elapsed().is_zero(), "a delivery was retried");
+        assert_eq!(results.len(), kinds.len());
+        for ((_, kind, result), expected) in results.iter().zip(kinds) {
+            assert_eq!(kind, expected);
+            // The exact text, so nothing from the destination is in it.
+            assert_eq!(
+                result.as_ref().unwrap_err(),
+                "the HTTP client could not be built; check the CA certificates"
+            );
+        }
+        for ((kind, before), after) in kinds.iter().zip(before).zip(failed()) {
+            assert!(after > before, "{kind}: the failure was not counted");
+        }
+
+        for _ in 0..3 {
+            svc.notify(Alert::test_alert());
+        }
+        let in_use = MAX_IN_FLIGHT_ALERT_TASKS - svc.in_flight.available_permits();
+        assert_eq!(in_use, 3);
+        while svc.in_flight.available_permits() < MAX_IN_FLIGHT_ALERT_TASKS {
+            tokio::task::yield_now().await;
+        }
+        assert!(start.elapsed().is_zero(), "a slot was held for a retry");
     }
 
     #[test]

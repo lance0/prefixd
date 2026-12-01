@@ -452,8 +452,8 @@ impl AppConfig {
     /// The configuration-only checks startup runs after loading and before it
     /// opens the database, each of which startup would otherwise reach only
     /// after connecting: the database URL, the HTTP TLS files,
-    /// the speaker endpoint, credentials and TLS files, scrubber readiness
-    /// credentials, and the playbook checks against settings. The playbook
+    /// the OIDC client secret, the speaker endpoint, credentials and TLS files,
+    /// scrubber readiness credentials, and the playbook checks against settings. The playbook
     /// checks assume a speaker that supports every FlowSpec match component
     /// and the injection lease; startup repeats them against the real speaker.
     pub fn preflight_errors(&self, config_dir: &Path) -> Vec<String> {
@@ -477,6 +477,12 @@ impl AppConfig {
             && let Err(error) = tls.server_config(settings.http.auth.mode == AuthMode::Mtls)
         {
             push(format!("{error:#}"));
+        }
+        // Read here, not at the first sign-in. This never contacts the issuer.
+        if let Some(oidc) = &settings.http.auth.oidc
+            && let Err(error) = oidc.client_secret()
+        {
+            push(error.to_string());
         }
         if let Err(error) = crate::bgp::check_speaker_config(&settings.bgp) {
             push(format!("{error:#}"));

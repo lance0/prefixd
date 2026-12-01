@@ -9,6 +9,10 @@ detector source, and the `bearer` auth mode is removed. A bearer token replaces
 the session for its request, and only the `Bearer` scheme counts as a token.
 The bearer-token decision below describes the behavior before that amendment.
 
+Amended by [ADR 035](035-directory-group-mapping.md) (accepted 2026-11-30):
+dashboard sessions also support directory sign-in
+through OpenID Connect, with a separate role and deadline for each sign-in.
+
 ## Date
 
 2026-01-28

@@ -274,9 +274,15 @@ async fn viewer_sessions_can_observe_local_rules() {
         .hash_password_with_salt(PASSWORD.as_bytes(), b"inventory-viewer")
         .unwrap()
         .to_string();
-    repo.create_operator("inventory-viewer", &hash, OperatorRole::Viewer, None)
-        .await
-        .unwrap();
+    repo.create_operator(
+        "inventory-viewer",
+        &hash,
+        OperatorRole::Viewer,
+        None,
+        &prefixd::domain::AccessWriter::LocalCli,
+    )
+    .await
+    .unwrap();
     let mut settings = common::test_settings();
     settings.http.auth.mode = AuthMode::Credentials;
     let state = AppState::new(

@@ -70,6 +70,12 @@ pub use manual_flowspec::{
 };
 pub use vpn_flowspec::*;
 
+mod sso_accounts;
+pub use sso_accounts::SsoAccountListResponse;
+pub(crate) use sso_accounts::{
+    __path_delete_sso_account, __path_list_sso_accounts, delete_sso_account, list_sso_accounts,
+};
+
 mod tokens;
 pub use tokens::{
     __path_create_token, __path_list_tokens, __path_revoke_token, CreatedToken, TokenListResponse,
@@ -2818,7 +2824,7 @@ pub async fn create_mitigation(
 ) -> Result<impl IntoResponse, StatusCode> {
     // Only a blackhole may omit protocol. A discard or police request without it
     // keeps the 422 it got when the field was required by the body schema, before
-    // authentication.
+    // the role check.
     if req.action != "blackhole" && req.protocol.is_none() {
         return Ok((
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -3989,7 +3995,15 @@ mod tests {
                 .hash_password_with_salt(b"blackhole-password", salt)
                 .unwrap()
                 .to_string();
-            repo.create_operator(name, &hash, role, None).await.unwrap();
+            repo.create_operator(
+                name,
+                &hash,
+                role,
+                None,
+                &crate::domain::AccessWriter::LocalCli,
+            )
+            .await
+            .unwrap();
             let (status, body) = send(
                 app,
                 "/v1/auth/login",
