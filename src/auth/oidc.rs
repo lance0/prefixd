@@ -233,7 +233,7 @@ impl From<reqwest::Error> for HttpError {
 
 /// The TLS failure behind an HTTP error. It sits inside nested `io::Error`s,
 /// and an `io::Error`'s `source` skips the error it wraps.
-fn tls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
+pub fn tls_error<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
     if let Some(tls) = error.downcast_ref() {
         return Some(tls);
     }

@@ -718,20 +718,55 @@ fn format_http_error(status: reqwest::StatusCode, message: Option<String>) -> St
     format!("{status}: {message}")
 }
 
+/// The most specific cause. reqwest's own message leaves it out.
+fn cause(error: &dyn std::error::Error) -> String {
+    std::iter::successors(Some(error), |error| error.source())
+        .last()
+        .unwrap_or(error)
+        .to_string()
+}
+
 struct Client {
     base_url: String,
     token: Option<String>,
     http: reqwest::Client,
+    /// Why the normal client could not be built. `http` then trusts no CA, so
+    /// only plain HTTP works.
+    no_https: Option<String>,
     session_cookie: Option<String>,
 }
 
 impl Client {
-    fn new(base_url: String, token: Option<String>) -> Self {
-        Self {
+    /// Building the normal client fails when no CA certificate loads. Plain HTTP
+    /// does not need one, so fall back to a client that trusts none. It still
+    /// checks certificates, so every HTTPS request fails.
+    fn new(base_url: String, token: Option<String>) -> Result<Self, String> {
+        let (http, no_https) = match reqwest::Client::builder().build() {
+            Ok(http) => (http, None),
+            Err(error) => {
+                let http = reqwest::Client::builder()
+                    .tls_certs_only([])
+                    .build()
+                    .map_err(|e| format!("cannot build the HTTP client: {}", cause(&e)))?;
+                (http, Some(cause(&error)))
+            }
+        };
+        Ok(Self {
             base_url,
             token,
-            http: reqwest::Client::new(),
+            http,
+            no_https,
             session_cookie: None,
+        })
+    }
+
+    /// Not based on the URL: after a redirect, the error keeps the first one.
+    fn request_failed(&self, error: reqwest::Error) -> String {
+        match &self.no_https {
+            Some(cause) if prefixd::auth::oidc::tls_error(&error).is_some() => format!(
+                "request failed: {error}: HTTPS is not available ({cause}); check the CA certificates"
+            ),
+            _ => format!("request failed: {error}"),
         }
     }
 
@@ -752,7 +787,7 @@ impl Client {
             .request(reqwest::Method::GET, path)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
             return Err(response_error(resp).await);
@@ -771,7 +806,7 @@ impl Client {
             .json(body)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
             return Err(response_error(resp).await);
@@ -786,7 +821,7 @@ impl Client {
             .json(body)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
             return Err(response_error(resp).await);
@@ -800,7 +835,7 @@ impl Client {
             .request(reqwest::Method::DELETE, path)
             .send()
             .await
-            .map_err(|e| format!("request failed: {}", e))?;
+            .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
             return Err(response_error(resp).await);
@@ -905,34 +940,30 @@ async fn main() -> ExitCode {
         },
         None => cli.token,
     };
-    let mut client = Client::new(cli.api, token);
-    client.session_cookie = cli.session_cookie;
+    let (command, format) = (cli.command, cli.format);
+    // Only commands that call the API build the client.
+    let client = || {
+        let mut client = Client::new(cli.api, token)?;
+        client.session_cookie = cli.session_cookie;
+        Ok::<_, String>(client)
+    };
 
-    let result = match cli.command {
-        Commands::Scrubbers(command) => cmd_scrubbers(&client, command).await,
-        Commands::Diversions(command) => cmd_diversions(&client, command).await,
-        Commands::Status => cmd_status(&client, cli.format).await,
-        Commands::Mitigations(cmd) => cmd_mitigations(&client, cmd, cli.format).await,
-        Commands::Safelist(cmd) => cmd_safelist(&client, cmd, cli.format).await,
-        Commands::Operators(cmd) => cmd_operators(cmd, cli.format).await,
-        Commands::Tokens(cmd) => cmd_tokens(cmd, cli.format).await,
-        Commands::Peers => cmd_peers(&client, cli.format).await,
-        Commands::Speaker(SpeakerCommands::ListRoutes) => {
-            cmd_speaker_routes(&client, cli.format).await
-        }
-        Commands::Reload => cmd_reload(&client, cli.format).await,
-        Commands::Migrations => cmd_migrations(cli.format).await,
-        Commands::SendCorroborator {
-            source,
-            vector,
-            customer_id,
-            pop,
-            service_id,
-            interface,
-            confidence,
-        } => {
-            cmd_send_corroborator(
-                &client,
+    let result = async {
+        match command {
+            Commands::Scrubbers(command) => cmd_scrubbers(&client()?, command).await,
+            Commands::Diversions(command) => cmd_diversions(&client()?, command).await,
+            Commands::Status => cmd_status(&client()?, format).await,
+            Commands::Mitigations(cmd) => cmd_mitigations(&client()?, cmd, format).await,
+            Commands::Safelist(cmd) => cmd_safelist(&client()?, cmd, format).await,
+            Commands::Operators(cmd) => cmd_operators(cmd, format).await,
+            Commands::Tokens(cmd) => cmd_tokens(cmd, format).await,
+            Commands::Peers => cmd_peers(&client()?, format).await,
+            Commands::Speaker(SpeakerCommands::ListRoutes) => {
+                cmd_speaker_routes(&client()?, format).await
+            }
+            Commands::Reload => cmd_reload(&client()?, format).await,
+            Commands::Migrations => cmd_migrations(format).await,
+            Commands::SendCorroborator {
                 source,
                 vector,
                 customer_id,
@@ -940,11 +971,23 @@ async fn main() -> ExitCode {
                 service_id,
                 interface,
                 confidence,
-                cli.format,
-            )
-            .await
+            } => {
+                cmd_send_corroborator(
+                    &client()?,
+                    source,
+                    vector,
+                    customer_id,
+                    pop,
+                    service_id,
+                    interface,
+                    confidence,
+                    format,
+                )
+                .await
+            }
         }
-    };
+    }
+    .await;
 
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -2315,7 +2358,8 @@ mod tests {
                 },
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), None);
+            let client =
+                Client::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let result = submit_diversion(&client, body, Some(&confirmation)).await;
             server.abort();
@@ -2368,7 +2412,8 @@ mod tests {
                 }
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), None);
+            let client =
+                Client::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let result = submit_diversion(&client, body, Some(&confirmation)).await;
             server.abort();
@@ -2383,7 +2428,8 @@ mod tests {
         use tokio::io::AsyncReadExt;
         let (body, preview) = diversion_cli_fixture("ipv6");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), None);
+        let client =
+            Client::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = [0; 4096];
@@ -2603,7 +2649,8 @@ mod tests {
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), None);
+        let client =
+            Client::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let rule = manual_args(&[
             "192.0.2.1",
@@ -2721,7 +2768,8 @@ mod tests {
                 },
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let client = Client::new(format!("http://{}", listener.local_addr().unwrap()), None);
+            let client =
+                Client::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             for args in commands {
                 let cli =
