@@ -66,10 +66,15 @@ or copy the tables without it, an old sign-in could work again.
 
 **Other changes:**
 
-- With no CA certificates, mitigation and local sign-in still work, unless scrubbers
-  are enabled or rustbgpd uses `https://`. In either case, startup and `--check`
-  refuse to run. See
+- With no CA certificates, mitigation and local sign-in still work, and so does
+  `prefixdctl` with an `http://` API. Startup and `--check` refuse to run only if
+  rustbgpd uses `https://`, or scrubbers are enabled and their readiness client
+  cannot be built. See
   [what stops without CA certificates](deployment.md#what-stops-without-ca-certificates).
+- Over HTTP/1, a response sent before the request body was fully read now includes
+  `Connection: close`, and the connection closes. Clients must open a new one. This
+  includes early errors, and requests with a body to routes that never read one. See
+  [connection reuse](../reference/api.md#connection-reuse).
 - A request body has 30 seconds in total to arrive, starting when the controller
   first reads it. After that, the request gets `408` and nothing is accepted. Give
   any custom detector a retry for `408` that sends the same event ID. Reinstall the

@@ -811,6 +811,8 @@ response is ready and the body has not been fully read, the middleware adds
   `POST /v1/config/reload`, `POST /v1/config/alerting/test`,
   `POST /v1/tokens/{name}/revoke`, `DELETE /v1/operators/{id}`,
   `DELETE /v1/sso-accounts/{id}` and `DELETE /v1/safelist/{prefix}`.
+- **Dashboard proxy.** It passes the header on, so its client's connection closes
+  too. That client is told, and only needs a new connection.
 - **Known limit.** A client that is still sending a large body when an early response
   arrives can lose that response. This header might not prevent that. It is also not
   evidence that any dashboard error is fixed.

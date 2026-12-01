@@ -39,6 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Reinstall the bundled FastNetMon script, which now retries `408` with the same
   event ID. Custom detectors need a retry for it too.
 
+- **Over HTTP/1, a response sent before the request body was fully read now includes
+  `Connection: close`,** and the connection closes. Clients must open a new one. This
+  includes early errors, and requests with a body to routes that never read one. See
+  [connection reuse](docs/reference/api.md#connection-reuse).
+
+- **Changing or removing the `oidc` block does not remove access.** The controller
+  then refuses sessions made under the old block, but does not end them. If the old
+  block is restored, the unexpired ones work again. To end a person's sessions,
+  delete their account.
+
 - A request with no credential now gets `401` before its body, query or path values
   are checked. If any of those are also invalid, it no longer gets that error.
   Password sign-in and webhook routes still read the body first.
@@ -91,9 +101,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer create an operator or API token, or change a password. It gets `401`.
 - Having no CA certificates no longer stops the controller because of alerts or
   disabled scrubbers. Alert deliveries fail instead. Mitigation and local sign-in
-  still work, unless scrubbers are enabled or rustbgpd uses `https://`. In either
-  case, startup and `--check` refuse to run. See
+  still work. Startup and `--check` refuse to run only if rustbgpd uses `https://`,
+  or scrubbers are enabled and their readiness client cannot be built. Alerting reads
+  the CA certificates again each time its configuration is saved or reloaded. See
   [what stops without CA certificates](docs/how-to/deployment.md#what-stops-without-ca-certificates).
+- `prefixdctl` no longer crashes when no CA certificates load. Database commands and
+  commands with an `http://` API work. With an `https://` API, or a redirect to one,
+  they fail with an error. Certificate checks are never skipped.
+- Over HTTP/1, clients are now told when their connection closes because the request
+  body was not fully read. Before, a client could reuse it, and its next request
+  could fail.
 - Creating two operators with the same name at the same time now returns `409` for
   the second one, not `500`.
 - A clash between deleting an operator and another account change can no longer

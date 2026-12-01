@@ -1047,22 +1047,29 @@ Rebuild the bundle when you update the host's CA certificates.
 #### What stops without CA certificates
 
 If the file is empty, unreadable or in the wrong place, the controller may load no
-CA certificates. Mitigation and local sign-in still work, **unless scrubbers are
-enabled or rustbgpd uses `https://`**. In either case, startup and `--check` refuse
-to run. The controller reads CA certificates only at startup, so fix the file and
-restart.
+CA certificates. Mitigation and local sign-in still work, and so does `prefixdctl`
+with an `http://` API. Startup and `--check` refuse to run **only if rustbgpd uses
+`https://`, or scrubbers are enabled and their readiness client cannot be built**.
+
+**When CA changes take effect.** Directory sign-in and scrubbers read the CA
+certificates only at startup, so fix the file and restart. Alerting reads them
+again each time its configuration is saved or reloaded, so **a broken bundle can
+stop alerts while the controller is running**.
 
 | Feature | With no CA certificates |
 | --- | --- |
 | Directory sign-in | Fails with `internal_error`. The log has `http_client` |
 | Alerts | Every delivery fails and is not retried. If any are configured, the log says `alerts cannot be sent` |
-| Enabled scrubbers | **The controller does not start,** even in dry-run mode: `cannot initialize scrubber readiness client` |
+| Enabled scrubbers, if the readiness client cannot be built | **The controller does not start,** even in dry-run mode: `cannot initialize scrubber readiness client`. With a valid `readiness_ca_cert`, the client can be built with no system CAs |
 | rustbgpd over `https://` | **The controller does not start:** `invalid rustbgpd TLS configuration`. Setting `ca_cert_path` alone is not enough, because the system CAs load first |
+| `prefixdctl` | Works with an `http://` API, and for the database commands (`operators`, `tokens` and `migrations`). With an `https://` API, or a redirect to one, the command fails with an error. It never skips certificate checks |
 
 **Before every restart, check the bundle and run `--check` with the same
 environment and mounts as the controller,** as shown above. On bare metal, use the
-service's environment and user. `--check` finds only the last two problems. It does
-not test the directory sign-in or alert clients, so check the bundle too.
+service's environment and user. `--check` finds only the two problems that stop the
+controller from starting. It does not test the directory sign-in or alert clients,
+and with a valid `readiness_ca_cert` it can pass while both fail. **Check the bundle
+too.**
 
 ### mTLS (Mutual TLS)
 

@@ -124,8 +124,12 @@ credentials` and secure cookies. Startup and `prefixd --check` refuse an invalid
 block, and a client secret that is missing, empty or not UTF-8. They name the key
 and variable, never the value, and do not contact the issuer.
 
-Restart prefixd to apply a change. Changing or removing the block ends that
-controller's directory sessions. Changing only the secret's value does not.
+Restart prefixd to apply a change. **Changing or removing the block does not remove
+access.** The controller then refuses sessions made under the old block, but keeps
+them and their grants. If the old block is restored, the unexpired ones work again,
+and other controllers that still use it keep accepting them. To end a person's
+sessions, [delete their account](../how-to/oidc.md#remove-access). Changing only the
+secret's value does not affect sessions.
 `GET /v1/config/settings` does not return this block.
 
 ### TLS
@@ -1742,8 +1746,8 @@ startup also runs at that point:
   with its key, readable TLS files). With `https://`, it also needs at least one
   system CA certificate, even if `ca_cert_path` is set.
 - Scrubber readiness credentials (`readiness_token_env`) and the readiness CA
-  file. With scrubbers enabled, it also builds the readiness HTTP client, which
-  fails if no CA certificate loads.
+  file. With scrubbers enabled, it also builds the readiness HTTP client. If no
+  system CA certificate loads, that fails unless `readiness_ca_cert` is valid.
 - The playbook checks against settings: match opt-ins, `max_ports`, blackhole
   enablement and TTL cap, and VPN default scope. They assume a speaker that
   supports every FlowSpec match component and the injection lease.

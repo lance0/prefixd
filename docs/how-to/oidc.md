@@ -157,9 +157,10 @@ store. You cannot turn this check off.
 
 **Before you restart, check the CA certificates, and run `prefixd --check` with the
 same environment and mounts as the controller.** If no certificates load,
-mitigation and local sign-in still work, **unless scrubbers are enabled or rustbgpd
-uses `https://`**. In either case, startup and `--check` refuse to run. `--check`
-does not test directory sign-in or alerts. See
+mitigation and local sign-in still work, and so does `prefixdctl` with an `http://`
+API. Startup and `--check` refuse to run **only if rustbgpd uses `https://`, or
+scrubbers are enabled and their readiness client cannot be built**. `--check` does
+not test directory sign-in or alerts, so it can pass while both fail. See
 [what stops without CA certificates](deployment.md#what-stops-without-ca-certificates).
 
 ## Sessions and roles
@@ -174,9 +175,12 @@ does not test directory sign-in or alerts. See
   The live event feed closes at the same time.
 - **Several devices or controllers:** each sign-in has its own role and end
   time. Signing in somewhere else does not change a session you already have.
-- **Configuration changes:** changing anything in the `oidc` block, or removing
-  it, ends that controller's directory sessions when it restarts. Changing the
-  client secret's value does not.
+- **Configuration changes do not remove access.** After you change or remove the
+  `oidc` block and restart, the controller refuses sessions made under the old
+  block, but does not end them. If you restore the old block, the unexpired ones
+  work again. Other controllers that still use it keep accepting them. To end a
+  person's sessions, [delete their account](#remove-access). Changing only the
+  client secret's value does not affect sessions.
 - **Sign out:** this ends the prefixd session in this browser only. It does not
   sign the user out of the identity provider, so **Sign in with SSO** may not ask
   for a password next time. It does not close a live event feed that is already
