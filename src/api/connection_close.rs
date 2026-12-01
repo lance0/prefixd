@@ -269,6 +269,19 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// In the production router, CORS is the next layer in. It answers a
+    /// preflight itself, without reading its body.
+    #[tokio::test]
+    async fn a_preflight_with_an_unread_body_closes_the_connection() {
+        let f = fixtures(AuthMode::None, None).await.pop().unwrap();
+        assert_eq!(f.case, "production router");
+        for body in UNFINISHED {
+            let mut client = Client::connect(&f.app).await;
+            client.send("OPTIONS /v1/events", body).await;
+            assert_eq!(client.response().await, (200, close()), "{body:?}");
+        }
+    }
+
     /// The first is refused by its length, before it is read. The second is
     /// refused while it is read.
     #[tokio::test]
