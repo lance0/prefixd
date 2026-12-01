@@ -299,7 +299,12 @@ async fn enabled_scrubbers_still_need_their_readiness_client() {
     let readiness_ca = directory.path().join("readiness-ca.pem");
     std::fs::write(&readiness_ca, tls::loopback_certificates().0).unwrap();
     settings.scrubber.readiness_ca_cert = Some(readiness_ca);
-    let (passed, text) = run(&settings, true, true).await;
+    let (mut passed, text) = run(&settings, true, true).await;
+    if !cfg!(feature = "bgp-rustbgpd") {
+        // This build refuses the backend scrubbers need, but not the client.
+        passed =
+            text.contains("requires the bgp-rustbgpd feature") && !text.contains(SCRUBBER_ERROR);
+    }
     assert!(passed, "{text}");
     // Disabled scrubbers pass the check with no CA.
     assert!(!ctx.state.settings.scrubber.enabled);
