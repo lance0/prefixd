@@ -10,7 +10,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, Version, header};
+use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http_body::{Frame, SizeHint};
@@ -76,7 +76,6 @@ impl HttpBody for DeadlineBody {
 /// only from extractors that read all of it, so a timeout changes nothing.
 pub async fn body_deadline(request: Request, next: Next) -> Response {
     let timed_out = Arc::new(AtomicBool::new(false));
-    let http1 = request.version() < Version::HTTP_2;
     let request = request.map(|inner| {
         Body::new(DeadlineBody {
             inner,
@@ -89,14 +88,7 @@ pub async fn body_deadline(request: Request, next: Next) -> Response {
         return response;
     }
     let error = Json(serde_json::json!({ "error": "request body timed out" }));
-    let mut response = (StatusCode::REQUEST_TIMEOUT, error).into_response();
-    if http1 {
-        // The rest of the body was not read, so the connection cannot be reused.
-        response
-            .headers_mut()
-            .insert(header::CONNECTION, HeaderValue::from_static("close"));
-    }
-    response
+    (StatusCode::REQUEST_TIMEOUT, error).into_response()
 }
 
 #[cfg(test)]
@@ -107,6 +99,7 @@ mod tests {
     use crate::db::{MockRepository, RepositoryTrait};
     use crate::domain::{AccessWriter, OperatorRole, TokenScope};
     use axum::Router;
+    use axum::http::Version;
     use futures_util::stream;
     use serde_json::{Value, json};
     use tower::ServiceExt;

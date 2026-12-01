@@ -246,6 +246,14 @@ fn common_layers(router: Router, state: &AppState) -> Router {
         .layer(axum::middleware::from_fn(oidc::redirect_failures))
 }
 
+/// Outside every other layer, because any of them can respond before the body
+/// is read.
+fn outermost_layer(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(
+        super::connection_close::connection_close,
+    ))
+}
+
 /// Create the production router with PostgreSQL session store
 pub fn create_router(
     state: Arc<AppState>,
@@ -262,7 +270,7 @@ pub fn create_router(
         .merge(sessionless_routes())
         .with_state(state.clone());
 
-    common_layers(router, &state).layer(if let Some(origin) = &state.settings.http.cors_origin {
+    let cors = if let Some(origin) = &state.settings.http.cors_origin {
         match origin.parse::<HeaderValue>() {
             Ok(parsed) => CorsLayer::new()
                 .allow_origin(parsed)
@@ -276,7 +284,8 @@ pub fn create_router(
         }
     } else {
         CorsLayer::new()
-    })
+    };
+    outermost_layer(common_layers(router, &state).layer(cors))
 }
 
 async fn openapi_json() -> impl IntoResponse {
@@ -312,5 +321,5 @@ pub fn create_test_router_with_session_store(
         .merge(sessionless_routes())
         .with_state(state.clone());
 
-    common_layers(router, &state)
+    outermost_layer(common_layers(router, &state))
 }
