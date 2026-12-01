@@ -741,3 +741,47 @@ async fn a_local_session_and_its_end_commit_in_either_order() {
         }
     }
 }
+
+/// Another transaction holds only the account's row, so the grant cannot be
+/// what makes a write wait. The write must then check the account as it now
+/// is, even though its grant still exists.
+#[tokio::test]
+async fn a_write_waits_for_its_account_and_then_checks_it() {
+    for deleted in [false, true] {
+        let ctx = TestContext::new().await;
+        let (target, _) = local(&ctx, 1, "viewer").await;
+        let grant = sign_in(ctx.repo.as_ref()).await;
+        for write in [Write::Operator, Write::Password(target), Write::Token] {
+            // The write starts with a live account. A deleted one is refused
+            // without waiting.
+            sqlx::query("UPDATE oidc_identities SET deleted_at = NULL")
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+            let mut gate = ctx.pool.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM oidc_identities FOR UPDATE")
+                .execute(&mut *gate)
+                .await
+                .unwrap();
+            let writing = write.spawn(&ctx, &directory(&grant));
+            blocked(&ctx.pool, 1).await;
+            if deleted {
+                sqlx::query("UPDATE oidc_identities SET deleted_at = NOW()")
+                    .execute(&mut *gate)
+                    .await
+                    .unwrap();
+            }
+            gate.commit().await.unwrap();
+            let outcome = writing.await.unwrap();
+            if deleted {
+                ended(outcome, &format!("{write:?}"));
+            } else {
+                assert!(outcome.unwrap(), "{write:?}");
+            }
+        }
+        let expected = if deleted { (0, 0, 0) } else { (1, 1, 1) };
+        assert_eq!(created(&ctx).await, expected, "deleted={deleted}");
+        let reset = hash(&ctx, target).await.unwrap() == "reset-hash";
+        assert_eq!(reset, !deleted, "deleted={deleted}");
+    }
+}
