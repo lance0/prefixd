@@ -4139,8 +4139,10 @@ limits. By default, nginx reads the whole body before it contacts prefixd.
 Over HTTP/1, if the request body has not been fully read when the response is
 ready, the response includes `Connection: close` and the connection closes. Send the
 next request on a new connection. This can happen with any status, such as an early
-`401`, `403`, `404`, `408`, `413`, `429` or standby `503`. HTTP/2, requests with no
-body, fully read bodies and WebSocket upgrades do not get this header.
+`401`, `403`, `404`, `408`, `413`, `429` or standby `503`. This rule does not add
+the header for HTTP/2, a fully read body, a WebSocket upgrade, or a request framed
+as having no body (for example, `Content-Length: 0`). An empty chunked body still
+counts as unread until its terminating chunk is read.
 
 These routes never read a request body. If you send one anyway, the connection
 closes after the response: every `GET`, `POST /v1/auth/logout`,
@@ -4148,8 +4150,10 @@ closes after the response: every `GET`, `POST /v1/auth/logout`,
 `POST /v1/tokens/{name}/revoke`, `DELETE /v1/operators/{id}`,
 `DELETE /v1/sso-accounts/{id}` and `DELETE /v1/safelist/{prefix}`.
 
-The dashboard proxy passes the header on, so the client's connection to the
-dashboard closes too.
+The dashboard proxy can send an empty chunked body even when the browser sends
+no body. On the routes above, that body is not read and the response includes
+`Connection: close` over HTTP/1. The proxy passes the header on, so the client's
+connection to the dashboard closes too.
 
 **Known limit:** a client that is still sending a large body when an early response
 arrives can lose that response. This header might not prevent that.
