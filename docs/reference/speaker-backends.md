@@ -34,7 +34,9 @@ recorded owner, `allow_missing` and never `override_owner`: `DELETED` and
 `NOT_PRESENT` are success, while `NOT_FOUND`, an unreported outcome and
 `FAILED_PRECONDITION` (another owner, or none, holds the key) are errors, and
 reads `ListReceivedRoutes(neighbor 0.0.0.0)` for each unicast family to the
-last page. Each route carries its `injection_owner`, so a desired route
+last page. Each page sets `accept_releasing`, so a startup selection release
+after a rustbgpd restart does not hold the read; injected routes are not part
+of that release, and the reported release state is ignored. Each route carries its `injection_owner`, so a desired route
 matches only a row held by its recorded owner. A leased row with
 `lease_remaining_ms` 0 is reported as expired, not retained, and a row whose
 owner, generation and remaining time are not all set or all unset fails the

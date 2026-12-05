@@ -178,6 +178,17 @@ acknowledgement and ignores the token. `INVALID_ARGUMENT` still means the scope
 is unsupported. An older daemon ignores `page_size`, so the probe reads the
 whole view there, as it does today.
 
+**Blackhole read.** The unicast blackhole reader (`ListReceivedRoutes` for
+neighbor `0.0.0.0`, one family per walk) sets `accept_releasing` on every page.
+After a restart with selection deferral, rustbgpd holds every route-page read
+that does not opt in while that family's deferred unicast selection publishes,
+whatever the read's scope. On a full table that hold can outlast the read's
+deadline. Injected routes sit in the local Adj-RIB-In, which the release does
+not publish, so an opted-in read of them is complete. `selection_release` is
+information only: a releasing family never makes the read incomplete, skipped,
+failed or retried. `ABORTED` still fails the blackhole walk without a retry, as
+before, because the opt-in changes only the hold and the next pass reads again.
+
 ### Consequences
 
 A rule set larger than one response can be read. Under `rfc9117` churn an

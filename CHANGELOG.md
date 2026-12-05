@@ -104,7 +104,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   deadline. After that, or after any page error, repeated page token or row-count
   mismatch, the read fails as before and is never treated as empty. With
   rustbgpd's `rfc9117` FlowSpec validation, unicast churn can cause these
-  restarts. rustbgpd v0.83.0, which does not page, still works. See
+  restarts. rustbgpd v0.83.0, which does not page, still works. The blackhole
+  read now opts in to pages from a startup selection release, so it is not held
+  until its deadline while rustbgpd publishes a full table after a restart. See
   [rule and reconciliation semantics](docs/reference/speaker-backends.md#rule-and-reconciliation-semantics).
 
 ### Fixed

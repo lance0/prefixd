@@ -1653,6 +1653,10 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
                                 afi_safi: family,
                                 page_size: ROUTE_PAGE_SIZE,
                                 page_token: page_token.clone(),
+                                // Injected routes are not part of a startup
+                                // selection release, so a page read during one
+                                // is complete; `selection_release` is ignored.
+                                accept_releasing: true,
                                 ..Default::default()
                             }))
                             .await
