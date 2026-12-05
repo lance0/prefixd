@@ -95,6 +95,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /v1/sso-accounts`, and can end an account's sessions with
   `DELETE /v1/sso-accounts/{id}`. No API token can use either route.
 
+### Changed
+
+- **rustbgpd FlowSpec inventory reads are paged.** Reconciliation and the
+  scrubber's guarded inventory read local rules from rustbgpd in pages of 1000,
+  so a large rule set no longer has to fit in one gRPC response. A change between
+  pages restarts the read, up to three times within the reader's existing
+  deadline. After that, or after any page error, repeated page token or row-count
+  mismatch, the read fails as before and is never treated as empty. With
+  rustbgpd's `rfc9117` FlowSpec validation, unicast churn can cause these
+  restarts. rustbgpd v0.83.0, which does not page, still works. See
+  [rule and reconciliation semantics](docs/reference/speaker-backends.md#rule-and-reconciliation-semantics).
+
 ### Fixed
 
 - A request whose session ends while it waits for its body or for the database can
