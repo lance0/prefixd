@@ -73,7 +73,8 @@ or copy the tables without it, an old sign-in could work again.
   [what stops without CA certificates](deployment.md#what-stops-without-ca-certificates).
 - Over HTTP/1, a response sent before the request body was fully read now includes
   `Connection: close`, and the connection closes. Clients must open a new one. This
-  includes early errors, and requests with a body to routes that never read one. See
+  includes early errors and requests with unread bodies, including empty chunked
+  bodies sent to routes that never read them. See
   [connection reuse](../reference/api.md#connection-reuse).
 - A request body has 30 seconds in total to arrive, starting when the controller
   first reads it. After that, the request gets `408` and nothing is accepted. Give

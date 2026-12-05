@@ -800,8 +800,12 @@ response is ready and the body has not been fully read, the middleware adds
   responses, and successful responses from handlers that do not read the body. This
   replaces a special case for `408`. It must be outside the rate and size limits,
   because they refuse requests before any layer inside them runs.
-- **No header:** HTTP/2, empty bodies, fully read bodies and WebSocket upgrades. A
-  `101` response needs its own `Connection: upgrade`.
+- **No header from this middleware:** HTTP/2, a fully read body, a WebSocket
+  upgrade, or a request framed as having no body (for example,
+  `Content-Length: 0`). A `101` response needs its own `Connection: upgrade`.
+- **Empty chunked bodies:** Until the terminating chunk is read, the body counts
+  as unread even when it carries no data. This includes an empty chunked body
+  sent by the dashboard proxy to a route that never reads it.
 - **Unchanged:** the body deadline, size-limit errors (including `413` for an
   oversized chunked body), other response headers, metrics and request IDs.
 - **Cost:** hyper could have kept some of these connections open, when a small unread
