@@ -1055,7 +1055,8 @@ mod deadlines {
 
     /// Serves a fresh `script` for IPv4 FlowSpec to the ordinary reader, then
     /// to the guarded reader. IPv6 answers with an empty whole view. Returns
-    /// `(guarded, result, family-3 requests)` and checks the script was used up.
+    /// `(guarded, result, family-3 requests)`; the requests show how far each
+    /// walk went.
     async fn walk_both(
         script: fn() -> Vec<Scripted>,
     ) -> Vec<(bool, Result<Vec<String>>, Vec<(u32, String)>)> {
@@ -1065,10 +1066,6 @@ mod deadlines {
             service.listed.lock().unwrap().clear();
             service.pages.lock().unwrap().insert(3, script().into());
             let result = read(&speaker, guarded).await;
-            assert!(
-                service.pages.lock().unwrap()[&3].is_empty(),
-                "guarded {guarded}"
-            );
             if result.is_ok() {
                 assert_eq!(sent(&service, 4), walked(&[""]), "guarded {guarded}");
             }
@@ -1224,33 +1221,74 @@ mod deadlines {
         }
     }
 
-    /// Every page and attempt shares the walk's deadline: the ordinary
-    /// reader's durable budget, or the guarded per-family bound.
+    /// A page that never answers fails the guarded walk at its per-family
+    /// bound instead of the request's 30 s client deadline.
     #[tokio::test]
-    async fn one_deadline_bounds_every_page_and_attempt_of_a_walk() {
-        let durable = RetryPolicy::Durable.attempt_deadline() * RetryPolicy::Durable.attempts();
-        for (guarded, budget) in [(false, durable), (true, GUARDED_RPC_DEADLINE)] {
-            let (speaker, service, server) = fixture().await;
-            service
-                .pages
-                .lock()
-                .unwrap()
-                .insert(3, vec![page(&[1], "a", 2), None, None, None].into());
-            let reader = tokio::spawn(async move { read(&speaker, guarded).await });
-            service.stalled.notified().await;
-            tokio::time::pause();
-            let started = tokio::time::Instant::now();
-            let result = reader.await.unwrap();
-            let elapsed = started.elapsed();
-            assert!(result.is_err(), "guarded {guarded}");
-            // Tokio documents at most 1 ms of upward rounding on paused timers.
-            assert!(
-                elapsed <= budget + Duration::from_millis(1),
-                "guarded {guarded}: {elapsed:?}"
-            );
-            tokio::time::resume();
-            server.abort();
-        }
+    async fn guarded_walk_fails_at_its_deadline_when_a_later_page_stalls() {
+        let (speaker, service, server) = fixture().await;
+        service
+            .pages
+            .lock()
+            .unwrap()
+            .insert(3, vec![page(&[1], "a", 2), None].into());
+        let reader = tokio::spawn(async move { read(&speaker, true).await });
+        service.stalled.notified().await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let result = reader.await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(result.is_err());
+        // Tokio documents at most 1 ms of upward rounding on paused timers.
+        assert!(
+            elapsed <= GUARDED_RPC_DEADLINE + Duration::from_millis(1),
+            "{elapsed:?}"
+        );
+        tokio::time::resume();
+        server.abort();
+    }
+
+    /// One deadline spans pages, aborted attempts and backoff. No page here
+    /// is slow, yet the walk stops at the ordinary reader's durable budget;
+    /// without it the restarted walk would complete at about 120 s.
+    #[tokio::test(start_paused = true)]
+    async fn walk_deadline_spans_pages_attempts_and_backoff() {
+        let budget = RetryPolicy::Durable.attempt_deadline() * RetryPolicy::Durable.attempts();
+        let mut script: VecDeque<Scripted> = vec![
+            page(&[1], "a", 3),
+            page(&[2], "b", 3),
+            aborted(),
+            page(&[1], "a", 3),
+            page(&[2], "b", 3),
+            page(&[3], "", 3),
+        ]
+        .into();
+        let mut tokens = vec![];
+        let started = tokio::time::Instant::now();
+        let result = RustBgpdAnnouncer::local_intent_rows(
+            3,
+            budget,
+            |status| failed("ListFlowSpecRoutes", status),
+            |request| {
+                tokens.push(request.page_token);
+                let reply = script.pop_front().unwrap().unwrap();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    reply
+                }
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("DeadlineExceeded"),
+            "{result:?}"
+        );
+        assert_eq!(elapsed, budget);
+        assert_eq!(tokens, ["", "a", "b", "", "a"]);
     }
 
     /// The probe asks for one row and does not follow the token; an
