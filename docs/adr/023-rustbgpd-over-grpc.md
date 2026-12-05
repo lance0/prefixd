@@ -113,3 +113,76 @@ Stronger announcement acknowledgements, a full desired/acknowledged ledger, and
 ownership of indistinguishable external same-match rules remain separate work.
 The [roadmap](../../ROADMAP.md) also retains separately qualified router enforcement
 and durable write-only recovery.
+
+## Amendment: paged FlowSpec inventory reads
+
+**Status:** Proposed 2026-12-05. It changes how the `list_active` row above and
+the guarded inventory read retained local intent. The rest of the decision
+stands, and v0.83.0 stays the minimum daemon.
+
+### Context
+
+`ListFlowSpecRoutes` returns a family's whole local-intent view in one
+response. A large rule set approaches the client's gRPC message limit. The
+rustbgpd release after v0.83.0 adds opt-in paging: `page_size` and
+`page_token` on the request, `next_page_token`, `total_count` and
+`page_version` on the response. Pages clamp at 1000 rows. A request without
+`page_size` returns the whole view, and a daemon that predates paging ignores
+it. A bad or foreign token returns `INVALID_ARGUMENT`; a change between pages
+returns `ABORTED`. With `rfc9117` validation on, unicast churn that covers a
+rule's destination can abort a walk even when no visible FlowSpec rule
+changed, and a broad flap can keep doing so.
+
+### Decision
+
+**Walk.** The ordinary reader (`list_active`) and the guarded inventory share
+one walk. For each family it requests `page_size` 1000 with an empty token and
+follows `next_page_token` until it is empty. A walk covers one family, because
+the token binds the view, peer and family. Families are read in turn, as
+before, and the inventory claims no snapshot across families. Every page must
+acknowledge the received view, as a single response does today, and must carry
+the first page's `page_version`. A token seen earlier in the walk, or any page
+error, fails the read. Neither reader returns or reconciles a partial set.
+
+**Retry.** `ABORTED` discards the collected rows and restarts the family's walk
+from an empty token. A walk makes at most 3 attempts, with a jittered backoff of
+50-100 ms and then 100-200 ms between them. The bound matters because a broad
+flap can abort every attempt; the read then fails instead of spinning. Other
+errors keep their existing handling: the ordinary reader's per-call retry of
+`UNAVAILABLE` and `DEADLINE_EXCEEDED`, and no retry in the guarded reader.
+There is no configuration option.
+
+**Deadline.** One deadline covers every page, attempt and backoff of a family's
+walk. The ordinary reader keeps its durable call budget, 3 attempts of 30 s, so
+a walk ends within the 90 s one family's single response could already take.
+The guarded reader keeps `GUARDED_RPC_DEADLINE` (3 s), its existing bound per
+family, because the scrubber controller reads it on lifecycle paths. Paging
+therefore does not lengthen either reader's worst case. When the attempts or
+the deadline run out, the read fails through the reader's existing error path;
+it never returns an empty inventory.
+
+**Count check.** At the end of a walk the collected row count must equal the
+last page's `total_count` whenever a page carried a token or `total_count` is
+above zero. A reply with `total_count` 0 and no token is complete: the view is
+empty, or the daemon predates paging and returned the whole view. That is how
+one code path reads v0.83.0 without version gating. A paging daemon that
+reports 0 for a nonempty single page looks the same as an older daemon, and is
+accepted as one.
+
+**Live status.** A row's `pending` flag is live status that `page_version`
+does not fence. Neither reader uses it. A future consumer must not treat it as
+consistent across pages.
+
+**Probe.** The VPN capability probe sends `page_size` 1. It needs only the view
+acknowledgement and ignores the token. `INVALID_ARGUMENT` still means the scope
+is unsupported. An older daemon ignores `page_size`, so the probe reads the
+whole view there, as it does today.
+
+### Consequences
+
+A rule set larger than one response can be read. Under `rfc9117` churn an
+inventory read fails more often than before; that is an observation error, and
+the next pass reads again. A large table on a slow daemon can exceed the
+guarded reader's 3 s bound, which fails closed. Qualification of paging against
+a real daemon waits for the rustbgpd release that ships it; until then the
+proto pin follows its main branch and must be replaced by the release assets.
