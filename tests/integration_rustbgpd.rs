@@ -285,7 +285,7 @@ async fn live_rustbgpd_v081_inventory_refuses_unrepresented_attributes_without_m
             lease_seconds: 60,
         }),
         window,
-        revision: 7,
+        admission_revision: 7,
     }))
     .await
     .unwrap();
@@ -317,7 +317,7 @@ async fn live_rustbgpd_v081_inventory_refuses_unrepresented_attributes_without_m
         afi_safi: guarded.afi_safi,
         components: guarded.components,
         owner: owner.into(),
-        revision: 7,
+        admission_revision: 7,
         rd: guarded.rd,
     }))
     .await

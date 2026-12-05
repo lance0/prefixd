@@ -1252,6 +1252,7 @@ impl pb::rib_service_server::RibService for UnicastFake {
                     7
                 },
             }),
+            ..Default::default()
         }))
     }
 }
