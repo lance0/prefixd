@@ -1,5 +1,5 @@
 # Build stage
-FROM oven/bun:1.4.3@sha256:ec06c3b6cea04192ae6770c434f668ca41d343ad19fa6472216c7b48be39c598 AS builder
+FROM oven/bun:1.4.5@sha256:3aa040e5445efa09d75bb428a64ba50db13e2b3ac9b6b0c7f145615f62b2ee18 AS builder
 
 WORKDIR /app
 
@@ -19,7 +19,7 @@ RUN CIRCLE_NODE_TOTAL=4 RAYON_NUM_THREADS=3 TOKIO_WORKER_THREADS=3 \
     UV_THREADPOOL_SIZE=3 bun run build
 
 # Production stage
-FROM oven/bun:1.4.3-slim@sha256:14a223fa35747ec728bce300ef85888bc5f7958164d15bbba6a54b22b52a3288 AS runner
+FROM oven/bun:1.4.5-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643 AS runner
 
 WORKDIR /app
 

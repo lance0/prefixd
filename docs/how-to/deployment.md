@@ -98,7 +98,7 @@ fresh runtime dependency images are fetched without replacing local builds.
 
 ## Dashboard dependency and development baseline
 
-Bun 1.4.3 and `frontend/bun.lock` define the dashboard install used by CI and
+Bun 1.4.5 and `frontend/bun.lock` define the dashboard install used by CI and
 the container builder. The runner copies standalone output and uses the same
 Bun version. Use `bun install --frozen-lockfile` when validating a
 checkout; do not create an npm lockfile. The current lock resolves Next.js
