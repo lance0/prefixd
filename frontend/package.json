@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "next typegen && tsc --noEmit",
+    "typecheck:fast": "next typegen && bun check",
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "oxlint"

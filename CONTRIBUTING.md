@@ -439,3 +439,8 @@ controller with `frontend/__tests__/support/fake-controller.tsx` behind the real
 fetch path instead of mocking modules. CI also runs the real authenticated
 withdrawal smoke described above. Production builds enforce TypeScript checks;
 `bun run typecheck` runs them independently.
+
+`bun run typecheck:fast` runs `next typegen` and Bun's built-in `bun check`,
+which needs Bun 1.4.5 or newer. It reports the same diagnostics as `tsc` and
+finishes faster, so use it for quick local feedback. It is optional. CI and the
+gate run `bun run typecheck` with `tsc`, so run that before you push.
