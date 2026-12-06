@@ -1,18 +1,20 @@
 //! Generated rustbgpd client stubs (ADR 023).
 //!
-//! `proto/rustbgpd.proto` (package `rustbgpd.v1`) is the unmodified
-//! `rustbgpd.proto` asset of the rustbgpd v0.83.0 release,
-//! <https://github.com/lance0/rustbgpd/releases/download/v0.83.0/rustbgpd.proto>,
-//! sha256 `1efd20a6e30c8b2ba8e5821dce74bba9868e8f4c289e539c2d37281eda3aadd9`
-//! `proto/rustbgpd.proto.sha256` is that release's checksum asset, and
-//! `just proto` checks the file against it offline. To move the pin, download
-//! both assets of the new release, run `sha256sum --check --strict` on them, copy
-//! both here and update this comment.
+//! TEMPORARY PIN TO A RUSTBGPD MAIN COMMIT. Replace it with the release assets
+//! before merge. `proto/rustbgpd.proto` (package `rustbgpd.v1`) is
+//! `proto/rustbgpd.proto` at rustbgpd main commit
+//! `b3a858d4914ae24910778673183cbbea13abe301`, not a release asset. It adds
+//! `ListFlowSpecRoutes` paging and renames the guarded request field 4 to
+//! `admission_revision`. `proto/rustbgpd.proto.sha256` was generated locally
+//! from that file, so `just proto` checks only that the copy has not drifted.
+//! When the next rustbgpd release ships, download its `rustbgpd.proto` and
+//! checksum assets, run `sha256sum --check --strict` on them, copy both here
+//! and restore the release wording of this comment.
 //!
-//! The generated stubs follow the pinned release. v0.83.0 is the minimum
-//! daemon, and `RustBgpdAnnouncer::connect` refuses anything older. Peer
-//! identity fields are decoded; new optional read-back and replay RPCs remain
-//! unused until a change adopts them. The stubs are compiled only when the
+//! v0.83.0 remains the minimum daemon, and `RustBgpdAnnouncer::connect`
+//! refuses anything older; it ignores `page_size`, so paged reads still work
+//! against it. Peer identity fields are decoded; new optional read-back and
+//! replay RPCs remain unused until a change adopts them. The stubs are compiled only when the
 //! `bgp-rustbgpd` feature is on, so the GoBGP and rustbgpd backends can coexist.
 #[cfg(feature = "bgp-rustbgpd")]
 pub mod rustbgpd_pb {
@@ -78,6 +80,8 @@ mod tests {
             afi_safi: afi,
             received_peer_address: "0.0.0.0".to_string(),
             advertised_peer_address: String::new(),
+            page_size: 0,
+            page_token: String::new(),
         };
         assert_eq!(local.received_peer_address, "0.0.0.0");
 
@@ -86,6 +90,8 @@ mod tests {
             afi_safi: afi,
             received_peer_address: String::new(),
             advertised_peer_address: "192.0.2.1".to_string(),
+            page_size: 0,
+            page_token: String::new(),
         };
         assert_eq!(advertised.advertised_peer_address, "192.0.2.1");
 
@@ -96,9 +102,25 @@ mod tests {
             received_routes: Vec::new(),
             received_view: true,
             advertised_view: true,
+            next_page_token: String::new(),
+            total_count: 0,
+            page_version: None,
         };
         assert!(response.received_view);
         assert!(response.advertised_view);
+
+        // Opt-in paging: 0 asks for the whole view, as an older daemon returns
+        // it. A reply with no token and total_count 0 is a whole view.
+        let paged = pb::ListFlowSpecRequest {
+            page_size: 1000,
+            page_token: "opaque".into(),
+            ..local
+        };
+        assert_eq!(
+            (paged.page_size, paged.page_token.as_str()),
+            (1000, "opaque")
+        );
+        assert!(response.next_page_token.is_empty() && response.total_count == 0);
     }
 
     #[test]
@@ -158,6 +180,7 @@ mod tests {
                 epoch: 1,
                 generation: 1,
             }),
+            selection_release: None,
         };
         assert!(page.next_page_token.is_empty());
     }

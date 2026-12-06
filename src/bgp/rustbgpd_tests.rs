@@ -975,6 +975,13 @@ struct UnicastFake {
     leased: Arc<Mutex<Vec<pb::AddLeasedPathRequest>>>,
     deletes_seen: Arc<Mutex<Vec<pb::DeletePathRequest>>>,
     renewals: Arc<Mutex<Vec<pb::RenewLeaseRequest>>>,
+    /// Every `ListReceivedRoutes` request received.
+    listed: Arc<Mutex<Vec<pb::ListRoutesRequest>>>,
+    /// Report the requested family as releasing on every page, and end each
+    /// family with an empty terminal page, as a daemon mid-release does.
+    releasing: Arc<std::sync::atomic::AtomicBool>,
+    /// Omit `selection_release`, as a daemon that predates it does.
+    no_release_status: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// The fake daemon's one live generation.
@@ -1184,6 +1191,7 @@ impl pb::rib_service_server::RibService for UnicastFake {
         let request = request.into_inner();
         assert_eq!(request.neighbor_address, "0.0.0.0");
         assert!(request.page_size > 0);
+        self.listed.lock().unwrap().push(request.clone());
         self.pages.fetch_add(1, SeqCst);
         let mode = self.mode.load(SeqCst);
         if mode == LIST_UNIMPLEMENTED {
@@ -1235,11 +1243,21 @@ impl pb::rib_service_server::RibService for UnicastFake {
             .into_iter()
             .collect();
         let next = index + 1;
+        let releasing = self.releasing.load(SeqCst);
         let next_page_token = match mode {
-            _ if next >= family.len() => String::new(),
+            _ if next >= family.len() + usize::from(releasing) => String::new(),
             REPEATED_TOKEN => "page-1".into(),
             _ => format!("page-{next}"),
         };
+        // A current daemon reports release state on every page; an older one omits it.
+        let selection_release =
+            (!self.no_release_status.load(SeqCst)).then(|| pb::SelectionReleaseState {
+                releasing_families: if releasing {
+                    vec![request.afi_safi]
+                } else {
+                    vec![]
+                },
+            });
         Ok(Response::new(pb::ListRoutesResponse {
             routes,
             next_page_token,
@@ -1252,6 +1270,7 @@ impl pb::rib_service_server::RibService for UnicastFake {
                     7
                 },
             }),
+            selection_release,
         }))
     }
 }
@@ -1396,6 +1415,54 @@ async fn blackhole_read_back_pages_to_completion_in_both_families() {
         fake.mode.store(mode, SeqCst);
         assert!(speaker.list_blackholes().await.is_err());
     }
+    server.abort();
+}
+
+/// Every page of the blackhole read opts in to a startup selection release and
+/// keeps its family filter: the release does not publish injected routes.
+#[tokio::test]
+async fn blackhole_read_opts_in_to_releasing_pages_for_each_family() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    seed_blackholes(&speaker).await;
+    speaker.list_blackholes().await.unwrap();
+    let sent: Vec<_> = fake
+        .listed
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| (request.afi_safi, request.accept_releasing))
+        .collect();
+    assert_eq!(
+        sent,
+        [(1, true), (1, true), (2, true), (2, true), (2, true)]
+    );
+    server.abort();
+}
+
+/// Release state is information only: a family reported as releasing on every
+/// page, including its empty final page, still yields the full inventory.
+#[tokio::test]
+async fn blackhole_read_ignores_release_state_and_returns_every_route() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    let expected = seed_blackholes(&speaker).await;
+    fake.releasing.store(true, SeqCst);
+    assert_eq!(speaker.list_blackholes().await.unwrap().routes, expected);
+    assert_eq!(
+        fake.pages.load(SeqCst),
+        7,
+        "five routes and two empty final pages"
+    );
+    server.abort();
+}
+
+/// A daemon that predates release state reads as it did before.
+#[tokio::test]
+async fn blackhole_read_without_release_state_is_unchanged() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    let expected = seed_blackholes(&speaker).await;
+    fake.no_release_status.store(true, SeqCst);
+    assert_eq!(speaker.list_blackholes().await.unwrap().routes, expected);
+    assert_eq!(fake.pages.load(SeqCst), 5, "one route per page");
     server.abort();
 }
 

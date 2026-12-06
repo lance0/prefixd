@@ -533,6 +533,10 @@ message SighupReloadRecord {
   // the same clock before signalling knows its reload has settled once a
   // record starts at or after that reading. Meaningless on another host.
   uint64 started_monotonic_micros = 14;
+  // Names of restart-required differences this reload observed between the
+  // running config and the candidate. A failed attempt can stop before it
+  // compares them. An empty list means no differences were reported.
+  repeated string pending_restart_required_fields = 15;
 }
 
 // RIB-side outbound convergence of the export view the latest SIGHUP
@@ -639,11 +643,10 @@ message NeighborConfig {
   // max(480, 2 × hold_time).
   optional uint32 send_hold_time = 16;
   // RFC 7947 §2.3.2 per-client best-path (path-hiding mitigation for
-  // route-server clients without Add-Path): when the Loc-RIB best is
-  // denied by this peer's export policy, advertise the best permitted
-  // candidate instead of hiding the prefix. Requires
-  // route_server_client; families with negotiated Add-Path send use
-  // Add-Path instead.
+  // route-server clients without Add-Path). Advertise the best candidate
+  // allowed by this peer's export policy and the local role's OTC egress
+  // rule. Requires route_server_client. Families with negotiated Add-Path
+  // send use Add-Path.
   bool per_client_best = 17;
   // Experimental Paths-Limit preference advertised for Add-Path receive families.
   uint32 paths_limit_receive_max = 18;
@@ -848,6 +851,10 @@ message NeighborState {
   string max_prefix_action = 38;
   // Present only while a timed max-prefix restart hold-down is active.
   optional uint64 max_prefix_restart_remaining_millis = 39;
+  // Use this result for pairwise membership and verdict. During synchronous
+  // export-policy replacement, a comparison involving a peer outside the
+  // affected groups reads both peers live. The primary row's update_group
+  // label can still describe its command-entry membership.
   UpdateGroupComparison update_group_comparison = 40;
   // Authoritative O(1) unique-prefix accounting from the session actor.
   // prefixes_received remains the aggregate across every counted family;
@@ -945,6 +952,13 @@ message NeighborState {
   // Administrative hold-down state and its owner. UNSPECIFIED from an older
   // daemon and on a retention-only row.
   NeighborAdminState admin_state = 69;
+  // Unix epoch milliseconds when last_error was recorded by the session; 0
+  // when last_error is empty or its source records no time (a manager-owned
+  // latch or crash message). last_error is not cleared when the session
+  // reaches Established, so compare this with uptime_seconds: an error older
+  // than the current session's establishment is history, not the cause of
+  // anything now.
+  int64 last_error_unix_ms = 70;
 }
 
 // Stale routes one family of a neighbor still holds for GR or LLGR.
@@ -1455,7 +1469,7 @@ service PolicyService {
   // admission; the budget is not reset between stages. A backend reply observed
   // at or after that deadline fails, and errors return no partial rows.
   // Fleet import/both requests may opt in with allow_partial to skipping only
-  // exited selected sessions, identified in incomplete_peer_addresses.
+  // exited selected sessions, identified in incomplete_peers.
   //
   // Side-effect free read; does not reset any counter. Explain queries
   // and TestPolicy dry runs never move these counters either — only
@@ -2331,10 +2345,22 @@ message GetPolicyStatsResponse {
   // dataset declared in the loaded rpol files; empty when the config
   // declares none.
   repeated PolicyDatasetStatus datasets = 2;
-  // Sorted unique IP addresses of selected import sessions that exited.
-  // Nonempty means partial; emitted only for allow_partial fleet requests.
-  // An all-gone fleet may succeed with no import rows and this list populated.
-  repeated string incomplete_peer_addresses = 3;
+  reserved 3;
+  reserved "incomplete_peer_addresses";
+  // Selected import sessions that exited, sorted by address then interface,
+  // without duplicates. Nonempty means partial; emitted only for allow_partial
+  // fleet requests. An all-gone fleet may succeed with no import rows and this
+  // list populated.
+  repeated PolicyStatsIncompletePeer incomplete_peers = 4;
+}
+
+// A neighbor whose import counters a partial GetPolicyStats did not collect.
+message PolicyStatsIncompletePeer {
+  // Bare IP literal of the neighbor.
+  string peer_address = 1;
+  // Interface of a scoped (IPv6 link-local) neighbor; empty for a numbered
+  // neighbor. The pair (peer_address, peer_interface) identifies the neighbor.
+  string peer_interface = 2;
 }
 
 message ListConditionalAdvertisementsRequest {}
@@ -2777,6 +2803,9 @@ message ListRoutesRequest {
   // Presence is explicit so ASN 0 can be rejected rather than treated as no
   // filter.
   optional uint32 as_path_contains = 13;
+  // Accept a page from an in-progress startup selection release. Clients
+  // opting in must surface selection_release even on empty and final pages.
+  bool accept_releasing = 14;
 }
 
 enum RouteAspaValidation {
@@ -2807,6 +2836,15 @@ message ListRoutesResponse {
   // compare this pair across pages and peer walks from the same process, but
   // must not compare it with producer-local snapshot generations.
   RoutePageVersion page_version = 4;
+  // Present on every page from daemons that report startup selection release.
+  // Absence means the daemon did not report its release state.
+  SelectionReleaseState selection_release = 5;
+}
+
+message SelectionReleaseState {
+  // Requested unicast families whose startup release was still publishing
+  // prefixes when this page was read. An empty list means none was releasing.
+  repeated AddressFamily releasing_families = 1;
 }
 
 enum ExplainDecision {
@@ -2958,7 +2996,8 @@ message ExplainAdvertisedRouteResponse {
   repeated ExportGateStep gates = 13;
   // Update group the peer's export is staged under, when grouped
   // (shared staging + per-member source-flip emit). Absent = per-peer
-  // export path.
+  // export path. Diagnostic and explicitly unstable: the ID is a
+  // process-local identifier, and grouping may change how it is assigned.
   optional uint64 update_group_id = 14;
   // True when the decision is ADVERTISE but an identical route already
   // sits in the advertised state (Adj-RIB-Out / group table), so the
@@ -3568,6 +3607,15 @@ message ListSessionEventsRequest {
 
 message ListSessionEventsResponse {
   repeated BgpEvent events = 1;
+  // Session events evicted from the bounded history since daemon start, all
+  // peers. A nonzero value means rows were dropped. state_change retry rows
+  // can be missing at any time; every other event type is dropped only once
+  // no state_change rows remain, oldest first.
+  uint64 evicted_total = 2;
+  // Timestamp of the oldest retained event across all peers, before any
+  // request filter or limit; 0 when the history is empty. Events other than
+  // state_change that are newer than this are all retained.
+  int64 oldest_retained_unix_ms = 3;
 }
 
 message ListPolicyEventsRequest {
@@ -4074,8 +4122,8 @@ service InjectionService {
   // one window's expiry is not a rule's withdrawal deadline: read the
   // deadline back instead of inferring it.
   //
-  // Every guarded add carries a nonzero client-chosen revision, stored with
-  // the rule. A present rule held at another revision, or at the same
+  // Every guarded add carries a nonzero client-chosen admission_revision,
+  // stored with the rule and read back under the same name. A present rule held at another revision, or at the same
   // revision with a different payload, is FAILED_PRECONDITION with reason
   // REVISION_MISMATCH. The same revision with the same payload is UNCHANGED.
   // DeleteGuardedFlowSpec removes the rule only at its revision: an absent
@@ -4089,7 +4137,7 @@ service InjectionService {
   // RESOURCE_EXHAUSTED, INVALID_ARGUMENT, UNIMPLEMENTED and
   // PERMISSION_DENIED. Any other outcome, such as DEADLINE_EXCEEDED,
   // UNAVAILABLE or a dropped connection, is unknown: the add may have
-  // committed. Resolve it by reading the rule's revision back, or by
+  // committed. Resolve it by reading the rule's admission_revision back, or by
   // retrying with the same revision under a live window. A daemon without
   // these methods answers UNIMPLEMENTED (or PERMISSION_DENIED to a
   // non-operator credential) and changes nothing; never retry a guarded
@@ -4724,9 +4772,10 @@ message AddGuardedFlowSpecRequest {
   InjectionLease lease = 2;
   // Required: a window issued to this owner.
   MutationWindow window = 3;
-  // Required, nonzero. Never reuse a revision for a different admission of
-  // the same key.
-  uint64 revision = 4;
+  // Required, nonzero. Never reuse an admission revision for a different
+  // admission of the same key. Read back as
+  // FlowSpecRouteEntry.admission_revision and LeasedKey.admission_revision.
+  uint64 admission_revision = 4;
 }
 
 message AddGuardedFlowSpecResponse {
@@ -4741,8 +4790,8 @@ message DeleteGuardedFlowSpecRequest {
   repeated FlowSpecComponent components = 2;
   // Required, without the "guarded:" prefix.
   string owner = 3;
-  // Required, nonzero: the revision the rule was added with.
-  uint64 revision = 4;
+  // Required, nonzero: the admission revision the rule was added with.
+  uint64 admission_revision = 4;
   // Required for VPN FlowSpec (IPv4 or IPv6); empty for global FlowSpec.
   string rd = 5;
 }
@@ -4834,6 +4883,20 @@ message ListFlowSpecRequest {
   // peer. A full channel leaves the previous committed rows until dirty resync;
   // this view does not prove remote acceptance, installation or enforcement.
   string advertised_peer_address = 3;
+  // 0 returns the whole selected view in one response, as before paging
+  // existed; page_token must then be empty. Otherwise at most page_size rows
+  // (values above 1000 clamp), ordered by AFI, then global before RD-scoped
+  // rules by RD, then rule, source and path ID. A rule set near the client's
+  // gRPC message limit needs paging.
+  uint32 page_size = 4;
+  // next_page_token of the previous page; empty for the first page. Opaque
+  // and process-local: it binds the view, peer and afi_safi (a different
+  // one returns INVALID_ARGUMENT) and the view's FlowSpec version, so a rule
+  // change in the same version class returns ABORTED; restart with an empty
+  // token. Unicast and other-family churn does not advance it, unless
+  // rfc9117 validation re-checks a rule whose destination the change covers.
+  // page_size may change between pages.
+  string page_token = 5;
 }
 
 // Last completed result, with PENDING used only before a first result exists.
@@ -4854,6 +4917,7 @@ message ReceivedFlowSpecRouteEntry {
   // Stable snake-case infeasibility reason; empty when no check has failed.
   string reason = 5;
   // The last completed result above can coexist with pending revalidation.
+  // A live status: a paged walk's page_version does not fence it.
   bool pending = 6;
 }
 
@@ -4868,6 +4932,21 @@ message ListFlowSpecResponse {
   // True acknowledges advertised mode, including an empty table. Clients must
   // check this: older servers ignore the selector and return Loc-RIB rows.
   bool advertised_view = 4;
+  // Opaque continuation; empty when the listing is complete, and always
+  // empty when page_size was 0. A server that predates paging ignores
+  // page_size and returns the whole view with this empty.
+  string next_page_token = 5;
+  // Rows the whole walk returns: the same view, peer and afi_safi (every RD
+  // of a VPN family), counted in the RIB turn that drew page_version, so
+  // it is the walk's size at that version, independent of the cursor. Set
+  // only when page_size > 0. A reply with 0 here and no next_page_token
+  // holds the whole set: the view is empty, page_size was 0, or the server
+  // predates paging.
+  uint64 total_count = 6;
+  // Consistency fence of this page; set only when page_size > 0. Opaque as
+  // in RoutePageVersion, but drawn from FlowSpec's own table and export
+  // versions: never compare it with a unicast or family page's version.
+  RoutePageVersion page_version = 7;
 }
 
 // ---------------------------------------------------------------------------

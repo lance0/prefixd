@@ -411,22 +411,20 @@ impl RustBgpdAnnouncer {
         let mut other_matches = vec![];
         let mut keys = std::collections::HashSet::new();
         for family in self.inventory_families() {
-            let mut client = pb::rib_service_client::RibServiceClient::new(self.channel.clone());
-            let response = self
-                .guarded_call(
-                    "ListFlowSpecRoutes",
-                    &[],
-                    client.list_flow_spec_routes(self.request(pb::ListFlowSpecRequest {
-                        afi_safi: family,
-                        received_peer_address: "0.0.0.0".into(),
-                        advertised_peer_address: String::new(),
-                    })),
-                )
-                .await?;
-            if !response.received_view || response.advertised_view || !response.routes.is_empty() {
-                return Err(invalid("missing guarded local intent view"));
-            }
-            for row in response.received_routes {
+            // Each family's walk keeps the guarded per-family bound.
+            let rows = Self::local_intent_rows(
+                family,
+                GUARDED_RPC_DEADLINE,
+                |status| guarded_status_error("ListFlowSpecRoutes", status),
+                |request| async move {
+                    pb::rib_service_client::RibServiceClient::new(self.channel.clone())
+                        .list_flow_spec_routes(self.request(request))
+                        .await
+                        .map(tonic::Response::into_inner)
+                },
+            )
+            .await?;
+            for row in rows {
                 if !matches!(row.validation, 1 | 3) || row.path_id != 0 || !row.reason.is_empty() {
                     return Err(invalid("invalid guarded local intent row"));
                 }
@@ -533,7 +531,7 @@ impl GuardedFlowSpecSpeaker for RustBgpdAnnouncer {
                         lease_seconds: seconds,
                     }),
                     window: Some(window.into()),
-                    revision: rule.revision,
+                    admission_revision: rule.revision,
                 })),
             )
             .await?;
@@ -600,7 +598,7 @@ impl GuardedFlowSpecSpeaker for RustBgpdAnnouncer {
                     components: payload.components,
                     rd: payload.rd,
                     owner: rule.owner.clone(),
-                    revision: rule.revision,
+                    admission_revision: rule.revision,
                 })),
             )
             .await?;
