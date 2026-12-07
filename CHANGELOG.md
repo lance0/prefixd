@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keys, so cargo-deny also excepts RUSTSEC-2023-0071. The advisory is about leaking
   private keys, and this code has none. A new rule rejects any other crate that uses
   that rsa version.
+- **serde_json** — Updated serde_json to 1.0.157 in both lockfiles for
+  RUSTSEC-2026-0650 (stack overflow parsing untrusted JSON values) and
+  RUSTSEC-2026-0649 (RawValue validation).
 
 ### Added
 
