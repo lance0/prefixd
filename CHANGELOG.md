@@ -102,10 +102,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   so a large rule set no longer has to fit in one gRPC response. A change between
   pages restarts the read, up to three times within the reader's existing
   deadline. After that, or after any page error, repeated page token or row-count
-  mismatch, the read fails as before and is never treated as empty. With
-  rustbgpd's `rfc9117` FlowSpec validation, unicast churn can cause these
-  restarts. rustbgpd v0.86.0 is the first release that pages; v0.83.0, which
-  does not, still works. The blackhole read now opts in to pages from a startup
+  mismatch, the read fails as before and is never treated as empty. Only a
+  family with more than 1000 rules is paged. rustbgpd v0.86.0 keeps one page
+  version for its whole FlowSpec table, so any of these aborts a paged read:
+  any local FlowSpec add or delete, including prefixd's own announcements and
+  withdrawals during an attack; a FlowSpec selection change from any peer; a
+  peer coming up, being deleted or being rebound; and lease expiry. With
+  `rfc9117` validation, unicast churn that covers a rule's destination does
+  too. Repeated "inventory read failed" errors during attack churn or a session
+  flap therefore mean the restarts ran out; the read fails closed and the next
+  pass reads again. rustbgpd v0.86.0 is the first release that pages; v0.83.0,
+  which does not, still works. The blackhole read now opts in to pages from a startup
   selection release, so it is not held until its deadline while rustbgpd
   publishes a full table after a restart. See
   [rule and reconciliation semantics](docs/reference/speaker-backends.md#rule-and-reconciliation-semantics).

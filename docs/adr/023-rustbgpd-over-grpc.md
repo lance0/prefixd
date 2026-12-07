@@ -132,9 +132,14 @@ rustbgpd v0.86.0 adds opt-in paging: `page_size` and
 `page_version` on the response. Pages clamp at 1000 rows. A request without
 `page_size` returns the whole view, and a daemon that predates paging ignores
 it. A bad or foreign token returns `INVALID_ARGUMENT`; a change between pages
-returns `ABORTED`. With `rfc9117` validation on, unicast churn that covers a
-rule's destination can abort a walk even when no visible FlowSpec rule
-changed, and a broad flap can keep doing so.
+returns `ABORTED`. In v0.86.0 one page version covers the whole FlowSpec
+table, not one family or rule. Each of these advances it and so aborts a
+multi-page walk: any local FlowSpec inject or withdraw, prefixd's own included;
+a FlowSpec selection change from any peer; `PeerUp`, `PeerDeleted` and
+`RebindPeer` for any peer; and `ExpireInjectionLeases`. With `rfc9117`
+validation on, unicast churn that covers a rule's destination can also abort a
+walk even when no visible FlowSpec rule changed, and a broad flap can keep
+doing so.
 
 ### Decision
 
@@ -144,8 +149,10 @@ follows `next_page_token` until it is empty. A walk covers one family, because
 the token binds the view, peer and family. Families are read in turn, as
 before, and the inventory claims no snapshot across families. Every page must
 acknowledge the received view, as a single response does today, and must carry
-the first page's `page_version`. A token seen earlier in the walk, or any page
-error, fails the read. Neither reader returns or reconciles a partial set.
+the first page's `page_version`; once a walk is paged, a page without one
+fails the read, and only an unpaged whole view may omit it. A token seen
+earlier in the walk, or any page error, fails the read. The blackhole walk
+applies the same page-version rule. Neither reader returns or reconciles a partial set.
 
 **Retry.** `ABORTED` discards the collected rows and restarts the family's walk
 from an empty token. A walk makes at most 3 attempts, with a jittered backoff of
@@ -196,9 +203,20 @@ behind its cursor, so every page stays under the version fence.
 
 ### Consequences
 
-A rule set larger than one response can be read. Under `rfc9117` churn an
-inventory read fails more often than before; that is an observation error, and
-the next pass reads again. A large table on a slow daemon can exceed the
+A rule set larger than one response can be read. Only a family above 1000
+rules is paged, and only a paged walk can be aborted. During attack churn,
+when prefixd itself is adding and withdrawing rules, during a session flap, or
+under `rfc9117` churn, such a read fails more often than before. That is an
+observation error that fails closed, and the next pass reads again.
+
+FlowSpec reads are also held during a rustbgpd startup selection release, and
+were before this amendment. rustbgpd holds every read that does not opt in
+while a family's deferred unicast selection publishes, and
+`ListFlowSpecRoutes` has no `accept_releasing` opt-in. After a rustbgpd
+restart on a full table, `list_active`, the guarded inventory (3 s per family)
+and the VPN capability probe (3 s) can wait out their deadlines and fail
+closed. The fix needs a FlowSpec opt-in in rustbgpd; until then prefixd fails
+closed and reads again on the next pass. A large table on a slow daemon can exceed the
 guarded reader's 3 s bound, which fails closed. The rustbgpd v0.86.0 fixture
 lane reads a three-page inventory and restarts a walk the daemon aborts between
 pages; the v0.83.0 lane reads the same inventory as one unpaged reply.

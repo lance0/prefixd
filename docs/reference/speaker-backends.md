@@ -432,20 +432,35 @@ ownership marker; unknown local rules are currently reported, not deleted.
 
 The reader and the guarded inventory read each family in pages of 1000 rules
 (`page_size`), following `next_page_token` to the last page. Every page must
-acknowledge the received view and carry the first page's `page_version`. A
+acknowledge the received view and carry the first page's `page_version`; only
+an unpaged whole view, as v0.83.0 returns, may omit it. A
 repeated token, a page error, or a final row count that differs from
 `total_count` fails the whole read; no partial set is returned or reconciled.
 The count is checked whenever a page carried a token or reported a nonzero
 total. `ABORTED` between pages discards the rows and restarts the family's read
 from the first page, at most three attempts with a jittered backoff of 50-200
-ms. With rustbgpd's `[flowspec] validation = "rfc9117"`, unicast churn can abort
-a read even when no FlowSpec rule changed, so a broad flap can fail reads this
-way. One deadline covers every page, attempt and backoff of a family's read:
+ms. Only a family with more than 1000 rules is paged, and only a paged read
+can be aborted. rustbgpd v0.86.0 keeps one page version for its whole FlowSpec
+table, so each of these aborts a paged read: any local FlowSpec add or delete,
+including prefixd's own during an attack; a FlowSpec selection change from any
+peer; a peer coming up, being deleted or being rebound; and injection lease
+expiry. With rustbgpd's `[flowspec] validation = "rfc9117"`, unicast churn can
+also abort a read even when no FlowSpec rule changed. Repeated "inventory read
+failed" errors during attack churn or a session flap mean the three attempts
+ran out; the read fails closed and the next pass reads again. One deadline covers every page, attempt and backoff of a family's read:
 90 s for the reader and 3 s for the guarded inventory. rustbgpd v0.83.0 ignores
 `page_size` and returns the whole view with no token and `total_count` 0, which
 is read as complete. The VPN capability probe asks for one row and does not
 follow the token. A row's `pending` flag is live status that `page_version`
 does not fence; neither reader uses it.
+
+FlowSpec reads have no opt-in for a rustbgpd startup selection release:
+`ListFlowSpecRoutes` has no `accept_releasing`, so rustbgpd holds them while a
+deferred unicast selection publishes after a restart. On a full table, the
+reader, the guarded inventory (3 s per family) and the VPN capability probe
+(3 s) can wait out their deadlines and fail closed. This predates paging. A fix
+needs a FlowSpec opt-in in rustbgpd; until then prefixd fails closed and reads
+again on the next pass.
 
 New detector and manual mitigations are persisted as Active desired intent before
 announcement. Speaker errors retain that row for readable recovery and return a
