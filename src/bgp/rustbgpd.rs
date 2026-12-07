@@ -1187,6 +1187,12 @@ impl RustBgpdAnnouncer {
                         Err(status) => return Err(error(&status)),
                     };
                     acknowledge_local_intent(&response)?;
+                    // Only an unpaged whole view, as v0.83.0 returns, may
+                    // omit the version; a paged walk without it is unfenced.
+                    let paged = !token.is_empty() || !response.next_page_token.is_empty();
+                    if paged && response.page_version.is_none() {
+                        return Err(invalid("paged local intent read carried no page version"));
+                    }
                     if *version.get_or_insert(response.page_version) != response.page_version {
                         return Err(invalid("local intent changed during the read"));
                     }
@@ -1665,6 +1671,11 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
                             .await
                     })
                     .await?;
+                // A paged walk without a version is unfenced.
+                let paged = !page_token.is_empty() || !response.next_page_token.is_empty();
+                if paged && response.page_version.is_none() {
+                    return Err(invalid("paged local intent read carried no page version"));
+                }
                 if *version.get_or_insert(response.page_version) != response.page_version {
                     return Err(invalid("local intent changed during the read"));
                 }

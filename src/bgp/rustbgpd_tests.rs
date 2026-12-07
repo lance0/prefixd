@@ -982,6 +982,10 @@ struct UnicastFake {
     releasing: Arc<std::sync::atomic::AtomicBool>,
     /// Omit `selection_release`, as a daemon that predates it does.
     no_release_status: Arc<std::sync::atomic::AtomicBool>,
+    /// While releasing, hold every page read that does not opt in, as
+    /// rustbgpd's release fence does, and signal `held`.
+    holds_unopted: Arc<std::sync::atomic::AtomicBool>,
+    held: Arc<tokio::sync::Notify>,
 }
 
 /// The fake daemon's one live generation.
@@ -1011,6 +1015,8 @@ const ADD_UNSPECIFIED: usize = 12;
 const ADD_UNKNOWN_VALUE: usize = 13;
 /// Deletes answer OK with outcome UNSPECIFIED.
 const DELETE_UNSPECIFIED: usize = 14;
+/// Route pages carry no `page_version`.
+const NO_PAGE_VERSION: usize = 15;
 const FOREIGN_BASE: usize = 100;
 
 fn same_key(left: &pb::AddPathRequest, prefix: &str, length: u32) -> bool {
@@ -1193,6 +1199,13 @@ impl pb::rib_service_server::RibService for UnicastFake {
         assert!(request.page_size > 0);
         self.listed.lock().unwrap().push(request.clone());
         self.pages.fetch_add(1, SeqCst);
+        if self.holds_unopted.load(SeqCst)
+            && self.releasing.load(SeqCst)
+            && !request.accept_releasing
+        {
+            self.held.notify_one();
+            std::future::pending::<()>().await;
+        }
         let mode = self.mode.load(SeqCst);
         if mode == LIST_UNIMPLEMENTED {
             return Err(Status::unimplemented("older daemon"));
@@ -1262,7 +1275,7 @@ impl pb::rib_service_server::RibService for UnicastFake {
             routes,
             next_page_token,
             total_count: family.len() as u64,
-            page_version: Some(pb::RoutePageVersion {
+            page_version: (mode != NO_PAGE_VERSION).then_some(pb::RoutePageVersion {
                 epoch: 1,
                 generation: if mode == VERSION_CHANGES {
                     index as u64
@@ -1463,6 +1476,61 @@ async fn blackhole_read_without_release_state_is_unchanged() {
     fake.no_release_status.store(true, SeqCst);
     assert_eq!(speaker.list_blackholes().await.unwrap().routes, expected);
     assert_eq!(fake.pages.load(SeqCst), 5, "one route per page");
+    server.abort();
+}
+
+/// A daemon mid-release holds every page read that does not opt in. The
+/// opted-in read is served; without the opt-in it would wait out its deadline
+/// and fail, never return an empty inventory.
+#[tokio::test]
+async fn blackhole_read_is_served_while_a_release_holds_unopted_reads() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    let expected = seed_blackholes(&speaker).await;
+    fake.releasing.store(true, SeqCst);
+    fake.holds_unopted.store(true, SeqCst);
+    let held = fake.held.clone();
+    let mut reader = tokio::spawn(async move { speaker.list_blackholes().await });
+    tokio::select! {
+        result = &mut reader => {
+            assert_eq!(result.unwrap().unwrap().routes, expected);
+            assert_eq!(fake.pages.load(SeqCst), 7, "every page served");
+        }
+        () = held.notified() => {
+            // Only the deadline can end a held read; paused time reaches it.
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            let result = reader.await.unwrap();
+            let elapsed = started.elapsed();
+            tokio::time::resume();
+            assert!(result.is_err(), "a held read must fail: {result:?}");
+            panic!("a page without the opt-in was held; the read failed after {elapsed:?}: {result:?}");
+        }
+    }
+    server.abort();
+}
+
+/// A paged walk without page versions has no fence and fails; an unpaged
+/// empty view without one is complete.
+#[tokio::test]
+async fn blackhole_paged_read_without_page_versions_is_an_error() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    fake.mode.store(NO_PAGE_VERSION, SeqCst);
+    assert_eq!(
+        speaker.list_blackholes().await.unwrap(),
+        crate::bgp::BlackholeInventory::default()
+    );
+    seed_blackholes(&speaker).await;
+    let pages = fake.pages.load(SeqCst);
+    let error = speaker.list_blackholes().await.unwrap_err();
+    assert!(
+        error.to_string().contains("carried no page version"),
+        "{error}"
+    );
+    assert_eq!(
+        fake.pages.load(SeqCst),
+        pages + 1,
+        "fails on the first page"
+    );
     server.abort();
 }
 

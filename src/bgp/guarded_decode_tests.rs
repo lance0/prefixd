@@ -1175,6 +1175,28 @@ mod deadlines {
         }
     }
 
+    /// A paged walk without a page version has no fence, so it fails even
+    /// when every other check holds. An unpaged whole view may omit it.
+    #[tokio::test]
+    async fn readers_fail_a_paged_walk_without_page_versions() {
+        fn unversioned(hosts: &[u8], token: &str, total: u64) -> Scripted {
+            let mut reply = page(hosts, token, total);
+            if let Some(Ok(reply)) = &mut reply {
+                reply.page_version = None;
+            }
+            reply
+        }
+        for (guarded, result, sent) in
+            walk_both(|| vec![unversioned(&[1], "a", 2), unversioned(&[2], "", 2)]).await
+        {
+            assert!(
+                message(&result).contains("carried no page version"),
+                "guarded {guarded}: {result:?}"
+            );
+            assert_eq!(sent, walked(&[""]), "guarded {guarded}");
+        }
+    }
+
     #[tokio::test]
     async fn readers_fail_when_a_paged_walk_misses_its_total() {
         let scripts: [fn() -> Vec<Scripted>; 2] = [
