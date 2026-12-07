@@ -2701,6 +2701,28 @@ mod tap {
         }
     }
 
+    /// Runs `read` across a held page: once the page arrives, `change` runs and
+    /// the page is released. A read that returns before the held page is
+    /// requested fails the test instead of leaving the handshake waiting.
+    pub async fn across_hold<T: std::fmt::Debug>(
+        read: impl std::future::Future<Output = T>,
+        (arrived, release): (oneshot::Receiver<()>, oneshot::Sender<()>),
+        change: impl std::future::Future<Output = ()>,
+    ) -> T {
+        tokio::pin!(read);
+        let handshake = async {
+            arrived.await.unwrap();
+            change.await;
+            release.send(()).unwrap();
+        };
+        tokio::select! {
+            result = &mut read => {
+                panic!("held page never requested: the read returned first with {result:?}")
+            }
+            () = handshake => read.await,
+        }
+    }
+
     /// The same message with the controller's own credential.
     fn forward<T: Clone>(request: &Request<T>) -> Request<T> {
         let mut forwarded = Request::new(request.get_ref().clone());
@@ -2872,14 +2894,18 @@ async fn live_rustbgpd_flowspec_inventory_reads_every_page_and_restarts_an_abort
     // A rule added between pages: the daemon aborts the held second page, and
     // the walk restarts from the first page instead of returning a partial set.
     let extra = rule("192.0.2.80/32", 2002);
-    let (arrived, release) = tap.hold(3);
-    let (listed, ()) = tokio::join!(reader.list_active(), async {
-        if paging {
-            arrived.await.unwrap();
+    let hold = tap.hold(3);
+    let listed = if paging {
+        tap::across_hold(reader.list_active(), hold, async {
             writer.announce(&extra).await.unwrap();
-            release.send(()).unwrap();
-        }
-    });
+        })
+        .await
+    } else {
+        let (mut arrived, _release) = hold;
+        let listed = reader.list_active().await;
+        assert!(arrived.try_recv().is_err(), "no continuation page to hold");
+        listed
+    };
     let listed = listed.unwrap();
     let ipv4: Vec<_> = take().into_iter().filter(|page| page.family == 3).collect();
     if paging {
@@ -2965,12 +2991,10 @@ async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_abor
     // A route added between pages: the daemon aborts the held second page, and
     // the read fails instead of returning the first page or an empty inventory.
     let extra = route("198.51.100.200/32", "192.0.2.66");
-    let (arrived, release) = tap.hold(1);
-    let (read, ()) = tokio::join!(reader.list_blackholes(), async {
-        arrived.await.unwrap();
+    let read = tap::across_hold(reader.list_blackholes(), tap.hold(1), async {
         writer.announce_blackhole(&extra).await.unwrap();
-        release.send(()).unwrap();
-    });
+    })
+    .await;
     assert!(read.is_err(), "{read:?}");
     let pages = take();
     assert_eq!(
