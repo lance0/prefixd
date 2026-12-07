@@ -1928,7 +1928,7 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
 
     let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
     assert!(
-        matches!(version.as_str(), "0.83.0"),
+        matches!(version.as_str(), "0.83.0" | "0.86.0"),
         "unqualified release {version}"
     );
     let fixture = fixture::Speaker::start().await;
@@ -2118,7 +2118,7 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
     }
 
     let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
-    assert!(matches!(version.as_str(), "0.83.0"));
+    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"));
     let fixture = fixture::Speaker::start().await;
     for (family, prefix, global_family) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.232/32", 3),
@@ -2309,7 +2309,7 @@ async fn live_marking_release_matrix_preserves_dscp_in_both_vpn_families() {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(matches!(version.as_str(), "0.83.0"));
+    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"));
     for (family, prefix) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.231/32"),
         (VpnFlowSpecFamily::Ipv6, "2001:db8::231/128"),
@@ -2423,7 +2423,7 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
     let fixture = fixture::Speaker::start().await;
     let speaker = Arc::new(fixture.connect().await);
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(matches!(version.as_str(), "0.83.0"), "{version}");
+    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"), "{version}");
     let repo = Arc::new(MockRepository::new());
     let mut settings: Settings = fixture_settings(&fixture, "vpn-prefix");
     settings.guardrails.allow_detector_prefix = true;
@@ -2592,5 +2592,399 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
         "withdrawal uses the saved VPN scope snapshot"
     );
     assert!(!repo.get_mitigation(id).await.unwrap().unwrap().is_active());
+    fixture.container.rm().await.unwrap();
+}
+
+/// A controller-side tap for paged reads. It forwards `GetHealth`,
+/// `ListFlowSpecRoutes` and `ListReceivedRoutes` to the real daemon unchanged,
+/// records every page, and can hold one family's first continuation page until
+/// the test has changed the daemon's table.
+mod tap {
+    use prefixd::bgp::{RustBgpdAnnouncer, rustbgpd_pb as pb};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::oneshot;
+    use tonic::{Code, Request, Response, Status, transport::Channel};
+
+    /// One `ListFlowSpecRoutes` page: the request's family, size and token,
+    /// then the reply's next token, total and row count, or its error code.
+    #[derive(Debug)]
+    pub struct FlowSpecPage {
+        pub family: i32,
+        pub page_size: u32,
+        pub token: String,
+        pub reply: Result<(String, u64, usize), Code>,
+    }
+
+    /// One `ListReceivedRoutes` page and whether its reply reported the
+    /// daemon's selection release state, or its error code.
+    #[derive(Debug)]
+    pub struct RoutePage {
+        pub family: i32,
+        pub token: String,
+        pub accept_releasing: bool,
+        pub live_paging: bool,
+        pub reply: Result<bool, Code>,
+    }
+
+    struct Hold {
+        family: i32,
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    #[derive(Clone)]
+    pub struct Tap {
+        upstream: Channel,
+        pub flowspec: Arc<Mutex<Vec<FlowSpecPage>>>,
+        pub routes: Arc<Mutex<Vec<RoutePage>>>,
+        hold: Arc<Mutex<Option<Hold>>>,
+    }
+
+    /// Starts a tap in front of `fixture` and a controller connected through it.
+    pub async fn start(fixture: &super::fixture::Speaker) -> (Tap, RustBgpdAnnouncer) {
+        let upstream = tonic::transport::Endpoint::from_shared(fixture.endpoint.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let tap = Tap {
+            upstream,
+            flowspec: Default::default(),
+            routes: Default::default(),
+            hold: Default::default(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming = futures_util::stream::unfold(listener, |listener| async {
+            Some((listener.accept().await.map(|(stream, _)| stream), listener))
+        });
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(pb::control_service_server::ControlServiceServer::new(
+                    tap.clone(),
+                ))
+                .add_service(pb::rib_service_server::RibServiceServer::new(tap.clone()))
+                .serve_with_incoming(incoming),
+        );
+        let config = prefixd::config::RustBgpdConfig {
+            endpoint: format!("http://{address}"),
+            ..fixture.config.clone()
+        };
+        (tap, RustBgpdAnnouncer::connect(&config).await.unwrap())
+    }
+
+    impl Tap {
+        /// Holds `family`'s next continuation page. The first channel fires
+        /// when that page arrives; the page goes upstream once the test fires
+        /// the second.
+        pub fn hold(&self, family: i32) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+            let (reached, arrived) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            *self.hold.lock().unwrap() = Some(Hold {
+                family,
+                reached,
+                release: released,
+            });
+            (arrived, release)
+        }
+
+        async fn gate(&self, family: i32, token: &str) {
+            let hold = {
+                let mut hold = self.hold.lock().unwrap();
+                if token.is_empty() || hold.as_ref().is_none_or(|hold| hold.family != family) {
+                    return;
+                }
+                hold.take().unwrap()
+            };
+            hold.reached.send(()).unwrap();
+            hold.release.await.unwrap();
+        }
+    }
+
+    /// The same message with the controller's own credential.
+    fn forward<T: Clone>(request: &Request<T>) -> Request<T> {
+        let mut forwarded = Request::new(request.get_ref().clone());
+        if let Some(value) = request.metadata().get("authorization") {
+            forwarded
+                .metadata_mut()
+                .insert("authorization", value.clone());
+        }
+        forwarded
+    }
+
+    #[tonic::async_trait]
+    impl pb::control_service_server::ControlService for Tap {
+        async fn get_health(
+            &self,
+            request: Request<pb::HealthRequest>,
+        ) -> Result<Response<pb::HealthResponse>, Status> {
+            pb::control_service_client::ControlServiceClient::new(self.upstream.clone())
+                .get_health(forward(&request))
+                .await
+        }
+    }
+
+    #[tonic::async_trait]
+    impl pb::rib_service_server::RibService for Tap {
+        async fn list_flow_spec_routes(
+            &self,
+            request: Request<pb::ListFlowSpecRequest>,
+        ) -> Result<Response<pb::ListFlowSpecResponse>, Status> {
+            let page = request.get_ref().clone();
+            self.gate(page.afi_safi, &page.page_token).await;
+            let reply = pb::rib_service_client::RibServiceClient::new(self.upstream.clone())
+                .list_flow_spec_routes(forward(&request))
+                .await;
+            self.flowspec.lock().unwrap().push(FlowSpecPage {
+                family: page.afi_safi,
+                page_size: page.page_size,
+                token: page.page_token,
+                reply: reply
+                    .as_ref()
+                    .map(|reply| {
+                        let reply = reply.get_ref();
+                        (
+                            reply.next_page_token.clone(),
+                            reply.total_count,
+                            reply.received_routes.len(),
+                        )
+                    })
+                    .map_err(Status::code),
+            });
+            reply
+        }
+
+        async fn list_received_routes(
+            &self,
+            request: Request<pb::ListRoutesRequest>,
+        ) -> Result<Response<pb::ListRoutesResponse>, Status> {
+            let page = request.get_ref().clone();
+            self.gate(page.afi_safi, &page.page_token).await;
+            let reply = pb::rib_service_client::RibServiceClient::new(self.upstream.clone())
+                .list_received_routes(forward(&request))
+                .await;
+            self.routes.lock().unwrap().push(RoutePage {
+                family: page.afi_safi,
+                token: page.page_token,
+                accept_releasing: page.accept_releasing,
+                live_paging: page.live_paging,
+                reply: reply
+                    .as_ref()
+                    .map(|reply| reply.get_ref().selection_release.is_some())
+                    .map_err(Status::code),
+            });
+            reply
+        }
+    }
+}
+
+/// Whether the pinned test release pages `ListFlowSpecRoutes` and reports
+/// selection release state. v0.83.0, the minimum, does neither.
+fn paging_release() -> bool {
+    std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into()) != "0.83.0"
+}
+
+#[tokio::test]
+#[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
+async fn live_rustbgpd_flowspec_inventory_reads_every_page_and_restarts_an_aborted_walk() {
+    use futures_util::StreamExt as _;
+    use std::collections::BTreeSet;
+    let paging = paging_release();
+    let fixture = fixture::Speaker::start().await;
+    let writer = fixture.connect().await;
+    let (tap, reader) = tap::start(&fixture).await;
+    let rule = |prefix: &str, port: u16| {
+        FlowSpecRule::new(
+            FlowSpecNlri {
+                dst_prefix: prefix.into(),
+                protocol: Some(6),
+                dst_ports: vec![port],
+                ..Default::default()
+            },
+            FlowSpecAction::discard(),
+        )
+    };
+    // 2,001 IPv4 rules need three pages of 1,000; one IPv6 rule needs one.
+    let mut rules: Vec<_> = (1..=2001).map(|port| rule("192.0.2.80/32", port)).collect();
+    rules.push(rule("2001:db8::80/128", 443));
+    let concurrent = &writer;
+    futures_util::stream::iter(&rules)
+        .for_each_concurrent(32, |rule| async move {
+            concurrent.announce(rule).await.unwrap()
+        })
+        .await;
+    let hashes = |rules: &[FlowSpecRule]| {
+        rules
+            .iter()
+            .map(FlowSpecRule::nlri_hash)
+            .collect::<BTreeSet<_>>()
+    };
+    let take = || std::mem::take(&mut *tap.flowspec.lock().unwrap());
+
+    let listed = reader.list_active().await.unwrap();
+    assert_eq!(listed.len(), rules.len());
+    assert_eq!(hashes(&listed), hashes(&rules));
+    let pages = take();
+    assert!(pages.iter().all(|page| page.page_size == 1000), "{pages:?}");
+    let ipv4: Vec<_> = pages.iter().filter(|page| page.family == 3).collect();
+    let ipv6: Vec<_> = pages.iter().filter(|page| page.family == 4).collect();
+    assert_eq!(ipv4.len() + ipv6.len(), pages.len(), "{pages:?}");
+    if paging {
+        // Each request carries the previous reply's token, to the last page.
+        let replies: Vec<_> = ipv4
+            .iter()
+            .map(|page| page.reply.clone().unwrap())
+            .collect();
+        let tokens: Vec<_> = ipv4.iter().map(|page| page.token.as_str()).collect();
+        let (first, second) = (replies[0].0.as_str(), replies[1].0.as_str());
+        assert!(!first.is_empty() && !second.is_empty() && first != second);
+        assert_eq!(tokens, ["", first, second]);
+        assert_eq!(
+            replies
+                .iter()
+                .map(|reply| (reply.1, reply.2))
+                .collect::<Vec<_>>(),
+            [(2001, 1000), (2001, 1000), (2001, 1)]
+        );
+        assert!(replies[2].0.is_empty());
+        assert_eq!(
+            ipv6.iter()
+                .map(|page| page.reply.clone())
+                .collect::<Vec<_>>(),
+            [Ok((String::new(), 1, 1))]
+        );
+    } else {
+        // v0.83.0 ignores page_size: one whole view, no token and total 0.
+        assert_eq!(
+            ipv4.iter()
+                .map(|page| (page.token.as_str(), page.reply.clone()))
+                .collect::<Vec<_>>(),
+            [("", Ok((String::new(), 0, 2001)))]
+        );
+        assert_eq!(
+            ipv6.iter()
+                .map(|page| (page.token.as_str(), page.reply.clone()))
+                .collect::<Vec<_>>(),
+            [("", Ok((String::new(), 0, 1)))]
+        );
+    }
+
+    // A rule added between pages: the daemon aborts the held second page, and
+    // the walk restarts from the first page instead of returning a partial set.
+    let extra = rule("192.0.2.80/32", 2002);
+    let (arrived, release) = tap.hold(3);
+    let (listed, ()) = tokio::join!(reader.list_active(), async {
+        if paging {
+            arrived.await.unwrap();
+            writer.announce(&extra).await.unwrap();
+            release.send(()).unwrap();
+        }
+    });
+    let listed = listed.unwrap();
+    let ipv4: Vec<_> = take().into_iter().filter(|page| page.family == 3).collect();
+    if paging {
+        rules.push(extra);
+        assert_eq!(hashes(&listed), hashes(&rules));
+        assert_eq!(ipv4[1].reply, Err(tonic::Code::Aborted), "{ipv4:?}");
+        assert_eq!(
+            ipv4.iter()
+                .map(|page| page.token.is_empty())
+                .collect::<Vec<_>>(),
+            [true, false, true, false, false],
+            "{ipv4:?}"
+        );
+        assert_eq!(ipv4.last().unwrap().reply.as_ref().unwrap().1, 2002);
+    } else {
+        // No continuation page exists to hold.
+        assert_eq!(hashes(&listed), hashes(&rules));
+        assert_eq!(ipv4.len(), 1, "{ipv4:?}");
+    }
+    fixture.container.rm().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
+async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_aborted_walk() {
+    use futures_util::StreamExt as _;
+    use prefixd::bgp::BlackholeRoute;
+    let reports_release = paging_release();
+    let fixture = fixture::Speaker::start().await;
+    let writer = fixture.connect().await;
+    let writer = writer.blackhole().unwrap();
+    let (tap, reader) = tap::start(&fixture).await;
+    let reader = reader.blackhole().unwrap();
+    let route = |prefix: &str, next_hop: &str| {
+        BlackholeRoute::new(
+            prefix.parse().unwrap(),
+            next_hop.parse().unwrap(),
+            vec![(64512 << 16) | 1],
+            vec![[64512, 666, 1]],
+        )
+        .unwrap()
+    };
+    // 150 IPv4 routes need two pages of 100; one IPv6 route needs one.
+    let mut routes: Vec<_> = (1..=150)
+        .map(|host| route(&format!("198.51.100.{host}/32"), "192.0.2.66"))
+        .collect();
+    routes.push(route("2001:db8::240/128", "2001:db8::66"));
+    futures_util::stream::iter(&routes)
+        .for_each_concurrent(32, |route| async move {
+            writer.announce_blackhole(route).await.unwrap();
+        })
+        .await;
+    let complete = |listed: prefixd::bgp::BlackholeInventory, routes: &[BlackholeRoute]| {
+        assert!(listed.unrecognized.is_empty() && listed.expired.is_empty());
+        assert_eq!(listed.routes.len(), routes.len());
+        assert!(routes.iter().all(|route| listed.routes.contains(route)));
+    };
+    let take = || std::mem::take(&mut *tap.routes.lock().unwrap());
+
+    complete(reader.list_blackholes().await.unwrap(), &routes);
+    let pages = take();
+    // Every page opts in to a startup selection release and keeps the
+    // version fence. v0.83.0 ignores the opt-in and reports no release state;
+    // later releases report it on every page, and the read ignores it.
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| (
+                page.family,
+                page.token.is_empty(),
+                page.accept_releasing,
+                page.live_paging,
+                page.reply,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (1, true, true, false, Ok(reports_release)),
+            (1, false, true, false, Ok(reports_release)),
+            (2, true, true, false, Ok(reports_release)),
+        ]
+    );
+
+    // A route added between pages: the daemon aborts the held second page, and
+    // the read fails instead of returning the first page or an empty inventory.
+    let extra = route("198.51.100.200/32", "192.0.2.66");
+    let (arrived, release) = tap.hold(1);
+    let (read, ()) = tokio::join!(reader.list_blackholes(), async {
+        arrived.await.unwrap();
+        writer.announce_blackhole(&extra).await.unwrap();
+        release.send(()).unwrap();
+    });
+    assert!(read.is_err(), "{read:?}");
+    let pages = take();
+    assert_eq!(
+        pages
+            .iter()
+            .map(|page| (page.family, page.token.is_empty(), page.reply))
+            .collect::<Vec<_>>(),
+        [
+            (1, true, Ok(reports_release)),
+            (1, false, Err(tonic::Code::Aborted)),
+        ]
+    );
+    // The next pass reads the whole table again.
+    routes.push(extra);
+    complete(reader.list_blackholes().await.unwrap(), &routes);
     fixture.container.rm().await.unwrap();
 }
