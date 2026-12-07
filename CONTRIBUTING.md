@@ -12,7 +12,7 @@ Thanks for your interest in contributing!
 - protobuf compiler (`protoc`)
 - `curl`, `jq` and Python 3.11+ for verification and integration helpers
 - [just](https://just.systems/), `cargo-audit` and `cargo-deny`
-- Bun 1.4.3 and native Node.js 26.12.0 for the dashboard
+- Bun 1.4.5 and native Node.js 26.12.0 for the dashboard
 - [uv](https://docs.astral.sh/uv/) for `just python`, which runs the pinned ruff
 - ShellCheck for `just shell`
 
@@ -418,7 +418,7 @@ By contributing, you agree that your contributions will be licensed under the MI
 
 ### Dashboard checks
 
-Use Bun 1.4.3 and Node.js 26.12.0 with the committed `frontend/bun.lock`.
+Use Bun 1.4.5 and Node.js 26.12.0 with the committed `frontend/bun.lock`.
 Run tests with native Node.js 26.12.0; production containers build and run with Bun:
 
 ```bash
@@ -439,3 +439,8 @@ controller with `frontend/__tests__/support/fake-controller.tsx` behind the real
 fetch path instead of mocking modules. CI also runs the real authenticated
 withdrawal smoke described above. Production builds enforce TypeScript checks;
 `bun run typecheck` runs them independently.
+
+`bun run typecheck:fast` runs `next typegen` and Bun's built-in `bun check`,
+which needs Bun 1.4.5 or newer. It reports the same diagnostics as `tsc` and
+finishes faster, so use it for quick local feedback. It is optional. CI and the
+gate run `bun run typecheck` with `tsc`, so run that before you push.
