@@ -1,21 +1,22 @@
 //! Generated rustbgpd client stubs (ADR 023).
 //!
-//! TEMPORARY PIN TO A RUSTBGPD MAIN COMMIT. Replace it with the release assets
-//! before merge. `proto/rustbgpd.proto` (package `rustbgpd.v1`) is
-//! `proto/rustbgpd.proto` at rustbgpd main commit
-//! `b3a858d4914ae24910778673183cbbea13abe301`, not a release asset. It adds
-//! `ListFlowSpecRoutes` paging and renames the guarded request field 4 to
-//! `admission_revision`. `proto/rustbgpd.proto.sha256` was generated locally
-//! from that file, so `just proto` checks only that the copy has not drifted.
-//! When the next rustbgpd release ships, download its `rustbgpd.proto` and
-//! checksum assets, run `sha256sum --check --strict` on them, copy both here
-//! and restore the release wording of this comment.
+//! `proto/rustbgpd.proto` (package `rustbgpd.v1`) is the unmodified
+//! `rustbgpd.proto` asset of the rustbgpd v0.86.0 release,
+//! <https://github.com/lance0/rustbgpd/releases/download/v0.86.0/rustbgpd.proto>,
+//! sha256 `b2b5c746c64b4a1957702c890b4663b3102874c348c63fa38b501f5fa0dacbff`.
+//! `proto/rustbgpd.proto.sha256` is that release's checksum asset, and
+//! `just proto` checks the file against it offline. To move the pin, download
+//! both assets of the new release, run `sha256sum --check --strict` on them, copy
+//! both here and update this comment.
 //!
-//! v0.83.0 remains the minimum daemon, and `RustBgpdAnnouncer::connect`
-//! refuses anything older; it ignores `page_size`, so paged reads still work
-//! against it. Peer identity fields are decoded; new optional read-back and
-//! replay RPCs remain unused until a change adopts them. The stubs are compiled only when the
-//! `bgp-rustbgpd` feature is on, so the GoBGP and rustbgpd backends can coexist.
+//! The generated stubs follow the pinned release. v0.83.0 remains the minimum
+//! daemon, and `RustBgpdAnnouncer::connect` refuses anything older; it ignores
+//! `page_size`, so paged FlowSpec reads still work against it. prefixd never
+//! sets `ListRoutesRequest.live_paging`: its route walks rely on the version
+//! fence. Peer identity fields are decoded; new optional read-back and replay
+//! RPCs remain unused until a change adopts them. The stubs are compiled only
+//! when the `bgp-rustbgpd` feature is on, so the GoBGP and rustbgpd backends
+//! can coexist.
 #[cfg(feature = "bgp-rustbgpd")]
 pub mod rustbgpd_pb {
     #![allow(

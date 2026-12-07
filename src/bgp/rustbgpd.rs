@@ -1657,6 +1657,9 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
                                 // selection release, so a page read during one
                                 // is complete; `selection_release` is ignored.
                                 accept_releasing: true,
+                                // `live_paging` stays false: a live walk can
+                                // miss a row added behind its cursor, so every
+                                // page keeps the version fence.
                                 ..Default::default()
                             }))
                             .await
