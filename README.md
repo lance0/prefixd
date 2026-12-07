@@ -219,8 +219,9 @@ owns the BGP sessions. The two meet at a narrow, tested boundary:
   config) re-adds missing rules.
 - **Qualified versions:** prefixd needs rustbgpd v0.83.0 or later, including
   for VPN FlowSpec, and Compose pins v0.83.0. prefixd refuses to start against
-  an older daemon. CI runs the lifecycle, TTL and restart suite against the
-  immutable v0.83.0 pin and checks that startup refuses v0.82.0.
+  an older daemon. CI runs the lifecycle, TTL and restart suite against
+  immutable pins of v0.83.0, the minimum, and v0.86.0, the newest qualified
+  release, and checks that startup refuses v0.82.0.
 
 This qualifies the controller-to-speaker boundary on Linux amd64. It says
 nothing about router enforcement.

@@ -116,15 +116,18 @@ and durable write-only recovery.
 
 ## Amendment: paged FlowSpec inventory reads
 
-**Status:** Proposed 2026-12-05. It changes how the `list_active` row above and
-the guarded inventory read retained local intent. The rest of the decision
-stands, and v0.83.0 stays the minimum daemon.
+**Status:** Accepted 2026-12-07 (proposed 2026-12-05). It changes how the
+`list_active` row above and the guarded inventory read retained local intent.
+The rest of the decision stands, and v0.83.0 stays the minimum daemon.
+rustbgpd v0.86.0 is the first release that pages `ListFlowSpecRoutes`; the
+proto pin follows its release assets, and CI qualifies both v0.83.0 and
+v0.86.0.
 
 ### Context
 
 `ListFlowSpecRoutes` returns a family's whole local-intent view in one
-response. A large rule set approaches the client's gRPC message limit. The
-rustbgpd release after v0.83.0 adds opt-in paging: `page_size` and
+response. A large rule set approaches the client's gRPC message limit.
+rustbgpd v0.86.0 adds opt-in paging: `page_size` and
 `page_token` on the request, `next_page_token`, `total_count` and
 `page_version` on the response. Pages clamp at 1000 rows. A request without
 `page_size` returns the whole view, and a daemon that predates paging ignores
@@ -188,12 +191,14 @@ not publish, so an opted-in read of them is complete. `selection_release` is
 information only: a releasing family never makes the read incomplete, skipped,
 failed or retried. `ABORTED` still fails the blackhole walk without a retry, as
 before, because the opt-in changes only the hold and the next pass reads again.
+The reader never sets v0.86.0's `live_paging`: a live walk can miss a row added
+behind its cursor, so every page stays under the version fence.
 
 ### Consequences
 
 A rule set larger than one response can be read. Under `rfc9117` churn an
 inventory read fails more often than before; that is an observation error, and
 the next pass reads again. A large table on a slow daemon can exceed the
-guarded reader's 3 s bound, which fails closed. Qualification of paging against
-a real daemon waits for the rustbgpd release that ships it; until then the
-proto pin follows its main branch and must be replaced by the release assets.
+guarded reader's 3 s bound, which fails closed. The rustbgpd v0.86.0 fixture
+lane reads a three-page inventory and restarts a walk the daemon aborts between
+pages; the v0.83.0 lane reads the same inventory as one unpaged reply.

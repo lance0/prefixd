@@ -283,14 +283,12 @@ namespace owner. Selecting a different profile on existing state requires the
 Initial network connections and TLS handshakes have a ten-second budget;
 complete RPC attempts are bounded separately.
 
-`proto/rustbgpd.proto` is temporarily a copy of the schema at rustbgpd main
-commit `b3a858d4914ae24910778673183cbbea13abe301`, which adds
-`ListFlowSpecRoutes` paging. It is not a release asset: `just proto` checks it
-against a locally generated sha256 until the next rustbgpd release's
-`rustbgpd.proto` and checksum assets replace it. The controller message fields
-prefixd uses were checked against it. This is a protocol baseline, not proof
-that an arbitrary binary has passed the deployment or router tests. v0.83.0
-remains the minimum daemon. Local blackhole
+`proto/rustbgpd.proto` is the unmodified `rustbgpd.proto` asset of the
+rustbgpd `v0.86.0` release, the first that pages `ListFlowSpecRoutes`, checked
+offline against the release's sha256 by `just proto`. The controller message
+fields prefixd uses were checked against it. This is a protocol baseline, not
+proof that an arbitrary binary reporting that version has passed the deployment
+or router tests. v0.83.0 remains the minimum daemon. Local blackhole
 read-back takes a route's MED only from `med_attr`, which v0.83.0 keeps after
 removing the bare `med` scalar; any MED, including an explicit 0, marks the
 row as not prefixd's. Upgrade rustbgpd to v0.83.0 before upgrading prefixd. At
@@ -342,7 +340,7 @@ rule as its own only when owner, key, community and revision match a durable
 row. Any other destination-less local rule, guarded by another owner or
 unowned, is an occupied key that affects every victim of its family, or of both
 families when it has no prefix component. The speaker contract is unchanged;
-the released fixtures cover it on v0.83.0.
+the released fixtures cover it on v0.83.0 and v0.86.0.
 
 [Manual scrubber diversion](../how-to/scrubber-diversion.md) is disabled by
 default. It requires configured per-POP profiles, qualified forwarding and export
@@ -369,8 +367,9 @@ safely. This does not change route injection or withdrawal. See the
 The scoped controller promotion is released: v0.83.0 is the minimum controller
 contract version, the default local fixture version and the Compose pin, for
 global and VPN paths alike. CI runs the lifecycle, TTL and restart suite against
-the released image reference in
-[releases.json](../../tests/fixtures/rustbgpd/releases.json), and checks that
+the released image references in
+[releases.json](../../tests/fixtures/rustbgpd/releases.json): v0.83.0, the
+minimum, and v0.86.0, the newest qualified release. It also checks that
 startup refuses the released v0.82.0 image. Image OCI source
 revisions match the dereferenced release-tag commits. This qualifies the local
 controller boundary on Linux amd64, independently of router interoperability.
@@ -379,7 +378,8 @@ Run the same isolated suite locally with Docker available:
 
 ```bash
 PREFIXD_RUSTBGPD_TEST_VERSION=0.83.0 scripts/test-rustbgpd.sh
-# includes the v0.82.0 refusal
+PREFIXD_RUSTBGPD_TEST_VERSION=0.86.0 scripts/test-rustbgpd.sh
+# each includes the v0.82.0 refusal
 ```
 
 Fixtures bind ephemeral loopback ports, create an owner-only bearer token, and
