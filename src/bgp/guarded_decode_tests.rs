@@ -1253,8 +1253,15 @@ mod deadlines {
             .lock()
             .unwrap()
             .insert(3, vec![page(&[1], "a", 2), None].into());
-        let reader = tokio::spawn(async move { read(&speaker, true).await });
-        service.stalled.notified().await;
+        let mut reader = tokio::spawn(async move { read(&speaker, true).await });
+        // `stalled` uses notify_one, so a stall reached first leaves a permit.
+        tokio::select! {
+            biased;
+            () = service.stalled.notified() => {}
+            result = &mut reader => {
+                panic!("stalled page never requested: the read returned first with {result:?}")
+            }
+        }
         tokio::time::pause();
         let started = tokio::time::Instant::now();
         let result = reader.await.unwrap();
