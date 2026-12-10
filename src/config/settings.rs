@@ -142,10 +142,11 @@ impl TlsConfig {
     }
 }
 
-/// Key exchange groups the HTTPS listener accepts, most preferred first: the
-/// X25519MLKEM768 post-quantum hybrid, then classical groups. A TLS 1.3 server
-/// in rustls picks the first group in the client's list that appears here, so
-/// clients that prefer X25519MLKEM768 get it and others still connect.
+/// Key exchange groups the HTTPS listener accepts: the X25519MLKEM768
+/// post-quantum hybrid, then classical groups. A TLS 1.3 server in rustls picks
+/// the first group in the client's list that appears here, so the client's
+/// order decides: clients that prefer X25519MLKEM768 get it, and other TLS 1.3
+/// clients use a classical group.
 const HTTPS_KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[
     rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
     rustls::crypto::aws_lc_rs::kx_group::X25519,

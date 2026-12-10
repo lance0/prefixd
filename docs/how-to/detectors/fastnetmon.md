@@ -149,7 +149,7 @@ rustbgpd `v0.80.1`; it does not qualify a shared-target deployment:
   at prefixd's native HTTPS listener, curl needs TLS 1.3, which OpenSSL 1.1.1
   and later provide; the listener refuses TLS 1.2. curl linked against
   OpenSSL 3.5 or later also offers the X25519MLKEM768 post-quantum key exchange
-  and gets it. Older TLS 1.3 builds fall back to classical X25519. `curl -V`
+  and gets it. Older TLS 1.3 builds use a classical group. `curl -V`
   shows the TLS library. A proxy in front of prefixd applies its own TLS policy
 - Network connectivity from FastNetMon to prefixd API
 

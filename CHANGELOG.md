@@ -85,9 +85,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RUSTSEC-2026-0649 (RawValue validation).
 - **Native HTTPS listener TLS policy.** The listener and mTLS now set their own
   policy instead of inheriting rustls defaults: TLS 1.3 only, with key exchange
-  groups X25519MLKEM768, X25519, secp256r1 and secp384r1, most preferred first.
-  Clients that prefer X25519MLKEM768, such as OpenSSL 3.5 and later, get the
-  post-quantum hybrid; other TLS 1.3 clients use a classical group. Each
+  groups X25519MLKEM768, X25519, secp256r1 and secp384r1. The listener offers
+  the X25519MLKEM768 post-quantum hybrid and negotiates it with any client that
+  prefers it, such as OpenSSL 3.5 and later; other TLS 1.3 clients use a
+  classical group, because the client's group order decides. Each
   handshake's protocol version and group are logged at `debug` level. The
   deployment guide's nginx example now uses the same policy. See
   [native TLS policy](docs/reference/configuration.md#native-tls-policy).
@@ -141,8 +142,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The native HTTPS listener uses axum-server 0.9.2.** Graceful shutdown now
   closes connections that have not finished their TLS handshake, instead of
   waiting up to 10 seconds for the handshake timeout. Request handling and
-  timeouts are otherwise unchanged. axum-server 0.9 enables TLS 1.2 in its own
-  defaults, but prefixd sets the listener's policy itself and still refuses it.
+  timeouts are otherwise unchanged. prefixd sets the listener's TLS policy
+  itself, so axum-server's TLS defaults do not apply and operators have nothing
+  to do.
 
 ### Fixed
 

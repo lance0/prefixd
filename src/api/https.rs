@@ -296,10 +296,17 @@ mod tests {
     async fn the_mtls_listener_still_requires_a_client_certificate() {
         let (_capture, _guard) = capture_logs();
         let listener = listen(true).await;
-        assert!(
-            connect(&listener, false, &[&TLS13], aws_lc_rs::DEFAULT_KX_GROUPS)
-                .await
-                .is_err()
+        let error = connect(&listener, false, &[&TLS13], aws_lc_rs::DEFAULT_KX_GROUPS)
+            .await
+            .unwrap_err();
+        let error = error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<rustls::Error>());
+        assert_eq!(
+            error,
+            Some(&rustls::Error::AlertReceived(
+                AlertDescription::CertificateRequired
+            ))
         );
     }
 

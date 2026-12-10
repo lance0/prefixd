@@ -95,8 +95,9 @@ or copy the tables without it, an old sign-in could work again.
 
 ## TLS 1.3 on the native HTTPS listener
 
-The native HTTPS listener (`http.tls`) now accepts only TLS 1.3 and prefers the
-X25519MLKEM768 post-quantum key exchange; see
+The native HTTPS listener (`http.tls`) now accepts only TLS 1.3. It offers the
+X25519MLKEM768 post-quantum key exchange and negotiates it with any client that
+prefers it; other TLS 1.3 clients use a classical group. See
 [native TLS policy](../reference/configuration.md#native-tls-policy). Before
 upgrading, find every client that connects to it directly: detector scripts
 such as the FastNetMon notify script, `prefixdctl`, monitoring probes and

@@ -162,8 +162,8 @@ prefixd sets the native listener's TLS policy itself. It has no settings, and
 library defaults do not change it:
 
 - **TLS 1.3 only.** The handshake refuses TLS 1.2 and earlier clients.
-- **Key exchange groups**, most preferred first: X25519MLKEM768 (hybrid
-  post-quantum), X25519, secp256r1 and secp384r1. The listener uses the first
+- **Key exchange groups:** X25519MLKEM768 (hybrid post-quantum), X25519,
+  secp256r1 and secp384r1. The listener uses the first
   group in the client's own preference list that it supports. Clients that put
   X25519MLKEM768 first, such as OpenSSL 3.5 and later, negotiate it; other
   TLS 1.3 clients fall back to a classical group. There is no post-quantum-only
@@ -173,7 +173,9 @@ library defaults do not change it:
 
 Each handshake is logged at `debug` level under the target `prefixd::api::https`:
 `TLS handshake complete` with `peer`, `tls_version` and `tls_kx_group`, or
-`TLS handshake failed` with `peer` and `error`. To see them without other debug
+`TLS handshake failed` with `peer` and `error`. A post-quantum handshake logs
+`tls_version=TLSv1_3` and `tls_kx_group=X25519MLKEM768`; a classical one logs
+`tls_kx_group=X25519`, `secp256r1` or `secp384r1`. To see them without other debug
 output, set `RUST_LOG=info,prefixd::api::https=debug`. A reverse proxy that
 terminates TLS in front of prefixd applies its own policy; see
 [HTTPS via nginx](../how-to/deployment.md#https-via-nginx-recommended-for-production).
