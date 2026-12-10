@@ -129,7 +129,9 @@ Use the host and port from the endpoint. The output must include
 `Server Temp Key: ECDH, secp384r1` and `New, TLSv1.3`. A TLS 1.2-only endpoint
 fails with `alert protocol version`, and one without P-384 with `alert
 handshake failure`. Unix socket and loopback `http://` endpoints are
-unaffected. See
+unaffected. Also check that `ca_cert_path` and the client certificate file each
+hold at least one valid PEM certificate; a file without one now fails
+`prefixd --check` and startup with `invalid rustbgpd TLS configuration`. See
 [outbound connections](../reference/configuration.md#outbound-connections).
 
 ## Interrupted detector bans

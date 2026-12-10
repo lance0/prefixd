@@ -217,8 +217,9 @@ they connect to:
   only X25519 and P-256, fails the handshake, and the controller does not
   start. The reason: this connection carries every route change, and both ends
   are software the operator deploys, so nothing needs the older protocol or the
-  weaker groups. CA, client certificate and hostname checks are unchanged; see
-  [remote mTLS](speaker-backends.md#remote-mtls).
+  weaker groups. The client still verifies the server against the system CAs
+  and `ca_cert_path`, checks the hostname and presents the client certificate;
+  see [remote mTLS](speaker-backends.md#remote-mtls).
 - **OIDC issuers, alert destinations and scrubber readiness: TLS 1.3 or 1.2.**
   These clients use the rustls defaults with aws-lc-rs. They offer TLS 1.3
   first, with X25519MLKEM768 as the first group, then X25519, P-256 and P-384.
@@ -1905,7 +1906,8 @@ startup also runs at that point:
   rustbgpd transport rules (plaintext only to a literal loopback address, a set
   `bearer_token_env`, no TLS options on a Unix socket, a client certificate only
   with its key, readable TLS files). With `https://`, it also needs at least one
-  system CA certificate, even if `ca_cert_path` is set.
+  system CA certificate, even if `ca_cert_path` is set, and `ca_cert_path` and
+  the client certificate file must each hold at least one valid certificate.
 - Scrubber readiness credentials (`readiness_token_env`) and the readiness CA
   file. With scrubbers enabled, it also builds the readiness HTTP client. If no
   system CA certificate loads, that fails unless `readiness_ca_cert` is valid.

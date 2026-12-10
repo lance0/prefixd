@@ -147,17 +147,17 @@ impl RustBgpdAnnouncer {
     async fn connect_with_token(config: &RustBgpdConfig, token: &str) -> anyhow::Result<Self> {
         let (transport, token) = prepare(config, token)?;
         let channel = match transport {
+            // The connector bounds each connection itself; see `CONNECT_BUDGET`.
             #[cfg(unix)]
             Transport::Unix(path) => Endpoint::from_static("http://[::]:50051")
-                .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(30))
                 .connect_with_connector(tower::service_fn(move |_| {
                     let path = path.clone();
-                    async move {
+                    within_connect_budget(async move {
                         connect_owner_socket(&path)
                             .await
                             .map(hyper_util::rt::TokioIo::new)
-                    }
+                    })
                 }))
                 .await
                 .map_err(|_| anyhow::anyhow!("rustbgpd Unix connection failed"))?,
@@ -455,13 +455,43 @@ enum Transport {
     Tls(Box<Endpoint>, TlsDial),
 }
 
+/// Every new connection to the daemon, initial or reconnect, gets this long
+/// for TCP and, with `https://`, TLS.
+///
+/// A custom connector must enforce it itself and must not rely on
+/// `Endpoint::connect_timeout`. tonic wraps that timeout around its connector
+/// wrapper, so the error lacks `ConnectError`, a reconnect that times out
+/// reaches the caller as `Unknown`, and durable calls do not retry it. An error
+/// from inside the connector becomes `Unavailable`, which they do retry.
+const CONNECT_BUDGET: Duration = Duration::from_secs(10);
+
+/// Runs one connector call within `CONNECT_BUDGET`; running out is `TimedOut`.
+async fn within_connect_budget<T>(
+    connect: impl Future<Output = std::io::Result<T>>,
+) -> std::io::Result<T> {
+    tokio::time::timeout(CONNECT_BUDGET, connect)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out"))?
+}
+
+/// The initial connection, bounded as a whole. This bound and the connector's
+/// both use `CONNECT_BUDGET`, and either one expiring reports a timeout.
 async fn bounded_connect(
     connect: impl Future<Output = std::result::Result<Channel, tonic::transport::Error>>,
 ) -> anyhow::Result<Channel> {
-    tokio::time::timeout(Duration::from_secs(10), connect)
-        .await
-        .map_err(|_| anyhow::anyhow!("rustbgpd connection timed out"))?
-        .map_err(|_| anyhow::anyhow!("rustbgpd connection failed"))
+    match tokio::time::timeout(CONNECT_BUDGET, connect).await {
+        Ok(Ok(channel)) => Ok(channel),
+        Ok(Err(error)) if !timed_out(&error) => anyhow::bail!("rustbgpd connection failed"),
+        _ => anyhow::bail!("rustbgpd connection timed out"),
+    }
+}
+
+fn timed_out(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+        error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
+    })
 }
 
 /// A TLS connection to the daemon under prefixd's own policy: TLS 1.3 only,
@@ -469,8 +499,9 @@ async fn bounded_connect(
 /// client would take the process default provider and allow TLS 1.2.
 #[derive(Clone)]
 struct TlsDial {
-    host: String,
-    port: u16,
+    /// The configured `https://` endpoint, which the TCP connector resolves.
+    uri: tonic::codegen::http::Uri,
+    tcp: hyper_util::client::legacy::connect::HttpConnector,
     server_name: rustls::pki_types::ServerName<'static>,
     config: std::sync::Arc<rustls::ClientConfig>,
 }
@@ -491,20 +522,25 @@ impl TlsDial {
             _ => None,
         };
         let invalid = || anyhow::anyhow!("invalid rustbgpd TLS configuration");
+        // A file without a certificate is a configuration error, not an empty list.
         let certificates = |pem: &[u8]| {
             CertificateDer::pem_slice_iter(pem)
                 .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(|_| invalid())
+                .ok()
+                .filter(|certificates| !certificates.is_empty())
+                .ok_or_else(invalid)
         };
-        // The system store is required, and `ca_cert_path` adds to it.
-        let native = rustls_native_certs::load_native_certs().certs;
-        if native.is_empty() {
+        // The system store is required, and `ca_cert_path` adds to it. Every
+        // configured CA certificate must load, as for `http.tls.ca_path`.
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        if roots.is_empty() {
             return Err(invalid());
         }
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(native);
         if let Some(ca) = ca {
-            roots.add_parsable_certificates(certificates(&ca)?);
+            for certificate in certificates(&ca)? {
+                roots.add(certificate).map_err(|_| invalid())?;
+            }
         }
         let builder = rustls::ClientConfig::builder_with_provider(crate::config::tls_provider())
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -525,31 +561,43 @@ impl TlsDial {
             .unwrap_or_default()
             .trim_start_matches('[')
             .trim_end_matches(']');
+        // As tonic configured it: happy eyeballs (300 ms) across address
+        // families, and the budget shared among the resolved addresses.
+        let mut tcp = hyper_util::client::legacy::connect::HttpConnector::new();
+        tcp.enforce_http(false);
+        tcp.set_nodelay(true);
+        tcp.set_connect_timeout(Some(CONNECT_BUDGET));
         Ok(Self {
             server_name: ServerName::try_from(host)
                 .map_err(|_| invalid())?
                 .to_owned(),
-            host: host.to_owned(),
-            port: uri.port_u16().unwrap_or(443),
+            uri: uri.clone(),
+            tcp,
             config: std::sync::Arc::new(tls),
         })
     }
 
+    /// One connection, TCP and TLS together within `CONNECT_BUDGET`.
     async fn connect(
         self,
     ) -> std::io::Result<
         hyper_util::rt::TokioIo<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
     > {
-        let tcp = tokio::net::TcpStream::connect((self.host.as_str(), self.port)).await?;
-        tcp.set_nodelay(true)?;
-        let tls = tokio_rustls::TlsConnector::from(self.config)
-            .connect(self.server_name, tcp)
-            .await?;
-        // gRPC needs HTTP/2, which tonic's client also required.
-        if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
-            return Err(std::io::Error::other("HTTP/2 was not negotiated"));
-        }
-        Ok(hyper_util::rt::TokioIo::new(tls))
+        within_connect_budget(async move {
+            let tcp = tower::ServiceExt::oneshot(self.tcp, self.uri)
+                .await
+                .map_err(std::io::Error::other)?
+                .into_inner();
+            let tls = tokio_rustls::TlsConnector::from(self.config)
+                .connect(self.server_name, tcp)
+                .await?;
+            // gRPC needs HTTP/2, which tonic's client also required.
+            if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+                return Err(std::io::Error::other("HTTP/2 was not negotiated"));
+            }
+            Ok(hyper_util::rt::TokioIo::new(tls))
+        })
+        .await
     }
 }
 
@@ -612,11 +660,7 @@ fn prepare(
         uri.authority().is_some() && matches!(uri.path(), "" | "/"),
         "invalid rustbgpd endpoint"
     );
-    let endpoint = |uri| {
-        Endpoint::from(uri)
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(30))
-    };
+    let endpoint = |uri| Endpoint::from(uri).timeout(Duration::from_secs(30));
     let transport = match uri.scheme_str() {
         Some("http") => {
             let host = uri
@@ -634,7 +678,9 @@ fn prepare(
                 "TLS options require HTTPS"
             );
             anyhow::ensure!(token.is_some(), "rustbgpd bearer token is required");
-            Transport::Tcp(Box::new(endpoint(uri)))
+            // tonic's own TCP connector applies this timeout inside its
+            // connector wrapper, so a timed-out reconnect is `Unavailable`.
+            Transport::Tcp(Box::new(endpoint(uri).connect_timeout(CONNECT_BUDGET)))
         }
         Some("https") => {
             anyhow::ensure!(
@@ -642,9 +688,15 @@ fn prepare(
                 "rustbgpd bearer token or client certificate is required"
             );
             let tls = TlsDial::new(config, &uri)?;
-            // tonic refuses an `https` endpoint without its own TLS client, so
-            // the channel dials a placeholder through `TlsDial` and sends
-            // requests to the configured origin.
+            // tonic 0.14 cannot take a custom rustls `ClientConfig`, so
+            // `TlsDial` makes every connection. tonic built with any of its
+            // TLS features refuses an `https` URI without its own TLS client,
+            // so the channel gets a placeholder that is never dialed, and
+            // requests carry the configured scheme and authority through
+            // `origin`. Endpoint TCP options (`connect_timeout`,
+            // `tcp_nodelay`, `tcp_keepalive`, `local_address`) do not apply on
+            // this path; `TlsDial` sets its own. Recheck this when upgrading
+            // tonic.
             let placeholder = tonic::codegen::http::Uri::from_static("http://[::]:443");
             Transport::Tls(Box::new(endpoint(placeholder).origin(uri)), tls)
         }

@@ -628,53 +628,6 @@ async fn authenticated_controller_rpc_contract() {
 }
 
 #[tokio::test]
-async fn tls_verifies_the_server_certificate() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let incoming = futures_util::stream::unfold(listener, |listener| async {
-        Some((listener.accept().await.map(|(stream, _)| stream), listener))
-    });
-    // This key belongs only to the local test server.
-    let identity = tonic::transport::Identity::from_pem(
-        include_bytes!("testdata/server-cert.pem"),
-        include_bytes!("testdata/server-key.pem"),
-    );
-    let server = tokio::spawn(
-        tonic::transport::Server::builder()
-            .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
-            .unwrap()
-            .add_service(pb::injection_service_server::InjectionServiceServer::new(
-                Fake::default(),
-            ))
-            .serve_with_incoming(incoming),
-    );
-    let mut config = RustBgpdConfig {
-        endpoint: format!("https://{address}"),
-        bearer_token_env: "unused".into(),
-        ca_cert_path: None,
-        ..Default::default()
-    };
-    assert!(
-        RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
-            .await
-            .is_err()
-    );
-    config.ca_cert_path = Some(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/bgp/testdata/server-cert.pem"
-        )
-        .into(),
-    );
-    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
-        .await
-        .unwrap();
-    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
-    server.abort();
-}
-
-#[tokio::test]
 async fn rejects_unsafe_transport_and_credentials() {
     for endpoint in [
         "http://192.0.2.1:50051",
@@ -866,153 +819,292 @@ async fn owner_socket_rejects_ancestors_that_allow_untrusted_directory_replaceme
     );
 }
 
-#[tokio::test]
-async fn native_mtls_presents_the_client_certificate() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let incoming = futures_util::stream::unfold(listener, |listener| async {
-        Some((listener.accept().await.map(|(stream, _)| stream), listener))
-    });
-    let tls = tonic::transport::ServerTlsConfig::new()
-        .identity(tonic::transport::Identity::from_pem(
-            include_bytes!("testdata/transport-server-cert.pem"),
-            include_bytes!("testdata/transport-server-key.pem"),
-        ))
-        .client_ca_root(tonic::transport::Certificate::from_pem(include_bytes!(
-            "testdata/transport-ca.pem"
-        )));
-    let server = tokio::spawn(
-        tonic::transport::Server::builder()
-            .tls_config(tls)
-            .unwrap()
-            .add_service(pb::injection_service_server::InjectionServiceServer::new(
-                Fake::default(),
-            ))
-            .serve_with_incoming(incoming),
-    );
-    let path = |name: &str| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/bgp/testdata")
-            .join(name)
-            .to_str()
-            .unwrap()
-            .to_owned()
-    };
-    let mut config = RustBgpdConfig {
-        endpoint: format!("https://{address}"),
-        ca_cert_path: Some(path("transport-ca.pem")),
-        ..Default::default()
-    };
-    if let Ok(client) = RustBgpdAnnouncer::connect_with_token(&config, "test-secret").await {
-        assert!(client.announce(&rule("192.0.2.231/32", 0)).await.is_err());
-    }
-    config.client_cert_path = Some(path("transport-client-cert.pem"));
-    config.client_key_path = Some(path("transport-client-key.pem"));
-    let client = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
-        .await
-        .unwrap();
-    client.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
-    server.abort();
+/// What the server saw of one completed TLS handshake.
+#[derive(Debug)]
+struct Accepted {
+    version: rustls::ProtocolVersion,
+    group: rustls::NamedGroup,
+    kind: rustls::HandshakeKind,
+    /// The SNI name the client sent; none for an IP address.
+    sni: Option<String>,
 }
 
-/// What the server saw of one TLS handshake: the negotiated version, group
-/// and handshake kind, or the server's own handshake error.
-type Handshake = std::result::Result<
-    (
+impl Accepted {
+    fn negotiated(
+        &self,
+    ) -> (
         rustls::ProtocolVersion,
         rustls::NamedGroup,
         rustls::HandshakeKind,
-    ),
-    Option<rustls::Error>,
->;
+    ) {
+        (self.version, self.group, self.kind)
+    }
+}
 
-/// Serves the fake daemon over TLS with only `versions` and `groups`, as a
-/// rustbgpd listener with that policy would, and reports every handshake.
-/// Returns a client configuration that trusts its certificate.
-async fn tls_policy_speaker(
+/// One handshake, or the server's own handshake error.
+type Handshake = std::result::Result<Accepted, Option<rustls::Error>>;
+
+/// The fake daemon served over TLS by a rustls acceptor, so each test sets the
+/// server's exact policy.
+struct TlsServer {
+    handshakes: tokio::sync::mpsc::UnboundedReceiver<Handshake>,
+    /// Each request's URI as the server received it.
+    uris: Arc<Mutex<Vec<tonic::codegen::http::Uri>>>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl TlsServer {
+    fn start(config: rustls::ServerConfig, listener: tokio::net::TcpListener, fake: Fake) -> Self {
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let (report, handshakes) = tokio::sync::mpsc::unbounded_channel();
+        let incoming = futures_util::stream::unfold(
+            (listener, acceptor, report),
+            |(listener, acceptor, report)| async move {
+                loop {
+                    let (stream, _) = listener.accept().await.ok()?;
+                    match acceptor.accept(stream).await {
+                        Ok(stream) => {
+                            let connection = stream.get_ref().1;
+                            let _ = report.send(Ok(Accepted {
+                                version: connection.protocol_version().unwrap(),
+                                group: connection.negotiated_key_exchange_group().unwrap().name(),
+                                kind: connection.handshake_kind().unwrap(),
+                                sni: connection.server_name().map(str::to_owned),
+                            }));
+                            return Some((
+                                Ok::<_, std::io::Error>(stream),
+                                (listener, acceptor, report),
+                            ));
+                        }
+                        Err(error) => {
+                            let _ = report.send(Err(error
+                                .get_ref()
+                                .and_then(|error| error.downcast_ref::<rustls::Error>())
+                                .cloned()));
+                        }
+                    }
+                }
+            },
+        );
+        let uris = Arc::new(Mutex::new(Vec::new()));
+        let seen = uris.clone();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .trace_fn(move |request| {
+                    seen.lock().unwrap().push(request.uri().clone());
+                    tracing::Span::none()
+                })
+                .add_service(pb::injection_service_server::InjectionServiceServer::new(
+                    fake,
+                ))
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        Self {
+            handshakes,
+            uris,
+            stop: Some(stop),
+            task,
+        }
+    }
+
+    /// Shuts down gracefully, as a restarting daemon does, and waits for it.
+    async fn stop(mut self) {
+        let _ = self.stop.take().unwrap().send(());
+        (&mut self.task).await.unwrap();
+    }
+}
+
+impl Drop for TlsServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn testdata(name: &str) -> String {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/bgp/testdata")
+        .join(name)
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A server configuration with only `versions` and `groups`, offering h2, for
+/// a certificate and key in PEM.
+fn server_tls(
     versions: &[&'static rustls::SupportedProtocolVersion],
     groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
-) -> (
-    RustBgpdConfig,
-    tokio::sync::mpsc::UnboundedReceiver<Handshake>,
-    tokio::task::JoinHandle<()>,
-) {
+    certificate: &[u8],
+    key: &[u8],
+) -> rustls::ServerConfig {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
     let provider = Arc::new(rustls::crypto::CryptoProvider {
         kx_groups: groups.to_vec(),
         ..rustls::crypto::aws_lc_rs::default_provider()
     });
-    // This key belongs only to the local test server.
-    let mut server = rustls::ServerConfig::builder_with_provider(provider)
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
-            vec![
-                CertificateDer::from_pem_slice(include_bytes!("testdata/server-cert.pem")).unwrap(),
-            ],
-            PrivateKeyDer::from_pem_slice(include_bytes!("testdata/server-key.pem")).unwrap(),
+            vec![CertificateDer::from_pem_slice(certificate).unwrap()],
+            PrivateKeyDer::from_pem_slice(key).unwrap(),
         )
         .unwrap();
-    server.alpn_protocols = vec![b"h2".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (report, handshakes) = tokio::sync::mpsc::unbounded_channel();
-    let incoming = futures_util::stream::unfold(
-        (listener, acceptor, report),
-        |(listener, acceptor, report)| async move {
-            loop {
-                let (stream, _) = listener.accept().await.ok()?;
-                match acceptor.accept(stream).await {
-                    Ok(stream) => {
-                        let connection = stream.get_ref().1;
-                        let _ = report.send(Ok((
-                            connection.protocol_version().unwrap(),
-                            connection.negotiated_key_exchange_group().unwrap().name(),
-                            connection.handshake_kind().unwrap(),
-                        )));
-                        return Some((
-                            Ok::<_, std::io::Error>(stream),
-                            (listener, acceptor, report),
-                        ));
-                    }
-                    Err(error) => {
-                        let _ = report.send(Err(error
-                            .get_ref()
-                            .and_then(|error| error.downcast_ref::<rustls::Error>())
-                            .cloned()));
-                    }
-                }
-            }
-        },
-    );
-    let server = tokio::spawn(async move {
-        let _ = tonic::transport::Server::builder()
-            .add_service(pb::injection_service_server::InjectionServiceServer::new(
-                Fake::default(),
-            ))
-            .serve_with_incoming(incoming)
-            .await;
-    });
-    let config = RustBgpdConfig {
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    config
+}
+
+/// `server_tls` with the local test server's own certificate, which is valid
+/// for 127.0.0.1. This key belongs only to the local test server.
+fn fixture_server_tls(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> rustls::ServerConfig {
+    server_tls(
+        versions,
+        groups,
+        include_bytes!("testdata/server-cert.pem"),
+        include_bytes!("testdata/server-key.pem"),
+    )
+}
+
+/// A client configuration for `address` that trusts the fixture certificate.
+fn fixture_client(address: std::net::SocketAddr) -> RustBgpdConfig {
+    RustBgpdConfig {
         endpoint: format!("https://{address}"),
-        ca_cert_path: Some(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/src/bgp/testdata/server-cert.pem"
-            )
-            .into(),
-        ),
+        ca_cert_path: Some(testdata("server-cert.pem")),
+        ..Default::default()
+    }
+}
+
+/// Serves the fake daemon on loopback with only `versions` and `groups`, as a
+/// rustbgpd listener with that policy would, and returns a client
+/// configuration that trusts its certificate.
+async fn tls_policy_speaker(
+    versions: &[&'static rustls::SupportedProtocolVersion],
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+) -> (RustBgpdConfig, TlsServer) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = fixture_client(listener.local_addr().unwrap());
+    let server = TlsServer::start(
+        fixture_server_tls(versions, groups),
+        listener,
+        Fake::default(),
+    );
+    (config, server)
+}
+
+/// A self-signed certificate for `names`, its key, and a file holding the
+/// certificate as the client's trust anchor.
+fn self_signed(names: &[&str]) -> (String, String, tempfile::NamedTempFile) {
+    let issued = rcgen::generate_simple_self_signed(
+        names
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let certificate = issued.cert.pem();
+    let anchor = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(anchor.path(), &certificate).unwrap();
+    (certificate, issued.signing_key.serialize_pem(), anchor)
+}
+
+/// One `AddFlowSpec` call under `policy`, returning the final status code.
+async fn add_once(
+    speaker: &RustBgpdAnnouncer,
+    policy: RetryPolicy,
+) -> std::result::Result<(), Code> {
+    let payload = encode(&rule("192.0.2.231/32", 0)).unwrap();
+    speaker
+        .call_with_policy("AddFlowSpec", policy, || async {
+            pb::injection_service_client::InjectionServiceClient::new(speaker.channel.clone())
+                .add_flow_spec(speaker.request_within(payload.clone(), policy.attempt_deadline()))
+                .await
+        })
+        .await
+        .map(drop)
+        .map_err(|status| status.code())
+}
+
+#[tokio::test]
+async fn tls_verifies_the_server_certificate() {
+    let (mut config, mut server) = tls_policy_speaker(
+        &[&rustls::version::TLS13],
+        rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+    )
+    .await;
+    config.ca_cert_path = None;
+    assert!(
+        RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+            .await
+            .is_err()
+    );
+    assert!(server.handshakes.recv().await.unwrap().is_err());
+    config.ca_cert_path = Some(testdata("server-cert.pem"));
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+}
+
+#[tokio::test]
+async fn native_mtls_presents_the_client_certificate() {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(include_bytes!("testdata/transport-ca.pem")).unwrap())
+        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+        Arc::new(roots),
+        provider.clone(),
+    )
+    .build()
+    .unwrap();
+    let mut tls = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![
+                CertificateDer::from_pem_slice(include_bytes!(
+                    "testdata/transport-server-cert.pem"
+                ))
+                .unwrap(),
+            ],
+            PrivateKeyDer::from_pem_slice(include_bytes!("testdata/transport-server-key.pem"))
+                .unwrap(),
+        )
+        .unwrap();
+    tls.alpn_protocols = vec![b"h2".to_vec()];
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = RustBgpdConfig {
+        endpoint: format!("https://{}", listener.local_addr().unwrap()),
+        ca_cert_path: Some(testdata("transport-ca.pem")),
         ..Default::default()
     };
-    (config, handshakes, server)
+    let _server = TlsServer::start(tls, listener, Fake::default());
+    if let Ok(client) = RustBgpdAnnouncer::connect_with_token(&config, "test-secret").await {
+        assert!(client.announce(&rule("192.0.2.231/32", 0)).await.is_err());
+    }
+    config.client_cert_path = Some(testdata("transport-client-cert.pem"));
+    config.client_key_path = Some(testdata("transport-client-key.pem"));
+    let client = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    client.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
 }
 
 #[tokio::test]
 async fn tls_client_refuses_a_tls12_only_speaker() {
-    let (config, mut handshakes, server) = tls_policy_speaker(
+    let (config, mut server) = tls_policy_speaker(
         &[&rustls::version::TLS12],
         rustls::crypto::aws_lc_rs::ALL_KX_GROUPS,
     )
@@ -1024,19 +1116,18 @@ async fn tls_client_refuses_a_tls12_only_speaker() {
     );
     // The client offers only TLS 1.3.
     assert_eq!(
-        handshakes.recv().await.unwrap(),
-        Err(Some(rustls::Error::PeerIncompatible(
+        server.handshakes.recv().await.unwrap().unwrap_err(),
+        Some(rustls::Error::PeerIncompatible(
             rustls::PeerIncompatible::Tls12NotOfferedOrEnabled
-        )))
+        ))
     );
-    server.abort();
 }
 
 #[tokio::test]
 async fn tls_client_negotiates_p384_with_a_classical_speaker() {
     // rustbgpd's current listener: ring's X25519, P-256 and P-384.
     use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
-    let (config, mut handshakes, server) = tls_policy_speaker(
+    let (config, mut server) = tls_policy_speaker(
         &[&rustls::version::TLS12, &rustls::version::TLS13],
         &[X25519, SECP256R1, SECP384R1],
     )
@@ -1047,19 +1138,24 @@ async fn tls_client_negotiates_p384_with_a_classical_speaker() {
     speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
     // The first key share is X25519MLKEM768, so the server asks for P-384.
     assert_eq!(
-        handshakes.recv().await.unwrap(),
-        Ok((
+        server
+            .handshakes
+            .recv()
+            .await
+            .unwrap()
+            .unwrap()
+            .negotiated(),
+        (
             rustls::ProtocolVersion::TLSv1_3,
             rustls::NamedGroup::secp384r1,
             rustls::HandshakeKind::FullWithHelloRetryRequest,
-        ))
+        )
     );
-    server.abort();
 }
 
 #[tokio::test]
 async fn tls_client_negotiates_x25519mlkem768_with_a_post_quantum_speaker() {
-    let (config, mut handshakes, server) = tls_policy_speaker(
+    let (config, mut server) = tls_policy_speaker(
         &[&rustls::version::TLS12, &rustls::version::TLS13],
         rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
     )
@@ -1069,20 +1165,25 @@ async fn tls_client_negotiates_x25519mlkem768_with_a_post_quantum_speaker() {
         .unwrap();
     speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
     assert_eq!(
-        handshakes.recv().await.unwrap(),
-        Ok((
+        server
+            .handshakes
+            .recv()
+            .await
+            .unwrap()
+            .unwrap()
+            .negotiated(),
+        (
             rustls::ProtocolVersion::TLSv1_3,
             rustls::NamedGroup::X25519MLKEM768,
             rustls::HandshakeKind::Full,
-        ))
+        )
     );
-    server.abort();
 }
 
 #[tokio::test]
 async fn tls_client_refuses_a_speaker_limited_to_x25519_and_p256() {
     use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, X25519};
-    let (config, mut handshakes, server) = tls_policy_speaker(
+    let (config, mut server) = tls_policy_speaker(
         &[&rustls::version::TLS12, &rustls::version::TLS13],
         &[X25519, SECP256R1],
     )
@@ -1093,12 +1194,298 @@ async fn tls_client_refuses_a_speaker_limited_to_x25519_and_p256() {
             .is_err()
     );
     assert_eq!(
-        handshakes.recv().await.unwrap(),
-        Err(Some(rustls::Error::PeerIncompatible(
+        server.handshakes.recv().await.unwrap().unwrap_err(),
+        Some(rustls::Error::PeerIncompatible(
             rustls::PeerIncompatible::NoKxGroupsInCommon
-        )))
+        ))
     );
-    server.abort();
+}
+
+#[tokio::test]
+async fn tls_client_refuses_a_speaker_without_h2() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = fixture_client(listener.local_addr().unwrap());
+    let mut tls = fixture_server_tls(
+        &[&rustls::version::TLS13],
+        rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+    );
+    tls.alpn_protocols.clear();
+    let mut server = TlsServer::start(tls, listener, Fake::default());
+    assert!(
+        RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+            .await
+            .is_err()
+    );
+    // The handshake itself succeeded; the client refused the missing h2.
+    assert!(server.handshakes.recv().await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn tls_requests_carry_the_configured_origin() {
+    let (config, server) = tls_policy_speaker(
+        &[&rustls::version::TLS13],
+        rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+    )
+    .await;
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    let configured: tonic::codegen::http::Uri = config.endpoint.parse().unwrap();
+    let uris = server.uris.lock().unwrap().clone();
+    assert!(!uris.is_empty());
+    for uri in uris {
+        assert_eq!(uri.scheme_str(), Some("https"), "{uri}");
+        assert_eq!(uri.authority(), configured.authority(), "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn tls_client_verifies_a_dns_name_and_sends_it_as_sni() {
+    let (certificate, key, anchor) = self_signed(&["localhost"]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut server = TlsServer::start(
+        server_tls(
+            &[&rustls::version::TLS13],
+            rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+            certificate.as_bytes(),
+            key.as_bytes(),
+        ),
+        listener,
+        Fake::default(),
+    );
+    let config = RustBgpdConfig {
+        endpoint: format!("https://localhost:{port}"),
+        ca_cert_path: Some(anchor.path().to_str().unwrap().to_owned()),
+        ..Default::default()
+    };
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    assert_eq!(
+        server
+            .handshakes
+            .recv()
+            .await
+            .unwrap()
+            .unwrap()
+            .sni
+            .as_deref(),
+        Some("localhost")
+    );
+    let uris = server.uris.lock().unwrap().clone();
+    assert!(
+        uris.iter()
+            .all(|uri| uri.authority().unwrap().as_str() == format!("localhost:{port}"))
+    );
+}
+
+#[tokio::test]
+async fn tls_client_connects_to_an_ipv6_literal() {
+    let (certificate, key, anchor) = self_signed(&["::1"]);
+    let listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut server = TlsServer::start(
+        server_tls(
+            &[&rustls::version::TLS13],
+            rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+            certificate.as_bytes(),
+            key.as_bytes(),
+        ),
+        listener,
+        Fake::default(),
+    );
+    let config = RustBgpdConfig {
+        endpoint: format!("https://[::1]:{port}"),
+        ca_cert_path: Some(anchor.path().to_str().unwrap().to_owned()),
+        ..Default::default()
+    };
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    // An IP address is verified against the certificate, never sent as SNI.
+    assert_eq!(server.handshakes.recv().await.unwrap().unwrap().sni, None);
+}
+
+#[tokio::test]
+async fn tls_channel_reconnects_after_the_speaker_restarts() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = fixture_client(address);
+    let policy = || {
+        fixture_server_tls(
+            &[&rustls::version::TLS13],
+            rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+        )
+    };
+    let first = TlsServer::start(policy(), listener, Fake::default());
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    add_once(&speaker, RetryPolicy::Bounded).await.unwrap();
+    first.stop().await;
+    // Let the client read the server's GOAWAY and close before the next call.
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    // Nothing listens, so the reconnect fails, and the failure is retryable.
+    assert_eq!(
+        add_once(&speaker, RetryPolicy::Bounded).await,
+        Err(Code::Unavailable)
+    );
+    let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+    let mut second = TlsServer::start(policy(), listener, Fake::default());
+    add_once(&speaker, RetryPolicy::Bounded).await.unwrap();
+    assert!(second.handshakes.recv().await.unwrap().is_ok());
+}
+
+/// Forwards each connection to `target` until told to stall; from then on it
+/// accepts each connection, reports it and never answers.
+struct Relay {
+    address: std::net::SocketAddr,
+    stalled: tokio::sync::mpsc::UnboundedReceiver<()>,
+    stall: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Relay {
+    async fn start(target: std::net::SocketAddr) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let stall = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stalling = stall.clone();
+        let (report, stalled) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut links = tokio::task::JoinSet::new();
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                if stalling.load(SeqCst) {
+                    held.push(client);
+                    let _ = report.send(());
+                } else {
+                    links.spawn(async move {
+                        let mut server = tokio::net::TcpStream::connect(target).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    });
+                }
+            }
+        });
+        Self {
+            address,
+            stalled,
+            stall,
+            task,
+        }
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A reconnect that times out must reach the caller as `Unavailable`, so a
+/// durable call retries it. tonic reports a timeout wrapped around its
+/// connector as `Unknown`, which nothing retries.
+#[tokio::test]
+async fn tls_reconnect_timeout_is_unavailable_and_retried() {
+    let (config, server) = tls_policy_speaker(
+        &[&rustls::version::TLS13],
+        rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+    )
+    .await;
+    let target: tonic::codegen::http::Uri = config.endpoint.parse().unwrap();
+    let mut relay = Relay::start(
+        format!("127.0.0.1:{}", target.port_u16().unwrap())
+            .parse()
+            .unwrap(),
+    )
+    .await;
+    let config = RustBgpdConfig {
+        endpoint: format!("https://{}", relay.address),
+        ..config
+    };
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    add_once(&speaker, RetryPolicy::Durable).await.unwrap();
+
+    // The daemon goes away and every new connection stalls in the handshake.
+    relay.stall.store(true, SeqCst);
+    server.stop().await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    let result = add_once(&speaker, RetryPolicy::Durable).await;
+    let elapsed = start.elapsed();
+    tokio::time::resume();
+    assert_eq!(result, Err(Code::Unavailable));
+    let mut reconnects = 0;
+    while relay.stalled.try_recv().is_ok() {
+        reconnects += 1;
+    }
+    assert_eq!(reconnects, RetryPolicy::Durable.attempts());
+    // Each attempt waited out the connection budget, then retried.
+    assert!(
+        elapsed >= CONNECT_BUDGET * RetryPolicy::Durable.attempts(),
+        "{elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_tls_credentials_fail_as_configuration() {
+    let file = |contents: &str| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), contents).unwrap();
+        file
+    };
+    let empty = file("");
+    let not_a_certificate = file(include_str!("testdata/server-key.pem"));
+    let bad_der = file("-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n");
+    let path = |file: &tempfile::NamedTempFile| file.path().to_str().unwrap().to_owned();
+    let https = |ca: Option<String>, client: Option<String>| RustBgpdConfig {
+        endpoint: "https://127.0.0.1:1".into(),
+        ca_cert_path: ca,
+        client_key_path: client
+            .as_ref()
+            .map(|_| testdata("transport-client-key.pem")),
+        client_cert_path: client,
+        ..Default::default()
+    };
+    // Negative control: valid files pass.
+    prepare(
+        &https(
+            Some(testdata("transport-ca.pem")),
+            Some(testdata("transport-client-cert.pem")),
+        ),
+        "test-secret",
+    )
+    .unwrap();
+    for (name, config) in [
+        ("empty CA", https(Some(path(&empty)), None)),
+        (
+            "CA without a certificate",
+            https(Some(path(&not_a_certificate)), None),
+        ),
+        ("CA with bad DER", https(Some(path(&bad_der)), None)),
+        ("empty client certificate", https(None, Some(path(&empty)))),
+    ] {
+        let Err(error) = prepare(&config, "test-secret") else {
+            panic!("{name} was accepted");
+        };
+        assert_eq!(
+            error.to_string(),
+            "invalid rustbgpd TLS configuration",
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1143,7 +1530,8 @@ async fn initial_connection_bounds_a_stalled_tls_handshake() {
         result.is_ok(),
         "stalled TLS negotiation exceeded the connection budget"
     );
-    assert!(result.unwrap().unwrap().is_err());
+    let error = result.unwrap().unwrap().err().unwrap().to_string();
+    assert_eq!(error, "rustbgpd connection timed out");
 }
 
 /// Retained unicast local intent served one route per page, so a family with
