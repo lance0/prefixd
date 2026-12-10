@@ -254,8 +254,11 @@ entirely to one inventory customer, and have no safelist overlap. A prefix
 protocol only for `udp_flood`, an owner-approved exception that rate-limits all
 UDP to the prefix, legitimate DNS and QUIC included. Prefix events are matched only by
 `scope: prefix` playbooks and are never converted to host rules. A
-`udp_amplification` prefix event uses the `udp_flood` prefix playbook; there is
-no source-port reflection match for prefixes. The controller's
+`udp_amplification` prefix event with `top_src_ports` in the reflector library
+selects a `udp_amplification` prefix playbook, whose rules police the prefix,
+UDP and the fixed library groups that contain those source ports
+([reflection prefixes](configuration.md#reflection-prefixes)); otherwise it
+uses the `udp_flood` prefix playbook. The controller's
 `bgp.default_scope` still applies. A host-length CIDR (`/32`, `/128`) is a host
 event and is stored as the bare address.
 

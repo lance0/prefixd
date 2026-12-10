@@ -40,7 +40,7 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [030](030-scrubber-diversion.md) | Guarded diversion to an external scrubber | Accepted; return-leg amendment accepted 2026-11-12 and implemented | 2026-11-02 |
 | [031](031-source-prefix-matches.md) | Manual source-prefix FlowSpec matches | Proposed | 2026-10-22 |
 | [032](032-vpn-flowspec-scope.md) | Scoped VPN FlowSpec origination | Accepted (implementation in progress) | 2026-11-08 |
-| [033](033-detector-prefix-mitigations.md) | Guarded detector-driven prefix mitigations | Accepted; router qualification pending; amended by [034](034-source-bound-api-tokens.md) | 2026-11-13 |
+| [033](033-detector-prefix-mitigations.md) | Guarded detector-driven prefix mitigations | Accepted; router qualification pending; amended by [034](034-source-bound-api-tokens.md); source-port amendment accepted 2026-12-10 | 2026-11-13 |
 | [034](034-source-bound-api-tokens.md) | Source-bound scoped API tokens | Accepted (design only) | 2026-11-15 |
 | [035](035-directory-group-mapping.md) | Map directory groups to dashboard roles | Accepted | 2026-11-30 |
 

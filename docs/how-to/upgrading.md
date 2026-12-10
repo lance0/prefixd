@@ -1118,6 +1118,14 @@ destination, including manual CIDRs, with the current controller. Drain their
 pending withdrawals on the original speaker target and verify removal before
 stopping the controller. No database migration is required.
 
+A `udp_amplification` prefix playbook needs a controller with reflector
+source-port prefix rules. prefixd 0.27 and 0.28 refuse it at load, and a
+failed reload keeps the previous playbooks. prefixd 0.26 and older ignore
+`scope` and load it as a host `udp_amplification` playbook, which then applies
+to host events. Before downgrading to either, remove that playbook from
+`playbooks.yaml` and withdraw its live rules with the current controller as
+above.
+
 ## Source-prefix matches and downgrade
 
 prefixd 0.23.0 adds optional `src_prefix` to manual FlowSpec matches. No
