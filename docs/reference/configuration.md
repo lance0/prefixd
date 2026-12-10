@@ -56,7 +56,10 @@ See [Secure session cookies](../how-to/upgrading.md#secure-session-cookies).
 
 The listener sets fixed limits on how long a client may take to send a request.
 They are the same for plain HTTP, HTTPS and mTLS, and have no settings. A client
-that misses one is disconnected without a response.
+that misses the TLS handshake, first request or HTTP/1 request head limit is
+disconnected without a response. A request body that misses its limit gets a
+`408` response instead; over HTTP/1 the connection then closes, and over HTTP/2
+only that request ends.
 
 | Limit | Value | Starts | Ends |
 | --- | --- | --- | --- |
@@ -68,8 +71,8 @@ that misses one is disconnected without a response.
 A connection that never sends a request is closed within 20 seconds over TLS,
 or 10 seconds over plain HTTP. Detectors, `prefixdctl` and browsers send their
 request as soon as the connection opens, so 10 seconds leaves a slow link plenty
-of time. Neither limit applies once a request head has arrived, so a slow
-handler is not cut off.
+of time. The first request and HTTP/1 request head limits stop once a request
+head has arrived, so they do not cut off a slow handler.
 
 hyper has no separate HTTP/1 idle limit. It starts the request head limit when
 a response ends, so the listener also closes an HTTP/1 keep-alive connection
@@ -79,9 +82,10 @@ after 90 seconds, and an nginx upstream `keepalive_timeout` defaults to 60
 seconds. Those clients close the connection first and are unaffected. A client
 whose pool keeps idle connections without a limit, such as a Python
 `requests.Session`, can send a request just as the listener closes the
-connection and get a connection error. It should retry a `POST` after a
-transport error, with the same event ID for ingest, or set a pool idle timeout
-under 120 seconds.
+connection and get a connection error. Set a pool idle timeout under 120
+seconds, or retry only where a resend is safe. A transport error does not show
+whether the request committed; see
+[retrying after a connection error](api.md#retrying-after-a-connection-error).
 
 An HTTP/2 connection is limited only until its first request. After that, an
 idle HTTP/2 connection stays open until the client closes it or shutdown starts,

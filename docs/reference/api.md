@@ -4193,9 +4193,38 @@ arrives can lose that response. This header might not prevent that.
 An HTTP/1 connection that stays idle for 120 seconds between requests is closed.
 Clients whose connection pools close idle connections sooner, such as Go's
 `net/http` and reqwest at 90 seconds, are unaffected. A client with an unbounded
-pool, such as a Python `requests.Session`, should retry a `POST` after a
-transport error, with the same event ID for ingest, or set a pool idle timeout
-under 120 seconds. See [connection timeouts](configuration.md#connection-timeouts).
+pool, such as a Python `requests.Session`, can send a request onto a connection
+as it closes. Set a pool idle timeout under 120 seconds, or retry as described
+below. See [connection timeouts](configuration.md#connection-timeouts).
+
+### Retrying after a connection error
+
+A connection error or timeout does not show whether the request committed. A
+resend is safe only where the controller deduplicates it:
+
+- **Event ingest with an external event ID.** A ban resent with the same
+  `event_id` from the same source is deduplicated; see
+  [interrupted ban retries](#interrupted-ban-retries). An unban resent with
+  the same `event_id` on the same POP reuses the original unban's targets.
+  Treat a duplicate ban's answer as "already recorded", not as a failure:
+  - `POST /v1/events` and `POST /v1/signals/fastnetmon` answer `409` with
+    `event_outcome`.
+  - `POST /v1/events/batch` reports the item as `rejected` with the error
+    `duplicate event from <source>: <id>`.
+  - `POST /v1/signals/alertmanager` and `POST /v1/signals/webhook/{name}`
+    report the item with status `duplicate`.
+- **Where the ID comes from.** On `/v1/events` and the batch route, it is the
+  `event_id` field. For FastNetMon, it is `attack_uuid`. A total-hostgroup
+  alert must carry one; a host alert without one is not deduplicated.
+  Alertmanager derives it from each alert's `fingerprint` and `startsAt`, which
+  are required. A generic webhook adapter has one only when it maps
+  `fields.source_id`. An event without an ID is processed again on every resend.
+- **Not deduplicated.** `POST /v1/signals/corroborator` has no event ID, so a
+  resend records a second corroborating signal.
+- **Other changes,** such as creating, extending or withdrawing a mitigation,
+  are not deduplicated. Before you retry, read the mitigation and the
+  [audit log](#audit-log), as described for
+  [extending a FlowSpec lifetime](#extend-flowspec-lifetime).
 
 ### Standby controller
 

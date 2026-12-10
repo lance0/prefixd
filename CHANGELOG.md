@@ -102,10 +102,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   seconds, such as Go's `net/http` and reqwest (90 seconds) or an nginx upstream
   (60 seconds), close them first and are unaffected. A client with an unbounded
   pool, such as a Python `requests.Session`, can send a request onto a
-  connection as it closes. It should retry a `POST` after a transport error,
-  with the same event ID for ingest, or set a pool idle timeout under 120
-  seconds. See
-  [connection timeouts](docs/reference/configuration.md#connection-timeouts).
+  connection as it closes. Set a pool idle timeout under 120 seconds, or retry
+  only where a resend is safe: event ingest with the same external event ID,
+  which answers a duplicate as already recorded. Read the mitigation and audit
+  log before retrying any other change, and note that corroborator signals are
+  not deduplicated. See
+  [retrying after a connection error](docs/reference/api.md#retrying-after-a-connection-error).
 
 - **Compose gives the controller 65 seconds to stop, up from 35.** After the
   30-second drain, the listener now gives open connections up to 30 seconds
