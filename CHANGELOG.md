@@ -115,6 +115,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   systemd `TimeoutStopSec`, make it longer than the drain plus 30 seconds. See
   [shutdown](docs/reference/configuration.md#shutdown).
 
+- **With `bgp.rustbgpd.ca_cert_path` set, the rustbgpd client trusts only that
+  CA.** A speaker whose certificate chains to a public CA, or any CA not in
+  that file, no longer connects, and the controller does not start. Point
+  `ca_cert_path` at the CA that issued the speaker's certificate, or unset it
+  to use the system CA store. Check from the controller host with
+  `openssl s_client -verify_return_error -CAfile <ca_cert_path> -connect host:port`.
+  See [the rustbgpd client trusts only `ca_cert_path`](docs/how-to/upgrading.md#the-rustbgpd-client-trusts-only-ca_cert_path).
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -167,6 +175,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `drain complete, closing the listener` after the drain, and
   `graceful shutdown complete` only once the listener has closed. See
   [connection timeouts](docs/reference/configuration.md#connection-timeouts).
+- **The rustbgpd channel trusts only the configured CA.** The rustbgpd gRPC
+  client added `ca_cert_path` to the system CA store, so with a private CA
+  configured, any public CA could still vouch for the speaker's hostname, and
+  a misissued public certificate would have been accepted on the channel that
+  adds and withdraws FlowSpec rules. With `ca_cert_path` set, its certificates
+  are now the only trust anchors and the system store is not loaded; without
+  it, the system store is used as before. No configuration connects
+  unverified. See
+  [ADR 023](docs/adr/023-rustbgpd-over-grpc.md#amendment-the-configured-ca-is-the-only-trust-anchor).
 
 ### Added
 

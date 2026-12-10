@@ -258,9 +258,10 @@ they connect to:
   only X25519 and P-256, fails the handshake, and the controller does not
   start. The reason: this connection carries every route change, and both ends
   are software the operator deploys, so nothing needs the older protocol or the
-  weaker groups. The client still verifies the server against the system CAs
-  and `ca_cert_path`, checks the hostname and presents the client certificate;
-  see [remote mTLS](speaker-backends.md#remote-mtls).
+  weaker groups. The client verifies the server against `ca_cert_path` alone
+  when it is set, and against the system CAs only when it is not; no
+  configuration connects unverified. It checks the hostname and presents the
+  client certificate; see [remote mTLS](speaker-backends.md#remote-mtls).
 - **OIDC issuers, alert destinations and scrubber readiness: TLS 1.3 or 1.2.**
   These clients use the rustls defaults with aws-lc-rs. They offer TLS 1.3
   first, with X25519MLKEM768 as the first group, then X25519, P-256 and P-384.
@@ -335,6 +336,13 @@ and/or a client certificate for remote access. See the complete
 [transport examples](speaker-backends.md#rustbgpd-configuration). HTTP is limited
 to literal loopback addresses. The listener identity needs the `operator` role;
 prefixd's ASN, router ID and neighbor fields do not configure rustbgpd's sessions.
+
+`bgp.rustbgpd.ca_cert_path` names a PEM file of CA certificates for an
+`https://` endpoint. When it is set, those certificates are the only CAs that
+can vouch for the speaker, and the system CA store is not loaded. When it is
+unset, the system CA store is used. The file is read at startup; a replaced
+file takes effect when the controller restarts. See
+[remote mTLS](speaker-backends.md#remote-mtls).
 
 Existing YAML may omit the client identity fields. Rust callers constructing
 `RustBgpdConfig` literals must add the optional fields, including
@@ -1951,9 +1959,9 @@ startup also runs at that point:
   nonempty `bgp.gobgp_grpc` without userinfo or a path for GoBGP, and the
   rustbgpd transport rules (plaintext only to a literal loopback address, a set
   `bearer_token_env`, no TLS options on a Unix socket, a client certificate only
-  with its key, readable TLS files). With `https://`, it also needs at least one
-  system CA certificate, even if `ca_cert_path` is set, and `ca_cert_path` and
-  the client certificate file must each hold at least one valid certificate.
+  with its key, readable TLS files). With `https://`, `ca_cert_path` and the
+  client certificate file must each hold at least one valid certificate, and
+  without `ca_cert_path` at least one system CA certificate must load.
 - Scrubber readiness credentials (`readiness_token_env`) and the readiness CA
   file. With scrubbers enabled, it also builds the readiness HTTP client. If no
   system CA certificate loads, that fails unless `readiness_ca_cert` is valid.

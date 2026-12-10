@@ -1087,14 +1087,15 @@ stop alerts while the controller is running**.
 | Directory sign-in | Fails with `internal_error`. The log has `http_client` |
 | Alerts | Every delivery fails and is not retried. If any are configured, the log says `alerts cannot be sent` |
 | Enabled scrubbers, if the readiness client cannot be built | **The controller does not start,** even in dry-run mode: `cannot initialize scrubber readiness client`. With a valid `readiness_ca_cert`, the client can be built with no system CAs |
-| rustbgpd over `https://` | **The controller does not start:** `invalid rustbgpd TLS configuration`. Setting `ca_cert_path` alone is not enough, because the system CAs load first |
+| rustbgpd over `https://` | **The controller does not start:** `invalid rustbgpd TLS configuration`, unless `ca_cert_path` is set: the client then trusts only that CA and does not load the system CAs |
 | `prefixdctl` | Works with an `http://` API, and for the database commands (`operators`, `tokens` and `migrations`). With an `https://` API, or a redirect to one, the command fails with an error. It never skips certificate checks |
 
 **Before every restart, check the bundle and run `--check` with the same
 environment and mounts as the controller,** as shown above. On bare metal, use the
 service's environment and user. `--check` finds only the two problems that stop the
 controller from starting. It does not test the directory sign-in or alert clients,
-and with a valid `readiness_ca_cert` it can pass while both fail. **Check the bundle
+and with a valid `readiness_ca_cert` or rustbgpd `ca_cert_path` it can pass
+while both fail. **Check the bundle
 too.**
 
 ### mTLS (Mutual TLS)

@@ -601,55 +601,66 @@ fn check_refuses_what_startup_refuses_before_any_connection() {
     }
 }
 
-/// With `https://`, rustbgpd needs the system CA store even when
-/// `ca_cert_path` is set. A store that loads no certificate fails the check
-/// and startup, not the first connection.
+/// With `https://`, rustbgpd trusts only `ca_cert_path` when it is set, so an
+/// empty system store passes the check and startup. Without it, the system
+/// store is required, and a store that loads no certificate fails both, not
+/// the first connection. Startup gets an invalid `DATABASE_URL` here, so with
+/// `ca_cert_path` its only refusal is the database URL.
 #[cfg(feature = "bgp-rustbgpd")]
 #[test]
-fn check_refuses_https_rustbgpd_without_system_ca_certificates() {
-    let directory = tempfile::tempdir().unwrap();
+fn https_rustbgpd_needs_system_ca_certificates_only_without_ca_cert_path() {
+    const REFUSED: &str = "invalid rustbgpd TLS configuration";
+    const DATABASE_URL: &str = "is not a valid PostgreSQL URL";
     let ca = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/src/bgp/testdata/server-cert.pem"
     );
-    write_directory(
-        directory.path(),
-        &variant(&[(
-            "  backend: mock\n",
-            &format!(
-                "  backend: rustbgpd\n  rustbgpd: {{endpoint: \"https://192.0.2.1:50051\", \
-                 bearer_token_env: PREFIXD_PARITY_TOKEN, ca_cert_path: {ca}}}\n"
-            ),
-        )]),
-    );
-    let empty = directory.path().join("empty.pem");
-    std::fs::write(&empty, "").unwrap();
-    let check = |bundle: Option<&Path>| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_prefixd"));
-        command
-            .arg("--check")
-            .arg("--config")
-            .arg(directory.path())
-            .env_remove("DATABASE_URL")
-            .env_remove("PREFIXD_API_TOKEN")
-            .env_remove("SSL_CERT_DIR")
-            .env("PREFIXD_PARITY_TOKEN", "parity-token");
-        match bundle {
-            Some(bundle) => command.env("SSL_CERT_FILE", bundle),
-            None => command.env_remove("SSL_CERT_FILE"),
+    for ca_cert_path in [format!(", ca_cert_path: {ca}"), String::new()] {
+        let directory = tempfile::tempdir().unwrap();
+        write_directory(
+            directory.path(),
+            &variant(&[(
+                "  backend: mock\n",
+                &format!(
+                    "  backend: rustbgpd\n  rustbgpd: {{endpoint: \"https://192.0.2.1:50051\", \
+                     bearer_token_env: PREFIXD_PARITY_TOKEN{ca_cert_path}}}\n"
+                ),
+            )]),
+        );
+        let empty = directory.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        let run = |check: bool, bundle: Option<&Path>| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_prefixd"));
+            if check {
+                command.arg("--check").env_remove("DATABASE_URL");
+            } else {
+                command.env("DATABASE_URL", "not-a-database-url");
+            }
+            command
+                .arg("--config")
+                .arg(directory.path())
+                .env_remove("PREFIXD_API_TOKEN")
+                .env_remove("SSL_CERT_DIR")
+                .env("PREFIXD_PARITY_TOKEN", "parity-token");
+            match bundle {
+                Some(bundle) => command.env("SSL_CERT_FILE", bundle),
+                None => command.env_remove("SSL_CERT_FILE"),
+            };
+            let output = command.output().unwrap();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            (output.status.success(), text)
         };
-        command.output().unwrap()
-    };
-    // Negative control: with the host's CAs the same configuration passes.
-    let output = check(None);
-    assert!(output.status.success(), "{:?}", stderr_lines(&output));
-    let output = check(Some(&empty));
-    let lines = stderr_lines(&output);
-    assert_eq!(output.status.code(), Some(1), "{lines:?}");
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.contains("invalid rustbgpd TLS configuration")),
-        "{lines:?}"
-    );
+        let configured = !ca_cert_path.is_empty();
+        // Control: with the host's CAs, both configurations pass.
+        let (passed, text) = run(true, None);
+        assert!(passed, "configured={configured}: {text}");
+        let (passed, text) = run(true, Some(&empty));
+        assert_eq!(passed, configured, "{text}");
+        assert_eq!(text.contains(REFUSED), !configured, "{text}");
+        let (passed, text) = run(false, Some(&empty));
+        assert!(!passed, "configured={configured}: {text}");
+        assert_eq!(text.contains(REFUSED), !configured, "{text}");
+        assert!(text.contains(DATABASE_URL), "{text}");
+    }
 }
