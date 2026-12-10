@@ -137,6 +137,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   suite runs against immutable pins of both releases, and the rustbgpd proto is
   now the v0.86.0 release asset. The minimum stays v0.83.0, startup still
   refuses older daemons, and Compose still pins v0.83.0.
+- **The native HTTPS listener uses axum-server 0.9.2.** Graceful shutdown now
+  closes connections that have not finished their TLS handshake, instead of
+  waiting up to 10 seconds for the handshake timeout. Request handling and
+  timeouts are otherwise unchanged. axum-server 0.9 enables TLS 1.2 in its own
+  defaults, but prefixd sets the listener's policy itself and still refuses it.
 
 ### Fixed
 

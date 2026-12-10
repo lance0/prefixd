@@ -127,6 +127,8 @@ mod tests {
 
     struct Listener {
         address: SocketAddr,
+        handle: axum_server::Handle<SocketAddr>,
+        server: tokio::task::JoinHandle<io::Result<()>>,
         root: String,
         leaf: String,
         key: String,
@@ -152,10 +154,12 @@ mod tests {
             .acceptor(HttpsAcceptor::new(&tls, mtls).unwrap())
             .handle(handle.clone());
         let router = Router::new().route("/", get(|| async { "ok" }));
-        tokio::spawn(server.serve(router.into_make_service()));
+        let server = tokio::spawn(server.serve(router.into_make_service()));
         let address = handle.listening().await.unwrap();
         Listener {
             address,
+            handle,
+            server,
             root,
             leaf,
             key,
@@ -296,6 +300,36 @@ mod tests {
             connect(&listener, false, &[&TLS13], aws_lc_rs::DEFAULT_KX_GROUPS)
                 .await
                 .is_err()
+        );
+    }
+
+    /// A client that connects and never finishes its handshake does not hold up
+    /// graceful shutdown until the 10-second handshake timeout.
+    #[tokio::test(start_paused = true)]
+    async fn graceful_shutdown_does_not_wait_for_an_unfinished_handshake() {
+        let (_capture, _guard) = capture_logs();
+        let listener = listen(false).await;
+        let _stalled = tokio::net::TcpStream::connect(listener.address)
+            .await
+            .unwrap();
+        // Yielding keeps the paused clock still until the server counts the
+        // connection.
+        for _ in 0..10_000 {
+            if listener.handle.connection_count() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(listener.handle.connection_count(), 1);
+        let start = tokio::time::Instant::now();
+        listener
+            .handle
+            .graceful_shutdown(Some(Duration::from_secs(30)));
+        listener.server.await.unwrap().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
         );
     }
 }
