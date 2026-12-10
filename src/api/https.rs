@@ -150,7 +150,8 @@ mod tests {
             ca_path: Some(write("ca.pem", &root)),
         };
         let handle = axum_server::Handle::new();
-        let server = axum_server::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = crate::api::bounded_server(listener)
             .acceptor(HttpsAcceptor::new(&tls, mtls).unwrap())
             .handle(handle.clone());
         let router = Router::new().route("/", get(|| async { "ok" }));
@@ -166,16 +167,14 @@ mod tests {
         }
     }
 
-    /// Connects with a rustls client limited to `versions` and `groups`,
-    /// presenting the fixture certificate when `mtls`, and completes one
-    /// request. Returns the negotiated version and group, and whether the
-    /// server asked for another key share.
-    async fn connect(
+    /// A rustls client limited to `versions` and `groups` that presents the
+    /// fixture certificate when `mtls`.
+    fn client_config(
         listener: &Listener,
         mtls: bool,
         versions: &[&'static rustls::SupportedProtocolVersion],
         groups: &[&'static dyn SupportedKxGroup],
-    ) -> Result<(ProtocolVersion, NamedGroup, HandshakeKind), io::Error> {
+    ) -> rustls::ClientConfig {
         let provider = Arc::new(rustls::crypto::CryptoProvider {
             kx_groups: groups.to_vec(),
             ..aws_lc_rs::default_provider()
@@ -188,7 +187,7 @@ mod tests {
             .with_protocol_versions(versions)
             .unwrap()
             .with_root_certificates(roots);
-        let config = if mtls {
+        if mtls {
             builder
                 .with_client_auth_cert(
                     vec![CertificateDer::from_pem_slice(listener.leaf.as_bytes()).unwrap()],
@@ -197,7 +196,19 @@ mod tests {
                 .unwrap()
         } else {
             builder.with_no_client_auth()
-        };
+        }
+    }
+
+    /// Connects with [`client_config`] and completes one request. Returns the
+    /// negotiated version and group, and whether the server asked for another
+    /// key share.
+    async fn connect(
+        listener: &Listener,
+        mtls: bool,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        groups: &[&'static dyn SupportedKxGroup],
+    ) -> Result<(ProtocolVersion, NamedGroup, HandshakeKind), io::Error> {
+        let config = client_config(listener, mtls, versions, groups);
         let address = listener.address;
         tokio::task::spawn_blocking(move || {
             let mut socket = std::net::TcpStream::connect(address)?;
@@ -393,5 +404,47 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    /// After the handshake, a client that sends nothing is closed at the
+    /// first-request limit, which starts only once the handshake is done: a
+    /// handshake that starts 5 seconds after accept moves the close by 5 seconds.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_sends_nothing_after_the_handshake_is_closed_with_and_without_mtls() {
+        let (_capture, _guard) = capture_logs();
+        let handshake_delay = Duration::from_secs(5);
+        for mtls in [false, true] {
+            let listener = listen(mtls).await;
+            let config = client_config(&listener, mtls, &[&TLS13], aws_lc_rs::DEFAULT_KX_GROUPS);
+            let socket = tokio::net::TcpStream::connect(listener.address)
+                .await
+                .unwrap();
+            // Yielding keeps the paused clock still until the server has
+            // accepted, so the delay below runs after accept.
+            for _ in 0..10_000 {
+                if listener.handle.connection_count() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(listener.handle.connection_count(), 1);
+            let accepted = tokio::time::Instant::now();
+            tokio::time::sleep(handshake_delay).await;
+            let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect("127.0.0.1".try_into().unwrap(), socket)
+                .await
+                .unwrap();
+            let closed = crate::api::listener::tests::closed_after(&mut tls).await;
+            assert_eq!(
+                closed.as_secs(),
+                crate::api::listener::FIRST_REQUEST_TIMEOUT.as_secs(),
+                "mtls={mtls}"
+            );
+            assert_eq!(
+                accepted.elapsed().as_secs(),
+                (handshake_delay + crate::api::listener::FIRST_REQUEST_TIMEOUT).as_secs(),
+                "mtls={mtls}"
+            );
+        }
     }
 }

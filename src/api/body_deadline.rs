@@ -412,10 +412,9 @@ mod tests {
     async fn both_http_versions_time_out() {
         for http2 in [false, true] {
             let f = fixture(AuthMode::None);
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let server = axum_server::from_tcp(listener).unwrap();
+            let server = crate::api::bounded_server(listener);
             let service = f.app.clone().into_make_service();
             tokio::spawn(async move { server.serve(service).await });
             let client = reqwest::Client::builder().no_proxy();
@@ -456,8 +455,8 @@ mod tests {
         let f = fixture(AuthMode::None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = f.app.clone();
-        tokio::spawn(async move { axum::serve(listener, app).await });
+        let server = crate::api::bounded_server(listener);
+        tokio::spawn(server.serve(f.app.clone().into_make_service()));
         let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
         socket
             .write_all(

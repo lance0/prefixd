@@ -93,6 +93,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under `fastnetmon-hostgroup`. Send host alerts with `alert_scope: "host"` or
   without it.
 
+- **The listener now closes a connection that does not send a request in time.**
+  A new connection must send its first complete request head within 10 seconds
+  of the TLS handshake, or of connecting over plain HTTP. An HTTP/1 connection
+  that idles 120 seconds between requests, or takes that long to send a request
+  head, is closed. A probe or script that opens a connection and waits before
+  sending must change. Clients whose pooled connections idle less than 120
+  seconds, such as Go's `net/http` and reqwest (90 seconds) or an nginx upstream
+  (60 seconds), close them first and are unaffected. A client with an unbounded
+  pool, such as a Python `requests.Session`, can send a request onto a
+  connection as it closes. Set a pool idle timeout under 120 seconds, or retry
+  only where a resend is safe: event ingest with the same external event ID,
+  which answers a duplicate as already recorded. Read the mitigation and audit
+  log before retrying any other change, and note that corroborator signals are
+  not deduplicated. See
+  [retrying after a connection error](docs/reference/api.md#retrying-after-a-connection-error).
+
+- **Compose gives the controller 65 seconds to stop, up from 35.** After the
+  30-second drain, the listener now gives open connections up to 30 seconds
+  over plain HTTP as well as HTTPS. If you set your own `stop_grace_period` or
+  systemd `TimeoutStopSec`, make it longer than the drain plus 30 seconds. See
+  [shutdown](docs/reference/configuration.md#shutdown).
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -133,6 +155,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   families. The configuration reference now documents every
   outbound TLS client; see
   [outbound connections](docs/reference/configuration.md#outbound-connections).
+- **Listener connection timeouts.** A client that connected, or finished its TLS
+  handshake, and then sent nothing could hold a connection and its task until it
+  disconnected. The listener now sets a 10-second limit on a connection's first
+  request and a 120-second limit on each HTTP/1 request head, which also closes
+  idle HTTP/1 keep-alive connections. Both apply to plain HTTP, HTTPS and mTLS.
+  Neither cuts a request whose head has arrived. An HTTP/2 connection is limited
+  only until its first request, and an upgraded WebSocket is not limited. Plain
+  HTTP now uses the same server as HTTPS, so its graceful shutdown also gives
+  open connections at most 30 seconds. The shutdown log now says
+  `drain complete, closing the listener` after the drain, and
+  `graceful shutdown complete` only once the listener has closed. See
+  [connection timeouts](docs/reference/configuration.md#connection-timeouts).
 
 ### Added
 

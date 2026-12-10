@@ -166,7 +166,8 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let app = app.clone();
-            tokio::spawn(async move { axum::serve(listener, app).await });
+            let server = crate::api::bounded_server(listener);
+            tokio::spawn(server.serve(app.into_make_service()));
             Self(TcpStream::connect(address).await.unwrap())
         }
 
@@ -394,10 +395,9 @@ mod tests {
                     next.run(request)
                 },
             ));
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            listener.set_nonblocking(true).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let server = axum_server::from_tcp(listener).unwrap();
+            let server = crate::api::bounded_server(listener);
             let service = app.into_make_service_with_connect_info::<SocketAddr>();
             tokio::spawn(async move { server.serve(service).await });
             let client = reqwest::Client::builder()
