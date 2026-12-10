@@ -362,6 +362,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         start_plain_server(&listen, router, state).await?;
     }
+    tracing::info!("graceful shutdown complete");
 
     Ok(())
 }
@@ -412,15 +413,17 @@ async fn start_tls_server(
     Ok(())
 }
 
-/// Starts the listener's graceful shutdown, with 30 seconds for open
-/// connections, once the shutdown signal and drain finish.
+/// Starts the listener's graceful shutdown once the shutdown signal and drain
+/// finish, giving open connections [`GRACEFUL_SHUTDOWN_TIMEOUT`].
+///
+/// [`GRACEFUL_SHUTDOWN_TIMEOUT`]: prefixd::api::GRACEFUL_SHUTDOWN_TIMEOUT
 fn shutdown_handle(state: Arc<AppState>) -> axum_server::Handle<std::net::SocketAddr> {
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
 
     tokio::spawn(async move {
         shutdown_signal(state).await;
-        shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(30)));
+        shutdown_handle.graceful_shutdown(Some(prefixd::api::GRACEFUL_SHUTDOWN_TIMEOUT));
     });
 
     handle
@@ -470,6 +473,7 @@ async fn shutdown_signal(state: Arc<AppState>) {
     let final_active = state.repo.count_active_global().await.unwrap_or(0);
     tracing::info!(
         active_mitigations = final_active,
-        "graceful shutdown complete"
+        open_connection_timeout_seconds = prefixd::api::GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
+        "drain complete, closing the listener"
     );
 }

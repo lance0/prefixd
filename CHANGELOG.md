@@ -83,12 +83,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The listener now closes a connection that does not send a request in time.**
   A new connection must send its first complete request head within 10 seconds
   of the TLS handshake, or of connecting over plain HTTP. An HTTP/1 connection
-  that idles 30 seconds between requests, or takes that long to send a request
-  head, is closed. Detectors, `prefixdctl` and browsers send at once and reopen
-  idle connections, so they are unaffected. A probe or script that opens a
-  connection and waits before sending, or reuses an HTTP/1 connection after more
-  than 30 seconds without retrying, must change. See
+  that idles 120 seconds between requests, or takes that long to send a request
+  head, is closed. A probe or script that opens a connection and waits before
+  sending must change. Clients whose pooled connections idle less than 120
+  seconds, such as Go's `net/http` and reqwest (90 seconds) or an nginx upstream
+  (60 seconds), close them first and are unaffected. A client with an unbounded
+  pool, such as a Python `requests.Session`, can send a request onto a
+  connection as it closes. It should retry a `POST` after a transport error,
+  with the same event ID for ingest, or set a pool idle timeout under 120
+  seconds. See
   [connection timeouts](docs/reference/configuration.md#connection-timeouts).
+
+- **Compose gives the controller 65 seconds to stop, up from 35.** After the
+  30-second drain, the listener now gives open connections up to 30 seconds
+  over plain HTTP as well as HTTPS. If you set your own `stop_grace_period` or
+  systemd `TimeoutStopSec`, make it longer than the drain plus 30 seconds. See
+  [shutdown](docs/reference/configuration.md#shutdown).
 
 ### Security
 
@@ -123,11 +133,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Listener connection timeouts.** A client that connected, or finished its TLS
   handshake, and then sent nothing could hold a connection and its task until it
   disconnected. The listener now sets a 10-second limit on a connection's first
-  request and a 30-second limit on each HTTP/1 request head, which also closes
+  request and a 120-second limit on each HTTP/1 request head, which also closes
   idle HTTP/1 keep-alive connections. Both apply to plain HTTP, HTTPS and mTLS.
-  An HTTP/2 connection is limited only until its first request, and an upgraded
-  WebSocket is not limited. Plain HTTP now uses the same server as HTTPS, so its
-  graceful shutdown also gives open connections at most 30 seconds. See
+  Neither cuts a request whose head has arrived. An HTTP/2 connection is limited
+  only until its first request, and an upgraded WebSocket is not limited. Plain
+  HTTP now uses the same server as HTTPS, so its graceful shutdown also gives
+  open connections at most 30 seconds. The shutdown log now says
+  `drain complete, closing the listener` after the drain, and
+  `graceful shutdown complete` only once the listener has closed. See
   [connection timeouts](docs/reference/configuration.md#connection-timeouts).
 
 ### Added

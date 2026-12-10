@@ -12,10 +12,17 @@ use tokio::net::TcpListener;
 pub const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// HTTP/1: a request head must be complete within this time of the connection
-/// becoming ready for it. hyper starts it when the previous response ends, so
-/// it also closes a keep-alive connection that idles this long. It matches
-/// hyper's own default and the 30-second request body limit.
-pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// becoming ready for it. hyper has no separate idle limit and starts this one
+/// when the previous response ends, so it also closes a keep-alive connection
+/// that idles this long. It is longer than common client pools keep an idle
+/// connection (Go and reqwest 90 seconds, nginx upstream 60 seconds), so those
+/// clients close first and never write a request onto a closing connection.
+/// The first request is still held to [`FIRST_REQUEST_TIMEOUT`].
+pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// After the shutdown drain, how long open connections get to finish before
+/// the listener closes them. See `docs/reference/configuration.md#shutdown`.
+pub const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The listener's server, with both limits set. Startup and the tests use it.
 pub fn bounded_server(listener: TcpListener) -> Server<SocketAddr> {
@@ -29,7 +36,11 @@ pub fn bounded_server(listener: TcpListener) -> Server<SocketAddr> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use axum::{Router, extract::ws::WebSocketUpgrade, routing::get};
+    use axum::{
+        Router,
+        extract::{Path, ws::WebSocketUpgrade},
+        routing::get,
+    };
     use tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
@@ -41,22 +52,30 @@ pub(crate) mod tests {
     /// How long a test waits for a close that should already have happened.
     const NEVER: Duration = Duration::from_secs(600);
 
-    /// Serves `/` and a WebSocket echo at `/ws` through [`bounded_server`].
+    /// Serves `/`, `/slow/{seconds}` and a WebSocket echo at `/ws` through
+    /// [`bounded_server`].
     async fn listen() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let router = Router::new().route("/", get(|| async { "ok" })).route(
-            "/ws",
-            get(|ws: WebSocketUpgrade| async {
-                ws.on_upgrade(|mut socket| async move {
-                    while let Some(Ok(message)) = socket.recv().await {
-                        if socket.send(message).await.is_err() {
-                            break;
+        let slow = |Path(seconds): Path<u64>| async move {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            "ok"
+        };
+        let router = Router::new()
+            .route("/", get(|| async { "ok" }))
+            .route("/slow/{seconds}", get(slow))
+            .route(
+                "/ws",
+                get(|ws: WebSocketUpgrade| async {
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if socket.send(message).await.is_err() {
+                                break;
+                            }
                         }
-                    }
-                })
-            }),
-        );
+                    })
+                }),
+            );
         tokio::spawn(bounded_server(listener).serve(router.into_make_service()));
         address
     }
@@ -74,15 +93,14 @@ pub(crate) mod tests {
         start.elapsed()
     }
 
-    /// Sends one keep-alive request and reads its whole response.
-    async fn request(socket: &mut TcpStream) {
-        socket
-            .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
-            .await
-            .unwrap();
+    /// Sends one keep-alive request for `path` and reads its whole response.
+    async fn request(socket: &mut TcpStream, path: &str) {
+        let head = format!("GET {path} HTTP/1.1\r\nhost: x\r\n\r\n");
+        socket.write_all(head.as_bytes()).await.unwrap();
         let mut response = Vec::new();
         while !response.ends_with(b"\r\n\r\nok") {
-            response.push(socket.read_u8().await.unwrap());
+            let byte = socket.read_u8().await;
+            response.push(byte.expect("the listener closed the connection"));
         }
         assert!(response.starts_with(b"HTTP/1.1 200 OK"));
     }
@@ -109,7 +127,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_idle_keep_alive_connection_is_closed_at_the_header_read_timeout() {
         let mut socket = TcpStream::connect(listen().await).await.unwrap();
-        request(&mut socket).await;
+        request(&mut socket, "/").await;
         let closed = closed_after(&mut socket).await;
         assert_eq!(closed.as_secs(), HEADER_READ_TIMEOUT.as_secs());
     }
@@ -119,7 +137,7 @@ pub(crate) mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_partial_later_request_head_is_closed_at_the_header_read_timeout() {
         let mut socket = TcpStream::connect(listen().await).await.unwrap();
-        request(&mut socket).await;
+        request(&mut socket, "/").await;
         let start = Instant::now();
         tokio::time::sleep(HEADER_READ_TIMEOUT / 2).await;
         socket
@@ -128,6 +146,22 @@ pub(crate) mod tests {
             .unwrap();
         closed_after(&mut socket).await;
         assert_eq!(start.elapsed().as_secs(), HEADER_READ_TIMEOUT.as_secs());
+    }
+
+    /// Neither limit cuts a request whose head has arrived: a handler slower than
+    /// the first-request limit, then one slower than the head limit on the same
+    /// connection, both answer.
+    #[tokio::test(start_paused = true)]
+    async fn slow_handlers_are_not_cut_by_either_limit() {
+        let mut socket = TcpStream::connect(listen().await).await.unwrap();
+        for wait in [
+            FIRST_REQUEST_TIMEOUT + Duration::from_secs(5),
+            HEADER_READ_TIMEOUT + Duration::from_secs(30),
+        ] {
+            let start = Instant::now();
+            request(&mut socket, &format!("/slow/{}", wait.as_secs())).await;
+            assert_eq!(start.elapsed().as_secs(), wait.as_secs());
+        }
     }
 
     /// Once upgraded, a WebSocket is outside both limits.

@@ -12,7 +12,7 @@ mod routes;
 
 pub use auth::require_auth;
 pub use https::HttpsAcceptor;
-pub use listener::bounded_server;
+pub use listener::{GRACEFUL_SHUTDOWN_TIMEOUT, bounded_server};
 pub use openapi::ApiDoc;
 pub use ratelimit::RateLimiter;
 pub use routes::*;

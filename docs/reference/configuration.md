@@ -62,16 +62,26 @@ that misses one is disconnected without a response.
 | --- | --- | --- | --- |
 | TLS handshake | 10 seconds | When the connection is accepted (HTTPS and mTLS) | When the handshake completes |
 | First request | 10 seconds | When the handshake completes, or when a plain HTTP connection is accepted | When the first request head, HTTP/1 or HTTP/2, is complete |
-| HTTP/1 request head | 30 seconds | When the connection is ready for a request: after the previous response, or after the first bytes of a new connection | When that request head is complete |
+| HTTP/1 request head | 120 seconds | When the connection is ready for a request: after the previous response, or after the first bytes of a new connection | When that request head is complete |
 | Request body | 30 seconds | When the controller first reads the body | See [request body timeout](api.md#request-body-timeout) |
 
 A connection that never sends a request is closed within 20 seconds over TLS,
 or 10 seconds over plain HTTP. Detectors, `prefixdctl` and browsers send their
 request as soon as the connection opens, so 10 seconds leaves a slow link plenty
-of time. The HTTP/1 request head limit is hyper's own default and matches the
-request body limit. hyper starts it when a response ends, so it also closes an
-HTTP/1 keep-alive connection that idles 30 seconds between requests; the client
-opens a new connection for its next request.
+of time. Neither limit applies once a request head has arrived, so a slow
+handler is not cut off.
+
+hyper has no separate HTTP/1 idle limit. It starts the request head limit when
+a response ends, so the listener also closes an HTTP/1 keep-alive connection
+that idles 120 seconds between requests. That is longer than common client
+connection pools keep an idle connection: Go's `net/http` and reqwest close one
+after 90 seconds, and an nginx upstream `keepalive_timeout` defaults to 60
+seconds. Those clients close the connection first and are unaffected. A client
+whose pool keeps idle connections without a limit, such as a Python
+`requests.Session`, can send a request just as the listener closes the
+connection and get a connection error. It should retry a `POST` after a
+transport error, with the same event ID for ingest, or set a pool idle timeout
+under 120 seconds.
 
 An HTTP/2 connection is limited only until its first request. After that, an
 idle HTTP/2 connection stays open until the client closes it or shutdown starts,
@@ -992,16 +1002,20 @@ shutdown:
 ```
 
 Shutdown signals reconciliation to stop and waits for the configured drain
-period before continuing server shutdown. The listener then stops accepting
-connections and gives open ones up to 30 seconds to finish. This wait does not
-prove that in-flight requests or reconciliation have completed. Shutdown does not withdraw rules from
-the independent speaker. Controller-driven TTL cleanup requires the controller
-to run; unleased rules can remain while prefixd is stopped.
+period before continuing server shutdown. The drain does not prove that
+in-flight requests or reconciliation have completed. After it, the listener
+stops accepting connections and gives open ones up to 30 seconds
+(`GRACEFUL_SHUTDOWN_TIMEOUT` in `src/api/listener.rs`) to finish, then closes
+them. Idle connections close at once, so only a request still in progress uses
+that time. Shutdown does not withdraw rules from the independent speaker.
+Controller-driven TTL cleanup requires the controller to run; unleased rules
+can remain while prefixd is stopped.
 
-The service manager must wait longer than the drain before it kills prefixd.
-The Compose controller services set `stop_grace_period: 35s` for the shipped
-30 seconds, and systemd's default `TimeoutStopSec` is 90 seconds. Raise them
-with `drain_timeout_seconds`. Lease renewal continues during the drain, so the
+The service manager must wait longer than the drain plus those 30 seconds
+before it kills prefixd. With the shipped 30-second drain, that is up to 60
+seconds. The Compose controller services set `stop_grace_period: 65s`, and
+systemd's default `TimeoutStopSec` is 90 seconds. Raise them with
+`drain_timeout_seconds`. Lease renewal continues during the drain, so the
 drain does not shorten the time leased rules survive after prefixd exits.
 
 Only `drain_timeout_seconds` is accepted in `shutdown`; unknown fields cause a

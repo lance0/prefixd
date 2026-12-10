@@ -4190,9 +4190,12 @@ connection to the dashboard closes too.
 **Known limit:** a client that is still sending a large body when an early response
 arrives can lose that response. This header might not prevent that.
 
-An HTTP/1 connection that stays idle for 30 seconds between requests is closed.
-Open a new one for the next request. See
-[connection timeouts](configuration.md#connection-timeouts).
+An HTTP/1 connection that stays idle for 120 seconds between requests is closed.
+Clients whose connection pools close idle connections sooner, such as Go's
+`net/http` and reqwest at 90 seconds, are unaffected. A client with an unbounded
+pool, such as a Python `requests.Session`, should retry a `POST` after a
+transport error, with the same event ID for ingest, or set a pool idle timeout
+under 120 seconds. See [connection timeouts](configuration.md#connection-timeouts).
 
 ### Standby controller
 

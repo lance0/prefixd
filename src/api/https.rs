@@ -407,16 +407,29 @@ mod tests {
     }
 
     /// After the handshake, a client that sends nothing is closed at the
-    /// first-request limit, which starts only once the handshake is done.
+    /// first-request limit, which starts only once the handshake is done: a
+    /// handshake that starts 5 seconds after accept moves the close by 5 seconds.
     #[tokio::test(start_paused = true)]
     async fn a_client_that_sends_nothing_after_the_handshake_is_closed_with_and_without_mtls() {
         let (_capture, _guard) = capture_logs();
+        let handshake_delay = Duration::from_secs(5);
         for mtls in [false, true] {
             let listener = listen(mtls).await;
             let config = client_config(&listener, mtls, &[&TLS13], aws_lc_rs::DEFAULT_KX_GROUPS);
             let socket = tokio::net::TcpStream::connect(listener.address)
                 .await
                 .unwrap();
+            // Yielding keeps the paused clock still until the server has
+            // accepted, so the delay below runs after accept.
+            for _ in 0..10_000 {
+                if listener.handle.connection_count() == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(listener.handle.connection_count(), 1);
+            let accepted = tokio::time::Instant::now();
+            tokio::time::sleep(handshake_delay).await;
             let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
                 .connect("127.0.0.1".try_into().unwrap(), socket)
                 .await
@@ -425,6 +438,11 @@ mod tests {
             assert_eq!(
                 closed.as_secs(),
                 crate::api::listener::FIRST_REQUEST_TIMEOUT.as_secs(),
+                "mtls={mtls}"
+            );
+            assert_eq!(
+                accepted.elapsed().as_secs(),
+                (handshake_delay + crate::api::listener::FIRST_REQUEST_TIMEOUT).as_secs(),
                 "mtls={mtls}"
             );
         }
