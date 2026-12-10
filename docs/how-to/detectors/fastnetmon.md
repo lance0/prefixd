@@ -55,7 +55,10 @@ The mapping is deliberately narrow:
 **Vector rule.** A ban must carry `incoming_udp_pps`, `incoming_tcp_pps`,
 `incoming_syn_tcp_pps` and `incoming_icmp_pps` as nonnegative integers, with
 SYN no greater than TCP, since SYN packets are TCP packets. Anything else is
-refused with `400` rather than read as zero. The host rule then applies:
+refused with `400` rather than read as zero. If FastNetMon ever reports SYN
+above TCP, for example because it averages the two counters separately, that
+ban is refused rather than classified; check the controller log for
+`exceeds incoming_tcp_pps`. The host rule then applies:
 `syn_flood` when SYN is more than 60% of TCP and above UDP; otherwise the
 protocol with the most packets per second, ties going to UDP, then ICMP, then
 TCP (`ack_flood`); all zero is `unknown`. FastNetMon's published example
@@ -66,8 +69,14 @@ prefixd finds this source's ban with the same `attack_uuid` and withdraws the
 rules that ban created or last extended, through the shared withdrawal
 lifecycle: each withdrawal keeps its original rule, actor, reason and
 operation ID across retries. A failed or ambiguous delete answers `503` and
-stays pending; resend the unban. An unban whose `attack_uuid` matches no ban
-from this source answers `404`, since there is nothing to withdraw.
+stays pending; resend the unban. A later ban for the same network under a new
+`attack_uuid` extends the rule, and then only that later attack's unban
+withdraws it. An unban whose `attack_uuid` matches no ban from this source,
+including a host ban, answers `202` with `no_active_mitigation`, like any unban
+with nothing to withdraw. Having no destination, it is not stored, and its
+`event_id` is the nil UUID. An unban that arrives while its ban is still in
+admission gets the same answer; the rule the ban then installs runs until its
+TTL.
 
 ### Set up total-hostgroup ingestion
 
@@ -107,7 +116,12 @@ revoking prefix authority never touches host mitigation
 FastNetMon Advanced runs `notify_script_hostgroup_path` with the alert JSON on
 stdin. Its web callback cannot carry a credential, so use a script that adds
 the token and posts the JSON unchanged. This sketch has not been qualified
-against a running FastNetMon Advanced:
+against a running FastNetMon Advanced. In particular, FastNetMon's two
+published total-hostgroup examples carry different `attack_uuid` values, and
+its documentation does not say whether an unban repeats its ban's
+`attack_uuid`. prefixd assumes it does. If it does not, every hostgroup unban
+answers `no_active_mitigation` and nothing is withdrawn early: each rule runs
+until its TTL expires and the controller withdraws it.
 
 ```bash
 #!/bin/sh
@@ -118,8 +132,8 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat /etc/prefixd/hostgroup.tok
     -H "Content-Type: application/json" --data-binary "$payload"
 ```
 
-Treat `400`, `403`, `404` and `422` as final, and never resend a refused prefix
-as a host event. Resend on `503`.
+Treat `400`, `403` and `422` as final, and never resend a refused prefix as a
+host event. Resend on `503`.
 
 ### Prefix events from a shim
 

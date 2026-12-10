@@ -111,10 +111,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its vector from the counters and no ports. It needs a credential bound to
   `fastnetmon-hostgroup` and passes every prefix guardrail, so only a portless
   `udp_flood` prefix police playbook installs a rule. The unban needs only
-  `attack_uuid` and withdraws what that ban created. A ban with no network,
-  several networks, a single address or malformed counters is refused with
-  `400`, and an unban for an unknown `attack_uuid` with `404`. Per-network
-  hostgroups and FastNetMon Community stay host-only. See
+  `attack_uuid` and withdraws what that ban created or last extended. A ban
+  with no network, several networks, a single address or malformed counters is
+  refused with `400`. An unban for an `attack_uuid` this source never banned
+  answers `no_active_mitigation` and is not stored. Per-network hostgroups and
+  FastNetMon Community stay host-only. See
   [carpet bombing and prefix events](docs/how-to/detectors/fastnetmon.md#carpet-bombing-and-prefix-events).
 
 ### Changed

@@ -670,8 +670,8 @@ pub struct FastNetMonPayload {
     pub action: String,
     /// Victim IP address under attack; required for host alerts, absent from
     /// total-hostgroup alerts
-    #[serde(default)]
-    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
     /// Scope of the alert: "host" (or absent) or "hostgroup" (FastNetMon
     /// Advanced total hostgroup)
     #[serde(default)]
@@ -868,11 +868,10 @@ fn classify_fastnetmon(
     tag = "signals",
     request_body = FastNetMonPayload,
     responses(
-        (status = 202, description = "Event accepted", body = EventResponse),
+        (status = 202, description = "Event accepted. A total-hostgroup unban whose `attack_uuid` matches no ban from this source answers `no_active_mitigation` with the nil `event_id`; it is not persisted", body = EventResponse),
         (status = 400, description = "Malformed payload, an unsupported `alert_scope`, or a total-hostgroup ban without exactly one network or with malformed counters"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
-        (status = 404, description = "A total-hostgroup unban whose `attack_uuid` matches no ban from this source; nothing to withdraw"),
         (status = 422, description = "Guardrail refusal, including every detector prefix admission check"),
         (status = 503, description = "An unban's delete failed or is ambiguous; the intent is pending and a resend is safe"),
     )
@@ -917,17 +916,16 @@ async fn ingest_fastnetmon_inner(
     }
 
     // Validate required fields
-    if payload.ip.is_empty() {
+    let Some(ip) = payload.ip.clone().filter(|ip| !ip.is_empty()) else {
         return Err(AppError(PrefixdError::InvalidRequest(
             "missing required field: ip".into(),
         )));
-    }
+    };
 
     // Validate IP address
-    if payload.ip.parse::<IpAddr>().is_err() {
+    if ip.parse::<IpAddr>().is_err() {
         return Err(AppError(PrefixdError::InvalidRequest(format!(
-            "invalid IP address: '{}'",
-            payload.ip
+            "invalid IP address: '{ip}'"
         ))));
     }
 
@@ -986,7 +984,7 @@ async fn ingest_fastnetmon_inner(
         event_id: external_event_id,
         timestamp,
         source: grant.source().to_string(),
-        victim_ip: payload.ip,
+        victim_ip: ip,
         vector,
         bps,
         pps,
@@ -1125,12 +1123,21 @@ async fn ingest_fastnetmon_hostgroup(
                 .map_err(|error| {
                     tracing::warn!(%error, source = %grant.source(), "hostgroup unban ban lookup failed");
                     AppError(PrefixdError::UnbanStorageUnavailable)
-                })?
-                .ok_or_else(|| {
-                    AppError(PrefixdError::NotFound(format!(
-                        "no total-hostgroup ban with attack_uuid {external_id:?} was recorded for this source; nothing to withdraw"
-                    )))
                 })?;
+            let Some(ban) = ban else {
+                // No ban from this source, so no destination to record an
+                // unban against: answer as any unban with nothing to withdraw,
+                // without persisting it. The nil event ID marks that.
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(EventResponse::new(
+                        Uuid::nil(),
+                        Some(external_id),
+                        "no_active_mitigation",
+                        None,
+                    )),
+                ));
+            };
             input.victim_ip = ban.victim_ip;
             handle_unban_with_selection(state, grant, input, UnbanSelection::Episode).await
         }
@@ -2088,7 +2095,7 @@ mod tests {
             "../../../tests/fixtures/fastnetmon/total-hostgroup-ban.json"
         ))
         .unwrap();
-        assert!(ban.ip.is_empty());
+        assert!(ban.ip.is_none());
         // UDP 5948 pps leads TCP 5075, whose SYN share is 30%.
         assert_eq!(
             classify_fastnetmon_hostgroup(ban.attack_details.as_ref()).unwrap(),
@@ -2112,7 +2119,7 @@ mod tests {
             "../../../tests/fixtures/fastnetmon/total-hostgroup-unban.json"
         ))
         .unwrap();
-        assert!(unban.ip.is_empty() && unban.hostgroup_networks.is_none());
+        assert!(unban.ip.is_none() && unban.hostgroup_networks.is_none());
         assert_eq!(
             unban.attack_details.unwrap().attack_uuid.as_deref(),
             Some("de36a7bb-f0f5-431f-8980-cb55a3b5a437")

@@ -105,12 +105,14 @@ fn settings() -> Settings {
     settings
 }
 
-fn prefix_playbook(action: PlaybookAction) -> Playbook {
+/// A prefix playbook. Discard and TCP vectors need a destination port.
+fn prefix_playbook(vector: AttackVector, action: PlaybookAction) -> Playbook {
     Playbook {
-        name: "hostgroup_udp".into(),
+        name: format!("hostgroup_{vector}"),
         match_criteria: PlaybookMatch {
-            vector: AttackVector::UdpFlood,
-            require_top_ports: action == PlaybookAction::Discard,
+            vector,
+            require_top_ports: action == PlaybookAction::Discard
+                || vector != AttackVector::UdpFlood,
             scope: EventScope::Prefix,
         },
         correlation: None,
@@ -125,7 +127,7 @@ fn prefix_playbook(action: PlaybookAction) -> Playbook {
     }
 }
 
-fn fixture_with(settings: Settings, action: PlaybookAction) -> Fixture {
+fn fixture_with(settings: Settings, prefix_playbooks: Vec<Playbook>) -> Fixture {
     let repo = Arc::new(MockRepository::new());
     let speaker = Arc::new(Speaker::default());
     let inventory = Inventory::new(vec![Customer {
@@ -136,7 +138,7 @@ fn fixture_with(settings: Settings, action: PlaybookAction) -> Fixture {
         services: vec![],
     }]);
     let mut playbooks = common::test_playbooks();
-    playbooks.playbooks.push(prefix_playbook(action));
+    playbooks.playbooks.extend(prefix_playbooks);
     let state = AppState::new(
         settings,
         inventory,
@@ -156,8 +158,15 @@ fn fixture_with(settings: Settings, action: PlaybookAction) -> Fixture {
     }
 }
 
+fn udp_police() -> Vec<Playbook> {
+    vec![prefix_playbook(
+        AttackVector::UdpFlood,
+        PlaybookAction::Police,
+    )]
+}
+
 fn fixture() -> Fixture {
-    fixture_with(settings(), PlaybookAction::Police)
+    fixture_with(settings(), udp_police())
 }
 
 /// The published ban with one network and the given attack ID.
@@ -265,9 +274,11 @@ async fn a_total_hostgroup_ban_and_unban_create_and_withdraw_one_prefix_rule() {
         .unwrap()
         .unwrap();
     assert_eq!(event.victim_ip, NETWORK);
-    assert_eq!(
-        event.raw_details.as_ref().unwrap()["hostgroup_name"],
-        "Customers_total"
+    let raw = event.raw_details.as_ref().unwrap();
+    assert_eq!(raw["hostgroup_name"], "Customers_total");
+    assert!(
+        raw.get("ip").is_none(),
+        "stored details invent an ip: {raw}"
     );
 
     // A resent ban is a duplicate, not a second rule.
@@ -320,19 +331,149 @@ async fn a_total_hostgroup_ban_and_unban_create_and_withdraw_one_prefix_rule() {
     );
 }
 
-/// An unban for an attack this source never banned has nothing to withdraw,
-/// and another source's ban with the same ID is not this source's.
+/// An unban for an attack this source never banned has nothing to withdraw:
+/// it answers `no_active_mitigation` and, with no destination, is not stored.
 #[tokio::test]
-async fn an_unban_for_an_unknown_attack_is_not_found() {
+async fn an_unban_for_an_unknown_attack_has_nothing_to_withdraw() {
     let f = fixture();
     let auth = token(&f, SOURCE);
     let (status, body) = send(&f.app, Some(&auth), &unban("never-banned")).await;
-    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-    assert!(
-        body["error"].as_str().unwrap().contains("never-banned"),
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "no_active_mitigation", "{body}");
+    assert_eq!(body["external_event_id"], "never-banned", "{body}");
+    assert_eq!(body["event_id"], uuid::Uuid::nil().to_string(), "{body}");
+    assert!(body["mitigation_id"].is_null(), "{body}");
+    assert_eq!(body["mitigation_ids"], json!([]), "{body}");
+    assert_eq!(written(&f).await, (0, 0, 0));
+}
+
+/// A FastNetMon host payload with this attack ID and address.
+fn host_alert(action: &str, ip: &str, uuid: &str) -> Value {
+    json!({
+        "action": action, "ip": ip, "alert_scope": "host",
+        "attack_details": {
+            "attack_uuid": uuid, "incoming_udp_pps": 5000, "total_incoming_pps": 5000,
+        }
+    })
+}
+
+/// The `attack_uuid` lookup is scoped to the caller's source in both
+/// directions. A hostgroup unban whose ID names a host ban leaves the host
+/// mitigation alone and stores nothing; a host unban whose ID names a
+/// hostgroup ban leaves the prefix rule alone.
+#[tokio::test]
+async fn an_attack_id_never_crosses_between_host_and_hostgroup_sources() {
+    let f = fixture();
+    let host = token(&f, "fastnetmon");
+    let hostgroup = token(&f, SOURCE);
+
+    let (status, body) = send(
+        &f.app,
+        Some(&host),
+        &host_alert("ban", "203.0.113.10", "shared-1"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let host_id: uuid::Uuid = body["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let before = written(&f).await;
+    let (status, body) = send(&f.app, Some(&hostgroup), &unban("shared-1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "no_active_mitigation", "{body}");
+    assert_eq!(
+        written(&f).await,
+        before,
+        "the hostgroup unban stored nothing"
+    );
+    assert_eq!(
+        f.repo
+            .get_mitigation(host_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MitigationStatus::Active
+    );
+    assert!(f.speaker.deleted.lock().unwrap().is_empty());
+
+    let (status, body) = send(&f.app, Some(&hostgroup), &ban(NETWORK, "shared-2")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let prefix_id: uuid::Uuid = body["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let (status, body) = send(
+        &f.app,
+        Some(&host),
+        &host_alert("unban", "203.0.113.10", "shared-2"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        body["mitigation_ids"],
+        json!([host_id.to_string()]),
         "{body}"
     );
-    assert_eq!(written(&f).await, (0, 0, 0));
+    assert_eq!(
+        f.repo
+            .get_mitigation(prefix_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        MitigationStatus::Active
+    );
+    let deleted = f.speaker.deleted.lock().unwrap().clone();
+    assert_eq!(deleted.len(), 1);
+    assert_eq!(deleted[0].nlri.dst_prefix, "203.0.113.10/32");
+}
+
+/// `ip` is optional in the payload only so hostgroup alerts can omit it: a
+/// host alert without one, with an empty one or with null is still `400`.
+#[tokio::test]
+async fn a_host_alert_still_needs_an_ip() {
+    let f = fixture();
+    let host = token(&f, "fastnetmon");
+    for ip in [None, Some(json!("")), Some(Value::Null)] {
+        let mut body = host_alert("ban", "203.0.113.10", "no-ip");
+        match &ip {
+            None => {
+                body.as_object_mut().unwrap().remove("ip");
+            }
+            Some(value) => body["ip"] = value.clone(),
+        }
+        let (status, response) = send(&f.app, Some(&host), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{ip:?}: {response}");
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("missing required field: ip"),
+            "{response}"
+        );
+        assert_eq!(written(&f).await, (0, 0, 0));
+    }
+}
+
+/// A later attack on the same network extends the rule, and only the attack
+/// that last drove it withdraws it.
+#[tokio::test]
+async fn only_the_attack_that_last_extended_a_rule_withdraws_it() {
+    let f = fixture();
+    let auth = token(&f, SOURCE);
+    let (_, first) = send(&f.app, Some(&auth), &ban(NETWORK, "attack-1")).await;
+    let id = first["mitigation_id"].clone();
+    let (status, second) = send(&f.app, Some(&auth), &ban(NETWORK, "attack-2")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{second}");
+    assert_eq!(second["status"], "extended", "{second}");
+    assert_eq!(second["mitigation_id"], id, "{second}");
+
+    let (status, body) = send(&f.app, Some(&auth), &unban("attack-1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "no_active_mitigation", "{body}");
+    assert!(f.speaker.deleted.lock().unwrap().is_empty());
+
+    let (status, body) = send(&f.app, Some(&auth), &unban("attack-2")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "withdrawn", "{body}");
+    assert_eq!(body["mitigation_id"], id, "{body}");
+    assert_eq!(f.speaker.deleted.lock().unwrap().len(), 1);
 }
 
 /// Without a hostgroup-bound credential, neither a ban nor an unban reaches
@@ -364,8 +505,23 @@ async fn hostgroup_alerts_need_a_credential_bound_to_the_hostgroup_source() {
         );
         assert_eq!(written(&f).await, (0, 0, 0));
     }
+    // A hostgroup token cannot send host alerts, with or without a scope.
+    let hostgroup = token(&f, SOURCE);
+    let mut unscoped = host_alert("ban", "203.0.113.10", "spoof");
+    unscoped.as_object_mut().unwrap().remove("alert_scope");
+    for body in [host_alert("ban", "203.0.113.10", "spoof"), unscoped] {
+        let (status, response) = send(&f.app, Some(&hostgroup), &body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("source \"fastnetmon\" is not bound")
+                && error.contains("bound to \"fastnetmon-hostgroup\""),
+            "{error}"
+        );
+        assert_eq!(written(&f).await, (0, 0, 0));
+    }
     // The bound token passes the same ban.
-    let (status, response) = send(&f.app, Some(&token(&f, SOURCE)), &ban(NETWORK, uuid)).await;
+    let (status, response) = send(&f.app, Some(&hostgroup), &ban(NETWORK, uuid)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{response}");
     assert_eq!(written(&f).await, (1, 1, 1));
 }
@@ -480,19 +636,58 @@ async fn unmappable_hostgroup_payloads_are_refused_before_admission() {
     }
 }
 
+/// FastNetMon's automatically created total hostgroup covers every
+/// configured network, so it arrives with several networks or none. It is
+/// refused, never narrowed to one network.
+#[tokio::test]
+async fn a_global_total_hostgroup_is_refused() {
+    let f = fixture();
+    let auth = token(&f, SOURCE);
+    for (networks, expected) in [
+        (
+            json!([NETWORK, "198.51.100.0/24", "2001:db8::/32"]),
+            "3 were sent",
+        ),
+        (json!([]), "none was sent"),
+    ] {
+        let mut body = ban(NETWORK, "global");
+        body["hostgroup_name"] = "global_total".into();
+        body["parent_hostgroup_name"] = "global".into();
+        body["hostgroup_networks"] = networks;
+        let (status, response) = send(&f.app, Some(&auth), &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        let error = response["error"].as_str().unwrap();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(written(&f).await, (0, 0, 0));
+    }
+}
+
 /// The payload has no ports, so a prefix discard playbook, which requires
 /// one, installs nothing; and a SYN-dominant hostgroup gets no portless TCP
 /// rule. Neither is widened into a bare destination rule.
 #[tokio::test]
 async fn portless_hostgroup_events_never_widen_into_discard_or_tcp_rules() {
-    let f = fixture_with(settings(), PlaybookAction::Discard);
+    let f = fixture_with(
+        settings(),
+        vec![prefix_playbook(
+            AttackVector::UdpFlood,
+            PlaybookAction::Discard,
+        )],
+    );
     let auth = token(&f, SOURCE);
     let (status, body) = send(&f.app, Some(&auth), &ban(NETWORK, "discard")).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["status"], "accepted_no_playbook", "{body}");
     assert!(body["mitigation_id"].is_null(), "{body}");
 
-    let f = fixture();
+    // A prefix syn_flood police playbook exists, and it needs a port.
+    let f = fixture_with(
+        settings(),
+        vec![prefix_playbook(
+            AttackVector::SynFlood,
+            PlaybookAction::Police,
+        )],
+    );
     let auth = token(&f, SOURCE);
     let mut syn = ban(NETWORK, "syn");
     syn["attack_details"]["incoming_udp_pps"] = json!(10);
@@ -552,7 +747,7 @@ async fn hostgroup_bans_keep_the_prefix_guardrails() {
     for (name, change, network, expected) in cases {
         let mut settings = settings();
         change(&mut settings);
-        let f = fixture_with(settings, PlaybookAction::Police);
+        let f = fixture_with(settings, udp_police());
         let (status, body) = send(&f.app, Some(&token(&f, SOURCE)), &ban(network, name)).await;
         assert_eq!(status, expected, "{name}: {body}");
         assert!(body["mitigation_id"].is_null(), "{name}: {body}");
@@ -571,11 +766,28 @@ async fn hostgroup_bans_keep_the_prefix_guardrails() {
 
     let mut dry_run = settings();
     dry_run.mode = OperationMode::DryRun;
-    let f = fixture_with(dry_run, PlaybookAction::Police);
-    let (status, body) = send(&f.app, Some(&token(&f, SOURCE)), &ban(NETWORK, "dry")).await;
+    let f = fixture_with(dry_run.clone(), udp_police());
+    let auth = token(&f, SOURCE);
+    let (status, body) = send(&f.app, Some(&auth), &ban(NETWORK, "dry")).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "accepted", "{body}");
+    let id: uuid::Uuid = body["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let recorded = f.repo.get_mitigation(id).await.unwrap().unwrap();
+    assert_eq!(recorded.match_criteria.dst_prefix, NETWORK);
+    assert_eq!(recorded.match_criteria.protocol, Some(17));
+    assert!(recorded.match_criteria.dst_ports.is_empty());
+    assert_eq!(recorded.action_type, ActionType::Police);
     assert!(
         f.speaker.added.lock().unwrap().is_empty(),
         "dry-run announced"
     );
+    // Dry-run refuses what enforced mode refuses.
+    let f = fixture_with(dry_run, udp_police());
+    f.repo
+        .insert_safelist("203.0.113.53/32", "test", None)
+        .await
+        .unwrap();
+    let (status, body) = send(&f.app, Some(&token(&f, SOURCE)), &ban(NETWORK, "dry-safe")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["mitigation_id"].is_null(), "{body}");
 }

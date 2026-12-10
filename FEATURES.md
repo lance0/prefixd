@@ -150,7 +150,7 @@ Safety limits that prevent accidental broad impact.
   prefix police rule may be protocol-only as an owner-approved exception.
   Whole-prefix ownership, safelist, prefix bounds and a separate per-customer
   detector prefix quota still apply. Prefixd does not aggregate host events or infer the prefix.
-  FastNetMon Advanced total-hostgroup alerts with one network map to these events
+  FastNetMon Advanced total-hostgroup alerts with one network map to these events.
 - **Safelist protection** - Any overlap protects infrastructure, including hosts inside a broader destination
 
 ### TTL Enforcement

@@ -2061,7 +2061,6 @@ The response uses the same `EventResponse` shape as `POST /v1/events` for compat
 | 400 | Malformed payload (invalid JSON, missing `ip` or `action`, invalid IP), an unsupported `alert_scope`, or a total-hostgroup alert that cannot be mapped exactly (below) |
 | 401 | Authentication required |
 | 403 | The credential is not bound to `fastnetmon` (host alert) or `fastnetmon-hostgroup` (total-hostgroup alert) |
-| 404 | A total-hostgroup unban whose `attack_uuid` matches no ban from this source |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, detector prefix admission) |
 | 503 | An unban's delete failed or is ambiguous; the intent is pending and a resend is safe |
 
@@ -2079,7 +2078,9 @@ when any of `incoming_udp_pps`, `incoming_tcp_pps`, `incoming_syn_tcp_pps` and
 `incoming_icmp_pps` is missing, negative or not an integer, or SYN exceeds
 TCP. An unban needs only `attack_uuid`: it resolves the prefix from this
 source's ban with that ID and withdraws what that ban created or last
-extended. See the
+extended. When this source has no ban with that ID, the unban answers `202`
+with `no_active_mitigation` and the nil `event_id`, and is not stored, since it
+has no destination. See the
 [FastNetMon guide](../how-to/detectors/fastnetmon.md#carpet-bombing-and-prefix-events)
 for the vector rule and setup.
 

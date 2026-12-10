@@ -716,6 +716,12 @@ error reports. A sender that cannot send a header uses a relay.
 | Corroborating pushers | `/v1/signals/corroborator`, the corroborating source | A bearer ingest token bound to that source. |
 | `prefixdctl` | the operator and admin API | `PREFIXD_TOKEN` (preferred over `--token` on the command line) carries an operator or admin token. `send-corroborator` needs an ingest token bound to its `--source`, or an Admin session. `tokens` uses the local database path. |
 
+> **Note (2026-12-10):** The native hostgroup adapter in the total-hostgroup row
+> is `/v1/signals/fastnetmon`. It claims `fastnetmon-hostgroup` for
+> total-hostgroup alerts (section 12) and maps one with exactly one network to a
+> prefix event; the per-hostgroup notify script can post there with the same
+> token.
+
 #### Senders that cannot send a header
 
 A sender that cannot send a header never gets a weaker path on the controller:
