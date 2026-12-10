@@ -49,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   block is restored, the unexpired ones work again. To end a person's sessions,
   delete their account.
 
+- **The native HTTPS listener refuses TLS 1.2.** With `http.tls` set, prefixd
+  accepts only TLS 1.3. Check every detector, script and probe that connects to
+  it directly; each needs TLS 1.3, such as curl linked against OpenSSL 1.1.1 or
+  later. A TLS-terminating proxy in front of prefixd is unaffected. See
+  [TLS 1.3 on the native HTTPS listener](docs/how-to/upgrading.md#tls-13-on-the-native-https-listener).
+
 - A request with no credential now gets `401` before its body, query or path values
   are checked. If any of those are also invalid, it no longer gets that error.
   Password sign-in and webhook routes still read the body first.
@@ -76,6 +82,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **serde_json** — Updated serde_json to 1.0.157 in both lockfiles for
   RUSTSEC-2026-0650 (stack overflow parsing untrusted JSON values) and
   RUSTSEC-2026-0649 (RawValue validation).
+- **Native HTTPS listener TLS policy.** The listener and mTLS now set their own
+  policy instead of inheriting rustls defaults: TLS 1.3 only, with key exchange
+  groups X25519MLKEM768, X25519, secp256r1 and secp384r1, most preferred first.
+  Clients that prefer X25519MLKEM768, such as OpenSSL 3.5 and later, get the
+  post-quantum hybrid; other TLS 1.3 clients use a classical group. Each
+  handshake's protocol version and group are logged at `debug` level. The
+  deployment guide's nginx example now uses the same policy. See
+  [native TLS policy](docs/reference/configuration.md#native-tls-policy).
 
 ### Added
 

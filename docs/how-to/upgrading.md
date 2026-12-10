@@ -92,6 +92,20 @@ or copy the tables without it, an old sign-in could work again.
 - The dashboard's proxy error log now has only a fixed message and a known error
   code. Update any log rule that matches `Proxy error:`.
 
+## TLS 1.3 on the native HTTPS listener
+
+The native HTTPS listener (`http.tls`) now accepts only TLS 1.3 and prefers the
+X25519MLKEM768 post-quantum key exchange; see
+[native TLS policy](../reference/configuration.md#native-tls-policy). Before
+upgrading, find every client that connects to it directly: detector scripts
+such as the FastNetMon notify script, `prefixdctl`, monitoring probes and
+automation. Each needs TLS 1.3, for example curl or another client linked
+against OpenSSL 1.1.1 or later. TLS 1.2 clients fail the handshake. To find
+them after the upgrade, enable
+`RUST_LOG=info,prefixd::api::https=debug` and look for `TLS handshake failed`.
+A reverse proxy that terminates TLS keeps its own policy; this change affects
+only the proxy's own connection to prefixd if that uses the native listener.
+
 ## Interrupted detector bans
 
 Migration 026 adds a nullable internal admission POP to `events` without

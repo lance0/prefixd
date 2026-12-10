@@ -876,6 +876,11 @@ http:
     mode: mtls
 ```
 
+The native listener accepts only TLS 1.3 and prefers the X25519MLKEM768
+post-quantum key exchange, falling back to classical groups. Clients need
+TLS 1.3, which OpenSSL 1.1.1 and later provide. See
+[native TLS policy](../reference/configuration.md#native-tls-policy).
+
 ### HTTPS via nginx (Recommended for Production)
 
 The most common production setup terminates TLS at nginx. This keeps certificate management in one place and the internal Docker network unencrypted:
@@ -887,8 +892,8 @@ server {
 
     ssl_certificate     /etc/nginx/ssl/server.crt;
     ssl_certificate_key /etc/nginx/ssl/server.key;
-    ssl_protocols       TLSv1.2 TLSv1.3;
-    ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_protocols       TLSv1.3;
+    ssl_ecdh_curve      X25519MLKEM768:X25519;
 
     # HSTS - enforce HTTPS for browsers
     add_header Strict-Transport-Security "max-age=63072000" always;
@@ -928,6 +933,14 @@ server {
     return 301 https://$host$request_uri;
 }
 ```
+
+This matches the native listener: TLS 1.3 only, with the X25519MLKEM768
+post-quantum key exchange first and X25519 as the classical fallback.
+X25519MLKEM768 needs nginx built against OpenSSL 3.5 or later; check with
+`nginx -V`. With an older OpenSSL, nginx refuses to start with that group, so use
+`ssl_ecdh_curve X25519:prime256v1;` until you can upgrade. TLS 1.3 needs
+OpenSSL 1.1.1 or later. `ssl_ciphers` applies only to TLS 1.2 and earlier, so
+the example omits it.
 
 Mount your certificates into the nginx container:
 

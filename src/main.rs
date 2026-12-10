@@ -393,10 +393,7 @@ async fn start_tls_server(
     require_client_cert: bool,
     state: Arc<AppState>,
 ) -> anyhow::Result<()> {
-    use axum_server::tls_rustls::RustlsConfig;
-
-    let rustls_config =
-        RustlsConfig::from_config(Arc::new(tls_config.server_config(require_client_cert)?));
+    let acceptor = prefixd::api::HttpsAcceptor::new(tls_config, require_client_cert)?;
 
     tracing::info!(
         listen = %listen,
@@ -415,7 +412,8 @@ async fn start_tls_server(
         shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(30)));
     });
 
-    axum_server::bind_rustls(addr, rustls_config)
+    axum_server::bind(addr)
+        .acceptor(acceptor)
         .handle(handle)
         .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .await?;
