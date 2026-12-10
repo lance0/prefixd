@@ -41,7 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Over HTTP/1, a response sent before the request body was fully read now includes
   `Connection: close`,** and the connection closes. Clients must open a new one. This
-  includes early errors, and requests with a body to routes that never read one. See
+  includes early errors and requests with unread bodies, including empty chunked
+  bodies sent to routes that never read them. See
   [connection reuse](docs/reference/api.md#connection-reuse).
 
 - **Changing or removing the `oidc` block does not remove access.** The controller
