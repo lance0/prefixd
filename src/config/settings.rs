@@ -90,10 +90,15 @@ impl TlsConfig {
     /// files. Startup serves it; `prefixd --check` builds it to prove the files
     /// are readable and the key matches the certificate. Errors name the file,
     /// never key material.
+    ///
+    /// The policy is set here, not inherited from library features: TLS 1.3
+    /// only, the key exchange groups in `HTTPS_KX_GROUPS` and the cipher suites
+    /// in `HTTPS_CIPHER_SUITES`. mTLS adds a client certificate verifier and
+    /// changes nothing else.
     pub fn server_config(&self, require_client_cert: bool) -> Result<rustls::ServerConfig> {
         use rustls::pki_types::pem::PemObject;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        use std::sync::Arc;
         let certificates = |field: &str, path: &str| -> Result<Vec<CertificateDer<'static>>> {
             CertificateDer::pem_file_iter(path)
                 .and_then(|certificates| certificates.collect::<Result<Vec<_>, _>>())
@@ -106,7 +111,13 @@ impl TlsConfig {
                 self.key_path
             )
         })?;
-        let builder = rustls::ServerConfig::builder();
+        let provider = Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: HTTPS_KX_GROUPS.to_vec(),
+            cipher_suites: HTTPS_CIPHER_SUITES.to_vec(),
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        });
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?;
         if !require_client_cert {
             let mut config = builder.with_no_client_auth().with_single_cert(certs, key)?;
             // As axum-server's `RustlsConfig::from_pem_file`, which served this before.
@@ -121,15 +132,42 @@ impl TlsConfig {
         for cert in certificates("ca_path", ca_path)? {
             root_store.add(cert)?;
         }
-        let client_verifier =
-            rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(root_store))
-                .build()
-                .map_err(|e| anyhow::anyhow!("failed to build client verifier: {}", e))?;
+        let client_verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(root_store),
+            provider,
+        )
+        .build()
+        .map_err(|e| anyhow::anyhow!("failed to build client verifier: {}", e))?;
         Ok(builder
             .with_client_cert_verifier(client_verifier)
             .with_single_cert(certs, key)?)
     }
 }
+
+/// Key exchange groups the HTTPS listener accepts: the X25519MLKEM768 and
+/// SecP256r1MLKEM768 hybrids, pure ML-KEM-1024 for clients following CNSA 2.0,
+/// and P-384 as the only classical group. A TLS 1.3 server in rustls picks the
+/// first group in the client's list that appears here, so the client's order
+/// decides. Plain X25519 and P-256 are left out: the NSA's December 2026
+/// advisory flags elliptic curves other than P-384 and P-521, and P-256 is
+/// under unconfirmed suspicion. The hybrids stay safe while ML-KEM holds. A
+/// client whose key share is X25519 but that also offers P-384 connects after
+/// a HelloRetryRequest.
+const HTTPS_KX_GROUPS: &[&dyn rustls::crypto::SupportedKxGroup] = &[
+    rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768,
+    rustls::crypto::aws_lc_rs::kx_group::MLKEM1024,
+    rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+];
+
+/// The TLS 1.3 cipher suites the HTTPS listener accepts: all three, including
+/// the mandatory-to-implement AES-128-GCM. Listing them here keeps the policy
+/// independent of provider defaults; the client's order decides among them.
+const HTTPS_CIPHER_SUITES: &[rustls::SupportedCipherSuite] = &[
+    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384,
+    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+];
 
 impl HttpConfig {
     /// Browsers usually reach prefixd through a TLS-terminating proxy, which the

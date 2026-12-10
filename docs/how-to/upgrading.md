@@ -93,6 +93,25 @@ or copy the tables without it, an old sign-in could work again.
 - The dashboard's proxy error log now has only a fixed message and a known error
   code. Update any log rule that matches `Proxy error:`.
 
+## TLS 1.3 on the native HTTPS listener
+
+The native HTTPS listener (`http.tls`) now accepts only TLS 1.3, with key
+exchange limited to X25519MLKEM768, SecP256r1MLKEM768, MLKEM1024 and P-384.
+Plain X25519 and P-256 key exchange are refused. It negotiates post-quantum key
+exchange with any client that prefers it; other TLS 1.3 clients use P-384. See
+[native TLS policy](../reference/configuration.md#native-tls-policy). Before
+upgrading, find every client that connects to it directly: detector scripts
+such as the FastNetMon notify script, `prefixdctl`, monitoring probes and
+automation. Each needs TLS 1.3 and either ML-KEM or P-384, for example curl or
+another client linked against OpenSSL 1.1.1 or later with its default groups.
+TLS 1.2 clients fail the handshake, and so do clients limited to X25519 and
+P-256. Replace P-256 listener, CA and client certificates with P-384 ECDSA or
+RSA-3072 ones; prefixd still accepts P-256 certificates. To find
+them after the upgrade, enable
+`RUST_LOG=info,prefixd::api::https=debug` and look for `TLS handshake failed`.
+A reverse proxy that terminates TLS keeps its own policy; this change affects
+only the proxy's own connection to prefixd if that uses the native listener.
+
 ## Interrupted detector bans
 
 Migration 026 adds a nullable internal admission POP to `events` without
@@ -1098,6 +1117,14 @@ prefix support, pause prefix creation and withdraw every live non-host
 destination, including manual CIDRs, with the current controller. Drain their
 pending withdrawals on the original speaker target and verify removal before
 stopping the controller. No database migration is required.
+
+A `udp_amplification` prefix playbook needs a controller with reflector
+source-port prefix rules. prefixd 0.27 and 0.28 refuse it at load, and a
+failed reload keeps the previous playbooks. prefixd 0.26 and older ignore
+`scope` and load it as a host `udp_amplification` playbook, which then applies
+to host events. Before downgrading to either, remove that playbook from
+`playbooks.yaml` and withdraw its live rules with the current controller as
+above.
 
 ## Source-prefix matches and downgrade
 

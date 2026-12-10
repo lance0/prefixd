@@ -38,10 +38,13 @@ pub fn check_detector_prefix(config: &GuardrailsConfig, source: &str) -> Result<
     Ok(())
 }
 
-/// A detector prefix rule needs a destination port unless it polices UDP
-/// (ADR 033): no portless prefix discard, and no portless TCP prefix police.
+/// A detector prefix rule needs a destination port unless it polices UDP by
+/// protocol alone or by reflector source ports (ADR 033): no prefix discard
+/// without a destination port, no portless TCP police and no fragment match.
 pub fn check_prefix_l4(action_type: ActionType, criteria: &MatchCriteria) -> Result<()> {
-    let portless_ok = action_type == ActionType::Police && criteria.protocol == Some(17);
+    let portless_ok = action_type == ActionType::Police
+        && criteria.protocol == Some(17)
+        && criteria.fragment.is_none();
     if criteria.dst_ports.is_empty() && !portless_ok {
         return Err(PrefixdError::GuardrailViolation(
             GuardrailError::PrefixMatchRequiresPorts,
@@ -842,6 +845,39 @@ mod tests {
                 ))
             ));
             assert!(check_prefix_l4(action, &criteria(protocol, &[53])).is_ok());
+        }
+    }
+
+    /// Source ports narrow UDP prefix police but never permit a prefix discard,
+    /// and a fragment match is not a port (ADR 033 source-port amendment).
+    #[test]
+    fn prefix_l4_source_ports_permit_police_only() {
+        let reflected = MatchCriteria {
+            dst_prefix: "203.0.113.0/24".into(),
+            protocol: Some(17),
+            src_ports: vec![53, 123],
+            ..Default::default()
+        };
+        assert!(check_prefix_l4(ActionType::Police, &reflected).is_ok());
+        let fragments = MatchCriteria {
+            src_ports: Vec::new(),
+            fragment: Some(crate::domain::FragmentMatch::NonFirst),
+            ..reflected.clone()
+        };
+        for (action, criteria) in [
+            (ActionType::Discard, &reflected),
+            (ActionType::Police, &fragments),
+            (ActionType::Discard, &fragments),
+        ] {
+            assert!(
+                matches!(
+                    check_prefix_l4(action, criteria),
+                    Err(PrefixdError::GuardrailViolation(
+                        GuardrailError::PrefixMatchRequiresPorts
+                    ))
+                ),
+                "{action} {criteria:?}"
+            );
         }
     }
 

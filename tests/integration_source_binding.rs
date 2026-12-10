@@ -683,7 +683,14 @@ fn routes(victim: &str) -> Vec<(&'static str, Value, &'static str)> {
         ),
         (
             "/v1/signals/fastnetmon",
-            fastnetmon(victim, "u2", "hostgroup"),
+            json!({
+                "action": "ban", "alert_scope": "hostgroup",
+                "hostgroup_name": "customers_total", "hostgroup_networks": ["203.0.113.0/24"],
+                "attack_details": {
+                    "attack_uuid": "u2", "incoming_udp_pps": 5000, "incoming_tcp_pps": 0,
+                    "incoming_syn_tcp_pps": 0, "incoming_icmp_pps": 0,
+                }
+            }),
             "fastnetmon-hostgroup",
         ),
         (
@@ -711,7 +718,12 @@ fn routes(victim: &str) -> Vec<(&'static str, Value, &'static str)> {
 #[tokio::test]
 async fn every_ingest_route_refuses_a_credential_not_bound_to_its_source() {
     for (path, body, needed) in routes("203.0.113.10") {
-        let f = fixture(AuthMode::Credentials).await;
+        // The hostgroup route's bound token reaches prefix admission.
+        let mut settings = settings(AuthMode::Credentials, "test-pop", 1);
+        settings.guardrails.allow_detector_prefix = true;
+        settings.guardrails.detector_prefix_sources = vec!["fastnetmon-hostgroup".into()];
+        settings.guardrails.dst_prefix_minlen = 24;
+        let f = fixture_with(settings, Arc::new(MockRepository::new())).await;
         let other = f
             .repo
             .mint_token_for_test("other", TokenScope::Ingest, Some("heavy"));

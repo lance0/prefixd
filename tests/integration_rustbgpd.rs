@@ -2029,6 +2029,40 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
                 .any(|row| speaker.matches_nlri(&row.nlri, &leased.nlri).unwrap())
         );
 
+        // ADR 033 reflection prefix in this scope: prefix, UDP and source ports
+        // with no destination port, through add, read-back and delete.
+        let mut reflection = scoped.clone();
+        reflection.nlri.dst_prefix = match family {
+            VpnFlowSpecFamily::Ipv4 => "203.0.113.0/24",
+            VpnFlowSpecFamily::Ipv6 => "2001:db8:100::/48",
+        }
+        .into();
+        reflection.nlri.protocol = Some(17);
+        reflection.nlri.dst_ports = Vec::new();
+        reflection.nlri.src_ports = vec![17, 19, 53, 111, 123];
+        reflection.actions = vec![FlowSpecAction::police(8_000_000)];
+        speaker.announce(&reflection).await.unwrap();
+        let rows = speaker.list_active().await.unwrap();
+        assert_eq!(
+            rows.iter()
+                .filter(
+                    |row| speaker.matches_nlri(&row.nlri, &reflection.nlri).unwrap()
+                        && row.nlri.src_ports == reflection.nlri.src_ports
+                        && row.nlri.dst_ports.is_empty()
+                )
+                .count(),
+            1
+        );
+        speaker.withdraw(&reflection).await.unwrap();
+        assert!(
+            !speaker
+                .list_active()
+                .await
+                .unwrap()
+                .iter()
+                .any(|row| speaker.matches_nlri(&row.nlri, &reflection.nlri).unwrap())
+        );
+
         assert_global_controls(&fixture, &baseline, &mut last_remaining).await;
         println!(
             "rustbgpd {version} VPN family {}: global controls preserved",

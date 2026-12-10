@@ -24,5 +24,9 @@ pub mod ws;
 
 mod state;
 
+#[cfg(test)]
+#[path = "../tests/common/tls.rs"]
+mod fixture_tls;
+
 pub use config::*;
 pub use state::*;

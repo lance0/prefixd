@@ -1669,6 +1669,10 @@ async fn admit_ban(
             .is_safelisted(&event.victim_ip)
             .await
             .map_err(AppError)?;
+        // Quotas refuse the whole event only when it extends nothing; otherwise
+        // admission refuses each new rule on its own, so a full budget cannot
+        // block the extension of a sibling rule (ADR 033 amendment).
+        let extends = owners.iter().any(|owner| matches!(owner, Ok(Some(_))));
         for (intent, owner) in decision.intents.iter().zip(&owners) {
             if intent.action_type == ActionType::Blackhole {
                 continue;
@@ -1690,6 +1694,10 @@ async fn admit_ban(
                 // rule, such as a manual portless discard, that a detector
                 // prefix event could not create.
                 crate::guardrails::check_prefix_l4(existing.action_type, &existing.match_criteria)
+                    .map_err(|error| refuse(error, None))?;
+            } else if owner.is_ok() && extends {
+                guardrails
+                    .validate_rule(intent, safelisted)
                     .map_err(|error| refuse(error, None))?;
             } else if owner.is_ok() {
                 guardrails
