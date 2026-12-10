@@ -7,6 +7,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/quality-smoke.yml"
+      - ".github/actions/install-protobuf/**"
       - "benches/**"
       - "fuzz/**"
       - "src/**"
@@ -46,7 +47,7 @@ jobs:
         with:
           just-version: "1"
       - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        uses: ./.github/actions/install-protobuf
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/cache@v6
         with:
@@ -87,7 +88,7 @@ jobs:
         with:
           just-version: "1"
       - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        uses: ./.github/actions/install-protobuf
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: nightly-2026-07-07
