@@ -34,7 +34,9 @@ recorded owner, `allow_missing` and never `override_owner`: `DELETED` and
 `NOT_PRESENT` are success, while `NOT_FOUND`, an unreported outcome and
 `FAILED_PRECONDITION` (another owner, or none, holds the key) are errors, and
 reads `ListReceivedRoutes(neighbor 0.0.0.0)` for each unicast family to the
-last page. Each route carries its `injection_owner`, so a desired route
+last page. Each page sets `accept_releasing`, so a startup selection release
+after a rustbgpd restart does not hold the read; injected routes are not part
+of that release, and the reported release state is ignored. Each route carries its `injection_owner`, so a desired route
 matches only a row held by its recorded owner. A leased row with
 `lease_remaining_ms` 0 is reported as expired, not retained, and a row whose
 owner, generation and remaining time are not all set or all unset fails the
@@ -282,11 +284,11 @@ Initial network connections and TLS handshakes have a ten-second budget;
 complete RPC attempts are bounded separately.
 
 `proto/rustbgpd.proto` is the unmodified `rustbgpd.proto` asset of the
-rustbgpd `v0.83.0` release, checked offline against the release's sha256 by
-`just proto`. The controller message fields prefixd uses were checked against
-it. This is a protocol baseline, not proof that an arbitrary binary reporting
-that version has passed the deployment or router tests. The stubs follow the
-pinned release, and v0.83.0 is also the minimum daemon. Local blackhole
+rustbgpd `v0.86.0` release, the first that pages `ListFlowSpecRoutes`, checked
+offline against the release's sha256 by `just proto`. The controller message
+fields prefixd uses were checked against it. This is a protocol baseline, not
+proof that an arbitrary binary reporting that version has passed the deployment
+or router tests. v0.83.0 remains the minimum daemon. Local blackhole
 read-back takes a route's MED only from `med_attr`, which v0.83.0 keeps after
 removing the bare `med` scalar; any MED, including an explicit 0, marks the
 row as not prefixd's. Upgrade rustbgpd to v0.83.0 before upgrading prefixd. At
@@ -338,7 +340,7 @@ rule as its own only when owner, key, community and revision match a durable
 row. Any other destination-less local rule, guarded by another owner or
 unowned, is an occupied key that affects every victim of its family, or of both
 families when it has no prefix component. The speaker contract is unchanged;
-the released fixtures cover it on v0.83.0.
+the released fixtures cover it on v0.83.0 and v0.86.0.
 
 [Manual scrubber diversion](../how-to/scrubber-diversion.md) is disabled by
 default. It requires configured per-POP profiles, qualified forwarding and export
@@ -365,8 +367,9 @@ safely. This does not change route injection or withdrawal. See the
 The scoped controller promotion is released: v0.83.0 is the minimum controller
 contract version, the default local fixture version and the Compose pin, for
 global and VPN paths alike. CI runs the lifecycle, TTL and restart suite against
-the released image reference in
-[releases.json](../../tests/fixtures/rustbgpd/releases.json), and checks that
+the released image references in
+[releases.json](../../tests/fixtures/rustbgpd/releases.json): v0.83.0, the
+minimum, and v0.86.0, the newest qualified release. It also checks that
 startup refuses the released v0.82.0 image. Image OCI source
 revisions match the dereferenced release-tag commits. This qualifies the local
 controller boundary on Linux amd64, independently of router interoperability.
@@ -375,7 +378,8 @@ Run the same isolated suite locally with Docker available:
 
 ```bash
 PREFIXD_RUSTBGPD_TEST_VERSION=0.83.0 scripts/test-rustbgpd.sh
-# includes the v0.82.0 refusal
+PREFIXD_RUSTBGPD_TEST_VERSION=0.86.0 scripts/test-rustbgpd.sh
+# each includes the v0.82.0 refusal
 ```
 
 Fixtures bind ephemeral loopback ports, create an owner-only bearer token, and
@@ -425,6 +429,38 @@ Both address families are read from retained local intent with
 must not trigger repeated injection. No received peer's rule is withdrawn by
 this API. Other controllers sharing local injection are not distinguished by an
 ownership marker; unknown local rules are currently reported, not deleted.
+
+The reader and the guarded inventory read each family in pages of 1000 rules
+(`page_size`), following `next_page_token` to the last page. Every page must
+acknowledge the received view and carry the first page's `page_version`; only
+an unpaged whole view, as v0.83.0 returns, may omit it. A
+repeated token, a page error, or a final row count that differs from
+`total_count` fails the whole read; no partial set is returned or reconciled.
+The count is checked whenever a page carried a token or reported a nonzero
+total. `ABORTED` between pages discards the rows and restarts the family's read
+from the first page, at most three attempts with a jittered backoff of 50-200
+ms. Only a family with more than 1000 rules is paged, and only a paged read
+can be aborted. rustbgpd v0.86.0 keeps one page version for its whole FlowSpec
+table, so each of these aborts a paged read: any local FlowSpec add or delete,
+including prefixd's own during an attack; a FlowSpec selection change from any
+peer; a peer coming up, being deleted or being rebound; and injection lease
+expiry. With rustbgpd's `[flowspec] validation = "rfc9117"`, unicast churn can
+also abort a read even when no FlowSpec rule changed. Repeated "inventory read
+failed" errors during attack churn or a session flap mean the three attempts
+ran out; the read fails closed and the next pass reads again. One deadline covers every page, attempt and backoff of a family's read:
+90 s for the reader and 3 s for the guarded inventory. rustbgpd v0.83.0 ignores
+`page_size` and returns the whole view with no token and `total_count` 0, which
+is read as complete. The VPN capability probe asks for one row and does not
+follow the token. A row's `pending` flag is live status that `page_version`
+does not fence; neither reader uses it.
+
+FlowSpec reads have no opt-in for a rustbgpd startup selection release:
+`ListFlowSpecRoutes` has no `accept_releasing`, so rustbgpd holds them while a
+deferred unicast selection publishes after a restart. On a full table, the
+reader, the guarded inventory (3 s per family) and the VPN capability probe
+(3 s) can wait out their deadlines and fail closed. This predates paging. A fix
+needs a FlowSpec opt-in in rustbgpd; until then prefixd fails closed and reads
+again on the next pass.
 
 New detector and manual mitigations are persisted as Active desired intent before
 announcement. Speaker errors retain that row for readable recovery and return a

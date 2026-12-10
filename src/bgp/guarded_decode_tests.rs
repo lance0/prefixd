@@ -296,6 +296,7 @@ fn foreign_match_never_normalizes_scoped_fields_into_global_occupancy() {
 #[cfg(feature = "test-utils")]
 mod deadlines {
     use super::*;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
@@ -318,9 +319,16 @@ mod deadlines {
         /// Replies that replace the default success, and the requests received.
         replies: Arc<std::sync::Mutex<Replies>>,
         requests: Arc<std::sync::Mutex<Vec<Received>>>,
+        /// Scripted `ListFlowSpecRoutes` replies by family, served before the
+        /// default view, and every listing request received.
+        pages: Arc<std::sync::Mutex<HashMap<i32, VecDeque<Scripted>>>>,
+        listed: Arc<std::sync::Mutex<Vec<pb::ListFlowSpecRequest>>>,
+        stalled: Arc<Notify>,
     }
 
     type ListTamper = fn(&mut pb::ListFlowSpecResponse);
+    /// `None` never answers.
+    type Scripted = Option<std::result::Result<pb::ListFlowSpecResponse, tonic::Status>>;
 
     #[derive(Default)]
     struct Replies {
@@ -359,7 +367,23 @@ mod deadlines {
             &self,
             request: Request<pb::ListFlowSpecRequest>,
         ) -> std::result::Result<tonic::Response<pb::ListFlowSpecResponse>, tonic::Status> {
-            let family = request.into_inner().afi_safi;
+            let request = request.into_inner();
+            let family = request.afi_safi;
+            self.listed.lock().unwrap().push(request);
+            let scripted = self
+                .pages
+                .lock()
+                .unwrap()
+                .get_mut(&family)
+                .and_then(VecDeque::pop_front);
+            match scripted {
+                Some(Some(reply)) => return reply.map(tonic::Response::new),
+                Some(None) => {
+                    self.stalled.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                None => {}
+            }
             self.probe_entered.notify_one();
             if family == 14 {
                 self.second_probe_entered.notify_one();
@@ -615,7 +639,7 @@ mod deadlines {
                     lease_seconds: 30,
                 }),
                 window: Some(window.into()),
-                revision: rule.revision,
+                admission_revision: rule.revision,
             }))
         );
         // Created and unchanged are definite; a replacement is not this admission.
@@ -678,7 +702,7 @@ mod deadlines {
                 components: payload.components,
                 rd: payload.rd,
                 owner: rule.owner.clone(),
-                revision: rule.revision,
+                admission_revision: rule.revision,
             }))
         );
         for (outcome, accepted) in [(0, false), (1, true), (2, true), (99, false)] {
@@ -941,6 +965,382 @@ mod deadlines {
         }
         server.abort();
         let _ = server.await;
+    }
+
+    /// A plain local discard rule both readers accept: `list_active` returns
+    /// it, and the guarded reader reports it as an occupied key.
+    fn plain(host: u8) -> pb::ReceivedFlowSpecRouteEntry {
+        let encoded = encode(&FlowSpecRule::new(
+            FlowSpecNlri {
+                dst_prefix: format!("192.0.2.{host}/32"),
+                ..Default::default()
+            },
+            FlowSpecAction::discard(),
+        ))
+        .unwrap();
+        pb::ReceivedFlowSpecRouteEntry {
+            route: Some(pb::FlowSpecRouteEntry {
+                components: encoded.components,
+                actions: encoded.actions,
+                peer_address: "0.0.0.0".into(),
+                afi_safi: 3,
+                extended_communities: vec![0x8006_u64 << 48],
+                ..Default::default()
+            }),
+            validation: 1,
+            ..Default::default()
+        }
+    }
+
+    fn page(hosts: &[u8], token: &str, total: u64) -> Scripted {
+        Some(Ok(pb::ListFlowSpecResponse {
+            received_view: true,
+            received_routes: hosts.iter().copied().map(plain).collect(),
+            next_page_token: token.into(),
+            total_count: total,
+            page_version: Some(pb::RoutePageVersion {
+                epoch: 1,
+                generation: 7,
+            }),
+            ..Default::default()
+        }))
+    }
+
+    fn aborted() -> Scripted {
+        Some(Err(tonic::Status::aborted("FlowSpec view changed")))
+    }
+
+    /// Destinations each reader returned for the global families.
+    async fn read(speaker: &RustBgpdAnnouncer, guarded: bool) -> Result<Vec<String>> {
+        Ok(if guarded {
+            let inventory = speaker.raw_guarded_inventory().await?;
+            assert!(inventory.entries.is_empty());
+            inventory
+                .other_matches
+                .into_iter()
+                .map(|nlri| nlri.dst_prefix)
+                .collect()
+        } else {
+            speaker
+                .list_active()
+                .await?
+                .into_iter()
+                .map(|rule| rule.nlri.dst_prefix)
+                .collect()
+        })
+    }
+
+    fn hosts(hosts: &[u8]) -> Vec<String> {
+        hosts
+            .iter()
+            .map(|host| format!("192.0.2.{host}/32"))
+            .collect()
+    }
+
+    /// (page_size, page_token) of each listing request for `family`.
+    fn sent(service: &Service, family: i32) -> Vec<(u32, String)> {
+        service
+            .listed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| request.afi_safi == family)
+            .map(|request| (request.page_size, request.page_token.clone()))
+            .collect()
+    }
+
+    fn walked(tokens: &[&str]) -> Vec<(u32, String)> {
+        tokens.iter().map(|token| (1000, (*token).into())).collect()
+    }
+
+    /// Serves a fresh `script` for IPv4 FlowSpec to the ordinary reader, then
+    /// to the guarded reader. IPv6 answers with an empty whole view. Returns
+    /// `(guarded, result, family-3 requests)`; the requests show how far each
+    /// walk went.
+    async fn walk_both(
+        script: fn() -> Vec<Scripted>,
+    ) -> Vec<(bool, Result<Vec<String>>, Vec<(u32, String)>)> {
+        let (speaker, service, server) = fixture().await;
+        let mut outcomes = vec![];
+        for guarded in [false, true] {
+            service.listed.lock().unwrap().clear();
+            service.pages.lock().unwrap().insert(3, script().into());
+            let result = read(&speaker, guarded).await;
+            if result.is_ok() {
+                assert_eq!(sent(&service, 4), walked(&[""]), "guarded {guarded}");
+            }
+            outcomes.push((guarded, result, sent(&service, 3)));
+        }
+        server.abort();
+        outcomes
+    }
+
+    fn message(result: &Result<Vec<String>>) -> String {
+        result.as_ref().unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn readers_follow_page_tokens_to_rules_past_page_one() {
+        for (guarded, result, sent) in
+            walk_both(|| vec![page(&[1], "a", 3), page(&[2, 3], "", 3)]).await
+        {
+            assert_eq!(result.unwrap(), hosts(&[1, 2, 3]), "guarded {guarded}");
+            assert_eq!(sent, walked(&["", "a"]), "guarded {guarded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_fail_a_walk_that_repeats_a_token() {
+        for (guarded, result, sent) in
+            walk_both(|| vec![page(&[1], "a", 3), page(&[2], "b", 3), page(&[3], "a", 3)]).await
+        {
+            assert!(
+                message(&result).contains("did not advance"),
+                "guarded {guarded}"
+            );
+            assert_eq!(sent, walked(&["", "a", "b"]), "guarded {guarded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_restart_an_aborted_walk_from_the_first_page() {
+        for (guarded, result, sent) in walk_both(|| {
+            vec![
+                page(&[1], "a", 2),
+                aborted(),
+                page(&[1], "a", 2),
+                page(&[2], "", 2),
+            ]
+        })
+        .await
+        {
+            assert_eq!(result.unwrap(), hosts(&[1, 2]), "guarded {guarded}");
+            assert_eq!(sent, walked(&["", "a", "", "a"]), "guarded {guarded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_fail_after_three_aborted_walks_instead_of_returning_empty() {
+        for (guarded, result, sent) in walk_both(|| {
+            [page(&[1], "a", 2), aborted()]
+                .into_iter()
+                .cycle()
+                .take(6)
+                .collect()
+        })
+        .await
+        {
+            assert!(message(&result).contains("Aborted"), "guarded {guarded}");
+            assert_eq!(
+                sent,
+                walked(&["", "a", "", "a", "", "a"]),
+                "guarded {guarded}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_fail_on_an_error_after_the_first_page() {
+        for (guarded, result, sent) in walk_both(|| {
+            vec![
+                page(&[1], "a", 2),
+                Some(Err(tonic::Status::invalid_argument("foreign page token"))),
+            ]
+        })
+        .await
+        {
+            assert!(result.is_err(), "guarded {guarded}");
+            assert_eq!(sent, walked(&["", "a"]), "guarded {guarded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_fail_when_the_page_version_changes() {
+        for (guarded, result, _) in walk_both(|| {
+            let mut moved = page(&[2], "", 2);
+            if let Some(Ok(reply)) = &mut moved {
+                reply.page_version = Some(pb::RoutePageVersion {
+                    epoch: 1,
+                    generation: 8,
+                });
+            }
+            vec![page(&[1], "a", 2), moved]
+        })
+        .await
+        {
+            assert!(
+                message(&result).contains("changed during the read"),
+                "guarded {guarded}"
+            );
+        }
+    }
+
+    /// A paged walk without a page version has no fence, so it fails even
+    /// when every other check holds. An unpaged whole view may omit it.
+    #[tokio::test]
+    async fn readers_fail_a_paged_walk_without_page_versions() {
+        fn unversioned(hosts: &[u8], token: &str, total: u64) -> Scripted {
+            let mut reply = page(hosts, token, total);
+            if let Some(Ok(reply)) = &mut reply {
+                reply.page_version = None;
+            }
+            reply
+        }
+        for (guarded, result, sent) in
+            walk_both(|| vec![unversioned(&[1], "a", 2), unversioned(&[2], "", 2)]).await
+        {
+            assert!(
+                message(&result).contains("carried no page version"),
+                "guarded {guarded}: {result:?}"
+            );
+            assert_eq!(sent, walked(&[""]), "guarded {guarded}");
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_fail_when_a_paged_walk_misses_its_total() {
+        let scripts: [fn() -> Vec<Scripted>; 2] = [
+            || vec![page(&[1], "a", 3), page(&[2], "", 3)],
+            // A token appeared, so a zero total is a count, not an older daemon.
+            || vec![page(&[1], "a", 0), page(&[2], "", 0)],
+        ];
+        for (case, script) in scripts.into_iter().enumerate() {
+            for (guarded, result, sent) in walk_both(script).await {
+                assert!(
+                    message(&result).contains("count mismatch"),
+                    "case {case} guarded {guarded}"
+                );
+                assert_eq!(sent, walked(&["", "a"]), "case {case} guarded {guarded}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn readers_fail_when_a_single_page_misses_its_nonzero_total() {
+        for (guarded, result, sent) in walk_both(|| vec![page(&[1, 2], "", 3)]).await {
+            assert!(
+                message(&result).contains("count mismatch"),
+                "guarded {guarded}"
+            );
+            assert_eq!(sent, walked(&[""]), "guarded {guarded}");
+        }
+    }
+
+    /// v0.83.0 ignores `page_size`: one reply, no token, total 0, no version.
+    #[tokio::test]
+    async fn readers_take_an_older_daemons_single_reply_as_the_whole_view() {
+        for (guarded, result, sent) in walk_both(|| {
+            vec![Some(Ok(pb::ListFlowSpecResponse {
+                received_view: true,
+                received_routes: [1, 2, 3].map(plain).into(),
+                ..Default::default()
+            }))]
+        })
+        .await
+        {
+            assert_eq!(result.unwrap(), hosts(&[1, 2, 3]), "guarded {guarded}");
+            assert_eq!(sent, walked(&[""]), "guarded {guarded}");
+        }
+    }
+
+    /// A page that never answers fails the guarded walk at its per-family
+    /// bound instead of the request's 30 s client deadline.
+    #[tokio::test]
+    async fn guarded_walk_fails_at_its_deadline_when_a_later_page_stalls() {
+        let (speaker, service, server) = fixture().await;
+        service
+            .pages
+            .lock()
+            .unwrap()
+            .insert(3, vec![page(&[1], "a", 2), None].into());
+        let mut reader = tokio::spawn(async move { read(&speaker, true).await });
+        // `stalled` uses notify_one, so a stall reached first leaves a permit.
+        tokio::select! {
+            biased;
+            () = service.stalled.notified() => {}
+            result = &mut reader => {
+                panic!("stalled page never requested: the read returned first with {result:?}")
+            }
+        }
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let result = reader.await.unwrap();
+        let elapsed = started.elapsed();
+        assert!(result.is_err());
+        // Tokio documents at most 1 ms of upward rounding on paused timers.
+        assert!(
+            elapsed <= GUARDED_RPC_DEADLINE + Duration::from_millis(1),
+            "{elapsed:?}"
+        );
+        tokio::time::resume();
+        server.abort();
+    }
+
+    /// One deadline spans pages, aborted attempts and backoff. No page here
+    /// is slow, yet the walk stops at the ordinary reader's durable budget;
+    /// without it the restarted walk would complete at about 120 s.
+    #[tokio::test(start_paused = true)]
+    async fn walk_deadline_spans_pages_attempts_and_backoff() {
+        let budget = RetryPolicy::Durable.attempt_deadline() * RetryPolicy::Durable.attempts();
+        let mut script: VecDeque<Scripted> = vec![
+            page(&[1], "a", 3),
+            page(&[2], "b", 3),
+            aborted(),
+            page(&[1], "a", 3),
+            page(&[2], "b", 3),
+            page(&[3], "", 3),
+        ]
+        .into();
+        let mut tokens = vec![];
+        let started = tokio::time::Instant::now();
+        let result = RustBgpdAnnouncer::local_intent_rows(
+            3,
+            budget,
+            |status| failed("ListFlowSpecRoutes", status),
+            |request| {
+                tokens.push(request.page_token);
+                let reply = script.pop_front().unwrap().unwrap();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    reply
+                }
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            result
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("DeadlineExceeded"),
+            "{result:?}"
+        );
+        assert_eq!(elapsed, budget);
+        assert_eq!(tokens, ["", "a", "b", "", "a"]);
+    }
+
+    /// The probe asks for one row and does not follow the token; an
+    /// unsupported family is still refused as a scope.
+    #[tokio::test]
+    async fn vpn_probe_reads_one_row_of_a_larger_table() {
+        let (speaker, service, server) = fixture().await;
+        let scope = VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv4, "64500:40").unwrap();
+        service.pages.lock().unwrap().insert(
+            13,
+            vec![
+                page(&[1], "next", 1500),
+                Some(Err(tonic::Status::invalid_argument("unsupported family"))),
+            ]
+            .into(),
+        );
+        speaker.validate_scope(Some(&scope)).await.unwrap();
+        assert!(matches!(
+            speaker.validate_scope(Some(&scope)).await,
+            Err(PrefixdError::UnsupportedFlowSpecScope { family: 13, .. })
+        ));
+        assert_eq!(sent(&service, 13), [(1, String::new()), (1, String::new())]);
+        server.abort();
     }
 }
 

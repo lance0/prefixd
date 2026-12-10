@@ -656,7 +656,7 @@ prefixd-test = "operator"
             let mut request = tonic::Request::new(pb::ListFlowSpecRequest {
                 afi_safi: family,
                 received_peer_address: peer.into(),
-                advertised_peer_address: String::new(),
+                ..Default::default()
             });
             request.set_timeout(Duration::from_secs(2));
             let token = std::env::var("PREFIXD_RUSTBGPD_TEST_TOKEN").unwrap();

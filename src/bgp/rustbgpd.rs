@@ -182,10 +182,12 @@ impl RustBgpdAnnouncer {
         let response = tokio::time::timeout(
             GUARDED_RPC_DEADLINE,
             self.call("ListFlowSpecRoutes", || async {
+                // One row answers the probe; the rest of the view is not read.
                 let mut request = self.request(pb::ListFlowSpecRequest {
                     afi_safi: family,
                     received_peer_address: "0.0.0.0".into(),
-                    advertised_peer_address: String::new(),
+                    page_size: 1,
+                    ..Default::default()
                 });
                 request.set_timeout(GUARDED_RPC_DEADLINE);
                 pb::rib_service_client::RibServiceClient::new(self.channel.clone())
@@ -1130,6 +1132,98 @@ fn acknowledge_local_intent(response: &pb::ListFlowSpecResponse) -> Result<()> {
 /// Explicit, so a daemon default change cannot alter the walk.
 const ROUTE_PAGE_SIZE: u32 = 100;
 
+/// `ListFlowSpecRoutes` clamps larger pages to this size.
+const FLOWSPEC_PAGE_SIZE: u32 = 1000;
+
+/// Whole-walk attempts when the daemon aborts a FlowSpec walk between pages.
+const FLOWSPEC_WALK_ATTEMPTS: u32 = 3;
+
+/// 50-100 ms before the second attempt, then 100-200 ms.
+fn flowspec_walk_backoff(attempt: u32) -> Duration {
+    let base = 50_u64 << (attempt - 1);
+    Duration::from_millis(base + u64::from(getrandom::u32().unwrap_or(0)) % base)
+}
+
+impl RustBgpdAnnouncer {
+    /// Reads one family's retained local intent to the last page (ADR 023,
+    /// paged FlowSpec inventory reads). `ABORTED` restarts the walk from the
+    /// first page; `budget` bounds every page, attempt and backoff. `error`
+    /// maps a final RPC failure into the caller's read-failure path. A walk
+    /// never returns a partial set.
+    async fn local_intent_rows<F, Fut>(
+        family: i32,
+        budget: Duration,
+        error: impl Fn(&tonic::Status) -> PrefixdError,
+        mut page: F,
+    ) -> Result<Vec<pb::ReceivedFlowSpecRouteEntry>>
+    where
+        F: FnMut(pb::ListFlowSpecRequest) -> Fut,
+        Fut: Future<Output = std::result::Result<pb::ListFlowSpecResponse, tonic::Status>>,
+    {
+        let walk = async {
+            for attempt in 1..=FLOWSPEC_WALK_ATTEMPTS {
+                let mut rows = Vec::new();
+                let mut token = String::new();
+                let mut tokens = std::collections::HashSet::new();
+                let mut version = None;
+                loop {
+                    let request = pb::ListFlowSpecRequest {
+                        afi_safi: family,
+                        received_peer_address: "0.0.0.0".into(),
+                        page_size: FLOWSPEC_PAGE_SIZE,
+                        page_token: token.clone(),
+                        ..Default::default()
+                    };
+                    let response = match page(request).await {
+                        Ok(response) => response,
+                        Err(status)
+                            if status.code() == Code::Aborted
+                                && attempt < FLOWSPEC_WALK_ATTEMPTS =>
+                        {
+                            tracing::debug!(family, attempt, "restarting aborted FlowSpec walk");
+                            tokio::time::sleep(flowspec_walk_backoff(attempt)).await;
+                            break;
+                        }
+                        Err(status) => return Err(error(&status)),
+                    };
+                    acknowledge_local_intent(&response)?;
+                    // Only an unpaged whole view, as v0.83.0 returns, may
+                    // omit the version; a paged walk without it is unfenced.
+                    let paged = !token.is_empty() || !response.next_page_token.is_empty();
+                    if paged && response.page_version.is_none() {
+                        return Err(invalid("paged local intent read carried no page version"));
+                    }
+                    if *version.get_or_insert(response.page_version) != response.page_version {
+                        return Err(invalid("local intent changed during the read"));
+                    }
+                    rows.extend(response.received_routes);
+                    if response.next_page_token.is_empty() {
+                        // Total 0 without a token is a whole view, including
+                        // one from a daemon that predates paging.
+                        let counted = !tokens.is_empty() || response.total_count > 0;
+                        if counted && rows.len() as u64 != response.total_count {
+                            return Err(invalid("local intent read count mismatch"));
+                        }
+                        return Ok(rows);
+                    }
+                    if !tokens.insert(response.next_page_token.clone()) {
+                        return Err(invalid("local intent read did not advance"));
+                    }
+                    token = response.next_page_token;
+                }
+            }
+            unreachable!("the last attempt returns")
+        };
+        tokio::time::timeout(budget, walk)
+            .await
+            .unwrap_or_else(|_| {
+                Err(error(&tonic::Status::deadline_exceeded(
+                    "FlowSpec walk deadline elapsed",
+                )))
+            })
+    }
+}
+
 impl FlowSpecAnnouncer for RustBgpdAnnouncer {
     fn guarded_flowspec(&self) -> Option<&dyn super::GuardedFlowSpecSpeaker> {
         Some(self)
@@ -1373,20 +1467,26 @@ impl FlowSpecWriter for RustBgpdAnnouncer {
 impl FlowSpecReader for RustBgpdAnnouncer {
     async fn list_active(&self) -> Result<Vec<FlowSpecRule>> {
         let mut rules = vec![];
+        // The walk keeps the budget one family's single read could spend.
+        let budget = RetryPolicy::Durable.attempt_deadline() * RetryPolicy::Durable.attempts();
         for family in self.inventory_families() {
-            let response = self
-                .rpc("ListFlowSpecRoutes", || async {
-                    pb::rib_service_client::RibServiceClient::new(self.channel.clone())
-                        .list_flow_spec_routes(self.request(pb::ListFlowSpecRequest {
-                            afi_safi: family,
-                            received_peer_address: "0.0.0.0".into(),
-                            advertised_peer_address: String::new(),
-                        }))
-                        .await
-                })
-                .await?;
-            acknowledge_local_intent(&response)?;
-            for row in response.received_routes {
+            let rows = Self::local_intent_rows(
+                family,
+                budget,
+                |status| failed("ListFlowSpecRoutes", status),
+                |request| {
+                    self.call("ListFlowSpecRoutes", move || {
+                        let request = self.request(request.clone());
+                        async move {
+                            pb::rib_service_client::RibServiceClient::new(self.channel.clone())
+                                .list_flow_spec_routes(request)
+                                .await
+                        }
+                    })
+                },
+            )
+            .await?;
+            for row in rows {
                 if !matches!(row.validation, 1 | 3) || row.path_id != 0 || !row.reason.is_empty() {
                     return Err(invalid("invalid local intent row"));
                 }
@@ -1559,11 +1659,23 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
                                 afi_safi: family,
                                 page_size: ROUTE_PAGE_SIZE,
                                 page_token: page_token.clone(),
+                                // Injected routes are not part of a startup
+                                // selection release, so a page read during one
+                                // is complete; `selection_release` is ignored.
+                                accept_releasing: true,
+                                // `live_paging` stays false: a live walk can
+                                // miss a row added behind its cursor, so every
+                                // page keeps the version fence.
                                 ..Default::default()
                             }))
                             .await
                     })
                     .await?;
+                // A paged walk without a version is unfenced.
+                let paged = !page_token.is_empty() || !response.next_page_token.is_empty();
+                if paged && response.page_version.is_none() {
+                    return Err(invalid("paged local intent read carried no page version"));
+                }
                 if *version.get_or_insert(response.page_version) != response.page_version {
                     return Err(invalid("local intent changed during the read"));
                 }

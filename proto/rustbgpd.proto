@@ -215,7 +215,9 @@ message PreviewConfigRollbackRequest {
 enum ConfigHistoryProvenanceStatus {
   CONFIG_HISTORY_PROVENANCE_STATUS_UNSPECIFIED = 0;
   CONFIG_HISTORY_PROVENANCE_STATUS_RECORDED = 1;
-  CONFIG_HISTORY_PROVENANCE_STATUS_LEGACY_TOML_ONLY = 2;
+  // Legacy TOML history rows were retired in v0.65; no server emits 2.
+  reserved 2;
+  reserved "CONFIG_HISTORY_PROVENANCE_STATUS_LEGACY_TOML_ONLY";
   CONFIG_HISTORY_PROVENANCE_STATUS_UNREADABLE = 3;
   CONFIG_HISTORY_PROVENANCE_STATUS_METADATA_ONLY = 4;
 }
@@ -533,6 +535,10 @@ message SighupReloadRecord {
   // the same clock before signalling knows its reload has settled once a
   // record starts at or after that reading. Meaningless on another host.
   uint64 started_monotonic_micros = 14;
+  // Names of restart-required differences this reload observed between the
+  // running config and the candidate. A failed attempt can stop before it
+  // compares them. An empty list means no differences were reported.
+  repeated string pending_restart_required_fields = 15;
 }
 
 // RIB-side outbound convergence of the export view the latest SIGHUP
@@ -639,11 +645,10 @@ message NeighborConfig {
   // max(480, 2 × hold_time).
   optional uint32 send_hold_time = 16;
   // RFC 7947 §2.3.2 per-client best-path (path-hiding mitigation for
-  // route-server clients without Add-Path): when the Loc-RIB best is
-  // denied by this peer's export policy, advertise the best permitted
-  // candidate instead of hiding the prefix. Requires
-  // route_server_client; families with negotiated Add-Path send use
-  // Add-Path instead.
+  // route-server clients without Add-Path). Advertise the best candidate
+  // allowed by this peer's export policy and the local role's OTC egress
+  // rule. Requires route_server_client. Families with negotiated Add-Path
+  // send use Add-Path.
   bool per_client_best = 17;
   // Experimental Paths-Limit preference advertised for Add-Path receive families.
   uint32 paths_limit_receive_max = 18;
@@ -651,8 +656,8 @@ message NeighborConfig {
   // max-prefix shutdown. Unset preserves the fail-closed shutdown latch.
   optional uint32 max_prefix_restart_seconds = 19;
   // Families that must be present in the final negotiated intersection.
-  // Empty inherits a non-empty peer-group list; when both are empty, legacy
-  // partial-intersection behavior is preserved.
+  // Empty inherits a non-empty peer-group list; when both are empty, a
+  // partial intersection is accepted.
   repeated string required_families = 20;
   // Minimum hold time accepted from the peer. Valid range 3..65535.
   // When set, a peer proposal of zero is rejected.
@@ -848,6 +853,10 @@ message NeighborState {
   string max_prefix_action = 38;
   // Present only while a timed max-prefix restart hold-down is active.
   optional uint64 max_prefix_restart_remaining_millis = 39;
+  // Use this result for pairwise membership and verdict. During synchronous
+  // export-policy replacement, a comparison involving a peer outside the
+  // affected groups reads both peers live. The primary row's update_group
+  // label can still describe its command-entry membership.
   UpdateGroupComparison update_group_comparison = 40;
   // Authoritative O(1) unique-prefix accounting from the session actor.
   // prefixes_received remains the aggregate across every counted family;
@@ -945,6 +954,13 @@ message NeighborState {
   // Administrative hold-down state and its owner. UNSPECIFIED from an older
   // daemon and on a retention-only row.
   NeighborAdminState admin_state = 69;
+  // Unix epoch milliseconds when last_error was recorded by the session; 0
+  // when last_error is empty or its source records no time (a manager-owned
+  // latch or crash message). last_error is not cleared when the session
+  // reaches Established, so compare this with uptime_seconds: an error older
+  // than the current session's establishment is history, not the cause of
+  // anything now.
+  int64 last_error_unix_ms = 70;
 }
 
 // Stale routes one family of a neighbor still holds for GR or LLGR.
@@ -1455,7 +1471,7 @@ service PolicyService {
   // admission; the budget is not reset between stages. A backend reply observed
   // at or after that deadline fails, and errors return no partial rows.
   // Fleet import/both requests may opt in with allow_partial to skipping only
-  // exited selected sessions, identified in incomplete_peer_addresses.
+  // exited selected sessions, identified in incomplete_peers.
   //
   // Side-effect free read; does not reset any counter. Explain queries
   // and TestPolicy dry runs never move these counters either — only
@@ -2331,10 +2347,22 @@ message GetPolicyStatsResponse {
   // dataset declared in the loaded rpol files; empty when the config
   // declares none.
   repeated PolicyDatasetStatus datasets = 2;
-  // Sorted unique IP addresses of selected import sessions that exited.
-  // Nonempty means partial; emitted only for allow_partial fleet requests.
-  // An all-gone fleet may succeed with no import rows and this list populated.
-  repeated string incomplete_peer_addresses = 3;
+  reserved 3;
+  reserved "incomplete_peer_addresses";
+  // Selected import sessions that exited, sorted by address then interface,
+  // without duplicates. Nonempty means partial; emitted only for allow_partial
+  // fleet requests. An all-gone fleet may succeed with no import rows and this
+  // list populated.
+  repeated PolicyStatsIncompletePeer incomplete_peers = 4;
+}
+
+// A neighbor whose import counters a partial GetPolicyStats did not collect.
+message PolicyStatsIncompletePeer {
+  // Bare IP literal of the neighbor.
+  string peer_address = 1;
+  // Interface of a scoped (IPv6 link-local) neighbor; empty for a numbered
+  // neighbor. The pair (peer_address, peer_interface) identifies the neighbor.
+  string peer_interface = 2;
 }
 
 message ListConditionalAdvertisementsRequest {}
@@ -2390,10 +2418,10 @@ message ConditionalAdvertisementStatus {
   // True while RFC 4724 selection deferral holds a condition prefix's
   // family; no settle timer is armed until it is released.
   bool selection_deferred = 10;
-  // Static neighbor addresses with this definition attached, sorted, one
-  // per neighbor (two neighbors on one link-local address appear twice).
-  // Superseded by attached_neighbors, which also names each interface.
-  repeated string attached_peers = 11;
+  // Bare attached addresses, superseded by attached_neighbors, which also
+  // names each interface.
+  reserved 11;
+  reserved "attached_peers";
   // Static neighbors with this definition attached, sorted by address then
   // interface.
   repeated ConditionalAdvertisementNeighbor attached_neighbors = 12;
@@ -2474,10 +2502,6 @@ service RibService {
   // Live route deltas stream through EventService.WatchEvents
   // (EVENT_CATEGORY_ROUTE).
   rpc ListFlowSpecRoutes(ListFlowSpecRequest) returns (ListFlowSpecResponse);
-  // Deprecated whole-table best view; use bounded ListBestEvpnRoutes.
-  rpc ListEvpnRoutes(ListEvpnRequest) returns (ListEvpnResponse) {
-    option deprecated = true;
-  }
   // Accepted post-policy EVPN Adj-RIB-In for one source neighbor.
   rpc ListReceivedEvpnRoutes(ListPeerEvpnRoutesRequest) returns (ListPeerEvpnRoutesResponse);
   // Committed EVPN Adj-RIB-Out for one destination neighbor. Each row's
@@ -2485,32 +2509,16 @@ service RibService {
   rpc ListAdvertisedEvpnRoutes(ListPeerEvpnRoutesRequest) returns (ListPeerEvpnRoutesResponse);
   // Exact typed EVPN selection and export diagnostics; outside narrow v1.
   rpc ExplainEvpnRoute(ExplainEvpnRouteRequest) returns (ExplainEvpnRouteResponse);
-  // Deprecated whole-table best view; use bounded ListBgpLsRibRoutes.
-  rpc ListBgpLsRoutes(ListBgpLsRequest) returns (ListBgpLsResponse) {
-    option deprecated = true;
-  }
-  // Deprecated whole-table best view; use bounded ListVpnRibRoutes.
-  rpc ListVpnRoutes(ListVpnRoutesRequest) returns (ListVpnRoutesResponse) {
-    option deprecated = true;
-  }
-  // Deprecated whole-table best view; use bounded ListLabeledRibRoutes.
-  rpc ListLabeledRoutes(ListLabeledRoutesRequest) returns (ListLabeledRoutesResponse) {
-    option deprecated = true;
-  }
-  // Deprecated whole-table best view; use bounded ListRtcRibRoutes.
-  rpc ListRtcRoutes(ListRtcRoutesRequest) returns (ListRtcRoutesResponse) {
-    option deprecated = true;
-  }
-  // Bounded, mutation-fenced VPN route query within the scoped RR-only role.
+  // Bounded, live-walk VPN route query within the scoped RR-only role.
   // Group-owned advertised state returns FAILED_PRECONDITION during resync.
   rpc ListVpnRibRoutes(ListVpnRibRoutesRequest) returns (ListVpnRibRoutesResponse);
-  // Bounded, mutation-fenced labeled route query within the scoped RR-only role.
+  // Bounded, live-walk labeled route query within the scoped RR-only role.
   rpc ListLabeledRibRoutes(ListLabeledRibRoutesRequest) returns (ListLabeledRibRoutesResponse);
-  // Bounded, mutation-fenced RTC route query within the scoped RR-only role.
+  // Bounded, live-walk RTC route query within the scoped RR-only role.
   rpc ListRtcRibRoutes(ListRtcRibRoutesRequest) returns (ListRtcRibRoutesResponse);
-  // Bounded, mutation-fenced BGP-LS route query within the scoped RR-only role.
+  // Bounded, live-walk BGP-LS route query within the scoped RR-only role.
   rpc ListBgpLsRibRoutes(ListBgpLsRibRoutesRequest) returns (ListBgpLsRibRoutesResponse);
-  // Bounded, mutation-fenced EVPN best query; scoped RR-only for Types 1–5.
+  // Bounded, live-walk EVPN best query; scoped RR-only for Types 1–5.
   rpc ListBestEvpnRoutes(ListBestEvpnRoutesRequest) returns (ListBestEvpnRoutesResponse);
 
   // RFC 9107 ORR topology graph, built on demand from every peer's BGP-LS
@@ -2518,18 +2526,10 @@ service RibService {
   // canonical descriptor bytes; links carry the IGP Metric (TLV 1095) that
   // the SPF engine uses. Links without an IGP Metric are unusable and are
   // not listed, but their endpoint nodes still appear.
-  // Deprecated whole-graph node view; use bounded ListOrrTopologyNodes.
-  rpc ListTopologyNodes(ListTopologyNodesRequest) returns (ListTopologyNodesResponse) {
-    option deprecated = true;
-  }
-  // Deprecated whole-graph link view; use bounded ListOrrTopologyLinks.
-  rpc ListTopologyLinks(ListTopologyLinksRequest) returns (ListTopologyLinksResponse) {
-    option deprecated = true;
-  }
-  // Bounded, mutation-fenced ORR topology nodes ordered by canonical key,
+  // Bounded, live-walk ORR topology nodes ordered by canonical key,
   // within the scoped RR-only role.
   rpc ListOrrTopologyNodes(ListOrrTopologyNodesRequest) returns (ListOrrTopologyNodesResponse);
-  // Bounded, mutation-fenced usable ORR topology links ordered by local key,
+  // Bounded, live-walk usable ORR topology links ordered by local key,
   // remote key and Link NLRI identity, within the scoped RR-only role.
   rpc ListOrrTopologyLinks(ListOrrTopologyLinksRequest) returns (ListOrrTopologyLinksResponse);
   // RFC 9107 ORR status: per configured vantage, its resolution against the
@@ -2739,12 +2739,13 @@ message ListRoutesRequest {
   AddressFamily afi_safi = 2;
   uint32 page_size = 3;
   // Opaque, process-local continuation returned by next_page_token. The token
-  // is bound to this RPC's exact route scope, canonical filter semantics, and
-  // shared Received/Best table or independent Advertised generation. A changed
-  // scope or filter returns INVALID_ARGUMENT; any mutation in the same class
-  // returns ABORTED, including an unrelated peer change. Restart with an empty
-  // token. Never parse or synthesize a token. page_size may change between
-  // pages.
+  // is bound to this RPC's exact route scope, canonical filter semantics,
+  // live_paging mode, and shared Received/Best table or independent
+  // Advertised generation. A changed scope, filter or live_paging mode returns
+  // INVALID_ARGUMENT. Without live_paging, any mutation in the same class
+  // returns ABORTED, including an unrelated peer change; restart with an
+  // empty token. Never parse or synthesize a token. page_size may change
+  // between pages.
   string page_token = 4;
 
   // Route filters — all are optional; when set, only matching routes are returned.
@@ -2777,6 +2778,18 @@ message ListRoutesRequest {
   // Presence is explicit so ASN 0 can be rejected rather than treated as no
   // filter.
   optional uint32 as_path_contains = 13;
+  // Accept a page from an in-progress startup selection release. Clients
+  // opting in must surface selection_release even on empty and final pages.
+  bool accept_releasing = 14;
+  // Walk the live table instead of a version-fenced snapshot. A continuation
+  // returns the rows after its cursor in the table as it is now and never
+  // returns ABORTED for a table change: a row present for the whole walk
+  // appears once, a row removed mid-walk stops appearing, and a row added
+  // behind the cursor is missed. Every page still reports page_version and
+  // the table's current total_count. Default false keeps the fence, which
+  // snapshot consumers rely on. Independent of accept_releasing. Daemons
+  // that predate this field ignore it and keep the fence.
+  bool live_paging = 15;
 }
 
 enum RouteAspaValidation {
@@ -2789,8 +2802,18 @@ enum RouteAspaValidation {
 // Process-local consistency fence for one route-page response. Both values
 // are opaque to clients: compare the pair only for equality across one
 // logical capture. Received and Best share one table-mutation generation;
-// Advertised is independent. Never treat this as a producer snapshot version.
-// Either value may repeat after a daemon restart.
+// Advertised is independent. A unicast walk of one peer's received routes
+// reports its first page's pair on every page and is aborted only by a change
+// to that peer's routes or a startup selection-release start or finish of an
+// address family the response shows. Never treat this as a producer snapshot
+// version. Either value may repeat after a daemon restart.
+//
+// VPN, labeled, RTC, BGP-LS, EVPN and ORR topology pages report the version
+// but are not fenced by it. Their continuation is a live walk: it returns
+// the next keys after the cursor in the table as it is now. A row present
+// for the whole walk appears once, a row removed mid-walk stops appearing,
+// and a row added behind the cursor is missed. The same version on every
+// page means the walked view did not change during the walk.
 message RoutePageVersion {
   uint64 epoch = 1;
   uint64 generation = 2;
@@ -2807,6 +2830,15 @@ message ListRoutesResponse {
   // compare this pair across pages and peer walks from the same process, but
   // must not compare it with producer-local snapshot generations.
   RoutePageVersion page_version = 4;
+  // Present on every page from daemons that report startup selection release.
+  // Absence means the daemon did not report its release state.
+  SelectionReleaseState selection_release = 5;
+}
+
+message SelectionReleaseState {
+  // Requested unicast families whose startup release was still publishing
+  // prefixes when this page was read. An empty list means none was releasing.
+  repeated AddressFamily releasing_families = 1;
 }
 
 enum ExplainDecision {
@@ -2874,9 +2906,9 @@ message ExportGateStep {
   // Stable gate name, e.g. split_horizon, rr_reflection, family,
   // llgr, orf, rt_membership, export_policy, adj_rib_out.
   string gate = 1;
-  // Reason code for this step - matches the legacy ExplainReason.code
-  // vocabulary where one existed (e.g. rr_non_client_to_non_client,
-  // policy_denied, already_advertised).
+  // Reason code for this step - matches the ExplainReason.code vocabulary
+  // where one exists (e.g. rr_non_client_to_non_client, policy_denied,
+  // already_advertised).
   string code = 2;
   ExportGateVerdict verdict = 3;
   // Human-readable detail (which policy term decided, the advertised
@@ -2958,7 +2990,8 @@ message ExplainAdvertisedRouteResponse {
   repeated ExportGateStep gates = 13;
   // Update group the peer's export is staged under, when grouped
   // (shared staging + per-member source-flip emit). Absent = per-peer
-  // export path.
+  // export path. Diagnostic and explicitly unstable: the ID is a
+  // process-local identifier, and grouping may change how it is assigned.
   optional uint64 update_group_id = 14;
   // True when the decision is ADVERTISE but an identical route already
   // sits in the advertised state (Adj-RIB-Out / group table), so the
@@ -2970,8 +3003,8 @@ message ExplainAdvertisedRouteResponse {
   // Lossless RD text echoed back for VPN explain; small-ASN Type 2 uses raw
   // 0x plus 16 hex digits. Empty for unicast.
   string rd = 16;
-  // Echo of the requested Adj-RIB-In source identity. Absent for the
-  // legacy winner-oriented query. `path_id` above remains the independently
+  // Echo of the requested Adj-RIB-In source identity. Absent for a
+  // winner-oriented query (no request source). `path_id` above remains the independently
   // assigned outbound Add-Path rank (0 when the source is not selected).
   RouteSourceIdentity source = 17;
   // Scope of the target peer_address (echoed from the request) and of
@@ -3216,9 +3249,10 @@ message FibRouteStatus {
   // All equal-cost next-hops installed for this row (unicast multipath /
   // ECMP, ADR-0066). One entry == single-path; more == kernel RTA_MULTIPATH.
   // The list is canonical (sorted, deduplicated). The scalar `next_hop` above
-  // stays populated for back-compat with clients that predate multipath — it
   // is the selected best route's next-hop and is a member of `next_hops` when
-  // the set is non-empty (not necessarily `next_hops[0]`).
+  // the set is non-empty (not necessarily `next_hops[0]`). It is empty on
+  // rows rejected before a next-hop is chosen: `peer_not_allowed`, and
+  // `foreign_route_exists` when no intended or owned route matches the key.
   repeated string next_hops = 16;
   // Interface of the scoped (IPv6 link-local) neighbor named by
   // peer_address; empty for a numbered neighbor or a row with no source
@@ -3568,6 +3602,15 @@ message ListSessionEventsRequest {
 
 message ListSessionEventsResponse {
   repeated BgpEvent events = 1;
+  // Session events evicted from the bounded history since daemon start, all
+  // peers. A nonzero value means rows were dropped. state_change retry rows
+  // can be missing at any time; every other event type is dropped only once
+  // no state_change rows remain, oldest first.
+  uint64 evicted_total = 2;
+  // Timestamp of the oldest retained event across all peers, before any
+  // request filter or limit; 0 when the history is empty. Events other than
+  // state_change that are newer than this are all retained.
+  int64 oldest_retained_unix_ms = 3;
 }
 
 message ListPolicyEventsRequest {
@@ -4074,8 +4117,8 @@ service InjectionService {
   // one window's expiry is not a rule's withdrawal deadline: read the
   // deadline back instead of inferring it.
   //
-  // Every guarded add carries a nonzero client-chosen revision, stored with
-  // the rule. A present rule held at another revision, or at the same
+  // Every guarded add carries a nonzero client-chosen admission_revision,
+  // stored with the rule and read back under the same name. A present rule held at another revision, or at the same
   // revision with a different payload, is FAILED_PRECONDITION with reason
   // REVISION_MISMATCH. The same revision with the same payload is UNCHANGED.
   // DeleteGuardedFlowSpec removes the rule only at its revision: an absent
@@ -4089,11 +4132,11 @@ service InjectionService {
   // RESOURCE_EXHAUSTED, INVALID_ARGUMENT, UNIMPLEMENTED and
   // PERMISSION_DENIED. Any other outcome, such as DEADLINE_EXCEEDED,
   // UNAVAILABLE or a dropped connection, is unknown: the add may have
-  // committed. Resolve it by reading the rule's revision back, or by
+  // committed. Resolve it by reading the rule's admission_revision back, or by
   // retrying with the same revision under a live window. A daemon without
   // these methods answers UNIMPLEMENTED (or PERMISSION_DENIED to a
   // non-operator credential) and changes nothing; never retry a guarded
-  // mutation through the legacy methods.
+  // mutation through the unguarded AddFlowSpec or DeleteFlowSpec.
   rpc IssueMutationWindow(IssueMutationWindowRequest) returns (IssueMutationWindowResponse);
   rpc AddGuardedFlowSpec(AddGuardedFlowSpecRequest) returns (AddGuardedFlowSpecResponse);
   rpc DeleteGuardedFlowSpec(DeleteGuardedFlowSpecRequest) returns (DeleteGuardedFlowSpecResponse);
@@ -4724,9 +4767,10 @@ message AddGuardedFlowSpecRequest {
   InjectionLease lease = 2;
   // Required: a window issued to this owner.
   MutationWindow window = 3;
-  // Required, nonzero. Never reuse a revision for a different admission of
-  // the same key.
-  uint64 revision = 4;
+  // Required, nonzero. Never reuse an admission revision for a different
+  // admission of the same key. Read back as
+  // FlowSpecRouteEntry.admission_revision and LeasedKey.admission_revision.
+  uint64 admission_revision = 4;
 }
 
 message AddGuardedFlowSpecResponse {
@@ -4741,8 +4785,8 @@ message DeleteGuardedFlowSpecRequest {
   repeated FlowSpecComponent components = 2;
   // Required, without the "guarded:" prefix.
   string owner = 3;
-  // Required, nonzero: the revision the rule was added with.
-  uint64 revision = 4;
+  // Required, nonzero: the admission revision the rule was added with.
+  uint64 admission_revision = 4;
   // Required for VPN FlowSpec (IPv4 or IPv6); empty for global FlowSpec.
   string rd = 5;
 }
@@ -4834,6 +4878,20 @@ message ListFlowSpecRequest {
   // peer. A full channel leaves the previous committed rows until dirty resync;
   // this view does not prove remote acceptance, installation or enforcement.
   string advertised_peer_address = 3;
+  // 0 returns the whole selected view in one response, as before paging
+  // existed; page_token must then be empty. Otherwise at most page_size rows
+  // (values above 1000 clamp), ordered by AFI, then global before RD-scoped
+  // rules by RD, then rule, source and path ID. A rule set near the client's
+  // gRPC message limit needs paging.
+  uint32 page_size = 4;
+  // next_page_token of the previous page; empty for the first page. Opaque
+  // and process-local: it binds the view, peer and afi_safi (a different
+  // one returns INVALID_ARGUMENT) and the view's FlowSpec version, so a rule
+  // change in the same version class returns ABORTED; restart with an empty
+  // token. Unicast and other-family churn does not advance it, unless
+  // rfc9117 validation re-checks a rule whose destination the change covers.
+  // page_size may change between pages.
+  string page_token = 5;
 }
 
 // Last completed result, with PENDING used only before a first result exists.
@@ -4854,6 +4912,7 @@ message ReceivedFlowSpecRouteEntry {
   // Stable snake-case infeasibility reason; empty when no check has failed.
   string reason = 5;
   // The last completed result above can coexist with pending revalidation.
+  // A live status: a paged walk's page_version does not fence it.
   bool pending = 6;
 }
 
@@ -4868,6 +4927,21 @@ message ListFlowSpecResponse {
   // True acknowledges advertised mode, including an empty table. Clients must
   // check this: older servers ignore the selector and return Loc-RIB rows.
   bool advertised_view = 4;
+  // Opaque continuation; empty when the listing is complete, and always
+  // empty when page_size was 0. A server that predates paging ignores
+  // page_size and returns the whole view with this empty.
+  string next_page_token = 5;
+  // Rows the whole walk returns: the same view, peer and afi_safi (every RD
+  // of a VPN family), counted in the RIB turn that drew page_version, so
+  // it is the walk's size at that version, independent of the cursor. Set
+  // only when page_size > 0. A reply with 0 here and no next_page_token
+  // holds the whole set: the view is empty, page_size was 0, or the server
+  // predates paging.
+  uint64 total_count = 6;
+  // Consistency fence of this page; set only when page_size > 0. Opaque as
+  // in RoutePageVersion, but drawn from FlowSpec's own table and export
+  // versions: never compare it with a unicast or family page's version.
+  RoutePageVersion page_version = 7;
 }
 
 // ---------------------------------------------------------------------------
@@ -4988,21 +5062,6 @@ message EvpnSmetView {
   uint32 flags = 4;
 }
 
-// Filter EVPN route listings. All filters are optional.
-message ListEvpnRequest {
-  // Only routes matching this route type (1..=6). 0 = no filter.
-  uint32 route_type_filter = 1;
-  // Only routes from this peer, empty = any.
-  string peer_filter = 2;
-  // Exact Route Distinguisher: structured text or 0x/0X plus 16 hex digits.
-  // Empty = any.
-  string rd_filter = 3;
-}
-
-message ListEvpnResponse {
-  repeated EvpnRouteEntry routes = 1;
-}
-
 // Bounded EVPN peer-table query. These methods are separate from unicast
 // listings so older servers return UNIMPLEMENTED instead of the wrong family.
 // For any MAC/ESI/VNI filter, require the response metadata acknowledgement
@@ -5017,8 +5076,8 @@ message ListPeerEvpnRoutesRequest {
   string rd_filter = 3;
   // 0 defaults to 100. Values above 1000 are clamped to 1000.
   uint32 page_size = 4;
-  // Opaque process-local continuation, bound to scope, filters, and version.
-  // Restart with an empty token after ABORTED (a table mutation).
+  // Opaque process-local continuation, bound to scope and filters. A walk
+  // is not a snapshot; see RoutePageVersion.
   string page_token = 5;
   // Exact Type 2 MAC; types without a MAC do not match. Outside current v1.
   string mac_filter = 6;
@@ -5187,20 +5246,6 @@ message BgpLsRouteEntry {
   bytes bgp_ls_attribute = 16;
 }
 
-// Filter BGP-LS route listings. All filters are optional.
-message ListBgpLsRequest {
-  // BGP-LS or BGP-LS VPN. Unspecified = all.
-  AddressFamily afi_safi = 1;
-  // Only routes from this peer, empty = any.
-  string peer_filter = 2;
-  // Only routes with this raw NLRI type. 0 = no filter.
-  uint32 nlri_type_filter = 3;
-}
-
-message ListBgpLsResponse {
-  repeated BgpLsRouteEntry routes = 1;
-}
-
 // VPNv4/VPNv6 route entry in the RIB (RFC 4364 / RFC 4659, SAFI 128).
 // Reflected route-reflector state: the Route Distinguisher, MPLS label
 // stack, and next-hop are preserved verbatim (ADR-0077) — no VRF import.
@@ -5220,25 +5265,15 @@ message VpnRouteEntry {
   repeated uint32 as_path = 8;
   // Standard communities as "high:low" strings.
   repeated string communities = 9;
-  // Extended communities; Route Targets render as "RT:65000:1".
+  // Extended communities in the lossless text form: "RT:65000:1",
+  // "OV_VALID", or "0x" plus 16 hex digits when the short text would not
+  // parse back to the same value.
   repeated string extended_communities = 10;
   bool stale = 11;
   bool llgr_stale = 12;
   uint32 path_id = 13;
   // Present only when the retained route has a Prefix-SID path attribute.
   PrefixSidView prefix_sid = 14;
-}
-
-// Filter VPN route listings. All filters are optional.
-message ListVpnRoutesRequest {
-  // "l3vpn_ipv4_unicast" or "l3vpn_ipv6_unicast"; empty = both.
-  string afi_safi = 1;
-  // Only routes from this peer, empty = any.
-  string peer_filter = 2;
-}
-
-message ListVpnRoutesResponse {
-  repeated VpnRouteEntry routes = 1;
 }
 
 // IPv4/IPv6 labeled-unicast route entry in the RIB (RFC 8277, SAFI 4).
@@ -5256,23 +5291,13 @@ message LabeledRouteEntry {
   repeated uint32 as_path = 6;
   // Standard communities as "high:low" strings.
   repeated string communities = 7;
-  // Extended communities; Route Targets render as "RT:65000:1".
+  // Extended communities in the lossless text form: "RT:65000:1",
+  // "OV_VALID", or "0x" plus 16 hex digits when the short text would not
+  // parse back to the same value.
   repeated string extended_communities = 8;
   bool stale = 9;
   bool llgr_stale = 10;
   uint32 path_id = 11;
-}
-
-// Filter labeled-unicast route listings. All filters are optional.
-message ListLabeledRoutesRequest {
-  // "ipv4_labeled_unicast" or "ipv6_labeled_unicast"; empty = both.
-  string afi_safi = 1;
-  // Only routes from this peer, empty = any.
-  string peer_filter = 2;
-}
-
-message ListLabeledRoutesResponse {
-  repeated LabeledRouteEntry routes = 1;
 }
 
 // RT-Constrain route entry in the RIB (RFC 4684, AFI 1 / SAFI 132): a
@@ -5283,8 +5308,8 @@ message RtcRouteEntry {
   bool is_default = 1;
   // Origin AS field of the NLRI (zero for the default NLRI).
   uint32 origin_as = 2;
-  // Route Target rendered for display, e.g. "RT:65001:100" (empty for the
-  // default NLRI).
+  // Route Target in the lossless extended-community text form, e.g.
+  // "RT:65001:100" or "0x02020000fde90009" (empty for the default NLRI).
   string route_target = 3;
   // Prefix length in bits: 0 (default) or 32..=96.
   uint32 prefix_len = 4;
@@ -5297,17 +5322,6 @@ message RtcRouteEntry {
   bool stale = 9;
   bool llgr_stale = 10;
   uint32 path_id = 11;
-}
-
-// RT-Constrain is a single family (AFI 1 only), so there is no family
-// filter.
-message ListRtcRoutesRequest {
-  // Only routes from this peer, empty = any.
-  string peer_filter = 1;
-}
-
-message ListRtcRoutesResponse {
-  repeated RtcRouteEntry routes = 1;
 }
 
 // Family-specific page views. Received is accepted post-policy input;
@@ -5323,7 +5337,7 @@ message ListVpnRibRoutesRequest {
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope, filters and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope and filters, not a snapshot.
   uint32 page_size = 3;
   string page_token = 4;
   AddressFamily afi_safi = 5; // UNSPECIFIED selects both VPN address families.
@@ -5345,7 +5359,7 @@ message ListLabeledRibRoutesRequest {
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope, filters and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope and filters, not a snapshot.
   uint32 page_size = 3;
   string page_token = 4;
   AddressFamily afi_safi = 5; // UNSPECIFIED selects both labeled address families.
@@ -5366,7 +5380,7 @@ message ListRtcRibRoutesRequest {
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope, filters and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope and filters, not a snapshot.
   uint32 page_size = 3;
   string page_token = 4;
   optional uint32 origin_as_filter = 5;
@@ -5386,7 +5400,7 @@ message ListBgpLsRibRoutesRequest {
   FamilyRouteView view = 1;
   // Required source/destination neighbor for received/advertised; invalid for best.
   string neighbor_address = 2;
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope, filters and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind scope and filters, not a snapshot.
   uint32 page_size = 3;
   string page_token = 4;
   AddressFamily afi_safi = 5; // UNSPECIFIED selects both BGP-LS and BGP-LS VPN.
@@ -5411,6 +5425,7 @@ message ListBestEvpnRoutesRequest {
   optional uint32 vni_filter = 6; // VXLAN (tunnel type 8), NLRI/PMSI VNI, 0..16777215.
   // 0 defaults to 100; values above 1000 clamp to 1000.
   uint32 page_size = 7;
+  // Bound to the filters, not a snapshot; see RoutePageVersion.
   string page_token = 8;
 }
 
@@ -5420,8 +5435,6 @@ message ListBestEvpnRoutesResponse {
   uint64 total_count = 3;
   RoutePageVersion page_version = 4;
 }
-
-message ListTopologyNodesRequest {}
 
 // One ORR topology node (RFC 9107 over RFC 9552 BGP-LS).
 message TopologyNodeEntry {
@@ -5439,12 +5452,6 @@ message TopologyNodeEntry {
   uint32 link_count = 5;
 }
 
-message ListTopologyNodesResponse {
-  repeated TopologyNodeEntry nodes = 1;
-}
-
-message ListTopologyLinksRequest {}
-
 // One usable directed ORR topology link.
 message TopologyLinkEntry {
   // Local endpoint canonical node key, lowercase hex.
@@ -5461,12 +5468,8 @@ message TopologyLinkEntry {
   repeated string addresses = 6;
 }
 
-message ListTopologyLinksResponse {
-  repeated TopologyLinkEntry links = 1;
-}
-
 message ListOrrTopologyNodesRequest {
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind the view and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind the view, not a snapshot.
   uint32 page_size = 1;
   string page_token = 2;
 }
@@ -5479,7 +5482,7 @@ message ListOrrTopologyNodesResponse {
 }
 
 message ListOrrTopologyLinksRequest {
-  // 0 defaults to 100; values above 1000 clamp. Tokens bind the view and version.
+  // 0 defaults to 100; values above 1000 clamp. Tokens bind the view, not a snapshot.
   uint32 page_size = 1;
   string page_token = 2;
 }
