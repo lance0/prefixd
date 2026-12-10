@@ -101,10 +101,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Native HTTPS listener TLS policy.** The listener and mTLS now set their own
   policy instead of inheriting rustls defaults: TLS 1.3 only; key exchange
   groups X25519MLKEM768, SecP256r1MLKEM768, MLKEM1024 and secp384r1; and the
-  three TLS 1.3 cipher suites. The NSA's December 2026 advisory flags elliptic
-  curves other than P-384 and P-521, and P-256 is under unconfirmed suspicion,
-  so plain X25519 and P-256 key exchange are dropped; the hybrids stay safe
-  while ML-KEM holds. Clients that prefer a post-quantum group, such as OpenSSL
+  three TLS 1.3 cipher suites. Every post-quantum group stays secure while
+  ML-KEM holds, and P-384, the only classical group, is the curve CNSA 1.0
+  approves for key exchange. Plain X25519 and P-256 appear only inside the
+  hybrids. Clients that prefer a post-quantum group, such as OpenSSL
   3.5 and later, negotiate it; other TLS 1.3 clients use P-384, because the
   client's group order decides. Each handshake's protocol version and group are
   logged at `debug` level. The deployment guide's nginx example uses the same

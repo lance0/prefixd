@@ -171,9 +171,15 @@ library defaults do not change it:
 - **mTLS** uses the same policy and adds client certificate verification.
   `prefixd --check` builds the same TLS configuration that startup serves.
 
-Plain X25519 and P-256 key exchange are not accepted. The NSA's December 2026
-advisory flags elliptic curves other than P-384 and P-521, and P-256 is under
-unconfirmed suspicion; the hybrids stay safe as long as ML-KEM holds.
+Every post-quantum group is a hybrid or pure ML-KEM, so key exchange stays
+secure as long as ML-KEM holds. P-384 is the only classical group because it is
+the curve the NSA's CNSA 1.0 suite approves for key exchange, and it gives
+192-bit classical security. Plain X25519 and P-256 are not offered on their
+own; they appear only inside the hybrids. The NSA's December 2026 post-quantum
+advisory lists elliptic curves other than P-384 and P-521 among the algorithms
+to inventory and replace; see
+[Filippo Valsorda's write-up](https://words.filippo.io/nsa-advisory/), which
+quotes it.
 
 The listener uses the first group in the client's own preference list that it
 supports. Clients that offer a listed post-quantum group first, such as OpenSSL
@@ -183,8 +189,10 @@ before it does. Clients that offer neither ML-KEM nor P-384, such as one limited
 to X25519 and P-256, cannot connect.
 
 Use a P-384 ECDSA or RSA-3072 key for the listener certificate, the mTLS CA and
-client certificates. Avoid P-256 certificates. prefixd does not refuse them,
-but they rely on the curve this policy avoids for key exchange.
+client certificates; those are the sizes CNSA 1.0 uses. Avoid P-256
+certificates, although prefixd does not refuse them. Chrome stops trusting
+P-256 CA keys in public certificate chains on 2027-03-15; see the
+[Chrome Root Program announcement](https://groups.google.com/a/ccadb.org/g/public/c/E4M_IG6VT_o).
 
 Each handshake is logged at `debug` level under the target `prefixd::api::https`:
 `TLS handshake complete` with `peer`, `tls_version` and `tls_kx_group`, or
