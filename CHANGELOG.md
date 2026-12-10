@@ -80,6 +80,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Reflector source-port prefix rules.** A `scope: prefix` playbook can now use
+  `vector: udp_amplification` with one `rules` step. Each rule polices the
+  detector's prefix, UDP and reflector source ports (`from_event` or a static
+  list), with no destination port. Discard is refused at load: source ports can
+  be spoofed, and a discard would drop a service's replies, such as DNS, for
+  every address in the prefix. Policing still rate-limits legitimate replies
+  from those ports to the whole prefix. Each rule counts against every quota,
+  including `max_active_prefix_per_customer`. Rules match only the first
+  fragment of a fragmented reply, and fragment rules are refused at prefix
+  scope. Without a library port, the event still falls back to the `udp_flood`
+  prefix playbook. Existing playbooks are unchanged. No router platform is
+  qualified. See [prefix playbooks](docs/reference/configuration.md#prefix-playbooks)
+  and [ADR 033](docs/adr/033-detector-prefix-mitigations.md#amendment-reflector-source-port-prefix-rules).
+
 - **Dashboard sign-in through OpenID Connect.** In `credentials` mode, the new
   `http.auth.oidc` settings add sign-in through one issuer, such as Entra ID or
   Keycloak, with roles from directory groups. The highest mapped role wins. Each

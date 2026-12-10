@@ -1099,6 +1099,11 @@ destination, including manual CIDRs, with the current controller. Drain their
 pending withdrawals on the original speaker target and verify removal before
 stopping the controller. No database migration is required.
 
+prefixd 0.28 and older refuse a `udp_amplification` prefix playbook at load,
+and a failed reload keeps the previous playbooks. Before downgrading, remove
+that playbook from `playbooks.yaml` and withdraw its live rules with the
+current controller as above.
+
 ## Source-prefix matches and downgrade
 
 prefixd 0.23.0 adds optional `src_prefix` to manual FlowSpec matches. No

@@ -17,10 +17,10 @@ caller's credential, and the native hostgroup adapter claims its own source,
 `fastnetmon-hostgroup`. The label-filter caveat in §1 applies until that is
 implemented.
 
-The [reflector source-port amendment](#amendment-reflector-source-port-prefix-rules)
-(proposed 2026-12-10) would admit `udp_amplification` prefix playbooks whose
-rules match the destination prefix, UDP and reflector source ports. Until it is
-accepted and implemented, §2 and the reflection non-goal in §5 stand.
+Amended by the [reflector source-port amendment](#amendment-reflector-source-port-prefix-rules)
+(accepted 2026-12-10): `udp_amplification` prefix playbooks police the
+destination prefix, UDP and reflector source ports. It supersedes the parts of
+§2, §3 step 6 and the reflection non-goal in §5 that it names.
 
 ## Context
 
@@ -278,7 +278,7 @@ establish router installation or traffic matching.
 
 ## Amendment: reflector source-port prefix rules
 
-**Status:** Proposed 2026-12-10. It changes §2, §3 step 6 and the reflection
+**Status:** Accepted 2026-12-10 (proposed 2026-12-10) and implemented. It changes §2, §3 step 6 and the reflection
 non-goal in §5. The rest of the decision stands, and no router platform is
 qualified by it.
 
