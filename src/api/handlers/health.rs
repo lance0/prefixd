@@ -177,7 +177,17 @@ async fn check_health_status(
     ComponentHealth,
 ) {
     let observation = match state.announcer.peer_observer() {
-        Some(observer) => Some(observer.session_status().await),
+        // Interactive read: the adapter's durable retry budget would hold the request.
+        Some(observer) => Some(
+            tokio::time::timeout(crate::bgp::GUARDED_RPC_DEADLINE, observer.session_status())
+                .await
+                .unwrap_or_else(|_| {
+                    Err(crate::error::PrefixdError::Internal(format!(
+                        "peer observation did not answer within {} s",
+                        crate::bgp::GUARDED_RPC_DEADLINE.as_secs()
+                    )))
+                }),
+        ),
         None => None,
     };
     let (sessions, gobgp_health) = match observation {

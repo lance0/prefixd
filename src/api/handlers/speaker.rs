@@ -11,6 +11,7 @@ use utoipa::ToSchema;
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::require_auth;
+use crate::bgp::GUARDED_RPC_DEADLINE;
 use crate::domain::FlowSpecRule;
 
 use super::ErrorResponse;
@@ -42,7 +43,7 @@ pub struct SpeakerRoutesResponse {
         (status = 200, description = "Complete local FlowSpec observation, possibly empty", body = SpeakerRoutesResponse),
         (status = 401, description = "Authentication required"),
         (status = 501, description = "The speaker does not provide local FlowSpec observation", body = ErrorResponse),
-        (status = 502, description = "Local FlowSpec observation failed; no inventory is returned", body = ErrorResponse)
+        (status = 502, description = "Local FlowSpec observation failed or the speaker did not answer within 3 s; no inventory is returned", body = ErrorResponse)
     )
 )]
 pub async fn list_speaker_routes(
@@ -62,17 +63,33 @@ pub async fn list_speaker_routes(
         )
             .into_response());
     };
-    let routes = match reader.list_active().await {
-        Ok(routes) => routes,
-        Err(_) => {
-            tracing::warn!(
-                backend = state.announcer.backend(),
-                "local FlowSpec observation failed"
-            );
+    // One interactive deadline across every family's walk; a slow speaker
+    // fails the read instead of holding the request for the walk budget.
+    let read = tokio::time::timeout(GUARDED_RPC_DEADLINE, reader.list_active()).await;
+    let routes = match read {
+        Ok(Ok(routes)) => routes,
+        failed => {
+            let error = if failed.is_err() {
+                tracing::warn!(
+                    backend = state.announcer.backend(),
+                    deadline_seconds = GUARDED_RPC_DEADLINE.as_secs(),
+                    "local FlowSpec observation timed out"
+                );
+                format!(
+                    "Local FlowSpec observation failed: the speaker did not answer within {} s; inventory is unavailable",
+                    GUARDED_RPC_DEADLINE.as_secs()
+                )
+            } else {
+                tracing::warn!(
+                    backend = state.announcer.backend(),
+                    "local FlowSpec observation failed"
+                );
+                "Local FlowSpec observation failed; inventory is unavailable".into()
+            };
             return Ok((
                 StatusCode::BAD_GATEWAY,
                 Json(ErrorResponse {
-                    error: "Local FlowSpec observation failed; inventory is unavailable".into(),
+                    error,
                     retry_after_seconds: None,
                     event_outcome: None,
                 }),

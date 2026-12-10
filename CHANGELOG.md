@@ -171,6 +171,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard proxy now forwards every `Set-Cookie` header, not just the last
   one, and no longer logs request URLs when its API URL is invalid.
 - The Users tab now shows an error when deleting an operator fails.
+- `GET /v1/speaker/routes` and `prefixdctl speaker list-routes` now fail with
+  `502` after 3 seconds when the speaker does not answer. Before, a slow or stuck
+  speaker could hold the request for minutes. The error says the speaker did not
+  answer in time, and no partial inventory is returned.
+- The peer read in `GET /v1/health/detail` now gives up after 3 seconds and
+  reports `gobgp.status` as `error`. Before, a stuck speaker could hold the request
+  for up to 90 seconds.
 
 ## [0.28.0] - 2026-11-16
 
