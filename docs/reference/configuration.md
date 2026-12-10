@@ -1486,8 +1486,9 @@ whole prefix while the rule lives: DNS replies from external resolvers, NTP
 and any other port in the group. Each group rule is a separate policer at
 `rate_bps`, so a reflection attack that touches three groups is allowed up to
 three times `rate_bps` in total. Size `rate_bps` for the prefix's normal
-aggregate traffic from one group's ports, or remove a port from the library
-if that is unacceptable. Safelisting a host inside the prefix is not a
+aggregate traffic from one group's ports. If that is unacceptable for a port,
+remove it from the library or, for a playbook with a static `src_ports` list,
+from that list. Safelisting a host inside the prefix is not a
 per-host exemption: any safelist overlap refuses every prefix event for that
 prefix, which stops all prefix mitigation there.
 

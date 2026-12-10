@@ -1671,7 +1671,7 @@ async fn admit_ban(
             .map_err(AppError)?;
         // Quotas refuse the whole event only when it extends nothing; otherwise
         // admission refuses each new rule on its own, so a full budget cannot
-        // block the extension of a sibling chunk (ADR 033 amendment).
+        // block the extension of a sibling rule (ADR 033 amendment).
         let extends = owners.iter().any(|owner| matches!(owner, Ok(Some(_))));
         for (intent, owner) in decision.intents.iter().zip(&owners) {
             if intent.action_type == ActionType::Blackhole {
