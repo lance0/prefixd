@@ -156,6 +156,53 @@ forwarded identity headers do not satisfy this mode. Use `credentials` mode
 (sessions and API tokens) when the proxy connects to prefixd over plaintext. Other
 authentication modes may use TLS without a client CA.
 
+#### Native TLS policy
+
+prefixd sets the native listener's TLS policy itself. It has no settings, and
+library defaults do not change it:
+
+- **TLS 1.3 only.** The handshake refuses TLS 1.2 and earlier clients.
+- **Key exchange groups:** the X25519MLKEM768 and SecP256r1MLKEM768 hybrids,
+  pure MLKEM1024, and secp384r1 (P-384) as the only classical group. The hybrids
+  are recommended for every client. MLKEM1024 is offered for clients that
+  follow the NSA's CNSA 2.0 profile.
+- **Cipher suites:** all three TLS 1.3 suites, TLS_AES_256_GCM_SHA384,
+  TLS_CHACHA20_POLY1305_SHA256 and the mandatory TLS_AES_128_GCM_SHA256.
+- **mTLS** uses the same policy and adds client certificate verification.
+  `prefixd --check` builds the same TLS configuration that startup serves.
+
+Every post-quantum group is a hybrid or pure ML-KEM, so key exchange stays
+secure as long as ML-KEM holds. P-384 is the only classical group because it is
+the curve the NSA's CNSA 1.0 suite approves for key exchange, and it gives
+192-bit classical security. Plain X25519 and P-256 are not offered on their
+own; they appear only inside the hybrids. The NSA's December 2026 post-quantum
+advisory lists elliptic curves other than P-384 and P-521 among the algorithms
+to inventory and replace; see
+[Filippo Valsorda's write-up](https://words.filippo.io/nsa-advisory/), which
+quotes it.
+
+The listener uses the first group in the client's own preference list that it
+supports. Clients that offer a listed post-quantum group first, such as OpenSSL
+3.5 and later, negotiate it. Other TLS 1.3 clients use P-384; a client whose
+first key share is X25519 needs one extra round trip (a HelloRetryRequest)
+before it does. Clients that offer neither ML-KEM nor P-384, such as one limited
+to X25519 and P-256, cannot connect.
+
+Use a P-384 ECDSA or RSA-3072 key for the listener certificate, the mTLS CA and
+client certificates; those are the sizes CNSA 1.0 uses. Avoid P-256
+certificates, although prefixd does not refuse them. Chrome stops trusting
+P-256 CA keys in public certificate chains on 2027-03-15; see the
+[Chrome Root Program announcement](https://groups.google.com/a/ccadb.org/g/public/c/E4M_IG6VT_o).
+
+Each handshake is logged at `debug` level under the target `prefixd::api::https`:
+`TLS handshake complete` with `peer`, `tls_version` and `tls_kx_group`, or
+`TLS handshake failed` with `peer` and `error`. A post-quantum handshake logs
+`tls_version=TLSv1_3` and `tls_kx_group=X25519MLKEM768`, `secp256r1MLKEM768`
+or `MLKEM1024`; a classical one logs `tls_kx_group=secp384r1`. To see them without other debug
+output, set `RUST_LOG=info,prefixd::api::https=debug`. A reverse proxy that
+terminates TLS in front of prefixd applies its own policy; see
+[HTTPS via nginx](../how-to/deployment.md#https-via-nginx-recommended-for-production).
+
 ### Rate Limiting
 
 ```yaml

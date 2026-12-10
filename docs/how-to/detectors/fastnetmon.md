@@ -252,7 +252,13 @@ rustbgpd `v0.80.1`; it does not qualify a shared-target deployment:
 
 - FastNetMon Community or Advanced installed and configured
 - prefixd running with API accessible
-- `bash`, `curl` and `jq` on the FastNetMon host
+- `bash`, `curl` and `jq` on the FastNetMon host. If `PREFIXD_API` points
+  at prefixd's native HTTPS listener, curl needs TLS 1.3, which OpenSSL 1.1.1
+  and later provide; the listener refuses TLS 1.2. curl linked against
+  OpenSSL 3.5 or later also offers the X25519MLKEM768 post-quantum key exchange
+  and gets it. Older TLS 1.3 builds use P-384, after one extra round trip if
+  they send an X25519 key share first. A client that can do neither ML-KEM nor
+  P-384 cannot connect. `curl -V` shows the TLS library. A proxy in front of prefixd applies its own TLS policy
 - Network connectivity from FastNetMon to prefixd API
 
 ## Installation
@@ -703,6 +709,10 @@ tail -f /var/log/prefixd-fastnetmon.log
 ### Common issues
 
 1. **Connection refused**: Verify `PREFIXD_API` is reachable
+1. **TLS handshake fails** (curl exit 35, `alert protocol version`): curl's
+   TLS library lacks TLS 1.3, or offers neither ML-KEM nor P-384 key exchange,
+   which prefixd's native listener requires. Use a curl built against OpenSSL
+   1.1.1 or later with its default groups
 1. **503 Service Unavailable**: Read the response. A standby or draining
    controller, unavailable storage, or a changed mitigation or pending withdrawal
    can return `503`. The script retries the same event ID. Use `GET /v1/ready`

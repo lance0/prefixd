@@ -1048,8 +1048,7 @@ async fn a_missing_readiness_client_fails_closed() {
     assert_eq!(fake.writes.load(SeqCst), writes, "nothing was written");
 }
 
-#[path = "../../tests/common/tls.rs"]
-mod fixture_tls;
+use crate::fixture_tls;
 
 #[tokio::test]
 async fn authenticated_https_readiness_refuses_redirects_large_bodies_and_bad_credentials() {
