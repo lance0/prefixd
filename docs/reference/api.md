@@ -2027,7 +2027,7 @@ The attack vector is automatically classified from the traffic breakdown in `att
 
 - **UDP dominant** → `udp_flood`, or `udp_amplification` when sampled packets
   show reflector source ports (below)
-- **SYN TCP dominant** (>60% of TCP PPS) → `syn_flood`
+- **SYN TCP dominant** (more than 60% of TCP PPS, compared exactly) → `syn_flood`
 - **ICMP dominant** → `icmp_flood`
 - **Other TCP** → `ack_flood`
 - **No details** → `unknown`

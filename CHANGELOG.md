@@ -179,6 +179,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The peer read in `GET /v1/health/detail` now gives up after 3 seconds and
   reports `gobgp.status` as `error`. Before, a stuck speaker could hold the request
   for up to 90 seconds.
+- `/v1/signals/fastnetmon` compares the SYN share of TCP exactly when it
+  classifies a vector. A share just above 60%, such as 601 of 1,000 TCP packets
+  per second, was truncated to 60% and classified `ack_flood`; it is now
+  `syn_flood`. Host alerts on this endpoint change too.
+- `/v1/signals/fastnetmon` stores the payload as sent in the event's
+  `raw_details`. Before, it stored its parsed view, which dropped every field
+  the adapter does not model, such as `outgoing_udp_pps`, and added `null` for
+  absent ones.
 
 ## [0.28.0] - 2026-11-16
 

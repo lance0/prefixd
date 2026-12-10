@@ -274,8 +274,12 @@ async fn a_total_hostgroup_ban_and_unban_create_and_withdraw_one_prefix_rule() {
         .unwrap()
         .unwrap();
     assert_eq!(event.victim_ip, NETWORK);
+    // `raw_details` is the payload as sent, fields prefixd does not model included.
     let raw = event.raw_details.as_ref().unwrap();
     assert_eq!(raw["hostgroup_name"], "Customers_total");
+    assert_eq!(raw["parent_hostgroup_name"], "Customers");
+    assert_eq!(raw["attack_details"]["outgoing_udp_pps"], 2104);
+    assert_eq!(raw["attack_details"]["incoming_dropped_pps"], 0);
     assert!(
         raw.get("ip").is_none(),
         "stored details invent an ip: {raw}"
@@ -449,6 +453,71 @@ async fn a_host_alert_still_needs_an_ip() {
         );
         assert_eq!(written(&f).await, (0, 0, 0));
     }
+}
+
+/// A host alert's `raw_details` is its payload as sent too: fields the
+/// adapter does not model survive.
+#[tokio::test]
+async fn a_host_alert_keeps_its_unmodeled_fields() {
+    let f = fixture();
+    let host = token(&f, "fastnetmon");
+    let mut body = host_alert("ban", "203.0.113.10", "raw-host");
+    body["attack_details"]["outgoing_udp_pps"] = json!(2104);
+    body["vendor_extension"] = json!({"note": "kept"});
+    let (status, response) = send(&f.app, Some(&host), &body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    let event = f
+        .repo
+        .find_ban_event_by_external_id("fastnetmon", "raw-host")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.raw_details.unwrap(), body);
+}
+
+/// An unban sent while its ban is still in admission waits for that ban's
+/// lifecycle turn and withdraws the rule it installs. The interleaving is
+/// explicit: the test holds the lifecycle lock, so the ban queues on it
+/// first and the unban second; paused time shows each is blocked rather than
+/// finished. An unban that looked the ban up without the lock answered
+/// `no_active_mitigation` at once and left the rule to its TTL.
+#[tokio::test(start_paused = true)]
+async fn an_unban_racing_its_ban_waits_for_it_and_withdraws_the_rule() {
+    use std::time::Duration;
+    let f = fixture();
+    let auth = token(&f, SOURCE);
+    let held = f.state.mitigation_lock.lock().await;
+
+    let mut ban_request = tokio::spawn({
+        let (app, auth) = (f.app.clone(), auth.clone());
+        async move { send(&app, Some(&auth), &ban(NETWORK, "racing")).await }
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut ban_request)
+            .await
+            .is_err(),
+        "the ban must be waiting for the lifecycle lock"
+    );
+    let mut unban_request = tokio::spawn({
+        let (app, auth) = (f.app.clone(), auth.clone());
+        async move { send(&app, Some(&auth), &unban("racing")).await }
+    });
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut unban_request).await;
+    assert!(
+        early.is_err(),
+        "the unban answered before the ban's turn: {:?}",
+        early.map(|joined| joined.map(|(status, body)| (status, body.to_string())))
+    );
+
+    drop(held);
+    let (status, body) = ban_request.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "accepted", "{body}");
+    let (status, body) = unban_request.await.unwrap();
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "withdrawn", "{body}");
+    assert_eq!(f.speaker.deleted.lock().unwrap().len(), 1);
+    assert!(f.speaker.list_active().await.unwrap().is_empty());
 }
 
 /// A later attack on the same network extends the rule, and only the attack

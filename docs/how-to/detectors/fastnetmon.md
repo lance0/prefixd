@@ -49,7 +49,7 @@ The mapping is deliberately narrow:
 | `attack_details` pps counters | `vector`, by the rule below |
 | `attack_details.total_incoming_pps` and `total_incoming_traffic_bits` | `pps` and `bps` |
 | `action`: `ban` or `unban` | the event action; confidence from the source's `confidence_mapping` |
-| the payload | `raw_details` |
+| the payload as sent, unmodeled fields included | `raw_details` |
 | the credential's bound source | `source`: `fastnetmon-hostgroup` |
 
 **Vector rule.** A ban must carry `incoming_udp_pps`, `incoming_tcp_pps`,
@@ -75,8 +75,7 @@ withdraws it. An unban whose `attack_uuid` matches no ban from this source,
 including a host ban, answers `202` with `no_active_mitigation`, like any unban
 with nothing to withdraw. Having no destination, it is not stored, and its
 `event_id` is the nil UUID. An unban that arrives while its ban is still in
-admission gets the same answer; the rule the ban then installs runs until its
-TTL.
+admission waits for that ban and then withdraws what it installed.
 
 ### Set up total-hostgroup ingestion
 

@@ -775,8 +775,9 @@ fn classify_fastnetmon_vector(details: &FastNetMonAttackDetails) -> AttackVector
     let icmp_pps = details.incoming_icmp_pps.unwrap_or(0);
 
     // Check for SYN flood: SYN PPS is dominant fraction of TCP
+    // More than 60% exactly: cross-multiplied, so 60.1% is not truncated to 60%.
     if syn_pps > 0
-        && (tcp_pps == 0 || i128::from(syn_pps) * 100 / i128::from(tcp_pps.max(1)) > 60)
+        && (tcp_pps == 0 || i128::from(syn_pps) * 100 > i128::from(tcp_pps.max(1)) * 60)
         && syn_pps > udp_pps
     {
         return AttackVector::SynFlood;
@@ -892,12 +893,16 @@ async fn ingest_fastnetmon_inner(
     require_ingest(&principal).map_err(AppError)?;
 
     // Parse body as JSON — return 400 for malformed payloads
-    let payload: FastNetMonPayload = serde_json::from_slice(&body).map_err(|e| {
+    // Keep the payload as sent for `raw_details`: the typed parse drops every
+    // field the adapter does not model. The body is the detector's JSON only,
+    // under the request body cap; headers, and so credentials, are not in it.
+    let malformed = |e: serde_json::Error| {
         AppError(PrefixdError::InvalidRequest(format!(
-            "malformed FastNetMon payload: {}",
-            e
+            "malformed FastNetMon payload: {e}"
         )))
-    })?;
+    };
+    let raw: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
+    let payload: FastNetMonPayload = FastNetMonPayload::deserialize(&raw).map_err(malformed)?;
     // A host alert is `fastnetmon`; any other scope is a hostgroup alert,
     // which has its own source so prefix authority stays separate (ADR 034 §12).
     let claimed = match payload.alert_scope.as_deref() {
@@ -907,7 +912,9 @@ async fn ingest_fastnetmon_inner(
     let grant = authorize_ingest(&principal, claimed).map_err(AppError)?;
     match payload.alert_scope.as_deref() {
         None | Some("host") => {}
-        Some("hostgroup") => return ingest_fastnetmon_hostgroup(state, &grant, payload).await,
+        Some("hostgroup") => {
+            return ingest_fastnetmon_hostgroup(state, &grant, payload, raw).await;
+        }
         Some(other) => {
             return Err(AppError(PrefixdError::InvalidRequest(format!(
                 "unsupported alert_scope {other:?}; prefixd maps host alerts and FastNetMon Advanced total-hostgroup alerts (\"hostgroup\")"
@@ -977,9 +984,6 @@ async fn ingest_fastnetmon_inner(
         _ => "ban".to_string(), // ban, partial_block, alert all map to ban action in the pipeline
     };
 
-    // Store raw payload as raw_details for forensics
-    let raw_details = serde_json::to_value(&payload).ok();
-
     let input = AttackEventInput {
         event_id: external_event_id,
         timestamp,
@@ -992,7 +996,7 @@ async fn ingest_fastnetmon_inner(
         top_src_ports,
         confidence: Some(confidence),
         action,
-        raw_details,
+        raw_details: Some(raw),
     };
 
     // Delegate to the existing event ingestion pipeline
@@ -1077,6 +1081,7 @@ async fn ingest_fastnetmon_hostgroup(
     state: Arc<AppState>,
     grant: &SourceGrant,
     payload: FastNetMonPayload,
+    raw: serde_json::Value,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     let invalid = |reason: &str| AppError(PrefixdError::InvalidRequest(reason.into()));
     let details = payload.attack_details.as_ref();
@@ -1105,7 +1110,7 @@ async fn ingest_fastnetmon_hostgroup(
         top_src_ports: None,
         confidence: Some(confidence),
         action: payload.action.clone(),
-        raw_details: serde_json::to_value(&payload).ok(),
+        raw_details: Some(raw),
     };
     match payload.action.as_str() {
         "ban" => {
@@ -1116,14 +1121,21 @@ async fn ingest_fastnetmon_hostgroup(
         }
         "unban" => {
             let external_id = input.event_id.clone().unwrap_or_default();
-            let ban = state
-                .repo
-                .find_ban_event_by_external_id(grant.source(), &external_id)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, source = %grant.source(), "hostgroup unban ban lookup failed");
-                    AppError(PrefixdError::UnbanStorageUnavailable)
-                })?;
+            // Look the ban up in its own lifecycle turn. A ban in admission
+            // holds the lock until its event is stored, so this waits for it
+            // instead of missing it. The shared unban path takes the lock
+            // again; a ban seen here is already committed.
+            let ban = {
+                let _lifecycle = state.mitigation_lock.lock().await;
+                state
+                    .repo
+                    .find_ban_event_by_external_id(grant.source(), &external_id)
+                    .await
+            }
+            .map_err(|error| {
+                tracing::warn!(%error, source = %grant.source(), "hostgroup unban ban lookup failed");
+                AppError(PrefixdError::UnbanStorageUnavailable)
+            })?;
             let Some(ban) = ban else {
                 // No ban from this source, so no destination to record an
                 // unban against: answer as any unban with nothing to withdraw,
@@ -2137,6 +2149,8 @@ mod tests {
         };
         for (counters, expected) in [
             ((10, 1000, 700, 0), AttackVector::SynFlood),
+            ((0, 1000, 600, 0), AttackVector::AckFlood),
+            ((0, 1000, 601, 0), AttackVector::SynFlood),
             ((10, 1000, 100, 0), AttackVector::AckFlood),
             ((10, 0, 0, 1000), AttackVector::IcmpFlood),
             ((1000, 1000, 0, 1000), AttackVector::UdpFlood),
@@ -2313,7 +2327,16 @@ mod tests {
             ("below threshold", 100, 59, 0, 0, AckFlood),
             ("exact threshold", 100, 60, 0, 0, AckFlood),
             ("above threshold", 100, 61, 0, 0, SynFlood),
-            ("fractional percent truncates", 1000, 609, 0, 0, AckFlood),
+            ("exactly 60 percent", 1000, 600, 0, 0, AckFlood),
+            ("just above 60 percent", 1000, 601, 0, 0, SynFlood),
+            (
+                "fractional percent is not truncated",
+                1000,
+                609,
+                0,
+                0,
+                SynFlood,
+            ),
             (
                 "integer percent exceeds threshold",
                 1000,
