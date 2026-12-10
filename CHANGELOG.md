@@ -50,10 +50,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   block is restored, the unexpired ones work again. To end a person's sessions,
   delete their account.
 
-- **The native HTTPS listener refuses TLS 1.2.** With `http.tls` set, prefixd
-  accepts only TLS 1.3. Check every detector, script and probe that connects to
-  it directly; each needs TLS 1.3, such as curl linked against OpenSSL 1.1.1 or
-  later. A TLS-terminating proxy in front of prefixd is unaffected. See
+- **The native HTTPS listener refuses TLS 1.2 and plain X25519 or P-256 key
+  exchange.** With `http.tls` set, prefixd accepts only TLS 1.3 with
+  post-quantum key exchange or P-384. Check every detector, script and probe
+  that connects to it directly; each needs TLS 1.3 and either ML-KEM or P-384,
+  such as curl linked against OpenSSL 1.1.1 or later with its default groups.
+  Clients limited to X25519 and P-256 cannot connect. Move listener, mTLS CA
+  and client certificates to P-384 ECDSA or RSA-3072. A TLS-terminating proxy
+  in front of prefixd is unaffected. See
   [TLS 1.3 on the native HTTPS listener](docs/how-to/upgrading.md#tls-13-on-the-native-https-listener).
 
 - A request with no credential now gets `401` before its body, query or path values
@@ -84,13 +88,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RUSTSEC-2026-0650 (stack overflow parsing untrusted JSON values) and
   RUSTSEC-2026-0649 (RawValue validation).
 - **Native HTTPS listener TLS policy.** The listener and mTLS now set their own
-  policy instead of inheriting rustls defaults: TLS 1.3 only, with key exchange
-  groups X25519MLKEM768, X25519, secp256r1 and secp384r1. The listener offers
-  the X25519MLKEM768 post-quantum hybrid and negotiates it with any client that
-  prefers it, such as OpenSSL 3.5 and later; other TLS 1.3 clients use a
-  classical group, because the client's group order decides. Each
-  handshake's protocol version and group are logged at `debug` level. The
-  deployment guide's nginx example now uses the same policy. See
+  policy instead of inheriting rustls defaults: TLS 1.3 only; key exchange
+  groups X25519MLKEM768, SecP256r1MLKEM768, MLKEM1024 and secp384r1; and the
+  three TLS 1.3 cipher suites. The NSA's December 2026 advisory flags elliptic
+  curves other than P-384 and P-521, and P-256 is under unconfirmed suspicion,
+  so plain X25519 and P-256 key exchange are dropped; the hybrids stay safe
+  while ML-KEM holds. Clients that prefer a post-quantum group, such as OpenSSL
+  3.5 and later, negotiate it; other TLS 1.3 clients use P-384, because the
+  client's group order decides. Each handshake's protocol version and group are
+  logged at `debug` level. The deployment guide's nginx example uses the same
+  groups and recommends P-384 ECDSA or RSA-3072 certificates. See
   [native TLS policy](docs/reference/configuration.md#native-tls-policy).
 
 ### Added

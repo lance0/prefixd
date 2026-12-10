@@ -852,16 +852,20 @@ separately from BGP session health.
 
 ```bash
 # Generate CA
-openssl genrsa -out ca.key 4096
-openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out ca.key
+openssl req -x509 -new -key ca.key -sha384 -days 3650 \
   -out ca.crt -subj "/CN=prefixd-ca"
 
 # Generate server cert
-openssl genrsa -out server.key 2048
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out server.key
 openssl req -new -key server.key -out server.csr -subj "/CN=prefixd"
 openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key \
-  -CAcreateserial -out server.crt -days 365 -sha256
+  -CAcreateserial -out server.crt -days 365 -sha384
 ```
+
+Use P-384 ECDSA, as here, or RSA-3072 keys for the CA, the server and mTLS client
+certificates. Avoid P-256; see
+[native TLS policy](../reference/configuration.md#native-tls-policy).
 
 ### Configure TLS
 
@@ -876,9 +880,10 @@ http:
     mode: mtls
 ```
 
-The native listener accepts only TLS 1.3. It offers the X25519MLKEM768
-post-quantum key exchange and negotiates it with any client that prefers it;
-other TLS 1.3 clients use a classical group. Clients need TLS 1.3, which OpenSSL 1.1.1 and later provide. See
+The native listener accepts only TLS 1.3. It offers post-quantum key exchange
+(X25519MLKEM768, SecP256r1MLKEM768 and MLKEM1024) and negotiates it with any
+client that prefers it; other TLS 1.3 clients use P-384. Clients need TLS 1.3,
+which OpenSSL 1.1.1 and later provide, and either ML-KEM or P-384. See
 [native TLS policy](../reference/configuration.md#native-tls-policy).
 
 ### HTTPS via nginx (Recommended for Production)
@@ -893,7 +898,7 @@ server {
     ssl_certificate     /etc/nginx/ssl/server.crt;
     ssl_certificate_key /etc/nginx/ssl/server.key;
     ssl_protocols       TLSv1.3;
-    ssl_ecdh_curve      X25519MLKEM768:X25519:prime256v1:secp384r1;
+    ssl_ecdh_curve      X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:secp384r1;
 
     # HSTS - enforce HTTPS for browsers
     add_header Strict-Transport-Security "max-age=63072000" always;
@@ -934,15 +939,15 @@ server {
 }
 ```
 
-This matches the native listener: TLS 1.3 only, with the same key exchange
-groups. Clients that prefer X25519MLKEM768 negotiate it; other TLS 1.3 clients
-use a classical group, including P-256-only clients such as curl on a
-FIPS-mode system. X25519MLKEM768 needs nginx built against OpenSSL 3.5 or
-later; check with `nginx -V`. With an older OpenSSL, nginx refuses to start
-with that group, so use `ssl_ecdh_curve X25519:prime256v1:secp384r1;` until
-you can upgrade. TLS 1.3 needs
-OpenSSL 1.1.1 or later. `ssl_ciphers` applies only to TLS 1.2 and earlier, so
-the example omits it.
+With nginx built against OpenSSL 3.5 or later, this matches the native
+listener: TLS 1.3 only, the same key exchange groups, and OpenSSL's default
+TLS 1.3 cipher suites, which are the same three suites. Check the OpenSSL
+version with `nginx -V`. An older OpenSSL does not know the ML-KEM groups and
+nginx refuses to start with them; use `ssl_ecdh_curve secp384r1;` until you
+can upgrade. That keeps P-384 but offers no post-quantum key exchange, so it
+does not match the native listener. FIPS-mode clients can use
+SecP256r1MLKEM768 or P-384. TLS 1.3 needs OpenSSL 1.1.1 or later.
+`ssl_ciphers` applies only to TLS 1.2 and earlier, so the example omits it.
 
 Mount your certificates into the nginx container:
 

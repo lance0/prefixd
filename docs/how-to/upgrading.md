@@ -95,14 +95,18 @@ or copy the tables without it, an old sign-in could work again.
 
 ## TLS 1.3 on the native HTTPS listener
 
-The native HTTPS listener (`http.tls`) now accepts only TLS 1.3. It offers the
-X25519MLKEM768 post-quantum key exchange and negotiates it with any client that
-prefers it; other TLS 1.3 clients use a classical group. See
+The native HTTPS listener (`http.tls`) now accepts only TLS 1.3, with key
+exchange limited to X25519MLKEM768, SecP256r1MLKEM768, MLKEM1024 and P-384.
+Plain X25519 and P-256 key exchange are refused. It negotiates post-quantum key
+exchange with any client that prefers it; other TLS 1.3 clients use P-384. See
 [native TLS policy](../reference/configuration.md#native-tls-policy). Before
 upgrading, find every client that connects to it directly: detector scripts
 such as the FastNetMon notify script, `prefixdctl`, monitoring probes and
-automation. Each needs TLS 1.3, for example curl or another client linked
-against OpenSSL 1.1.1 or later. TLS 1.2 clients fail the handshake. To find
+automation. Each needs TLS 1.3 and either ML-KEM or P-384, for example curl or
+another client linked against OpenSSL 1.1.1 or later with its default groups.
+TLS 1.2 clients fail the handshake, and so do clients limited to X25519 and
+P-256. Replace P-256 listener, CA and client certificates with P-384 ECDSA or
+RSA-3072 ones; prefixd still accepts P-256 certificates. To find
 them after the upgrade, enable
 `RUST_LOG=info,prefixd::api::https=debug` and look for `TLS handshake failed`.
 A reverse proxy that terminates TLS keeps its own policy; this change affects

@@ -75,7 +75,7 @@ mod tests {
 
     use axum::{Router, routing::get};
     use rustls::{
-        AlertDescription, NamedGroup, ProtocolVersion,
+        AlertDescription, HandshakeKind, NamedGroup, ProtocolVersion,
         crypto::{SupportedKxGroup, aws_lc_rs},
         pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
         version::{TLS12, TLS13},
@@ -168,13 +168,14 @@ mod tests {
 
     /// Connects with a rustls client limited to `versions` and `groups`,
     /// presenting the fixture certificate when `mtls`, and completes one
-    /// request. Returns the negotiated version and group.
+    /// request. Returns the negotiated version and group, and whether the
+    /// server asked for another key share.
     async fn connect(
         listener: &Listener,
         mtls: bool,
         versions: &[&'static rustls::SupportedProtocolVersion],
         groups: &[&'static dyn SupportedKxGroup],
-    ) -> Result<(ProtocolVersion, NamedGroup), io::Error> {
+    ) -> Result<(ProtocolVersion, NamedGroup, HandshakeKind), io::Error> {
         let provider = Arc::new(rustls::crypto::CryptoProvider {
             kx_groups: groups.to_vec(),
             ..aws_lc_rs::default_provider()
@@ -219,10 +220,31 @@ mod tests {
             Ok((
                 connection.protocol_version().unwrap(),
                 connection.negotiated_key_exchange_group().unwrap().name(),
+                connection.handshake_kind().unwrap(),
             ))
         })
         .await
         .unwrap()
+    }
+
+    /// The rustls error inside a refused connection's I/O error.
+    fn tls_error(error: &io::Error) -> Option<&rustls::Error> {
+        error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<rustls::Error>())
+    }
+
+    /// Connects over TLS 1.3 offering only `groups`, without and then with
+    /// mTLS.
+    async fn offer(
+        groups: &[&'static dyn SupportedKxGroup],
+    ) -> Vec<Result<(ProtocolVersion, NamedGroup, HandshakeKind), io::Error>> {
+        let mut results = Vec::new();
+        for mtls in [false, true] {
+            let listener = listen(mtls).await;
+            results.push(connect(&listener, mtls, &[&TLS13], groups).await);
+        }
+        results
     }
 
     #[tokio::test]
@@ -233,11 +255,8 @@ mod tests {
             let error = connect(&listener, mtls, &[&TLS12], aws_lc_rs::ALL_KX_GROUPS)
                 .await
                 .expect_err(&format!("mtls={mtls}"));
-            let error = error
-                .get_ref()
-                .and_then(|error| error.downcast_ref::<rustls::Error>());
             assert_eq!(
-                error,
+                tls_error(&error),
                 Some(&rustls::Error::AlertReceived(
                     AlertDescription::ProtocolVersion
                 )),
@@ -250,16 +269,17 @@ mod tests {
     #[tokio::test]
     async fn a_client_offering_x25519mlkem768_negotiates_it_with_and_without_mtls() {
         let (capture, _guard) = capture_logs();
-        for mtls in [false, true] {
-            let listener = listen(mtls).await;
-            // rustls's own client order: the hybrid first, then classical.
-            let negotiated = connect(&listener, mtls, &[&TLS13], aws_lc_rs::DEFAULT_KX_GROUPS)
-                .await
-                .unwrap();
+        // rustls's own client order: the hybrid first, then classical.
+        for (mtls, negotiated) in offer(aws_lc_rs::DEFAULT_KX_GROUPS).await.iter().enumerate() {
             assert_eq!(
-                negotiated,
-                (ProtocolVersion::TLSv1_3, NamedGroup::X25519MLKEM768),
-                "mtls={mtls}"
+                negotiated.as_ref().unwrap(),
+                &(
+                    ProtocolVersion::TLSv1_3,
+                    NamedGroup::X25519MLKEM768,
+                    HandshakeKind::Full
+                ),
+                "mtls={}",
+                mtls == 1
             );
         }
         // The server logs what it negotiated, once per connection.
@@ -272,22 +292,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_classical_only_client_negotiates_x25519_with_and_without_mtls() {
+    async fn a_client_offering_only_one_post_quantum_group_negotiates_it_with_and_without_mtls() {
+        let (_capture, _guard) = capture_logs();
+        for group in [
+            aws_lc_rs::kx_group::SECP256R1MLKEM768,
+            aws_lc_rs::kx_group::MLKEM1024,
+        ] {
+            for (mtls, negotiated) in offer(&[group]).await.iter().enumerate() {
+                assert_eq!(
+                    negotiated.as_ref().unwrap(),
+                    &(ProtocolVersion::TLSv1_3, group.name(), HandshakeKind::Full),
+                    "mtls={}",
+                    mtls == 1
+                );
+            }
+        }
+    }
+
+    /// The client's key share is X25519, which the listener refuses, so the
+    /// listener asks for P-384 and the handshake completes on the retry.
+    #[tokio::test]
+    async fn a_classical_only_client_negotiates_p384_with_and_without_mtls() {
+        let (_capture, _guard) = capture_logs();
         let classical = [
             aws_lc_rs::kx_group::X25519,
             aws_lc_rs::kx_group::SECP256R1,
             aws_lc_rs::kx_group::SECP384R1,
         ];
-        let (_capture, _guard) = capture_logs();
-        for mtls in [false, true] {
-            let listener = listen(mtls).await;
-            let negotiated = connect(&listener, mtls, &[&TLS13], &classical)
-                .await
-                .unwrap();
+        for (mtls, negotiated) in offer(&classical).await.iter().enumerate() {
             assert_eq!(
-                negotiated,
-                (ProtocolVersion::TLSv1_3, NamedGroup::X25519),
-                "mtls={mtls}"
+                negotiated.as_ref().unwrap(),
+                &(
+                    ProtocolVersion::TLSv1_3,
+                    NamedGroup::secp384r1,
+                    HandshakeKind::FullWithHelloRetryRequest
+                ),
+                "mtls={}",
+                mtls == 1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_offering_only_x25519_and_p256_is_refused_with_and_without_mtls() {
+        let (_capture, _guard) = capture_logs();
+        let groups = [aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1];
+        for (mtls, refused) in offer(&groups).await.iter().enumerate() {
+            let error = refused.as_ref().expect_err(&format!("mtls={}", mtls == 1));
+            assert_eq!(
+                tls_error(error),
+                Some(&rustls::Error::AlertReceived(
+                    AlertDescription::HandshakeFailure
+                )),
+                "mtls={}",
+                mtls == 1
             );
         }
     }
@@ -299,11 +357,8 @@ mod tests {
         let error = connect(&listener, false, &[&TLS13], aws_lc_rs::DEFAULT_KX_GROUPS)
             .await
             .unwrap_err();
-        let error = error
-            .get_ref()
-            .and_then(|error| error.downcast_ref::<rustls::Error>());
         assert_eq!(
-            error,
+            tls_error(&error),
             Some(&rustls::Error::AlertReceived(
                 AlertDescription::CertificateRequired
             ))

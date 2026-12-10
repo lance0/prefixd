@@ -162,20 +162,35 @@ prefixd sets the native listener's TLS policy itself. It has no settings, and
 library defaults do not change it:
 
 - **TLS 1.3 only.** The handshake refuses TLS 1.2 and earlier clients.
-- **Key exchange groups:** X25519MLKEM768 (hybrid post-quantum), X25519,
-  secp256r1 and secp384r1. The listener uses the first
-  group in the client's own preference list that it supports. Clients that put
-  X25519MLKEM768 first, such as OpenSSL 3.5 and later, negotiate it; other
-  TLS 1.3 clients fall back to a classical group. There is no post-quantum-only
-  mode.
+- **Key exchange groups:** the X25519MLKEM768 and SecP256r1MLKEM768 hybrids,
+  pure MLKEM1024, and secp384r1 (P-384) as the only classical group. The hybrids
+  are recommended for every client. MLKEM1024 is offered for clients that
+  follow the NSA's CNSA 2.0 profile.
+- **Cipher suites:** all three TLS 1.3 suites, TLS_AES_256_GCM_SHA384,
+  TLS_CHACHA20_POLY1305_SHA256 and the mandatory TLS_AES_128_GCM_SHA256.
 - **mTLS** uses the same policy and adds client certificate verification.
   `prefixd --check` builds the same TLS configuration that startup serves.
+
+Plain X25519 and P-256 key exchange are not accepted. The NSA's December 2026
+advisory flags elliptic curves other than P-384 and P-521, and P-256 is under
+unconfirmed suspicion; the hybrids stay safe as long as ML-KEM holds.
+
+The listener uses the first group in the client's own preference list that it
+supports. Clients that offer a listed post-quantum group first, such as OpenSSL
+3.5 and later, negotiate it. Other TLS 1.3 clients use P-384; a client whose
+first key share is X25519 needs one extra round trip (a HelloRetryRequest)
+before it does. Clients that offer neither ML-KEM nor P-384, such as one limited
+to X25519 and P-256, cannot connect.
+
+Use a P-384 ECDSA or RSA-3072 key for the listener certificate, the mTLS CA and
+client certificates. Avoid P-256 certificates. prefixd does not refuse them,
+but they rely on the curve this policy avoids for key exchange.
 
 Each handshake is logged at `debug` level under the target `prefixd::api::https`:
 `TLS handshake complete` with `peer`, `tls_version` and `tls_kx_group`, or
 `TLS handshake failed` with `peer` and `error`. A post-quantum handshake logs
-`tls_version=TLSv1_3` and `tls_kx_group=X25519MLKEM768`; a classical one logs
-`tls_kx_group=X25519`, `secp256r1` or `secp384r1`. To see them without other debug
+`tls_version=TLSv1_3` and `tls_kx_group=X25519MLKEM768`, `secp256r1MLKEM768`
+or `MLKEM1024`; a classical one logs `tls_kx_group=secp384r1`. To see them without other debug
 output, set `RUST_LOG=info,prefixd::api::https=debug`. A reverse proxy that
 terminates TLS in front of prefixd applies its own policy; see
 [HTTPS via nginx](../how-to/deployment.md#https-via-nginx-recommended-for-production).
