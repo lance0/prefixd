@@ -109,8 +109,9 @@ impl PolicyEngine {
             .unwrap_or("unknown service");
 
         if !step.rules.is_empty() {
-            let intents =
-                self.rule_intents(event, context, dst_prefix, vector, playbook, step, service)?;
+            let intents = self.rule_intents(
+                event, context, dst_prefix, vector, scope, playbook, step, service,
+            )?;
             // Load refuses other prefix rules; this keeps a bypassed file from
             // producing a prefix discard or fragment rule (ADR 033).
             if scope == EventScope::Prefix {
@@ -170,9 +171,12 @@ impl PolicyEngine {
         )?]))
     }
 
-    /// One intent per rule of a `rules` step, in admission priority. A `from_event`
-    /// rule yields one intent per chunk of at most `max_ports` sorted library
-    /// ports, so a repeated port set maps to the same identities.
+    /// One intent per rule of a `rules` step, in admission priority. At host
+    /// scope a `from_event` rule yields one intent per chunk of at most
+    /// `max_ports` sorted reported library ports, so a repeated port set maps to
+    /// the same identities. At prefix scope it yields each fixed library group
+    /// the report touches, whole, so shifting or decoy ports extend the same
+    /// bounded set of identities instead of filling the prefix budget (ADR 033).
     #[allow(
         clippy::too_many_arguments,
         reason = "private helper sharing evaluate_as's resolved inputs"
@@ -183,6 +187,7 @@ impl PolicyEngine {
         context: Option<&IpContext>,
         dst_prefix: String,
         vector: AttackVector,
+        scope: EventScope,
         playbook: &Playbook,
         step: &PlaybookStep,
         service: &str,
@@ -195,6 +200,13 @@ impl PolicyEngine {
                 None => vec![Vec::new()],
                 Some(SrcPortsSpec::Static(ports)) => vec![canonical_ports(ports)],
                 Some(SrcPortsSpec::FromEvent(_)) if event_ports.is_empty() => return Ok(None),
+                Some(SrcPortsSpec::FromEvent(_)) if scope == EventScope::Prefix => {
+                    canonical_ports(&self.reflector_ports)
+                        .chunks(self.max_ports.max(1))
+                        .filter(|group| group.iter().any(|port| event_ports.contains(port)))
+                        .map(<[u16]>::to_vec)
+                        .collect()
+                }
                 Some(SrcPortsSpec::FromEvent(_)) => event_ports
                     .chunks(self.max_ports.max(1))
                     .map(<[u16]>::to_vec)
@@ -1052,10 +1064,11 @@ playbooks:
         .unwrap()
     }
 
-    /// A prefix amplification event polices the canonical prefix, UDP and its
-    /// library source-port chunks, dominant chunk first, with no destination port.
+    /// A prefix amplification event polices the canonical prefix, UDP and every
+    /// fixed library group its report touches, whole, top-ranked group first,
+    /// with no destination port.
     #[test]
-    fn prefix_amplification_polices_source_port_chunks_of_the_prefix() {
+    fn prefix_amplification_polices_whole_library_groups_of_the_prefix() {
         let engine = PolicyEngine::new(
             prefix_amplification_playbooks("police\n            rate_bps: 20000000"),
             "iad1".into(),
@@ -1066,8 +1079,10 @@ playbooks:
             ("203.0.113.0/24", "203.0.113.0/24"),
             ("2001:db8:100::/48", "2001:db8:100::/48"),
         ] {
+            // Groups are [17, 19], [53, 123] and [389]; rank order is not sorted
+            // order, and 53 is policed although only 123 was reported.
             let mut event = make_event(victim, "udp_amplification", &[4444]);
-            event.top_src_ports_json = Some("[123, 9999, 53, 389]".into());
+            event.top_src_ports_json = Some("[389, 9999, 123]".into());
             let decision = engine.evaluate(&event, None).unwrap();
             assert_eq!(decision.vector, AttackVector::UdpAmplification);
             let ports: Vec<_> = decision
@@ -1075,7 +1090,7 @@ playbooks:
                 .iter()
                 .map(|i| i.match_criteria.src_ports.clone())
                 .collect();
-            assert_eq!(ports, [vec![53, 123], vec![389]]);
+            assert_eq!(ports, [vec![389], vec![53, 123]]);
             for intent in &decision.intents {
                 assert_eq!(intent.match_criteria.dst_prefix, canonical);
                 assert_eq!(intent.match_criteria.protocol, Some(17));
@@ -1144,5 +1159,40 @@ playbooks:
             .evaluate(&event, None)
             .unwrap();
         assert_eq!(decision.intents[0].action_type, ActionType::Discard);
+    }
+
+    /// Shifting or decoy reflector ports map onto at most ceil(L / max_ports)
+    /// prefix identities; the host scope control keeps one identity per
+    /// reported subset (ADR 028), which this bound would fail.
+    #[test]
+    fn churned_prefix_reports_stay_within_the_library_group_bound() {
+        let library = AmplificationConfig::default().library_ports();
+        let max_ports = crate::config::default_max_ports();
+        let bound = library.len().div_ceil(max_ports);
+        assert_eq!((library.len(), max_ports, bound), (20, 5, 4));
+        let identities = |victim: &str, scope| {
+            let mut playbooks =
+                prefix_amplification_playbooks("police\n            rate_bps: 20000000");
+            playbooks.playbooks[0].match_criteria.scope = scope;
+            let engine = PolicyEngine::new(playbooks, "iad1".into(), 120)
+                .with_amplification(library.clone(), max_ports);
+            let mut hashes = std::collections::BTreeSet::new();
+            for port in &library {
+                let mut event = make_event(victim, "udp_amplification", &[]);
+                event.top_src_ports_json = Some(format!("[{port}]"));
+                for intent in engine.evaluate(&event, None).unwrap().intents {
+                    hashes.insert(intent.match_criteria.scope_hash_for(intent.action_type));
+                }
+            }
+            hashes.len()
+        };
+        assert_eq!(
+            identities("203.0.113.0/24", crate::config::EventScope::Prefix),
+            bound
+        );
+        assert_eq!(
+            identities("203.0.113.10", crate::config::EventScope::Host),
+            library.len()
+        );
     }
 }

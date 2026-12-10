@@ -1127,18 +1127,19 @@ async fn detector_prefix_amplification_polices_reflector_source_ports() {
     )
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    // Every touched default-library group, whole, in rank order.
+    let ranked: Vec<_> = rule_outcomes(&body).into_iter().map(|o| o.1).collect();
     assert_eq!(
-        body["mitigation_ids"].as_array().unwrap().len(),
-        2,
-        "{body}"
+        ranked,
+        [
+            json!([17, 19, 53, 111, 123]),
+            json!([137, 161, 389, 427, 520]),
+            json!([1434, 1900, 3283, 3702, 5353]),
+            json!([5683, 10001, 11211, 33848, 37810]),
+        ]
     );
-    let mut rules = speaker.list_active().await.unwrap();
-    rules.sort_by_key(|rule| rule.nlri.src_ports.clone());
-    let ports: Vec<_> = rules
-        .iter()
-        .map(|rule| rule.nlri.src_ports.clone())
-        .collect();
-    assert_eq!(ports, [vec![17, 19, 53, 123, 389], vec![1900, 11211]]);
+    let rules = speaker.list_active().await.unwrap();
+    assert_eq!(rules.len(), 4);
     for rule in &rules {
         assert_eq!(rule.nlri.dst_prefix, "203.0.113.0/24");
         assert_eq!(rule.nlri.protocol, Some(17));
@@ -1172,8 +1173,8 @@ async fn detector_prefix_amplification_polices_reflector_source_ports() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let outcomes: Vec<_> = rule_outcomes(&body).into_iter().map(|o| o.0).collect();
-    assert_eq!(outcomes, ["extended", "extended"], "{body}");
-    assert_eq!(repo.count_active_global().await.unwrap(), 2);
+    assert_eq!(outcomes, ["extended"; 4], "{body}");
+    assert_eq!(repo.count_active_global().await.unwrap(), 4);
 
     // Unban by the original event ID withdraws every sibling rule.
     let mut unban = reflection_event("reflect", &[]);
@@ -1183,8 +1184,9 @@ async fn detector_prefix_amplification_polices_reflector_source_ports() {
     assert!(speaker.list_active().await.unwrap().is_empty());
 }
 
-/// Each chunk takes one prefix-budget slot; the dominant chunk is admitted
-/// first and the rest are refused one by one, identically in dry run.
+/// Each group takes one prefix-budget slot; the group holding the top-ranked
+/// port is admitted first and the rest are refused one by one, in rank order,
+/// identically in dry run.
 #[tokio::test]
 async fn detector_prefix_amplification_budget_admits_the_dominant_chunk_in_both_modes() {
     async fn run(mode: OperationMode) -> (StatusCode, Vec<(String, Value, Option<String>)>, usize) {
@@ -1205,7 +1207,7 @@ async fn detector_prefix_amplification_budget_admits_the_dominant_chunk_in_both_
             .unwrap();
         assert_eq!(
             audits.iter().filter(|a| a.action == "reject_rule").count(),
-            1,
+            2,
             "{audits:?}"
         );
         (
@@ -1219,10 +1221,20 @@ async fn detector_prefix_amplification_budget_admits_the_dominant_chunk_in_both_
     assert_eq!(
         enforced_rules,
         [
-            ("created".into(), json!([11211]), None),
+            // Sorted order is not rank order: the group holding 11211 goes first.
+            (
+                "created".into(),
+                json!([5683, 10001, 11211, 33848, 37810]),
+                None
+            ),
             (
                 "rejected".into(),
-                json!([17, 19, 53, 123, 389]),
+                json!([17, 19, 53, 111, 123]),
+                Some("prefix_customer".into())
+            ),
+            (
+                "rejected".into(),
+                json!([137, 161, 389, 427, 520]),
                 Some("prefix_customer".into())
             ),
         ]
@@ -1300,5 +1312,38 @@ async fn batch_ingestion_admits_detector_prefix_reflection_rules() {
     assert_eq!(body["accepted"], 1, "{body}");
     let rules = speaker.list_active().await.unwrap();
     assert_eq!(rules.len(), 1);
-    assert_eq!(rules[0].nlri.src_ports, vec![53, 123]);
+    assert_eq!(rules[0].nlri.src_ports, vec![17, 19, 53, 111, 123]);
+}
+
+/// Shifting or decoy reflector ports extend a fixed library group instead of
+/// filling the prefix budget, so the real attack after them is still admitted
+/// within the default budget of five. With one identity per reported subset,
+/// the five decoys fill the budget and the real attack is refused.
+#[tokio::test]
+async fn churned_reflector_ports_cannot_starve_the_prefix_budget() {
+    let (state, repo, speaker) = amplification_state(OperationMode::Enforced, 5, 5);
+    let mut statuses = Vec::new();
+    for port in [17, 19, 111, 123, 137] {
+        let id = format!("decoy-{port}");
+        let (status, body) =
+            post(state.clone(), "/v1/events", reflection_event(&id, &[port])).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        statuses.push(body["status"].as_str().unwrap().to_string());
+    }
+    assert_eq!(
+        statuses,
+        ["accepted", "extended", "extended", "extended", "accepted"]
+    );
+    assert_eq!(repo.count_active_global().await.unwrap(), 2);
+    let (status, body) = post(state, "/v1/events", reflection_event("real", &[11211])).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        rule_outcomes(&body),
+        [(
+            "created".into(),
+            json!([5683, 10001, 11211, 33848, 37810]),
+            None
+        )]
+    );
+    assert_eq!(speaker.list_active().await.unwrap().len(), 3);
 }

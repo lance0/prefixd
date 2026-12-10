@@ -136,6 +136,17 @@ pub fn destination_prefix_rules() -> Vec<FlowSpecRule> {
                 },
             ));
         }
+        // ADR 033 reflection prefix: prefix, UDP and one library group of
+        // source ports, with no destination port.
+        rules.push(FlowSpecRule::new(
+            FlowSpecNlri {
+                dst_prefix: destination.into(),
+                protocol: Some(17),
+                src_ports: vec![17, 19, 53, 111, 123],
+                ..Default::default()
+            },
+            FlowSpecAction::police(8_000_000),
+        ));
     }
     rules
 }

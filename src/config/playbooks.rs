@@ -394,6 +394,13 @@ impl Playbooks {
                     "{ctx}: prefix playbooks support udp_flood, syn_flood, ack_flood and udp_amplification only"
                 ));
             }
+            // Reflection carries no destination port, so this playbook would
+            // never match and the event would silently fall back to udp_flood.
+            if amplification && pb.match_criteria.require_top_ports {
+                errors.push(format!(
+                    "{ctx}: prefix udp_amplification playbooks cannot set require_top_ports; reflection rules match no destination port"
+                ));
+            }
             for (j, step) in pb.steps.iter().enumerate() {
                 if amplification {
                     if step.rules.is_empty() {
@@ -829,6 +836,17 @@ mod tests {
                 "      - ttl_seconds: 300\n",
                 "      - action: blackhole\n        ttl_seconds: 300\n      - ttl_seconds: 300\n",
                 "exactly one step",
+            ),
+            (
+                "      scope: prefix\n",
+                "      scope: prefix\n      require_top_ports: true\n",
+                "cannot set require_top_ports",
+            ),
+            // The ADR 028 invariant already refuses ports with a fragment at load.
+            (
+                "              src_ports: from_event\n",
+                "              src_ports: from_event\n              fragment: non_first\n",
+                "source ports and fragment cannot share a rule",
             ),
         ] {
             let yaml = PREFIX_AMPLIFICATION.replacen(from, to, 1);
