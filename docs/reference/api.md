@@ -245,7 +245,8 @@ The source is the one the credential is bound to (see
 [source binding](#source-binding)), so the allowlist is authorization: an
 Operator cannot reach it, and an ingest token reaches it only when bound to an
 allowlisted source. FastNetMon hostgroup events use their own source,
-`fastnetmon-hostgroup`.
+`fastnetmon-hostgroup`, and `POST /v1/signals/fastnetmon` maps FastNetMon
+Advanced [total-hostgroup alerts](#fastnetmon-webhook) to these events.
 Host bits are rejected rather than cleared. The prefix must fit the configured
 `dst_prefix_minlen`/`dst_prefix_maxlen` (the default remains host-only), belong
 entirely to one inventory customer, and have no safelist overlap. A prefix
@@ -1971,17 +1972,19 @@ Accepts FastNetMon's native JSON notify payload. Extracts attack vector from tra
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `action` | string | yes | `"ban"`, `"unban"`, `"partial_block"`, or `"alert"` |
-| `ip` | string | yes | Victim IPv4 address under attack |
-| `alert_scope` | string | no | Scope: `"host"` or `"total"` |
-| `attack_details` | object | no | Traffic metrics and classification (see below) |
+| `action` | string | yes | `"ban"`, `"unban"`, `"partial_block"`, or `"alert"`; a total-hostgroup alert accepts only `"ban"` or `"unban"` |
+| `ip` | string | host alerts | Victim IP address under attack; absent from total-hostgroup alerts |
+| `alert_scope` | string | no | `"host"` (or absent) for a host alert, `"hostgroup"` for a FastNetMon Advanced total-hostgroup alert; any other value is refused with `400` |
+| `hostgroup_networks` | array of strings | total-hostgroup ban | Exactly one CIDR prefix, the prefix event's destination; not read on unban |
+| `hostgroup_name`, `parent_hostgroup_name` | string | no | Kept in `raw_details` |
+| `attack_details` | object | no; total-hostgroup alerts need it | Traffic metrics and classification (see below) |
 | `packet_dump_detailed` | array | no | Sampled packets as FastNetMon serializes them. prefixd reads `protocol`, `source_port` and `packets` of each entry and ignores entries it cannot read |
 
 **Attack Details Fields:**
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `attack_uuid` | string | Unique attack ID (used as `external_event_id` for dedup) |
+| `attack_uuid` | string | Unique attack ID (used as `external_event_id` for dedup); required for total-hostgroup alerts |
 | `attack_severity` | string | Severity: `"low"`, `"middle"`, `"high"` |
 | `attack_detection_source` | string | How detected: `"automatic"`, `"manual"` |
 | `incoming_udp_pps` | integer | UDP packets per second |
@@ -2024,7 +2027,7 @@ The attack vector is automatically classified from the traffic breakdown in `att
 
 - **UDP dominant** → `udp_flood`, or `udp_amplification` when sampled packets
   show reflector source ports (below)
-- **SYN TCP dominant** (>60% of TCP PPS) → `syn_flood`
+- **SYN TCP dominant** (more than 60% of TCP PPS, compared exactly) → `syn_flood`
 - **ICMP dominant** → `icmp_flood`
 - **Other TCP** → `ack_flood`
 - **No details** → `unknown`
@@ -2055,9 +2058,31 @@ The response uses the same `EventResponse` shape as `POST /v1/events` for compat
 
 | Status | Reason |
 |--------|--------|
-| 400 | Malformed payload (invalid JSON, missing `ip` or `action`, invalid IP) |
+| 400 | Malformed payload (invalid JSON, missing `ip` or `action`, invalid IP), an unsupported `alert_scope`, or a total-hostgroup alert that cannot be mapped exactly (below) |
 | 401 | Authentication required |
-| 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length) |
+| 403 | The credential is not bound to `fastnetmon` (host alert) or `fastnetmon-hostgroup` (total-hostgroup alert) |
+| 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, detector prefix admission) |
+| 503 | An unban's delete failed or is ambiguous; the intent is pending and a resend is safe |
+
+**Total-hostgroup alerts:**
+
+A FastNetMon Advanced total-hostgroup alert
+([published format](https://github.com/FastNetMon/fastnetmon-json-schema))
+needs a credential bound to `fastnetmon-hostgroup`. A ban becomes one
+[detector prefix event](#detector-prefix-events): its single
+`hostgroup_networks` entry is `victim_ip`, `attack_details.attack_uuid` is
+`event_id`, and the vector comes from the counters only, so it is never
+`udp_amplification` and has no ports. The ban is refused with `400` when it
+has no network, several networks or a single address, no `attack_uuid`, or
+when any of `incoming_udp_pps`, `incoming_tcp_pps`, `incoming_syn_tcp_pps` and
+`incoming_icmp_pps` is missing, negative or not an integer, or SYN exceeds
+TCP. An unban needs only `attack_uuid`: it resolves the prefix from this
+source's ban with that ID and withdraws what that ban created or last
+extended. When this source has no ban with that ID, the unban answers `202`
+with `no_active_mitigation` and the nil `event_id`, and is not stored, since it
+has no destination. See the
+[FastNetMon guide](../how-to/detectors/fastnetmon.md#carpet-bombing-and-prefix-events)
+for the vector rule and setup.
 
 **FastNetMon Configuration Snippet:**
 
