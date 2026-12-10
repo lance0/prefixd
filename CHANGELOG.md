@@ -59,6 +59,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard's proxy error log now has only `Proxy request failed:` and an error
   code. Update any log rule that matches `Proxy error:`.
 
+- **Remove any `udp_amplification` prefix playbook before downgrading.** prefixd
+  0.27 and 0.28 refuse it at load. prefixd 0.26 and older ignore `scope` and
+  load it as a host playbook. See
+  [detector prefix events and downgrade](docs/how-to/upgrading.md#detector-prefix-events-and-downgrade).
+
 - `POST /v1/signals/fastnetmon` now reads a payload with `alert_scope: "hostgroup"`
   as a total-hostgroup alert and refuses any scope other than `host` or
   `hostgroup` with `400`. Before, such a payload with an `ip` became a host event
@@ -85,6 +90,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RUSTSEC-2026-0649 (RawValue validation).
 
 ### Added
+
+- **Reflector source-port prefix rules.** A `scope: prefix` playbook can now use
+  `vector: udp_amplification` with one `rules` step. Each rule polices the
+  detector's prefix, UDP and reflector source ports, with no destination port.
+  `from_event` matches fixed groups of the reflector-port library, so a prefix
+  has at most four source-port rules with the defaults and decoy ports extend
+  them instead of filling the budget; a group also polices library ports that
+  were not reported. Static lists are used as written. Discard is refused at
+  load: source ports can be spoofed, and a discard would drop a service's
+  replies, such as DNS, for every address in the prefix. Policing still
+  rate-limits legitimate replies from those ports to the whole prefix, and
+  each group rule polices at `rate_bps` on its own. Each rule counts against
+  every quota, including `max_active_prefix_per_customer`. Rules match only the first
+  fragment of a fragmented reply, and fragment rules are refused at prefix
+  scope. Without a library port, the event still falls back to the `udp_flood`
+  prefix playbook. Existing playbooks are unchanged. No router platform is
+  qualified. See [prefix playbooks](docs/reference/configuration.md#prefix-playbooks)
+  and [ADR 033](docs/adr/033-detector-prefix-mitigations.md#amendment-reflector-source-port-prefix-rules).
 
 - **Dashboard sign-in through OpenID Connect.** In `credentials` mode, the new
   `http.auth.oidc` settings add sign-in through one issuer, such as Entra ID or

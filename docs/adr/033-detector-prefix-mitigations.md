@@ -17,6 +17,11 @@ caller's credential, and the native hostgroup adapter claims its own source,
 `fastnetmon-hostgroup`. The label-filter caveat in §1 applies until that is
 implemented.
 
+Amended by the [reflector source-port amendment](#amendment-reflector-source-port-prefix-rules)
+(accepted 2026-12-10): `udp_amplification` prefix playbooks police the
+destination prefix, UDP and reflector source ports. It supersedes the parts of
+§2, §3 step 6 and the reflection non-goal in §5 that it names.
+
 ## Context
 
 Carpet bombing spreads attack traffic across many addresses in a prefix. Each
@@ -280,3 +285,226 @@ reconciliation pass.
 Speaker fixtures must show the exact prefix + protocol + port rule through
 add, local read-back, export observation and delete. A speaker fixture does not
 establish router installation or traffic matching.
+
+## Amendment: reflector source-port prefix rules
+
+**Status:** Accepted 2026-12-10 (proposed 2026-12-10) and implemented;
+revised 2026-12-10 after review. It changes §2, §3 step 6 and the reflection
+non-goal in §5. The rest of the decision stands, and no router platform is
+qualified by it.
+
+The review revision replaces per-report chunks with fixed library groups at
+prefix scope. With one identity per reported port subset, shifting or spoofed
+decoy reflector ports (17, then 19, then 111) each created a new rule and
+filled `max_active_prefix_per_customer`, which all of a customer's prefixes
+share. The real attack's rule was then refused, and because evaluation had
+succeeded, no `udp_flood` fallback ran. Before this amendment the same events
+extended one `udp_flood` identity.
+
+### Context
+
+§2 refuses `udp_amplification` prefix playbooks and `rules` steps, so a
+reflection carpet bomb reported as a prefix falls back to the `udp_flood`
+prefix playbook and loses its reflector source ports. Reflection traffic
+arrives on random destination ports, so the destination-port requirement for
+prefix discard never fits it, and the only rule available today is
+protocol-only UDP police across the whole prefix. The recorded operator
+requirement is protocol plus a destination **or source** port.
+
+The match shape already exists. ADR 028 defines source ports (type 6), the
+reflector-port library, `from_event` chunking, ranked per-rule admission and
+the extended identity hash. Manual destination CIDRs under ADR 004 already
+carry source ports through both encoders and the automatic VPN scope. This
+amendment admits that shape for detector prefix events; it adds no component,
+encoder, identity scheme or configuration key.
+
+### Decision
+
+**1. Rule shape.** A `scope: prefix` playbook may use `vector:
+udp_amplification` with one `rules` step. Every rule in that step matches the
+canonical destination prefix, protocol 17 and a nonempty source-port list,
+either `from_event` or a static list. Destination ports are never part of
+these rules, as for host amplification rules, so a prefix
+`udp_amplification` playbook cannot set `require_top_ports`: that playbook
+would never match reflection and every event would fall back to the wider
+`udp_flood` rule. `packet_length` may narrow a
+rule that has source ports, behind `allow_packet_length_match`. A rule without
+source ports is refused at load, including a `fragment: non_first` rule: an
+IsF rule carries no port, so at prefix scope it does not meet the protocol
+plus port requirement. A `fragment` beside source ports is already refused by
+the ADR 028 invariant, because such a rule matches nothing. `blackhole`,
+`action` steps and more than one step stay refused for this vector at prefix
+scope.
+
+This is a known limitation. RFC 8955 §4.2.2.4 says a port component never
+matches a non-first fragment, so a source-port prefix rule matches only the
+first fragment of a fragmented reply; the fragment tail of large responses
+(memcached, CLDAP) passes unmatched. A prefix fragment rule needs a later
+amendment with its own collateral analysis and router evidence.
+
+At prefix scope a `from_event` rule matches **stable library groups**. The
+sorted `amplification.reflector_ports` library is partitioned into fixed
+consecutive groups of `guardrails.max_ports` ports. The rule yields one
+mitigation per group that contains at least one reported library port, and
+each mitigation matches the whole group. A prefix therefore has at most
+ceil(L / `max_ports`) source-port identities per rule, where L is the library
+size: 4 with the default 20-port library and `max_ports: 5`, within the
+default prefix budget of 5. Later reports, decoys included, extend those
+identities instead of creating new ones. Changing the library or `max_ports`
+moves the group boundaries; rules for the old groups run out their TTL.
+
+The cost is that a group polices library ports nobody reported. A report of
+17 and 19 polices the whole first default group, `[17, 19, 53, 111, 123]`, so
+DNS replies to the prefix are rate-limited too. Rules only police, and the
+operator controls the exposure through the library contents: removing 53, or
+reordering which services share a group by choosing the library, changes what
+a group covers. Static `src_ports` lists stay exactly as the operator wrote
+them and are not regrouped. Host scope keeps ADR 028's per-report chunks.
+
+Each group is one router rule rather than one per port, so TCAM use and
+quota count track the rules actually installed. The default of 5 is the value
+FRR 10.7.1 accepts per component (ADR 028 §6), and rustbgpd's eight-term
+encoder cap bounds any raised value. NLRI size is not the constraint: an IPv6 prefix,
+protocol and five source ports, plus an 8-byte route distinguisher for VPN,
+stay well under 100 bytes. A static list above `max_ports` is refused at load,
+never truncated.
+
+Every source-port prefix rule polices; `discard` is refused at load with an
+error naming the rule. §2 still requires a destination port for any prefix
+discard, and a source-port rule has none. A source port is spoofable: an
+attacker can send traffic from source port 53 toward the prefix and, through a
+detector-triggered discard, make every address in the prefix lose its DNS
+replies while the rule lives. Policing bounds that induced loss to the
+configured rate instead of total loss. Even policed, the rule rate-limits
+legitimate replies from that service port to the whole prefix, so `rate_bps`
+must cover the prefix's normal aggregate traffic from those ports; the
+configuration reference states the DNS collateral. Each group rule is its own
+policer at `rate_bps`, so the traffic a reflection response allows through is
+up to the number of group rules times `rate_bps`. Allowing discard needs a
+later amendment and router evidence.
+
+**2. Port selection and the no-port case.** An amplification prefix event
+intersects its `top_src_ports` with `amplification.reflector_ports`, dropping
+and logging ports outside the library, as at host scope. That intersection
+selects the groups in §1. The group containing the top-ranked reported port
+is admitted first, then the rest in rank order (ADR 028 §4). The library
+filter applies only to `from_event`: a static list is written by the operator
+and applies its listed ports to every `udp_amplification` prefix event that
+selects the playbook, whatever the detector reported. When the intersection is
+empty for a `from_event` rule, or no `udp_amplification` prefix
+playbook exists, the event falls back to the `udp_flood` prefix playbook, as
+it does today and as ADR 028 §5 does for hosts. The mitigation records vector
+`udp_flood` and its reason records the fallback, so the change is visible, not
+silent. prefixd never synthesizes a protocol-only rule the operator did not
+write: the fallback runs the operator's own `udp_flood` prefix playbook under
+its own §2 checks, and with none configured the event returns
+`accepted_no_playbook`. Refusing instead would leave a reflection attack less
+mitigated than it is today because of a library gap.
+
+**3. Guardrails.** §3 applies unchanged to each rule, in dry-run and enforced
+modes alike: source allowlist, destination prefix bounds, whole-prefix
+ownership, safelist overlap, TTL, rate, creation rate, duplicates and immutable
+withdrawal. Source ports do not change destination coverage, so ownership and
+safelist checks are the same as for a protocol-only prefix rule. §3 step 6
+becomes: require a protocol; `discard` requires at least one destination
+port; UDP `police` may match protocol only or protocol plus source ports, and
+never a fragment component; TCP `police` requires a destination port.
+`check_prefix_l4` enforces this at policy evaluation and when a re-sent event
+would extend a saved rule. Source ports keep their own `max_ports` check
+(`TooManySourcePorts`), separate from the destination-port check and the
+service allowed-port intersection, which applies to destination ports only.
+Each rule consumes one slot in every quota, including
+`max_active_prefix_per_customer`. A report spanning more than one group can
+exhaust the prefix budget; ranked admission places the dominant group first,
+and later refusals are reported per rule with `reject_rule` audits and the
+existing quota metric. The pre-persistence quota check for a prefix event
+runs only when the event extends no saved rule, so a full budget refuses a new
+group without blocking the extension of another. Dry run persists the same
+rows with `origin_mode = dry-run` and sends no RPC.
+
+**4. Identity and lifecycle.** A rule with source ports already uses the
+ADR 028 extended identity (`prefixd:flowspec-match:v2`), which covers the
+canonical prefix, protocol and sorted source ports. It is therefore a
+different scope, NLRI hash and ownership key from a protocol-only prefix rule
+for the same prefix, and the two can coexist. Because a `from_event` rule
+matches whole library groups, any later report touching a group extends that
+group's rule; only a library or `max_ports` change creates new identities. A
+static list is one identity. Unban by `(source, event_id)` withdraws every sibling
+rule through the existing durable withdrawal path. Reconciliation already
+compares every component through `matches_nlri`. Within a VPN scope the
+identity is `(family, RD, components)` as in ADR 032.
+
+**5. Speakers and VPN.** Nothing new is encoded. rustbgpd sends type 6 in
+both global and VPN FlowSpec (SAFI 133 and 134) with the same component list;
+the automatic `bgp.default_scope` applies as for every detector rule. GoBGP
+encodes the rule globally and keeps refusing VPN scope before any RPC.
+
+**6. Compatibility.** Existing playbooks and configurations validate and
+behave as before: the change only accepts a playbook shape that is refused
+today, and an amplification prefix event without such a playbook keeps
+falling back to `udp_flood`. Operators opt in by adding a
+`udp_amplification` prefix playbook; no setting, API field, schema or metric
+changes. prefixd 0.27 and 0.28 refuse that playbook at load, and a failed
+reload keeps the previous playbooks. prefixd 0.26 and older ignore `scope`
+and load it as a host `udp_amplification` playbook, so it must be removed
+before such a downgrade. Stored rows parse on older binaries, which already
+accept manual CIDRs with source ports. The CHANGELOG and
+playbook reference gain an entry and the DNS collateral note.
+
+### Qualification
+
+A local RPC acknowledgement or read-back does not show router enforcement.
+Before any platform is claimed, a dated receipt for IOS-XR 7.7.x on ASR 9000,
+using VPN FlowSpec into one VRF, must show:
+
+- the installed rule as the router reports it, including the source-port
+  component inside the VRF;
+- the number of source-port values per component the router accepts;
+- that traffic from a listed reflector source port to random destination
+  ports across the prefix is affected, and other UDP to the prefix is not;
+- the effective policing scope, and restoration after withdrawal.
+
+That receipt is tracked separately and is not part of this change. Speaker
+fixtures show prefix + UDP + source ports with no destination port through
+add, read-back and delete: the shared destination-prefix contract on the mock,
+rustbgpd and GoBGP (global), and the rustbgpd VPN release matrix.
+
+### Test plan
+
+Each test names its negative control.
+
+- **Playbook validation.** A `udp_amplification` prefix playbook with
+  `from_event` and static source-port police rules loads. Control: the same
+  playbook is refused on the current tree ("prefix playbooks do not support
+  rules steps"), and the test fails with the new acceptance removed. Refused
+  shapes: a discard rule, a rule without source ports, a fragment-only rule,
+  a fragment beside source ports, `require_top_ports`, an `action` step,
+  blackhole, a second step, and a static list above `max_ports`.
+- **Policy.** A prefix event with library ports yields canonical prefix + 17 +
+  whole library groups under vector `udp_amplification`, the group holding the
+  top-ranked port first even when sorted order differs.
+  Controls: ports outside the library alone fall back to the `udp_flood`
+  prefix playbook with the fallback reason; with no `udp_flood` prefix
+  playbook the event is `accepted_no_playbook`; no path produces a portless
+  discard.
+- **Guardrails.** `check_prefix_l4` accepts source-port police and refuses
+  source-port discard, a UDP fragment match, portless discard and portless TCP
+  police. Prefix bounds,
+  partial ownership, a safelisted host inside the prefix, and a source not in
+  `detector_prefix_sources` each refuse before persistence.
+- **Churn.** Single-port reports for every library port produce exactly
+  ceil(L / `max_ports`) prefix identities; the host-scope control produces one
+  per port. Decoy reports 17, 19, 111, 123 and 137 create two group rules and
+  extend them, and a real attack on 11211 is still admitted within the default
+  budget. Control: with per-report identities the decoys fill the budget.
+- **Quotas.** Each group takes one prefix-budget slot; with one slot left,
+  the dominant group is admitted and the others are refused with
+  `prefix_customer`; with the budget full, a re-sent event still extends its
+  saved group while a new group is refused. Manual CIDRs still do not consume
+  the budget.
+- **Dry-run parity.** The same events produce the same admit and refuse
+  outcomes in both modes, with no speaker call in dry run.
+- **Identity and lifecycle.** A source-port prefix rule and a protocol-only
+  rule for the same prefix have different scope hashes; a re-sent event
+  extends the same identities; unban withdraws every sibling; batch ingestion
+  admits the same rules.
