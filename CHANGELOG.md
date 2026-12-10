@@ -60,6 +60,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in front of prefixd is unaffected. See
   [TLS 1.3 on the native HTTPS listener](docs/how-to/upgrading.md#tls-13-on-the-native-https-listener).
 
+- **The rustbgpd client now requires TLS 1.3 and ML-KEM or P-384.** With an
+  `https://` `bgp.rustbgpd.endpoint`, a rustbgpd endpoint behind a proxy or load
+  balancer that offers only TLS 1.2, or only X25519 and P-256 key exchange,
+  stops working, and the controller does not start. A direct connection to
+  rustbgpd keeps working and uses P-384. Before upgrading, check from the
+  controller host with the endpoint's host and port:
+  `openssl s_client -tls1_3 -groups P-384 -connect speaker.example:50051 </dev/null`
+  must print `New, TLSv1.3`. Unix socket and loopback `http://` endpoints are
+  unaffected. A `ca_cert_path` or client certificate file that holds no valid
+  certificate now fails `prefixd --check` and startup with `invalid rustbgpd TLS
+  configuration`; before, an unusable CA file was skipped. See
+  [TLS 1.3 on the rustbgpd client](docs/how-to/upgrading.md#tls-13-on-the-rustbgpd-client).
+
 - A request with no credential now gets `401` before its body, query or path values
   are checked. If any of those are also invalid, it no longer gets that error.
   Password sign-in and webhook routes still read the body first.
@@ -130,6 +143,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   logged at `debug` level. The deployment guide's nginx example uses the same
   groups and recommends P-384 ECDSA or RSA-3072 certificates. See
   [native TLS policy](docs/reference/configuration.md#native-tls-policy).
+- **rustbgpd client TLS policy.** The rustbgpd gRPC client now sets the same
+  policy as the native listener instead of tonic's defaults: TLS 1.3 only, the
+  same key exchange groups offered X25519MLKEM768 first, and the three TLS 1.3
+  cipher suites. Current rustbgpd releases negotiate P-384; a release that adds
+  X25519MLKEM768 negotiates it. Every connection, initial or reconnect, has
+  ten seconds for TCP and TLS, and a timed-out reconnect is retried like any
+  other unavailable speaker. TCP connections use happy eyeballs across address
+  families. The configuration reference now documents every
+  outbound TLS client; see
+  [outbound connections](docs/reference/configuration.md#outbound-connections).
 - **Listener connection timeouts.** A client that connected, or finished its TLS
   handshake, and then sent nothing could hold a connection and its task until it
   disconnected. The listener now sets a 10-second limit on a connection's first

@@ -535,6 +535,28 @@ fn check_refuses_what_startup_refuses_before_any_connection() {
                 None,
                 "cannot read rustbgpd TLS credential file",
             ),
+            (
+                "empty rustbgpd CA file",
+                rustbgpd(
+                    "  rustbgpd: {endpoint: \"https://192.0.2.1:50051\", bearer_token_env: \
+                     PREFIXD_PARITY_TOKEN, ca_cert_path: /dev/null}\n",
+                ),
+                None,
+                "invalid rustbgpd TLS configuration",
+            ),
+            (
+                "rustbgpd CA file without a certificate",
+                rustbgpd(&format!(
+                    "  rustbgpd: {{endpoint: \"https://192.0.2.1:50051\", bearer_token_env: \
+                     PREFIXD_PARITY_TOKEN, ca_cert_path: {}}}\n",
+                    concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/src/bgp/testdata/server-key.pem"
+                    )
+                )),
+                None,
+                "invalid rustbgpd TLS configuration",
+            ),
         ]);
     }
 
@@ -577,4 +599,57 @@ fn check_refuses_what_startup_refuses_before_any_connection() {
             );
         }
     }
+}
+
+/// With `https://`, rustbgpd needs the system CA store even when
+/// `ca_cert_path` is set. A store that loads no certificate fails the check
+/// and startup, not the first connection.
+#[cfg(feature = "bgp-rustbgpd")]
+#[test]
+fn check_refuses_https_rustbgpd_without_system_ca_certificates() {
+    let directory = tempfile::tempdir().unwrap();
+    let ca = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/bgp/testdata/server-cert.pem"
+    );
+    write_directory(
+        directory.path(),
+        &variant(&[(
+            "  backend: mock\n",
+            &format!(
+                "  backend: rustbgpd\n  rustbgpd: {{endpoint: \"https://192.0.2.1:50051\", \
+                 bearer_token_env: PREFIXD_PARITY_TOKEN, ca_cert_path: {ca}}}\n"
+            ),
+        )]),
+    );
+    let empty = directory.path().join("empty.pem");
+    std::fs::write(&empty, "").unwrap();
+    let check = |bundle: Option<&Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_prefixd"));
+        command
+            .arg("--check")
+            .arg("--config")
+            .arg(directory.path())
+            .env_remove("DATABASE_URL")
+            .env_remove("PREFIXD_API_TOKEN")
+            .env_remove("SSL_CERT_DIR")
+            .env("PREFIXD_PARITY_TOKEN", "parity-token");
+        match bundle {
+            Some(bundle) => command.env("SSL_CERT_FILE", bundle),
+            None => command.env_remove("SSL_CERT_FILE"),
+        };
+        command.output().unwrap()
+    };
+    // Negative control: with the host's CAs the same configuration passes.
+    let output = check(None);
+    assert!(output.status.success(), "{:?}", stderr_lines(&output));
+    let output = check(Some(&empty));
+    let lines = stderr_lines(&output);
+    assert_eq!(output.status.code(), Some(1), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("invalid rustbgpd TLS configuration")),
+        "{lines:?}"
+    );
 }

@@ -261,6 +261,12 @@ tls_client_ca_file = "/etc/rustbgpd/credentials/client-ca.pem"
 "rustbgpd:prefixd" = "operator"
 ```
 
+prefixd connects with TLS 1.3 only, using the same key exchange groups and
+cipher suites as its native listener. Current rustbgpd releases negotiate P-384.
+A rustbgpd listener, or a proxy in front of it, that offers only TLS 1.2, or
+only X25519 and P-256 key exchange, fails the handshake. See
+[outbound connections](configuration.md#outbound-connections).
+
 No hostname or certificate verification bypass is supported. The client
 certificate and key must be supplied together. A server requiring bearer
 credentials additionally needs `bearer_token_env` in prefixd. TLS fields are

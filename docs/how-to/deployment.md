@@ -52,6 +52,9 @@ session establishment. The rustbgpd example adapts its released DDoS config,
 removes unicast/RTBH, rejects edge imports and explicitly permits mitigation
 exports. [Verified remote mTLS](../reference/speaker-backends.md#remote-mtls)
 is available when controller and speaker cannot share a private local socket.
+It uses TLS 1.3 only, with ML-KEM or P-384 key exchange; a proxy in front of
+rustbgpd that offers only TLS 1.2, or only X25519 and P-256, cannot connect. See
+[outbound connections](../reference/configuration.md#outbound-connections).
 
 The running controller enforces TTLs. Stopping prefixd alone does not terminate
 the speaker's BGP sessions. The shipped rustbgpd config sets
@@ -885,6 +888,9 @@ The native listener accepts only TLS 1.3. It offers post-quantum key exchange
 client that prefers it; other TLS 1.3 clients use P-384. Clients need TLS 1.3,
 which OpenSSL 1.1.1 and later provide, and either ML-KEM or P-384. See
 [native TLS policy](../reference/configuration.md#native-tls-policy).
+The controller's own connections to rustbgpd, identity providers, alert
+destinations and scrubbers have their own policy; see
+[outbound connections](../reference/configuration.md#outbound-connections).
 
 ### HTTPS via nginx (Recommended for Production)
 
