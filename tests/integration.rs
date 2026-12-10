@@ -1744,6 +1744,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                     address: "192.0.2.1".into(),
                     state: SessionState::Established,
                 }]),
+                6 => std::future::pending().await,
                 _ => panic!("unsupported observer must not be called"),
             }
         }
@@ -1771,7 +1772,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
             })
         }
     }
-    for mode in 0..6 {
+    for mode in 0..7 {
         let speaker = Arc::new(HealthSpeaker {
             mode,
             peer_calls: AtomicUsize::new(0),
@@ -1788,7 +1789,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
         .unwrap();
         let started = tokio::time::Instant::now();
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
+            prefixd::bgp::GUARDED_RPC_DEADLINE + std::time::Duration::from_secs(1),
             create_test_router(state).oneshot(
                 Request::builder()
                     .uri("/v1/health/detail")
@@ -1797,10 +1798,13 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
             ),
         )
         .await
-        .expect("daemon operational observation must finish within its budget")
+        .expect("speaker observations must finish within their budgets")
         .unwrap();
         if mode == 5 {
             assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
+        }
+        if mode == 6 {
+            assert_eq!(started.elapsed(), prefixd::bgp::GUARDED_RPC_DEADLINE);
         }
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
@@ -1819,21 +1823,30 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                 "connected",
                 "connected",
                 "connected",
-                "connected"
+                "connected",
+                "error"
             ][mode]
         );
         assert_eq!(
             json["status"],
-            if matches!(mode, 1 | 4 | 5) {
+            if matches!(mode, 1 | 4 | 5 | 6) {
                 "degraded"
             } else {
                 "healthy"
             }
         );
-        assert_eq!(json["gobgp"]["error"].is_string(), mode == 1);
+        assert_eq!(json["gobgp"]["error"].is_string(), matches!(mode, 1 | 6));
+        if mode == 6 {
+            assert!(
+                json["gobgp"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("did not answer within 3 s")
+            );
+        }
         assert_eq!(
             json["bgp_sessions"].as_object().unwrap().len(),
-            usize::from(mode >= 3)
+            usize::from((3..=5).contains(&mode))
         );
         assert_eq!(json["speaker"]["capabilities"]["daemon_health"], mode != 0);
         assert_eq!(speaker.health_calls.load(SeqCst), usize::from(mode != 0));
@@ -1869,7 +1882,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
             }
         }
         assert!(!json.to_string().contains("private upstream diagnostic"));
-        if mode >= 3 {
+        if (3..=5).contains(&mode) {
             assert_eq!(json["bgp_sessions"]["router"], "established");
         }
     }

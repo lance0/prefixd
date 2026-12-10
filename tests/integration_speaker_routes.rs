@@ -25,7 +25,7 @@ const TOKEN: &str = "prefixd_speakerinventorytokenAAAAAAAAAAAAAAAAAAAAAA";
 
 struct InventorySpeaker {
     backend: &'static str,
-    // Empty, populated, failed or unsupported.
+    // Empty, populated, failed, unsupported or never answering.
     mode: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -83,6 +83,7 @@ impl FlowSpecReader for InventorySpeaker {
             2 => Err(PrefixdError::Internal(
                 "partial inventory: upstream-secret-diagnostic".into(),
             )),
+            4 => std::future::pending().await,
             _ => panic!("unsupported observation must not be called"),
         }
     }
@@ -230,6 +231,34 @@ async fn route_inventory_distinguishes_unsupported_failed_empty_and_populated() 
         }
         assert_eq!(speaker.reads.load(SeqCst), usize::from(mode != 3));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_speaker_that_never_answers_fails_the_read_within_the_interactive_deadline() {
+    use prefixd::bgp::GUARDED_RPC_DEADLINE;
+    let speaker = InventorySpeaker::new("rustbgpd", 4);
+    let started = tokio::time::Instant::now();
+    // Far below the 90 s per-family walk budget the read had before.
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        create_test_router(state(speaker.clone())).oneshot(
+            Request::builder()
+                .uri("/v1/speaker/routes")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("the route read must not wait on a mute speaker")
+    .unwrap();
+    assert_eq!(started.elapsed(), GUARDED_RPC_DEADLINE);
+    assert_eq!(speaker.reads.load(SeqCst), 1);
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    let json = body(response).await;
+    assert!(json.get("routes").is_none(), "{json}");
+    let error = json["error"].as_str().unwrap();
+    assert!(error.contains("failed"), "{error}");
+    assert!(error.contains("did not answer within 3 s"), "{error}");
 }
 
 #[tokio::test]

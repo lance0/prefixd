@@ -2887,9 +2887,12 @@ or partial inventory returns no routes, rather than presenting it as empty.
 | --- | --- |
 | 401 | Authentication required |
 | 501 | Local FlowSpec observation is unsupported by this speaker |
-| 502 | Local FlowSpec observation failed; inventory is unavailable |
+| 502 | Local FlowSpec observation failed or the speaker did not answer within 3 s; inventory is unavailable |
 
-The 501 and 502 responses use the [error format](#error-responses) and omit
+One 3-second deadline covers the whole read, every address family included.
+When it passes, the response is `502` and its `error` says the speaker did not
+answer in time; no partial inventory is returned. Retry the read later. The
+501 and 502 responses use the [error format](#error-responses) and omit
 upstream diagnostic details. See also
 [`prefixdctl speaker list-routes`](cli.md#speaker-routes).
 
@@ -3180,7 +3183,8 @@ inventory or routing-enforcement probe is performed.
 The compatibility field `gobgp.status` describes the selected speaker's peer
 observation: `connected` means a successful read, including zero peers; `error`
 includes an error string; `unsupported` omits `error` and leaves `bgp_sessions`
-empty. Unsupported optional observation alone allows `healthy`. An empty peer
+empty. The peer read has a 3-second deadline; a speaker that does not answer in
+time reports `error`, which makes the overall status `degraded`. Unsupported optional observation alone allows `healthy`. An empty peer
 map must be interpreted together with that status. The public liveness response
 is unchanged. None of these fields proves announcement or router enforcement.
 

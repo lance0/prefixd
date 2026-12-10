@@ -4,8 +4,9 @@ use std::time::Duration;
 use crate::domain::{FlowSpecNlri, FlowSpecRule, VpnFlowSpecIdentity, canonical_ports};
 use crate::error::Result;
 
-/// Longest wait for a speaker call whose caller holds the lifecycle mutex, or
-/// whose result a guarded operation cannot proceed without. A wedged speaker
+/// Longest wait for a speaker call whose caller holds the lifecycle mutex,
+/// whose result a guarded operation cannot proceed without, or that an
+/// interactive operator read is waiting on. A wedged speaker
 /// that accepts connections and never answers costs this deadline once, not a
 /// retry budget; repair belongs to reconciliation.
 pub const GUARDED_RPC_DEADLINE: Duration = Duration::from_secs(3);
