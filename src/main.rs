@@ -376,12 +376,10 @@ async fn start_plain_server(
     let listener = TcpListener::bind(listen).await?;
     tracing::info!(listen = %listen, tls = false, "HTTP server starting");
 
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal(state))
-    .await?;
+    prefixd::api::bounded_server(listener)
+        .handle(shutdown_handle(state))
+        .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .await?;
 
     Ok(())
 }
@@ -403,7 +401,20 @@ async fn start_tls_server(
     );
 
     let addr: std::net::SocketAddr = listen.parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
 
+    prefixd::api::bounded_server(listener)
+        .acceptor(acceptor)
+        .handle(shutdown_handle(state))
+        .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .await?;
+
+    Ok(())
+}
+
+/// Starts the listener's graceful shutdown, with 30 seconds for open
+/// connections, once the shutdown signal and drain finish.
+fn shutdown_handle(state: Arc<AppState>) -> axum_server::Handle<std::net::SocketAddr> {
     let handle = axum_server::Handle::new();
     let shutdown_handle = handle.clone();
 
@@ -412,13 +423,7 @@ async fn start_tls_server(
         shutdown_handle.graceful_shutdown(Some(std::time::Duration::from_secs(30)));
     });
 
-    axum_server::bind(addr)
-        .acceptor(acceptor)
-        .handle(handle)
-        .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .await?;
-
-    Ok(())
+    handle
 }
 
 async fn shutdown_signal(state: Arc<AppState>) {

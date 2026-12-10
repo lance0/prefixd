@@ -4190,6 +4190,10 @@ connection to the dashboard closes too.
 **Known limit:** a client that is still sending a large body when an early response
 arrives can lose that response. This header might not prevent that.
 
+An HTTP/1 connection that stays idle for 30 seconds between requests is closed.
+Open a new one for the next request. See
+[connection timeouts](configuration.md#connection-timeouts).
+
 ### Standby controller
 
 A controller that does not hold its POP's fence

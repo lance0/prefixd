@@ -80,6 +80,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under `fastnetmon-hostgroup`. Send host alerts with `alert_scope: "host"` or
   without it.
 
+- **The listener now closes a connection that does not send a request in time.**
+  A new connection must send its first complete request head within 10 seconds
+  of the TLS handshake, or of connecting over plain HTTP. An HTTP/1 connection
+  that idles 30 seconds between requests, or takes that long to send a request
+  head, is closed. Detectors, `prefixdctl` and browsers send at once and reopen
+  idle connections, so they are unaffected. A probe or script that opens a
+  connection and waits before sending, or reuses an HTTP/1 connection after more
+  than 30 seconds without retrying, must change. See
+  [connection timeouts](docs/reference/configuration.md#connection-timeouts).
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -110,6 +120,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   logged at `debug` level. The deployment guide's nginx example uses the same
   groups and recommends P-384 ECDSA or RSA-3072 certificates. See
   [native TLS policy](docs/reference/configuration.md#native-tls-policy).
+- **Listener connection timeouts.** A client that connected, or finished its TLS
+  handshake, and then sent nothing could hold a connection and its task until it
+  disconnected. The listener now sets a 10-second limit on a connection's first
+  request and a 30-second limit on each HTTP/1 request head, which also closes
+  idle HTTP/1 keep-alive connections. Both apply to plain HTTP, HTTPS and mTLS.
+  An HTTP/2 connection is limited only until its first request, and an upgraded
+  WebSocket is not limited. Plain HTTP now uses the same server as HTTPS, so its
+  graceful shutdown also gives open connections at most 30 seconds. See
+  [connection timeouts](docs/reference/configuration.md#connection-timeouts).
 
 ### Added
 
