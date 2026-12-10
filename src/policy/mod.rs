@@ -109,12 +109,16 @@ impl PolicyEngine {
             .unwrap_or("unknown service");
 
         if !step.rules.is_empty() {
+            let intents =
+                self.rule_intents(event, context, dst_prefix, vector, playbook, step, service)?;
+            // Load refuses other prefix rules; this keeps a bypassed file from
+            // producing a prefix discard or fragment rule (ADR 033).
             if scope == EventScope::Prefix {
-                return Err(PrefixdError::GuardrailViolation(
-                    GuardrailError::PrefixMatchRequiresPorts,
-                ));
+                for intent in intents.iter().flatten() {
+                    crate::guardrails::check_prefix_l4(intent.action_type, &intent.match_criteria)?;
+                }
             }
-            return self.rule_intents(event, context, dst_prefix, vector, playbook, step, service);
+            return Ok(intents);
         }
         let action = step.flowspec_action().ok_or_else(|| {
             PrefixdError::NoPlaybookFound(format!("{vector} (step has no action)"))
@@ -1024,5 +1028,121 @@ playbooks:
             );
         }
         assert!(decision.intents[3].match_criteria.packet_length.is_some());
+    }
+
+    fn prefix_amplification_playbooks(action: &str) -> Playbooks {
+        crate::config::parse_yaml(&format!(
+            r#"
+playbooks:
+  - name: carpet_reflection
+    match: {{vector: udp_amplification, scope: prefix}}
+    steps:
+      - ttl_seconds: 300
+        rules:
+          - match: {{src_ports: from_event}}
+            action: {action}
+  - name: carpet_udp
+    match: {{vector: udp_flood, scope: prefix}}
+    steps:
+      - action: police
+        rate_bps: 50000000
+        ttl_seconds: 120
+"#
+        ))
+        .unwrap()
+    }
+
+    /// A prefix amplification event polices the canonical prefix, UDP and its
+    /// library source-port chunks, dominant chunk first, with no destination port.
+    #[test]
+    fn prefix_amplification_polices_source_port_chunks_of_the_prefix() {
+        let engine = PolicyEngine::new(
+            prefix_amplification_playbooks("police\n            rate_bps: 20000000"),
+            "iad1".into(),
+            120,
+        )
+        .with_amplification(vec![17, 19, 53, 123, 389], 2);
+        for (victim, canonical) in [
+            ("203.0.113.0/24", "203.0.113.0/24"),
+            ("2001:db8:100::/48", "2001:db8:100::/48"),
+        ] {
+            let mut event = make_event(victim, "udp_amplification", &[4444]);
+            event.top_src_ports_json = Some("[123, 9999, 53, 389]".into());
+            let decision = engine.evaluate(&event, None).unwrap();
+            assert_eq!(decision.vector, AttackVector::UdpAmplification);
+            let ports: Vec<_> = decision
+                .intents
+                .iter()
+                .map(|i| i.match_criteria.src_ports.clone())
+                .collect();
+            assert_eq!(ports, [vec![53, 123], vec![389]]);
+            for intent in &decision.intents {
+                assert_eq!(intent.match_criteria.dst_prefix, canonical);
+                assert_eq!(intent.match_criteria.protocol, Some(17));
+                assert!(intent.match_criteria.dst_ports.is_empty());
+                assert_eq!(intent.action_type, ActionType::Police);
+                assert_eq!(intent.action_params.rate_bps, Some(20_000_000));
+            }
+        }
+    }
+
+    /// No library port: the operator's udp_flood prefix playbook runs, with the
+    /// fallback recorded. Without one there is no playbook, never a new rule.
+    #[test]
+    fn prefix_amplification_without_library_ports_falls_back_to_the_udp_flood_playbook() {
+        let playbooks = prefix_amplification_playbooks("police\n            rate_bps: 20000000");
+        let mut event = make_event("203.0.113.0/24", "udp_amplification", &[]);
+        event.top_src_ports_json = Some("[9999]".into());
+        let decision = PolicyEngine::new(playbooks.clone(), "iad1".into(), 120)
+            .evaluate(&event, None)
+            .unwrap();
+        assert_eq!(decision.vector, AttackVector::UdpFlood);
+        assert_eq!(decision.intents.len(), 1);
+        let intent = &decision.intents[0];
+        assert!(intent.match_criteria.src_ports.is_empty());
+        assert!(intent.match_criteria.dst_ports.is_empty());
+        assert_eq!(intent.action_type, ActionType::Police);
+        assert!(
+            intent
+                .reason
+                .ends_with("[udp_amplification fallback: no reflector source ports]"),
+            "{}",
+            intent.reason
+        );
+
+        let mut no_flood = playbooks;
+        no_flood.playbooks.retain(|p| p.name != "carpet_udp");
+        assert!(matches!(
+            PolicyEngine::new(no_flood, "iad1".into(), 120).evaluate(&event, None),
+            Err(PrefixdError::NoPlaybookFound(_))
+        ));
+    }
+
+    /// Load refuses prefix source-port discard; policy refuses it too, so a
+    /// bypassed playbook cannot discard a service's replies across a prefix.
+    #[test]
+    fn prefix_source_port_discard_is_refused_by_the_policy_scope() {
+        let engine = PolicyEngine::new(
+            prefix_amplification_playbooks("discard"),
+            "iad1".into(),
+            120,
+        );
+        let mut event = make_event("203.0.113.0/24", "udp_amplification", &[]);
+        event.top_src_ports_json = Some("[123]".into());
+        assert!(matches!(
+            engine.evaluate(&event, None),
+            Err(PrefixdError::GuardrailViolation(
+                GuardrailError::PrefixMatchRequiresPorts
+            ))
+        ));
+        // Control: the same host event discards, as ADR 028 allows.
+        let mut host = prefix_amplification_playbooks("discard");
+        host.playbooks[0].match_criteria.scope = crate::config::EventScope::Host;
+        let mut event = make_event("203.0.113.10", "udp_amplification", &[]);
+        event.top_src_ports_json = Some("[123]".into());
+        let decision = PolicyEngine::new(host, "iad1".into(), 120)
+            .evaluate(&event, None)
+            .unwrap();
+        assert_eq!(decision.intents[0].action_type, ActionType::Discard);
     }
 }

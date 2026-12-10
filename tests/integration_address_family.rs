@@ -1060,3 +1060,245 @@ async fn detector_prefix_refusals_match_in_dry_run_and_enforced_mode() {
     assert_eq!(enforced_rules, 1);
     assert_eq!(dry_run_rules, 0, "dry run must not call the speaker");
 }
+
+/// `prefix_state` plus a `udp_amplification` prefix playbook of source-port
+/// police rules (ADR 033 source-port amendment).
+fn amplification_state(
+    mode: OperationMode,
+    prefix_budget: u32,
+    max_ports: usize,
+) -> (Arc<AppState>, Arc<MockRepository>, Arc<MockAnnouncer>) {
+    let (mut state, repo, speaker) =
+        prefix_state(true, vec!["family-test"], vec!["203.0.113.0/24"]);
+    {
+        let state = Arc::get_mut(&mut state).unwrap();
+        state.settings.mode = mode;
+        state.settings.quotas.max_active_prefix_per_customer = prefix_budget;
+        state.settings.guardrails.max_ports = max_ports;
+    }
+    let reflection = prefixd::config::Playbooks::from_yaml(
+        "playbooks:\n  - name: carpet_reflection\n    match: {vector: udp_amplification, scope: prefix}\n    steps:\n      - ttl_seconds: 300\n        rules:\n          - match: {src_ports: from_event}\n            action: police\n            rate_bps: 20000000\n",
+    )
+    .unwrap();
+    state
+        .playbooks
+        .try_write()
+        .unwrap()
+        .playbooks
+        .extend(reflection.playbooks);
+    (state, repo, speaker)
+}
+
+fn reflection_event(event_id: &str, src_ports: &[u16]) -> Value {
+    json!({
+        "event_id": event_id,
+        "timestamp": "2026-10-17T00:00:00Z",
+        "source": "family-test",
+        "victim_ip": "203.0.113.0/24",
+        "vector": "udp_amplification",
+        "confidence": 0.99,
+        "top_dst_ports": [40123],
+        "top_src_ports": src_ports,
+    })
+}
+
+fn rule_outcomes(body: &Value) -> Vec<(String, Value, Option<String>)> {
+    body["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rule| {
+            (
+                rule["outcome"].as_str().unwrap().to_string(),
+                rule["scope"]["src_ports"].clone(),
+                rule["quota_type"].as_str().map(str::to_string),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn detector_prefix_amplification_polices_reflector_source_ports() {
+    let (state, repo, speaker) = amplification_state(OperationMode::Enforced, 5, 5);
+    let (status, body) = post(
+        state.clone(),
+        "/v1/events",
+        reflection_event("reflect", &[123, 53, 389, 1900, 11211, 19, 17]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        body["mitigation_ids"].as_array().unwrap().len(),
+        2,
+        "{body}"
+    );
+    let mut rules = speaker.list_active().await.unwrap();
+    rules.sort_by_key(|rule| rule.nlri.src_ports.clone());
+    let ports: Vec<_> = rules
+        .iter()
+        .map(|rule| rule.nlri.src_ports.clone())
+        .collect();
+    assert_eq!(ports, [vec![17, 19, 53, 123, 389], vec![1900, 11211]]);
+    for rule in &rules {
+        assert_eq!(rule.nlri.dst_prefix, "203.0.113.0/24");
+        assert_eq!(rule.nlri.protocol, Some(17));
+        assert!(rule.nlri.dst_ports.is_empty(), "spoofed destination ports");
+        assert_eq!(
+            rule.actions[0].action_type,
+            prefixd::domain::ActionType::Police
+        );
+    }
+    for id in body["mitigation_ids"].as_array().unwrap() {
+        let id: Uuid = id.as_str().unwrap().parse().unwrap();
+        let mitigation = repo.get_mitigation(id).await.unwrap().unwrap();
+        assert_eq!(mitigation.vector, AttackVector::UdpAmplification);
+        // The extended identity separates it from a protocol-only prefix rule.
+        let protocol_only = prefixd::domain::MatchCriteria {
+            src_ports: Vec::new(),
+            ..mitigation.match_criteria.clone()
+        };
+        assert_ne!(
+            mitigation.scope_hash,
+            protocol_only.scope_hash_for(mitigation.action_type)
+        );
+    }
+
+    // A re-sent report extends the same identities.
+    let (status, body) = post(
+        state.clone(),
+        "/v1/events",
+        reflection_event("reflect-again", &[11211, 1900, 17, 19, 53, 123, 389]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let outcomes: Vec<_> = rule_outcomes(&body).into_iter().map(|o| o.0).collect();
+    assert_eq!(outcomes, ["extended", "extended"], "{body}");
+    assert_eq!(repo.count_active_global().await.unwrap(), 2);
+
+    // Unban by the original event ID withdraws every sibling rule.
+    let mut unban = reflection_event("reflect", &[]);
+    unban["action"] = json!("unban");
+    let (status, body) = post(state, "/v1/events", unban).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert!(speaker.list_active().await.unwrap().is_empty());
+}
+
+/// Each chunk takes one prefix-budget slot; the dominant chunk is admitted
+/// first and the rest are refused one by one, identically in dry run.
+#[tokio::test]
+async fn detector_prefix_amplification_budget_admits_the_dominant_chunk_in_both_modes() {
+    async fn run(mode: OperationMode) -> (StatusCode, Vec<(String, Value, Option<String>)>, usize) {
+        let (state, repo, speaker) = amplification_state(mode, 1, 5);
+        let (status, body) = post(
+            state,
+            "/v1/events",
+            reflection_event("reflect", &[11211, 17, 19, 53, 123, 389]),
+        )
+        .await;
+        assert_eq!(repo.count_active_global().await.unwrap(), 1, "{body}");
+        let audits = repo
+            .list_audit(&prefixd::db::ListParams {
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            audits.iter().filter(|a| a.action == "reject_rule").count(),
+            1,
+            "{audits:?}"
+        );
+        (
+            status,
+            rule_outcomes(&body),
+            speaker.list_active().await.unwrap().len(),
+        )
+    }
+    let (enforced, enforced_rules, announced) = run(OperationMode::Enforced).await;
+    assert_eq!(enforced, StatusCode::ACCEPTED);
+    assert_eq!(
+        enforced_rules,
+        [
+            ("created".into(), json!([11211]), None),
+            (
+                "rejected".into(),
+                json!([17, 19, 53, 123, 389]),
+                Some("prefix_customer".into())
+            ),
+        ]
+    );
+    assert_eq!(announced, 1);
+    let (dry_run, dry_run_rules, dry_announced) = run(OperationMode::DryRun).await;
+    assert_eq!((dry_run, dry_run_rules), (enforced, enforced_rules));
+    assert_eq!(dry_announced, 0, "dry run must not call the speaker");
+}
+
+/// With the prefix budget full, a re-sent report still extends its saved chunk
+/// while its new chunk is refused. The negative control is the whole-event
+/// pre-persistence quota check, which refused this event with 422.
+#[tokio::test]
+async fn full_prefix_budget_refuses_a_new_chunk_without_blocking_an_extension() {
+    let (state, repo, speaker) = amplification_state(OperationMode::Enforced, 1, 1);
+    let (status, body) = post(
+        state.clone(),
+        "/v1/events",
+        reflection_event("first", &[11211]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = post(
+        state,
+        "/v1/events",
+        reflection_event("second", &[11211, 123]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let mut outcomes = rule_outcomes(&body);
+    outcomes.sort_by_key(|o| o.0.clone());
+    assert_eq!(
+        outcomes,
+        [
+            ("extended".into(), json!([11211]), None),
+            (
+                "rejected".into(),
+                json!([123]),
+                Some("prefix_customer".into())
+            ),
+        ]
+    );
+    assert_eq!(repo.count_active_global().await.unwrap(), 1);
+    assert_eq!(speaker.list_active().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn detector_prefix_amplification_without_library_ports_falls_back_to_udp_flood() {
+    let (state, repo, speaker) = amplification_state(OperationMode::Enforced, 5, 5);
+    let mut event = reflection_event("unlisted", &[9999]);
+    event["top_dst_ports"] = json!([53]);
+    let (status, body) = post(state, "/v1/events", event).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id: Uuid = body["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let mitigation = repo.get_mitigation(id).await.unwrap().unwrap();
+    // The operator's carpet_udp discard, with its destination port, not a new rule.
+    assert_eq!(mitigation.vector, AttackVector::UdpFlood);
+    assert_eq!(mitigation.match_criteria.dst_ports, vec![53]);
+    assert!(mitigation.match_criteria.src_ports.is_empty());
+    assert!(mitigation.reason.contains("udp_amplification fallback"));
+    assert_eq!(speaker.list_active().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn batch_ingestion_admits_detector_prefix_reflection_rules() {
+    let (state, _, speaker) = amplification_state(OperationMode::Enforced, 5, 5);
+    let (status, body) = post(
+        state,
+        "/v1/events/batch",
+        json!({ "events": [reflection_event("batched", &[123, 53])] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["accepted"], 1, "{body}");
+    let rules = speaker.list_active().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].nlri.src_ports, vec![53, 123]);
+}

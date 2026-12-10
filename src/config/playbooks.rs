@@ -353,8 +353,9 @@ impl Playbooks {
     }
 
     /// ADR 033 prefix playbook shape, enforced by load, save and the API alike:
-    /// one police or discard step for udp_flood, syn_flood or ack_flood. Only
-    /// UDP police may run without a destination port.
+    /// one police or discard step for udp_flood, syn_flood or ack_flood, or one
+    /// `rules` step of source-port police rules for udp_amplification. Only UDP
+    /// police may run without a destination port.
     fn prefix_scope_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for (i, pb) in self.playbooks.iter().enumerate() {
@@ -382,16 +383,39 @@ impl Playbooks {
                     ));
                 }
             }
-            if !matches!(
-                pb.match_criteria.vector,
-                AttackVector::UdpFlood | AttackVector::SynFlood | AttackVector::AckFlood
-            ) {
+            let amplification = pb.match_criteria.vector == AttackVector::UdpAmplification;
+            if !amplification
+                && !matches!(
+                    pb.match_criteria.vector,
+                    AttackVector::UdpFlood | AttackVector::SynFlood | AttackVector::AckFlood
+                )
+            {
                 errors.push(format!(
-                    "{ctx}: prefix playbooks support udp_flood, syn_flood and ack_flood only"
+                    "{ctx}: prefix playbooks support udp_flood, syn_flood, ack_flood and udp_amplification only"
                 ));
             }
             for (j, step) in pb.steps.iter().enumerate() {
-                if !step.rules.is_empty() {
+                if amplification {
+                    if step.rules.is_empty() {
+                        errors.push(format!(
+                            "{ctx} step[{j}]: prefix udp_amplification playbooks need a rules step of source-port police rules"
+                        ));
+                    }
+                    // A spoofable source port must not let a detector discard a
+                    // service's replies across a whole prefix; policing bounds it.
+                    for (k, rule) in step.rules.iter().enumerate() {
+                        if rule.match_criteria.src_ports.is_none() {
+                            errors.push(format!(
+                                "{ctx} step[{j}] rule[{k}]: prefix rules need src_ports; fragment and packet_length alone are not supported at prefix scope"
+                            ));
+                        }
+                        if rule.action != PlaybookAction::Police {
+                            errors.push(format!(
+                                "{ctx} step[{j}] rule[{k}]: prefix source-port rules must police; discard needs a destination port"
+                            ));
+                        }
+                    }
+                } else if !step.rules.is_empty() {
                     errors.push(format!(
                         "{ctx} step[{j}]: prefix playbooks do not support rules steps"
                     ));
@@ -753,6 +777,91 @@ mod tests {
         std::fs::write(&path, serde_saphyr::to_string(&invalid).unwrap()).unwrap();
         let error = Playbooks::load(&path).unwrap_err().to_string();
         assert!(error.contains("prefix playbooks support"), "{error}");
+    }
+
+    const PREFIX_AMPLIFICATION: &str = "playbooks:
+  - name: carpet_reflection
+    match:
+      vector: udp_amplification
+      scope: prefix
+    steps:
+      - ttl_seconds: 300
+        rules:
+          - match:
+              src_ports: from_event
+            action: police
+            rate_bps: 20000000
+          - match:
+              src_ports: [11211]
+            action: police
+            rate_bps: 5000000
+";
+
+    /// ADR 033 source-port amendment: a prefix amplification playbook of
+    /// source-port police rules loads. The current-refusal control is this
+    /// test failing with "prefix playbooks do not support rules steps" when
+    /// the acceptance is removed.
+    #[test]
+    fn prefix_amplification_source_port_police_rules_load() {
+        let playbooks = Playbooks::from_yaml(PREFIX_AMPLIFICATION).unwrap();
+        assert!(
+            playbooks.validate().is_empty(),
+            "{:?}",
+            playbooks.validate()
+        );
+    }
+
+    /// Every other prefix amplification shape is refused at load and named.
+    #[test]
+    fn prefix_amplification_refuses_discard_and_portless_rules() {
+        for (from, to, expected) in [
+            (
+                "            action: police\n            rate_bps: 20000000\n",
+                "            action: discard\n",
+                "rule[0]: prefix source-port rules must police",
+            ),
+            (
+                "              src_ports: from_event\n",
+                "              fragment: non_first\n",
+                "rule[0]: prefix rules need src_ports",
+            ),
+            (
+                "      - ttl_seconds: 300\n",
+                "      - action: blackhole\n        ttl_seconds: 300\n      - ttl_seconds: 300\n",
+                "exactly one step",
+            ),
+        ] {
+            let yaml = PREFIX_AMPLIFICATION.replacen(from, to, 1);
+            assert_ne!(yaml, PREFIX_AMPLIFICATION, "{expected}");
+            let error = Playbooks::from_yaml(&yaml).unwrap_err().to_string();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+        // An action step has no source ports to match.
+        let mut playbooks = Playbooks::from_yaml(PREFIX_AMPLIFICATION).unwrap();
+        let step = &mut playbooks.playbooks[0].steps[0];
+        step.rules.clear();
+        step.action = Some(PlaybookAction::Police);
+        step.rate_bps = Some(5_000_000);
+        let errors = playbooks.validate();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("need a rules step")),
+            "{errors:?}"
+        );
+        // A static list above max_ports is refused, never truncated.
+        let playbooks = Playbooks::from_yaml(
+            &PREFIX_AMPLIFICATION.replace("[11211]", "[17, 19, 53, 123, 161, 389]"),
+        )
+        .unwrap();
+        let guardrails: GuardrailsConfig = crate::config::parse_yaml("max_ports: 5\n").unwrap();
+        let errors = playbooks.check_match_settings(&guardrails, FlowSpecMatchSupport::ALL);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("src_ports has 6 ports")),
+            "{errors:?}"
+        );
     }
 
     #[test]
