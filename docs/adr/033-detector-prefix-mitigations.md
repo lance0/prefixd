@@ -312,6 +312,12 @@ IsF rule carries no port, so at prefix scope it does not meet the protocol
 plus port requirement. `blackhole`, `action` steps and more than one step stay
 refused for this vector at prefix scope.
 
+This is a known limitation. RFC 8955 §4.2.2.4 says a port component never
+matches a non-first fragment, so a source-port prefix rule matches only the
+first fragment of a fragmented reply; the fragment tail of large responses
+(memcached, CLDAP) passes unmatched. A prefix fragment rule needs a later
+amendment with its own collateral analysis and router evidence.
+
 A `from_event` rule yields one mitigation per chunk of at most
 `guardrails.max_ports` sorted library ports, exactly as at host scope. That is
 one router rule per chunk rather than one per port, so TCAM use and quota
@@ -322,16 +328,17 @@ protocol and five source ports, plus an 8-byte route distinguisher for VPN,
 stay well under 100 bytes. A static list above `max_ports` is refused at load,
 never truncated.
 
-Both `police` and `discard` are allowed. The §2 rule that prefix discard needs
-a destination port exists so a detector cannot discard an entire protocol to
-a prefix. A source port from the operator's library is the same kind of bound:
-it names one service role, and `check_detector_discard_scope` already treats
-source ports as narrowing. The collateral is wider than at host scope: every
-address in the prefix loses replies from that service port while the rule
-lives, and an attacker can spoof source-port 53 traffic to induce that loss
-for the whole prefix. The shipped prefix example therefore polices, and the
-configuration reference states the DNS collateral at prefix scope. A
-playbook that discards is the operator's explicit choice.
+Every source-port prefix rule polices; `discard` is refused at load with an
+error naming the rule. §2 still requires a destination port for any prefix
+discard, and a source-port rule has none. A source port is spoofable: an
+attacker can send traffic from source port 53 toward the prefix and, through a
+detector-triggered discard, make every address in the prefix lose its DNS
+replies while the rule lives. Policing bounds that induced loss to the
+configured rate instead of total loss. Even policed, the rule rate-limits
+legitimate replies from that service port to the whole prefix, so `rate_bps`
+must cover the prefix's normal aggregate traffic from those ports; the
+configuration reference states the DNS collateral. Allowing discard needs a
+later amendment and router evidence.
 
 **2. Port selection and the no-port case.** An amplification prefix event
 selects its ports exactly as a host event does: event `top_src_ports`
@@ -352,17 +359,20 @@ modes alike: source allowlist, destination prefix bounds, whole-prefix
 ownership, safelist overlap, TTL, rate, creation rate, duplicates and immutable
 withdrawal. Source ports do not change destination coverage, so ownership and
 safelist checks are the same as for a protocol-only prefix rule. §3 step 6
-becomes: require a protocol; a prefix rule must carry destination ports or
-source ports, except `udp_flood` police, which may be protocol-only.
-`check_prefix_l4` accepts a nonempty source-port list where it accepts
-destination ports today. Source ports keep their own `max_ports` check
+becomes: require a protocol; `discard` requires at least one destination
+port; UDP `police` may match protocol only or protocol plus source ports, and
+never a fragment component; TCP `police` requires a destination port.
+`check_prefix_l4` enforces this at policy evaluation and when a re-sent event
+would extend a saved rule. Source ports keep their own `max_ports` check
 (`TooManySourcePorts`), separate from the destination-port check and the
 service allowed-port intersection, which applies to destination ports only.
 Each rule consumes one slot in every quota, including
 `max_active_prefix_per_customer`. A report spanning more than one chunk can
 exhaust the prefix budget; ranked admission places the dominant chunk first,
 and later refusals are reported per rule with `reject_rule` audits and the
-existing quota metric. Dry run persists the same rows with `origin_mode =
+existing quota metric. The pre-persistence quota check for a prefix event
+runs only when the event extends no saved rule, so a full budget refuses a new
+chunk without blocking the extension of another. Dry run persists the same rows with `origin_mode =
 dry-run` and sends no RPC.
 
 **4. Identity and lifecycle.** A rule with source ports already uses the
@@ -413,24 +423,27 @@ delete on rustbgpd (global and VPN) and GoBGP (global).
 Each test names its negative control.
 
 - **Playbook validation.** A `udp_amplification` prefix playbook with
-  `from_event` and static source-port rules loads. Control: the same playbook
-  is refused on the current tree ("prefix playbooks do not support rules
-  steps"), and the test fails with the new acceptance removed. Refused shapes:
-  a rule without source ports, a fragment-only rule, an `action` step,
-  blackhole, a second step, and a static list above `max_ports`.
+  `from_event` and static source-port police rules loads. Control: the same
+  playbook is refused on the current tree ("prefix playbooks do not support
+  rules steps"), and the test fails with the new acceptance removed. Refused
+  shapes: a discard rule, a rule without source ports, a fragment-only rule,
+  an `action` step, blackhole, a second step, and a static list above
+  `max_ports`.
 - **Policy.** A prefix event with library ports yields canonical prefix + 17 +
   source-port chunks under vector `udp_amplification`, dominant chunk first.
   Controls: ports outside the library alone fall back to the `udp_flood`
   prefix playbook with the fallback reason; with no `udp_flood` prefix
   playbook the event is `accepted_no_playbook`; no path produces a portless
   discard.
-- **Guardrails.** `check_prefix_l4` accepts source-port discard and police and
-  still refuses portless discard and portless TCP police. Prefix bounds,
+- **Guardrails.** `check_prefix_l4` accepts source-port police and refuses
+  source-port discard, a UDP fragment match, portless discard and portless TCP
+  police. Prefix bounds,
   partial ownership, a safelisted host inside the prefix, and a source not in
   `detector_prefix_sources` each refuse before persistence.
 - **Quotas.** Two chunks consume two prefix-budget slots; with one slot left,
   the dominant chunk is admitted and the other is refused with
-  `prefix_customer`. Manual CIDRs still do not consume the budget.
+  `prefix_customer`; with the budget full, a re-sent event still extends its
+  saved chunk while the new chunk is refused. Manual CIDRs still do not consume the budget.
 - **Dry-run parity.** The same events produce the same admit and refuse
   outcomes in both modes, with no speaker call in dry run.
 - **Identity and lifecycle.** A source-port prefix rule and a protocol-only
