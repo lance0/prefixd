@@ -59,6 +59,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard's proxy error log now has only `Proxy request failed:` and an error
   code. Update any log rule that matches `Proxy error:`.
 
+- `POST /v1/signals/fastnetmon` now reads a payload with `alert_scope: "hostgroup"`
+  as a total-hostgroup alert and refuses any scope other than `host` or
+  `hostgroup` with `400`. Before, such a payload with an `ip` became a host event
+  under `fastnetmon-hostgroup`. Send host alerts with `alert_scope: "host"` or
+  without it.
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -98,6 +104,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can match it to an issuer, subject and name in the dashboard or with
   `GET /v1/sso-accounts`, and can end an account's sessions with
   `DELETE /v1/sso-accounts/{id}`. No API token can use either route.
+
+- **FastNetMon Advanced total-hostgroup alerts on `/v1/signals/fastnetmon`.** A
+  ban with `alert_scope: "hostgroup"` and exactly one `hostgroup_networks` entry
+  becomes a detector prefix event for that network, keyed by `attack_uuid`, with
+  its vector from the counters and no ports. It needs a credential bound to
+  `fastnetmon-hostgroup` and passes every prefix guardrail, so only a portless
+  `udp_flood` prefix police playbook installs a rule. The unban needs only
+  `attack_uuid` and withdraws what that ban created. A ban with no network,
+  several networks, a single address or malformed counters is refused with
+  `400`, and an unban for an unknown `attack_uuid` with `404`. Per-network
+  hostgroups and FastNetMon Community stay host-only. See
+  [carpet bombing and prefix events](docs/how-to/detectors/fastnetmon.md#carpet-bombing-and-prefix-events).
 
 ### Changed
 
