@@ -183,6 +183,10 @@ ownership or safelist checks. It does not recheck prefix-length bounds:
 tightening them refuses new admissions and extensions, while an active rule
 runs until it expires or is withdrawn.
 
+> **Note (2026-12-10):** Here and in §1, an unknown event ID now answers 202
+> `no_active_mitigation`; the [ADR 034 unban-by-victim amendment](034-source-bound-api-tokens.md#amendment-unban-by-victim)
+> removed `not_found`.
+
 ### 4. Aggregation remains the detector's responsibility
 
 The detector must send the most-specific covering prefix it has evidence for,
@@ -198,6 +202,12 @@ so it can only reach a portless `udp_flood` police playbook. A native
 FastNetMon hostgroup adapter is separate follow-up work; this decision and its
 first implementation accept the controller event shape but do not complete the
 FastNetMon integration.
+
+> **Note (2026-12-10):** `POST /v1/signals/fastnetmon` now maps FastNetMon
+> Advanced total-hostgroup alerts with exactly one network to these prefix
+> events, keyed by `attack_uuid`; multi-network and per-network hostgroups are
+> still not mapped. See the
+> [FastNetMon guide](../how-to/detectors/fastnetmon.md#carpet-bombing-and-prefix-events).
 
 A detector that only reports individual hosts may still send host events under
 the existing host path. Operators must configure detector-side hostgroup or

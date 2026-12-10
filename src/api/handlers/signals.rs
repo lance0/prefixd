@@ -665,13 +665,27 @@ async fn process_alertmanager_alert(
 /// overridable in correlation config).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct FastNetMonPayload {
-    /// Action type: "ban", "unban", "partial_block", or "alert"
+    /// Action type: "ban", "unban", "partial_block", or "alert"; a total-hostgroup
+    /// alert sends only "ban" or "unban"
     pub action: String,
-    /// Victim IP address under attack
-    pub ip: String,
-    /// Scope of the alert: "host" or "total"
+    /// Victim IP address under attack; required for host alerts, absent from
+    /// total-hostgroup alerts
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// Scope of the alert: "host" (or absent) or "hostgroup" (FastNetMon
+    /// Advanced total hostgroup)
     #[serde(default)]
     pub alert_scope: Option<String>,
+    /// Total-hostgroup name
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostgroup_name: Option<String>,
+    /// Parent hostgroup of a total hostgroup
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_hostgroup_name: Option<String>,
+    /// The total hostgroup's networks. A ban needs exactly one, which becomes
+    /// the prefix event's destination; an unban does not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostgroup_networks: Option<Vec<String>>,
     /// Attack details with traffic metrics and classification
     #[serde(default)]
     pub attack_details: Option<FastNetMonAttackDetails>,
@@ -761,8 +775,9 @@ fn classify_fastnetmon_vector(details: &FastNetMonAttackDetails) -> AttackVector
     let icmp_pps = details.incoming_icmp_pps.unwrap_or(0);
 
     // Check for SYN flood: SYN PPS is dominant fraction of TCP
+    // More than 60% exactly: cross-multiplied, so 60.1% is not truncated to 60%.
     if syn_pps > 0
-        && (tcp_pps == 0 || i128::from(syn_pps) * 100 / i128::from(tcp_pps.max(1)) > 60)
+        && (tcp_pps == 0 || i128::from(syn_pps) * 100 > i128::from(tcp_pps.max(1)) * 60)
         && syn_pps > udp_pps
     {
         return AttackVector::SynFlood;
@@ -854,10 +869,11 @@ fn classify_fastnetmon(
     tag = "signals",
     request_body = FastNetMonPayload,
     responses(
-        (status = 202, description = "Event accepted", body = EventResponse),
-        (status = 400, description = "Malformed payload"),
+        (status = 202, description = "Event accepted. A total-hostgroup unban whose `attack_uuid` matches no ban from this source answers `no_active_mitigation` with the nil `event_id`; it is not persisted", body = EventResponse),
+        (status = 400, description = "Malformed payload, an unsupported `alert_scope`, or a total-hostgroup ban without exactly one network or with malformed counters"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
+        (status = 422, description = "Guardrail refusal, including every detector prefix admission check"),
         (status = 503, description = "An unban's delete failed or is ambiguous; the intent is pending and a resend is safe"),
     )
 )]
@@ -877,12 +893,16 @@ async fn ingest_fastnetmon_inner(
     require_ingest(&principal).map_err(AppError)?;
 
     // Parse body as JSON — return 400 for malformed payloads
-    let payload: FastNetMonPayload = serde_json::from_slice(&body).map_err(|e| {
+    // Keep the payload as sent for `raw_details`: the typed parse drops every
+    // field the adapter does not model. The body is the detector's JSON only,
+    // under the request body cap; headers, and so credentials, are not in it.
+    let malformed = |e: serde_json::Error| {
         AppError(PrefixdError::InvalidRequest(format!(
-            "malformed FastNetMon payload: {}",
-            e
+            "malformed FastNetMon payload: {e}"
         )))
-    })?;
+    };
+    let raw: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
+    let payload: FastNetMonPayload = FastNetMonPayload::deserialize(&raw).map_err(malformed)?;
     // A host alert is `fastnetmon`; any other scope is a hostgroup alert,
     // which has its own source so prefix authority stays separate (ADR 034 §12).
     let claimed = match payload.alert_scope.as_deref() {
@@ -890,19 +910,29 @@ async fn ingest_fastnetmon_inner(
         Some(_) => "fastnetmon-hostgroup",
     };
     let grant = authorize_ingest(&principal, claimed).map_err(AppError)?;
+    match payload.alert_scope.as_deref() {
+        None | Some("host") => {}
+        Some("hostgroup") => {
+            return ingest_fastnetmon_hostgroup(state, &grant, payload, raw).await;
+        }
+        Some(other) => {
+            return Err(AppError(PrefixdError::InvalidRequest(format!(
+                "unsupported alert_scope {other:?}; prefixd maps host alerts and FastNetMon Advanced total-hostgroup alerts (\"hostgroup\")"
+            ))));
+        }
+    }
 
     // Validate required fields
-    if payload.ip.is_empty() {
+    let Some(ip) = payload.ip.clone().filter(|ip| !ip.is_empty()) else {
         return Err(AppError(PrefixdError::InvalidRequest(
             "missing required field: ip".into(),
         )));
-    }
+    };
 
     // Validate IP address
-    if payload.ip.parse::<IpAddr>().is_err() {
+    if ip.parse::<IpAddr>().is_err() {
         return Err(AppError(PrefixdError::InvalidRequest(format!(
-            "invalid IP address: '{}'",
-            payload.ip
+            "invalid IP address: '{ip}'"
         ))));
     }
 
@@ -954,14 +984,11 @@ async fn ingest_fastnetmon_inner(
         _ => "ban".to_string(), // ban, partial_block, alert all map to ban action in the pipeline
     };
 
-    // Store raw payload as raw_details for forensics
-    let raw_details = serde_json::to_value(&payload).ok();
-
     let input = AttackEventInput {
         event_id: external_event_id,
         timestamp,
         source: grant.source().to_string(),
-        victim_ip: payload.ip,
+        victim_ip: ip,
         vector,
         bps,
         pps,
@@ -969,13 +996,166 @@ async fn ingest_fastnetmon_inner(
         top_src_ports,
         confidence: Some(confidence),
         action,
-        raw_details,
+        raw_details: Some(raw),
     };
 
     // Delegate to the existing event ingestion pipeline
     match input.action.as_str() {
         "unban" => handle_unban(state.clone(), &grant, input).await,
         _ => handle_ban(state.clone(), &grant, input).await,
+    }
+}
+
+/// Vector of a total-hostgroup ban. Its payload carries counters only, no
+/// packet samples or ports, so it is never `udp_amplification`. The four
+/// incoming pps counters the host rule reads must be present and nonnegative,
+/// and SYN must not exceed TCP, since SYN packets are TCP packets; anything
+/// else is refused instead of being read as zero. The host rule then applies.
+fn classify_fastnetmon_hostgroup(
+    details: Option<&FastNetMonAttackDetails>,
+) -> Result<AttackVector, PrefixdError> {
+    let malformed = |reason: String| {
+        PrefixdError::InvalidRequest(format!("malformed hostgroup attack_details: {reason}"))
+    };
+    let details = details.ok_or_else(|| malformed("attack_details is required".into()))?;
+    let mut counters = [0i64; 4];
+    for (value, (name, counter)) in counters.iter_mut().zip([
+        ("incoming_udp_pps", details.incoming_udp_pps),
+        ("incoming_tcp_pps", details.incoming_tcp_pps),
+        ("incoming_syn_tcp_pps", details.incoming_syn_tcp_pps),
+        ("incoming_icmp_pps", details.incoming_icmp_pps),
+    ]) {
+        *value = match counter {
+            Some(count) if count >= 0 => count,
+            Some(count) => return Err(malformed(format!("{name} is negative ({count})"))),
+            None => return Err(malformed(format!("{name} is required"))),
+        };
+    }
+    let [_, tcp, syn, _] = counters;
+    if syn > tcp {
+        return Err(malformed(format!(
+            "incoming_syn_tcp_pps ({syn}) exceeds incoming_tcp_pps ({tcp})"
+        )));
+    }
+    Ok(classify_fastnetmon_vector(details))
+}
+
+/// The one network of a total-hostgroup ban. This slice maps one network to
+/// one prefix event; it never picks one of several, and never turns a single
+/// address into a host event.
+fn fastnetmon_hostgroup_network(networks: Option<&[String]>) -> Result<String, PrefixdError> {
+    let invalid = PrefixdError::InvalidRequest;
+    let network = match networks.unwrap_or_default() {
+        [] => {
+            return Err(invalid(
+                "a total-hostgroup ban needs exactly one hostgroup_networks entry; none was sent"
+                    .into(),
+            ));
+        }
+        [network] => network,
+        networks => {
+            return Err(invalid(format!(
+                "a total-hostgroup ban needs exactly one hostgroup_networks entry; {} were sent. \
+                 Use one network per hostgroup, or a shim that posts one prefix event per network",
+                networks.len()
+            )));
+        }
+    };
+    match network.parse::<ipnet::IpNet>() {
+        Ok(prefix) if prefix.prefix_len() < prefix.max_prefix_len() => Ok(network.clone()),
+        Ok(_) => Err(invalid(format!(
+            "hostgroup network {network:?} is a single address; a total hostgroup maps only to a prefix event"
+        ))),
+        Err(_) => Err(invalid(format!(
+            "hostgroup network {network:?} is not a CIDR prefix"
+        ))),
+    }
+}
+
+/// A FastNetMon Advanced total-hostgroup alert (ADR 033 §4). A ban becomes a
+/// detector prefix event for its one network, identified by `attack_uuid`,
+/// and passes the ordinary prefix admission. An unban carries no network: it
+/// resolves the prefix from this source's ban with the same `attack_uuid` and
+/// withdraws what that ban last drove, through the shared unban lifecycle.
+async fn ingest_fastnetmon_hostgroup(
+    state: Arc<AppState>,
+    grant: &SourceGrant,
+    payload: FastNetMonPayload,
+    raw: serde_json::Value,
+) -> Result<(StatusCode, Json<EventResponse>), AppError> {
+    let invalid = |reason: &str| AppError(PrefixdError::InvalidRequest(reason.into()));
+    let details = payload.attack_details.as_ref();
+    let attack_uuid = details
+        .and_then(|details| details.attack_uuid.as_deref())
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| invalid("a total-hostgroup alert needs attack_details.attack_uuid"))?
+        .to_string();
+    let confidence = state
+        .correlation_config
+        .read()
+        .await
+        .source_action_confidence(grant.source(), &payload.action);
+    let (bps, pps) = details
+        .map(|d| (d.total_incoming_traffic_bits, d.total_incoming_pps))
+        .unwrap_or((None, None));
+    let mut input = AttackEventInput {
+        event_id: Some(attack_uuid),
+        timestamp: Utc::now(),
+        source: grant.source().to_string(),
+        victim_ip: String::new(),
+        vector: AttackVector::Unknown,
+        bps,
+        pps,
+        top_dst_ports: None,
+        top_src_ports: None,
+        confidence: Some(confidence),
+        action: payload.action.clone(),
+        raw_details: Some(raw),
+    };
+    match payload.action.as_str() {
+        "ban" => {
+            input.victim_ip = fastnetmon_hostgroup_network(payload.hostgroup_networks.as_deref())
+                .map_err(AppError)?;
+            input.vector = classify_fastnetmon_hostgroup(details).map_err(AppError)?;
+            handle_ban(state, grant, input).await
+        }
+        "unban" => {
+            let external_id = input.event_id.clone().unwrap_or_default();
+            // Look the ban up in its own lifecycle turn. A ban in admission
+            // holds the lock until its event is stored, so this waits for it
+            // instead of missing it. The shared unban path takes the lock
+            // again; a ban seen here is already committed.
+            let ban = {
+                let _lifecycle = state.mitigation_lock.lock().await;
+                state
+                    .repo
+                    .find_ban_event_by_external_id(grant.source(), &external_id)
+                    .await
+            }
+            .map_err(|error| {
+                tracing::warn!(%error, source = %grant.source(), "hostgroup unban ban lookup failed");
+                AppError(PrefixdError::UnbanStorageUnavailable)
+            })?;
+            let Some(ban) = ban else {
+                // No ban from this source, so no destination to record an
+                // unban against: answer as any unban with nothing to withdraw,
+                // without persisting it. The nil event ID marks that.
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(EventResponse::new(
+                        Uuid::nil(),
+                        Some(external_id),
+                        "no_active_mitigation",
+                        None,
+                    )),
+                ));
+            };
+            input.victim_ip = ban.victim_ip;
+            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode).await
+        }
+        _ => Err(invalid(
+            "a total-hostgroup alert's action must be \"ban\" or \"unban\"",
+        )),
     }
 }
 
@@ -1786,7 +1966,8 @@ async fn recompute_group_aggregates(state: &Arc<AppState>, group_id: Uuid) -> Re
 mod tests {
     use super::{
         FastNetMonAttackDetails, FastNetMonPayload, classify_fastnetmon,
-        classify_fastnetmon_vector, parse_port_list,
+        classify_fastnetmon_hostgroup, classify_fastnetmon_vector, fastnetmon_hostgroup_network,
+        parse_port_list,
     };
     use crate::config::AmplificationConfig;
     use crate::domain::AttackVector;
@@ -1916,6 +2097,92 @@ mod tests {
             p.as_object_mut().unwrap().remove("attack_details");
         });
         assert_eq!(classify(&payload), (AttackVector::Unknown, None));
+    }
+
+    /// FastNetMon's published total-hostgroup examples (see
+    /// tests/integration_fastnetmon_hostgroup.rs for the source).
+    #[test]
+    fn published_total_hostgroup_payloads_map_or_refuse() {
+        let ban: FastNetMonPayload = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/fastnetmon/total-hostgroup-ban.json"
+        ))
+        .unwrap();
+        assert!(ban.ip.is_none());
+        // UDP 5948 pps leads TCP 5075, whose SYN share is 30%.
+        assert_eq!(
+            classify_fastnetmon_hostgroup(ban.attack_details.as_ref()).unwrap(),
+            AttackVector::UdpFlood
+        );
+        // The example lists two networks: refused, never one picked.
+        let error = fastnetmon_hostgroup_network(ban.hostgroup_networks.as_deref()).unwrap_err();
+        assert!(error.to_string().contains("2 were sent"), "{error}");
+        let one = ["203.0.113.0/24".to_string()];
+        assert_eq!(
+            fastnetmon_hostgroup_network(Some(&one)).unwrap(),
+            "203.0.113.0/24"
+        );
+        let v6 = ["2001:db8:1::/48".to_string()];
+        assert_eq!(
+            fastnetmon_hostgroup_network(Some(&v6)).unwrap(),
+            "2001:db8:1::/48"
+        );
+
+        let unban: FastNetMonPayload = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/fastnetmon/total-hostgroup-unban.json"
+        ))
+        .unwrap();
+        assert!(unban.ip.is_none() && unban.hostgroup_networks.is_none());
+        assert_eq!(
+            unban.attack_details.unwrap().attack_uuid.as_deref(),
+            Some("de36a7bb-f0f5-431f-8980-cb55a3b5a437")
+        );
+    }
+
+    #[test]
+    fn hostgroup_counters_classify_only_when_complete_and_consistent() {
+        let details = |udp: i64, tcp: i64, syn: i64, icmp: i64| FastNetMonAttackDetails {
+            incoming_udp_pps: Some(udp),
+            incoming_tcp_pps: Some(tcp),
+            incoming_syn_tcp_pps: Some(syn),
+            incoming_icmp_pps: Some(icmp),
+            ..serde_json::from_value(json!({})).unwrap()
+        };
+        for (counters, expected) in [
+            ((10, 1000, 700, 0), AttackVector::SynFlood),
+            ((0, 1000, 600, 0), AttackVector::AckFlood),
+            ((0, 1000, 601, 0), AttackVector::SynFlood),
+            ((10, 1000, 100, 0), AttackVector::AckFlood),
+            ((10, 0, 0, 1000), AttackVector::IcmpFlood),
+            ((1000, 1000, 0, 1000), AttackVector::UdpFlood),
+            ((0, 0, 0, 0), AttackVector::Unknown),
+        ] {
+            let (udp, tcp, syn, icmp) = counters;
+            assert_eq!(
+                classify_fastnetmon_hostgroup(Some(&details(udp, tcp, syn, icmp))).unwrap(),
+                expected,
+                "{counters:?}"
+            );
+        }
+        for (counters, message) in [
+            ((-1, 0, 0, 0), "incoming_udp_pps is negative"),
+            ((0, -1, -2, 0), "incoming_tcp_pps is negative"),
+            ((0, 0, 0, i64::MIN), "incoming_icmp_pps is negative"),
+            ((0, 10, 11, 0), "exceeds incoming_tcp_pps"),
+        ] {
+            let (udp, tcp, syn, icmp) = counters;
+            let error =
+                classify_fastnetmon_hostgroup(Some(&details(udp, tcp, syn, icmp))).unwrap_err();
+            assert!(error.to_string().contains(message), "{counters:?}: {error}");
+        }
+        let mut missing = details(1, 1, 1, 1);
+        missing.incoming_syn_tcp_pps = None;
+        let error = classify_fastnetmon_hostgroup(Some(&missing)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("incoming_syn_tcp_pps is required")
+        );
+        assert!(classify_fastnetmon_hostgroup(None).is_err());
     }
 
     #[test]
@@ -2060,7 +2327,16 @@ mod tests {
             ("below threshold", 100, 59, 0, 0, AckFlood),
             ("exact threshold", 100, 60, 0, 0, AckFlood),
             ("above threshold", 100, 61, 0, 0, SynFlood),
-            ("fractional percent truncates", 1000, 609, 0, 0, AckFlood),
+            ("exactly 60 percent", 1000, 600, 0, 0, AckFlood),
+            ("just above 60 percent", 1000, 601, 0, 0, SynFlood),
+            (
+                "fractional percent is not truncated",
+                1000,
+                609,
+                0,
+                0,
+                SynFlood,
+            ),
             (
                 "integer percent exceeds threshold",
                 1000,

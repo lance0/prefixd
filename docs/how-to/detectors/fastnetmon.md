@@ -3,38 +3,144 @@
 This guide covers integrating FastNetMon with prefixd for automated FlowSpec or
 guarded host-blackhole mitigation. The bundled notify script follows the
 Community Edition notify interface. FastNetMon Advanced can also post its JSON
-callback to the [native JSON endpoint](#native-json-endpoint); its hostgroup
-alerts are not mapped yet (see below).
+callback to the [native JSON endpoint](#native-json-endpoint), which also
+maps Advanced total-hostgroup alerts to prefix events (see below).
 
 ## Carpet bombing and prefix events
 
-FastNetMon **Advanced** can detect aggregate traffic for a total hostgroup and
-emit `alert_scope: "hostgroup"` with `hostgroup_networks`; per-network hostgroups
-use a separate, undocumented notify shape. The current native adapter and the
-Community notify script are host-only: they require a single `ip` and do not
-map a hostgroup payload. Do not point a hostgroup action at this adapter yet.
+FastNetMon **Advanced** can detect aggregate traffic for a total hostgroup. Its
+total-hostgroup ban carries `alert_scope: "hostgroup"`, `hostgroup_name`,
+`hostgroup_networks` and per-protocol counters in `attack_details`, with no
+`ip`, packet samples or ports
+([published format](https://github.com/FastNetMon/fastnetmon-json-schema)).
+The [native JSON endpoint](#native-json-endpoint) maps that ban to one detector
+prefix event ([ADR 033](../../adr/033-detector-prefix-mitigations.md)).
+Detection and aggregation stay in FastNetMon; prefixd applies its ordinary
+prefix admission checks.
 
-prefixd's `/v1/events` endpoint can accept a canonical CIDR when
-`guardrails.allow_detector_prefix` is true and the event's `source` is in
-`detector_prefix_sources`. The source is the one the caller's ingest token is
-bound to, so the allowlist is authorization: list `fastnetmon-hostgroup`, and
-give the shim its own token bound to that source. A host token bound to
-`fastnetmon` then cannot send prefix events, and revoking prefix authority
-never touches host mitigation
-([ADR 034](../../adr/034-source-bound-api-tokens.md)). A hostgroup with one
-network can be mapped to that event by an external shim. The published total-hostgroup
-payload carries no port list, so a prefix discard playbook is not usable and
-only a portless `udp_flood` prefix police playbook applies. TCP prefix police
-needs a destination port.
+The mapping is deliberately narrow:
 
-prefixd does not yet complete the FastNetMon integration for prefixes: the
-native hostgroup adapter is separate follow-up work, and no router platform is
-qualified for prefix rules.
-Multiple networks in one hostgroup need separate events with distinct event
-IDs. See [ADR 033](../../adr/033-detector-prefix-mitigations.md).
+- **Advanced total hostgroups only.** prefixd does not map per-network
+  hostgroups until FastNetMon publishes their JSON format, and it refuses any
+  `alert_scope` other than `host` or `hostgroup` with `400`. FastNetMon
+  Community has no hostgroup alerts: its notify script stays host-only, and
+  prefixd does not detect carpet bombing from Community host alerts.
+- **One network per hostgroup.** A ban must list exactly one
+  `hostgroup_networks` entry, written as a prefix. A ban with no network,
+  several networks or a single address is refused with `400`; prefixd never
+  picks one network out of several. For a hostgroup with several networks,
+  configure one total hostgroup per network, or run a
+  [shim](#prefix-events-from-a-shim) that posts one prefix event per network.
+- **No ports and no amplification upgrade.** The payload has counters but no
+  packet samples, so the vector never becomes `udp_amplification` and the rule
+  has no source or destination port. Only a portless `udp_flood` prefix police
+  playbook can install a rule. A prefix discard playbook, which needs a
+  destination port, and TCP prefix police, which needs one too, install nothing
+  and answer `accepted_no_playbook`; prefixd never widens them to a bare
+  destination rule.
+- **One writer per speaker.** prefixd owns the resulting FlowSpec rule. Do not
+  also let FastNetMon announce BGP for the same speaker target; see
+  [keep one writer per speaker target](#keep-one-writer-per-speaker-target).
 
-A shim posts one event per attacked network, reading its token from a file
-and handing the header to curl on stdin so it never appears in `ps`:
+| FastNetMon total-hostgroup field | prefixd event |
+| --- | --- |
+| `hostgroup_networks`, exactly one entry | `victim_ip`, a CIDR |
+| `attack_details.attack_uuid`, required | `event_id`, reported as `external_event_id` |
+| `attack_details` pps counters | `vector`, by the rule below |
+| `attack_details.total_incoming_pps` and `total_incoming_traffic_bits` | `pps` and `bps` |
+| `action`: `ban` or `unban` | the event action; confidence from the source's `confidence_mapping` |
+| the payload as sent, unmodeled fields included | `raw_details` |
+| the credential's bound source | `source`: `fastnetmon-hostgroup` |
+
+**Vector rule.** A ban must carry `incoming_udp_pps`, `incoming_tcp_pps`,
+`incoming_syn_tcp_pps` and `incoming_icmp_pps` as nonnegative integers, with
+SYN no greater than TCP, since SYN packets are TCP packets. Anything else is
+refused with `400` rather than read as zero. If FastNetMon ever reports SYN
+above TCP, for example because it averages the two counters separately, that
+ban is refused rather than classified; check the controller log for
+`exceeds incoming_tcp_pps`. The host rule then applies:
+`syn_flood` when SYN is more than 60% of TCP and above UDP; otherwise the
+protocol with the most packets per second, ties going to UDP, then ICMP, then
+TCP (`ack_flood`); all zero is `unknown`. FastNetMon's published example
+(UDP 5,948, TCP 5,075 of which SYN 1,525, ICMP 1) is `udp_flood`.
+
+**Unban.** A total-hostgroup unban carries `attack_uuid` but no network.
+prefixd finds this source's ban with the same `attack_uuid` and withdraws the
+rules that ban created or last extended, through the shared withdrawal
+lifecycle: each withdrawal keeps its original rule, actor, reason and
+operation ID across retries. A failed or ambiguous delete answers `503` and
+stays pending; resend the unban. A later ban for the same network under a new
+`attack_uuid` extends the rule, and then only that later attack's unban
+withdraws it. An unban whose `attack_uuid` matches no ban from this source,
+including a host ban, answers `202` with `no_active_mitigation`, like any unban
+with nothing to withdraw. Having no destination, it is not stored, and its
+`event_id` is the nil UUID. An unban that arrives while its ban is still in
+admission waits for that ban and then withdraws what it installed.
+
+### Set up total-hostgroup ingestion
+
+Enable prefix events for the hostgroup source only, and set the widest prefix
+you accept:
+
+```yaml
+guardrails:
+  allow_detector_prefix: true
+  detector_prefix_sources: [fastnetmon-hostgroup]
+  dst_prefix_minlen: 24
+```
+
+Add a portless UDP prefix police playbook:
+
+```yaml
+playbooks:
+  - name: hostgroup_udp
+    match:
+      vector: udp_flood
+      scope: prefix
+    steps:
+      - action: police
+        rate_bps: 500000000
+        ttl_seconds: 600
+```
+
+Mint a token bound to `fastnetmon-hostgroup`, separate from the host token, so
+revoking prefix authority never touches host mitigation
+([ADR 034](../../adr/034-source-bound-api-tokens.md)). A host token bound to
+`fastnetmon` gets `403` for a hostgroup alert:
+
+```bash
+(umask 077; prefixdctl tokens create --name fnm-hostgroup-pop1 --scope ingest --source fastnetmon-hostgroup --pop iad1 > fnm-hostgroup-pop1.token)
+```
+
+FastNetMon Advanced runs `notify_script_hostgroup_path` with the alert JSON on
+stdin. Its web callback cannot carry a credential, so use a script that adds
+the token and posts the JSON unchanged. This sketch has not been qualified
+against a running FastNetMon Advanced. In particular, FastNetMon's two
+published total-hostgroup examples carry different `attack_uuid` values, and
+its documentation does not say whether an unban repeats its ban's
+`attack_uuid`. prefixd assumes it does. If it does not, every hostgroup unban
+answers `no_active_mitigation` and nothing is withdrawn early: each rule runs
+until its TTL expires and the controller withdraws it.
+
+```bash
+#!/bin/sh
+# notify_script_hostgroup_path: FastNetMon Advanced writes the alert JSON to stdin.
+payload=$(cat)
+printf 'header = "Authorization: Bearer %s"\n' "$(cat /etc/prefixd/hostgroup.token)" |
+  curl -sS --max-time 10 -K - -X POST "https://prefixd.example.com/v1/signals/fastnetmon" \
+    -H "Content-Type: application/json" --data-binary "$payload"
+```
+
+Treat `400`, `403` and `422` as final, and never resend a refused prefix as a
+host event. Resend on `503`.
+
+### Prefix events from a shim
+
+A shim can instead post to `/v1/events`, for example one event per network of
+a multi-network hostgroup, each with a distinct event ID. The same
+`fastnetmon-hostgroup` token, allowlist and playbook apply. The shim reads its
+token from a file and hands the header to curl on stdin so it never appears in
+`ps`:
 
 ```bash
 printf 'header = "Authorization: Bearer %s"\n' "$(cat /etc/prefixd/hostgroup.token)" |
@@ -51,17 +157,18 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat /etc/prefixd/hostgroup.tok
     }'
 ```
 
-Treat `400`, `403` and `422` as final and never resend a refused prefix as a
-host event. An IPv4-mapped prefix is refused with `400`. To unban, post an
-event with `"action": "unban"` and the same `source` and `victim_ip`; prefixd
-withdraws the live mitigations that source created for that prefix.
+An IPv4-mapped prefix is refused with `400`. To unban, post an event with
+`"action": "unban"` and the same `source` and `victim_ip`; prefixd withdraws
+the live mitigations that source created for that prefix.
 
-Portless UDP police is an owner-approved exception, not an operator-confirmed
-requirement. It is one shared rate bucket for all UDP to the whole prefix,
-legitimate DNS and QUIC included. Size `rate_bps` for the prefix's normal
-aggregate UDP traffic, not a per-host figure, and measure how the router
-allocates the policer (per interface, line card or system) during
-qualification before relying on it.
+### Prefix police scope
+
+No router platform is qualified for prefix rules. Portless UDP police is an
+owner-approved exception, not an operator-confirmed requirement. It is one
+shared rate bucket for all UDP to the whole prefix, legitimate DNS and QUIC
+included. Size `rate_bps` for the prefix's normal aggregate UDP traffic, not a
+per-host figure, and measure how the router allocates the policer (per
+interface, line card or system) during qualification before relying on it.
 
 ## Overview
 
@@ -544,7 +651,9 @@ PREFIXD_SRC_PORT_MIN_SHARE="0.2"
 `POST /v1/signals/fastnetmon` takes FastNetMon's JSON callback directly. When
 the attack is UDP-dominant and the payload carries `packet_dump_detailed`,
 prefixd applies the same rule with `amplification.min_src_port_share` and keeps
-only library ports. See the
+only library ports. A total-hostgroup alert (`alert_scope: "hostgroup"`)
+becomes a prefix event instead; see
+[carpet bombing and prefix events](#carpet-bombing-and-prefix-events). See the
 [API reference](../../reference/api.md#fastnetmon-webhook).
 
 ## Testing
