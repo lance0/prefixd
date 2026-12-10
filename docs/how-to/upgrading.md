@@ -112,6 +112,26 @@ them after the upgrade, enable
 A reverse proxy that terminates TLS keeps its own policy; this change affects
 only the proxy's own connection to prefixd if that uses the native listener.
 
+## TLS 1.3 on the rustbgpd client
+
+With an `https://` `bgp.rustbgpd.endpoint`, prefixd now connects with TLS 1.3
+only, using the native listener's key exchange groups. Current rustbgpd
+releases negotiate P-384, so a direct connection keeps working. A proxy, load
+balancer or TLS terminator between prefixd and rustbgpd that offers only TLS
+1.2, or only X25519 and P-256, fails the handshake, and the controller does
+not start. Before upgrading, check from the controller host:
+
+```bash
+openssl s_client -tls1_3 -groups P-384 -connect speaker.example:50051 </dev/null
+```
+
+Use the host and port from the endpoint. The output must include
+`Server Temp Key: ECDH, secp384r1` and `New, TLSv1.3`. A TLS 1.2-only endpoint
+fails with `alert protocol version`, and one without P-384 with `alert
+handshake failure`. Unix socket and loopback `http://` endpoints are
+unaffected. See
+[outbound connections](../reference/configuration.md#outbound-connections).
+
 ## Interrupted detector bans
 
 Migration 026 adds a nullable internal admission POP to `events` without

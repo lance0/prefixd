@@ -203,6 +203,35 @@ output, set `RUST_LOG=info,prefixd::api::https=debug`. A reverse proxy that
 terminates TLS in front of prefixd applies its own policy; see
 [HTTPS via nginx](../how-to/deployment.md#https-via-nginx-recommended-for-production).
 
+#### Outbound connections
+
+prefixd's own TLS clients have no settings either. Their policy depends on what
+they connect to:
+
+- **rustbgpd over `https://`: TLS 1.3 only.** The client uses the listener's
+  key exchange groups and cipher suites, and offers the groups in the same
+  order, X25519MLKEM768 first. Current rustbgpd releases offer X25519, P-256
+  and P-384 and no ML-KEM, so the connection uses P-384 after one
+  HelloRetryRequest. A rustbgpd release that adds X25519MLKEM768 negotiates it
+  without the extra round trip. A server or proxy that offers only TLS 1.2, or
+  only X25519 and P-256, fails the handshake, and the controller does not
+  start. The reason: this connection carries every route change, and both ends
+  are software the operator deploys, so nothing needs the older protocol or the
+  weaker groups. CA, client certificate and hostname checks are unchanged; see
+  [remote mTLS](speaker-backends.md#remote-mtls).
+- **OIDC issuers, alert destinations and scrubber readiness: TLS 1.3 or 1.2.**
+  These clients use the rustls defaults with aws-lc-rs. They offer TLS 1.3
+  first, with X25519MLKEM768 as the first group, then X25519, P-256 and P-384.
+  ML-KEM exists only in TLS 1.3, so a peer limited to TLS 1.2 gets classical
+  key exchange (X25519, P-256 or P-384). The reason: these are identity
+  providers, chat and paging services and scrubbing vendors that prefixd does
+  not run, and refusing TLS 1.2 or the classical groups would stop sign-in,
+  alerts or diversion readiness with no way to fix it from prefixd.
+- **GoBGP: plaintext.** prefixd connects to GoBGP's gRPC API without TLS,
+  because GoBGP's management listener is meant only for loopback in the
+  controller's own namespace. Keep it there; see
+  [GoBGP setup](../how-to/deployment.md#gobgp-4100-setup).
+
 ### Rate Limiting
 
 ```yaml

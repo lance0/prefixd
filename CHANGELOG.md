@@ -60,6 +60,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in front of prefixd is unaffected. See
   [TLS 1.3 on the native HTTPS listener](docs/how-to/upgrading.md#tls-13-on-the-native-https-listener).
 
+- **The rustbgpd client now requires TLS 1.3.** With an `https://`
+  `bgp.rustbgpd.endpoint`, a rustbgpd endpoint behind a proxy or load balancer
+  that offers only TLS 1.2 stops working, and the controller does not start.
+  A direct connection to rustbgpd keeps working and uses P-384. Before
+  upgrading, check from the controller host with the endpoint's host and port:
+  `openssl s_client -tls1_3 -connect speaker.example:50051 </dev/null` must
+  print `New, TLSv1.3`. Unix socket and loopback `http://` endpoints are
+  unaffected. See
+  [TLS 1.3 on the rustbgpd client](docs/how-to/upgrading.md#tls-13-on-the-rustbgpd-client).
+
 - A request with no credential now gets `401` before its body, query or path values
   are checked. If any of those are also invalid, it no longer gets that error.
   Password sign-in and webhook routes still read the body first.
@@ -110,6 +120,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   logged at `debug` level. The deployment guide's nginx example uses the same
   groups and recommends P-384 ECDSA or RSA-3072 certificates. See
   [native TLS policy](docs/reference/configuration.md#native-tls-policy).
+- **rustbgpd client TLS policy.** The rustbgpd gRPC client now sets the same
+  policy as the native listener instead of tonic's defaults: TLS 1.3 only, the
+  same key exchange groups offered X25519MLKEM768 first, and the three TLS 1.3
+  cipher suites. Current rustbgpd releases negotiate P-384; a release that adds
+  X25519MLKEM768 negotiates it. CA, client certificate, system CA and hostname
+  checks are unchanged. The configuration reference now documents every
+  outbound TLS client; see
+  [outbound connections](docs/reference/configuration.md#outbound-connections).
 
 ### Added
 
