@@ -2887,9 +2887,12 @@ or partial inventory returns no routes, rather than presenting it as empty.
 | --- | --- |
 | 401 | Authentication required |
 | 501 | Local FlowSpec observation is unsupported by this speaker |
-| 502 | Local FlowSpec observation failed; inventory is unavailable |
+| 502 | Local FlowSpec observation failed or the speaker did not answer within 3 s; inventory is unavailable |
 
-The 501 and 502 responses use the [error format](#error-responses) and omit
+One 3-second deadline covers the whole read, every address family included.
+When it passes, the response is `502` and its `error` says the speaker did not
+answer in time; no partial inventory is returned. Retry the read later. The
+501 and 502 responses use the [error format](#error-responses) and omit
 upstream diagnostic details. See also
 [`prefixdctl speaker list-routes`](cli.md#speaker-routes).
 
@@ -3180,7 +3183,8 @@ inventory or routing-enforcement probe is performed.
 The compatibility field `gobgp.status` describes the selected speaker's peer
 observation: `connected` means a successful read, including zero peers; `error`
 includes an error string; `unsupported` omits `error` and leaves `bgp_sessions`
-empty. Unsupported optional observation alone allows `healthy`. An empty peer
+empty. The peer read has a 3-second deadline; a speaker that does not answer in
+time reports `error`, which makes the overall status `degraded`. Unsupported optional observation alone allows `healthy`. An empty peer
 map must be interpreted together with that status. The public liveness response
 is unchanged. None of these fields proves announcement or router enforcement.
 
@@ -4139,8 +4143,10 @@ limits. By default, nginx reads the whole body before it contacts prefixd.
 Over HTTP/1, if the request body has not been fully read when the response is
 ready, the response includes `Connection: close` and the connection closes. Send the
 next request on a new connection. This can happen with any status, such as an early
-`401`, `403`, `404`, `408`, `413`, `429` or standby `503`. HTTP/2, requests with no
-body, fully read bodies and WebSocket upgrades do not get this header.
+`401`, `403`, `404`, `408`, `413`, `429` or standby `503`. This rule does not add
+the header for HTTP/2, a fully read body, a WebSocket upgrade, or a request framed
+as having no body (for example, `Content-Length: 0`). An empty chunked body still
+counts as unread until its terminating chunk is read.
 
 These routes never read a request body. If you send one anyway, the connection
 closes after the response: every `GET`, `POST /v1/auth/logout`,
@@ -4148,8 +4154,10 @@ closes after the response: every `GET`, `POST /v1/auth/logout`,
 `POST /v1/tokens/{name}/revoke`, `DELETE /v1/operators/{id}`,
 `DELETE /v1/sso-accounts/{id}` and `DELETE /v1/safelist/{prefix}`.
 
-The dashboard proxy passes the header on, so the client's connection to the
-dashboard closes too.
+The dashboard proxy can send an empty chunked body even when the browser sends
+no body. On the routes above, that body is not read and the response includes
+`Connection: close` over HTTP/1. The proxy passes the header on, so the client's
+connection to the dashboard closes too.
 
 **Known limit:** a client that is still sending a large body when an early response
 arrives can lose that response. This header might not prevent that.
