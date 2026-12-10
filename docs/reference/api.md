@@ -255,7 +255,7 @@ UDP to the prefix, legitimate DNS and QUIC included. Prefix events are matched o
 `scope: prefix` playbooks and are never converted to host rules. A
 `udp_amplification` prefix event with `top_src_ports` in the reflector library
 selects a `udp_amplification` prefix playbook, whose rules police the prefix,
-UDP and those source ports
+UDP and the fixed library groups that contain those source ports
 ([reflection prefixes](configuration.md#reflection-prefixes)); otherwise it
 uses the `udp_flood` prefix playbook. The controller's
 `bgp.default_scope` still applies. A host-length CIDR (`/32`, `/128`) is a host

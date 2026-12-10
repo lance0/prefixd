@@ -1444,16 +1444,37 @@ replies from reflector source ports hit random destination ports across the
 prefix. Its single step is a `rules` step, and every rule:
 
 - has `src_ports`, either `from_event` or a static list within
-  `guardrails.max_ports`. `from_event` uses the event's `top_src_ports` that are
-  in [`amplification.reflector_ports`](#amplification), in rules of at most
-  `max_ports` ports, as for hosts;
+  `guardrails.max_ports`;
 - uses `action: police` with a `rate_bps`. `discard` is refused at load;
-- matches the canonical prefix and UDP, never destination ports. `packet_length`
-  may narrow a rule behind `guardrails.allow_packet_length_match`.
+- matches the canonical prefix and UDP, never destination ports, so the
+  playbook cannot set `require_top_ports`. `packet_length` may narrow a rule
+  behind `guardrails.allow_packet_length_match`; `fragment` is refused.
+
+At prefix scope, `from_event` matches fixed **library groups**, not the exact
+reported ports. prefixd sorts
+[`amplification.reflector_ports`](#amplification) and splits it into
+consecutive groups of `guardrails.max_ports` ports. An event's `top_src_ports`
+that are in the library select the groups that contain them, and each selected
+group becomes one rule matching all of its ports. With the default 20-port
+library and `max_ports: 5` the groups are `[17, 19, 53, 111, 123]`,
+`[137, 161, 389, 427, 520]`, `[1434, 1900, 3283, 3702, 5353]` and
+`[5683, 10001, 11211, 33848, 37810]`, so a prefix has at most four source-port
+rules per playbook rule. A later report that touches the same group extends
+its rule, so shifting or spoofed decoy ports cannot fill the prefix budget
+with new rules. The tradeoff is that a group polices library ports nobody
+reported: a report of 17 and 19 also rate-limits DNS and NTP replies to the
+prefix. Choose the library contents, and therefore the groups, with that in
+mind. Changing the library or `max_ports` moves the groups; rules for the old
+groups run out their TTL.
+
+A static `src_ports` list is used exactly as written. It is not filtered by
+the library or regrouped, and it applies to every `udp_amplification` prefix
+event that selects the playbook, whatever ports the detector reported.
 
 Each rule is its own mitigation and counts against every quota, including
-`quotas.max_active_prefix_per_customer`. The rule containing the detector's
-top-ranked port is admitted first. When the budget runs out, the remaining
+`quotas.max_active_prefix_per_customer`, which all of a customer's prefixes
+share. The group containing the detector's top-ranked port is admitted first,
+then the others in rank order. When the budget runs out, the remaining
 rules are refused one by one with a `reject_rule` audit entry and
 `prefixd_event_rule_quota_rejections_total{quota_type="prefix_customer"}`.
 
@@ -1462,17 +1483,21 @@ who sends traffic from source port 53 toward the prefix would turn a discard
 into a loss of DNS replies for every address in it. Policing bounds that loss,
 but it still rate-limits legitimate replies from those source ports to the
 whole prefix while the rule lives: DNS replies from external resolvers, NTP
-and any other listed service. Size `rate_bps` for the prefix's normal
-aggregate traffic from those ports, remove a port from the library if that is
-unacceptable, or safelist the hosts that depend on it.
+and any other port in the group. Each group rule is a separate policer at
+`rate_bps`, so a reflection attack that touches three groups is allowed up to
+three times `rate_bps` in total. Size `rate_bps` for the prefix's normal
+aggregate traffic from one group's ports, or remove a port from the library
+if that is unacceptable. Safelisting a host inside the prefix is not a
+per-host exemption: any safelist overlap refuses every prefix event for that
+prefix, which stops all prefix mitigation there.
 
 Known limitation: a port never matches a non-first fragment (RFC 8955
 §4.2.2.4), so these rules match only the first fragment of a fragmented reply.
 The fragment tail of large responses, such as memcached or CLDAP, passes
 unmatched. `fragment` rules are refused at prefix scope.
 
-If no reported source port is in the library, or no `udp_amplification` prefix
-playbook exists, the event is handled by the `udp_flood` prefix playbook and
+If no reported source port is in the library for a `from_event` rule, or no
+`udp_amplification` prefix playbook exists, the event is handled by the `udp_flood` prefix playbook and
 the mitigation's reason records the fallback. Without a `udp_flood` prefix
 playbook the event returns `accepted_no_playbook`. No router platform is
 qualified for these rules
