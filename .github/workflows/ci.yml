@@ -44,11 +44,20 @@ jobs:
             git diff --check "$BASE_SHA...$HEAD_SHA"
           fi
 
-  test:
-    name: Test
+  # The two feature sets build different artifacts, so each runs in parallel
+  # with its own cache.
+  test-suite:
+    name: Test (${{ matrix.suite.name }})
     needs: scope
     if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
+    strategy:
+      # Each feature set reports on its own; one failure must not hide the other.
+      fail-fast: false
+      matrix:
+        suite:
+          - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp }
+          - { name: all features, step: Test all backend features, recipe: test-all }
     steps:
       - name: Refuse failed scope check
         if: needs.scope.result != 'success'
@@ -66,22 +75,33 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry
-        uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          key: ${{ matrix.suite.recipe }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Test GoBGP fallback
-        run: just test-gobgp
+      - name: ${{ matrix.suite.step }}
+        run: just ${{ matrix.suite.recipe }}
 
-      - name: Test all backend features
-        run: just test-all
+  # One stable check for both feature sets. Anything but success fails it,
+  # except a docs-only change that skipped the suites on purpose.
+  test:
+    name: Test
+    needs: [scope, test-suite]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both feature-set suites
+        env:
+          SCOPE: ${{ needs.scope.result }}
+          DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+          SUITES: ${{ needs.test-suite.result }}
+        run: |
+          echo "scope=$SCOPE docs_only=$DOCS_ONLY suites=$SUITES"
+          if [ "$SCOPE" = success ] && [ "$DOCS_ONLY" = true ] && [ "$SUITES" = skipped ]; then
+            exit 0
+          fi
+          [ "$SUITES" = success ]
 
   msrv:
     needs: scope
@@ -106,15 +126,9 @@ jobs:
         run: |
           rustc +1.89.0 --version --verbose
           cargo +1.89.0 --version
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-msrv-1.89.0-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-msrv-1.89.0-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check minimum-compiler feature matrix
         run: just msrv
 
@@ -129,15 +143,9 @@ jobs:
       - name: Install protobuf compiler
         uses: ./.github/actions/install-protobuf
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-gobgp-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Pinned readable contract, real peers, restart and API integration
         run: scripts/test-gobgp.sh
       - name: Retain GoBGP qualification logs
@@ -164,15 +172,11 @@ jobs:
       - name: Install protobuf compiler
         uses: ./.github/actions/install-protobuf
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      # Both versions build the same artifacts, so they restore one cache that
+      # only the oldest supported version saves.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-rustbgpd-${{ matrix.version }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.version == '0.83.0' }}
       - name: Released shared controller contract, TTL and restart recovery
         run: |
           set -o pipefail
@@ -208,16 +212,9 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Cache cargo registry
-        uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-clippy-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-clippy-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: just fmt
@@ -279,16 +276,9 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Cache cargo registry
-        uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-release-
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         run: just build
