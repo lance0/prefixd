@@ -420,6 +420,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `raw_details`. Before, it stored its parsed view, which dropped every field
   the adapter does not model, such as `outgoing_udp_pps`, and added `null` for
   absent ones.
+- The [0.28.0 to 0.29.0 upgrade steps](docs/how-to/upgrading.md#v0280--0290)
+  no longer set `umask 077` for the whole shell. Under it, a checkout update
+  that rewrote `configs/prefixd.yaml`, for example `git stash pop` over local
+  edits, left the file readable only by you. The controller, which runs as
+  UID 999, then could not read it and restarted in a loop, and rustbgpd
+  withdrew the leased rules one lease later. The steps now restrict the umask
+  to the commands that write the backup, the rollback boundary and the
+  rollback exports, and check the configuration with the new image after the
+  checkout update and before any controller stops. The 0.27.0 to 0.28.0 steps
+  get the same change for their backups and token files.
+- The 0.29.0 upgrade steps now read the operator token from `.prefixd/cli.token`,
+  the file `scripts/compose-bootstrap.sh` writes. Their health check prints
+  `PASS` or `FAIL`: it accepts `degraded` only when `no_established_peer` is
+  the sole cause, and fails on a database, peer observation, speaker daemon,
+  lease or other export fault. They count `.pgpass` backslashes as `0` when
+  the file does not exist, and wait for readiness without printing an error
+  for each attempt. When the controller cannot read the mounted
+  configuration, they grant read access to its group, GID 999, rather than
+  making the file world-readable, since it can hold inline secrets.
+- `scripts/compose-bootstrap.sh` no longer passes on prefixdctl's "The token
+  below is shown once", since it writes each token to a file and prints none.
+  It now names the file and says that it is the token's only copy.
+- The [quickstart](docs/tutorials/quickstart.md#host-ports) shows how to change
+  host ports that are already in use with a `docker-compose.override.yml`,
+  which needs Docker Compose 2.24.4 or later, and gives the dashboard URL
+  instead of the macOS-only `open` command.
 
 ## [0.28.0] - 2026-11-16
 
