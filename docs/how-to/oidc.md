@@ -23,7 +23,7 @@ explains the design.
 - Make sure the controller can reach the issuer over HTTPS. The browser must be
   able to reach it too.
 - Upgrade every controller that shares the database first. The
-  [schema change is one-way](upgrading.md#dashboard-sso-and-schema-version-27).
+  [schema change is one-way](upgrading.md#schema-version-27).
 
 ## Configure prefixd
 

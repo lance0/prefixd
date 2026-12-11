@@ -9,55 +9,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- Follow the ordered [0.28.0 → 0.29.0 procedure](docs/how-to/upgrading.md#v0280--0290).
+  It starts with checks that show, before you stop anything, whether a client,
+  certificate or environment variable will break. Without SSO, its first four
+  steps are the whole upgrade; SSO is optional, and its notes come last here.
+
 - **Stop every controller that shares the database before upgrading.** Migration
   027 runs even if you do not use SSO. It is one-way, and a rolling upgrade is not
   safe. Prepare and pull the release, pause inputs, and stop every controller,
   including standbys. Then take the final backup, upgrade and start. If the backup
   fails, start the old controllers again. Keep the speaker running. Count the whole
   stop, including the backup, against the remaining lease. Unleased rules can
-  outlive their TTL. See [dashboard SSO and schema version 27](docs/how-to/upgrading.md#dashboard-sso-and-schema-version-27).
-
-- **Custom nginx and proxy configurations need a change before you enable SSO.**
-  The SSO callback URL contains a one-time code and state. The shipped
-  `configs/nginx.conf` keeps them out of its logs. Copy its rules, and check every
-  other proxy in front of prefixd. See
-  [keep the SSO callback out of proxy logs](docs/how-to/deployment.md#keep-the-sso-callback-out-of-proxy-logs).
-
-- **SSO access does not end when a group is removed.** Groups are checked only at
-  sign-in. A current session lasts up to 8 hours by default, and a sign-in already
-  in progress can start another. To remove someone, change their access at the
-  identity provider, delete their directory account, and check for it again later.
-  Then reset passwords, and review the accounts, API tokens and configuration they
-  could have changed. See [remove access](docs/how-to/oidc.md#remove-access).
-
-- **Directory account data is kept after deletion.** The issuer, subject and
-  display name stay in the database so audit entries can be matched to a person.
-  Cover this in your retention policy.
-
-- **Request bodies have a 30-second total limit,** starting when the controller
-  first reads them. After that, the request gets `408` and nothing is accepted.
-  Reinstall the bundled FastNetMon script, which now retries `408` with the same
-  event ID. Custom detectors need a retry for it too.
-
-- **Over HTTP/1, a response sent before the request body was fully read now includes
-  `Connection: close`,** and the connection closes. Clients must open a new one. This
-  includes early errors and requests with unread bodies, including empty chunked
-  bodies sent to routes that never read them. See
-  [connection reuse](docs/reference/api.md#connection-reuse).
-
-- **Changing or removing the `oidc` block does not remove access.** The controller
-  then refuses sessions made under the old block, but does not end them. If the old
-  block is restored, the unexpired ones work again. To end a person's sessions,
-  delete their account.
+  outlive their TTL. Follow the
+  [0.28.0 → 0.29.0 procedure](docs/how-to/upgrading.md#v0280--0290); see also
+  [schema version 27](docs/how-to/upgrading.md#schema-version-27).
 
 - **The native HTTPS listener refuses TLS 1.2 and plain X25519 or P-256 key
   exchange.** With `http.tls` set, prefixd accepts only TLS 1.3 with
   post-quantum key exchange or P-384. Check every detector, script and probe
   that connects to it directly; each needs TLS 1.3 and either ML-KEM or P-384,
   such as curl linked against OpenSSL 1.1.1 or later with its default groups.
-  Clients limited to X25519 and P-256 cannot connect. Move listener, mTLS CA
-  and client certificates to P-384 ECDSA or RSA-3072. A TLS-terminating proxy
-  in front of prefixd is unaffected. See
+  Clients limited to X25519 and P-256 cannot connect. P-256 certificates are
+  still accepted, but P-384 ECDSA or RSA-3072 is recommended for listener,
+  mTLS CA and client certificates. A TLS-terminating proxy in front of prefixd
+  is unaffected. The procedure's
+  [pre-upgrade checks](docs/how-to/upgrading.md#1-check-before-you-upgrade)
+  test each client against an OpenSSL stand-in server that enforces the
+  listener's protocol and groups; before OpenSSL 3.5, the stand-in offers only
+  P-384, which is stricter. See
   [TLS 1.3 on the native HTTPS listener](docs/how-to/upgrading.md#tls-13-on-the-native-https-listener).
 
 - **The rustbgpd client now requires TLS 1.3 and ML-KEM or P-384.** With an
@@ -72,48 +51,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   certificate now fails `prefixd --check` and startup with `invalid rustbgpd TLS
   configuration`; before, an unusable CA file was skipped. See
   [TLS 1.3 on the rustbgpd client](docs/how-to/upgrading.md#tls-13-on-the-rustbgpd-client).
-
-- A request with no credential now gets `401` before its body, query or path values
-  are checked. If any of those are also invalid, it no longer gets that error.
-  Password sign-in and webhook routes still read the body first.
-
-- `DELETE /v1/operators/{id}` now returns `409` for the last local Admin.
-
-- The dashboard's proxy error log now has only `Proxy request failed:` and an error
-  code. Update any log rule that matches `Proxy error:`.
-
-- **Remove any `udp_amplification` prefix playbook before downgrading.** prefixd
-  0.27 and 0.28 refuse it at load. prefixd 0.26 and older ignore `scope` and
-  load it as a host playbook. See
-  [detector prefix events and downgrade](docs/how-to/upgrading.md#detector-prefix-events-and-downgrade).
-
-- `POST /v1/signals/fastnetmon` now reads a payload with `alert_scope: "hostgroup"`
-  as a total-hostgroup alert and refuses any scope other than `host` or
-  `hostgroup` with `400`. Before, such a payload with an `ip` became a host event
-  under `fastnetmon-hostgroup`. Send host alerts with `alert_scope: "host"` or
-  without it.
-
-- **The listener now closes a connection that does not send a request in time.**
-  A new connection must send its first complete request head within 10 seconds
-  of the TLS handshake, or of connecting over plain HTTP. An HTTP/1 connection
-  that idles 120 seconds between requests, or takes that long to send a request
-  head, is closed. A probe or script that opens a connection and waits before
-  sending must change. Clients whose pooled connections idle less than 120
-  seconds, such as Go's `net/http` and reqwest (90 seconds) or an nginx upstream
-  (60 seconds), close them first and are unaffected. A client with an unbounded
-  pool, such as a Python `requests.Session`, can send a request onto a
-  connection as it closes. Set a pool idle timeout under 120 seconds, or retry
-  only where a resend is safe: event ingest with the same external event ID,
-  which answers a duplicate as already recorded. Read the mitigation and audit
-  log before retrying any other change, and note that corroborator signals are
-  not deduplicated. See
-  [retrying after a connection error](docs/reference/api.md#retrying-after-a-connection-error).
-
-- **Compose gives the controller 65 seconds to stop, up from 35.** After the
-  30-second drain, the listener now gives open connections up to 30 seconds
-  over plain HTTP as well as HTTPS. If you set your own `stop_grace_period` or
-  systemd `TimeoutStopSec`, make it longer than the drain plus 30 seconds. See
-  [shutdown](docs/reference/configuration.md#shutdown).
 
 - **With `bgp.rustbgpd.ca_cert_path` set, the rustbgpd client trusts only that
   CA.** A speaker whose certificate chains to a public CA, or any CA not in
@@ -136,6 +73,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PGHOST` and `PGPASSFILE`, and any `.pgpass` for backslashes. See
   [sqlx 0.9 and Rust 1.94](docs/how-to/upgrading.md#sqlx-09-and-rust-194).
 
+- **Request bodies have a 30-second total limit,** starting when the controller
+  first reads them. After that, the request gets `408` and nothing is accepted.
+  Reinstall the bundled FastNetMon script, which now retries `408` with the same
+  event ID. Custom detectors need a retry for it too. See
+  [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes).
+
+- **The listener now closes a connection that does not send a request in time.**
+  A new connection must send its first complete request head within 10 seconds
+  of the TLS handshake, or of connecting over plain HTTP. An HTTP/1 connection
+  that idles 120 seconds between requests, or takes that long to send a request
+  head, is closed. A probe or script that opens a connection and waits before
+  sending must change. Clients whose pooled connections idle less than 120
+  seconds, such as Go's `net/http` and reqwest (90 seconds) or an nginx upstream
+  (60 seconds), close them first and are unaffected. A client with an unbounded
+  pool, such as a Python `requests.Session`, can send a request onto a
+  connection as it closes. Set a pool idle timeout under 120 seconds, or retry
+  only where a resend is safe: event ingest with the same external event ID,
+  which answers a duplicate as already recorded. Read the mitigation and audit
+  log before retrying any other change, and note that corroborator signals are
+  not deduplicated. See
+  [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes)
+  and [retrying after a connection error](docs/reference/api.md#retrying-after-a-connection-error).
+
+- **Compose gives the controller 65 seconds to stop, up from 35.** After the
+  30-second drain, the listener now gives open connections up to 30 seconds
+  over plain HTTP as well as HTTPS. If you set your own `stop_grace_period` or
+  systemd `TimeoutStopSec`, make it longer than the drain plus 30 seconds. See
+  [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes)
+  and [shutdown](docs/reference/configuration.md#shutdown).
+
+- **Over HTTP/1, a response sent before the request body was fully read now includes
+  `Connection: close`,** and the connection closes. Clients must open a new one. This
+  includes early errors and requests with unread bodies, including empty chunked
+  bodies sent to routes that never read them. See
+  [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes)
+  and [connection reuse](docs/reference/api.md#connection-reuse).
+
+- A request with no credential now gets `401` before its body, query or path values
+  are checked. If any of those are also invalid, it no longer gets that error.
+  Password sign-in and webhook routes still read the body first. See
+  [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes).
+
+- `DELETE /v1/operators/{id}` now returns `409` for the last local Admin. See
+  [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes).
+
+- The dashboard's proxy error log now has only `Proxy request failed:` and an error
+  code. Update any log rule that matches `Proxy error:`. See
+  [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes).
+
+- `POST /v1/signals/fastnetmon` now reads a payload with `alert_scope: "hostgroup"`
+  as a total-hostgroup alert and refuses any scope other than `host` or
+  `hostgroup` with `400`. Before, such a payload with an `ip` became a host event
+  under `fastnetmon-hostgroup`. Send host alerts with `alert_scope: "host"` or
+  without it. See
+  [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes).
+
+- **Remove any `udp_amplification` prefix playbook before downgrading.** prefixd
+  0.27 and 0.28 refuse it at load. prefixd 0.26 and older ignore `scope` and
+  load it as a host playbook. See
+  [rollback and downgrade](docs/how-to/upgrading.md#6-rollback-and-downgrade)
+  and [detector prefix events and downgrade](docs/how-to/upgrading.md#detector-prefix-events-and-downgrade).
+
 - **An open dashboard now stays signed in, and every password session ends 30
   days after its sign-in.** A session ends after 7 days without a request, and
   the dashboard's own refreshes count as requests, so a dashboard left open on
@@ -144,6 +143,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with a cookie jar should save the refreshed cookie as well as send it (curl
   `-c` and `-b` on the same file). See
   [dashboard session lifetime](docs/how-to/upgrading.md#dashboard-session-lifetime).
+
+- **If you enable SSO: custom nginx and proxy configurations need a change
+  first.** The SSO callback URL contains a one-time code and state. The shipped
+  `configs/nginx.conf` keeps them out of its logs. Copy its rules, and check every
+  other proxy in front of prefixd. See
+  [enable directory sign-in](docs/how-to/upgrading.md#5-optional-enable-directory-sign-in-sso)
+  and [keep the SSO callback out of proxy logs](docs/how-to/deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+
+- **If you enable SSO: access does not end when a group is removed.** Groups are
+  checked only at sign-in. A current session lasts up to 8 hours by default, and a
+  sign-in already in progress can start another. To remove someone, change their
+  access at the identity provider, delete their directory account, and check for
+  it again later. Then reset passwords, and review the accounts, API tokens and
+  configuration they could have changed. See
+  [enable directory sign-in](docs/how-to/upgrading.md#5-optional-enable-directory-sign-in-sso)
+  and [remove access](docs/how-to/oidc.md#remove-access).
+
+- **If you enable SSO: changing or removing the `oidc` block does not remove
+  access.** The controller then refuses sessions made under the old block, but
+  does not end them. If the old block is restored, the unexpired ones work again.
+  To end a person's sessions, delete their account. See
+  [enable directory sign-in](docs/how-to/upgrading.md#5-optional-enable-directory-sign-in-sso).
+
+- **If you enable SSO: directory account data is kept after deletion.** The
+  issuer, subject and display name stay in the database so audit entries can be
+  matched to a person. Cover this in your retention policy. See
+  [enable directory sign-in](docs/how-to/upgrading.md#5-optional-enable-directory-sign-in-sso).
 
 ### Security
 
