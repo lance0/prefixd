@@ -187,8 +187,14 @@ mint() {
     [[ "$source" == - ]] || args+=(--source "$source")
     local revoke="docker compose exec $service prefixdctl tokens revoke $name"
     temporary=$(mktemp "$token_dir/.token.XXXXXX")
-    compose exec -T "$service" prefixdctl tokens create "${args[@]}" >"$temporary" ||
+    # prefixdctl's details line ends "The token below is shown once", but the
+    # token goes to the file, not the terminal: drop that sentence.
+    local details
+    if ! details=$(compose exec -T "$service" prefixdctl tokens create "${args[@]}" 2>&1 >"$temporary"); then
+        [[ -z "$details" ]] || printf '%s\n' "$details" >&2
         die "minting '$name' failed; if 'prefixdctl tokens list' shows it, revoke it: $revoke"
+    fi
+    [[ -z "$details" ]] || printf '%s\n' "${details// The token below is shown once./}" >&2
     # Keep trailing newlines: the output must be exactly one token line.
     content=$(
         cat "$temporary"
@@ -201,7 +207,7 @@ mint() {
         die "token '$name' was minted but not stored; revoke it: $revoke"
     fi
     temporary=
-    echo "Wrote $file (token '$name')."
+    echo "Wrote $file (token '$name'). The token is not printed, and this file is its only copy."
 }
 
 stamp=$(date -u +%Y%m%d-%H%M%S)

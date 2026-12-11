@@ -290,10 +290,7 @@ The shipped `configs/prefixd.yaml` and `configs/prefixd-gobgp.yaml` set
 80, and browsers do not send a Secure cookie over HTTP. Remove that line once
 browsers use HTTPS; see [HTTPS via nginx](#https-via-nginx-recommended-for-production).
 
-```bash
-# Access dashboard from your workstation
-open http://your-server
-```
+From your workstation, open `http://your-server` in a browser.
 
 ### Clipboard on Plain HTTP
 

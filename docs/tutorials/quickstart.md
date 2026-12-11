@@ -7,6 +7,10 @@ Rust or JavaScript toolchain is needed. Run commands from the repository root.
 
 ## Start and log in
 
+The stack publishes the dashboard and API on host port 80 and BGP on port 179.
+If either port is in use on this host, change it before the `up` command; see
+[host ports](#host-ports).
+
 ```bash
 git clone https://github.com/lance0/prefixd.git
 cd prefixd
@@ -15,8 +19,10 @@ docker compose --profile rustbgpd up -d --pull always --no-build
 docker compose --profile rustbgpd ps
 curl http://localhost/v1/health
 scripts/compose-bootstrap.sh rustbgpd
-open http://localhost
 ```
+
+Then open the dashboard at <http://localhost> in a browser, for example with
+`xdg-open http://localhost` on Linux or `open http://localhost` on macOS.
 
 There is no default or shared credential; the bootstrap script creates each
 one.
@@ -325,9 +331,54 @@ docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock neighbor
 nginx serves HTTP/WebSocket on port 80. The selected speaker publishes BGP port
 179; Prometheus publishes 9091 and Grafana 3001 on host loopback only. PostgreSQL,
 controller HTTP and speaker management are not published separately. Public
-application proxies block metrics. Change conflicting host port
-mappings before starting. Use HTTPS at the public ingress for a remote deployment.
-The running controller enforces TTLs; stopping it alone does not expire rules.
+application proxies block metrics. Use HTTPS at the public ingress for a
+remote deployment. The running controller enforces TTLs; stopping it alone does
+not expire rules.
+
+### Host ports
+
+`docker-compose.yml` fixes the host ports, and no setting changes them. If one
+is already in use, change it in a Compose override file before you start the
+stack. Compose reads `docker-compose.override.yml` from the repository root
+after `docker-compose.yml`, and `!override` replaces a service's port list
+instead of adding to it. For example, to serve the dashboard and API on port
+8080 and, for a local trial with no router, not publish BGP port 179:
+
+```yaml
+# docker-compose.override.yml
+services:
+  nginx:
+    ports: !override
+      - "8080:80"
+  rustbgpd:
+    ports: !reset []
+  gobgp:
+    ports: !reset []
+```
+
+The `!override` and `!reset` tags need Docker Compose 2.24.4 or later; check
+with `docker compose version`. On older Compose, upgrade it, or instead change
+the ports in a copy of `docker-compose.yml`, list that copy in place of
+`docker-compose.yml` in `COMPOSE_FILE` in `.env`, and make the copy again
+after each checkout update.
+
+Prometheus and Grafana take the same form, with their container ports 9090
+and 3000; keep the `127.0.0.1:` prefix so they stay on loopback, for example
+`"127.0.0.1:9092:9090"`. A router peers with the speaker on port 179, so
+restore that mapping before you peer with one. Check the merged configuration:
+
+```bash
+docker compose --profile rustbgpd config nginx rustbgpd | grep -E '^  (nginx|rustbgpd):|published'
+```
+
+It must print `published: "8080"` under `nginx` and no port under `rustbgpd`.
+Then use your port wherever this guide uses `http://localhost`, such as
+`http://localhost:8080`.
+
+If `.env` sets `COMPOSE_FILE`, as the
+[host-managed inventory](#host-managed-inventory) overlay does, Compose reads
+only the files it lists: add `docker-compose.override.yml` to the end of that
+list.
 
 ## Next steps
 
