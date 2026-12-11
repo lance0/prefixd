@@ -953,6 +953,97 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
     assert_eq!(audits(&app, &cookie).await, completed);
 }
 
+/// A local sign-in with no `oidc` block stores a session that expires seven
+/// days out, and its cookie says the same.
+#[tokio::test]
+async fn local_sign_in_stores_a_seven_day_session() {
+    use argon2::{Argon2, PasswordHasher};
+    use prefixd::{AppState, auth::create_auth_layer, config::AuthMode, domain::OperatorRole};
+
+    const WEEK: f64 = 7.0 * 86_400.0;
+
+    let context = TestContext::new().await;
+    let hash = Argon2::default()
+        .hash_password_with_salt(b"local-session-password", b"local-session-test")
+        .unwrap()
+        .to_string();
+    context
+        .repo
+        .create_operator(
+            "local-viewer",
+            &hash,
+            OperatorRole::Viewer,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
+    let mut settings = context.state.settings.clone();
+    settings.http.auth.mode = AuthMode::Credentials;
+    assert!(settings.http.auth.oidc.is_none());
+    let state = AppState::new(
+        settings,
+        common::test_inventory(),
+        common::test_playbooks(),
+        context.repo.clone(),
+        std::sync::Arc::new(prefixd::bgp::MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let auth = create_auth_layer(
+        context.pool.clone(),
+        context.repo.clone(),
+        state.settings.http.auth.clone(),
+        false,
+    )
+    .await;
+    let app = prefixd::api::create_router(state, auth);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"username":"local-viewer","password":"local-session-password"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let set_cookie = response.headers()[axum::http::header::SET_COOKIE]
+        .to_str()
+        .unwrap();
+    let mut attributes = set_cookie.split(';').map(str::trim);
+    let cookie = attributes.next().unwrap().to_owned();
+    assert!(
+        attributes.any(|attribute| attribute == "Max-Age=604800"),
+        "{set_cookie}"
+    );
+    let left: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM expiry_date - NOW())::float8 FROM tower_sessions.session",
+    )
+    .fetch_one(&context.pool)
+    .await
+    .unwrap();
+    assert!((WEEK - 60.0..=WEEK).contains(&left), "{left}s left");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/auth/me")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn test_pagination() {
     let ctx = TestContext::new().await;

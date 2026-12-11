@@ -289,7 +289,49 @@ async fn every_mode_without_oidc_refuses_the_sign_in_and_account_routes() {
         }
         let health = browser.get(&app, "/v1/health").await.json();
         assert!(health.get("oidc_enabled").is_none(), "{mode:?}");
+        assert_eq!(sso_words(&health.to_string()), Vec::<String>::new());
+        if mode == AuthMode::None {
+            let settings = browser.get(&app, "/v1/config/settings").await;
+            assert_eq!(settings.status, StatusCode::OK);
+            let text = settings.json().to_string();
+            assert_eq!(sso_words(&text), Vec::<String>::new(), "{text}");
+        }
     }
+
+    // The control: with an `oidc` block, health reports it and the scan sees it.
+    let mut settings = ctx.state.settings.clone();
+    settings.http.auth.mode = AuthMode::Credentials;
+    settings.http.auth.oidc = Some(prefixd::config::OidcConfig {
+        issuer: "https://sso.example.org/realms/network".into(),
+        client_id: "prefixd".into(),
+        client_secret_env: "PREFIXD_OIDC_SECRET".into(),
+        redirect_uri: "https://prefixd.example.org/v1/auth/oidc/callback".into(),
+        extra_scopes: vec![],
+        role_claim: "groups".into(),
+        role_mappings: [("admins".into(), OperatorRole::Admin)].into(),
+        max_session_seconds: 28_800,
+    });
+    let state = prefixd::AppState::new(
+        settings,
+        common::test_inventory(),
+        common::test_playbooks(),
+        ctx.repo.clone(),
+        std::sync::Arc::new(prefixd::bgp::MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let app = router(&ctx, state).await;
+    let health = Browser::default().get(&app, "/v1/health").await.json();
+    assert_eq!(health["oidc_enabled"], true);
+    assert_eq!(sso_words(&health.to_string()), ["oidc"]);
+}
+
+/// Whole words that name single sign-on, in lowercase.
+fn sso_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|word| ["oidc", "sso", "openid"].contains(&word.as_str()))
+        .collect()
 }
 
 // The fixture issuer keeps sending the same groups, like an issuer that fixed

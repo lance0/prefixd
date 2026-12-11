@@ -18,15 +18,19 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Tag } from "@/components/dashboard/status-pill"
 import { useTimeFormat } from "@/components/time-zone-provider"
-import { useSsoAccounts } from "@/hooks/use-api"
+import { useHealth, useSsoAccounts } from "@/hooks/use-api"
 import { useAuth } from "@/hooks/use-auth"
 import { deleteSsoAccount, type SsoAccount } from "@/lib/api"
 import { MISSING } from "@/lib/format"
 
 const HEADINGS = ["Name", "Audit ID", "Issuer and subject", "First sign-in", "Last sign-in", "State"]
 
-/** Directory accounts and their permanent audit IDs. Rendered only for an Admin session. */
+/**
+ * Directory accounts and their permanent audit IDs. Rendered only for an Admin session.
+ * Without SSO it stays hidden unless accounts from an earlier SSO setup remain.
+ */
 export function SsoAccountsPanel() {
+  const { data: health } = useHealth()
   const { data: accounts, error, isLoading, mutate } = useSsoAccounts()
   const { operator } = useAuth()
   const { formatTime } = useTimeFormat()
@@ -43,6 +47,8 @@ export function SsoAccountsPanel() {
 
     await mutate()
   }
+
+  if (!health?.oidc_enabled && !accounts?.length) return null
 
   return (
     <Card>

@@ -312,6 +312,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The dashboard proxy now forwards every `Set-Cookie` header, not just the last
   one, and no longer logs request URLs when its API URL is invalid.
 - The Users tab now shows an error when deleting an operator fails.
+- Without an `oidc` block, the Users tab no longer shows the Directory accounts
+  card or its empty, loading or error states. The card still appears when
+  directory accounts remain from an earlier `oidc` block, so they can be reviewed
+  and deleted.
 - `GET /v1/speaker/routes` and `prefixdctl speaker list-routes` now fail with
   `502` after 3 seconds when the speaker does not answer. Before, a slow or stuck
   speaker could hold the request for minutes. The error says the speaker did not
