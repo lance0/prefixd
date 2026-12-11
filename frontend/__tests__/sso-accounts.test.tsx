@@ -167,6 +167,20 @@ describe("directory accounts without SSO", () => {
     expect(screen.queryAllByRole("status", { name: "Loading directory accounts" })).toHaveLength(count)
   })
 
+  // Identity management waits for the auth mode, so leftover accounts are
+  // reachable once health answers, and never before.
+  it.each(["fails", "is pending"])("requests and shows nothing while health %s", async (health) => {
+    const pending = deferred<Response>()
+    signIn(controller, "credentials", { ...operatorResponse("admin"), operator_id: "alice-id" })
+    controller.route("GET", "/v1/health", () => health === "fails" ? failure(500) : pending.promise)
+    await act(async () => { renderApp(<AdminPage />, { url: "/admin?tab=users" }) })
+    await waitFor(() => expect(controller.calls("GET", "/v1/health").length).toBeGreaterThan(0))
+    await settle()
+    await settle()
+    expect(controller.calls("GET", ACCOUNTS)).toHaveLength(0)
+    expect(screen.queryByText("Directory accounts")).not.toBeInTheDocument()
+  })
+
   it("keeps accounts left from an earlier SSO setup reachable", async () => {
     await renderLocalAdmin()
     expect((await row(`oidc:${ANN}`)).getByRole("button", { name: `Delete directory account oidc:${ANN}` })).toBeInTheDocument()

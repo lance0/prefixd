@@ -1023,12 +1023,16 @@ async fn local_sign_in_stores_a_seven_day_session() {
         attributes.any(|attribute| attribute == "Max-Age=604800"),
         "{set_cookie}"
     );
-    let left: f64 = sqlx::query_scalar(
-        "SELECT EXTRACT(EPOCH FROM expiry_date - NOW())::float8 FROM tower_sessions.session",
+    // The controller sets the expiry from its own clock, so measure against
+    // that clock, not the database's.
+    let expiry: f64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM expiry_date)::float8 FROM tower_sessions.session",
     )
     .fetch_one(&context.pool)
     .await
     .unwrap();
+    let now = tower_sessions::cookie::time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    let left = expiry - now as f64 / 1e9;
     assert!((WEEK - 60.0..=WEEK).contains(&left), "{left}s left");
 
     let response = app
