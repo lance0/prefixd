@@ -716,6 +716,10 @@ fn sqlx_connect_option_secrets_stay_out_of_the_log_under_any_filter() {
             .env_remove("DATABASE_URL")
             .env_remove("PREFIXD_API_TOKEN")
             .env_remove("RUST_LOG")
+            // With a password from the environment, SQLx skips pgpass. The
+            // URL names host, port, user and database, so `PGHOST` and the
+            // like cannot change which line matches.
+            .env_remove("PGPASSWORD")
             .env("HOME", home.path())
             .env("PGPASSFILE", pgpass);
         if let Some(rust_log) = rust_log {
