@@ -13,6 +13,7 @@ mod fixture;
 mod harness;
 mod limits;
 mod races;
+mod session_bytes;
 mod sessions;
 mod tokens;
 mod transport;
