@@ -84,8 +84,9 @@ These changes apply to every deployment, with or without SSO:
   [connection reuse](../reference/api.md#connection-reuse).
 - Compose gives the controller 65 seconds to stop, up from 35. After the
   30-second drain, the listener gives open connections up to 30 seconds over
-  plain HTTP as well as HTTPS. If you set your own `stop_grace_period` or
-  systemd `TimeoutStopSec`, make it longer than the drain plus 30 seconds. See
+  plain HTTP as well as HTTPS. If you raised `shutdown.drain_timeout_seconds`
+  or set your own `stop_grace_period` or systemd `TimeoutStopSec`, make the
+  stop timeout longer than the drain plus 30 seconds. See
   [shutdown](../reference/configuration.md#shutdown).
 - A request with no credential now gets `401` before its body, query or path values
   are checked. If any of those are also invalid, it no longer gets that error.
@@ -1945,19 +1946,22 @@ prefixdctl migrations
 
 ### v0.28.0 → 0.29.0
 
+**Without SSO, steps 1 to 4 are the whole upgrade.** Most deployments have
+local operators who sign in with a password, and no `http.auth.oidc` block in
+their configuration. Nothing about SSO applies to them: follow steps 1 to 4 and
+skip step 5. Directory sign-in (SSO) is new and optional. Migration 027 runs
+either way; local accounts, signed-in dashboard sessions and API tokens carry
+over. A dashboard in use now stays signed in, and a local session ends 30 days
+after sign-in; see [dashboard session lifetime](#dashboard-session-lifetime).
+
 This is the procedure for the 0.29.0 release. It applies migration 027, which
 is one-way: **stop every controller that shares the database before starting
 any new one.** The release also limits the native HTTPS listener and the
 rustbgpd client to TLS 1.3, and bounds slow request bodies and idle
-connections. Keep the POP, operation mode, speaker backend and speaker endpoint
-unchanged, and keep the speaker running. rustbgpd 0.83.0 remains the minimum.
-
-**Without SSO, steps 1 to 4 are the whole upgrade.** Directory sign-in (SSO) is
-new and optional. If your configuration has no `http.auth.oidc` block, nothing
-about SSO applies to you, and you can skip step 5. Migration 027 runs either
-way; local accounts, signed-in dashboard sessions and API tokens carry over.
-A dashboard in use now stays signed in, and a local session ends 30 days after
-sign-in; see [dashboard session lifetime](#dashboard-session-lifetime).
+connections. [Step 1](#1-check-before-you-upgrade) starts with a list that
+shows, against the deployment you run now, whether any of this will break you.
+Keep the POP, operation mode, speaker backend and speaker endpoint unchanged,
+and keep the speaker running. rustbgpd 0.83.0 remains the minimum.
 
 The Compose commands use the rustbgpd profile. For GoBGP, set
 `PREFIXD_PROFILE=gobgp` and `PREFIXD_SERVICE=prefixd-gobgp` instead:
@@ -1984,12 +1988,28 @@ later) on the host where you run them.
 #### 1. Check before you upgrade
 
 Run these checks while 0.28.0 is still serving, and fix every finding before
-you stop a controller. Each command catches only what it tests: the API client
-review, and TLS clients built on another library, need your own review or
-testing. The shipped Compose stack serves prefixd over plain HTTP behind nginx,
-reaches rustbgpd over a Unix socket and uses container images, so it can skip
-the two TLS checks and the source-build check. Every other check applies to it,
-including the API client changes, which apply over plain HTTP too.
+you stop a controller. None of them stops, restarts or changes the running
+stack. Each command catches only what it tests: the API client review, and TLS
+clients built on another library, need your own review or testing.
+
+**Will this break me?** Copy this list into your change record, and tick each
+line when its check below passes. The first column says who needs it: `all`
+for every deployment, otherwise only the setup it names. The shipped Compose
+stack serves prefixd over plain HTTP behind nginx, reaches rustbgpd over a Unix
+socket and uses container images, so it runs the `all` lines, and the stop
+timeout only if you changed the drain or set your own stop timeout. The API
+client changes apply over plain HTTP too.
+
+```text
+[ ] all          Configuration: the 0.29.0 image's --check passes on today's configuration
+[ ] vpn_scopes   VPN scopes: the route target query prints nothing, here and again in step 2
+[ ] http.tls     Listener clients: each one does TLS 1.3 with ML-KEM or P-384
+[ ] https://     rustbgpd channel: TLS 1.3, and the speaker chains to ca_cert_path alone
+[ ] all          Database environment: PGHOSTADDR is intended, .pgpass escapes match libpq
+[ ] own shutdown Stop timeout: the effective stop timeout exceeds your drain + 30 s
+[ ] source       Source builds: rustc 1.94.0 or later
+[ ] all          API clients: each change under API clients below, not only the 408 retry
+```
 
 **Configuration.** Pull the new images and check your configuration with the
 new binary. The check contacts neither PostgreSQL nor the speaker:
@@ -2154,14 +2174,39 @@ It must print `0`. Otherwise, open the file and check that each of those
 passwords escapes its backslashes and colons as libpq expects.
 See [sqlx 0.9 and Rust 1.94](#sqlx-09-and-rust-194).
 
+**Stop timeout, if you changed the drain or set your own stop timeout.**
+0.29.0 takes the `shutdown.drain_timeout_seconds` drain, 30 seconds by
+default, then gives open connections up to 30 seconds before it exits. The
+stop timeout must be longer than the drain plus 30 seconds, with a few seconds
+to spare: the release's Compose file allows 65 seconds, and systemd's default
+is 90. This applies if you raised the drain, or if any Compose file or the
+systemd unit sets its own `stop_grace_period` or `TimeoutStopSec`.
+
+On Compose, the stop timeout that will run comes from the 0.29.0 Compose file
+merged with every file that `COMPOSE_FILE` names, so you check it in
+[step 2](#2-upgrade), right after updating the checkout and before stopping
+anything. Your current checkout still has 0.28.0's 35 seconds. On bare metal,
+print the drain, which is absent at the default of 30 seconds, and the unit's
+stop timeout now:
+
+```bash
+grep -n drain_timeout_seconds /etc/prefixd/prefixd.yaml
+systemctl show -p TimeoutStopUSec prefixd
+```
+
+See [shutdown](../reference/configuration.md#shutdown).
+
 **Source builds.** `rustc --version` must report 1.94.0 or later. Containers
 need no Rust change.
 
-**API clients.** Review custom detectors, probes and automation for the new
-30-second body limit, the connection timeouts and the other changes in
-[listener, API and startup changes](#listener-api-and-startup-changes). Give a
-custom detector a retry for `408` with the same event ID, and reinstall the
-bundled FastNetMon script.
+**API clients.** Review custom detectors, probes and automation against every
+change in [listener, API and startup changes](#listener-api-and-startup-changes):
+the 30-second body limit and its `408`, the 10-second first request and
+120-second idle timeouts, `Connection: close` after an early response, `401`
+before validation, `409` for deleting the last local Admin, and `400` for a
+FastNetMon `alert_scope` other than `host` or `hostgroup`. Give a custom
+detector a retry for `408` with the same event ID, and reinstall the bundled
+FastNetMon script.
 
 #### 2. Upgrade
 
@@ -2194,6 +2239,46 @@ bundled FastNetMon script.
    private key, the same way. Run the check again, and do not stop a
    controller until it passes. On bare metal, run the step 1 check again after
    installing the new configuration.
+
+   If you changed the drain or set your own stop timeout, check the
+   [stop timeout](#1-check-before-you-upgrade) now, from the updated checkout.
+   `docker compose config` merges the release's Compose file with every file
+   that `COMPOSE_FILE` names, so it reads the stop timeout that 0.29.0 will
+   run with. The block reads the drain from `configs/prefixd.yaml`, in block
+   or flow style, and skips comments; set `f=configs/prefixd-gobgp.yaml` for
+   GoBGP. The filter prints only the verdict: keep it, because the merged
+   configuration holds the database password.
+
+   ```bash
+   f=configs/prefixd.yaml src=
+   live=$(sed -E 's/(^|[[:space:]])#.*//' "$f" | grep drain_timeout_seconds)
+   if [ -z "$live" ]; then drain=30 src="drain not set, default 30 s"
+   elif [ "$(printf '%s\n' "$live" | grep -o drain_timeout_seconds | wc -l)" -eq 1 ]; then
+     drain=$(printf '%s\n' "$live" | sed -nE \
+       's/.*drain_timeout_seconds[[:space:]]*:[[:space:]]*([0-9]+)[[:space:]]*([,}].*)?$/\1/p')
+     if [ -n "$drain" ]; then src="drain $drain s"; fi
+   fi
+   if [ -z "$src" ]; then
+     echo "CHECK MANUALLY: could not read drain_timeout_seconds from $f"
+   else
+     docker compose --profile "$PREFIXD_PROFILE" config --format json |
+       jq -r --arg s "$PREFIXD_SERVICE" --arg src "$src" --argjson need "$(( drain + 30 ))" '
+         (.services[$s].stop_grace_period // "10s") as $t
+         | ([$t | scan("([0-9.]+)(h|ms|m|s)")]
+            | map((.[0] | tonumber) * {h: 3600, m: 60, s: 1, ms: 0.001}[.[1]]) | add) as $grace
+         | "stop_grace_period \($t): \(if $grace > $need then "OK" else "TOO SHORT" end), \($src); drain + 30 s is \($need) s"'
+   fi
+   ```
+
+   It must print `OK`, as it does for the shipped files:
+   `stop_grace_period 1m5s: OK, drain 30 s; drain + 30 s is 60 s`. On
+   `TOO SHORT`, set the controller service's `stop_grace_period` in your own
+   override file a few seconds above the drain plus 30 seconds, and run the
+   block again before you stop a controller. On `CHECK MANUALLY`, the file
+   sets the drain more than once or in a form the block cannot read, such as
+   a quoted value, an anchor or a substitution: read the drain yourself and
+   compare it with the controller's `stop_grace_period` from
+   `docker compose config`, printing only that field.
 2. Pause detectors and other inputs. They stay paused until the checks in
    [step 3](#3-check-after-the-upgrade) pass.
 3. Stop **every controller that shares the database**, including standbys on

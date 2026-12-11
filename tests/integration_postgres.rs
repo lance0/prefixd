@@ -167,6 +167,8 @@ async fn test_cli_operator_password_terminal() {
     use prefixd::auth::{AuthBackend, Credentials};
 
     let ctx = TestContext::new().await;
+    // The first operator: the fixture creates `pty-admin` before any other.
+    assert!(ctx.repo.list_operators().await.unwrap().is_empty());
     let output = tokio::process::Command::new("python3")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -203,7 +205,14 @@ async fn test_cli_operator_password_terminal() {
                 .expose_secret()
                 .starts_with("$argon2id$")
         );
+        // Without `--role`, `operators create` makes an Admin.
+        assert_eq!(
+            operator.operator.role,
+            prefixd::domain::OperatorRole::Admin,
+            "{username}"
+        );
     }
+    first_admin_signs_in_over_http(&ctx, "pty-admin", "pty-test-password").await;
     for username in [
         "pty-empty",
         "pty-interrupt",
@@ -221,6 +230,67 @@ async fn test_cli_operator_password_terminal() {
                 .is_none()
         );
     }
+}
+
+/// `username` signs in to a password-only controller, with no `oidc` block,
+/// as an Admin, and its session reaches an Admin-only route.
+#[cfg(target_os = "linux")]
+async fn first_admin_signs_in_over_http(ctx: &TestContext, username: &str, password: &str) {
+    let mut settings = ctx.state.settings.clone();
+    settings.http.auth.mode = prefixd::config::AuthMode::Credentials;
+    assert!(settings.http.auth.oidc.is_none());
+    let state = prefixd::AppState::new(
+        settings,
+        common::test_inventory(),
+        common::test_playbooks(),
+        ctx.repo.clone(),
+        std::sync::Arc::new(prefixd::bgp::MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let auth = prefixd::auth::create_auth_layer(
+        ctx.pool.clone(),
+        ctx.repo.clone(),
+        state.settings.http.auth.clone(),
+        false,
+    )
+    .await;
+    let app = prefixd::api::create_router(state, auth);
+    let body = serde_json::json!({"username": username, "password": password});
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()[axum::http::header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let signed_in: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(signed_in["username"], username);
+    assert_eq!(signed_in["role"], "admin");
+    let response = app
+        .oneshot(
+            Request::get("/v1/operators")
+                .header("cookie", &cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]

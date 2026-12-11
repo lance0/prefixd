@@ -38,7 +38,9 @@ one.
   `prefixdctl` inside `prefixd-rustbgpd`, which already has `DATABASE_URL`.
   It runs `prefixdctl operators create --username admin --role admin` at a
   hidden password prompt, unless an Admin already exists. Enter the password
-  twice to confirm it, then sign in to the dashboard with that account.
+  twice to confirm it, then sign in to the dashboard with that account. One
+  local account with a password is all a single operator needs; directory
+  sign-in (SSO) is optional, and nothing in this walkthrough uses it.
 - **A detector token.** An ingest token bound to the `fastnetmon` source, in
   `.prefixd/fastnetmon.token`. It can post events as `fastnetmon` and nothing
   else.

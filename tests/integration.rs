@@ -13348,6 +13348,115 @@ mod anonymous_auth {
         }
     }
 
+    /// The throttle is per username and per process, and these tests share a
+    /// process.
+    fn unique(prefix: &str) -> String {
+        format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+    }
+
+    async fn sign_in(app: &Router, username: &str, password: &str) -> axum::response::Response {
+        request(
+            app,
+            "POST",
+            "/v1/auth/login",
+            None,
+            Some(serde_json::json!({"username":username,"password":password})),
+        )
+        .await
+    }
+
+    /// Five failed sign-ins are refused with 401. From the sixth attempt the
+    /// throttle answers 429 before any password check, so even the right
+    /// password sets no cookie and records no sign-in. A successful sign-in
+    /// clears the count, and the count is kept per username.
+    #[tokio::test]
+    async fn local_login_throttle_blocks_and_success_clears_it() {
+        assert!(test_settings().http.auth.oidc.is_none());
+        let repo = Arc::new(MockRepository::new());
+        let app = router(AuthMode::Credentials, repo.clone(), MemoryStore::default());
+        let attempt = async |username: &str, password: &str, status: StatusCode| {
+            let response = sign_in(&app, username, password).await;
+            assert_eq!(response.status(), status, "{username}");
+            assert_eq!(
+                response.headers().contains_key("set-cookie"),
+                status == StatusCode::OK,
+                "{username}"
+            );
+        };
+
+        let blocked = operator(&repo, &unique("throttle-blocked")).await;
+        for _ in 0..5 {
+            attempt(&blocked.username, "wrong", StatusCode::UNAUTHORIZED).await;
+        }
+        attempt(&blocked.username, "wrong", StatusCode::TOO_MANY_REQUESTS).await;
+        attempt(&blocked.username, PASSWORD, StatusCode::TOO_MANY_REQUESTS).await;
+        let stored = repo.get_operator_by_id(blocked.operator_id).await.unwrap();
+        assert!(stored.unwrap().last_login_at.is_none());
+
+        // Another account signs in while the first is throttled.
+        let other = operator(&repo, &unique("throttle-other")).await;
+        attempt(&other.username, PASSWORD, StatusCode::OK).await;
+
+        let cleared = operator(&repo, &unique("throttle-cleared")).await;
+        for _ in 0..4 {
+            attempt(&cleared.username, "wrong", StatusCode::UNAUTHORIZED).await;
+        }
+        attempt(&cleared.username, PASSWORD, StatusCode::OK).await;
+        for _ in 0..5 {
+            attempt(&cleared.username, "wrong", StatusCode::UNAUTHORIZED).await;
+        }
+        attempt(&cleared.username, "wrong", StatusCode::TOO_MANY_REQUESTS).await;
+        attempt(&blocked.username, PASSWORD, StatusCode::TOO_MANY_REQUESTS).await;
+    }
+
+    /// A password change ends every session of that account, not only the one
+    /// that made it, and leaves other accounts signed in.
+    #[tokio::test]
+    async fn password_change_ends_every_session_of_the_account() {
+        assert!(test_settings().http.auth.oidc.is_none());
+        let repo = Arc::new(MockRepository::new());
+        let store = MemoryStore::default();
+        let app = router(AuthMode::Credentials, repo.clone(), store.clone());
+        let target = viewer(&repo, &unique("password-change")).await;
+        let bystander = viewer(&repo, &unique("password-bystander")).await;
+        let me = async |cookie: &str| {
+            request(&app, "GET", "/v1/auth/me", Some(cookie), None)
+                .await
+                .status()
+        };
+        let id = |cookie: &str| -> Id { cookie.split_once('=').unwrap().1.parse().unwrap() };
+
+        let first = login(&app, &target.username).await;
+        let second = login(&app, &target.username).await;
+        let other = login(&app, &bystander.username).await;
+        assert_ne!(first, second);
+        for cookie in [&first, &second, &other] {
+            assert_eq!(me(cookie).await, StatusCode::OK);
+            assert!(store.load(&id(cookie)).await.unwrap().is_some());
+        }
+
+        let new = "second-session-new-password";
+        let response = request(
+            &app,
+            "PUT",
+            &format!("/v1/operators/{}/password", target.operator_id),
+            Some(&first),
+            Some(serde_json::json!({"current_password":PASSWORD,"new_password":new})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        for cookie in [&second, &first] {
+            assert_eq!(me(cookie).await, StatusCode::UNAUTHORIZED);
+            assert!(store.load(&id(cookie)).await.unwrap().is_none());
+        }
+        assert_eq!(me(&other).await, StatusCode::OK);
+        for (password, status) in [(PASSWORD, StatusCode::UNAUTHORIZED), (new, StatusCode::OK)] {
+            let response = sign_in(&app, &target.username, password).await;
+            assert_eq!(response.status(), status);
+        }
+    }
+
     async fn websocket_status(
         app: Router,
         cookie: Option<&str>,
