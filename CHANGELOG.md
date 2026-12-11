@@ -184,6 +184,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, the system store is used as before. No configuration connects
   unverified. See
   [ADR 023](docs/adr/023-rustbgpd-over-grpc.md#amendment-the-configured-ca-is-the-only-trust-anchor).
+- **Database passwords in SQLx warnings stay out of the log.** While building
+  connection options, SQLx logs two warnings that can carry a password: a
+  malformed `.pgpass` or `PGPASSFILE` line, logged whole, and an unrecognized
+  database URL parameter with its value, such as `?passwd=...`. The controller
+  now drops both events before any level filter, so no `log_level` or
+  `RUST_LOG` value shows them. Those two warnings are gone entirely, including
+  the name of an unrecognized parameter. SQLx's other `.pgpass` messages still
+  log. See [observability](docs/reference/configuration.md#observability).
 
 ### Added
 

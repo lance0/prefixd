@@ -730,6 +730,20 @@ per-target directives. To restore notices, use `log_level: debug` or
 whole configured filter unchanged. The shipped Compose and systemd examples
 set `RUST_LOG=sqlx::postgres::notice=warn,info` explicitly.
 
+Two SQLx warnings can carry a database password, so the controller drops them
+before any filter, under every `log_level` and `RUST_LOG` value:
+
+- `Malformed line in pgpass file` (target `sqlx_postgres::options::pgpass`)
+  logs the whole line. SQLx reads `.pgpass`, or the file `PGPASSFILE` names,
+  when the database URL has no password.
+- `ignoring unrecognized connect parameter` (target
+  `sqlx_postgres::options::parse`) logs the parameter's value, such as the
+  password in a mistyped `?passwd=...`.
+
+Neither appears in the log, so check `.pgpass` syntax and database URL
+parameters by hand. SQLx's other `.pgpass` messages, such as a file with loose
+permissions, still log.
+
 Prometheus scrapes unauthenticated `/metrics` on the same `http.listen` API
 listener. There is no separate metrics listener. Keep that listener on a trusted
 management network. Default Compose leaves it unpublished and blocks metrics
