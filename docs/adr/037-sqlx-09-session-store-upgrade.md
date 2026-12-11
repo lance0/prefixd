@@ -96,14 +96,14 @@ tower-sessions-sqlx-store 0.15.1 (2026-11-08) moves to tower-sessions 0.15 and
 stays on sqlx 0.8. Its source is identical to 0.15.0. That allows the work to
 land in two steps, and this plan takes that path:
 
-0. **On the current stack,** land the golden-bytes session test from section 6.
+0. **On the current stack,** land the golden-bytes session test from section 7.
 1. **Sessions:** tower-sessions 0.15.0, tower-sessions-sqlx-store 0.15.1 and
    axum-login 0.19.0, still on sqlx 0.8.6 and Rust 1.89. This step carries the
    axum-login API changes from section 4.
 2. **Database driver:** sqlx 0.9.1, tower-sessions-sqlx-store 0.16.0 and the
    Rust 1.94.0 minimum, with the `time` update that the store requires. This
-   step carries the sqlx changes from section 5, deletes the
-   `CheckedTimestamp` workaround (section 5) and replaces PR 507.
+   step carries the sqlx changes from section 5, including deleting the
+   `CheckedTimestamp` workaround, and replaces PR 507.
 
 The reasons for two steps:
 
