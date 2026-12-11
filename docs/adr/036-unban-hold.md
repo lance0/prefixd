@@ -108,17 +108,39 @@ target, actor, reason and operation ID then stay fixed through every retry.
   that extends the mitigation does the same: another detector still sees the
   attack.
 - **`POST /v1/mitigations/{id}/extend`** clears `deferred_by` in the same
-  write that sets the operator's expiry. It leaves `unban_hold_until`
-  unchanged, because an extension is not a ban.
+  `UPDATE` that raises the operator's expiry. It leaves `unban_hold_until`
+  unchanged, because an extension is not a ban. An extension that would not
+  raise expiry writes nothing today (`extended: false`), so it leaves the
+  deferral in place.
+- **Both clearings** write an `unban_deferral_cleared` audit entry in the same
+  transaction. The entry carries the deferred `operation_id`, the
+  `unban_event_id`, the clearing actor (the re-ban's detector or the
+  operator) and `cleared_by` (`ban` or `operator_extend`).
 - **A ban refused by `max_lifetime_seconds`** changes nothing. `deferred_by`
   stays, and the rule expires at the hold deadline.
+- **A lowered horizon is not restored by a short re-ban.** A re-ban whose
+  `now + ttl` is at or before the lowered `expires_at` clears `deferred_by`
+  but leaves expiry unchanged. The rule then expires at the hold deadline as
+  an ordinary TTL expiry. This is intended: the new ban's own TTL governs, as
+  it would for any extension.
+- **Earlier operator extensions are not protected.** An operator extension
+  made before the deferral is lowered with everything else. This is intended,
+  and no worse than today: without a hold, the same unban withdraws at once.
+  The operator can extend again, which clears the deferral.
 - **Operator single and bulk withdrawal** (the dashboard, both
   `/v1/mitigations` withdraw routes and `prefixdctl mitigations withdraw`) are
   unchanged. They withdraw at once with their own actor, reason and new
   operation ID. Every other non-expiry withdrawal is unchanged as well,
   including the safelist rechecks, ownership loss found by inventory recheck
   and admission retire. A mitigation that reaches a terminal status ends its
-  deferral with it; no other row needs resolving.
+  deferral with it; no other row needs resolving. The shared completion audit
+  (`WithdrawalRequest::audit_entry`) adds `superseded_deferral` with the
+  deferred `operation_id` whenever the finished row still has `deferred_by`
+  from another operation. Every published deferral operation ID therefore
+  ends in exactly one of three audit entries:
+  - a `withdraw` that carries it as its own `operation_id`;
+  - a `withdraw` that names it in `superseded_deferral`;
+  - an `unban_deferral_cleared`.
 
 ### 4. Repeats and replays
 
@@ -131,16 +153,23 @@ The `min()` makes a repeated unban idempotent:
   reconciliation has expired the row, completes the deferral's withdrawal
   with the stored identity instead of minting a new one.
 
-A resend of an unban event ID is resolved per stored target, without a fresh
-selection:
+`begin_unban` stores `unban_deferred_ids` on the unban's event row, in the
+same transaction as `unban_target_ids`: the targets this event deferred or
+found already deferred. A resend of the unban event ID makes no fresh
+selection. It checks each stored target in order and applies the first rule
+that matches:
 
 | Target state | Replay result |
 | --- | --- |
 | Terminal | Done |
 | Pending withdrawal request | Retried, as today |
-| Active with `deferred_by` set | `unban_deferred`; nothing changes |
-| Active, with no deferral or pending request, and `updated_at` later than the unban event's ingestion | Reclaimed by a later ban or extension; skipped without error |
-| Any other active state | `409`, as today |
+| Active with `deferred_by` set, naming any event | `unban_deferred`; nothing changes. A second unban's replay can name the first event |
+| Active with no deferral or pending request, and listed in this event's `unban_deferred_ids` | Reclaimed by a ban or operator extension, the only writes that clear a deferral; skipped without error |
+| Anything else, such as an immediate target or a record from before this change | `409`, as today |
+
+The replay rule reads only stored target sets. It does not use timestamps,
+which come from two clocks (section 8), or the event outcome, which is per
+event and can be missing after a crash.
 
 The response status is `unban_deferred` when any target is deferred, and
 `withdrawn` otherwise. A failed immediate delete still returns `503` with its
@@ -216,13 +245,22 @@ implementation in production. The following use it instead of `Utc::now()`:
 
 - ban admission and `Mitigation::extend_ttl`, which takes `now`
 - the unban hold check
-- operator extension (`validate_live`)
 - `expire_mitigations` and the `now` it binds in `expired_mitigation_inventory`
 - `reconcile`
 - the owner check in `validate_withdrawal_owner`
 
 Expiry already binds a Rust timestamp rather than SQL `NOW()`, so the
-due-check has no second clock.
+due-check uses the injected clock.
+
+Operator extension is the one exception and keeps the database clock. Its
+write (`extend_flowspec_lifetime` in `src/db/repository.rs`) reads
+`clock_timestamp()` after `SELECT … FOR UPDATE`, so a rule that expired while
+the lock was awaited is not revived. It also decides the new expiry from that
+exact sample, so a backward wall-clock step cannot shorten the existing
+horizon. A Rust timestamp would be taken before the lock wait and reopen that
+race. In production both clocks are the system clock. Tests of the operator
+path use real time and assert only its effect on `deferred_by` and expiry;
+they never combine it with fake-time deadlines.
 
 ### 9. Schema, retention and compatibility surfaces
 
@@ -237,9 +275,17 @@ A new numbered migration adds nullable columns to `mitigations`:
 - `deferred_unban_reason`
 - `deferred_unban_at`
 
+It also adds a nullable `events.unban_deferred_ids UUID[]` (section 4).
+
 A `CHECK` constraint requires the `deferred_unban_*` columns to be all set or
-all null. Adding nullable columns rewrites no row. There is no new table. The
-retention prune in `docs/how-to/troubleshooting.md` keeps an event referenced
+all null. Adding nullable columns rewrites no row. Adding the `CHECK` does
+not rewrite `mitigations`, but it scans the table while holding the migration
+lock, within the migration's `lock_timeout`. The upgrade note says so. There
+is no new table.
+
+`deferred_unban_*` stays on terminal rows as retention history. The API
+exposes `deferred_by` only while the mitigation is active, and returns null
+afterward; the audit log keeps the record. The retention prune in `docs/how-to/troubleshooting.md` keeps an event referenced
 by a retained mitigation's `deferred_unban_event_id`, as it already does for
 `triggering_event_id` and `last_event_id`, so the unban's replay record
 outlives its deferral.
@@ -249,14 +295,14 @@ CHANGELOG entry:
 
 | Surface | Change |
 | --- | --- |
-| Mitigation JSON (`GET /v1/mitigations`, `GET /v1/mitigations/{id}`, WebSocket `mitigation`) | Adds `unban_hold_until` and `deferred_by` (null, or `{operation_id, event_id, source, deferred_at}`). `expires_at` drops to the hold deadline on deferral |
+| Mitigation JSON (`GET /v1/mitigations`, `GET /v1/mitigations/{id}`, WebSocket `mitigation`) | Adds `unban_hold_until` and `deferred_by` (`{operation_id, event_id, source, deferred_at}` while active, otherwise null). `expires_at` drops to the hold deadline on deferral |
 | Ingest `status` (`/v1/events`, batch, `/v1/signals/*`) | New value `unban_deferred`. The Alertmanager and webhook result structs keep their single `mitigation_id` (the first target); the full list is in the event's `outcome_mitigation_ids` |
 | Event outcomes | New `unban_deferred`. It is write-once, so it stays `unban_deferred` after the rule is withdrawn; the mitigation's status is authoritative. An older controller reads it as `not_recorded` |
-| Audit log | New action `unban_deferred` (detector actor; `operation_id`, `source`, `unban_event_id`, `hold_until`). The completion `withdraw` entry adds `deferred_at` |
+| Audit log | New action `unban_deferred` (detector actor; `operation_id`, `source`, `unban_event_id`, `hold_until`). New action `unban_deferral_cleared` (clearing actor; `operation_id`, `unban_event_id`, `cleared_by`). The completion `withdraw` entry adds `deferred_at` for a deferred unban, and `superseded_deferral` when another operation ends a deferred row |
 | Metrics | New counter `prefixd_unbans_deferred_total{pop}`. Completion counts in `prefixd_mitigations_withdrawn_total{reason="detector_unban"}`. No `source` label, to keep cardinality bounded |
 | WebSocket | No new frame type. Deferral and clearing broadcast `mitigation_updated` |
 | Configuration and its API | New `timers.unban_hold_seconds` and playbook `unban_hold_seconds`; `GET /v1/config/settings` drops `quiet_period_after_withdraw_seconds` |
-| Database schema | The columns above |
+| Database schema | The `mitigations` columns, their `CHECK`, and `events.unban_deferred_ids` |
 
 Documentation and code that enumerate unban statuses or event outcomes and
 must change together:
@@ -325,8 +371,9 @@ sleep.
 
 1. **Ban, unban, ban under a controlled clock.** With a 300-second hold: a ban
    at `t`, then an unban at `t + 10`, is deferred. A ban at `t + 40` extends,
-   clears `deferred_by` and restores the TTL. The mock announcer records one
-   add and no delete.
+   clears `deferred_by`, restores the TTL and writes `unban_deferral_cleared`
+   with the deferred operation ID and the re-ban's actor. The mock announcer
+   records one add and no delete.
 2. **Deferred and audited, with the boundary.** An unban inside the hold
    answers `unban_deferred`, records the outcome, writes the audit entry,
    counts the metric, and leaves the rule active with `expires_at` equal to
@@ -338,7 +385,8 @@ sleep.
    Negative control: with the attribution branch removed, the same test must
    fail on a `TTL expired` system request.
 4. **Manual withdrawal inside the hold.** It withdraws at once with the
-   operator's actor, reason and a new operation ID. No later pass sends a
+   operator's actor, reason and a new operation ID, and its audit names the
+   deferred operation ID in `superseded_deferral`. No later pass sends a
    second delete.
 5. **Never past `max_ttl_seconds`.** With a hold longer than the remaining
    TTL, `expires_at` never increases. A playbook override above the step TTL
@@ -346,12 +394,21 @@ sleep.
    with the `min(…, expires_at)` cap removed, the test must fail.
 6. **Negative control for the hold.** With the hold set to `0`, the same ban,
    unban, ban sequence produces three speaker mutations: add, delete, add.
-7. **Repeats and replay.** A second unban with a new event ID inside the hold
-   keeps the first operation ID. A mixed replay, with one target past its hold
-   and pending and one deferred, retries the first and answers
-   `unban_deferred`. A replay after a re-ban answers without `409`.
-8. **Edges.** A ban refused by `max_lifetime_seconds` leaves `deferred_by`. An
-   operator extend clears it. A restart after a missed deadline withdraws with
+7. **Repeats and replay.** These cases cover each replay rule in order:
+   - A second unban with a new event ID inside the hold keeps the first
+     operation ID and lists the target in its own `unban_deferred_ids`. Its
+     replay answers `unban_deferred` while the first event's deferral stands.
+   - A mixed replay, with one target past its hold and pending and one
+     deferred, retries the first and answers `unban_deferred`.
+   - A replay after a re-ban or operator extend cleared the deferral skips
+     that target and answers without `409`.
+   - A replay of an immediate target that is active with no pending request,
+     or of a record without `unban_deferred_ids`, still answers `409`.
+8. **Edges.** A ban refused by `max_lifetime_seconds` leaves `deferred_by`.
+   A re-ban whose `now + ttl` falls before the lowered expiry clears it and
+   then ends as an ordinary TTL expiry. An operator extend, run on real time,
+   clears it and writes `unban_deferral_cleared` with the operator as actor.
+   A terminal row returns `deferred_by: null`. A restart after a missed deadline withdraws with
    detector attribution before repair. A standby does nothing. A delete that
    times out stays pending under the deferral's operation ID. Every ingest
    path (`/v1/events`, batch and each `/v1/signals/*` adapter that unbans)
