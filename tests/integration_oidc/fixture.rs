@@ -9,10 +9,12 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
+use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -265,10 +267,23 @@ pub struct Behavior {
     pub token_fields: Value,
     pub faults: HashMap<&'static str, Fault>,
     pub hits: HashMap<String, usize>,
-    /// The client address of each request, which shows reused connections.
-    pub clients: Vec<SocketAddr>,
+    /// The connection each request arrived on, which shows reused connections.
+    pub connections: Vec<Connection>,
     pub token_requests: Vec<HashMap<String, String>>,
     codes: HashMap<String, Code>,
+}
+
+/// One accepted connection, numbered when the issuer accepts it. A client
+/// address is not an identity: a closed connection's port can be used again
+/// for the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Connection(u64);
+
+impl Connected<SocketAddr> for Connection {
+    fn connect_info(_: SocketAddr) -> Self {
+        static ACCEPTED: AtomicU64 = AtomicU64::new(0);
+        Self(ACCEPTED.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 pub struct Issuer {
@@ -542,7 +557,7 @@ impl Issuer {
             token_fields: json!({}),
             faults: HashMap::new(),
             hits: HashMap::new(),
-            clients: Vec::new(),
+            connections: Vec::new(),
             token_requests: Vec::new(),
             codes: HashMap::new(),
         }));
@@ -561,12 +576,12 @@ impl Issuer {
                 ),
             )
             .with_state((url.clone(), behavior.clone(), signing_keys.clone()));
-        let clients = behavior.clone();
+        let connections = behavior.clone();
         let router = router.layer(axum::middleware::from_fn(
-            move |ConnectInfo(client): ConnectInfo<SocketAddr>,
+            move |ConnectInfo(connection): ConnectInfo<Connection>,
                   request: Request<Body>,
                   next: axum::middleware::Next| {
-                clients.lock().unwrap().clients.push(client);
+                connections.lock().unwrap().connections.push(connection);
                 next.run(request)
             },
         ));
@@ -600,7 +615,7 @@ impl Issuer {
             .handle(handle.clone());
         let service = router
             .clone()
-            .into_make_service_with_connect_info::<SocketAddr>();
+            .into_make_service_with_connect_info::<Connection>();
         let task = tokio::spawn(async move { server.serve(service).await.unwrap() });
         (handle, task)
     }
