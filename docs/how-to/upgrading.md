@@ -219,9 +219,9 @@ limit. Sign out of a shared or unattended screen. A directory (SSO) session
 still ends at its grant deadline, `http.auth.oidc.max_session_seconds` after
 sign-in.
 
-Nothing needs to change, and the schema does not change. A session signed in
-before the upgrade keeps its 7-day expiry, because it has no recorded sign-in
-time, and gets the new limits at its next sign-in. A script that signs in with
+No configuration change is needed, and the schema does not change. A session
+signed in before the upgrade keeps its 7-day expiry, because it has no recorded
+sign-in time, and gets the new limits at its next sign-in. A script that signs in with
 curl should save cookies as well as send them (`-c` and `-b` on the same file),
 so it keeps the session's refreshed cookie.
 

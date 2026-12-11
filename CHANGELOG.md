@@ -140,7 +140,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   days after its sign-in.** A session ends after 7 days without a request, and
   the dashboard's own refreshes count as requests, so a dashboard left open on
   screen stays signed in until the 30-day limit. Sign out of a shared or
-  unattended screen. Nothing needs to change to upgrade. See
+  unattended screen. No configuration change is needed. A script that signs in
+  with a cookie jar should save the refreshed cookie as well as send it (curl
+  `-c` and `-b` on the same file). See
   [dashboard session lifetime](docs/how-to/upgrading.md#dashboard-session-lifetime).
 
 ### Security

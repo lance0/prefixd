@@ -775,10 +775,8 @@ pub async fn released_session(
     password_hash: &str,
 ) -> Browser {
     let backend = released::Backend(released::User(operator, password_hash.into()));
-    let sessions = prefixd::auth::session_layer(
-        tower_sessions_sqlx_store::PostgresStore::new(pool.clone()),
-        true,
-    );
+    let sessions = prefixd::auth::SessionCookie::new(true)
+        .layer(tower_sessions_sqlx_store::PostgresStore::new(pool.clone()));
     let app = axum::Router::new()
         .route(
             "/login",

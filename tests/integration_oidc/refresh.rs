@@ -22,6 +22,38 @@ use crate::fixture::{Browser, PASSWORD, Reply, World, issuer_test, router};
 
 const WEEK: i64 = 7 * 86_400;
 
+/// Controller state on `ctx`'s database. `standby` installs a fence this
+/// controller does not hold.
+fn state(ctx: &TestContext, mode: AuthMode, secure: Option<bool>, standby: bool) -> Arc<AppState> {
+    let mut settings = ctx.state.settings.clone();
+    settings.http.auth.mode = mode;
+    settings.http.secure_cookies = secure;
+    assert!(settings.http.auth.oidc.is_none());
+    if mode == AuthMode::Mtls {
+        // Router-level requests stand for requests after native TLS verified
+        // the client certificate; the paths are never opened here.
+        settings.http.tls = Some(prefixd::config::TlsConfig {
+            cert_path: "cert.pem".into(),
+            key_path: "key.pem".into(),
+            ca_path: Some("ca.pem".into()),
+        });
+    }
+    let state = AppState::new(
+        settings,
+        crate::common::test_inventory(),
+        crate::common::test_playbooks(),
+        ctx.repo.clone(),
+        Arc::new(prefixd::bgp::MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    if standby {
+        let fence = Arc::new(prefixd::fence::ControllerFence::new(false));
+        return state.with_fence(fence).unwrap();
+    }
+    state
+}
+
 /// A controller with password sign-in only, and one Viewer.
 struct Local {
     ctx: TestContext,
@@ -34,10 +66,10 @@ struct Local {
 
 impl Local {
     async fn new() -> Self {
-        Self::with_secure_cookies(None).await
+        Self::with(None, false).await
     }
 
-    async fn with_secure_cookies(secure: Option<bool>) -> Self {
+    async fn with(secure: Option<bool>, standby: bool) -> Self {
         use argon2::PasswordHasher;
         let ctx = TestContext::new().await;
         let username = format!("local-{}", uuid::Uuid::new_v4().simple());
@@ -55,19 +87,8 @@ impl Local {
             )
             .await
             .unwrap();
-        let mut settings = ctx.state.settings.clone();
-        settings.http.auth.mode = AuthMode::Credentials;
-        settings.http.secure_cookies = secure;
-        assert!(settings.http.auth.oidc.is_none());
-        let state = AppState::new(
-            settings,
-            crate::common::test_inventory(),
-            crate::common::test_playbooks(),
-            ctx.repo.clone(),
-            Arc::new(prefixd::bgp::MockAnnouncer::new()),
-            ".".into(),
-        )
-        .unwrap();
+        let state = state(&ctx, AuthMode::Credentials, secure, standby);
+        assert_eq!(state.fence.is_active(), !standby);
         let app = router(&ctx, state.clone()).await;
         Self {
             ctx,
@@ -131,13 +152,20 @@ impl Hold {
     }
 }
 
-/// The `Set-Cookie` value for the dashboard session, if the response has one.
+/// The response's dashboard session `Set-Cookie`, if any. A response never
+/// sets that cookie twice.
 fn session_cookie(headers: &HeaderMap) -> Option<String> {
-    headers
+    let cookies: Vec<String> = headers
         .get_all(header::SET_COOKIE)
         .iter()
         .map(|set| set.to_str().unwrap().to_owned())
-        .find(|set| set.starts_with("id="))
+        .filter(|set| set.starts_with("id="))
+        .collect();
+    assert!(
+        cookies.len() <= 1,
+        "more than one session cookie: {cookies:?}"
+    );
+    cookies.into_iter().next()
 }
 
 fn max_age(cookie: &str) -> i64 {
@@ -194,6 +222,30 @@ async fn age(pool: &PgPool, id: &str, interval: &str) {
     assert_eq!(aged, 1);
 }
 
+/// Set the session to expire `interval` from now, by the database clock.
+async fn expire_in(pool: &PgPool, id: &str, interval: &str) {
+    let set = sqlx::query(
+        "UPDATE tower_sessions.session SET expiry_date = NOW() + $2::interval WHERE id = $1",
+    )
+    .bind(id)
+    .bind(interval)
+    .execute(pool)
+    .await
+    .unwrap()
+    .rows_affected();
+    assert_eq!(set, 1);
+}
+
+/// Assert that `reply` extended the session to a week from now.
+async fn assert_extended(pool: &PgPool, id: &str, reply: &Reply, case: &str) {
+    let cookie = session_cookie(&reply.headers)
+        .unwrap_or_else(|| panic!("{case}: the cookie is not sent again: {reply:?}"));
+    assert!(cookie.starts_with(&format!("id={id};")), "{case}: {cookie}");
+    assert_eq!(max_age(&cookie), WEEK, "{case}");
+    let left = left(pool, id).await;
+    assert!((left - WEEK as f64).abs() < 5.0, "{case}: {left}s left");
+}
+
 #[tokio::test]
 async fn a_request_gives_an_idle_session_another_week() {
     let l = Local::new().await;
@@ -201,21 +253,90 @@ async fn a_request_gives_an_idle_session_another_week() {
     let id = browser.session().unwrap();
     age(&l.ctx.pool, &id, "3 days").await;
     assert!(left(&l.ctx.pool, &id).await < 4.0 * 86_400.0 + 5.0);
+    let (data, _) = stored(&l.ctx.pool, &id).await.unwrap();
 
     let reply = browser.get(&l.app, "/v1/auth/me").await;
     assert_eq!(reply.status, StatusCode::OK);
-    let cookie = session_cookie(&reply.headers).expect("the cookie is sent again");
-    assert!(cookie.starts_with(&format!("id={id};")), "{cookie}");
-    assert_eq!(max_age(&cookie), WEEK);
-    let left = left(&l.ctx.pool, &id).await;
-    assert!((left - WEEK as f64).abs() < 5.0, "{left}s left");
-    assert_eq!(browser.session(), Some(id));
+    assert_extended(&l.ctx.pool, &id, &reply, "me").await;
+    assert_eq!(browser.session(), Some(id.clone()));
+    // Only the expiry moved. A request that changed the session would have it
+    // saved with a fresh week, past the 30-day limit.
+    assert_eq!(stored(&l.ctx.pool, &id).await.unwrap().0, data);
+}
+
+#[tokio::test]
+async fn a_denied_or_failed_request_still_extends_the_session() {
+    let l = Local::new().await;
+    let mut browser = l.signed_in().await;
+    let id = browser.session().unwrap();
+    let missing = format!("/v1/mitigations/{}", uuid::Uuid::new_v4());
+    for (path, status) in [
+        ("/v1/operators", StatusCode::FORBIDDEN),
+        (missing.as_str(), StatusCode::NOT_FOUND),
+    ] {
+        age(&l.ctx.pool, &id, "3 days").await;
+        let reply = browser.get(&l.app, path).await;
+        assert_eq!(reply.status, status, "{path}");
+        assert_extended(&l.ctx.pool, &id, &reply, path).await;
+    }
+}
+
+#[tokio::test]
+async fn a_websocket_upgrade_extends_the_session() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = Local::new().await;
+    let browser = l.signed_in().await;
+    let id = browser.session().unwrap();
+    age(&l.ctx.pool, &id, "3 days").await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = l.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "GET /v1/ws/feed HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\n\
+         Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nCookie: id={id}\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let mut headers = HeaderMap::new();
+    for line in head.lines().skip(1).filter(|line| !line.is_empty()) {
+        let (name, value) = line.split_once(':').unwrap();
+        headers.append(
+            header::HeaderName::from_bytes(name.trim().as_bytes()).unwrap(),
+            value.trim().parse().unwrap(),
+        );
+    }
+    let reply = Reply {
+        status: StatusCode::SWITCHING_PROTOCOLS,
+        headers,
+        body: String::new(),
+    };
+    assert_extended(&l.ctx.pool, &id, &reply, "upgrade").await;
+}
+
+#[tokio::test]
+async fn a_standby_controller_extends_sessions_too() {
+    let l = Local::with(None, true).await;
+    let mut browser = l.signed_in().await;
+    let id = browser.session().unwrap();
+    age(&l.ctx.pool, &id, "3 days").await;
+    let reply = browser.get(&l.app, "/v1/auth/me").await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_extended(&l.ctx.pool, &id, &reply, "standby").await;
 }
 
 #[tokio::test]
 async fn a_refreshed_cookie_differs_from_the_sign_in_cookie_only_in_max_age() {
     for secure in [true, false] {
-        let l = Local::with_secure_cookies(Some(secure)).await;
+        let l = Local::with(Some(secure), false).await;
         let body = json!({"username": l.username, "password": PASSWORD}).to_string();
         let request = Request::post("/v1/auth/login")
             .header(header::CONTENT_TYPE, "application/json")
@@ -245,11 +366,12 @@ async fn a_refreshed_cookie_differs_from_the_sign_in_cookie_only_in_max_age() {
 }
 
 #[tokio::test]
-async fn a_request_within_the_hour_writes_nothing() {
+async fn the_refresh_writes_at_most_once_an_hour() {
     let l = Local::new().await;
     let mut browser = l.signed_in().await;
     let id = browser.session().unwrap();
-    age(&l.ctx.pool, &id, "30 minutes").await;
+    // Just inside the hour: nothing is written, whatever the route.
+    expire_in(&l.ctx.pool, &id, "6 days 23 hours 1 minute").await;
     let before = stored(&l.ctx.pool, &id).await;
     for path in ["/v1/auth/me", "/v1/mitigations"] {
         let reply = browser.get(&l.app, path).await;
@@ -257,6 +379,10 @@ async fn a_request_within_the_hour_writes_nothing() {
         assert_eq!(session_cookie(&reply.headers), None, "{path}");
         assert_eq!(stored(&l.ctx.pool, &id).await, before, "{path}");
     }
+    // Just past it: extended.
+    expire_in(&l.ctx.pool, &id, "6 days 22 hours 59 minutes").await;
+    let reply = browser.get(&l.app, "/v1/auth/me").await;
+    assert_extended(&l.ctx.pool, &id, &reply, "past the hour").await;
 }
 
 #[tokio::test]
@@ -264,7 +390,14 @@ async fn an_active_session_ends_30_days_after_its_sign_in() {
     let l = Local::new().await;
     let mut browser = l.signed_in().await;
     let id = browser.session().unwrap();
-    // Sign-in 29.5 days ago: the cap is 12 hours away.
+    // Signed in 29.5 days ago by the database clock, so every check below
+    // uses that one clock.
+    let signed_in: i64 = sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM NOW() - INTERVAL '29 days 12 hours')::bigint",
+    )
+    .fetch_one(&l.ctx.pool)
+    .await
+    .unwrap();
     let session = tower_sessions::Session::new(
         Some(id.parse().unwrap()),
         Arc::new(tower_sessions_sqlx_store::PostgresStore::new(
@@ -272,30 +405,35 @@ async fn an_active_session_ends_30_days_after_its_sign_in() {
         )),
         None,
     );
-    let signed_in = tower_sessions::cookie::time::OffsetDateTime::now_utc().unix_timestamp()
-        - (29 * 86_400 + 12 * 3_600);
     session
         .insert(prefixd::auth::SIGNED_IN_AT, signed_in)
         .await
         .unwrap();
     session.save().await.unwrap();
-    sqlx::query(
-        "UPDATE tower_sessions.session SET expiry_date = NOW() + INTERVAL '1 hour' WHERE id = $1",
-    )
-    .bind(&id)
-    .execute(&l.ctx.pool)
-    .await
-    .unwrap();
+    expire_in(&l.ctx.pool, &id, "1 hour").await;
 
     let reply = browser.get(&l.app, "/v1/auth/me").await;
     assert_eq!(reply.status, StatusCode::OK);
     let cookie = session_cookie(&reply.headers).expect("extended to the cap");
-    let cap = 12.0 * 3_600.0;
-    assert!((max_age(&cookie) as f64 - cap).abs() < 5.0, "{cookie}");
-    let left = left(&l.ctx.pool, &id).await;
+    let (expiry, left): (f64, f64) = sqlx::query_as(
+        "SELECT EXTRACT(EPOCH FROM expiry_date)::float8, \
+         EXTRACT(EPOCH FROM expiry_date - NOW())::float8 \
+         FROM tower_sessions.session WHERE id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&l.ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        expiry,
+        (signed_in + 30 * 86_400) as f64,
+        "not sign-in + 30 days"
+    );
+    let twelve_hours = 12.0 * 3_600.0;
+    assert!((left - twelve_hours).abs() < 5.0, "{left}s left");
     assert!(
-        (left - cap).abs() < 5.0,
-        "{left}s left, not the 12 hours to the cap"
+        (max_age(&cookie) as f64 - left).abs() < 5.0,
+        "{cookie}, {left}s left"
     );
     // At the cap, a later request extends nothing.
     let before = stored(&l.ctx.pool, &id).await;
@@ -324,18 +462,7 @@ async fn a_session_stored_before_the_sign_in_time_is_not_extended() {
     let id = browser.session().unwrap();
     age(&ctx.pool, &id, "3 days").await;
     let before = stored(&ctx.pool, &id).await;
-    let mut settings = ctx.state.settings.clone();
-    settings.http.auth.mode = AuthMode::Credentials;
-    let state = AppState::new(
-        settings,
-        crate::common::test_inventory(),
-        crate::common::test_playbooks(),
-        ctx.repo.clone(),
-        Arc::new(prefixd::bgp::MockAnnouncer::new()),
-        ".".into(),
-    )
-    .unwrap();
-    let app = router(&ctx, state).await;
+    let app = router(&ctx, state(&ctx, AuthMode::Credentials, None, false)).await;
 
     let reply = browser.get(&app, "/v1/auth/me").await;
     assert_eq!(reply.status, StatusCode::OK, "the released session loads");
@@ -396,10 +523,9 @@ async fn a_sign_in_during_a_request_stays_done() {
     let mut hold = l.hold().await;
     let held = hold.start(&browser).await;
     // Signing in again in another tab rotates the session.
-    assert_eq!(
-        browser.password(&l.app, &l.username).await.status,
-        StatusCode::OK
-    );
+    let reply = browser.password(&l.app, &l.username).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert!(session_cookie(&reply.headers).is_some());
     let new = browser.session().unwrap();
     assert_ne!(new, old);
     hold.go.send(()).unwrap();
@@ -429,14 +555,7 @@ async fn a_session_that_expires_during_a_request_is_not_extended() {
     age(&l.ctx.pool, &id, "3 days").await;
     let mut hold = l.hold().await;
     let held = hold.start(&browser).await;
-    sqlx::query(
-        "UPDATE tower_sessions.session SET expiry_date = NOW() - INTERVAL '1 second' \
-         WHERE id = $1",
-    )
-    .bind(&id)
-    .execute(&l.ctx.pool)
-    .await
-    .unwrap();
+    expire_in(&l.ctx.pool, &id, "-1 second").await;
     hold.go.send(()).unwrap();
     let reply = held.await.unwrap();
     assert_eq!(session_cookie(&reply.headers), None);
@@ -475,6 +594,24 @@ async fn token_requests_and_refused_sessions_extend_nothing() {
         .unwrap();
     assert!(browser.me(&l.app).await.is_none());
     assert_eq!(stored(&l.ctx.pool, &id).await, before);
+}
+
+/// `mtls` mode authenticates by client certificate and ignores sessions, but
+/// a cookie left from an earlier `credentials` deployment still loads its user.
+#[tokio::test]
+async fn an_mtls_controller_extends_no_leftover_session() {
+    let l = Local::new().await;
+    let mut browser = l.signed_in().await;
+    let id = browser.session().unwrap();
+    age(&l.ctx.pool, &id, "3 days").await;
+    let before = stored(&l.ctx.pool, &id).await;
+    let mtls = router(&l.ctx, state(&l.ctx, AuthMode::Mtls, None, false)).await;
+    for path in ["/v1/mitigations", "/v1/auth/me"] {
+        let reply = browser.get(&mtls, path).await;
+        assert!(reply.status.is_success(), "{path}: {reply:?}");
+        assert_eq!(session_cookie(&reply.headers), None, "{path}");
+        assert_eq!(stored(&l.ctx.pool, &id).await, before, "{path}");
+    }
 }
 
 // A directory session ends with its grant, so a request never extends it.

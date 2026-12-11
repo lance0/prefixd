@@ -90,7 +90,11 @@ again, undoing the logout.
   refreshes itself from staying signed in forever. Both are constants in
   `src/auth/mod.rs`, not configuration.
 - Every sign-in stores its time in the session. A session saved before that has
-  none and is never extended; it ends 7 days after its last save.
+  none and is never extended; it ends 7 days after its last save. The sign-in
+  time is the controller's clock, and the cap is exact to within host/database
+  skew.
+- Only a sign-in and a logout change a session. The session layer saves any
+  other change with a fresh 7-day expiry, which would lift the 30-day limit.
 - A middleware directly inside the auth layer runs after the handler. When the
   request did not change the session and a password user loaded from it, it
   calls `RepositoryTrait::extend_session`. That runs one `UPDATE` of the
@@ -99,8 +103,12 @@ again, undoing the logout.
   expired, and only when the change moves the expiry later by more than an
   hour. It uses the database clock, as session cleanup does.
 - The middleware re-sends the cookie only when that row changed. The cookie
-  has the session layer's name and attributes, and a `Max-Age` of the time
-  left. It never saves the session or changes its data.
+  comes from the same `SessionCookie` value as the session layer, so it has the
+  same name and attributes, with a `Max-Age` of the time left. It never saves
+  the session or changes its data.
+- Only `credentials` mode extends sessions. In `mtls` mode no session
+  authenticates a request, though a cookie left from an earlier `credentials`
+  deployment still loads its user.
 - A directory session is not extended. It ends at its grant deadline, which
   the `oidc_grants` table limits to 24 hours after sign-in.
 - Every signed-in HTTP request counts, whatever its status, including the
@@ -108,7 +116,8 @@ again, undoing the logout.
   removes the cookie before the session loads, so it extends nothing. Nor does
   a request whose session loads no user. Standby controllers extend sessions
   too: a session row is not routing state, and a standby already writes
-  session rows at sign-in, logout and cleanup.
+  session rows at sign-in, logout and cleanup. `extend_session` does not check
+  the controller fence, and a test extends a session on a standby.
 
 **Why this cannot undo a logout.** An `UPDATE` never inserts. If a logout,
 sign-in or cleanup deletes the row first, the `UPDATE` changes nothing and no
@@ -117,6 +126,17 @@ cookie is sent. PostgreSQL row locks serialize a concurrent `UPDATE` and
 `UPDATE` runs first, the delete still removes the row, and the cookie the
 request sent names a session that no longer exists. The next request finds no
 row, and the session layer removes the cookie.
+
+**Known limitation.** A refresh can commit just before a concurrent sign-in
+rotates the session, yet reach the browser after the sign-in's response. The
+browser then keeps the old, deleted session's cookie, and its next request is
+signed out. This needs a local user who is already signed in to sign in again,
+or start a directory sign-in in another tab, while an hourly refresh is in
+flight. The only effect is signing in again: the old row is gone, so the stale
+cookie grants nothing. With the same ordering, a logout ends signed out
+anyway. The alternative, a cookie with an absolute lifetime and an idle expiry
+kept only on the server, fights tower-sessions, which sets the cookie and row
+expiry together.
 
 **Consequences.**
 
