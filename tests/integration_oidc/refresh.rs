@@ -10,12 +10,14 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use prefixd::AppState;
+use prefixd::auth::{AuthBackend, AuthLayer, SessionCookie};
 use prefixd::config::AuthMode;
 use prefixd::domain::OperatorRole;
 use serde_json::json;
 use sqlx::PgPool;
 use tokio::sync::oneshot;
 use tower::ServiceExt;
+use tower_sessions_sqlx_store::PostgresStore;
 
 use crate::common::TestContext;
 use crate::fixture::{Browser, PASSWORD, Reply, World, issuer_test, router};
@@ -54,6 +56,17 @@ fn state(ctx: &TestContext, mode: AuthMode, secure: Option<bool>, standby: bool)
     state
 }
 
+/// The production auth layer without its cleanup task, which deletes expired
+/// sessions at unpredictable points. Tests here load expired rows and assert
+/// on what each request left behind, so nothing else may delete them.
+fn layer(ctx: &TestContext, state: &AppState) -> AuthLayer<PostgresStore> {
+    AuthLayer::new(
+        PostgresStore::new(ctx.pool.clone()),
+        AuthBackend::new(ctx.repo.clone(), state.settings.http.auth.clone()),
+        SessionCookie::new(state.settings.http.secure_cookies()),
+    )
+}
+
 /// A controller with password sign-in only, and one Viewer.
 struct Local {
     ctx: TestContext,
@@ -89,7 +102,7 @@ impl Local {
             .unwrap();
         let state = state(&ctx, AuthMode::Credentials, secure, standby);
         assert_eq!(state.fence.is_active(), !standby);
-        let app = router(&ctx, state.clone()).await;
+        let app = prefixd::api::create_router(state.clone(), layer(&ctx, &state));
         Self {
             ctx,
             state,
@@ -121,13 +134,7 @@ impl Local {
                 go.await.unwrap();
             }
         });
-        let layer = prefixd::auth::create_auth_layer(
-            self.ctx.pool.clone(),
-            self.ctx.repo.clone(),
-            self.state.settings.http.auth.clone(),
-            self.state.settings.http.secure_cookies(),
-        )
-        .await;
+        let layer = layer(&self.ctx, &self.state);
         let app =
             prefixd::api::with_sessions(Router::new().route("/hold", route), &self.state, layer)
                 .with_state(self.state.clone());
@@ -556,17 +563,55 @@ async fn a_session_that_expires_during_a_request_is_not_extended() {
     let mut hold = l.hold().await;
     let held = hold.start(&browser).await;
     expire_in(&l.ctx.pool, &id, "-1 second").await;
+    let before = stored(&l.ctx.pool, &id).await;
+    assert!(before.is_some());
     hold.go.send(()).unwrap();
     let reply = held.await.unwrap();
     assert_eq!(session_cookie(&reply.headers), None);
-    // Cleanup may already have deleted it.
-    let live: Option<bool> =
-        sqlx::query_scalar("SELECT expiry_date > NOW() FROM tower_sessions.session WHERE id = $1")
-            .bind(&id)
-            .fetch_optional(&l.ctx.pool)
-            .await
-            .unwrap();
-    assert_ne!(live, Some(true), "an expired session was extended");
+    assert_eq!(
+        stored(&l.ctx.pool, &id).await,
+        before,
+        "an expired session was extended"
+    );
+}
+
+/// A new request with a session past its expiry is refused, extends nothing
+/// and removes the cookie, whether the session sat idle for a week or its expiry is simply
+/// behind it. One with an hour left still works.
+#[tokio::test]
+async fn local_session_past_expiry_is_refused_and_not_extended() {
+    let l = Local::new().await;
+    let pool = &l.ctx.pool;
+    for (case, idle) in [("idle a week", true), ("expired", false)] {
+        let id = l.signed_in().await.session().unwrap();
+        if idle {
+            age(pool, &id, "7 days 1 second").await;
+        } else {
+            expire_in(pool, &id, "-1 second").await;
+        }
+        let before = stored(pool, &id).await;
+        assert!(before.is_some(), "{case}");
+        // The old cookie stays refused.
+        for _ in 0..2 {
+            let mut stale = Browser::default();
+            stale.cookies.insert("id".into(), id.clone());
+            let reply = stale.get(&l.app, "/v1/auth/me").await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{case}: {reply:?}");
+            // The only cookie sent removes the dead one; nothing renews it.
+            let removal = session_cookie(&reply.headers).unwrap_or_default();
+            assert!(removal.starts_with("id=;"), "{case}: {removal}");
+            assert_eq!(max_age(&removal), 0, "{case}");
+            // Still there and unchanged, so this request loaded it.
+            assert_eq!(stored(pool, &id).await, before, "{case}: extended");
+        }
+    }
+
+    let mut browser = l.signed_in().await;
+    let id = browser.session().unwrap();
+    expire_in(pool, &id, "1 hour").await;
+    let reply = browser.get(&l.app, "/v1/auth/me").await;
+    assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
+    assert_extended(pool, &id, &reply, "an hour left").await;
 }
 
 #[tokio::test]
