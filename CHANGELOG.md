@@ -370,7 +370,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The controller's 401 now carries a JSON error message, and the CLI showed the
   hint only when the body was empty. It now keeps the message and adds the hint
   whenever no credential was sent. When a token or session cookie was sent, it
-  says that credential was rejected instead, without printing it.
+  says that credential was rejected instead, without printing it. An empty or
+  whitespace-only token or session cookie, such as `PREFIXD_TOKEN=`, now counts
+  as unset: prefixdctl no longer sends an empty `Authorization: Bearer` header
+  or calls it rejected, and `PREFIXD_TOKEN=` beside `PREFIXD_TOKEN_FILE` uses
+  the file instead of failing as two token sources.
 - A request whose session ends while it waits for its body or for the database can
   no longer create an operator or API token, or change a password. It gets `401`.
 - Having no CA certificates no longer stops the controller because of alerts or

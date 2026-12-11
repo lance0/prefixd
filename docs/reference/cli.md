@@ -99,8 +99,15 @@ controller would use only the token. A token together with `user:password` in
 `--api` (`PREFIXD_API`) is a usage error too: the userinfo would become an
 `Authorization: Basic` header beside the token, which the controller refuses.
 
-`PREFIXD_API_TOKEN` is no longer read. When it is set and `PREFIXD_TOKEN` is
-not, prefixdctl warns `PREFIXD_API_TOKEN is set but no longer read; set
+An empty or whitespace-only token or session cookie, from a flag or the
+environment, counts as unset. prefixdctl sends no credential for it and does not
+treat it as a second credential, so `PREFIXD_TOKEN=` beside a valid
+`PREFIXD_TOKEN_FILE` uses the file, and a 401 ends with the hint to set one. A
+token file that is empty or holds only whitespace is still a usage error (exit
+2).
+
+`PREFIXD_API_TOKEN` is no longer read. When it is set and no token or token file
+is, prefixdctl warns `PREFIXD_API_TOKEN is set but no longer read; set
 PREFIXD_TOKEN to an API token`, so a stale shell gets a clear message instead of
 a bare 401.
 

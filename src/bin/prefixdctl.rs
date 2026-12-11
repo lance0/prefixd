@@ -911,7 +911,13 @@ const REMOVED_TOKEN_ENV: &str = "PREFIXD_API_TOKEN";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    // A blank or whitespace-only token or cookie, such as `PREFIXD_TOKEN=`, is
+    // unset: it is no credential to send and conflicts with no other source.
+    cli.token = cli.token.filter(|token| !token.trim().is_empty());
+    cli.session_cookie = cli
+        .session_cookie
+        .filter(|cookie| !cookie.trim().is_empty());
     // One token source: neither silently wins over the other.
     if cli.token.is_some() && cli.token_file.is_some() {
         eprintln!(
@@ -941,10 +947,7 @@ async fn main() -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    if std::env::var_os(REMOVED_TOKEN_ENV).is_some()
-        && std::env::var_os("PREFIXD_TOKEN").is_none()
-        && std::env::var_os("PREFIXD_TOKEN_FILE").is_none()
-    {
+    if std::env::var_os(REMOVED_TOKEN_ENV).is_some() && !has_token {
         eprintln!(
             "warning: {REMOVED_TOKEN_ENV} is set but no longer read; set PREFIXD_TOKEN to an API token"
         );
@@ -2839,9 +2842,21 @@ mod tests {
 
     /// A 401 names the token variables whenever no credential was sent, with or
     /// without a JSON body, and says a sent credential was rejected without
-    /// printing it.
+    /// printing it, on every request method.
     #[tokio::test]
     async fn every_401_says_which_credential_to_send_or_replace() {
+        async fn every_method(client: &Client, path: &str) -> [String; 4] {
+            let body = serde_json::json!({});
+            [
+                client.get::<serde_json::Value>(path).await.unwrap_err(),
+                client
+                    .post::<serde_json::Value>(path, &body)
+                    .await
+                    .unwrap_err(),
+                client.post_empty(path, &body).await.unwrap_err(),
+                client.delete(path).await.unwrap_err(),
+            ]
+        }
         const TOKEN: &str = "prefixd_hintcanarytokenAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         const COOKIE: &str = "id=hint-canary-session";
         const HINT: &str = "set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API token, \
@@ -2849,7 +2864,7 @@ mod tests {
         let app = axum::Router::new()
             .route(
                 "/json",
-                axum::routing::get(|| async {
+                axum::routing::any(|| async {
                     (
                         axum::http::StatusCode::UNAUTHORIZED,
                         axum::Json(serde_json::json!({
@@ -2860,7 +2875,7 @@ mod tests {
             )
             .route(
                 "/empty",
-                axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+                axum::routing::any(|| async { axum::http::StatusCode::UNAUTHORIZED }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
@@ -2873,9 +2888,10 @@ mod tests {
             ("/empty", "401 Unauthorized: authentication failed ("),
         ] {
             let anonymous = Client::new(api.clone(), None).unwrap();
-            let err = anonymous.get::<serde_json::Value>(path).await.unwrap_err();
-            assert!(err.starts_with(message), "{path}: {err}");
-            assert!(err.contains(HINT), "{path}: {err}");
+            for err in every_method(&anonymous, path).await {
+                assert!(err.starts_with(message), "{path}: {err}");
+                assert!(err.contains(HINT), "{path}: {err}");
+            }
 
             let token = Client::new(api.clone(), Some(TOKEN.into())).unwrap();
             let mut cookie = Client::new(api.clone(), None).unwrap();
@@ -2884,11 +2900,12 @@ mod tests {
                 (token, "the API token was rejected"),
                 (cookie, "the session cookie was rejected"),
             ] {
-                let err = client.get::<serde_json::Value>(path).await.unwrap_err();
-                assert!(err.starts_with(message), "{path}: {err}");
-                assert!(err.contains(rejected), "{path}: {err}");
-                assert!(!err.contains(HINT), "{path}: {err}");
-                assert!(!err.contains(TOKEN) && !err.contains(COOKIE), "{err}");
+                for err in every_method(&client, path).await {
+                    assert!(err.starts_with(message), "{path}: {err}");
+                    assert!(err.contains(rejected), "{path}: {err}");
+                    assert!(!err.contains(HINT), "{path}: {err}");
+                    assert!(!err.contains(TOKEN) && !err.contains(COOKIE), "{err}");
+                }
             }
         }
         server.abort();
