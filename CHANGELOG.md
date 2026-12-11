@@ -100,8 +100,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Compose gives the controller 65 seconds to stop, up from 35.** After the
   30-second drain, the listener now gives open connections up to 30 seconds
-  over plain HTTP as well as HTTPS. If you set your own `stop_grace_period` or
-  systemd `TimeoutStopSec`, make it longer than the drain plus 30 seconds. See
+  over plain HTTP as well as HTTPS. If you raised `shutdown.drain_timeout_seconds`
+  or set your own `stop_grace_period` or systemd `TimeoutStopSec`, make the stop
+  timeout longer than the drain plus 30 seconds. See
   [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes)
   and [shutdown](docs/reference/configuration.md#shutdown).
 

@@ -29,7 +29,7 @@ covers the daemon.
 | Add supporting telemetry to correlation | [Corroborating signals](how-to/detectors/corroborating-signals.md) |
 | Post mitigations to Slack, Discord, Teams, Telegram, PagerDuty or Opsgenie | [Alerting](how-to/alerting.md) |
 | Deploy beyond the local stack | [Deployment](how-to/deployment.md) |
-| Sign dashboard users in with Entra, Keycloak or another OIDC issuer | [Directory sign-in](how-to/oidc.md) |
+| Optionally sign dashboard users in with Entra, Keycloak or another OIDC issuer, alongside local passwords | [Directory sign-in](how-to/oidc.md) |
 | Change speaker, POP or version safely | [Upgrading and rollback](how-to/upgrading.md) |
 | Find why a mitigation didn't reach the router | [Troubleshooting](how-to/troubleshooting.md) |
 | Script against prefixd | [HTTP API](reference/api.md) · [CLI](reference/cli.md) |
@@ -60,7 +60,7 @@ Follow a procedure for a specific task.
 | Page | Scope |
 |------|-------|
 | [Deployment](how-to/deployment.md) | Configure authentication, peers, TLS, databases and deployment. |
-| [Directory sign-in](how-to/oidc.md) | Set up an OIDC issuer and role mappings, remove access, and match audit IDs to people. |
+| [Directory sign-in](how-to/oidc.md) | Optional. Set up an OIDC issuer and role mappings, remove access, and match audit IDs to people. |
 | [Scrubber diversion](how-to/scrubber-diversion.md) | Configure disabled-by-default profiles, symmetric return legs, readiness, re-arm and guarded withdrawal. |
 | [VPN FlowSpec](how-to/vpn-flowspec.md) | Configure scopes, automatic defaults and guarded VPN diversion. |
 | [Extending mitigations](how-to/extending-mitigations.md) | Keep an existing FlowSpec rule for longer. |
