@@ -1128,8 +1128,8 @@ blackhole:
 | `enabled` | `false` | Startup also refuses it without the speaker's blackhole capability or with an empty safelist, in dry-run and enforced modes |
 | `next_hop_ipv4` | unset | An IPv4 nonzero unicast address |
 | `next_hop_ipv6` | unset | An IPv6 nonzero unicast address |
-| `communities` | `[]` | `ASN:value`; `65535:65281` (`NO_EXPORT`), `65535:65282` (`NO_ADVERTISE`) and `65535:65283` (`NO_EXPORT_SUBCONFED`) are refused because they can stop the route reaching the router |
-| `large_communities` | `[]` | Three colon-separated 32-bit values |
+| `communities` | `[]` | At most 64 entries of `ASN:value`; `65535:65281` (`NO_EXPORT`), `65535:65282` (`NO_ADVERTISE`) and `65535:65283` (`NO_EXPORT_SUBCONFED`) are refused because they can stop the route reaching the router |
+| `large_communities` | `[]` | At most 32 entries of three colon-separated 32-bit values |
 | `max_ttl_seconds` | `3600` | Nonzero |
 | `max_active_per_pop` | `10` | Counted at the configured `pop` |
 | `max_active_global` | `50` | Counted across every POP sharing the database |
@@ -1143,6 +1143,30 @@ receiving router's import policy or the speaker's export policy, not with
 `NO_EXPORT` at injection. Each POP's controller sets its own block. A
 blackhole keeps the next hop and communities it was admitted with, so a
 configuration change affects only new blackholes.
+
+The two community caps keep every blackhole inside one 4,096-octet BGP
+message, the size every peer accepts without the extended message capability
+(RFC 8654). The worst case is an IPv6 route with both lists full, sent to a
+peer to which export adds as much as it can:
+
+| Part | Octets |
+| --- | --- |
+| Message header, withdrawn routes length, path attribute length | 19 + 2 + 2 = 23 |
+| `ORIGIN` | 3 + 1 = 4 |
+| `AS_PATH` and `AS4_PATH`, each with one prepended 4-octet AS | 9 + 9 = 18 |
+| `LOCAL_PREF` and `MED` | 7 + 7 = 14 |
+| `MP_REACH_NLRI`: AFI, SAFI, a 32-octet global and link-local next hop, an Add-Path identifier and the `/128` | 3 + 58 = 61 |
+| `COMMUNITIES`: 64 configured plus BLACKHOLE | 4 + 65 × 4 = 264 |
+| `LARGE_COMMUNITIES`: 32 | 4 + 32 × 12 = 388 |
+| **Total** | **772** |
+
+prefixd itself sends only `ORIGIN`, an empty `AS_PATH`, the next hop and the
+communities; the other rows are what a speaker may add per peer. An IPv4 route
+needs 727 octets. The remaining 3,324 octets leave room for communities that
+the speaker's export policy adds. prefixd validates the caps at load, in
+`prefixd --check` and at startup, and the error names the key, its count and
+the cap. GoBGP has no blackhole support, so the caps bound only the rustbgpd
+path.
 
 `next_hop_ipv4` and `next_hop_ipv6` refuse `0.0.0.0` and `::`, which speakers,
 including rustbgpd from 0.79.0, read as next-hop-self: RTBH needs the discard
@@ -2031,6 +2055,7 @@ Errors name the file and the key they refuse, for example:
 
 - `failed to load /etc/prefixd/prefixd.yaml: configuration error: blackhole.lease_seconds must be 5..=3600, got 2`
 - `failed to load /etc/prefixd/prefixd.yaml: configuration error: amplification.reflector_ports: port 53 is listed twice`
+- `failed to load /etc/prefixd/prefixd.yaml: configuration error: blackhole.communities has 65 entries; at most 64 fit one BGP UPDATE`
 - `failed to load /etc/prefixd/inventory.yaml: configuration error: inventory customer acme: invalid prefix "203.0.113.0/33"`
 - `failed to load /etc/prefixd/prefixd.yaml: mode: unknown variant, expected one of dry-run, enforced at line 2 column 7`
 - ``failed to load /etc/prefixd/prefixd.yaml: `http.auth.mode: bearer` was removed in 0.28.0: set `credentials` and use API tokens; see docs/how-to/upgrading.md#source-bound-ingest-tokens``
@@ -2119,12 +2144,22 @@ creation rate counts one admission.
 
 ## VPN FlowSpec scopes
 
-`bgp.vpn_scopes` maps names to `family` (`ipv4` or `ipv6`), `rd`, and nonempty
+`bgp.vpn_scopes` maps names to `family` (`ipv4` or `ipv6`), `rd`, and 1 to 32
 `route_targets`. Names resolve to immutable snapshots at admission; global is
 reserved. `bgp.default_scope` is `global` by default, a named scope for one AFI,
 or an explicit `{ipv4: NAME, ipv6: NAME}` mapping. A family mismatch fails closed.
 Scope settings require restart and draining outstanding intent before RD/RT
 changes. GoBGP refuses configured VPN scope before connecting.
+
+The 32-target cap keeps every VPN FlowSpec rule inside one 4,096-octet BGP
+message. The worst case is 502 octets: the 23-octet message header; `ORIGIN`,
+`AS_PATH` and `AS4_PATH`, `LOCAL_PREF` and `MED` (4 + 18 + 14); a scrubber
+return leg's export community (7); an `MP_REACH_NLRI` of 137 octets, holding
+the largest IPv6 match prefixd builds (both prefixes, protocol, eight
+destination and eight source ports, TCP flags, packet length and fragment) and
+the RD; an IPv6 redirect action (23); and `EXTENDED_COMMUNITIES` with the
+action, a redirect route target and 32 scope route targets (4 + 34 × 8 = 276).
+The error names `bgp.vpn_scopes.NAME.route_targets`, its count and the cap.
 
 The [VPN procedure](../how-to/vpn-flowspec.md) documents source-only opt-in,
 family-specific source prefix floors, short TTL and independent quota fields,

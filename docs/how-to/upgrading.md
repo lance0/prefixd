@@ -1998,6 +1998,16 @@ binary as the service user, with the service's environment:
 `ca_cert_path` or client certificate file holds no valid certificate. See
 [validation](../reference/configuration.md#validation).
 
+The check also refuses community lists that 0.28.0 accepted but that cannot
+fit one BGP UPDATE: more than 64 `blackhole.communities`, more than 32
+`blackhole.large_communities`, or more than 32 `route_targets` in a
+`bgp.vpn_scopes` entry. The error names the key, for example
+`blackhole.communities has 65 entries; at most 64 fit one BGP UPDATE`. Shorten
+the list before you upgrade. Active blackholes keep the communities they were
+created with until they expire. A VPN scope's route targets change only with
+that scope's rules drained. See [blackhole](../reference/configuration.md#blackhole)
+and [VPN FlowSpec scopes](../reference/configuration.md#vpn-flowspec-scopes).
+
 **Native HTTPS listener, only with `http.tls`.** The upgraded listener accepts
 only TLS 1.3, with the key exchange groups X25519MLKEM768, SecP256r1MLKEM768,
 MLKEM1024 and P-384 (secp384r1). Find every client that connects to it

@@ -119,6 +119,12 @@ impl DefaultFlowSpecScope {
     }
 }
 
+/// Route targets per VPN scope. With every scope target, a redirect target, an
+/// action and the largest prefixd FlowSpec match, the worst-case UPDATE is 502
+/// octets, inside the 4,096-octet base BGP message. The arithmetic is in the
+/// configuration reference.
+pub const MAX_VPN_ROUTE_TARGETS: usize = 32;
+
 fn invalid(message: impl Into<String>) -> PrefixdError {
     PrefixdError::Config(message.into())
 }
@@ -132,6 +138,12 @@ impl VpnScopeConfig {
     }
 
     fn validate(&self, name: &str) -> Result<VpnScopeSnapshot> {
+        if self.route_targets.len() > MAX_VPN_ROUTE_TARGETS {
+            return Err(invalid(format!(
+                "bgp.vpn_scopes.{name}.route_targets has {} entries; at most {MAX_VPN_ROUTE_TARGETS} fit one BGP UPDATE",
+                self.route_targets.len()
+            )));
+        }
         let max_prefix_length = match self.family {
             VpnFlowSpecFamily::Ipv4 => 32,
             VpnFlowSpecFamily::Ipv6 => 128,
@@ -434,6 +446,31 @@ mod tests {
         assert_eq!(policy.max_source_only_ttl_seconds, 30);
         assert_eq!(policy.max_source_only_active, 2);
         assert_eq!(policy.infrastructure_prefixes, ["192.0.2.0/24"]);
+    }
+
+    /// A scope loads at the cap, and one more route target is refused, naming
+    /// the key, the count and the limit.
+    #[test]
+    fn scope_route_targets_are_bounded_to_fit_one_update() {
+        let scope = |count: u32| {
+            let targets = (0..count)
+                .map(|n| format!("'64500:{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            TRANSIT.replace("['64500:777']", &format!("[{targets}]"))
+        };
+        let bgp = config(&scope(32)).unwrap();
+        assert_eq!(
+            bgp.vpn_scopes["TRANSIT"].route_targets.len(),
+            MAX_VPN_ROUTE_TARGETS
+        );
+        let error = config(&scope(33)).unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "bgp.vpn_scopes.TRANSIT.route_targets has 33 entries; at most 32 fit one BGP UPDATE"
+            ),
+            "{error}"
+        );
     }
 
     #[test]

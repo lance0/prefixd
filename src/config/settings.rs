@@ -806,6 +806,13 @@ impl Default for BlackholeConfig {
     }
 }
 
+/// Configured entries per blackhole community list. With both lists full and
+/// BLACKHOLE added, the worst-case UPDATE a peer receives is 772 octets, inside
+/// the 4,096-octet base BGP message with room left for export policy. The
+/// arithmetic is in the configuration reference.
+pub const MAX_BLACKHOLE_COMMUNITIES: usize = 64;
+pub const MAX_BLACKHOLE_LARGE_COMMUNITIES: usize = 32;
+
 /// RFC 1997 communities that can stop the route from reaching the router.
 const REJECTED_BLACKHOLE_COMMUNITIES: [(u32, &str); 3] = [
     (0xFFFF_FF01, "NO_EXPORT"),
@@ -865,6 +872,24 @@ impl BlackholeConfig {
     /// Static checks; the speaker capability and safelist are checked at startup
     /// by `guardrails::check_blackhole_startup`.
     pub fn validate(&self) -> crate::error::Result<()> {
+        for (key, count, limit) in [
+            (
+                "communities",
+                self.communities.len(),
+                MAX_BLACKHOLE_COMMUNITIES,
+            ),
+            (
+                "large_communities",
+                self.large_communities.len(),
+                MAX_BLACKHOLE_LARGE_COMMUNITIES,
+            ),
+        ] {
+            if count > limit {
+                return Err(blackhole_config_error(format!(
+                    "{key} has {count} entries; at most {limit} fit one BGP UPDATE"
+                )));
+            }
+        }
         let communities = self.parsed_communities()?;
         let large_communities = self.parsed_large_communities()?;
         for (key, next_hop, ipv4) in [
@@ -1861,6 +1886,43 @@ observability:
             config.next_hop_for("2001:db8::10".parse().unwrap()),
             Some("2001:db8::66".parse().unwrap())
         );
+    }
+
+    /// Each list loads at its cap with the other list full too, and one more
+    /// entry is refused, naming the key, the count and the limit.
+    #[test]
+    fn blackhole_community_lists_are_bounded_to_fit_one_update() {
+        let block = |standard: usize, large: usize| {
+            let standard = (0..standard)
+                .map(|n| format!("'64496:{n}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let large = (0..large)
+                .map(|n| format!("'64496:{n}:666'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "{MINIMAL_SETTINGS_YAML}blackhole:\n  communities: [{standard}]\n  large_communities: [{large}]\n"
+            )
+        };
+        let config = load_yaml(&block(64, 32)).unwrap().blackhole;
+        assert_eq!(
+            (config.communities.len(), config.large_communities.len()),
+            (MAX_BLACKHOLE_COMMUNITIES, MAX_BLACKHOLE_LARGE_COMMUNITIES)
+        );
+        for (yaml, expected) in [
+            (
+                block(65, 32),
+                "blackhole.communities has 65 entries; at most 64 fit one BGP UPDATE",
+            ),
+            (
+                block(64, 33),
+                "blackhole.large_communities has 33 entries; at most 32 fit one BGP UPDATE",
+            ),
+        ] {
+            let error = load_yaml(&yaml).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]

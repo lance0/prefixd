@@ -2227,6 +2227,82 @@ mod tests {
     use super::*;
     use crate::domain::ActionType;
 
+    /// Octets of the largest UPDATE a peer can receive for `request`: the
+    /// request's own attributes, plus what export may add per peer (a prepended
+    /// 4-octet AS in both AS_PATH and AS4_PATH, LOCAL_PREF, MED, a 32-octet
+    /// IPv6 next hop and an Add-Path identifier). RFC 4271 §4.3 and RFC 4760.
+    fn worst_case_update_octets(request: &pb::AddPathRequest) -> usize {
+        // Flags and type, then a 1-octet length or, above 255, a 2-octet one.
+        let attribute = |value: usize| value + if value > 255 { 4 } else { 3 };
+        let list = |count: usize, octets: usize| {
+            if count == 0 {
+                0
+            } else {
+                attribute(count * octets)
+            }
+        };
+        let path_and_prefix = 4 + 1 + (request.prefix_length as usize).div_ceil(8);
+        let reach = if request.prefix.parse::<std::net::Ipv4Addr>().is_ok() {
+            attribute(4) + path_and_prefix // NEXT_HOP, NLRI in the body
+        } else {
+            // AFI, SAFI, next-hop length, global and link-local, reserved.
+            attribute(2 + 1 + 1 + 32 + 1 + path_and_prefix)
+        };
+        let as_path = attribute(2 + 4 * (request.as_path.len() + 1));
+        19 + 2 + 2 // header, withdrawn length, attribute length
+            + attribute(1) // ORIGIN
+            + 2 * as_path
+            + attribute(4) // LOCAL_PREF
+            + attribute(4) // MED
+            + reach
+            + list(request.communities.len(), 4)
+            + list(request.extended_communities.len(), 8)
+            + list(request.large_communities.len(), 12)
+    }
+
+    /// A blackhole built from a configuration at both community caps fits the
+    /// 4,096-octet base BGP message in either family.
+    #[test]
+    fn blackhole_at_the_community_caps_fits_one_base_bgp_message() {
+        use crate::config::{MAX_BLACKHOLE_COMMUNITIES, MAX_BLACKHOLE_LARGE_COMMUNITIES};
+        let encoded = |prefix: &str, next_hop: &str, standard: u32, large: u32| {
+            encode_blackhole(
+                &BlackholeRoute::new(
+                    prefix.parse().unwrap(),
+                    next_hop.parse().unwrap(),
+                    (0..standard).map(|n| (64496 << 16) | n).collect(),
+                    (0..large).map(|n| [64496, n, 666]).collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let (standard, large) = (
+            MAX_BLACKHOLE_COMMUNITIES as u32,
+            MAX_BLACKHOLE_LARGE_COMMUNITIES as u32,
+        );
+        let ipv6 = encoded("2001:db8::1/128", "2001:db8::66", standard, large);
+        let ipv4 = encoded("192.0.2.1/32", "192.0.2.66", standard, large);
+        for request in [&ipv6, &ipv4] {
+            // BLACKHOLE is added to the configured communities.
+            assert_eq!(request.communities.len(), MAX_BLACKHOLE_COMMUNITIES + 1);
+            assert_eq!(
+                request.large_communities.len(),
+                MAX_BLACKHOLE_LARGE_COMMUNITIES
+            );
+            assert!(request.as_path.is_empty() && request.extended_communities.is_empty());
+            assert!(request.local_pref.is_none() && request.med.is_none());
+        }
+        // The figures in the configuration reference.
+        assert_eq!(worst_case_update_octets(&ipv6), 772);
+        assert_eq!(worst_case_update_octets(&ipv4), 727);
+        assert!(worst_case_update_octets(&ipv6) <= 4096);
+        // Control: the measure refuses lists an unbounded configuration allowed.
+        let unbounded = encoded("2001:db8::1/128", "2001:db8::66", 1024, 0);
+        assert!(worst_case_update_octets(&unbounded) > 4096);
+        let unbounded = encoded("2001:db8::1/128", "2001:db8::66", 16_384, 0);
+        assert!(worst_case_update_octets(&unbounded) > 65_535);
+    }
+
     #[test]
     fn default_max_ports_guardrail_fits_under_the_encoder_cap() {
         let guardrails: crate::config::GuardrailsConfig = crate::config::parse_yaml("{}").unwrap();

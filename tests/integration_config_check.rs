@@ -469,7 +469,49 @@ fn check_refuses_what_startup_refuses_before_any_connection() {
     let database = format!("\"postgres://prefixd:{CANARY}@127.0.0.1:notaport/prefixd\"");
     let blackhole_playbook = "playbooks:\n  - name: bh\n    match: {vector: udp_flood}\n    \
                               steps:\n      - action: blackhole\n        ttl_seconds: 60\n";
+    // Community lists at their caps, plus `extra` entries.
+    let lists = |extra: [u32; 3]| {
+        let entries = |count: u32, entry: &dyn Fn(u32) -> String| {
+            (0..count).map(entry).collect::<Vec<_>>().join(", ")
+        };
+        variant(&[
+            (
+                "  router_id: 192.0.2.1\n",
+                &format!(
+                    "  router_id: 192.0.2.1\n  vpn_scopes:\n    TRANSIT:\n      family: ipv4\n      \
+                     rd: '64500:40'\n      route_targets: [{}]\n",
+                    entries(32 + extra[2], &|n| format!("'64500:{n}'"))
+                ),
+            ),
+            (
+                "storage:\n",
+                &format!(
+                    "blackhole:\n  communities: [{}]\n  large_communities: [{}]\nstorage:\n",
+                    entries(64 + extra[0], &|n| format!("'64496:{n}'")),
+                    entries(32 + extra[1], &|n| format!("'64496:{n}:666'")),
+                ),
+            ),
+        ])
+    };
     let mut cases: Vec<(&str, String, Option<&str>, &str)> = vec![
+        (
+            "blackhole communities over the cap",
+            lists([1, 0, 0]),
+            None,
+            "configuration error: blackhole.communities has 65 entries; at most 64 fit one BGP UPDATE",
+        ),
+        (
+            "blackhole large communities over the cap",
+            lists([0, 1, 0]),
+            None,
+            "configuration error: blackhole.large_communities has 33 entries; at most 32 fit one BGP UPDATE",
+        ),
+        (
+            "VPN route targets over the cap",
+            lists([0, 0, 1]),
+            None,
+            "bgp.vpn_scopes.TRANSIT.route_targets has 33 entries; at most 32 fit one BGP UPDATE",
+        ),
         (
             "playbook settings",
             BASE.to_string(),
@@ -595,14 +637,17 @@ fn check_refuses_what_startup_refuses_before_any_connection() {
     }
 
     // Negative control: the base passes, so each refusal below is the change's.
-    let directory = tempfile::tempdir().unwrap();
-    write_directory(directory.path(), BASE);
-    let output = run(directory.path(), true);
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // So do the community lists at their caps.
+    for base in [BASE.to_string(), lists([0; 3])] {
+        let directory = tempfile::tempdir().unwrap();
+        write_directory(directory.path(), &base);
+        let output = run(directory.path(), true);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     for (name, prefixd, playbooks, reason) in cases {
         let directory = tempfile::tempdir().unwrap();
