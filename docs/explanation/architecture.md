@@ -237,8 +237,12 @@ Authentication is selected by deployment mode:
   role checks, and named API tokens for detectors and automation. Session
   cookies are HttpOnly and SameSite=Lax. They are Secure unless
   [`http.secure_cookies`](../reference/configuration.md#http-server) is
-  `false`, including behind a TLS-terminating proxy. Session expiry is based on
-  inactivity. A token is stored as its SHA-256, has an `ingest`, `operator` or
+  `false`, including behind a TLS-terminating proxy. A password session ends
+  after 7 days without a request or 30 days after its sign-in, whichever is
+  first; a request extends it at most once an hour, without saving it. A
+  directory session ends at its grant deadline
+  ([ADR 008](../adr/008-session-auth-plus-bearer.md#amendment-idle-session-refresh)).
+  A token is stored as its SHA-256, has an `ingest`, `operator` or
   `admin` scope and can be bound to a POP; an `Authorization: Bearer` request
   is authenticated by its token alone, never by a session
   ([ADR 034](../adr/034-source-bound-api-tokens.md)).

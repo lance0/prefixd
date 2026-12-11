@@ -4,16 +4,34 @@ pub mod token;
 
 pub use backend::{AuthBackend, Credentials, SessionId, SessionUser};
 
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, header::SET_COOKIE};
+use axum::middleware::Next;
+use axum::response::Response;
 use axum_login::AuthManagerLayerBuilder;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
+use tower_sessions::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
 use tower_sessions::{ExpiredDeletion, Expiry, Session, cookie::time::OffsetDateTime};
 use tower_sessions_sqlx_store::PostgresStore;
 
+use crate::AppState;
 use crate::db::RepositoryTrait;
 
 pub type AuthSession = axum_login::AuthSession<AuthBackend>;
+
+/// A dashboard session ends after this long without a request.
+pub const SESSION_IDLE: Duration = Duration::from_secs(7 * 86_400);
+/// A password session ends this long after its sign-in, however active.
+pub const SESSION_MAX: Duration = Duration::from_secs(30 * 86_400);
+/// A request extends a session only when that moves its expiry later by more
+/// than this, so a busy dashboard writes at most once per step.
+const REFRESH_STEP: Duration = Duration::from_secs(60 * 60);
+/// The session data key that holds the sign-in time, in Unix seconds. A session
+/// stored before it existed has none and is never extended.
+pub const SIGNED_IN_AT: &str = "prefixd.signed_in_at";
+const SESSION_COOKIE: &str = "id";
 
 /// Sign the browser in as `user`, replacing whatever it was signed in as. Every
 /// sign-in, password or directory, goes through here after it has succeeded.
@@ -35,6 +53,11 @@ pub async fn establish_session(
     let replaced = auth.user().await.as_ref().and_then(SessionUser::grant);
     session.cycle_id().await?;
     auth.login(user).await?;
+    // The rotated session is saved anyway, so this adds no write. It replaces
+    // the time of any sign-in this one replaces.
+    session
+        .insert(SIGNED_IN_AT, OffsetDateTime::now_utc().unix_timestamp())
+        .await?;
     if let Some(deadline) = user.deadline {
         // Only cleanup: a later save recalculates it. The grant is what ends
         // the session.
@@ -69,18 +92,88 @@ async fn delete_expired_forever(
     }
 }
 
-/// Session cookie attributes shared by production and test routers.
+/// Session cookie attributes shared by production and test routers. The layer
+/// sets the cookie and the stored expiry only when a session changes, such as
+/// at sign-in; [`refresh_session`] extends them on later requests.
 pub fn session_layer<S: tower_sessions::SessionStore>(
     store: S,
     secure: bool,
 ) -> tower_sessions::SessionManagerLayer<S> {
     tower_sessions::SessionManagerLayer::new(store)
+        .with_name(SESSION_COOKIE)
+        .with_path("/")
         .with_secure(secure)
-        .with_same_site(tower_sessions::cookie::SameSite::Lax)
+        .with_same_site(SameSite::Lax)
         .with_http_only(true)
-        .with_expiry(tower_sessions::Expiry::OnInactivity(
-            tower_sessions::cookie::time::Duration::days(7),
-        ))
+        .with_expiry(Expiry::OnInactivity(CookieDuration::seconds(
+            SESSION_IDLE.as_secs() as i64,
+        )))
+}
+
+/// Extend an active password session after its request, so it ends after
+/// [`SESSION_IDLE`] without a request, and never later than [`SESSION_MAX`]
+/// after its sign-in. Sits directly inside the auth layer.
+///
+/// The session layer saves a session, and re-sends its cookie, only when the
+/// session changed. Saving on every request instead would write a session back
+/// after a concurrent logout or sign-in had deleted it. So this never saves or
+/// changes the session. It moves only the stored expiry of a row that still
+/// exists, and re-sends the cookie only when that row changed.
+///
+/// It skips a session the request changed, which the session layer saves; a
+/// request without a signed-in user, including a logout and a token request,
+/// whose cookie is removed first; a directory session, which ends with its
+/// grant, at most 24 hours after sign-in; and a session stored before the
+/// sign-in time was.
+pub async fn refresh_session(
+    State(state): State<Arc<AppState>>,
+    auth: AuthSession,
+    session: Session,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if session.is_modified() {
+        return response;
+    }
+    let local = matches!(
+        auth.user().await.map(|user| user.id),
+        Some(SessionId::Local(_))
+    );
+    let Some(id) = session.id().filter(|_| local) else {
+        return response;
+    };
+    let Ok(Some(signed_in)) = session.get::<i64>(SIGNED_IN_AT).await else {
+        return response;
+    };
+    let max = signed_in.saturating_add(SESSION_MAX.as_secs() as i64);
+    let Some(cap) = chrono::DateTime::from_timestamp(max, 0) else {
+        return response;
+    };
+    let left = match state
+        .repo
+        .extend_session(&id.to_string(), SESSION_IDLE, REFRESH_STEP, cap)
+        .await
+    {
+        Ok(Some(left)) => left,
+        Ok(None) => return response,
+        Err(error) => {
+            // Never the session ID: it is the credential.
+            tracing::warn!(error = %error, "session refresh failed");
+            return response;
+        }
+    };
+    let cookie = Cookie::build((SESSION_COOKIE, id.to_string()))
+        .path("/")
+        .secure(state.settings.http.secure_cookies())
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .max_age(CookieDuration::seconds(left))
+        .build();
+    if let Ok(value) = HeaderValue::try_from(cookie.to_string()) {
+        response.headers_mut().append(SET_COOKIE, value);
+    }
+    response
 }
 
 /// Create the auth manager layer for the router

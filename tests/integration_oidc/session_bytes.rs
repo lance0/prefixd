@@ -160,9 +160,27 @@ fn browser(id: Id) -> Browser {
     browser
 }
 
-async fn loaded(store: &PostgresStore, browser: &Browser) -> Record {
+/// The data a sign-in stored, less its sign-in time. Fixture records have no
+/// sign-in time, like every session stored before the idle refresh; the sign-in
+/// time only has to be recent.
+async fn loaded(store: &PostgresStore, browser: &Browser) -> HashMap<String, Value> {
     let id = browser.session().unwrap().parse().unwrap();
-    store.load(&id).await.unwrap().expect("a stored session")
+    let mut data = store
+        .load(&id)
+        .await
+        .unwrap()
+        .expect("a stored session")
+        .data;
+    let signed_in = data
+        .remove(prefixd::auth::SIGNED_IN_AT)
+        .and_then(|at| at.as_i64())
+        .expect("a sign-in time");
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    assert!(
+        (now - 300..=now).contains(&signed_in),
+        "signed in at {signed_in}"
+    );
+    data
 }
 
 static PANICS: AtomicUsize = AtomicUsize::new(0);
@@ -180,7 +198,7 @@ issuer_test!(stored_session_bytes_load_on_the_current_stack, |env| {
     let store = PostgresStore::new(w.ctx.pool.clone());
 
     // The fixtures hold what the real sign-ins store, apart from a fixed ID and
-    // expiry. A password sign-in:
+    // expiry and the sign-in time that sign-ins now add. A password sign-in:
     w.local("cross", OperatorRole::Viewer).await;
     let mut password = Browser::default();
     assert_eq!(
@@ -193,7 +211,7 @@ issuer_test!(stored_session_bytes_load_on_the_current_stack, |env| {
             .await
             .unwrap();
     assert_eq!(
-        loaded(&store, &password).await.data,
+        loaded(&store, &password).await,
         data(SessionId::Local(operator), hash.as_bytes())
     );
     // And a directory sign-in through the issuer.
@@ -205,7 +223,7 @@ issuer_test!(stored_session_bytes_load_on_the_current_stack, |env| {
             .await
             .unwrap();
     assert_eq!(
-        loaded(&store, &directory).await.data,
+        loaded(&store, &directory).await,
         data(SessionId::Directory { account, grant }, grant.as_bytes())
     );
 

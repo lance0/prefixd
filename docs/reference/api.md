@@ -84,9 +84,16 @@ curl -X POST http://localhost/v1/auth/login \
   -d '{"username": "admin", "password": "secret"}' \
   -c cookies.txt
 
-# Use session
-curl -b cookies.txt http://localhost/v1/mitigations
+# Use session, saving the refreshed cookie
+curl -b cookies.txt -c cookies.txt http://localhost/v1/mitigations
 ```
+
+A password session ends after 7 days without a request, or 30 days after its
+sign-in, whichever comes first. A signed-in request extends it, at most once an
+hour, and that response carries a new session `Set-Cookie` with the same name
+and attributes and a `Max-Age` of the time left. A token request, or a request
+that a session does not authenticate, extends nothing. A directory session ends
+at its grant deadline and is never extended.
 
 ### Auth Modes
 

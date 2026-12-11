@@ -254,6 +254,26 @@ fn outermost_layer(router: Router) -> Router {
     ))
 }
 
+/// The session layers of every route that reads the session, from the inside
+/// out: the idle refresh, the auth layer that loads the session and its user,
+/// and the removal of a token request's cookie before either runs.
+pub fn with_sessions<S: tower_sessions::SessionStore + Clone>(
+    router: Router<Arc<AppState>>,
+    state: &Arc<AppState>,
+    auth_layer: AuthManagerLayer<AuthBackend, S>,
+) -> Router<Arc<AppState>> {
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::refresh_session,
+        ))
+        .layer(auth_layer)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            super::auth::strip_cookie_for_bearer,
+        ))
+}
+
 /// Create the production router with PostgreSQL session store
 pub fn create_router(
     state: Arc<AppState>,
@@ -261,12 +281,8 @@ pub fn create_router(
 ) -> Router {
     let router = public_routes()
         .merge(session_routes())
-        .merge(api_routes(&state))
-        .layer(auth_layer)
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            super::auth::strip_cookie_for_bearer,
-        ))
+        .merge(api_routes(&state));
+    let router = with_sessions(router, &state, auth_layer)
         .merge(sessionless_routes())
         .with_state(state.clone());
 
@@ -312,12 +328,8 @@ pub fn create_test_router_with_session_store(
 
     let router = public_routes()
         .merge(session_routes())
-        .merge(api_routes(&state))
-        .layer(auth_layer)
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            super::auth::strip_cookie_for_bearer,
-        ))
+        .merge(api_routes(&state));
+    let router = with_sessions(router, &state, auth_layer)
         .merge(sessionless_routes())
         .with_state(state.clone());
 

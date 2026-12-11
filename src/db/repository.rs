@@ -2273,6 +2273,39 @@ impl RepositoryTrait for Repository {
         Ok(())
     }
 
+    async fn extend_session(
+        &self,
+        session_id: &str,
+        idle: std::time::Duration,
+        step: std::time::Duration,
+        cap: DateTime<Utc>,
+    ) -> Result<Option<i64>> {
+        // An UPDATE never inserts: a session that logout, a sign-in or cleanup
+        // deleted stays deleted, and one past its expiry is not revived. It
+        // uses the database clock, as session cleanup does.
+        let left = sqlx::query_scalar(
+            r#"
+            WITH target AS (
+                SELECT LEAST(NOW() + make_interval(secs => $2), $4) AS expiry_date
+            )
+            UPDATE tower_sessions.session s
+            SET expiry_date = target.expiry_date
+            FROM target
+            WHERE s.id = $1
+              AND s.expiry_date > NOW()
+              AND s.expiry_date < target.expiry_date - make_interval(secs => $3)
+            RETURNING FLOOR(EXTRACT(EPOCH FROM s.expiry_date - NOW()))::BIGINT
+            "#,
+        )
+        .bind(session_id)
+        .bind(idle.as_secs_f64())
+        .bind(step.as_secs_f64())
+        .bind(cap)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(left)
+    }
+
     async fn create_api_token(
         &self,
         token: &ApiToken,

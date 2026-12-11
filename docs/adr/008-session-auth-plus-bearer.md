@@ -13,6 +13,10 @@ Amended by [ADR 035](035-directory-group-mapping.md) (accepted 2026-11-30):
 dashboard sessions also support directory sign-in
 through OpenID Connect, with a separate role and deadline for each sign-in.
 
+Amended 2026-12-11: password sessions end after 7 days without a request or
+30 days after sign-in, and a request extends them without saving them. See
+[idle session refresh](#amendment-idle-session-refresh).
+
 ## Date
 
 2026-01-28
@@ -65,3 +69,60 @@ let operator = require_auth(&state, &auth_session, headers).await?;
 - Per-client API keys with scopes and rotation: [ADR 034](034-source-bound-api-tokens.md)
 - LDAP/AD integration for session auth
 - OIDC/SAML for enterprise SSO
+
+### Amendment: idle session refresh
+
+Amended 2026-12-11.
+
+**Context.** The session layer was configured with a 7-day inactivity expiry,
+and the documentation said sessions expire after inactivity. tower-sessions
+applies that expiry, and sends the cookie, only when it saves a changed
+session. A request that only reads the session changes nothing, so a session
+ended 7 days after sign-in even while in use. The library's `always_save`
+option would save on every request. A request that loaded the session before a
+concurrent logout or sign-in would then write it back and send its cookie
+again, undoing the logout.
+
+**Decision.**
+
+- A password session ends after 7 days without a request, or 30 days after its
+  sign-in, whichever comes first. The 30-day limit keeps a dashboard that
+  refreshes itself from staying signed in forever. Both are constants in
+  `src/auth/mod.rs`, not configuration.
+- Every sign-in stores its time in the session. A session saved before that has
+  none and is never extended; it ends 7 days after its last save.
+- A middleware directly inside the auth layer runs after the handler. When the
+  request did not change the session and a password user loaded from it, it
+  calls `RepositoryTrait::extend_session`. That runs one `UPDATE` of the
+  session row's `expiry_date`, to the earlier of now plus 7 days and sign-in
+  plus 30 days. The `UPDATE` matches only a row that still exists and has not
+  expired, and only when the change moves the expiry later by more than an
+  hour. It uses the database clock, as session cleanup does.
+- The middleware re-sends the cookie only when that row changed. The cookie
+  has the session layer's name and attributes, and a `Max-Age` of the time
+  left. It never saves the session or changes its data.
+- A directory session is not extended. It ends at its grant deadline, which
+  the `oidc_grants` table limits to 24 hours after sign-in.
+- Every signed-in HTTP request counts, whatever its status, including the
+  WebSocket upgrade. Frames on an open WebSocket do not. A token request
+  removes the cookie before the session loads, so it extends nothing. Nor does
+  a request whose session loads no user. Standby controllers extend sessions
+  too: a session row is not routing state, and a standby already writes
+  session rows at sign-in, logout and cleanup.
+
+**Why this cannot undo a logout.** An `UPDATE` never inserts. If a logout,
+sign-in or cleanup deletes the row first, the `UPDATE` changes nothing and no
+cookie is sent. PostgreSQL row locks serialize a concurrent `UPDATE` and
+`DELETE`; an `UPDATE` waiting on a committed delete matches nothing. If the
+`UPDATE` runs first, the delete still removes the row, and the cookie the
+request sent names a session that no longer exists. The next request finds no
+row, and the session layer removes the cookie.
+
+**Consequences.**
+
+- An active operator stays signed in through a long incident, for up to 30
+  days.
+- A dashboard left open stays signed in until the 30-day limit.
+- An active session costs at most one write an hour. Other signed-in requests
+  run one indexed `UPDATE` that matches no row.
+- The schema does not change.
