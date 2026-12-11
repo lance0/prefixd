@@ -569,6 +569,46 @@ async fn a_session_that_expires_during_a_request_is_not_extended() {
     assert_ne!(live, Some(true), "an expired session was extended");
 }
 
+/// A new request with a session past its expiry is refused, extends nothing
+/// and removes the cookie, whether the session sat idle for a week or its expiry is simply
+/// behind it. One with an hour left still works.
+#[tokio::test]
+async fn local_session_past_expiry_is_refused_and_not_extended() {
+    let l = Local::new().await;
+    let pool = &l.ctx.pool;
+    for (case, idle) in [("idle a week", true), ("expired", false)] {
+        let id = l.signed_in().await.session().unwrap();
+        if idle {
+            age(pool, &id, "7 days 1 second").await;
+        } else {
+            expire_in(pool, &id, "-1 second").await;
+        }
+        let before = stored(pool, &id).await;
+        assert!(before.is_some(), "{case}");
+        // The old cookie stays refused.
+        for _ in 0..2 {
+            let mut stale = Browser::default();
+            stale.cookies.insert("id".into(), id.clone());
+            let reply = stale.get(&l.app, "/v1/auth/me").await;
+            assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{case}: {reply:?}");
+            // The only cookie sent removes the dead one; nothing renews it.
+            let removal = session_cookie(&reply.headers).unwrap_or_default();
+            assert!(removal.starts_with("id=;"), "{case}: {removal}");
+            assert_eq!(max_age(&removal), 0, "{case}");
+            // Cleanup may already have deleted it.
+            let after = stored(pool, &id).await;
+            assert!(after.is_none() || after == before, "{case}: extended");
+        }
+    }
+
+    let mut browser = l.signed_in().await;
+    let id = browser.session().unwrap();
+    expire_in(pool, &id, "1 hour").await;
+    let reply = browser.get(&l.app, "/v1/auth/me").await;
+    assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
+    assert_extended(pool, &id, &reply, "an hour left").await;
+}
+
 #[tokio::test]
 async fn token_requests_and_refused_sessions_extend_nothing() {
     let l = Local::new().await;
