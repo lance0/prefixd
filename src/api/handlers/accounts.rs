@@ -26,8 +26,10 @@ const LOGIN_MAX_TRACKED_USERS: usize = 10_000;
 static LOGIN_ATTEMPTS: std::sync::LazyLock<Mutex<HashMap<String, (u32, Instant)>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn prune_login_attempts_locked(attempts: &mut HashMap<String, (u32, Instant)>) {
-    attempts.retain(|_, (_, started)| started.elapsed().as_secs() < LOGIN_WINDOW_SECS);
+fn prune_login_attempts_locked(attempts: &mut HashMap<String, (u32, Instant)>, now: Instant) {
+    attempts.retain(|_, (_, started)| {
+        now.saturating_duration_since(*started).as_secs() < LOGIN_WINDOW_SECS
+    });
 
     if attempts.len() > LOGIN_MAX_TRACKED_USERS {
         let mut by_age: Vec<_> = attempts
@@ -45,13 +47,21 @@ fn prune_login_attempts_locked(attempts: &mut HashMap<String, (u32, Instant)>) {
 
 async fn check_and_record_login_attempt(key: &str) -> Result<(), StatusCode> {
     let mut attempts = LOGIN_ATTEMPTS.lock().await;
-    prune_login_attempts_locked(&mut attempts);
+    record_login_attempt(&mut attempts, key, Instant::now())
+}
 
-    let now = Instant::now();
+/// Count one attempt for `key` at `now`. Tests pass their own map and clock.
+fn record_login_attempt(
+    attempts: &mut HashMap<String, (u32, Instant)>,
+    key: &str,
+    now: Instant,
+) -> Result<(), StatusCode> {
+    prune_login_attempts_locked(attempts, now);
+
     let entry = attempts.entry(key.to_string()).or_insert((0, now));
 
-    if entry.1.elapsed().as_secs() >= LOGIN_WINDOW_SECS {
-        *entry = (1, Instant::now());
+    if now.saturating_duration_since(entry.1).as_secs() >= LOGIN_WINDOW_SECS {
+        *entry = (1, now);
         return Ok(());
     }
 
@@ -613,5 +623,38 @@ mod tests {
         assert_eq!(blocked, Err(axum::http::StatusCode::TOO_MANY_REQUESTS));
 
         super::clear_login_attempts(user).await;
+    }
+
+    /// The count restarts once 60 seconds have passed since the window opened,
+    /// and not a moment sooner.
+    #[test]
+    fn throttle_window_restarts_after_sixty_seconds() {
+        use super::{LOGIN_MAX_ATTEMPTS, record_login_attempt};
+        use axum::http::StatusCode;
+        use std::time::Duration;
+
+        let mut attempts = std::collections::HashMap::new();
+        let opened = std::time::Instant::now();
+        for _ in 0..LOGIN_MAX_ATTEMPTS {
+            assert_eq!(record_login_attempt(&mut attempts, "u", opened), Ok(()));
+        }
+        let just_inside = opened + Duration::from_millis(59_999);
+        assert_eq!(
+            record_login_attempt(&mut attempts, "u", just_inside),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        // Blocked attempts do not move the window.
+        assert_eq!(attempts["u"], (LOGIN_MAX_ATTEMPTS, opened));
+
+        let reopened = opened + Duration::from_secs(60);
+        assert_eq!(record_login_attempt(&mut attempts, "u", reopened), Ok(()));
+        assert_eq!(attempts["u"], (1, reopened));
+        for _ in 1..LOGIN_MAX_ATTEMPTS {
+            assert_eq!(record_login_attempt(&mut attempts, "u", reopened), Ok(()));
+        }
+        assert_eq!(
+            record_login_attempt(&mut attempts, "u", reopened + Duration::from_millis(59_999)),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
     }
 }

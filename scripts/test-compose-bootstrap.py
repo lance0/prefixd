@@ -171,7 +171,8 @@ class Bootstrap(Harness):
         creates = self.calls("operators create")
         self.assertEqual(len(creates), 1)
         self.assertIn(
-            "exec prefixd-rustbgpd prefixdctl operators create --username admin", creates[0]
+            "exec prefixd-rustbgpd prefixdctl operators create --username admin --role admin",
+            creates[0],
         )
         tokens = self.calls("tokens create")
         self.assertEqual(len(tokens), 2)
