@@ -1945,19 +1945,22 @@ prefixdctl migrations
 
 ### v0.28.0 → 0.29.0
 
+**Without SSO, steps 1 to 4 are the whole upgrade.** Most deployments have
+local operators who sign in with a password, and no `http.auth.oidc` block in
+their configuration. Nothing about SSO applies to them: follow steps 1 to 4 and
+skip step 5. Directory sign-in (SSO) is new and optional. Migration 027 runs
+either way; local accounts, signed-in dashboard sessions and API tokens carry
+over. A dashboard in use now stays signed in, and a local session ends 30 days
+after sign-in; see [dashboard session lifetime](#dashboard-session-lifetime).
+
 This is the procedure for the 0.29.0 release. It applies migration 027, which
 is one-way: **stop every controller that shares the database before starting
 any new one.** The release also limits the native HTTPS listener and the
 rustbgpd client to TLS 1.3, and bounds slow request bodies and idle
-connections. Keep the POP, operation mode, speaker backend and speaker endpoint
-unchanged, and keep the speaker running. rustbgpd 0.83.0 remains the minimum.
-
-**Without SSO, steps 1 to 4 are the whole upgrade.** Directory sign-in (SSO) is
-new and optional. If your configuration has no `http.auth.oidc` block, nothing
-about SSO applies to you, and you can skip step 5. Migration 027 runs either
-way; local accounts, signed-in dashboard sessions and API tokens carry over.
-A dashboard in use now stays signed in, and a local session ends 30 days after
-sign-in; see [dashboard session lifetime](#dashboard-session-lifetime).
+connections. [Step 1](#1-check-before-you-upgrade) starts with a list that
+shows, against the deployment you run now, whether any of this will break you.
+Keep the POP, operation mode, speaker backend and speaker endpoint unchanged,
+and keep the speaker running. rustbgpd 0.83.0 remains the minimum.
 
 The Compose commands use the rustbgpd profile. For GoBGP, set
 `PREFIXD_PROFILE=gobgp` and `PREFIXD_SERVICE=prefixd-gobgp` instead:
@@ -1984,11 +1987,26 @@ later) on the host where you run them.
 #### 1. Check before you upgrade
 
 Run these checks while 0.28.0 is still serving. Each one tells you whether
-something will break, so fix any failure before you stop a controller. The
-shipped Compose stack serves prefixd over plain HTTP behind nginx, reaches
-rustbgpd over a Unix socket and uses container images, so it can skip the two
-TLS checks and the source-build check. Every other check applies to it,
-including the API client changes, which apply over plain HTTP too.
+something will break, so fix any failure before you stop a controller. None of
+them stops, restarts or changes the running stack.
+
+**Will this break me?** Copy this list into your change record, and tick each
+line when its check below passes. The first column says who needs it: `all`
+for every deployment, otherwise only the setup it names. The shipped Compose
+stack serves prefixd over plain HTTP behind nginx, reaches rustbgpd over a Unix
+socket and uses container images, so it runs the `all` lines, and the stop
+timeout only if you set your own. The API client changes apply over plain HTTP
+too.
+
+```text
+[ ] all          Configuration: the 0.29.0 image's --check passes on today's configuration
+[ ] http.tls     Listener clients: each one does TLS 1.3 with ML-KEM or P-384
+[ ] https://     rustbgpd channel: TLS 1.3, and the speaker chains to ca_cert_path alone
+[ ] all          Database environment: PGHOSTADDR is intended, .pgpass escapes match libpq
+[ ] own timeout  Stop timeout: your stop_grace_period or TimeoutStopSec exceeds drain + 30 s
+[ ] source       Source builds: rustc 1.94.0 or later
+[ ] all          API clients: 408 retried with the same event ID, FastNetMon script reinstalled
+```
 
 **Configuration.** Pull the new images and check your configuration with the
 new binary. The check contacts neither PostgreSQL nor the speaker:
@@ -2100,6 +2118,22 @@ if [ -e "$pgpass" ]; then grep -c '\\' "$pgpass"; else echo 0; fi
 It must print `0`. Otherwise, open the file and check that each of those
 passwords escapes its backslashes and colons as libpq expects.
 See [sqlx 0.9 and Rust 1.94](#sqlx-09-and-rust-194).
+
+**Stop timeout, only if you set your own.** 0.29.0 can take the
+`shutdown.drain_timeout_seconds` drain, 30 seconds by default, plus up to 30
+seconds for open connections to stop. The release's Compose file allows 65
+seconds and systemd's default is 90. If a Compose override or the systemd unit
+sets its own `stop_grace_period` or `TimeoutStopSec`, it must be longer than
+the drain plus 30 seconds. Show yours: the first line reads the Compose
+override and prints nothing without one, and the second reads the systemd unit
+on bare metal:
+
+```bash
+grep -s -n stop_grace_period docker-compose.override.yml
+systemctl show -p TimeoutStopUSec prefixd
+```
+
+See [shutdown](../reference/configuration.md#shutdown).
 
 **Source builds.** `rustc --version` must report 1.94.0 or later. Containers
 need no Rust change.
