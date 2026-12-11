@@ -2527,29 +2527,56 @@ rollback cannot tell the two releases' changes apart. Then:
 7. Put back the saved 0.28.0 checkout, configuration and images. Before
    0.28.0 starts, revoke again each token that `rollback-access.csv` lists as
    `revoke token`. 0.28.0's `prefixdctl tokens revoke` writes to the database
-   directly and needs no running controller. Then stop the Compose ingress,
-   so that only you can reach the API until step 9, and start the 0.28.0
-   controller and dashboard in the mode 0.28.0 ran before:
+   directly and needs no running controller. Only when every revoke succeeds
+   does the block stop the Compose ingress, so that only you can reach the API
+   until step 9, and start the 0.28.0 controller and dashboard in the mode
+   0.28.0 ran before.
+
+   Each listed token must print `Revoked:`. A token created after the backup is
+   not in the restored database, so 0.28.0 reports it as not found; the block
+   prints `Not in the restored database:` and the token needs nothing more. Any
+   other failure, such as a database connection error, prints the token name
+   and exit status, not the command's output, which can carry connection
+   details. The block tries every token, then prints
+   `Token revocation failed: do not start 0.28.0.` and starts nothing. It does
+   the same if it cannot read `rollback-access.csv`. Fix the cause and run the
+   block again; revoking a token that is already revoked changes nothing:
 
    ```bash
    export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.28.0
    export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.28.0
-   awk -F, '$1 == "revoke token" { print $2 }' .prefixd/rollback-access.csv |
+   revoke_failed=0
+   if [ -r .prefixd/rollback-access.csv ] &&
+     names=$(awk -F, '$1 == "revoke token" { print $2 }' .prefixd/rollback-access.csv); then
      while read -r name; do
-       docker compose --profile "$PREFIXD_PROFILE" run --rm -T --no-deps \
-         --entrypoint prefixdctl "$PREFIXD_SERVICE" tokens revoke "$name" </dev/null ||
-         echo "revoke failed: $name" >&2
-     done
-   docker compose stop nginx
-   docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
-     "$PREFIXD_SERVICE" dashboard
+       [ -n "$name" ] || continue
+       out=$(docker compose --profile "$PREFIXD_PROFILE" run --rm -T --no-deps \
+         --entrypoint prefixdctl "$PREFIXD_SERVICE" tokens revoke "$name" </dev/null 2>&1)
+       rc=$?
+       if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -q "^Revoked token '"; then
+         echo "Revoked: $name"
+       elif [ "$rc" -ne 0 ] &&
+         printf '%s\n' "$out" | grep -q '^error: not found: token ".*" not found$'; then
+         echo "Not in the restored database: $name"
+       else
+         echo "Revoke failed: $name (exit status $rc)" >&2
+         revoke_failed=1
+       fi
+     done <<< "$names"
+   else
+     echo "cannot read .prefixd/rollback-access.csv: stop the rollback" >&2
+     revoke_failed=1
+   fi
+   if [ "$revoke_failed" -eq 0 ]; then
+     docker compose stop nginx &&
+       docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
+         "$PREFIXD_SERVICE" dashboard
+   else
+     echo "Token revocation failed: do not start 0.28.0." >&2
+   fi
    ```
 
-   Each listed token must print `Revoked token`. A token created after the
-   backup is not in the restored database, so its revoke fails with
-   `not found` and needs nothing more. Any other failure, such as a database
-   connection error, must be fixed and the revoke run again before the
-   controller starts. On bare metal, run `prefixdctl tokens revoke` as the
+   On bare metal, run `prefixdctl tokens revoke` as the
    service user with the controller's `DATABASE_URL`, and keep the listener and
    any proxy closed to everyone but you, for example with a firewall rule.
    Follow the
