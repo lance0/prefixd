@@ -2,7 +2,8 @@
 
 ## Status
 
-Proposed 2026-12-11. Plan only; no code has changed. It keeps the session model
+Accepted (design only). Proposed 2026-12-11 and accepted 2026-12-11. No code
+has changed yet. It keeps the session model
 of [ADR 008](008-session-auth-plus-bearer.md) and
 [ADR 035](035-directory-group-mapping.md) and the migration runner rules in
 `src/db/migrate.rs`.
