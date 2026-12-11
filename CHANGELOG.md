@@ -43,7 +43,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `https://` `bgp.rustbgpd.endpoint`, a rustbgpd endpoint behind a proxy or load
   balancer that offers only TLS 1.2, or only X25519 and P-256 key exchange,
   stops working, and the controller does not start. A direct connection to
-  rustbgpd keeps working and uses P-384. Before upgrading, check from the
+  rustbgpd keeps working: v0.87.0 and later negotiate X25519MLKEM768, and
+  older releases fall back to P-384. Before upgrading, check from the
   controller host with the endpoint's host and port:
   `openssl s_client -tls1_3 -groups P-384 -connect speaker.example:50051 </dev/null`
   must print `New, TLSv1.3`. Unix socket and loopback `http://` endpoints are
@@ -204,8 +205,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **rustbgpd client TLS policy.** The rustbgpd gRPC client now sets the same
   policy as the native listener instead of tonic's defaults: TLS 1.3 only, the
   same key exchange groups offered X25519MLKEM768 first, and the three TLS 1.3
-  cipher suites. Current rustbgpd releases negotiate P-384; a release that adds
-  X25519MLKEM768 negotiates it. Every connection, initial or reconnect, has
+  cipher suites. rustbgpd v0.87.0 and later negotiate X25519MLKEM768; older
+  releases fall back to P-384. Every connection, initial or reconnect, has
   ten seconds for TCP and TLS, and a timed-out reconnect is retried like any
   other unavailable speaker. TCP connections use happy eyeballs across address
   families. The configuration reference now documents every
