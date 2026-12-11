@@ -4,16 +4,38 @@ pub mod token;
 
 pub use backend::{AuthBackend, Credentials, SessionId, SessionUser};
 
-use axum_login::AuthManagerLayerBuilder;
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, header::SET_COOKIE};
+use axum::middleware::Next;
+use axum::response::Response;
+use axum_login::{AuthManagerLayer, AuthManagerLayerBuilder};
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
-use tower_sessions::{ExpiredDeletion, Expiry, Session, cookie::time::OffsetDateTime};
+use tower_sessions::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
+use tower_sessions::{
+    ExpiredDeletion, Expiry, Session, SessionManagerLayer, SessionStore,
+    cookie::time::OffsetDateTime,
+};
 use tower_sessions_sqlx_store::PostgresStore;
 
+use crate::AppState;
+use crate::config::AuthMode;
 use crate::db::RepositoryTrait;
 
 pub type AuthSession = axum_login::AuthSession<AuthBackend>;
+
+/// A dashboard session ends after this long without a request.
+pub const SESSION_IDLE: Duration = Duration::from_secs(7 * 86_400);
+/// A password session ends this long after its sign-in, however active.
+pub const SESSION_MAX: Duration = Duration::from_secs(30 * 86_400);
+/// A request extends a session only when that moves its expiry later by more
+/// than this, so a busy dashboard writes at most once per step.
+const REFRESH_STEP: Duration = Duration::from_secs(60 * 60);
+/// The session data key that holds the sign-in time, in Unix seconds. A session
+/// stored before it existed has none and is never extended.
+pub const SIGNED_IN_AT: &str = "prefixd.signed_in_at";
+const SESSION_COOKIE: &str = "id";
 
 /// Sign the browser in as `user`, replacing whatever it was signed in as. Every
 /// sign-in, password or directory, goes through here after it has succeeded.
@@ -35,6 +57,15 @@ pub async fn establish_session(
     let replaced = auth.user().await.as_ref().and_then(SessionUser::grant);
     session.cycle_id().await?;
     auth.login(user).await?;
+    // The rotated session is saved anyway, so this adds no write. It replaces
+    // the time of any sign-in this one replaces.
+    //
+    // Only a sign-in and a logout may change a session. Any later change makes
+    // the session layer save it with a fresh 7-day expiry, which would lift
+    // the 30-day limit that [`refresh_session`] keeps.
+    session
+        .insert(SIGNED_IN_AT, OffsetDateTime::now_utc().unix_timestamp())
+        .await?;
     if let Some(deadline) = user.deadline {
         // Only cleanup: a later save recalculates it. The grant is what ends
         // the session.
@@ -69,18 +100,126 @@ async fn delete_expired_forever(
     }
 }
 
-/// Session cookie attributes shared by production and test routers.
-pub fn session_layer<S: tower_sessions::SessionStore>(
-    store: S,
+/// The session cookie's attributes. The session layer sets the cookie when a
+/// session changes, such as at sign-in, and [`refresh_session`] re-sends it on
+/// later requests. Both build it from one value, so they cannot differ.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionCookie {
     secure: bool,
-) -> tower_sessions::SessionManagerLayer<S> {
-    tower_sessions::SessionManagerLayer::new(store)
-        .with_secure(secure)
-        .with_same_site(tower_sessions::cookie::SameSite::Lax)
-        .with_http_only(true)
-        .with_expiry(tower_sessions::Expiry::OnInactivity(
-            tower_sessions::cookie::time::Duration::days(7),
-        ))
+}
+
+impl SessionCookie {
+    /// `secure` is whether browsers see HTTPS, natively or at a proxy; see
+    /// `http.secure_cookies`.
+    pub fn new(secure: bool) -> Self {
+        Self { secure }
+    }
+
+    /// The session layer, which saves a changed session with a fresh
+    /// [`SESSION_IDLE`] expiry and sets its cookie.
+    pub fn layer<S: SessionStore>(self, store: S) -> SessionManagerLayer<S> {
+        SessionManagerLayer::new(store)
+            .with_name(SESSION_COOKIE)
+            .with_path("/")
+            .with_secure(self.secure)
+            .with_same_site(SameSite::Lax)
+            .with_http_only(true)
+            .with_expiry(Expiry::OnInactivity(CookieDuration::seconds(
+                SESSION_IDLE.as_secs() as i64,
+            )))
+    }
+
+    /// The cookie the layer would set for `id`, with `max_age` seconds left.
+    fn build(self, id: String, max_age: i64) -> Cookie<'static> {
+        Cookie::build((SESSION_COOKIE, id))
+            .path("/")
+            .secure(self.secure)
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .max_age(CookieDuration::seconds(max_age))
+            .build()
+    }
+}
+
+/// The auth layer and the session cookie it sets. [`crate::api::with_sessions`]
+/// applies both.
+#[derive(Clone)]
+pub struct AuthLayer<S: SessionStore + Clone> {
+    pub(crate) auth: AuthManagerLayer<AuthBackend, S>,
+    pub(crate) cookie: SessionCookie,
+}
+
+impl<S: SessionStore + Clone> AuthLayer<S> {
+    pub fn new(store: S, backend: AuthBackend, cookie: SessionCookie) -> Self {
+        Self {
+            auth: AuthManagerLayerBuilder::new(backend, cookie.layer(store)).build(),
+            cookie,
+        }
+    }
+}
+
+/// Extend an active password session after its request, so it ends after
+/// [`SESSION_IDLE`] without a request, and never later than [`SESSION_MAX`]
+/// after its sign-in. Sits directly inside the auth layer.
+///
+/// The session layer saves a session, and re-sends its cookie, only when the
+/// session changed. Saving on every request instead would write a session back
+/// after a concurrent logout or sign-in had deleted it. So this never saves or
+/// changes the session. It moves only the stored expiry of a row that still
+/// exists, and re-sends the cookie only when that row changed.
+///
+/// Only a sign-in and a logout may change a session: the layer would save any
+/// other change with a fresh 7-day expiry, lifting the 30-day limit.
+///
+/// It skips every auth mode but `credentials`, where no session authenticates
+/// a request; a session the request changed, which the session layer saves; a
+/// request without a signed-in user, including a logout and a token request,
+/// whose cookie is removed first; a directory session, which ends with its
+/// grant, at most 24 hours after sign-in; and a session stored before the
+/// sign-in time was.
+pub async fn refresh_session(
+    State((state, cookie)): State<(Arc<AppState>, SessionCookie)>,
+    auth: AuthSession,
+    session: Session,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if state.settings.http.auth.mode != AuthMode::Credentials || session.is_modified() {
+        return response;
+    }
+    let local = matches!(
+        auth.user().await.map(|user| user.id),
+        Some(SessionId::Local(_))
+    );
+    let Some(id) = session.id().filter(|_| local) else {
+        return response;
+    };
+    let Ok(Some(signed_in)) = session.get::<i64>(SIGNED_IN_AT).await else {
+        return response;
+    };
+    let max = signed_in.saturating_add(SESSION_MAX.as_secs() as i64);
+    let Some(cap) = chrono::DateTime::from_timestamp(max, 0) else {
+        return response;
+    };
+    let left = match state
+        .repo
+        .extend_session(&id.to_string(), SESSION_IDLE, REFRESH_STEP, cap)
+        .await
+    {
+        Ok(Some(left)) => left,
+        Ok(None) => return response,
+        Err(error) => {
+            // Never the session ID: it is the credential.
+            tracing::warn!(error = %error, "session refresh failed");
+            return response;
+        }
+    };
+    let cookie = cookie.build(id.to_string(), left);
+    if let Ok(value) = HeaderValue::try_from(cookie.to_string()) {
+        response.headers_mut().append(SET_COOKIE, value);
+    }
+    response
 }
 
 /// Create the auth manager layer for the router
@@ -95,20 +234,17 @@ pub async fn create_auth_layer(
     repo: Arc<dyn RepositoryTrait>,
     config: impl Into<crate::config::AuthConfig>,
     secure_cookies: bool,
-) -> axum_login::AuthManagerLayer<AuthBackend, PostgresStore> {
+) -> AuthLayer<PostgresStore> {
     tokio::spawn(delete_expired_forever(
         PostgresStore::new(pool.clone()),
         repo.clone(),
         Duration::from_secs(60),
     ));
-
-    let session_layer = session_layer(PostgresStore::new(pool), secure_cookies);
-
-    // Auth backend
-    let backend = AuthBackend::new(repo, config);
-
-    // Build the auth manager layer
-    AuthManagerLayerBuilder::new(backend, session_layer).build()
+    AuthLayer::new(
+        PostgresStore::new(pool),
+        AuthBackend::new(repo, config),
+        SessionCookie::new(secure_cookies),
+    )
 }
 
 #[cfg(test)]

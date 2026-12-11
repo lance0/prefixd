@@ -136,6 +136,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PGHOST` and `PGPASSFILE`, and any `.pgpass` for backslashes. See
   [sqlx 0.9 and Rust 1.94](docs/how-to/upgrading.md#sqlx-09-and-rust-194).
 
+- **An open dashboard now stays signed in, and every password session ends 30
+  days after its sign-in.** A session ends after 7 days without a request, and
+  the dashboard's own refreshes count as requests, so a dashboard left open on
+  screen stays signed in until the 30-day limit. Sign out of a shared or
+  unattended screen. No configuration change is needed. A script that signs in
+  with a cookie jar should save the refreshed cookie as well as send it (curl
+  `-c` and `-b` on the same file). See
+  [dashboard session lifetime](docs/how-to/upgrading.md#dashboard-session-lifetime).
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -317,6 +326,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     formatting it into SQL. It keeps the same transaction-local scope.
 
   Source builds need Rust 1.94; see the upgrade notes.
+- **A dashboard session in use stays signed in, for up to 30 days.** A password
+  session ends after 7 days without a request, as documented, and 30 days after
+  its sign-in. Before, a request did not extend it, so a session ended 7 days
+  after sign-in even while in use. A request extends the stored expiry, at most
+  once an hour, and re-sends the cookie with a matching `Max-Age`. The extension
+  never saves the session, so a logout or sign-in in another tab during the
+  request stays done. A directory session still ends at its grant deadline. A
+  session signed in before this release keeps its 7-day expiry and gets the new
+  behavior at its next sign-in. See
+  [dashboard session lifetime](docs/how-to/upgrading.md#dashboard-session-lifetime).
 
 ### Fixed
 

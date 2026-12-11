@@ -4,7 +4,6 @@ use axum::{
     response::IntoResponse,
     routing::{any, get, post},
 };
-use axum_login::AuthManagerLayer;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -18,7 +17,7 @@ use super::{
     ratelimit::{RateLimiter, rate_limit_middleware},
 };
 use crate::AppState;
-use crate::auth::{AuthBackend, oidc};
+use crate::auth::{AuthBackend, AuthLayer, oidc};
 use crate::ws;
 
 /// Public routes that never read the session. They sit outside the auth
@@ -254,19 +253,32 @@ fn outermost_layer(router: Router) -> Router {
     ))
 }
 
-/// Create the production router with PostgreSQL session store
-pub fn create_router(
-    state: Arc<AppState>,
-    auth_layer: AuthManagerLayer<AuthBackend, PostgresStore>,
-) -> Router {
-    let router = public_routes()
-        .merge(session_routes())
-        .merge(api_routes(&state))
-        .layer(auth_layer)
+/// The session layers of every route that reads the session, from the inside
+/// out: the idle refresh, the auth layer that loads the session and its user,
+/// and the removal of a token request's cookie before either runs.
+pub fn with_sessions<S: tower_sessions::SessionStore + Clone>(
+    router: Router<Arc<AppState>>,
+    state: &Arc<AppState>,
+    auth_layer: AuthLayer<S>,
+) -> Router<Arc<AppState>> {
+    router
+        .layer(axum::middleware::from_fn_with_state(
+            (state.clone(), auth_layer.cookie),
+            crate::auth::refresh_session,
+        ))
+        .layer(auth_layer.auth)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             super::auth::strip_cookie_for_bearer,
         ))
+}
+
+/// Create the production router with PostgreSQL session store
+pub fn create_router(state: Arc<AppState>, auth_layer: AuthLayer<PostgresStore>) -> Router {
+    let router = public_routes()
+        .merge(session_routes())
+        .merge(api_routes(&state));
+    let router = with_sessions(router, &state, auth_layer)
         .merge(sessionless_routes())
         .with_state(state.clone());
 
@@ -304,20 +316,16 @@ pub fn create_test_router_with_session_store(
     state: Arc<AppState>,
     session_store: tower_sessions::MemoryStore,
 ) -> Router {
-    let session_layer =
-        crate::auth::session_layer(session_store, state.settings.http.secure_cookies());
-    let backend =
-        crate::auth::AuthBackend::new(state.repo.clone(), state.settings.http.auth.clone());
-    let auth_layer = axum_login::AuthManagerLayerBuilder::new(backend, session_layer).build();
+    let auth_layer = AuthLayer::new(
+        session_store,
+        AuthBackend::new(state.repo.clone(), state.settings.http.auth.clone()),
+        crate::auth::SessionCookie::new(state.settings.http.secure_cookies()),
+    );
 
     let router = public_routes()
         .merge(session_routes())
-        .merge(api_routes(&state))
-        .layer(auth_layer)
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            super::auth::strip_cookie_for_bearer,
-        ))
+        .merge(api_routes(&state));
+    let router = with_sessions(router, &state, auth_layer)
         .merge(sessionless_routes())
         .with_state(state.clone());
 

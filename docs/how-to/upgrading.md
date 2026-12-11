@@ -206,6 +206,25 @@ Secrets that sqlx can log while reading `.pgpass` or connection URL parameters
 stay out of the log, as before. See
 [observability](../reference/configuration.md#observability).
 
+## Dashboard session lifetime
+
+A password session now ends after 7 days without a request, or 30 days after
+its sign-in, whichever comes first. Earlier releases ended it 7 days after
+sign-in even while it was in use, because a request did not extend it. Neither
+limit is configurable.
+
+Every signed-in request counts, including the dashboard's own periodic
+refreshes, so a dashboard left open on screen stays signed in until the 30-day
+limit. Sign out of a shared or unattended screen. A directory (SSO) session
+still ends at its grant deadline, `http.auth.oidc.max_session_seconds` after
+sign-in.
+
+No configuration change is needed, and the schema does not change. A session
+signed in before the upgrade keeps its 7-day expiry, because it has no recorded
+sign-in time, and gets the new limits at its next sign-in. A script that signs in with
+curl should save cookies as well as send them (`-c` and `-b` on the same file),
+so it keeps the session's refreshed cookie.
+
 ## Interrupted detector bans
 
 Migration 026 adds a nullable internal admission POP to `events` without
