@@ -1487,11 +1487,13 @@ Before upgrading, search both files for `${`. Only uncommented values matter:
 v0.26.0's shipped `configs/prefixd.yaml` has four in commented alerting
 examples, and comments are not loaded. With Compose, `alerting.yaml` lives in
 the controller's configuration volume; the second command reports a missing
-file if there is none:
+file if there is none. Each prints the line number and the last placeholder on
+the line, not the rest of the line, which can hold a secret:
 
 ```bash
-grep -n '^[^#]*\${' configs/prefixd.yaml
-docker compose exec prefixd-rustbgpd grep -n '^[^#]*\${' /etc/prefixd/alerting.yaml
+grep -n '^[^#]*\${' configs/prefixd.yaml | sed -E 's/^([0-9]+):.*(\$\{[A-Za-z0-9_]*\}?).*/\1: \2/'
+docker compose exec prefixd-rustbgpd grep -n '^[^#]*\${' /etc/prefixd/alerting.yaml |
+  sed -E 's/^([0-9]+):.*(\$\{[A-Za-z0-9_]*\}?).*/\1: \2/'
 ```
 
 No output means nothing to change. Otherwise:
@@ -2066,19 +2068,26 @@ and loopback `http://` endpoints are unaffected. See
 [the rustbgpd client trusts only `ca_cert_path`](#the-rustbgpd-client-trusts-only-ca_cert_path).
 
 **Database environment.** The new database driver reads `PG*` variables and
-`.pgpass` as libpq does. List the connection variables the controller sees,
-leaving out `PGPASSWORD`:
+`.pgpass` as libpq does. List the connection variables the controller sees.
+The pattern names each one, so no password variable is printed:
 
 ```bash
 docker compose exec -T "$PREFIXD_SERVICE" env |
-  grep -E '^PG(HOST|HOSTADDR|PORT|PASSFILE|SSL[A-Z]*)='
+  grep -E '^PG(HOST|HOSTADDR|PORT|PASSFILE|SSLMODE|SSLROOTCERT|SSLCERT|SSLKEY)='
 ```
 
 The shipped Compose files set none of them, so this prints nothing. On bare metal,
 check the systemd unit and any wrapper script. If `PGHOSTADDR` is set, it must
 be the IP address you mean to connect to. If the controller can read a
-`.pgpass` file, `grep -n '\\' "${PGPASSFILE:-$HOME/.pgpass}"`, run as the
-service user, must print nothing, or only backslashes written as libpq expects.
+`.pgpass` file, count its lines that contain a backslash, as the service user.
+The command prints only the count, never a line of the file:
+
+```bash
+grep -c '\\' "${PGPASSFILE:-$HOME/.pgpass}"
+```
+
+It must print `0`. Otherwise, open the file and check that each of those
+passwords escapes its backslashes and colons as libpq expects.
 See [sqlx 0.9 and Rust 1.94](#sqlx-09-and-rust-194).
 
 **Source builds.** `rustc --version` must report 1.94.0 or later. Containers
@@ -2345,54 +2354,85 @@ rollback cannot tell the two releases' changes apart. Then:
 
 4. Export every mitigation that the restore brings back active but that must
    not be: withdrawn or expired after the backup, or past its expiry when the
-   controllers stopped. The block writes two files. `rollback-export.csv`
-   keeps each withdrawal's operation ID, actor, reason and rule; 0.28.0 records
-   these mitigations as TTL expiries, so keep it with the backup as the record
-   of who withdrew each one and why. `rollback-ids.txt` holds one mitigation ID
-   per line for the next steps. The block checks that both exports succeeded
-   and that the ID file holds every exported mitigation:
+   controllers stopped. The block reads the time once and uses it for every
+   query, so a mitigation that expires while the block runs cannot reach one
+   file and miss the other. It writes two files. `rollback-export.csv` keeps
+   each mitigation's match, action and route, which identify its advertised
+   rule, and each withdrawal's operation ID, actor, reason and rule. 0.28.0
+   records these mitigations as TTL expiries, so keep the file with the backup
+   as the record of who withdrew each one and why. `rollback-ids.txt` holds one
+   mitigation ID per line for the next steps. The block writes both to
+   temporary files and moves them into place only when both exports succeeded
+   and the ID file holds every exported mitigation, so a failed run leaves
+   neither file behind:
 
    ```bash
-   rm -f .prefixd/rollback-export.csv .prefixd/rollback-ids.txt
+   rm -f .prefixd/rollback-export.csv .prefixd/rollback-ids.txt \
+     .prefixd/rollback-export.csv.tmp .prefixd/rollback-ids.txt.tmp
    rollback_sql() {
      printf '%s\n' "$1" | docker compose exec -T postgres psql -X -q -At \
-       -v ON_ERROR_STOP=1 -U prefixd -d prefixd -v boundary="$boundary"
+       -v ON_ERROR_STOP=1 -U prefixd -d prefixd -v boundary="$boundary" \
+       -v export_now="${export_now:-}"
    }
    selection="FROM mitigations m
      LEFT JOIN withdrawal_requests w ON w.mitigation_id = m.mitigation_id
      WHERE m.created_at <= :'boundary'
        AND (w.requested_at > :'boundary'
-            OR (m.status IN ('active', 'escalated') AND m.expires_at <= now()))"
-   if rollback_sql "COPY (
+            OR (m.status IN ('active', 'escalated')
+                AND m.expires_at <= :'export_now'))"
+   if export_now=$(rollback_sql "SELECT now()") && [ -n "$export_now" ] &&
+     rollback_sql "COPY (
          SELECT m.mitigation_id, m.pop, m.victim_ip, m.status, m.expires_at,
+                m.vector, m.action_type, m.match_json, m.action_params_json,
                 w.operation_id, w.terminal_status, w.actor_type, w.actor, w.reason,
                 w.requested_at, w.rule_json
          $selection ORDER BY m.mitigation_id
-       ) TO STDOUT WITH CSV HEADER" > .prefixd/rollback-export.csv &&
+       ) TO STDOUT WITH CSV HEADER" > .prefixd/rollback-export.csv.tmp &&
      rollback_sql "COPY (SELECT DISTINCT m.mitigation_id $selection) TO STDOUT" \
-       > .prefixd/rollback-ids.txt &&
+       > .prefixd/rollback-ids.txt.tmp &&
      exported=$(rollback_sql "SELECT count(DISTINCT m.mitigation_id) $selection") &&
-     [ -s .prefixd/rollback-export.csv ] && [ -f .prefixd/rollback-ids.txt ] &&
-     [ "$(wc -l < .prefixd/rollback-ids.txt)" -eq "$exported" ]; then
-     echo "Export complete: $exported mitigations"
+     [ -s .prefixd/rollback-export.csv.tmp ] &&
+     [ "$(wc -l < .prefixd/rollback-ids.txt.tmp)" -eq "$exported" ] &&
+     mv -n .prefixd/rollback-export.csv.tmp .prefixd/rollback-export.csv &&
+     [ ! -e .prefixd/rollback-export.csv.tmp ] &&
+     mv -n .prefixd/rollback-ids.txt.tmp .prefixd/rollback-ids.txt &&
+     [ ! -e .prefixd/rollback-ids.txt.tmp ]; then
+     echo "Export complete: $exported mitigations, as of $export_now"
    else
+     rm -f .prefixd/rollback-export.csv .prefixd/rollback-ids.txt \
+       .prefixd/rollback-export.csv.tmp .prefixd/rollback-ids.txt.tmp
      echo "Export failed: do not drop the database." >&2
    fi
    ```
 
    Only continue after it prints `Export complete:`, and note the number.
    It can be 0 when nothing was withdrawn or expired after the backup.
-5. Drop and recreate the database, then restore the backup into it. The drop
-   fails while anything is still connected, which also catches a controller
-   you missed:
+5. Drop and recreate the database, then restore the backup into it. The block
+   first checks that `$backup` is a complete plain-format dump from `pg_dump`,
+   as step 2 writes: readable, not empty, starting with pg_dump's header and
+   ending with its completion line. Otherwise it stops before the drop and
+   leaves the database as it is. The drop fails while anything is still
+   connected, which also catches a controller you missed; a failed drop or
+   create stops the block before the restore:
 
    ```bash
-   docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d postgres \
-     -c 'DROP DATABASE prefixd' -c 'CREATE DATABASE prefixd OWNER prefixd'
-   docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
-     -f - < "$backup"
+   if [ -r "$backup" ] && [ -s "$backup" ] &&
+     head -n 5 "$backup" | grep -qx -- '-- PostgreSQL database dump' &&
+     tail -n 10 "$backup" | grep -qx -- '-- PostgreSQL database dump complete'; then
+     docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d postgres \
+       -c 'DROP DATABASE IF EXISTS prefixd' -c 'CREATE DATABASE prefixd OWNER prefixd' &&
+     docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
+       -f - < "$backup" &&
+     echo "Restore complete: $backup"
+   else
+     echo "Not a complete pg_dump file: $backup; the database was not dropped." >&2
+   fi
    ```
 
+   Only continue after it prints `Restore complete:`. If the drop failed,
+   the database is unchanged: stop what is still connected and run the block
+   again. If the create or the restore failed, fix the cause and run the block
+   again; it drops any partial database and restores the backup from the start.
 6. Before any 0.28.0 controller starts, mark every exported mitigation expired.
    This shell function loads the IDs from `rollback-ids.txt` into a temporary
    table, so you never type them; step 8 uses it too. If the file is missing or
@@ -2478,12 +2518,54 @@ rollback cannot tell the two releases' changes apart. Then:
    speaker and wait until the query returns no rows. Never delete the
    withdrawal row.
 
-   Then check that no exported rule is advertised. List each peer's advertised
-   FlowSpec routes and compare them with the export; another active mitigation
-   for the same victim can still have its own rule. The commands use
-   `198.51.100.1` for a peer and `203.0.113.10/32` for a blackhole victim's
-   host route (`/128` for IPv6). Run them for each peer, and the blackhole
-   command for each exported blackhole.
+   Then check that no exported rule is advertised. This block loads
+   `rollback-export.csv` and lists each exported mitigation's match, action and
+   route as `must be absent`, beside every mitigation on the same victim that
+   the restored database still has active, as `keep`. The export is the record
+   of what 0.29.0 last held, so the listing reads the exported mitigations from
+   it rather than from the restored rows. If the file is missing or unreadable,
+   the query fails:
+
+   ```bash
+   rollback_export() {
+     if [ ! -r .prefixd/rollback-export.csv ]; then
+       echo "cannot read .prefixd/rollback-export.csv: stop the rollback" >&2
+       return 1
+     fi
+     printf '%s\n' 'CREATE TEMP TABLE rollback_export (mitigation_id uuid, pop text,
+       victim_ip text, status text, expires_at timestamptz, vector text,
+       action_type text, match_json text, action_params_json text, operation_id uuid,
+       terminal_status text, actor_type text, actor text, reason text,
+       requested_at timestamptz, rule_json text);' \
+       'COPY rollback_export FROM STDIN WITH (FORMAT csv, HEADER true);'
+     cat .prefixd/rollback-export.csv || return 1
+     printf '%s\n' '\.'
+   }
+   { rollback_export; cat <<'SQL'
+   SELECT 'must be absent' AS rule, mitigation_id, victim_ip, action_type,
+          match_json, action_params_json
+   FROM rollback_export
+   UNION ALL
+   SELECT 'keep', m.mitigation_id, m.victim_ip, m.action_type,
+          m.match_json, m.action_params_json
+   FROM mitigations m
+   WHERE m.status IN ('active', 'escalated')
+     AND m.victim_ip IN (SELECT victim_ip FROM rollback_export)
+     AND m.mitigation_id NOT IN (SELECT mitigation_id FROM rollback_export)
+   ORDER BY victim_ip, rule DESC, mitigation_id;
+   SQL
+   } | docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd
+   ```
+
+   `match_json` holds the FlowSpec match: the destination and any source
+   prefix, protocol, ports and other components. `action_type` and the
+   parameters in `action_params_json`, such as a rate, give the action. A `blackhole` row's frozen route is the
+   `blackhole` object in `action_params_json`. Compare each peer's advertised
+   routes with the list: no route may match a `must be absent` row, and each
+   `keep` row's rule stays advertised. The commands use `198.51.100.1` for a
+   peer and `203.0.113.10/32` for a blackhole victim's host route (`/128` for
+   IPv6). Run them for each peer, and the blackhole command for each exported
+   blackhole.
    With rustbgpd, `rbgp neighbor` lists the peers. With
    [VPN FlowSpec](vpn-flowspec.md) scopes, also list the two `l3vpn` families
    for each peer that carries them:
