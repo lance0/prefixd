@@ -374,7 +374,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whitespace-only token or session cookie, such as `PREFIXD_TOKEN=`, now counts
   as unset: prefixdctl no longer sends an empty `Authorization: Bearer` header
   or calls it rejected, and `PREFIXD_TOKEN=` beside `PREFIXD_TOKEN_FILE` uses
-  the file instead of failing as two token sources.
+  the file instead of failing as two token sources. The hint appears only when
+  no credential is left after that; a 401 for a token from the file says the
+  API token was rejected.
 - A request whose session ends while it waits for its body or for the database can
   no longer create an operator or API token, or change a password. It gets `401`.
 - Having no CA certificates no longer stops the controller because of alerts or
