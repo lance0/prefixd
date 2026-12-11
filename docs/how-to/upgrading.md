@@ -2096,7 +2096,8 @@ bundled FastNetMon script.
    overrides as in [Docker Compose upgrade](#docker-compose-upgrade). Its
    Compose file gives the controller a 65-second `stop_grace_period`: a
    30-second drain, then up to 30 seconds for open connections.
-2. Pause detectors and other inputs.
+2. Pause detectors and other inputs. They stay paused until the checks in
+   [step 3](#3-check-after-the-upgrade) pass.
 3. Stop **every controller that shares the database**, including standbys on
    other hosts. Keep PostgreSQL and the speaker running, and do not use
    `docker compose down`:
@@ -2107,13 +2108,23 @@ bundled FastNetMon script.
 
 4. Only after every controller has stopped, take the final backup. Its file
    name carries the time in UTC, so running this again never replaces an
-   earlier backup. If it fails, the block starts the old controller again;
-   start the old controllers on other hosts too, check that their leases are
-   renewing, and stop the upgrade:
+   earlier backup. Next to it, the block saves the
+   [rollback](#6-rollback-and-downgrade) boundary: the latest time that 0.28.0
+   recorded on a mitigation, a withdrawal or a scrubber diversion, read from
+   the database at full precision. If it fails, the block starts the old
+   controller again; start the old controllers on other hosts too, check that
+   their leases are renewing, and stop the upgrade:
 
    ```bash
    backup=".prefixd/prefixd-pre-0.29.0-$(date -u +%Y%m%dT%H%M%SZ).sql"
-   if docker compose exec -T postgres pg_dump -U prefixd prefixd > "$backup.tmp" &&
+   boundary="${backup%.sql}.boundary"
+   if docker compose exec -T postgres psql -X -At -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
+       -c "SELECT coalesce(greatest((SELECT max(created_at) FROM mitigations),
+             (SELECT max(requested_at) FROM withdrawal_requests),
+             (SELECT max(created_at) FROM scrubber_diversions)), '-infinity')" \
+       > "$boundary.tmp" &&
+     docker compose exec -T postgres pg_dump -U prefixd prefixd > "$backup.tmp" &&
+     mv -n "$boundary.tmp" "$boundary" && [ ! -e "$boundary.tmp" ] &&
      mv -n "$backup.tmp" "$backup" && [ ! -e "$backup.tmp" ]; then
      echo "Final backup: $backup"
    else
@@ -2122,8 +2133,8 @@ bundled FastNetMon script.
    fi
    ```
 
-   Only continue after it prints `Final backup:`. Keep that file, and note its
-   time: it is the [rollback](#6-rollback-and-downgrade) boundary.
+   Only continue after it prints `Final backup:`. Keep that file and the
+   `.boundary` file beside it until you no longer need to roll back.
 5. Start the new controller and dashboard, and wait until the controller is
    ready. Migrations run before it is ready; one blocked by a table lock
    retries for about 20 seconds before the start fails:
@@ -2132,9 +2143,9 @@ bundled FastNetMon script.
    docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
      "$PREFIXD_SERVICE" dashboard
    i=0
-   until curl -fsS http://localhost/v1/ready; do
+   until curl -fsS --max-time 5 http://localhost/v1/ready; do
      i=$((i + 1))
-     if [ "$i" -ge 90 ]; then echo "not ready after 180 seconds" >&2; break; fi
+     if [ "$i" -ge 90 ]; then echo "not ready after 90 attempts" >&2; break; fi
      sleep 2
    done
    docker compose logs --tail 100 "$PREFIXD_SERVICE"
@@ -2146,8 +2157,9 @@ bundled FastNetMon script.
    version 27, `oidc_sign_in`. If the wait gives up, read the log. A refused
    migration leaves its transaction unapplied: keep the failed run, diagnose
    it, and do not start a 0.28.0 controller to get past it. Then start the
-   other controllers on the same database; they report `standby`.
-6. Resume the inputs.
+   other controllers on the same database; they report `standby`. Keep the
+   inputs paused: `/v1/ready` covers only the fence and shutdown state, not
+   the speaker or reconciliation.
 
 Count the whole stop against the remaining lease, from the first controller's
 shutdown until each new controller first extends its lease, including the
@@ -2214,6 +2226,8 @@ Then check that:
 Local speaker acceptance does not prove router enforcement. Record whether any
 route lapsed during the stop.
 
+When every check passes, resume the inputs.
+
 #### 4. Without SSO, you are done
 
 If your configuration has no `http.auth.oidc` block, the upgrade is complete.
@@ -2274,6 +2288,10 @@ nothing that happened after it:
 
 - Mitigations created after it must be withdrawn before the restore. The
   restored database would not own their rules.
+- Scrubber diversions created after it must end before the restore, for the
+  same reason. Diversions that the restore brings back, ended or not, end
+  when 0.28.0 starts, as they do at every controller start; arm the profile
+  and create again any diversion you still need.
 - Mitigations withdrawn or expired after it come back active. Before 0.28.0
   starts, you mark them expired, so that 0.28.0 withdraws them instead of
   announcing them again.
@@ -2281,63 +2299,89 @@ nothing that happened after it:
   extended comes back with the backup's expiry. Account deletions, password
   resets and token revocations are undone.
 
-No rule may be left announced without the mitigation that owns it.
+No rule may be left announced without the mitigation or diversion that owns it.
 
-Set `backup` to the path step 2 printed, and take the backup time from its
-name. The name was stamped after every 0.28.0 controller stopped and before
-any 0.29.0 controller started, so it separates the two releases' changes:
+Set `backup` to the path step 2 printed, and read the boundary that step 2
+saved beside it. Every creation and withdrawal time that 0.28.0 recorded is
+at or before the boundary, and it was read after every 0.28.0 controller
+stopped and before any 0.29.0 controller started, so it separates the two
+releases' changes. Those times come from the controllers' clocks, so the
+boundary holds while the controller hosts keep synchronized clocks:
 
 ```bash
 backup=.prefixd/prefixd-pre-0.29.0-20261212T030000Z.sql  # replace with your path
-backup_time=$(basename "$backup" .sql |
-  sed -E 's/.*-([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3T\4:\5:\6Z/')
-echo "$backup_time"
+boundary=$(cat "${backup%.sql}.boundary") && echo "$boundary"
 ```
 
-It must print a UTC time such as `2026-12-12T03:00:00Z`. Then:
+It must print a time such as `2026-12-12 02:59:41.318204+00`, or `-infinity`
+if 0.28.0 had recorded nothing. If the file is missing, stop: without it, the
+rollback cannot tell the two releases' changes apart. Then:
 
 1. With 0.29.0 still running, pause inputs. Remove any `udp_amplification`
    prefix playbook, which 0.28.0 refuses at load; see
    [detector prefix events and downgrade](#detector-prefix-events-and-downgrade).
-2. Withdraw every mitigation created after the backup, and let 0.29.0 complete
-   every pending withdrawal on the original speaker target.
+2. Withdraw every mitigation created after the backup, and let 0.29.0
+   complete every pending withdrawal on the original speaker target. End every
+   scrubber diversion created after the backup with
+   `prefixdctl diversions withdraw`, and wait until each one shows `withdrawn`:
+   0.29.0 records that only after it reads back that the diversion's rules are
+   gone from the speaker. The queries in the next step, run now, list what is
+   left.
 3. Stop every controller. The database no longer changes, so the checks and
-   the export below are final. Both queries must return no rows. If either
+   the export below are final. All three queries must return no rows. If any
    returns a row, start 0.29.0 again and go back to step 2:
 
    ```bash
    docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
-     -v backup_time="$backup_time" <<'SQL'
+     -v boundary="$boundary" <<'SQL'
    SELECT pop, count(*) AS pending FROM withdrawal_requests
    WHERE completed_at IS NULL GROUP BY pop;
    SELECT mitigation_id, pop, victim_ip, status FROM mitigations
-   WHERE created_at >= :'backup_time' AND status IN ('active', 'escalated');
+   WHERE created_at > :'boundary' AND status IN ('active', 'escalated');
+   SELECT id, pop, victim, status FROM scrubber_diversions
+   WHERE created_at > :'boundary' AND status IN ('pending', 'active', 'withdrawing');
    SQL
    ```
 
 4. Export every mitigation that the restore brings back active but that must
    not be: withdrawn or expired after the backup, or past its expiry when the
-   controllers stopped. Rows with a withdrawal keep its operation ID, actor,
-   reason and rule. 0.28.0 records these mitigations as TTL expiries, so keep
-   this file with the backup as the record of who withdrew each one and why:
+   controllers stopped. The block writes two files. `rollback-export.csv`
+   keeps each withdrawal's operation ID, actor, reason and rule; 0.28.0 records
+   these mitigations as TTL expiries, so keep it with the backup as the record
+   of who withdrew each one and why. `rollback-ids.txt` holds one mitigation ID
+   per line for the next steps. The block checks that both exports succeeded
+   and that the ID file holds every exported mitigation:
 
    ```bash
-   docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
-     -v backup_time="$backup_time" > .prefixd/rollback-export.csv <<'SQL'
-   COPY (
-     SELECT m.mitigation_id, m.pop, m.victim_ip, m.status, m.expires_at,
-            w.operation_id, w.terminal_status, w.actor_type, w.actor, w.reason,
-            w.requested_at, w.rule_json
-     FROM mitigations m
+   rm -f .prefixd/rollback-export.csv .prefixd/rollback-ids.txt
+   rollback_sql() {
+     printf '%s\n' "$1" | docker compose exec -T postgres psql -X -q -At \
+       -v ON_ERROR_STOP=1 -U prefixd -d prefixd -v boundary="$boundary"
+   }
+   selection="FROM mitigations m
      LEFT JOIN withdrawal_requests w ON w.mitigation_id = m.mitigation_id
-     WHERE m.created_at < :'backup_time'
-       AND (w.requested_at >= :'backup_time'
-            OR (m.status IN ('active', 'escalated') AND m.expires_at <= now()))
-     ORDER BY m.mitigation_id
-   ) TO STDOUT WITH CSV HEADER;
-   SQL
+     WHERE m.created_at <= :'boundary'
+       AND (w.requested_at > :'boundary'
+            OR (m.status IN ('active', 'escalated') AND m.expires_at <= now()))"
+   if rollback_sql "COPY (
+         SELECT m.mitigation_id, m.pop, m.victim_ip, m.status, m.expires_at,
+                w.operation_id, w.terminal_status, w.actor_type, w.actor, w.reason,
+                w.requested_at, w.rule_json
+         $selection ORDER BY m.mitigation_id
+       ) TO STDOUT WITH CSV HEADER" > .prefixd/rollback-export.csv &&
+     rollback_sql "COPY (SELECT DISTINCT m.mitigation_id $selection) TO STDOUT" \
+       > .prefixd/rollback-ids.txt &&
+     exported=$(rollback_sql "SELECT count(DISTINCT m.mitigation_id) $selection") &&
+     [ -s .prefixd/rollback-export.csv ] && [ -f .prefixd/rollback-ids.txt ] &&
+     [ "$(wc -l < .prefixd/rollback-ids.txt)" -eq "$exported" ]; then
+     echo "Export complete: $exported mitigations"
+   else
+     echo "Export failed: do not drop the database." >&2
+   fi
    ```
 
+   Only continue after it prints `Export complete:`, and note the number.
+   It can be 0 when nothing was withdrawn or expired after the backup.
 5. Drop and recreate the database, then restore the backup into it. The drop
    fails while anything is still connected, which also catches a controller
    you missed:
@@ -2350,14 +2394,20 @@ It must print a UTC time such as `2026-12-12T03:00:00Z`. Then:
    ```
 
 6. Before any 0.28.0 controller starts, mark every exported mitigation expired.
-   This shell function loads the IDs from the export into a temporary table,
-   so you never type them; the next step uses it too:
+   This shell function loads the IDs from `rollback-ids.txt` into a temporary
+   table, so you never type them; step 8 uses it too. If the file is missing or
+   unreadable, it prints an error and loads nothing, and the SQL after it fails
+   before it changes anything:
 
    ```bash
    rollback_ids() {
+     if [ ! -r .prefixd/rollback-ids.txt ]; then
+       echo "cannot read .prefixd/rollback-ids.txt: stop the rollback" >&2
+       return 1
+     fi
      printf '%s\n' 'CREATE TEMP TABLE rollback_ids (mitigation_id uuid PRIMARY KEY);' \
        'COPY rollback_ids FROM STDIN;'
-     tail -n +2 .prefixd/rollback-export.csv | cut -d, -f1 | sort -u
+     cat .prefixd/rollback-ids.txt || return 1
      printf '%s\n' '\.'
    }
    { rollback_ids; cat <<'SQL'
@@ -2382,12 +2432,12 @@ It must print a UTC time such as `2026-12-12T03:00:00Z`. Then:
    } | docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd
    ```
 
-   `exported`, `will_change` and `updated` must be the same number. Every
-   exported mitigation was active at backup time, so the restore holds each
-   one as `active` or `escalated`. If the numbers differ, the command fails and
-   changes nothing: check that `$backup` is the file step 2 printed and that
-   the restore completed, then run it again. This SQL step is a stopgap until
-   prefixd has a supported rollback command.
+   `exported`, `will_change` and `updated` must be the same number, the one
+   step 4 printed. Every exported mitigation was active at backup time, so the
+   restore holds each one as `active` or `escalated`. If the numbers differ,
+   the command fails and changes nothing: check that `$backup` is the file
+   step 2 printed and that the restore completed, then run it again. This SQL
+   step is a stopgap until prefixd has a supported rollback command.
 7. Put back the saved 0.28.0 checkout, configuration and images, and start
    0.28.0 in the mode it ran before. Follow the
    [database downgrade procedure](#database-schema-version-and-downgrade).
@@ -2434,18 +2484,23 @@ It must print a UTC time such as `2026-12-12T03:00:00Z`. Then:
    `198.51.100.1` for a peer and `203.0.113.10/32` for a blackhole victim's
    host route (`/128` for IPv6). Run them for each peer, and the blackhole
    command for each exported blackhole.
-   With rustbgpd, `rbgp neighbor` lists the peers:
+   With rustbgpd, `rbgp neighbor` lists the peers. With
+   [VPN FlowSpec](vpn-flowspec.md) scopes, also list the two `l3vpn` families
+   for each peer that carries them:
 
    ```bash
    rbgp() { docker compose exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock "$@"; }
    rbgp neighbor
    rbgp flowspec advertised 198.51.100.1 -a ipv4_flowspec
    rbgp flowspec advertised 198.51.100.1 -a ipv6_flowspec
+   rbgp flowspec advertised 198.51.100.1 -a l3vpn_ipv4_flowspec
+   rbgp flowspec advertised 198.51.100.1 -a l3vpn_ipv6_flowspec
    rbgp rib --prefix 203.0.113.10/32 advertised 198.51.100.1
    ```
 
    With GoBGP, check its local RIB and each established peer's
-   Adj-RIB-Out:
+   Adj-RIB-Out. prefixd refuses VPN scopes on GoBGP, so the global families
+   are the only ones to check:
 
    ```bash
    docker compose exec -T gobgp gobgp global rib -a ipv4-flowspec
