@@ -509,8 +509,13 @@ struct TlsDial {
 impl TlsDial {
     /// Built from configuration alone. Credential files are read before the
     /// system CA store loads, as they were with tonic's client, so an
-    /// unreadable file is reported as one.
-    fn new(config: &RustBgpdConfig, uri: &tonic::codegen::http::Uri) -> anyhow::Result<Self> {
+    /// unreadable file is reported as one. `system` loads the system CA store,
+    /// and runs only when `ca_cert_path` is unset.
+    fn new(
+        config: &RustBgpdConfig,
+        uri: &tonic::codegen::http::Uri,
+        system: impl FnOnce() -> Vec<rustls::pki_types::CertificateDer<'static>>,
+    ) -> anyhow::Result<Self> {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
         let ca = config
             .ca_cert_path
@@ -530,16 +535,22 @@ impl TlsDial {
                 .filter(|certificates| !certificates.is_empty())
                 .ok_or_else(invalid)
         };
-        // The system store is required, and `ca_cert_path` adds to it. Every
+        // `ca_cert_path` replaces the system store, so no public CA can vouch
+        // for the speaker on the channel that adds and withdraws rules. Every
         // configured CA certificate must load, as for `http.tls.ca_path`.
+        // Without it, the system store is required.
         let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        if roots.is_empty() {
-            return Err(invalid());
-        }
-        if let Some(ca) = ca {
-            for certificate in certificates(&ca)? {
-                roots.add(certificate).map_err(|_| invalid())?;
+        match ca {
+            Some(ca) => {
+                for certificate in certificates(&ca)? {
+                    roots.add(certificate).map_err(|_| invalid())?;
+                }
+            }
+            None => {
+                roots.add_parsable_certificates(system());
+                if roots.is_empty() {
+                    return Err(invalid());
+                }
             }
         }
         let builder = rustls::ClientConfig::builder_with_provider(crate::config::tls_provider())
@@ -687,7 +698,9 @@ fn prepare(
                 token.is_some() || config.client_cert_path.is_some(),
                 "rustbgpd bearer token or client certificate is required"
             );
-            let tls = TlsDial::new(config, &uri)?;
+            let tls = TlsDial::new(config, &uri, || {
+                rustls_native_certs::load_native_certs().certs
+            })?;
             // tonic 0.14 cannot take a custom rustls `ClientConfig`, so
             // `TlsDial` makes every connection. tonic built with any of its
             // TLS features refuses an `https` URI without its own TLS client,

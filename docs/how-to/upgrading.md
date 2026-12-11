@@ -134,6 +134,30 @@ hold at least one valid PEM certificate; a file without one now fails
 `prefixd --check` and startup with `invalid rustbgpd TLS configuration`. See
 [outbound connections](../reference/configuration.md#outbound-connections).
 
+## The rustbgpd client trusts only `ca_cert_path`
+
+With an `https://` `bgp.rustbgpd.endpoint` and `ca_cert_path` set, prefixd now
+trusts only the CAs in that file and no longer loads the system CA store. A
+speaker whose certificate chains to a public CA, or any CA other than the ones
+in `ca_cert_path`, no longer connects, and the controller does not start.
+Before upgrading, check from the controller host:
+
+```bash
+openssl s_client -verify_return_error -CAfile /etc/prefixd/credentials/server-ca.pem -no-CApath -connect speaker.example:50051 </dev/null
+```
+
+Use your `ca_cert_path` and the host and port from the endpoint.
+`-no-CApath` stops OpenSSL 1.1.1 from also trusting the system CA directory,
+so the check trusts only the file, as prefixd does. The output
+must include `Verify return code: 0 (ok)`; a speaker that requires a client
+certificate may close the connection after that line. If verification fails
+with `unable to get local issuer certificate`, either point `ca_cert_path` at
+the CA that issued the speaker's certificate, or unset `ca_cert_path` to trust
+the system CA store. Without `ca_cert_path`, nothing changes. With it set, the
+controller no longer needs any system CA certificate for this connection. A
+replaced CA file takes effect when the controller restarts. See
+[remote mTLS](../reference/speaker-backends.md#remote-mtls).
+
 ## Interrupted detector bans
 
 Migration 026 adds a nullable internal admission POP to `events` without

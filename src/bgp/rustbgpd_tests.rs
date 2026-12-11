@@ -1054,6 +1054,101 @@ async fn tls_verifies_the_server_certificate() {
     speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
 }
 
+/// The rustls error behind a refused `TlsDial` connection.
+fn tls_refusal(
+    connection: std::io::Result<
+        hyper_util::rt::TokioIo<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    >,
+) -> rustls::Error {
+    let error = connection.expect_err("the connection was accepted");
+    error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<rustls::Error>())
+        .cloned()
+        .unwrap_or_else(|| panic!("{error}"))
+}
+
+/// With `ca_cert_path` set, the system store is never loaded, so a speaker
+/// certificate from another CA (standing in for a public CA) is refused even
+/// when the system store holds that CA.
+#[tokio::test]
+async fn configured_ca_replaces_the_system_store() {
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+    let public = CertificateDer::from_pem_slice(include_bytes!("testdata/transport-ca.pem"))
+        .unwrap()
+        .into_owned();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // `server-cert.pem` is the private CA, a self-signed anchor.
+    let mut config = fixture_client(listener.local_addr().unwrap());
+    let uri: tonic::codegen::http::Uri = config.endpoint.parse().unwrap();
+    let mut server = TlsServer::start(
+        server_tls(
+            &[&rustls::version::TLS13],
+            rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+            include_bytes!("testdata/transport-server-cert.pem"),
+            include_bytes!("testdata/transport-server-key.pem"),
+        ),
+        listener,
+        Fake::default(),
+    );
+    let loaded = std::cell::Cell::new(false);
+    let dial = TlsDial::new(&config, &uri, || {
+        loaded.set(true);
+        vec![public.clone()]
+    })
+    .unwrap();
+    assert_eq!(
+        tls_refusal(dial.connect().await),
+        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+    );
+    assert!(!loaded.get(), "the system store was loaded");
+    assert!(server.handshakes.recv().await.unwrap().is_err());
+    // Control: without `ca_cert_path`, that system store accepts the speaker.
+    config.ca_cert_path = None;
+    let dial = TlsDial::new(&config, &uri, || vec![public.clone()]).unwrap();
+    dial.connect().await.unwrap();
+    assert!(server.handshakes.recv().await.unwrap().is_ok());
+}
+
+/// A certificate from the configured CA for another name is refused.
+#[tokio::test]
+async fn tls_client_refuses_a_certificate_for_another_name() {
+    let (certificate, key, anchor) = self_signed(&["localhost"]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _server = TlsServer::start(
+        server_tls(
+            &[&rustls::version::TLS13],
+            rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+            certificate.as_bytes(),
+            key.as_bytes(),
+        ),
+        listener,
+        Fake::default(),
+    );
+    let dial = |host: &str| {
+        let config = RustBgpdConfig {
+            endpoint: format!("https://{host}:{port}"),
+            ca_cert_path: Some(anchor.path().to_str().unwrap().to_owned()),
+            ..Default::default()
+        };
+        TlsDial::new(&config, &config.endpoint.parse().unwrap(), Vec::new).unwrap()
+    };
+    let refusal = tls_refusal(dial("127.0.0.1").connect().await);
+    assert!(
+        matches!(
+            refusal,
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName
+                    | rustls::CertificateError::NotValidForNameContext { .. }
+            )
+        ),
+        "{refusal:?}"
+    );
+    // Control: the same certificate is accepted for its own name.
+    dial("localhost").connect().await.unwrap();
+}
+
 #[tokio::test]
 async fn native_mtls_presents_the_client_certificate() {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};

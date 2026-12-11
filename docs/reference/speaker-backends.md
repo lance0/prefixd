@@ -267,6 +267,16 @@ A rustbgpd listener, or a proxy in front of it, that offers only TLS 1.2, or
 only X25519 and P-256 key exchange, fails the handshake. See
 [outbound connections](configuration.md#outbound-connections).
 
+`ca_cert_path` is the whole trust store for this channel: when it is set, only
+its CAs can vouch for the speaker, and the system CA store is not loaded, so a
+public CA cannot vouch for a speaker you certify privately. Without
+`ca_cert_path`, prefixd verifies the speaker against the system CA store, which
+must load at least one certificate. The CA file is read when the controller
+starts; a reconnect reuses it, so a replaced file takes effect on restart. To
+rotate the CA, put the old and new CA in the file, restart every controller,
+move the speaker to its new certificate, then remove the old CA and restart
+again.
+
 No hostname or certificate verification bypass is supported. The client
 certificate and key must be supplied together. A server requiring bearer
 credentials additionally needs `bearer_token_env` in prefixd. TLS fields are

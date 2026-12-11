@@ -220,3 +220,47 @@ closed and reads again on the next pass. A large table on a slow daemon can exce
 guarded reader's 3 s bound, which fails closed. The rustbgpd v0.86.0 fixture
 lane reads a three-page inventory and restarts a walk the daemon aborts between
 pages; the v0.83.0 lane reads the same inventory as one unpaged reply.
+
+## Amendment: the configured CA is the only trust anchor
+
+**Status:** Accepted 2026-12-10. It changes how the `https://` client chooses
+the CAs that verify the speaker. The rest of the decision stands.
+
+### Context
+
+The client loaded the system CA store and added `ca_cert_path` to it. An
+operator who set a private CA for the route-control channel therefore still
+trusted every public CA in the store, and a public certificate misissued for
+the speaker's hostname was accepted on the channel that adds and withdraws
+FlowSpec rules.
+
+### Decision
+
+**Trust.** With `ca_cert_path` set, its certificates are the only trust
+anchors, and the system store is not loaded. `SSL_CERT_FILE` and
+`SSL_CERT_DIR` have no effect on this channel then. Without `ca_cert_path`,
+the client uses the system store, and a store that loads no certificate is a
+configuration error that `prefixd --check` and startup report. This replaces
+the "`ca_cert_path` alone is not enough" note in
+[ADR 035](035-directory-group-mapping.md): a valid `ca_cert_path` is now
+sufficient on its own.
+
+**Never unverified.** No configuration connects without verifying the
+speaker's certificate chain and hostname. An empty or unreadable trust source
+refuses the configuration; it never falls back to an unverified connection.
+
+**Rotation.** The CA file is read once, when the controller connects at
+startup. Reconnects reuse the loaded trust anchors, so a replaced CA file takes
+effect when the controller restarts, not when the channel reconnects. Stage a
+CA rotation so the file holds both the old and new CA until the speaker's
+certificate has moved and every controller has restarted.
+
+Client certificates are unaffected: the client still presents
+`client_cert_path` and `client_key_path` as before.
+
+### Consequences
+
+A speaker whose certificate chains to a public CA while `ca_cert_path` names a
+different CA no longer connects, and the controller does not start. Such an
+operator unsets `ca_cert_path` to trust the system store, or points it at the
+issuing CA. A pre-1.0 break, with an upgrade note.
