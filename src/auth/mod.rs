@@ -64,7 +64,7 @@ async fn delete_expired_forever(
             tracing::warn!(error = %error, "session cleanup failed; retrying");
         }
         if let Err(error) = repo.delete_expired_oidc().await {
-            tracing::warn!(error = %error, "SSO cleanup failed; retrying");
+            tracing::warn!(error = %error, "expired sign-in cleanup failed; retrying");
         }
     }
 }

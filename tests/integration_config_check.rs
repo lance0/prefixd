@@ -234,6 +234,40 @@ fn check_accepts_the_shipped_configuration_and_names_skipped_checks() {
     }
     assert!(stdout.contains("skipped: playbook checks"), "{stdout}");
     assert!(stderr.is_empty(), "{stderr}");
+    // No `oidc` block, so nothing mentions single sign-on.
+    assert_eq!(sso_words(&stdout), Vec::<String>::new(), "{stdout}");
+}
+
+/// Whole words that name single sign-on, in lowercase.
+fn sso_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .filter(|word| ["oidc", "sso", "openid"].contains(&word.as_str()))
+        .collect()
+}
+
+/// The control for the check above: with an `oidc` block whose secret is
+/// missing, the check names the block, so the word scan can see it.
+#[test]
+fn check_names_an_oidc_block_only_when_one_is_configured() {
+    const BLOCK: &str = "    mode: credentials
+    oidc:
+      issuer: https://sso.example.org/realms/network
+      client_id: prefixd
+      client_secret_env: PREFIXD_CHECK_UNSET_OIDC_SECRET
+      redirect_uri: https://prefixd.example.org/v1/auth/oidc/callback
+      role_claim: groups
+      role_mappings:
+        admins: admin
+";
+    let directory = tempfile::tempdir().unwrap();
+    let document = SHIPPED.replacen("    mode: credentials\n", BLOCK, 1);
+    assert_ne!(document, SHIPPED, "precondition: the block was added");
+    write_directory(directory.path(), &document);
+    let output = check(directory.path());
+    let stderr = String::from_utf8(output.stderr.clone()).unwrap();
+    assert!(!output.status.success(), "{stderr}");
+    assert!(!sso_words(&stderr).is_empty(), "{stderr}");
 }
 
 /// An unknown key is reported and the check still succeeds: this release warns,

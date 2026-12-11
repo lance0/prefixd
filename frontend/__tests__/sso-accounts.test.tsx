@@ -6,7 +6,7 @@ import { TimeZoneProvider } from "@/components/time-zone-provider"
 import { UserMenu } from "@/components/user-menu"
 import type { SsoAccount } from "@/lib/api"
 import type { OperatorRole } from "@/lib/auth"
-import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const ACCOUNTS = "/v1/sso-accounts"
@@ -31,8 +31,12 @@ beforeEach(() => {
   }))
 })
 
-async function renderUsers(mode = "credentials", role: OperatorRole | null = "admin", id = "alice-id") {
+/** `sso` adds `oidc_enabled` to /v1/health, as a controller with an `oidc` block reports. */
+async function renderUsers(mode = "credentials", role: OperatorRole | null = "admin", id = "alice-id", sso = true) {
   signIn(controller, mode, role ? { ...operatorResponse(role), operator_id: id } : null)
+
+  if (sso) controller.route("GET", "/v1/health", () => json({ status: "ok", version: "test", auth_mode: mode, oidc_enabled: true }))
+
   await act(async () => { renderApp(<AdminPage />, { url: "/admin?tab=users" }) })
   await waitFor(() => expect(controller.calls("GET", "/v1/auth/me").length).toBeGreaterThan(0))
   await settle()
@@ -126,6 +130,61 @@ describe("directory accounts", () => {
     await renderUsers()
     expect(await screen.findByText("Unable to load directory accounts")).toBeInTheDocument()
     expect(screen.queryByText("No directory accounts")).not.toBeInTheDocument()
+  })
+})
+
+describe("directory accounts without SSO", () => {
+  async function renderLocalAdmin() {
+    await renderUsers("credentials", "admin", "alice-id", false)
+    await screen.findByRole("button", { name: "Delete root" })
+    await waitFor(() => expect(controller.calls("GET", ACCOUNTS)).toHaveLength(1))
+    await settle()
+  }
+
+  it("shows no card, empty state or error for an empty list", async () => {
+    accounts = []
+    await renderLocalAdmin()
+    expect(screen.queryByText("Directory accounts")).not.toBeInTheDocument()
+    expect(screen.queryByText("No directory accounts")).not.toBeInTheDocument()
+  })
+
+  it("shows no failure when the list cannot be loaded", async () => {
+    controller.route("GET", ACCOUNTS, () => failure(500))
+    await renderLocalAdmin()
+    expect(screen.queryByText("Directory accounts")).not.toBeInTheDocument()
+    expect(screen.queryByText("Unable to load directory accounts")).not.toBeInTheDocument()
+  })
+
+  it.each([
+    [true, 1],
+    [false, 0],
+  ])("shows a loading state only with SSO on (SSO %s)", async (sso, count) => {
+    const pending = deferred<Response>()
+    controller.route("GET", ACCOUNTS, () => pending.promise)
+    await renderUsers("credentials", "admin", "alice-id", sso)
+    await screen.findByRole("button", { name: "Delete root" })
+    await waitFor(() => expect(controller.calls("GET", ACCOUNTS)).toHaveLength(1))
+    expect(screen.queryAllByRole("status", { name: "Loading directory accounts" })).toHaveLength(count)
+  })
+
+  // Identity management waits for the auth mode, so leftover accounts are
+  // reachable once health answers, and never before.
+  it.each(["fails", "is pending"])("requests and shows nothing while health %s", async (health) => {
+    const pending = deferred<Response>()
+    signIn(controller, "credentials", { ...operatorResponse("admin"), operator_id: "alice-id" })
+    controller.route("GET", "/v1/health", () => health === "fails" ? failure(500) : pending.promise)
+    await act(async () => { renderApp(<AdminPage />, { url: "/admin?tab=users" }) })
+    await waitFor(() => expect(controller.calls("GET", "/v1/health").length).toBeGreaterThan(0))
+    await settle()
+    await settle()
+    expect(controller.calls("GET", ACCOUNTS)).toHaveLength(0)
+    expect(screen.queryByText("Directory accounts")).not.toBeInTheDocument()
+  })
+
+  it("keeps accounts left from an earlier SSO setup reachable", async () => {
+    await renderLocalAdmin()
+    expect((await row(`oidc:${ANN}`)).getByRole("button", { name: `Delete directory account oidc:${ANN}` })).toBeInTheDocument()
+    expect((await row(`oidc:${BOB}`)).getByText("Deleted")).toBeInTheDocument()
   })
 })
 
