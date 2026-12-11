@@ -231,6 +231,45 @@ async fn lifetimes(w: &World) -> Vec<f64> {
     .unwrap()
 }
 
+// The row and cookie of a directory session expire with its grant, not after
+// the layer's week of inactivity. Only cleanup: the grant ends the session.
+issuer_test!(a_directory_session_expires_with_its_grant, |env| {
+    let w = World::new(&env).await;
+    let app = w.app().await;
+    let mut browser = Browser::default();
+    let reply = browser.attempt(&app, &w.issuer).await;
+    assert_eq!(reply.location(), "/", "{reply:?}");
+    assert_eq!(lifetimes(&w).await, [28_800.0]);
+    let id = browser.session().expect("signed in");
+    let cookie = reply
+        .headers
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .map(|set| set.to_str().unwrap())
+        .find(|set| set.starts_with(&format!("id={id};")))
+        .expect("session cookie");
+    let max_age: f64 = cookie
+        .split(';')
+        .find_map(|attribute| attribute.trim().strip_prefix("Max-Age="))
+        .unwrap_or_else(|| panic!("no Max-Age: {cookie}"))
+        .parse()
+        .unwrap();
+    let (row, left): (f64, f64) = sqlx::query_as(
+        "SELECT EXTRACT(EPOCH FROM s.expiry_date - g.expires_at)::float8, \
+         EXTRACT(EPOCH FROM g.expires_at - NOW())::float8 \
+         FROM tower_sessions.session s, oidc_grants g WHERE s.id = $1",
+    )
+    .bind(&id)
+    .fetch_one(&w.ctx.pool)
+    .await
+    .unwrap();
+    assert!(row.abs() < 5.0, "row expires {row}s after the grant");
+    assert!(
+        (max_age - left).abs() < 5.0,
+        "cookie Max-Age {max_age}s, grant ends in {left}s: {cookie}"
+    );
+});
+
 issuer_test!(the_grant_deadline_is_absolute, |env| {
     let w = World::new(&env).await;
     let app = w.app().await;
