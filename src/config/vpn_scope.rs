@@ -119,10 +119,10 @@ impl DefaultFlowSpecScope {
     }
 }
 
-/// Route targets per VPN scope. With every scope target, a redirect target, an
-/// action and the largest prefixd FlowSpec match, the worst-case UPDATE is 502
-/// octets, inside the 4,096-octet base BGP message. The arithmetic is in the
-/// configuration reference.
+/// Route targets per VPN scope. With every scope target, an IPv6 redirect and
+/// the largest prefixd FlowSpec match, the worst-case UPDATE is 493 octets,
+/// inside the 4,096-octet base BGP message with room left for export policy.
+/// The arithmetic is in the configuration reference.
 pub const MAX_VPN_ROUTE_TARGETS: usize = 32;
 
 fn invalid(message: impl Into<String>) -> PrefixdError {
@@ -140,7 +140,7 @@ impl VpnScopeConfig {
     fn validate(&self, name: &str) -> Result<VpnScopeSnapshot> {
         if self.route_targets.len() > MAX_VPN_ROUTE_TARGETS {
             return Err(invalid(format!(
-                "bgp.vpn_scopes.{name}.route_targets has {} entries; at most {MAX_VPN_ROUTE_TARGETS} fit one BGP UPDATE",
+                "bgp.vpn_scopes.{name}.route_targets has {} entries; the maximum is {MAX_VPN_ROUTE_TARGETS}, which leaves room in one BGP UPDATE for export policy",
                 self.route_targets.len()
             )));
         }
@@ -467,7 +467,7 @@ mod tests {
         let error = config(&scope(33)).unwrap_err().to_string();
         assert!(
             error.contains(
-                "bgp.vpn_scopes.TRANSIT.route_targets has 33 entries; at most 32 fit one BGP UPDATE"
+                "bgp.vpn_scopes.TRANSIT.route_targets has 33 entries; the maximum is 32, which leaves room in one BGP UPDATE for export policy"
             ),
             "{error}"
         );

@@ -886,7 +886,7 @@ impl BlackholeConfig {
         ] {
             if count > limit {
                 return Err(blackhole_config_error(format!(
-                    "{key} has {count} entries; at most {limit} fit one BGP UPDATE"
+                    "{key} has {count} entries; the maximum is {limit}, which leaves room in one BGP UPDATE for export policy"
                 )));
             }
         }
@@ -1913,11 +1913,11 @@ observability:
         for (yaml, expected) in [
             (
                 block(65, 32),
-                "blackhole.communities has 65 entries; at most 64 fit one BGP UPDATE",
+                "blackhole.communities has 65 entries; the maximum is 64, which leaves room in one BGP UPDATE for export policy",
             ),
             (
                 block(64, 33),
-                "blackhole.large_communities has 33 entries; at most 32 fit one BGP UPDATE",
+                "blackhole.large_communities has 33 entries; the maximum is 32, which leaves room in one BGP UPDATE for export policy",
             ),
         ] {
             let error = load_yaml(&yaml).unwrap_err().to_string();

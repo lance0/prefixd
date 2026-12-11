@@ -2056,7 +2056,7 @@ Errors name the file and the key they refuse, for example:
 
 - `failed to load /etc/prefixd/prefixd.yaml: configuration error: blackhole.lease_seconds must be 5..=3600, got 2`
 - `failed to load /etc/prefixd/prefixd.yaml: configuration error: amplification.reflector_ports: port 53 is listed twice`
-- `failed to load /etc/prefixd/prefixd.yaml: configuration error: blackhole.communities has 65 entries; at most 64 fit one BGP UPDATE`
+- `failed to load /etc/prefixd/prefixd.yaml: configuration error: blackhole.communities has 65 entries; the maximum is 64, which leaves room in one BGP UPDATE for export policy`
 - `failed to load /etc/prefixd/inventory.yaml: configuration error: inventory customer acme: invalid prefix "203.0.113.0/33"`
 - `failed to load /etc/prefixd/prefixd.yaml: mode: unknown variant, expected one of dry-run, enforced at line 2 column 7`
 - ``failed to load /etc/prefixd/prefixd.yaml: `http.auth.mode: bearer` was removed in 0.28.0: set `credentials` and use API tokens; see docs/how-to/upgrading.md#source-bound-ingest-tokens``
@@ -2152,14 +2152,24 @@ or an explicit `{ipv4: NAME, ipv6: NAME}` mapping. A family mismatch fails close
 Scope settings require restart and draining outstanding intent before RD/RT
 changes. GoBGP refuses configured VPN scope before connecting.
 
-The 32-target cap keeps every VPN FlowSpec rule inside one 4,096-octet BGP
-message. The worst case is 502 octets: the 23-octet message header; `ORIGIN`,
-`AS_PATH` and `AS4_PATH`, `LOCAL_PREF` and `MED` (4 + 18 + 14); a scrubber
-return leg's export community (7); an `MP_REACH_NLRI` of 137 octets, holding
-the largest IPv6 match prefixd builds (both prefixes, protocol, eight
-destination and eight source ports, TCP flags, packet length and fragment) and
-the RD; an IPv6 redirect action (23); and `EXTENDED_COMMUNITIES` with the
-action, a redirect route target and 32 scope route targets (4 + 34 × 8 = 276).
+The 32-target cap keeps every VPN FlowSpec rule well inside one 4,096-octet
+BGP message. The worst case, counted as for a blackhole, is a guarded VPN
+diversion to an IPv6 target:
+
+| Part | Octets |
+| --- | --- |
+| Message header, withdrawn routes length, path attribute length | 19 + 2 + 2 = 23 |
+| `ORIGIN` | 3 + 1 = 4 |
+| `AS_PATH` and `AS4_PATH`, each with one prepended 4-octet AS | 9 + 9 = 18 |
+| `LOCAL_PREF` and `MED` | 7 + 7 = 14 |
+| `MP_REACH_NLRI`: AFI, SAFI, a 32-octet next hop, an Add-Path identifier and the NLRI: its length, the RD and the largest IPv6 match prefixd admits (both `/128` prefixes, UDP, eight destination and eight source ports, and a packet length range) | 3 + 41 + 107 = 151 |
+| `EXTENDED_COMMUNITIES`: 32 scope route targets | 4 + 32 × 8 = 260 |
+| IPv6 address-specific extended communities: the IPv6 redirect (RFC 5701) | 3 + 20 = 23 |
+| **Total** | **493** |
+
+An ordinary rule's action or a VRF redirect is one 8-octet extended community
+instead of the IPv6 redirect, for 478 octets. A scrubber return leg's export
+community appears only on a global rule, which has no RD or route targets.
 The error names `bgp.vpn_scopes.NAME.route_targets`, its count and the cap.
 
 The [VPN procedure](../how-to/vpn-flowspec.md) documents source-only opt-in,

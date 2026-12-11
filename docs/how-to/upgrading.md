@@ -2005,14 +2005,18 @@ binary as the service user, with the service's environment:
 `ca_cert_path` or client certificate file holds no valid certificate. See
 [validation](../reference/configuration.md#validation).
 
-The check also refuses community lists that 0.28.0 accepted but that cannot
-fit one BGP UPDATE: more than 64 `blackhole.communities`, more than 32
+The check also refuses community lists longer than the new maximums, which
+0.28.0 accepted: more than 64 `blackhole.communities`, more than 32
 `blackhole.large_communities`, or more than 32 `route_targets` in a
-`bgp.vpn_scopes` entry. The error names the key, for example
-`blackhole.communities has 65 entries; at most 64 fit one BGP UPDATE`. Shorten
-the list before you upgrade. Active blackholes keep the communities they were
-created with until they expire. A VPN scope's route targets change only with
-that scope's rules drained. See [blackhole](../reference/configuration.md#blackhole)
+`bgp.vpn_scopes` entry. The maximums are conservative: they keep each route
+well inside one 4,096-octet BGP UPDATE and leave room for communities that
+export policy adds. The error names the key, its count and the maximum, for
+example `blackhole.communities has 65 entries; the maximum is 64, which leaves
+room in one BGP UPDATE for export policy`. Shorten the list before you upgrade.
+Active blackholes keep the communities they were created with until they
+expire. A VPN scope's route targets change only with that scope's rules
+drained, so drain them on 0.28.0 before you shorten the list. See
+[blackhole](../reference/configuration.md#blackhole)
 and [VPN FlowSpec scopes](../reference/configuration.md#vpn-flowspec-scopes).
 
 **Native HTTPS listener, only with `http.tls`.** The upgraded listener accepts

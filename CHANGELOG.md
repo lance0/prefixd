@@ -133,14 +133,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Long community lists are now refused at load.** `blackhole.communities`
   takes at most 64 entries, `blackhole.large_communities` at most 32, and each
-  `bgp.vpn_scopes` entry at most 32 `route_targets`, so every route fits one
-  4,096-octet BGP UPDATE. A configuration that 0.28.0 accepted with more fails
-  `prefixd --check` and startup with an error that names the key, its count and
-  the cap, for example `blackhole.communities has 65 entries; at most 64 fit one
-  BGP UPDATE`. Run `prefixd --check --config /etc/prefixd` with the new binary
-  before upgrading. Active blackholes keep the communities they were created
-  with until they expire or are withdrawn. Shortening a VPN scope's
-  `route_targets` is a route-target change, so drain that scope's rules first.
+  `bgp.vpn_scopes` entry at most 32 `route_targets`. These conservative
+  maximums keep every route well inside one 4,096-octet BGP UPDATE, with room
+  left for communities that export policy adds. A configuration that 0.28.0
+  accepted with more fails `prefixd --check` and startup with an error that
+  names the key, its count and the maximum, for example
+  `blackhole.communities has 65 entries; the maximum is 64, which leaves room
+  in one BGP UPDATE for export policy`. Run
+  `prefixd --check --config /etc/prefixd` with the new binary before
+  upgrading. Active blackholes keep the communities they were created with
+  until they expire or are withdrawn. Shortening a VPN scope's
+  `route_targets` is a route-target change, so drain that scope's rules on
+  0.28.0 first.
   See
   [blackhole](docs/reference/configuration.md#blackhole) and the
   [pre-upgrade checks](docs/how-to/upgrading.md#1-check-before-you-upgrade).
@@ -465,8 +469,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A blackhole or VPN scope configuration can no longer describe a route too
   large for one BGP UPDATE. Before, an unbounded `blackhole.communities`,
   `blackhole.large_communities` or VPN `route_targets` list passed validation,
-  and the speaker refused the route, or could not send it to a peer without
-  the extended message capability.
+  and a long enough list made a route the speaker refused, or could not send
+  to a peer without the extended message capability.
 
 ## [0.28.0] - 2026-11-16
 

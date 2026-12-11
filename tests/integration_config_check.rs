@@ -498,19 +498,19 @@ fn check_refuses_what_startup_refuses_before_any_connection() {
             "blackhole communities over the cap",
             lists([1, 0, 0]),
             None,
-            "configuration error: blackhole.communities has 65 entries; at most 64 fit one BGP UPDATE",
+            "configuration error: blackhole.communities has 65 entries; the maximum is 64, which leaves room in one BGP UPDATE for export policy",
         ),
         (
             "blackhole large communities over the cap",
             lists([0, 1, 0]),
             None,
-            "configuration error: blackhole.large_communities has 33 entries; at most 32 fit one BGP UPDATE",
+            "configuration error: blackhole.large_communities has 33 entries; the maximum is 32, which leaves room in one BGP UPDATE for export policy",
         ),
         (
             "VPN route targets over the cap",
             lists([0, 0, 1]),
             None,
-            "bgp.vpn_scopes.TRANSIT.route_targets has 33 entries; at most 32 fit one BGP UPDATE",
+            "bgp.vpn_scopes.TRANSIT.route_targets has 33 entries; the maximum is 32, which leaves room in one BGP UPDATE for export policy",
         ),
         (
             "playbook settings",
