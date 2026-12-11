@@ -305,7 +305,10 @@ rustbgpd `v0.86.0` release, the first that pages `ListFlowSpecRoutes`, checked
 offline against the release's sha256 by `just proto`. The controller message
 fields prefixd uses were checked against it. This is a protocol baseline, not
 proof that an arbitrary binary reporting that version has passed the deployment
-or router tests. v0.83.0 remains the minimum daemon. Local blackhole
+or router tests. v0.83.0 remains the minimum daemon. rustbgpd v0.87.0 adds
+optional keyset paging to `ListNeighbors`; prefixd leaves `page_size` at 0,
+which v0.87.0 still answers with every neighbor in one reply, and it matches
+peers by name and address, never by row order. Local blackhole
 read-back takes a route's MED only from `med_attr`, which v0.83.0 keeps after
 removing the bare `med` scalar; any MED, including an explicit 0, marks the
 row as not prefixd's. Upgrade rustbgpd to v0.83.0 before upgrading prefixd. At
@@ -357,7 +360,7 @@ rule as its own only when owner, key, community and revision match a durable
 row. Any other destination-less local rule, guarded by another owner or
 unowned, is an occupied key that affects every victim of its family, or of both
 families when it has no prefix component. The speaker contract is unchanged;
-the released fixtures cover it on v0.83.0 and v0.86.0.
+the released fixtures cover it on v0.83.0, v0.86.0 and v0.87.0.
 
 [Manual scrubber diversion](../how-to/scrubber-diversion.md) is disabled by
 default. It requires configured per-POP profiles, qualified forwarding and export
@@ -386,7 +389,7 @@ contract version, the default local fixture version and the Compose pin, for
 global and VPN paths alike. CI runs the lifecycle, TTL and restart suite against
 the released image references in
 [releases.json](../../tests/fixtures/rustbgpd/releases.json): v0.83.0, the
-minimum, and v0.86.0, the newest qualified release. It also checks that
+minimum, v0.86.0, and v0.87.0, the newest qualified release. It also checks that
 startup refuses the released v0.82.0 image. Image OCI source
 revisions match the dereferenced release-tag commits. This qualifies the local
 controller boundary on Linux amd64, independently of router interoperability.
@@ -396,6 +399,7 @@ Run the same isolated suite locally with Docker available:
 ```bash
 PREFIXD_RUSTBGPD_TEST_VERSION=0.83.0 scripts/test-rustbgpd.sh
 PREFIXD_RUSTBGPD_TEST_VERSION=0.86.0 scripts/test-rustbgpd.sh
+PREFIXD_RUSTBGPD_TEST_VERSION=0.87.0 scripts/test-rustbgpd.sh
 # each includes the v0.82.0 refusal
 ```
 

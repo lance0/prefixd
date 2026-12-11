@@ -324,6 +324,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   suite runs against immutable pins of both releases, and the rustbgpd proto is
   now the v0.86.0 release asset. The minimum stays v0.83.0, startup still
   refuses older daemons, and Compose still pins v0.83.0.
+- **CI qualifies rustbgpd v0.87.0.** The rustbgpd fixture suite also runs
+  against an immutable pin of v0.87.0. Against v0.87.0 and later, the mTLS
+  fixture checks that the daemon logs X25519MLKEM768 for every prefixd
+  connection and refuses a TLS 1.2-only client. prefixd needs no change for
+  v0.87.0: it calls none of the RPCs that now require `operator_only`, reads
+  the whole neighbor list in one reply, and already follows page tokens to the
+  end on every paged read. The proto stays the v0.86.0 release asset, the
+  minimum stays v0.83.0, and Compose still pins v0.83.0.
 - **The native HTTPS listener uses axum-server 0.9.2.** Graceful shutdown now
   closes connections that have not finished their TLS handshake, instead of
   waiting up to 10 seconds for the handshake timeout. Request handling and

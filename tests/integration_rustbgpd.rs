@@ -1983,7 +1983,7 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
 
     let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
     assert!(
-        matches!(version.as_str(), "0.83.0" | "0.86.0"),
+        matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"),
         "unqualified release {version}"
     );
     let fixture = fixture::Speaker::start().await;
@@ -2207,7 +2207,7 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
     }
 
     let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
-    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"));
+    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"));
     let fixture = fixture::Speaker::start().await;
     for (family, prefix, global_family) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.232/32", 3),
@@ -2398,7 +2398,7 @@ async fn live_marking_release_matrix_preserves_dscp_in_both_vpn_families() {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"));
+    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"));
     for (family, prefix) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.231/32"),
         (VpnFlowSpecFamily::Ipv6, "2001:db8::231/128"),
@@ -2512,7 +2512,10 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
     let fixture = fixture::Speaker::start().await;
     let speaker = Arc::new(fixture.connect().await);
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"), "{version}");
+    assert!(
+        matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"),
+        "{version}"
+    );
     let repo = Arc::new(MockRepository::new());
     let mut settings: Settings = fixture_settings(&fixture, "vpn-prefix");
     settings.guardrails.allow_detector_prefix = true;
