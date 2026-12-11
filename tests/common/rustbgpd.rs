@@ -516,6 +516,19 @@ prefixd-test = "operator"
         );
     }
 
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// The daemon's stdout and stderr so far.
+    pub async fn logs(&self) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&self.container.stdout_to_vec().await.unwrap()),
+            String::from_utf8_lossy(&self.container.stderr_to_vec().await.unwrap())
+        )
+    }
+
     pub async fn ready(&self) {
         if !self.endpoint.starts_with("http://") {
             use prefixd::bgp::PeerObserver;

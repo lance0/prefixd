@@ -994,6 +994,40 @@ async fn live_rustbgpd_restart_recovers_with_the_same_client_and_desired_state()
     task.await.unwrap();
 }
 
+/// One handshake to the fixture's mTLS listener from a valid client that
+/// offers only TLS 1.2.
+async fn tls12_only_handshake(config: &prefixd::config::RustBgpdConfig) -> std::io::Result<()> {
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in CertificateDer::pem_file_iter(config.ca_cert_path.as_ref().unwrap()).unwrap()
+    {
+        roots.add(certificate.unwrap()).unwrap();
+    }
+    let chain = CertificateDer::pem_file_iter(config.client_cert_path.as_ref().unwrap())
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let key = PrivateKeyDer::from_pem_file(config.client_key_path.as_ref().unwrap()).unwrap();
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS12])
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_client_auth_cert(chain, key)
+    .unwrap();
+    let address = config.endpoint.strip_prefix("https://").unwrap();
+    let tcp = tokio::net::TcpStream::connect(address).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio_rustls::TlsConnector::from(std::sync::Arc::new(tls))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp),
+    )
+    .await
+    .expect("bounded TLS 1.2 handshake")
+    .map(drop)
+}
+
 async fn secure_controller_lifecycle(transport: &str) {
     use prefixd::bgp::RustBgpdAnnouncer;
     let fixture = fixture::Speaker::start_secure(transport).await;
@@ -1080,6 +1114,60 @@ async fn secure_controller_lifecycle(transport: &str) {
             if let Ok(client) = RustBgpdAnnouncer::connect(&config).await {
                 assert!(client.announce(&rule).await.is_err());
             }
+        }
+        // rustbgpd 0.87.0 and later serve TLS 1.3 only and log the group each
+        // accepted client negotiated; older releases also accept TLS 1.2.
+        let version: [u64; 3] = fixture
+            .version()
+            .split('.')
+            .map(|part| part.parse().ok())
+            .collect::<Option<Vec<_>>>()
+            .and_then(|parts| parts.try_into().ok())
+            .unwrap_or_else(|| panic!("unparseable rustbgpd version {:?}", fixture.version()));
+        let post_quantum = version >= [0, 87, 0];
+        if post_quantum {
+            // The daemon logs one line per accepted TLS connection, with the
+            // client address. Only prefixd's valid credentials were accepted.
+            let logs = fixture.logs().await;
+            let accepted: Vec<_> = logs
+                .lines()
+                .filter(|line| line.contains("accepted gRPC mTLS client certificate"))
+                .collect();
+            eprintln!("accepted prefixd TLS clients: {accepted:#?}");
+            let clients: std::collections::BTreeSet<_> = accepted
+                .iter()
+                .map(|line| {
+                    line.split_once(" client=")
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .unwrap_or_else(|| panic!("accepted connection without a client: {line}"))
+                })
+                .collect();
+            // At least the readiness connection and this test's controller.
+            assert!(clients.len() >= 2, "{clients:?}\n{logs}");
+            for line in &accepted {
+                assert!(
+                    line.contains("key_exchange_group=\"X25519MLKEM768\""),
+                    "{line}\n{logs}"
+                );
+            }
+        }
+        let tls12 = tls12_only_handshake(&fixture.config).await;
+        eprintln!("TLS 1.2-only client: {tls12:?}");
+        if post_quantum {
+            // The listener refuses the ClientHello itself, not the connection
+            // or a credential.
+            let error = tls12.expect_err("0.87.0 and later refuse TLS 1.2");
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+                Some(&rustls::Error::AlertReceived(
+                    rustls::AlertDescription::ProtocolVersion
+                )),
+                "{error:?}"
+            );
+        } else {
+            tls12.unwrap();
         }
         fixture.assert_partial_tls_rejected().await;
     }
@@ -1928,7 +2016,7 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
 
     let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
     assert!(
-        matches!(version.as_str(), "0.83.0" | "0.86.0"),
+        matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"),
         "unqualified release {version}"
     );
     let fixture = fixture::Speaker::start().await;
@@ -2152,7 +2240,7 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
     }
 
     let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
-    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"));
+    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"));
     let fixture = fixture::Speaker::start().await;
     for (family, prefix, global_family) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.232/32", 3),
@@ -2343,7 +2431,7 @@ async fn live_marking_release_matrix_preserves_dscp_in_both_vpn_families() {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"));
+    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"));
     for (family, prefix) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.231/32"),
         (VpnFlowSpecFamily::Ipv6, "2001:db8::231/128"),
@@ -2457,7 +2545,10 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
     let fixture = fixture::Speaker::start().await;
     let speaker = Arc::new(fixture.connect().await);
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0"), "{version}");
+    assert!(
+        matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"),
+        "{version}"
+    );
     let repo = Arc::new(MockRepository::new());
     let mut settings: Settings = fixture_settings(&fixture, "vpn-prefix");
     settings.guardrails.allow_detector_prefix = true;
