@@ -1117,25 +1117,58 @@ async fn secure_controller_lifecycle(transport: &str) {
         }
         // rustbgpd 0.87.0 and later serve TLS 1.3 only and log the group each
         // accepted client negotiated; older releases also accept TLS 1.2.
-        let post_quantum = !matches!(fixture.version(), "0.83.0" | "0.86.0");
+        let version: [u64; 3] = fixture
+            .version()
+            .split('.')
+            .map(|part| part.parse().ok())
+            .collect::<Option<Vec<_>>>()
+            .and_then(|parts| parts.try_into().ok())
+            .unwrap_or_else(|| panic!("unparseable rustbgpd version {:?}", fixture.version()));
+        let post_quantum = version >= [0, 87, 0];
         if post_quantum {
+            // The daemon logs one line per accepted TLS connection, with the
+            // client address. Only prefixd's valid credentials were accepted.
             let logs = fixture.logs().await;
             let accepted: Vec<_> = logs
                 .lines()
                 .filter(|line| line.contains("accepted gRPC mTLS client certificate"))
                 .collect();
             eprintln!("accepted prefixd TLS clients: {accepted:#?}");
-            assert!(!accepted.is_empty(), "{logs}");
-            assert!(
-                accepted
-                    .iter()
-                    .all(|line| line.contains("key_exchange_group=\"X25519MLKEM768\"")),
-                "{logs}"
-            );
+            let clients: std::collections::BTreeSet<_> = accepted
+                .iter()
+                .map(|line| {
+                    line.split_once(" client=")
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .unwrap_or_else(|| panic!("accepted connection without a client: {line}"))
+                })
+                .collect();
+            // At least the readiness connection and this test's controller.
+            assert!(clients.len() >= 2, "{clients:?}\n{logs}");
+            for line in &accepted {
+                assert!(
+                    line.contains("key_exchange_group=\"X25519MLKEM768\""),
+                    "{line}\n{logs}"
+                );
+            }
         }
         let tls12 = tls12_only_handshake(&fixture.config).await;
         eprintln!("TLS 1.2-only client: {tls12:?}");
-        assert_eq!(tls12.is_ok(), !post_quantum, "{tls12:?}");
+        if post_quantum {
+            // The listener refuses the ClientHello itself, not the connection
+            // or a credential.
+            let error = tls12.expect_err("0.87.0 and later refuse TLS 1.2");
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+                Some(&rustls::Error::AlertReceived(
+                    rustls::AlertDescription::ProtocolVersion
+                )),
+                "{error:?}"
+            );
+        } else {
+            tls12.unwrap();
+        }
         fixture.assert_partial_tls_rejected().await;
     }
     assert!(speaker.list_active().await.unwrap().is_empty());
