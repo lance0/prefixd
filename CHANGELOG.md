@@ -20,18 +20,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including standbys. Then take the final backup, upgrade and start. If the backup
   fails, start the old controllers again. Keep the speaker running. Count the whole
   stop, including the backup, against the remaining lease. Unleased rules can
-  outlive their TTL. See [schema version 27](docs/how-to/upgrading.md#schema-version-27).
+  outlive their TTL. Follow the
+  [0.28.0 → 0.29.0 procedure](docs/how-to/upgrading.md#v0280--0290); see also
+  [schema version 27](docs/how-to/upgrading.md#schema-version-27).
 
 - **The native HTTPS listener refuses TLS 1.2 and plain X25519 or P-256 key
   exchange.** With `http.tls` set, prefixd accepts only TLS 1.3 with
   post-quantum key exchange or P-384. Check every detector, script and probe
   that connects to it directly; each needs TLS 1.3 and either ML-KEM or P-384,
   such as curl linked against OpenSSL 1.1.1 or later with its default groups.
-  Clients limited to X25519 and P-256 cannot connect. Move listener, mTLS CA
-  and client certificates to P-384 ECDSA or RSA-3072. A TLS-terminating proxy
-  in front of prefixd is unaffected. The procedure's
+  Clients limited to X25519 and P-256 cannot connect. P-256 certificates are
+  still accepted, but P-384 ECDSA or RSA-3072 is recommended for listener,
+  mTLS CA and client certificates. A TLS-terminating proxy in front of prefixd
+  is unaffected. The procedure's
   [pre-upgrade checks](docs/how-to/upgrading.md#1-check-before-you-upgrade)
-  test each client against a stand-in server with the same policy. See
+  test each client against an OpenSSL stand-in server that enforces the
+  listener's protocol and groups; before OpenSSL 3.5, the stand-in offers only
+  P-384, which is stricter. See
   [TLS 1.3 on the native HTTPS listener](docs/how-to/upgrading.md#tls-13-on-the-native-https-listener).
 
 - **The rustbgpd client now requires TLS 1.3 and ML-KEM or P-384.** With an

@@ -34,17 +34,10 @@ are kept. The migration briefly locks `notification_preferences` and
 **Upgrade with every controller stopped.** This upgrade is one-way, and a rolling
 upgrade is not safe. An older controller cannot read the new session tables, and
 its account deletion does not protect the last local Admin or remove the
-account's notification preferences.
-
-1. Prepare the new release on every host, including any image pull, while the old
-   controllers are still running.
-2. Pause detectors and other inputs.
-3. Stop every controller that shares the database, **including standbys**. Keep
-   PostgreSQL and the speaker running, and do not use `docker compose down`.
-4. Take the final backup now. If it fails, start the old controllers again, check
-   that their leases are renewing, and stop the upgrade.
-5. Install the new release on every host, then start the controllers.
-6. Resume the inputs.
+account's notification preferences. Follow the ordered
+[v0.28.0 → 0.29.0](#v0280--0290) procedure: it checks for breaking changes
+first, then stops every controller, takes the final backup and starts the new
+release.
 
 **Plan for the lease.** Count the whole stop against the remaining lease, from the
 first controller's shutdown until each new controller first extends its lease. That
@@ -53,16 +46,14 @@ remaining lease, rustbgpd withdraws the leased rules until a controller adds the
 again. Unleased rules, including every GoBGP rule, can outlive their TTL during the
 stop. [Controller restart](#controller-restart) explains how much lease can remain.
 
-To roll back, follow the
-[database downgrade procedure](#database-schema-version-and-downgrade) with the
-final backup from step 4. Restoring it brings back access removed after it was
-taken, and removes any directory accounts and their audit IDs. **Do not use an
-earlier backup.** It can also bring back mitigations that were withdrawn after it
-was taken. Stop every controller before you restore, then repeat every later
-account deletion, password reset and token revocation. Restore the whole
-database, because a deleted directory account's protection depends on the
-`oidc_sign_in_order` sequence as well as its tables. If you restore or copy the
-tables without it, an old sign-in could work again.
+To roll back, follow [rollback and downgrade](#6-rollback-and-downgrade) with
+the final backup taken after every controller stopped. Restoring it brings back
+access removed after it was taken, and removes any directory accounts and their
+audit IDs. **Do not use an earlier backup.** It can also bring back mitigations
+that were withdrawn after it was taken. Restore the whole database, because a
+deleted directory account's protection depends on the `oidc_sign_in_order`
+sequence as well as its tables. If you restore or copy the tables without it,
+an old sign-in could work again.
 
 ## Listener, API and startup changes
 
@@ -1941,7 +1932,7 @@ unchanged, and keep the speaker running. rustbgpd 0.83.0 remains the minimum.
 **Without SSO, steps 1 to 4 are the whole upgrade.** Directory sign-in (SSO) is
 new and optional. If your configuration has no `http.auth.oidc` block, nothing
 about SSO applies to you, and you can skip step 5. Migration 027 runs either
-way; local accounts, sessions and API tokens carry over unchanged.
+way; local accounts, signed-in dashboard sessions and API tokens carry over.
 
 The Compose commands use the rustbgpd profile. For GoBGP, set
 `PREFIXD_PROFILE=gobgp` and `PREFIXD_SERVICE=prefixd-gobgp` instead:
@@ -1961,10 +1952,11 @@ On bare metal, apply the same order to the
 #### 1. Check before you upgrade
 
 Run these checks while 0.28.0 is still serving. Each one tells you whether
-something will break, so fix any failure before you stop a controller. On the
-shipped Compose stack, which serves prefixd over plain HTTP behind nginx and
-reaches rustbgpd over a Unix socket, only the configuration and database
-environment checks apply.
+something will break, so fix any failure before you stop a controller. The
+shipped Compose stack serves prefixd over plain HTTP behind nginx, reaches
+rustbgpd over a Unix socket and uses container images, so it can skip the two
+TLS checks and the source-build check. Every other check applies to it,
+including the API client changes, which apply over plain HTTP too.
 
 **Configuration.** Pull the new images and check your configuration with the
 new binary. The check contacts neither PostgreSQL nor the speaker:
@@ -1983,10 +1975,13 @@ binary as the service user, with the service's environment:
 
 **Native HTTPS listener, only with `http.tls`.** The upgraded listener accepts
 only TLS 1.3, with the key exchange groups X25519MLKEM768, SecP256r1MLKEM768,
-MLKEM1024 and P-384 (secp384r1). Test every client that connects to it
+MLKEM1024 and P-384 (secp384r1). Find every client that connects to it
 directly, such as detector scripts, `prefixdctl`, monitoring probes and
-automation, against a stand-in server with the same policy. On the client's
-host, start one:
+automation. The stand-in server below enforces the listener's protocol and
+group policy with OpenSSL, and tests the host's own OpenSSL and curl against
+it. A client built on another TLS library, such as a Rust, Go or Java
+application, must be tested with its own tooling against the stand-in. On the
+client's host, start one:
 
 ```bash
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes \
@@ -1997,7 +1992,9 @@ openssl s_server -accept 127.0.0.1:8444 -cert probe.crt -key probe.key -www \
 
 OpenSSL before 3.5 has no ML-KEM; use `-groups P-384` there instead. That is
 stricter than the listener, so a client that passes it also passes the
-listener. From a second shell on the same host:
+listener. The stand-in's certificate is self-signed, so `s_client` reports a
+verification error and `curl` needs `-k`. Those are trust failures, not policy
+failures. From a second shell on the same host:
 
 ```bash
 openssl s_client -connect 127.0.0.1:8444 -tls1_3 </dev/null 2>&1 | grep -E 'group|Temp Key|^New'
@@ -2012,8 +2009,9 @@ fail with `alert protocol version` and `New, (NONE)`: that is the refusal a
 TLS 1.2 client gets from 0.29.0. The `curl` line tests the client itself and
 must print `200`. If it exits 35 with `alert protocol version` or
 `alert handshake failure`, that client cannot connect to 0.29.0; upgrade its
-TLS library, or route it through a proxy. Test any other client the same way
-with its own command, then stop `s_server` and delete the probe files.
+TLS library, or route it through a proxy. Test any other client the same way,
+with certificate verification off or the probe certificate trusted, then stop
+`s_server` and delete the probe files.
 
 FastNetMon sends through the notify script, which uses the host's `curl`, so the
 `curl` line covers FastNetMon Community and Advanced. If FastNetMon Advanced's
@@ -2024,29 +2022,36 @@ policy. See
 which also covers moving off P-256 certificates.
 
 **rustbgpd channel, only with an `https://` endpoint.** From the controller
-host, with the host and port from `bgp.rustbgpd.endpoint` and your
-`ca_cert_path`:
+host, with the host and port from `bgp.rustbgpd.endpoint`:
 
 ```bash
 openssl s_client -tls1_3 -groups P-384 -connect speaker.example:50051 </dev/null
+```
+
+It must print `New, TLSv1.3`. If `ca_cert_path` is set, also check that the
+speaker's certificate chains to the CAs in that file alone, because 0.29.0 no
+longer adds the system CA store. Use your `ca_cert_path`:
+
+```bash
 openssl s_client -verify_return_error -CAfile /etc/prefixd/credentials/server-ca.pem -no-CApath -connect speaker.example:50051 </dev/null
 ```
 
-The first must print `New, TLSv1.3`. The second must print
-`Verify return code: 0 (ok)`, which shows that the speaker's certificate chains
-to the CA in `ca_cert_path` alone; 0.29.0 no longer adds the system CA store.
-Unix socket and loopback `http://` endpoints are unaffected. See
+It must print `Verify return code: 0 (ok)`. Without `ca_cert_path`, the
+system CA store is used as before, and this check does not apply. Unix socket
+and loopback `http://` endpoints are unaffected. See
 [TLS 1.3 on the rustbgpd client](#tls-13-on-the-rustbgpd-client) and
 [the rustbgpd client trusts only `ca_cert_path`](#the-rustbgpd-client-trusts-only-ca_cert_path).
 
 **Database environment.** The new database driver reads `PG*` variables and
-`.pgpass` as libpq does. List what the controller sees:
+`.pgpass` as libpq does. List the connection variables the controller sees,
+leaving out `PGPASSWORD`:
 
 ```bash
-docker compose exec -T "$PREFIXD_SERVICE" env | grep '^PG'
+docker compose exec -T "$PREFIXD_SERVICE" env |
+  grep -E '^PG(HOST|HOSTADDR|PORT|PASSFILE|SSL[A-Z]*)='
 ```
 
-The shipped Compose files set none, so this prints nothing. On bare metal,
+The shipped Compose files set none of them, so this prints nothing. On bare metal,
 check the systemd unit and any wrapper script. If `PGHOSTADDR` is set, it must
 be the IP address you mean to connect to. If the controller can read a
 `.pgpass` file, `grep -n '\\' "${PGPASSFILE:-$HOME/.pgpass}"`, run as the
@@ -2077,35 +2082,43 @@ bundled FastNetMon script.
    docker compose stop "$PREFIXD_SERVICE"
    ```
 
-4. Only after every controller has stopped, take the final backup. If it fails,
-   start the old controllers again, check that their leases are renewing, and
-   stop the upgrade:
+4. Only after every controller has stopped, take the final backup. Its file
+   name carries the time in UTC, so running this again never replaces an
+   earlier backup. If it fails, the block starts the old controller again;
+   start the old controllers on other hosts too, check that their leases are
+   renewing, and stop the upgrade:
 
    ```bash
-   if docker compose exec -T postgres pg_dump -U prefixd prefixd \
-     > .prefixd/prefixd-pre-0.29.0.sql.tmp &&
-     mv .prefixd/prefixd-pre-0.29.0.sql.tmp .prefixd/prefixd-pre-0.29.0.sql; then
-     echo "Final backup complete; start the new controllers."
+   backup=".prefixd/prefixd-pre-0.29.0-$(date -u +%Y%m%dT%H%M%SZ).sql"
+   if docker compose exec -T postgres pg_dump -U prefixd prefixd > "$backup.tmp" &&
+     mv -n "$backup.tmp" "$backup" && [ ! -e "$backup.tmp" ]; then
+     echo "Final backup: $backup"
    else
+     echo "Backup failed: start the 0.28.0 controllers again and stop the upgrade." >&2
      docker compose start "$PREFIXD_SERVICE"
-     echo "Backup failed: restart every remaining 0.28.0 controller and stop the upgrade." >&2
-     exit 1
    fi
    ```
 
-5. Start the new controller and dashboard. Start the other controllers on the
-   same database once the first has migrated:
+   Only continue after it prints `Final backup:`. Keep that file, and note its
+   time: it is the [rollback](#6-rollback-and-downgrade) boundary.
+5. Start the new controller and dashboard, and wait until the controller is
+   ready. Migrations run before it is ready; one blocked by a table lock
+   retries for about 20 seconds before the start fails:
 
    ```bash
    docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
      "$PREFIXD_SERVICE" dashboard
+   timeout 180 sh -c 'until curl -fsS http://localhost/v1/ready; do sleep 2; done'
    docker compose logs --tail 100 "$PREFIXD_SERVICE"
    docker compose exec -T "$PREFIXD_SERVICE" prefixdctl migrations
    ```
 
-   `prefixdctl migrations` must list version 27, `oidc_sign_in`. A refused
+   The wait must print `{"status":"ready"}`, the log must include
+   `database migrations checked`, and `prefixdctl migrations` must list
+   version 27, `oidc_sign_in`. If the wait times out, read the log. A refused
    migration leaves its transaction unapplied: keep the failed run, diagnose
-   it, and do not start a 0.28.0 controller to get past it.
+   it, and do not start a 0.28.0 controller to get past it. Then start the
+   other controllers on the same database; they report `standby`.
 6. Resume the inputs.
 
 Count the whole stop against the remaining lease, from the first controller's
@@ -2115,36 +2128,52 @@ backup. See [schema version 27](#schema-version-27) and
 
 #### 3. Check after the upgrade
 
-Check readiness at the configured ingress (the local Compose ingress is shown).
-It must return `{"status":"ready"}`:
+Check authenticated health at the configured ingress (the local Compose
+ingress is shown). In `credentials` mode, use an operator or Admin token file,
+here `operator.token`; in `none` mode, drop the `-H @-` option and the
+`printf` before it:
 
 ```bash
-curl --fail http://localhost/v1/ready
+printf 'Authorization: Bearer %s\n' "$(cat operator.token)" |
+  curl -fsS -H @- http://localhost/v1/health/detail |
+  jq '{status, mode, pop, backend: .speaker.backend, lease: .speaker.lease}'
 ```
 
-Check authenticated health. In `credentials` mode, pass an operator or Admin
-token file, here `operator.token`, or open **Administration → Status** in the
-dashboard. In `none` mode, leave out the token file:
+`status` must be `healthy`, not `standby` or `degraded`, and `mode`, `pop` and
+`backend` must match your configuration. `lease` is present only with leased
+FlowSpec or leased blackholes, as in the shipped rustbgpd configuration; GoBGP
+and unleased deployments have none. When it is present and
+`has_leased_intent` is true, `state` must be `live` and `renewal_overdue`
+false. **Administration → Status** in the dashboard shows the same health.
 
-```bash
-docker compose exec -T "$PREFIXD_SERVICE" prefixdctl --token-file /dev/stdin status \
-  < operator.token
-```
+Then check that:
 
-It must show the expected mode, an active fence, the speaker target and a
-renewing lease. Then check that:
+- the first reconciliation succeeded. Wait one
+  `timers.reconciliation_interval_seconds`, then read the controller's metrics
+  through the Prometheus container:
 
-- the first reconciliation succeeded:
-  `curl -s http://localhost/metrics | grep '^prefixd_reconciliation_runs_total'`
-  shows a `status="success"` count and no `status="error"` series. Startup
-  re-adds retained leased rules, which can count as repairs; there must be no
-  missing-rule or action-drift repairs;
+  ```bash
+  docker compose exec -T prometheus wget -qO- http://prefixd:8080/metrics |
+    grep '^prefixd_reconciliation_runs_total'
+  ```
+
+  The `status="success"` count must be above 0 and the `status="error"` count
+  must stay 0. Startup re-adds retained leased rules; each logs
+  `re-adding leased FlowSpec rule` with `reason` `lease re-add`, and counts in
+  `prefixd_reconciliation_repairs_total` too. A missing rule or a changed
+  action logs `repairing local announcement` with `reason` `missing` or
+  `action_drift`. That line must not appear:
+
+  ```bash
+  docker compose logs "$PREFIXD_SERVICE" | grep 'repairing local announcement'
+  ```
+
 - the same mitigation IDs are still active, and pending withdrawals keep their
   original rule, actor, reason and operation ID;
 - a dashboard tab that was signed in before the upgrade is still signed in
   after a reload;
-- existing API tokens still work: the `status` command above, and a
-  controlled detector ban and unban for each integration;
+- existing API tokens still work: the health check above, and a controlled
+  detector ban and unban for each integration;
 - with `http.tls`, the real listener now refuses TLS 1.2 and accepts TLS 1.3.
   Run the two `openssl s_client` commands from step 1 against the listener's
   host and port; the results must match;
@@ -2160,9 +2189,9 @@ route lapsed during the stop.
 If your configuration has no `http.auth.oidc` block, the upgrade is complete.
 Nothing in step 5 applies to you. The dashboard shows no directory sign-in or
 directory accounts, and `prefixd --check` and startup print no OIDC warnings.
-Local accounts, sessions, API tokens and audit actors are unchanged. Keep the
-final backup and the 0.28.0 images until you no longer need to
-[roll back](#6-rollback-and-downgrade).
+Local accounts, API tokens and audit actors carry over, and a dashboard that
+was signed in stays signed in. Keep the final backup and the 0.28.0 images
+until you no longer need to [roll back](#6-rollback-and-downgrade).
 
 #### 5. Optional: enable directory sign-in (SSO)
 
@@ -2170,9 +2199,19 @@ Skip this step unless you want directory sign-in. Enable it only after every
 controller on the database runs 0.29.0, and keep at least one local Admin.
 
 - **Proxy configuration.** The SSO callback URL contains a one-time code and
-  state. The shipped `configs/nginx.conf` keeps them out of its logs. If you use
-  your own nginx or another proxy, update it before you enable SSO, so it
-  [keeps the callback out of proxy logs](deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+  state. The release's `configs/nginx.conf` keeps them out of its logs; the
+  0.28.0 file does not, and step 2 did not recreate nginx. Compose mounts that
+  single file, so a container can keep reading the old one after the checkout
+  replaces it. Recreate nginx, then check that it loaded both callback rules:
+
+  ```bash
+  docker compose up -d --no-deps --force-recreate nginx
+  docker compose exec -T nginx grep -c 'oidc/callback' /etc/nginx/conf.d/default.conf
+  ```
+
+  The count must be 2. If you use your own nginx or another proxy, update it
+  so it [keeps the callback out of proxy logs](deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+  Do either before you add the `oidc` block.
 - **Groups and access.** Roles come from directory groups, and the highest
   mapped role wins. Groups are checked only at sign-in, and a session lasts up
   to 8 hours by default, so removing a group does not end access. To remove
@@ -2199,19 +2238,55 @@ knows up to 26; start a release that includes that migration, or restore the
 pre-upgrade database backup
 ```
 
-To go back to 0.28.0, restore the final backup from step 2:
+To go back to 0.28.0, restore the final backup from step 2. The backup knows
+nothing that happened after it, so every rule change since then must be
+undone on the speaker first or redone after the restore. No rule may be left
+announced without the mitigation that owns it.
 
 1. With 0.29.0 still running, pause inputs. Remove any `udp_amplification`
    prefix playbook, which 0.28.0 refuses at load; see
    [detector prefix events and downgrade](#detector-prefix-events-and-downgrade).
-2. Withdraw every mitigation created after the upgrade, and drain pending
-   withdrawals on the original speaker target. The backup does not know those
-   rules, so 0.28.0 would not own them.
-3. Stop every controller, restore the whole database from the final backup, and
-   start 0.28.0 with its saved configuration and images. Follow
-   [schema version 27](#schema-version-27) and the
-   [database downgrade procedure](#database-schema-version-and-downgrade).
-4. Repeat every account deletion, password reset and token revocation made
+2. Withdraw every mitigation created after the backup, and let 0.29.0 drain
+   every pending withdrawal on the original speaker target. The restored
+   database would not own those rules. This must return no rows:
+
+   ```bash
+   docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
+     -c 'SELECT pop, count(*) FROM withdrawal_requests WHERE completed_at IS NULL GROUP BY pop'
+   ```
+
+3. Record every withdrawal and expiry made after the backup, with its original
+   rule, actor, reason and operation ID. Use the backup's time in UTC:
+
+   ```bash
+   docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
+     -c "COPY (SELECT operation_id, mitigation_id, pop, terminal_status, actor_type,
+         actor, reason, requested_at, rule_json FROM withdrawal_requests
+         WHERE requested_at >= '2026-12-12T03:00:00Z' ORDER BY requested_at)
+         TO STDOUT WITH CSV HEADER" > .prefixd/withdrawn-after-backup.csv
+   ```
+
+   Those mitigations were active in the backup, so the restore makes them
+   active again.
+4. Stop every controller. Drop and recreate the database, then restore the
+   backup into it. The drop fails while anything is still connected, which
+   also catches a controller you missed:
+
+   ```bash
+   docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d postgres \
+     -c 'DROP DATABASE prefixd' -c 'CREATE DATABASE prefixd OWNER prefixd'
+   docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
+     -f - < .prefixd/prefixd-pre-0.29.0-20261212T030000Z.sql
+   ```
+
+5. Put back the saved 0.28.0 checkout, configuration and images, and start
+   0.28.0. Follow the [database downgrade procedure](#database-schema-version-and-downgrade).
+   Its startup reconciliation announces the mitigations from step 3 again.
+   Before you resume inputs, withdraw each of them with a reason that names its
+   original operation ID, and confirm each withdrawal completes. Withdrawals
+   that were pending at backup time come back with their original rule and
+   operation ID; let 0.28.0 complete them, and never delete their rows.
+6. Repeat every account deletion, password reset and token revocation made
    after the backup.
 
 A restore does not undo speaker mutations. Verify that speaker state matches
