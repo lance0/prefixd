@@ -2598,7 +2598,7 @@ rollback cannot tell the two releases' changes apart. Then:
 
    ```bash
    { rollback_ids; cat <<'SQL'
-   SELECT m.mitigation_id, m.status, w.operation_id AS pending_operation
+   SELECT m.mitigation_id, m.pop, m.status, w.operation_id AS pending_operation
    FROM rollback_ids r JOIN mitigations m USING (mitigation_id)
    LEFT JOIN withdrawal_requests w
      ON w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
@@ -2614,17 +2614,17 @@ rollback cannot tell the two releases' changes apart. Then:
    `prefixd_reconciliation_runs_total{status="error"}` increases. The query
    then shows that mitigation as `active` with a `pending_operation`. It is not
    announced, because its expiry has passed and its withdrawal is pending.
-   0.28.0 retries the same operation every reconciliation interval. Fix the
-   speaker and wait until the query returns no rows. Never delete the
+   0.28.0 retries the same operation every reconciliation interval. Fix that
+   POP's speaker and wait until the query returns no rows. Never delete the
    withdrawal row.
 
    Then check that no exported rule is advertised. This block loads
    `rollback-export.csv` and lists each exported mitigation's match, action and
-   route as `must be absent`, beside every mitigation on the same victim that
-   the restored database still has active, as `keep`. The export is the record
-   of what 0.29.0 last held, so the listing reads the exported mitigations from
-   it rather than from the restored rows. If the file is missing or unreadable,
-   the query fails:
+   route as `must be absent`, beside every mitigation in the same POP on the
+   same victim that the restored database still has active, as `keep`. The
+   export is the record of what 0.29.0 last held, so the listing reads the
+   exported mitigations from it rather than from the restored rows. If the file
+   is missing or unreadable, the query fails:
 
    ```bash
    rollback_export() {
@@ -2642,28 +2642,31 @@ rollback cannot tell the two releases' changes apart. Then:
      printf '%s\n' '\.'
    }
    { rollback_export; cat <<'SQL'
-   SELECT 'must be absent' AS rule, mitigation_id, victim_ip, action_type,
+   SELECT 'must be absent' AS rule, pop, mitigation_id, victim_ip, action_type,
           match_json, action_params_json
    FROM rollback_export
    UNION ALL
-   SELECT 'keep', m.mitigation_id, m.victim_ip, m.action_type,
+   SELECT 'keep', m.pop, m.mitigation_id, m.victim_ip, m.action_type,
           m.match_json, m.action_params_json
    FROM mitigations m
    WHERE m.status IN ('active', 'escalated')
-     AND m.victim_ip IN (SELECT victim_ip FROM rollback_export)
+     AND (m.pop, m.victim_ip) IN (SELECT pop, victim_ip FROM rollback_export)
      AND m.mitigation_id NOT IN (SELECT mitigation_id FROM rollback_export)
-   ORDER BY victim_ip, rule DESC, mitigation_id;
+   ORDER BY pop, victim_ip, rule DESC, mitigation_id;
    SQL
    } | docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd
    ```
 
    `match_json` holds the FlowSpec match: the destination and any source
    prefix, protocol, ports and other components. `action_type` and the
-   parameters in `action_params_json`, such as a rate, give the action. A `blackhole` row's frozen route is the
-   `blackhole` object in `action_params_json`. Compare each peer's advertised
-   routes with the list: no route may match a `must be absent` row, and each
-   `keep` row's rule stays advertised. The commands use `198.51.100.1` for a
-   peer and `203.0.113.10/32` for a blackhole victim's host route (`/128` for
+   parameters in `action_params_json`, such as a rate, give the action. A
+   `blackhole` row's frozen route is the `blackhole` object in
+   `action_params_json`. Compare each POP's rows only with that POP's own
+   speaker; when POPs share the database, the same rule can be `must be absent`
+   in one POP and still active in another. Compare each peer's advertised
+   routes with its POP's rows: no route may match a `must be absent` row, and
+   each `keep` row's rule stays advertised. The commands use `198.51.100.1` for
+   a peer and `203.0.113.10/32` for a blackhole victim's host route (`/128` for
    IPv6). Run them for each peer, and the blackhole command for each exported
    blackhole.
    With rustbgpd, `rbgp neighbor` lists the peers. With
@@ -2691,8 +2694,9 @@ rollback cannot tell the two releases' changes apart. Then:
    docker compose exec -T gobgp gobgp neighbor 198.51.100.1 adj-out -a ipv6-flowspec
    ```
 
-   A restore does not undo speaker mutations, so also check that the speaker
-   holds every rule the restored database still has active.
+   A restore does not undo speaker mutations, so also check that each POP's
+   speaker holds every rule the restored database still has active for that
+   POP.
 9. Repeat the account changes from `rollback-access.csv` before anyone else
    can reach the API: before you resume inputs and before you start the
    Compose ingress again. Deleting an account or resetting a password needs a
