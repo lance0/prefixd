@@ -1947,7 +1947,9 @@ mkdir -p .prefixd
 ```
 
 On bare metal, apply the same order to the
-[bare-metal commands](#bare-metal-upgrade).
+[bare-metal commands](#bare-metal-upgrade). The commands below also need `jq`
+and a curl that reads headers from standard input with `-H @-` (curl 7.55 and
+later) on the host where you run them.
 
 #### 1. Check before you upgrade
 
@@ -2108,14 +2110,19 @@ bundled FastNetMon script.
    ```bash
    docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
      "$PREFIXD_SERVICE" dashboard
-   timeout 180 sh -c 'until curl -fsS http://localhost/v1/ready; do sleep 2; done'
+   i=0
+   until curl -fsS http://localhost/v1/ready; do
+     i=$((i + 1))
+     if [ "$i" -ge 90 ]; then echo "not ready after 180 seconds" >&2; break; fi
+     sleep 2
+   done
    docker compose logs --tail 100 "$PREFIXD_SERVICE"
    docker compose exec -T "$PREFIXD_SERVICE" prefixdctl migrations
    ```
 
    The wait must print `{"status":"ready"}`, the log must include
    `database migrations checked`, and `prefixdctl migrations` must list
-   version 27, `oidc_sign_in`. If the wait times out, read the log. A refused
+   version 27, `oidc_sign_in`. If the wait gives up, read the log. A refused
    migration leaves its transaction unapplied: keep the failed run, diagnose
    it, and do not start a 0.28.0 controller to get past it. Then start the
    other controllers on the same database; they report `standby`.
@@ -2144,7 +2151,8 @@ printf 'Authorization: Bearer %s\n' "$(cat operator.token)" |
 FlowSpec or leased blackholes, as in the shipped rustbgpd configuration; GoBGP
 and unleased deployments have none. When it is present and
 `has_leased_intent` is true, `state` must be `live` and `renewal_overdue`
-false. **Administration → Status** in the dashboard shows the same health.
+false. **Administration → Status** in the dashboard shows the status, version
+and POP, but not the mode, backend or lease.
 
 Then check that:
 
@@ -2239,55 +2247,119 @@ pre-upgrade database backup
 ```
 
 To go back to 0.28.0, restore the final backup from step 2. The backup knows
-nothing that happened after it, so every rule change since then must be
-undone on the speaker first or redone after the restore. No rule may be left
-announced without the mitigation that owns it.
+nothing that happened after it:
+
+- Mitigations created after it must be withdrawn before the restore. The
+  restored database would not own their rules.
+- Mitigations withdrawn or expired after it come back active, and must be
+  withdrawn again after the restore.
+- Everything else since the backup is lost. A mitigation whose TTL was
+  extended comes back with the backup's expiry. Account deletions, password
+  resets and token revocations are undone.
+
+No rule may be left announced without the mitigation that owns it.
+
+Set `backup` to the path step 2 printed, and take the backup time from its
+name. The name was stamped after every 0.28.0 controller stopped and before
+any 0.29.0 controller started, so it separates the two releases' changes:
+
+```bash
+backup=.prefixd/prefixd-pre-0.29.0-20261212T030000Z.sql  # replace with your path
+backup_time=$(basename "$backup" .sql |
+  sed -E 's/.*-([0-9]{4})([0-9]{2})([0-9]{2})T([0-9]{2})([0-9]{2})([0-9]{2})Z$/\1-\2-\3T\4:\5:\6Z/')
+echo "$backup_time"
+```
+
+It must print a UTC time such as `2026-12-12T03:00:00Z`. Then:
 
 1. With 0.29.0 still running, pause inputs. Remove any `udp_amplification`
    prefix playbook, which 0.28.0 refuses at load; see
    [detector prefix events and downgrade](#detector-prefix-events-and-downgrade).
-2. Withdraw every mitigation created after the backup, and let 0.29.0 drain
-   every pending withdrawal on the original speaker target. The restored
-   database would not own those rules. This must return no rows:
+2. Withdraw every mitigation created after the backup, and let 0.29.0 complete
+   every pending withdrawal on the original speaker target.
+3. Stop every controller. The database no longer changes, so the checks and
+   the export below are final. Both queries must return no rows. If either
+   returns a row, start 0.29.0 again and go back to step 2:
 
    ```bash
    docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
-     -c 'SELECT pop, count(*) FROM withdrawal_requests WHERE completed_at IS NULL GROUP BY pop'
+     -v backup_time="$backup_time" <<'SQL'
+   SELECT pop, count(*) AS pending FROM withdrawal_requests
+   WHERE completed_at IS NULL GROUP BY pop;
+   SELECT mitigation_id, pop, victim_ip, status FROM mitigations
+   WHERE created_at >= :'backup_time' AND status IN ('active', 'escalated');
+   SQL
    ```
 
-3. Record every withdrawal and expiry made after the backup, with its original
-   rule, actor, reason and operation ID. Use the backup's time in UTC:
+4. Export every mitigation that the restore brings back active but that must
+   not be: withdrawn or expired after the backup, or past its expiry when the
+   controllers stopped. Rows with a withdrawal keep its operation ID, actor,
+   reason and rule:
 
    ```bash
-   docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
-     -c "COPY (SELECT operation_id, mitigation_id, pop, terminal_status, actor_type,
-         actor, reason, requested_at, rule_json FROM withdrawal_requests
-         WHERE requested_at >= '2026-12-12T03:00:00Z' ORDER BY requested_at)
-         TO STDOUT WITH CSV HEADER" > .prefixd/withdrawn-after-backup.csv
+   docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
+     -v backup_time="$backup_time" > .prefixd/rewithdraw-after-restore.csv <<'SQL'
+   COPY (
+     SELECT m.mitigation_id, m.pop, m.victim_ip, m.status, m.expires_at,
+            w.operation_id, w.terminal_status, w.actor_type, w.actor, w.reason,
+            w.requested_at, w.rule_json
+     FROM mitigations m
+     LEFT JOIN withdrawal_requests w ON w.mitigation_id = m.mitigation_id
+     WHERE m.created_at < :'backup_time'
+       AND (w.requested_at >= :'backup_time'
+            OR (m.status IN ('active', 'escalated') AND m.expires_at <= now()))
+     ORDER BY m.mitigation_id
+   ) TO STDOUT WITH CSV HEADER;
+   SQL
    ```
 
-   Those mitigations were active in the backup, so the restore makes them
-   active again.
-4. Stop every controller. Drop and recreate the database, then restore the
-   backup into it. The drop fails while anything is still connected, which
-   also catches a controller you missed:
+5. Drop and recreate the database, then restore the backup into it. The drop
+   fails while anything is still connected, which also catches a controller
+   you missed:
 
    ```bash
    docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d postgres \
      -c 'DROP DATABASE prefixd' -c 'CREATE DATABASE prefixd OWNER prefixd'
    docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
-     -f - < .prefixd/prefixd-pre-0.29.0-20261212T030000Z.sql
+     -f - < "$backup"
    ```
 
-5. Put back the saved 0.28.0 checkout, configuration and images, and start
-   0.28.0. Follow the [database downgrade procedure](#database-schema-version-and-downgrade).
-   Its startup reconciliation announces the mitigations from step 3 again.
-   Before you resume inputs, withdraw each of them with a reason that names its
-   original operation ID, and confirm each withdrawal completes. Withdrawals
-   that were pending at backup time come back with their original rule and
-   operation ID; let 0.28.0 complete them, and never delete their rows.
-6. Repeat every account deletion, password reset and token revocation made
+6. Put back the saved 0.28.0 checkout, configuration and images, and start
+   0.28.0 in the mode it ran before. Follow the
+   [database downgrade procedure](#database-schema-version-and-downgrade).
+7. As soon as it is ready, and before you resume inputs, withdraw every
+   mitigation in the export again. Each reason names the original operation
+   ID. A row without one, whose expiry had passed but was not yet processed,
+   gets `expired after the backup`. Run this with an operator or Admin token in
+   `credentials` mode, or without `--token-file` and its input in `none` mode:
+
+   ```bash
+   for row in $(tail -n +2 .prefixd/rewithdraw-after-restore.csv | cut -d, -f1,6); do
+     id=${row%%,*}
+     operation=${row#*,}
+     docker compose exec -T "$PREFIXD_SERVICE" prefixdctl --token-file /dev/stdin \
+       mitigations withdraw "$id" \
+       --reason "rollback to 0.28.0: ${operation:-expired after the backup}" \
+       < operator.token
+   done
+   ```
+
+   Confirm that each withdrawal completes. 0.28.0 may already have expired a
+   row whose expiry had passed; its withdraw then fails because the mitigation
+   is no longer active. Withdrawals that were pending at backup time come back
+   with their original rule and operation ID. Let 0.28.0 complete them, and
+   never delete their rows.
+8. Repeat every account deletion, password reset and token revocation made
    after the backup.
+
+**The rules in the export are announced again until step 7 completes.**
+0.28.0 starts enforced, and its startup reconciliation announces every
+mitigation that is active in the restored database, including those. This
+guide has no supported way to restore without that window, so keep it short:
+have the token and the export ready before step 6. Starting 0.28.0 in dry-run
+is not a workaround. A dry-run controller never renews the injection lease, so
+every other leased rule lapses at the speaker, and a mode switch brings its own
+startup checks; see [mitigation origin mode](#mitigation-origin-mode).
 
 A restore does not undo speaker mutations. Verify that speaker state matches
 the restored intent before resuming inputs.
