@@ -161,30 +161,46 @@ replaced CA file takes effect when the controller restarts. See
 ## sqlx 0.9 and Rust 1.94
 
 prefixd now uses sqlx 0.9.1, which requires Rust 1.94. Source builds need
-Rust 1.94.0 or later; run `rustup update stable` before building. Container
-images are unaffected, because the controller image already builds with a newer
-pinned toolchain. The schema does not change, no migration runs, and existing
+Rust 1.94.0 or later; run `rustup update stable` before building. Containers
+need no Rust change, because the controller image already builds with a newer
+pinned toolchain. The connection changes below still apply to them. The schema does not change, no migration runs, and existing
 dashboard sessions stay signed in.
 
-sqlx 0.9.1 changes how it reads a few PostgreSQL connection settings. Check
-these before upgrading if the controller connects through anything other than
-a plain `postgres://` URL in `storage.connection_string` or `DATABASE_URL`:
+sqlx 0.9.1 also changes how it reads the libpq environment and `.pgpass`.
+These apply to every connection method, including a plain `postgres://` URL in
+`storage.connection_string` or `DATABASE_URL`, because sqlx reads the `PG*`
+environment variables first and lets the URL override them:
 
-- **`.pgpass` backslash escapes.** sqlx now processes `\:` and `\\` in
-  `.pgpass` passwords, as libpq does. A password written with a literal
-  backslash must now escape it as `\\`. A file written for libpq already
+- **`.pgpass` passwords are unescaped.** When the connection has no password,
+  from the URL or `PGPASSWORD`, sqlx reads the file `PGPASSFILE` names, or
+  `~/.pgpass`, and matches it against the host name. sqlx 0.8 took the password
+  field literally. sqlx 0.9.1 reads `\:` as `:` and `\\` as `\`, as libpq does,
+  and drops a backslash before any other character. A password that contains a
+  backslash and was written for sqlx 0.8 changes; one written for libpq already
   works.
-- **`PGHOSTADDR` must be an IP address.** sqlx 0.8 used `PGHOSTADDR` as the
-  host name. sqlx 0.9.1 follows libpq: `PGHOSTADDR` is the IP address to
-  connect to, and `PGHOST` stays the server name used for TLS verification.
-  A `PGHOSTADDR` that does not parse as an IP address is now **silently
-  ignored**. The controller then connects to `PGHOST`, or, if that is unset,
-  to a local Unix socket or `localhost`, with no error. If you set
-  `PGHOSTADDR` to a host name, move it to `PGHOST`, or to the host in the
-  connection URL, before upgrading. A `hostaddr` URL parameter that is not an
-  IP address fails at startup instead.
-- **IPv6 literal hosts work in connection URLs,** such as
-  `postgres://prefixd:password@[2001:db8::10]:5432/prefixd`.
+- **An IP address in `PGHOSTADDR` is now the address prefixd connects to.**
+  sqlx 0.8 used `PGHOSTADDR` only as the host when the URL had none, so a URL
+  host replaced it. sqlx 0.9.1 follows libpq: an IP address in `PGHOSTADDR` is
+  dialed in place of the URL host or `PGHOST`, even when the URL names a host.
+  The host name from the URL or `PGHOST` is still the name the TLS handshake
+  verifies, and the name looked up in `.pgpass`. For example, with the URL host
+  `db.example.net` and `PGHOSTADDR=203.0.113.10`, prefixd now connects to
+  `203.0.113.10` and verifies the certificate for `db.example.net`.
+- **A `PGHOSTADDR` that is not an IP address is silently ignored.** sqlx 0.8
+  connected to it when the URL had no host. sqlx 0.9.1 then connects to
+  `PGHOST`, or, if that is unset, to a local Unix socket or `localhost`, with no
+  error. A `hostaddr` URL parameter that is not an IP address fails at startup
+  instead.
+- **IPv6 literal hosts are handled throughout,** such as
+  `postgres://prefixd:password@[2001:db8::10]:5432/prefixd`, including the
+  name passed to the TLS handshake.
+
+Before upgrading, check the controller's environment, such as the systemd unit,
+the Compose `environment` and any wrapper script, for `PGHOSTADDR`, `PGHOST`
+and `PGPASSFILE`. Remove a `PGHOSTADDR` you did not mean to dial, and move a
+host name in it to `PGHOST` or the URL. If the controller can read a `.pgpass`
+file, check its password fields for backslashes and write them as libpq
+expects. The shipped Compose files set none of these variables.
 
 Secrets that sqlx can log while reading `.pgpass` or connection URL parameters
 stay out of the log, as before. See

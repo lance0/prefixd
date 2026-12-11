@@ -2,8 +2,10 @@
 
 ## Status
 
-Accepted (design only). Proposed 2026-12-11 and accepted 2026-12-11. No code
-has changed yet. It keeps the session model
+Proposed 2026-12-11, accepted 2026-12-11 and implemented in steps 0 to 2
+(PRs 541, 542 and 543). No release includes it yet. The
+[implementation notes](#implementation-notes-2026-12-11) record where the
+build differed from this plan. It keeps the session model
 of [ADR 008](008-session-auth-plus-bearer.md) and
 [ADR 035](035-directory-group-mapping.md) and the migration runner rules in
 `src/db/migrate.rs`.
@@ -24,7 +26,8 @@ sqlx, sqlx-core and sqlx-postgres 0.8.6 and 0.9.1; tower-sessions and
 tower-sessions-core 0.14.0 and 0.15.0; tower-sessions-sqlx-store 0.15.0, 0.15.1
 and 0.16.0; axum-login 0.18.0 and 0.19.0; time 0.3.47 and 0.3.55; and rmp-serde
 1.3.1. It also uses the sqlx changelog shipped in the 0.9.1 crate and the
-tower-sessions and tower-sessions-sqlx-store changelogs. Nothing was compiled.
+tower-sessions and tower-sessions-sqlx-store changelogs. Nothing was compiled
+for the plan; the implementation notes record what the build showed.
 
 ## Decision
 
@@ -407,7 +410,8 @@ filter actually ran tests.
 
 - axum-login's upstream changelog was not read. Its API changes come from
   diffing the 0.18.0 and 0.19.0 sources.
-- Nothing was compiled. These are unconfirmed:
+- At acceptance, nothing was compiled, and these were unconfirmed. The
+  implementation notes resolve each one:
   - the exact set of `SqlSafeStr` errors;
   - `RawSql` inference at each call site;
   - any further type errors from axum-login 0.19;
@@ -418,3 +422,31 @@ filter actually ran tests.
   step 1 builds on Rust 1.89.
 - Whether any deployment depends on the old `.pgpass` escaping or `hostaddr`
   behavior.
+
+## Implementation notes (2026-12-11)
+
+Step 2 built and met the section 7 bars. The decision above stands as
+written; these notes correct what the plan expected of sqlx 0.9.1.
+
+- **`RawSql` has no type parameter.** sqlx 0.9.1 defines
+  `pub struct RawSql(SqlStr)`. Its methods are generic over the database, so
+  no `raw_sql(..)` call site changed for it. The `SqlSafeStr` change was the
+  only one that touched `raw_sql`: test sites that passed a `&&'static str`
+  from the migration table now pass `*sql`.
+- **`CheckedTimestamp` is deleted.** Plain chrono decoding met every case of
+  the section 5 regression bar. The row test now covers all 13 library row
+  types that carried the attribute. The three `prefixdctl` fields stay covered
+  by the CLI test in `integration_postgres`. The row test also checks `NULL` in
+  each required field; the
+  plan assumed the earlier test did, but it did not.
+- **`PGHOSTADDR` changes the dialed address.** Section 5 describes a
+  non-IP `PGHOSTADDR` being dropped. An IP-valued one also matters: it now
+  survives URL parsing and is dialed in place of the URL host, while the TLS
+  handshake and `.pgpass` lookup keep using the host name. sqlx 0.8.6 used
+  `PGHOSTADDR` only as the host when the URL had none. `.pgpass` unescaping
+  applies whenever the connection has no password, whatever the URL.
+- **The IPv6 literal-host fix is sqlx #4529**, not #4514.
+- **sqlx 0.9.1 no longer locks rsa through its MySQL driver**, so the
+  remaining rsa audit exception covers only openidconnect.
+- **The migration runner's statement** is `migrate::set_local_lock_timeout`.
+  It takes the migration's `PgTransaction`, so it cannot run outside one.
