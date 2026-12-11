@@ -40,10 +40,23 @@ axum-login 0.19.0 supports tower-sessions 0.15, and its development
 dependencies include tower-sessions-sqlx-store 0.16.0. No release is missing,
 so the upgrade has no upstream blocker.
 
-No other crate moves with these. In `Cargo.lock`, only prefixd, axum-login and
-the tower-sessions crates depend on sqlx or tower-sessions; testcontainers and
+Two more crates move with these:
+
+- **`tower-sessions-memory-store` 0.14.0 → 0.15.0** in step 1. tower-sessions
+  pulls it in through its default `memory-store` feature, and the test router
+  in `src/api/routes.rs` uses `MemoryStore`.
+- **`time` 0.3.47 → 0.3.55 or later** in step 2. tower-sessions-sqlx-store
+  0.16.0 requires `time ^0.3.55`, and both lockfiles pin 0.3.47. `time` carries
+  the session cookie's expiry and the `expiry_date` that the store writes, so
+  its lockfile change gets reviewed, and the golden-bytes test in section 7
+  covers its encoding. time 0.3.55 declares Rust 1.88.
+
+Store 0.16.0 also raises its floors to `thiserror ^2.0.21` and
+`async-trait ^0.1.92`. The lockfile already has both versions, so neither
+moves. No other crate depends on sqlx or tower-sessions: in `Cargo.lock` only
+prefixd, axum-login and the tower-sessions crates do, and testcontainers and
 utoipa do not. `fuzz/Cargo.lock` locks the same crates through its `prefixd`
-path dependency and must be regenerated in the same change.
+path dependency and is regenerated in both steps.
 
 ### 2. Rust 1.89 → 1.94 minimum
 
@@ -72,6 +85,11 @@ Every maintained place that pins 1.89 changes together:
 The Rust 1.89 line in an earlier release's section of
 `docs/how-to/upgrading.md` is history and stays as written.
 
+Raise `rust-version` before regenerating `Cargo.lock`. The crate uses edition
+2024, so Cargo's resolver 3 picks dependency versions compatible with the
+declared `rust-version`. A lockfile regenerated under 1.89 can hold back
+releases that 1.94 allows.
+
 ### 3. Path: sessions first, then sqlx
 
 tower-sessions-sqlx-store 0.15.1 (2026-11-08) moves to tower-sessions 0.15 and
@@ -83,8 +101,9 @@ land in two steps, and this plan takes that path:
    axum-login 0.19.0, still on sqlx 0.8.6 and Rust 1.89. This step carries the
    axum-login API changes from section 4.
 2. **Database driver:** sqlx 0.9.1, tower-sessions-sqlx-store 0.16.0 and the
-   Rust 1.94.0 minimum. This step carries the sqlx changes from section 5 and
-   replaces PR 507.
+   Rust 1.94.0 minimum, with the `time` update that the store requires. This
+   step carries the sqlx changes from section 5, deletes the
+   `CheckedTimestamp` workaround (section 5) and replaces PR 507.
 
 The reasons for two steps:
 
@@ -93,8 +112,10 @@ The reasons for two steps:
   runner and every repository query. Neither should hide in the other's diff,
   and each gets the second review that auth and storage changes require.
 - **Each step isolates one variable.** Step 1 changes the session libraries
-  while keeping the store's code and encoding. Step 2 changes only the driver
-  under an identical store. A failure in either step points at one cause.
+  while keeping the store's code and encoding. Step 2 changes the driver under
+  a store whose PostgreSQL code differs only by `AssertSqlSafe` wrapping, plus
+  the `time` update that store requires. A failure in either step points at
+  one cause.
 - **The toolchain break lands alone.** Step 1 keeps source builds working on
   Rust 1.89, so the minimum rises only with the change that needs it.
 
@@ -117,9 +138,16 @@ accessor:
   The rotation on every sign-in and the cleanup expiry stay as ADR 035 defines
   them. Both callers, the password sign-in in `src/api/handlers/accounts.rs`
   and the directory callback in `src/auth/oidc.rs`, pass the extractor.
-- Other call sites: `src/api/auth.rs`, `src/api/handlers/accounts.rs`,
-  `src/ws/handler.rs`, and the released-session helper in
-  `tests/integration_oidc/sessions.rs`.
+- Other call sites: `src/api/auth.rs`; `src/api/handlers/accounts.rs`;
+  `finish` in `src/auth/oidc.rs`, which signs in a directory user; and the
+  released-session helper in `tests/integration_oidc/sessions.rs`.
+- Bindings that no longer need `mut` drop it, or `-D warnings` rejects them:
+  `auth_session` in `login` and `logout` in `src/api/handlers/accounts.rs`,
+  `auth` in `finish` in `src/auth/oidc.rs`, and `auth` in the released-session
+  helper.
+- `src/ws/handler.rs` reads the user three times. It takes one
+  `user().await` snapshot and uses it for the check, the username and the
+  deadline, so all three come from the same state.
 
 These do not change: the session data key (`axum-login.data` by default), the
 `Data { user_id, auth_hash }` struct, the constant-time auth hash check, and the
@@ -153,18 +181,47 @@ or `SqlStr`. A `&String` or a non-static `&str` no longer compiles.
 - `src/db/migrate.rs`, `apply` and `apply_once`: the `sql: &str` parameter
   becomes `&'static str`. Every caller passes an entry of the static
   `MIGRATIONS` table, so `raw_sql(sql)` compiles unchanged.
-- `src/db/repository.rs`: the four API token queries built with
-  `format!("… {API_TOKEN_COLUMNS} …")` use `AssertSqlSafe`. Every interpolated
-  piece is a compile-time constant, and a comment says so. The test-only
-  queries in the same file do the same.
-- Tests: the formatted or runtime-built queries in `integration_postgres`,
-  `integration_speaker_target`, `integration_migrations`,
-  `integration_admission` and the `integration_oidc` modules take
-  `AssertSqlSafe`. The compiler lists the exact set.
+- `src/db/repository.rs`: production code uses no `AssertSqlSafe`. The
+  `API_TOKEN_COLUMNS` constant becomes an `api_token_columns!()` macro that
+  expands to the column list. The four API token queries build their text
+  with `concat!`, as the quota queries already do with `diversion_rules!()`,
+  so each stays a `&'static str`.
+- Test-only sites may use `AssertSqlSafe`: the timestamp tests in
+  `src/db/repository.rs` and the formatted or runtime-built queries in
+  `integration_postgres`, `integration_speaker_target`,
+  `integration_migrations`, `integration_admission` and the `integration_oidc`
+  modules. `SqlSafeStr` is implemented for `AssertSqlSafe<String>` and
+  `AssertSqlSafe<&str>`, not for `&String`. A call that passes `&query` becomes
+  `AssertSqlSafe(query)` or `AssertSqlSafe(query.as_str())`. The compiler
+  lists the exact set.
 
 **`RawSql` gains a database type parameter (sqlx #3613).** `raw_sql(..)`
 call sites are expected to infer it. The migration runner's `raw_sql` call is
 the one that matters, and the replay tests below cover it.
+
+**Out-of-range timestamps decode to an error (sqlx #4528).** In sqlx 0.8.6,
+the binary chrono decode adds the stored microseconds to the PostgreSQL epoch
+unchecked. `infinity`, `-infinity` and years past chrono's range panic there.
+`CheckedTimestamp` in `src/db/timestamp.rs` works around that, through 33
+`#[sqlx(try_from = ...)]` attributes on row types: 30 name
+`crate::db::CheckedTimestamp`, and three in `src/bin/prefixdctl.rs` name
+`prefixd::db::CheckedTimestamp`. In 0.9.1, `NaiveDateTime` decoding uses
+`checked_add_signed` and returns an error. `DateTime<FixedOffset>` and
+`DateTime<Utc>` decode through it, and the text format already parsed with an
+error. Step 2 therefore deletes the workaround: `CheckedTimestamp`, its
+`try_from` attributes, and its uses in `src/domain/*`, `src/db/repository.rs`
+and `src/bin/prefixdctl.rs` all go, and the fields decode as plain
+`DateTime<Utc>` and `Option<DateTime<Utc>>`.
+
+The regression bar is the existing database test in `src/db/repository.rs`.
+The `check_row!` cases assert `Error::ColumnDecode` for `infinity`,
+`-infinity` and `280000-01-01` on every timestamp field of every row type. The
+tuple and `raw_sql` cases cover the binary and text formats. These tests stay,
+with `CheckedTimestamp` replaced by the plain types. They also keep the valid
+edge values: a pre-1970 fractional time, year -4000 and chrono's maximum at
+microsecond precision. A `NULL` in a required field must still fail as
+`ColumnDecode`. If plain decoding fails any of these, step 2 keeps
+`CheckedTimestamp`, and the ADR records which case required it.
 
 **Unaffected, checked against the 0.9.1 source:**
 
@@ -186,7 +243,8 @@ the one that matters, and the replay tests below cover it.
   keeps working.
 - The `chrono`, `uuid` and `runtime-tokio` features still exist. The default
   features are still `any`, `macros`, `migrate` and `json`. The `Decode`
-  signature that `src/db/timestamp.rs` implements is unchanged.
+  trait signature is unchanged, so `CheckedTimestamp` still compiles until
+  step 2 removes it.
 - The automatic `PgHasArrayType` derive for newtypes (#4008) does not apply.
   prefixd's one `sqlx::Type` derive is on an enum, and it has no manual
   `PgHasArrayType` impl.
@@ -195,11 +253,42 @@ the one that matters, and the replay tests below cover it.
 
 - `.pgpass` passwords now have backslash escapes processed (#3993).
 - `hostaddr` and `PGHOSTADDR` are no longer aliases for `host`; they follow
-  libpq semantics (#4514, 0.9.1).
+  libpq semantics (#4514, 0.9.1). sqlx 0.8.6 used `PGHOSTADDR` as the host.
+  sqlx 0.9.1 parses it as an IP address and silently drops a value that does
+  not parse (`parse().ok()`). A deployment that puts a hostname in
+  `PGHOSTADDR` then connects to `PGHOST`, or to localhost if that is unset,
+  with no error. The upgrade note says so. The same change fixes IPv6 literal
+  hosts in connection URLs, such as `postgres://user:password@[::1]:5432/db`.
 - `PgConnectOptions::options()` escapes values itself (#3800). prefixd uses it
   in one test, with a value that needs no escaping.
 - The sqlx tracing field `aquired_after_secs` is now spelled correctly (#3486).
   prefixd does not read it.
+
+**`.pgpass` lines in logs.** When sqlx reads a `.pgpass` file, it logs each
+malformed line in full at `warn` under the target
+`sqlx_postgres::options::pgpass`, and a line can hold a password. sqlx 0.8.6
+logs the same thing, so the risk exists today and the upgrade does not create
+it. prefixd's default filter does not suppress that target.
+
+prefixd suppresses it: the filter built in `src/observability/mod.rs` appends
+`sqlx_postgres::options::pgpass=off` at every configured level, not only at
+`info`. An operator who sets `RUST_LOG` replaces the whole filter, and the
+configuration reference says that this can re-enable the target. The
+alternative, documenting the risk and leaving the target on, would let a
+password reach the logs by default, against the rule that secrets stay out of
+logs. This lands as its own fix, ahead of the upgrade, since the current stack
+needs it too. Its test writes a malformed `.pgpass` line holding a seeded
+secret and asserts the secret is absent from captured logs. The negative
+control removes the directive once, and the secret must then appear.
+
+**Audit exceptions.** sqlx 0.9.1 allows `libsqlite3-sys` 0.39 (#4502), which
+fixes RUSTSEC-2026-0459. Step 2 removes that ignore from the `cargo audit`
+steps in `.github/workflows/ci.yml` and the `audit` recipe in `justfile`,
+including the `fuzz/Cargo.lock` audit. It also removes the related
+explanatory comments in `ci.yml` and `deny.toml`. The `deny.toml` license
+exceptions are pinned to the exact releases `webpki-root-certs@1.0.10` and
+`webpki-roots@1.0.10`. If either version changes in the lockfile, the
+exception is reassessed for the new release, as the comment there requires.
 
 ### 6. Existing session rows load unchanged
 
@@ -248,7 +337,11 @@ filter actually ran tests.
    real-database test saves fixed records through `PostgresStore::save`: one
    local session and one directory session, with a fixed `Id`, operator and
    grant UUIDs, auth hash and a far-future expiry. It asserts that the stored
-   `data` bytes equal a committed hex fixture.
+   `data` bytes equal a committed hex fixture. Byte equality holds because each
+   record's `data` map has one key (`axum-login.data`) and serde_json is built
+   without `preserve_order`. A second key, or that feature, would make the
+   order of map entries part of the fixture, and the test must then compare
+   decoded records instead of bytes.
 2. **Read after the upgrade (steps 1 and 2).** The same test is left unchanged
    and runs on the new stack. It still asserts the encoding. It also inserts
    the fixture rows with raw SQL, seeds the matching operator and grant, and
@@ -257,16 +350,27 @@ filter actually ran tests.
    - the right user and role load;
    - the grant deadline still ends the directory session;
    - a changed password still ends the local session.
-3. **Negative control.** A corrupted copy of the fixture must never yield a
-   user. The request answers `500` or `401`, and nothing panics. Changing the
-   fixture's user ID to another operator must load that operator or no one,
-   and never the original user.
+3. **Negative controls.** Nothing panics in any case, and each answer is
+   asserted exactly:
+   - **Corrupt `data` blob:** the response is `500`. The session layer rejects
+     the request before routing, and the cookie stays set.
+   - **Local fixture with another operator's user ID:** the fixture keeps the
+     first operator's auth hash, so no one loads. The response is `401`, and
+     axum-login flushes the session because the hash does not match.
+   - **Mismatched auth hash for the right operator:** no one loads, the
+     response is `401`, and the session is flushed.
+   - **Directory fixture with another account UUID and the same grant:** the
+     grant lookup matches nothing, so no one loads, and the response is
+     `401`.
 4. **Migrations 001 to 027 replay unchanged.** `migrations/` has no diff. The
    existing replay tests in `tests/integration_migrations.rs` run with only the
    `SqlSafeStr` adjustments, including the lock-timeout retry and rollback
    tests. Seeded defect: dropping the `set_config` call must fail
    `blocked_migration_rolls_back_and_releases_the_bootstrap_lock` at its
-   bounded wait.
+   bounded wait. A scope check runs the runner's statement on one connection.
+   Inside the transaction, `SHOW lock_timeout` reads the runner's bound. After
+   commit, it reads the server default again. With `is_local = false`, the
+   check must fail.
 5. **Upgrade from schema 26.** `tests/integration_oidc/upgrade.rs` (the
    released v0.28.0 schema) still upgrades to schema 27. It keeps accounts,
    preferences and the stored session, and a session written under schema 26
@@ -275,16 +379,20 @@ filter actually ran tests.
    `bearer`, `credentials`, `mtls`), with unauthenticated, wrong-role and
    cross-POP requests. These include the session rotation, WebSocket deadline
    and released-session tests.
-7. **Toolchain.** The MSRV CI job passes: 1.89.0 after step 1 and 1.94.0 after
-   step 2, against both `Cargo.lock` and `fuzz/Cargo.lock`. `cargo deny` and
-   `cargo audit` show no new findings outside the documented exceptions.
+7. **Toolchain.** The MSRV CI job (`just msrv`, which checks the root crate)
+   passes on 1.89.0 after step 1 and on 1.94.0 after step 2. `fuzz/Cargo.lock`
+   is regenerated in each step and builds on its pinned nightly toolchain.
+   `cargo deny` and `cargo audit` show no new findings outside the documented
+   exceptions. After step 2, they pass without the RUSTSEC-2026-0459 ignore.
 
 ## Consequences
 
 - Source builds need Rust 1.94.0 or later after step 2. The upgrade guide and
-  the CHANGELOG Upgrade notes say so, together with the `.pgpass` and
-  `hostaddr` changes, and the note is a release-readiness item for anyone who
-  builds from source.
+  the CHANGELOG Upgrade notes say so, together with the `.pgpass` escaping and
+  `PGHOSTADDR` changes, and the note is a release-readiness item for anyone
+  who builds from source.
+- `CheckedTimestamp` and its 33 `try_from` attributes are deleted, unless the
+  regression bar in section 5 shows plain decoding falls short.
 - Existing dashboard sessions survive both steps. Operators do not need to
   sign in again.
 - The schema does not change and no migration is added, so this change does
@@ -299,7 +407,10 @@ filter actually ran tests.
   - the exact set of `SqlSafeStr` errors;
   - `RawSql` inference at each call site;
   - any further type errors from axum-login 0.19;
-  - whether step 1 builds on Rust 1.89, since none of its crates declares a
-    `rust-version`.
+  - whether plain chrono decoding meets every case of the timestamp
+    regression bar.
+
+  Two independent reviews of this plan, which do not replace CI, found that
+  step 1 builds on Rust 1.89.
 - Whether any deployment depends on the old `.pgpass` escaping or `hostaddr`
   behavior.
