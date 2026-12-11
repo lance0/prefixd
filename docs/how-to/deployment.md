@@ -1067,7 +1067,8 @@ To reach an OIDC issuer that uses a private CA:
 
 **Include the public CAs.** `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the system
 store instead of adding to it. They also affect the controller's other connections
-that use that store, such as alert webhooks and some rustbgpd TLS connections.
+that use that store, such as alert webhooks and rustbgpd over `https://` without
+`ca_cert_path`.
 Rebuild the bundle when you update the host's CA certificates.
 
 #### What stops without CA certificates
@@ -1075,7 +1076,7 @@ Rebuild the bundle when you update the host's CA certificates.
 If the file is empty, unreadable or in the wrong place, the controller may load no
 CA certificates. Mitigation and local sign-in still work, and so does `prefixdctl`
 with an `http://` API. Startup and `--check` refuse to run **only if rustbgpd uses
-`https://`, or scrubbers are enabled and their readiness client cannot be built**.
+`https://` without `ca_cert_path`, or scrubbers are enabled and their readiness client cannot be built**.
 
 **When CA changes take effect.** Directory sign-in and scrubbers read the CA
 certificates only at startup, so fix the file and restart. Alerting reads them

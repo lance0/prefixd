@@ -158,8 +158,8 @@ store. You cannot turn this check off.
 **Before you restart, check the CA certificates, and run `prefixd --check` with the
 same environment and mounts as the controller.** If no certificates load,
 mitigation and local sign-in still work, and so does `prefixdctl` with an `http://`
-API. Startup and `--check` refuse to run **only if rustbgpd uses `https://`, or
-scrubbers are enabled and their readiness client cannot be built**. `--check` does
+API. Startup and `--check` refuse to run **only if rustbgpd uses `https://`
+without `ca_cert_path`, or scrubbers are enabled and their readiness client cannot be built**. `--check` does
 not test directory sign-in or alerts, so it can pass while both fail. See
 [what stops without CA certificates](deployment.md#what-stops-without-ca-certificates).
 

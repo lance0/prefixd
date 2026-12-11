@@ -143,10 +143,12 @@ in `ca_cert_path`, no longer connects, and the controller does not start.
 Before upgrading, check from the controller host:
 
 ```bash
-openssl s_client -verify_return_error -CAfile /etc/prefixd/credentials/server-ca.pem -connect speaker.example:50051 </dev/null
+openssl s_client -verify_return_error -CAfile /etc/prefixd/credentials/server-ca.pem -no-CApath -connect speaker.example:50051 </dev/null
 ```
 
-Use your `ca_cert_path` and the host and port from the endpoint. The output
+Use your `ca_cert_path` and the host and port from the endpoint.
+`-no-CApath` stops OpenSSL 1.1.1 from also trusting the system CA directory,
+so the check trusts only the file, as prefixd does. The output
 must include `Verify return code: 0 (ok)`; a speaker that requires a client
 certificate may close the connection after that line. If verification fails
 with `unable to get local issuer certificate`, either point `ca_cert_path` at

@@ -120,7 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that file, no longer connects, and the controller does not start. Point
   `ca_cert_path` at the CA that issued the speaker's certificate, or unset it
   to use the system CA store. Check from the controller host with
-  `openssl s_client -verify_return_error -CAfile <ca_cert_path> -connect host:port`.
+  `openssl s_client -verify_return_error -CAfile <ca_cert_path> -no-CApath -connect host:port </dev/null`.
   See [the rustbgpd client trusts only `ca_cert_path`](docs/how-to/upgrading.md#the-rustbgpd-client-trusts-only-ca_cert_path).
 
 ### Security
