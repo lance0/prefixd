@@ -694,20 +694,24 @@ struct ErrorResponse {
 }
 
 /// Formats a failed response, naming authentication and permission failures
-/// whose body carries no `{"error": ...}` message.
-async fn response_error(resp: reqwest::Response) -> String {
+/// whose body carries no `{"error": ...}` message. `credential` names what the
+/// request sent, if anything.
+async fn response_error(resp: reqwest::Response, credential: Option<&str>) -> String {
     let status = resp.status();
     let message = resp.json::<ErrorResponse>().await.ok().map(|e| e.error);
-    format_http_error(status, message)
+    format_http_error(status, message, credential)
 }
 
-fn format_http_error(status: reqwest::StatusCode, message: Option<String>) -> String {
+/// A 401 always says what to do next, whatever the body: send a credential
+/// when none was sent, or replace the one the controller rejected.
+fn format_http_error(
+    status: reqwest::StatusCode,
+    message: Option<String>,
+    credential: Option<&str>,
+) -> String {
     let message = message.unwrap_or_else(|| {
         match status {
-            reqwest::StatusCode::UNAUTHORIZED => {
-                "authentication failed: missing, invalid, revoked or expired credentials \
-                 (set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API token, or --session-cookie)"
-            }
+            reqwest::StatusCode::UNAUTHORIZED => "authentication failed",
             reqwest::StatusCode::FORBIDDEN => {
                 "permission denied: the authenticated identity's role does not allow this request"
             }
@@ -715,7 +719,19 @@ fn format_http_error(status: reqwest::StatusCode, message: Option<String>) -> St
         }
         .to_string()
     });
-    format!("{status}: {message}")
+    if status != reqwest::StatusCode::UNAUTHORIZED {
+        return format!("{status}: {message}");
+    }
+    match credential {
+        None => format!(
+            "{status}: {message} (no API token or session cookie was sent; set PREFIXD_TOKEN \
+             or PREFIXD_TOKEN_FILE to an API token, or --session-cookie)"
+        ),
+        Some(credential) => format!(
+            "{status}: {message} (the {credential} was rejected: it may be invalid, revoked \
+             or expired)"
+        ),
+    }
 }
 
 /// The most specific cause. reqwest's own message leaves it out.
@@ -770,6 +786,17 @@ impl Client {
         }
     }
 
+    /// The credential each request sends, named for error messages.
+    fn credential(&self) -> Option<&'static str> {
+        if self.token.is_some() {
+            Some("API token")
+        } else if self.session_cookie.is_some() {
+            Some("session cookie")
+        } else {
+            None
+        }
+    }
+
     fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let url = format!("{}{}", self.base_url, path);
         let mut req = self.http.request(method, &url);
@@ -790,7 +817,7 @@ impl Client {
             .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
-            return Err(response_error(resp).await);
+            return Err(response_error(resp, self.credential()).await);
         }
 
         resp.json().await.map_err(|e| format!("parse error: {}", e))
@@ -809,7 +836,7 @@ impl Client {
             .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
-            return Err(response_error(resp).await);
+            return Err(response_error(resp, self.credential()).await);
         }
 
         resp.json().await.map_err(|e| format!("parse error: {}", e))
@@ -824,7 +851,7 @@ impl Client {
             .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
-            return Err(response_error(resp).await);
+            return Err(response_error(resp, self.credential()).await);
         }
 
         Ok(())
@@ -838,7 +865,7 @@ impl Client {
             .map_err(|e| self.request_failed(e))?;
 
         if !resp.status().is_success() {
-            return Err(response_error(resp).await);
+            return Err(response_error(resp, self.credential()).await);
         }
 
         Ok(())
@@ -2799,14 +2826,77 @@ mod tests {
         assert_eq!(
             format_http_error(
                 reqwest::StatusCode::FORBIDDEN,
-                Some("operator role required".into())
+                Some("operator role required".into()),
+                Some("API token")
             ),
             "403 Forbidden: operator role required"
         );
         assert_eq!(
-            format_http_error(reqwest::StatusCode::BAD_GATEWAY, None),
+            format_http_error(reqwest::StatusCode::BAD_GATEWAY, None, None),
             "502 Bad Gateway: unknown error"
         );
+    }
+
+    /// A 401 names the token variables whenever no credential was sent, with or
+    /// without a JSON body, and says a sent credential was rejected without
+    /// printing it.
+    #[tokio::test]
+    async fn every_401_says_which_credential_to_send_or_replace() {
+        const TOKEN: &str = "prefixd_hintcanarytokenAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        const COOKIE: &str = "id=hint-canary-session";
+        const HINT: &str = "set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API token, \
+                            or --session-cookie";
+        let app = axum::Router::new()
+            .route(
+                "/json",
+                axum::routing::get(|| async {
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({
+                            "error": "unauthorized: authentication required"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/empty",
+                axum::routing::get(|| async { axum::http::StatusCode::UNAUTHORIZED }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for (path, message) in [
+            (
+                "/json",
+                "401 Unauthorized: unauthorized: authentication required (",
+            ),
+            ("/empty", "401 Unauthorized: authentication failed ("),
+        ] {
+            let anonymous = Client::new(api.clone(), None).unwrap();
+            let err = anonymous.get::<serde_json::Value>(path).await.unwrap_err();
+            assert!(err.starts_with(message), "{path}: {err}");
+            assert!(err.contains(HINT), "{path}: {err}");
+
+            let token = Client::new(api.clone(), Some(TOKEN.into())).unwrap();
+            let mut cookie = Client::new(api.clone(), None).unwrap();
+            cookie.session_cookie = Some(COOKIE.into());
+            for (client, rejected) in [
+                (token, "the API token was rejected"),
+                (cookie, "the session cookie was rejected"),
+            ] {
+                let err = client.get::<serde_json::Value>(path).await.unwrap_err();
+                assert!(err.starts_with(message), "{path}: {err}");
+                assert!(err.contains(rejected), "{path}: {err}");
+                assert!(!err.contains(HINT), "{path}: {err}");
+                assert!(!err.contains(TOKEN) && !err.contains(COOKIE), "{err}");
+            }
+        }
+        server.abort();
+        let _ = server.await;
+        for message in [Some("unauthorized: authentication required".into()), None] {
+            let err = format_http_error(reqwest::StatusCode::UNAUTHORIZED, message, None);
+            assert!(err.contains(HINT), "{err}");
+        }
     }
 
     #[test]

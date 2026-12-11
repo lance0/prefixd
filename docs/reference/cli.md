@@ -603,9 +603,13 @@ prefixdctl -f json mitigations list
 | 2 | Invalid command-line usage, such as an unknown command, a missing argument, or a token and a session cookie together |
 
 Scripts that need the failure kind should read the stderr message, which
-includes the HTTP status for API errors. When a 401 or 403 response carries no
-error message, stderr names it as an authentication failure, with the hint `set
-PREFIXD_TOKEN to an API token, or --session-cookie`, or a permission denial.
+includes the HTTP status for API errors and the controller's error message.
+When a 403 response carries no message, stderr names it as a permission denial.
+Every 401 says what to do next, whether or not the response carries a message.
+Sent without a token or session cookie, it ends with the hint `set PREFIXD_TOKEN
+or PREFIXD_TOKEN_FILE to an API token, or --session-cookie`. Sent with one, it
+says `the API token was rejected` or `the session cookie was rejected`, without
+printing the credential.
 
 ---
 
