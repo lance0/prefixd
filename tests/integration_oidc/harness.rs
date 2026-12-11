@@ -23,10 +23,10 @@ async fn a_killed_child_leaves_no_container() {
     const TEST: &str = "harness::a_killed_child_leaves_no_container";
     if let Some(env) = child(TEST) {
         let pool = PgPool::connect(&env.database).await.unwrap();
-        sqlx::raw_sql(&format!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE TABLE child AS SELECT {} AS pid",
             std::process::id()
-        ))
+        )))
         .execute(&pool)
         .await
         .unwrap();

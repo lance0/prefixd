@@ -187,10 +187,11 @@ async fn assert_preview_pool_recovers(server_timeout_ms: u32) {
         "a fresh preview must recover"
     );
     for table in ["mitigations", "audit_log", "events", "withdrawal_requests"] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
-            .fetch_one(&ctx.pool)
-            .await
-            .unwrap();
+        let count: i64 =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                .fetch_one(&ctx.pool)
+                .await
+                .unwrap();
         assert_eq!(count, 0, "preview unexpectedly changed {table}");
     }
     pool.close().await;

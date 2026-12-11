@@ -26,7 +26,7 @@ async fn released() -> (ContainerAsync<Postgres>, String, PgPool) {
     let history = &MIGRATIONS[..RELEASED];
     assert_eq!(history.last().unwrap().0 as usize, RELEASED);
     for (_, _, sql) in history {
-        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        sqlx::raw_sql(*sql).execute(&pool).await.unwrap();
     }
     for (version, name, _) in history {
         sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, $2)")
@@ -40,10 +40,12 @@ async fn released() -> (ContainerAsync<Postgres>, String, PgPool) {
 }
 
 async fn rows(pool: &PgPool, query: &str) -> Vec<String> {
-    sqlx::query_scalar(&format!("SELECT row_to_json(r)::text FROM ({query}) r"))
-        .fetch_all(pool)
-        .await
-        .unwrap()
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT row_to_json(r)::text FROM ({query}) r"
+    )))
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 const VERSIONS: &str = "SELECT * FROM schema_migrations ORDER BY version";

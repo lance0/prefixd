@@ -344,7 +344,7 @@ async fn apply(
     connection: &mut PgConnection,
     version: i32,
     name: &'static str,
-    sql: &str,
+    sql: &'static str,
 ) -> Result<()> {
     let mut attempt = 1;
     loop {
@@ -396,15 +396,10 @@ async fn apply_once(
     connection: &mut PgConnection,
     version: i32,
     name: &str,
-    sql: &str,
+    sql: &'static str,
 ) -> std::result::Result<(), sqlx::Error> {
     let mut transaction = connection.begin().await?;
-    sqlx::query(&format!(
-        "SET LOCAL lock_timeout = '{}ms'",
-        LOCK_TIMEOUT.as_millis()
-    ))
-    .execute(&mut *transaction)
-    .await?;
+    set_local_lock_timeout(&mut transaction).await?;
     sqlx::raw_sql(sql).execute(&mut *transaction).await?;
     sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, $2)")
         .bind(version)
@@ -412,6 +407,19 @@ async fn apply_once(
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await
+}
+
+/// Bound lock waits by `LOCK_TIMEOUT` until the current transaction ends, as
+/// `SET LOCAL` does (`is_local = true`). Public so the replay tests can check
+/// that the bound never outlives the migration's transaction.
+pub async fn set_local_lock_timeout(
+    transaction: &mut PgConnection,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(format!("{}ms", LOCK_TIMEOUT.as_millis()))
+        .execute(transaction)
+        .await?;
+    Ok(())
 }
 
 fn is_lock_timeout(error: &sqlx::Error) -> bool {

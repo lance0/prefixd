@@ -438,7 +438,10 @@ async fn each_fact_about_the_acting_session_is_checked() {
                 "UPDATE oidc_grants SET created_at = NOW(), expires_at = NOW() + INTERVAL '1 hour'",
             ),
         ] {
-            sqlx::raw_sql(&change).execute(&ctx.pool).await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(change))
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
             let outcome = write.run(ctx.repo.as_ref(), &directory(&grant)).await;
             ended(outcome, &format!("{write:?} {case}"));
             // The session is checked before the target, so this is not a 404.

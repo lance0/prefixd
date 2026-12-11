@@ -2,7 +2,7 @@
 name = "prefixd"
 version = "0.28.0"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 description = "BGP FlowSpec routing policy daemon for DDoS mitigation"
 license = "MIT"
 
@@ -20,7 +20,7 @@ tower-http = { version = "0.7", features = ["trace", "cors", "set-header", "limi
 # Authentication
 axum-login = "0.19"
 tower-sessions = "0.15"
-tower-sessions-sqlx-store = { version = "0.15.1", features = ["postgres"] }
+tower-sessions-sqlx-store = { version = "0.16.0", features = ["postgres"] }
 argon2 = "0.6"
 inquire = { version = "0.9", default-features = false, features = ["crossterm"] }
 
@@ -40,7 +40,7 @@ serde_json = "1"
 serde-saphyr = { version = "=2.0.0", default-features = false, features = ["serialize", "deserialize"] }
 
 # Database (compile-time checked queries)
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "chrono", "uuid"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres", "chrono", "uuid"] }
 
 # gRPC for GoBGP
 tonic = "0.14"
