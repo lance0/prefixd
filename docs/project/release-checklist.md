@@ -159,6 +159,7 @@ Check these on the release candidate before opening the release PR:
       ```bash
       PREFIXD_RUSTBGPD_TEST_VERSION=0.83.0 scripts/test-rustbgpd.sh
       PREFIXD_RUSTBGPD_TEST_VERSION=0.86.0 scripts/test-rustbgpd.sh
+      PREFIXD_RUSTBGPD_TEST_VERSION=0.87.0 scripts/test-rustbgpd.sh
       ```
 
       Use the pins in ci.yml's `rustbgpd` matrix if they have moved.

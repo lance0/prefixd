@@ -43,7 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `https://` `bgp.rustbgpd.endpoint`, a rustbgpd endpoint behind a proxy or load
   balancer that offers only TLS 1.2, or only X25519 and P-256 key exchange,
   stops working, and the controller does not start. A direct connection to
-  rustbgpd keeps working and uses P-384. Before upgrading, check from the
+  rustbgpd keeps working: prefixd's client negotiates X25519MLKEM768 with
+  v0.87.0 and later, and P-384 with older releases. The v0.87.0 listener still
+  accepts P-384 from clients without ML-KEM. Before upgrading, check from the
   controller host with the endpoint's host and port:
   `openssl s_client -tls1_3 -groups P-384 -connect speaker.example:50051 </dev/null`
   must print `New, TLSv1.3`. Unix socket and loopback `http://` endpoints are
@@ -218,10 +220,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **rustbgpd client TLS policy.** The rustbgpd gRPC client now sets the same
   policy as the native listener instead of tonic's defaults: TLS 1.3 only, the
   same key exchange groups offered X25519MLKEM768 first, and the three TLS 1.3
-  cipher suites. Current rustbgpd releases negotiate P-384; a release that adds
-  X25519MLKEM768 negotiates it. Every connection, initial or reconnect, has
-  ten seconds for TCP and TLS, and a timed-out reconnect is retried like any
-  other unavailable speaker. TCP connections use happy eyeballs across address
+  cipher suites. prefixd's client negotiates X25519MLKEM768 with rustbgpd
+  v0.87.0 and later, and P-384 with older releases; the v0.87.0 listener still
+  accepts P-384 from clients without ML-KEM. Every connection, initial or
+  reconnect, has ten seconds for TCP and TLS, and a timed-out reconnect is
+  retried like any other unavailable speaker. TCP connections use happy eyeballs across address
   families. The configuration reference now documents every
   outbound TLS client; see
   [outbound connections](docs/reference/configuration.md#outbound-connections).
@@ -337,6 +340,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   suite runs against immutable pins of both releases, and the rustbgpd proto is
   now the v0.86.0 release asset. The minimum stays v0.83.0, startup still
   refuses older daemons, and Compose still pins v0.83.0.
+- **CI qualifies rustbgpd v0.87.0.** The rustbgpd fixture suite also runs
+  against an immutable pin of v0.87.0. Against v0.87.0 and later, the mTLS
+  fixture checks that the daemon logs X25519MLKEM768 for every prefixd
+  connection it accepted and refuses a TLS 1.2-only client with a
+  protocol-version alert. prefixd needs no change for
+  v0.87.0: it calls none of the RPCs that now require `operator_only`, reads
+  the whole neighbor list in one reply, and already follows page tokens to the
+  end on every paged read. The proto stays the v0.86.0 release asset, the
+  minimum stays v0.83.0, and Compose still pins v0.83.0.
 - **The native HTTPS listener uses axum-server 0.9.2.** Graceful shutdown now
   closes connections that have not finished their TLS handshake, instead of
   waiting up to 10 seconds for the handshake timeout. Request handling and

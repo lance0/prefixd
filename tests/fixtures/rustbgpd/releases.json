@@ -6,5 +6,9 @@
   "0.86.0": {
     "image": "ghcr.io/lance0/rustbgpd:0.86.0@sha256:8e5c2d81d1268aed2291f51b65a05086668e838a80ef9b7dd7ab23ca6b449bb5",
     "source_commit": "2272e30b5c546d6bc4de0eec1940d045e85b4497"
+  },
+  "0.87.0": {
+    "image": "ghcr.io/lance0/rustbgpd:0.87.0@sha256:f8cd2208555d8bb1352a218e361a282e0a2af8a941c2b784d2b95938774ba9f5",
+    "source_commit": "50ac4c66474a615fc383513d2ad42624361030ae"
   }
 }

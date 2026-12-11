@@ -1220,7 +1220,7 @@ async fn tls_client_refuses_a_tls12_only_speaker() {
 
 #[tokio::test]
 async fn tls_client_negotiates_p384_with_a_classical_speaker() {
-    // rustbgpd's current listener: ring's X25519, P-256 and P-384.
+    // rustbgpd v0.86.0 and older: ring's X25519, P-256 and P-384.
     use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
     let (config, mut server) = tls_policy_speaker(
         &[&rustls::version::TLS12, &rustls::version::TLS13],
