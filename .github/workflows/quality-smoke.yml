@@ -49,13 +49,9 @@ jobs:
       - name: Install protobuf compiler
         uses: ./.github/actions/install-protobuf
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/debug
-          key: ${{ runner.os }}-quality-smoke-stable-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Record compiler versions
         run: |
           mkdir -p target/qualification/quality-smoke
@@ -92,13 +88,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: nightly-2026-07-07
-      - uses: actions/cache@v6
+      # The fuzz crate is its own workspace, built into target/fuzz-smoke.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target/fuzz-smoke
-          key: ${{ runner.os }}-quality-smoke-nightly-2026-07-07-${{ hashFiles('Cargo.lock', 'fuzz/Cargo.lock') }}
+          workspaces: fuzz -> ../target/fuzz-smoke
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz --version 0.13.2 --locked
       - name: Record compiler and fuzzer versions
