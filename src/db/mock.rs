@@ -2083,6 +2083,17 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
+    /// Test routers keep sessions in memory, which this repository cannot see.
+    async fn extend_session(
+        &self,
+        _session_id: &str,
+        _idle: std::time::Duration,
+        _step: std::time::Duration,
+        _cap: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<i64>> {
+        Ok(None)
+    }
+
     async fn create_api_token(
         &self,
         token: &ApiToken,

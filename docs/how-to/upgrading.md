@@ -225,6 +225,25 @@ Secrets that sqlx can log while reading `.pgpass` or connection URL parameters
 stay out of the log, as before. See
 [observability](../reference/configuration.md#observability).
 
+## Dashboard session lifetime
+
+A password session now ends after 7 days without a request, or 30 days after
+its sign-in, whichever comes first. Earlier releases ended it 7 days after
+sign-in even while it was in use, because a request did not extend it. Neither
+limit is configurable.
+
+Every signed-in request counts, including the dashboard's own periodic
+refreshes, so a dashboard left open on screen stays signed in until the 30-day
+limit. Sign out of a shared or unattended screen. A directory (SSO) session
+still ends at its grant deadline, `http.auth.oidc.max_session_seconds` after
+sign-in.
+
+No configuration change is needed, and the schema does not change. A session
+signed in before the upgrade keeps its 7-day expiry, because it has no recorded
+sign-in time, and gets the new limits at its next sign-in. A script that signs in with
+curl should save cookies as well as send them (`-c` and `-b` on the same file),
+so it keeps the session's refreshed cookie.
+
 ## Interrupted detector bans
 
 Migration 026 adds a nullable internal admission POP to `events` without
@@ -1933,6 +1952,8 @@ unchanged, and keep the speaker running. rustbgpd 0.83.0 remains the minimum.
 new and optional. If your configuration has no `http.auth.oidc` block, nothing
 about SSO applies to you, and you can skip step 5. Migration 027 runs either
 way; local accounts, signed-in dashboard sessions and API tokens carry over.
+A dashboard in use now stays signed in, and a local session ends 30 days after
+sign-in; see [dashboard session lifetime](#dashboard-session-lifetime).
 
 The Compose commands use the rustbgpd profile. For GoBGP, set
 `PREFIXD_PROFILE=gobgp` and `PREFIXD_SERVICE=prefixd-gobgp` instead:
@@ -2179,7 +2200,8 @@ Then check that:
 - the same mitigation IDs are still active, and pending withdrawals keep their
   original rule, actor, reason and operation ID;
 - a dashboard tab that was signed in before the upgrade is still signed in
-  after a reload;
+  after a reload. That session keeps its 7-day expiry until its next sign-in;
+  see [dashboard session lifetime](#dashboard-session-lifetime);
 - existing API tokens still work: the health check above, and a controlled
   detector ban and unban for each integration;
 - with `http.tls`, the real listener now refuses TLS 1.2 and accepts TLS 1.3.
@@ -2198,8 +2220,9 @@ If your configuration has no `http.auth.oidc` block, the upgrade is complete.
 Nothing in step 5 applies to you. The dashboard shows no directory sign-in or
 directory accounts, and `prefixd --check` and startup print no OIDC warnings.
 Local accounts, API tokens and audit actors carry over, and a dashboard that
-was signed in stays signed in. Keep the final backup and the 0.28.0 images
-until you no longer need to [roll back](#6-rollback-and-downgrade).
+was signed in stays signed in until its existing 7-day expiry. Keep the final
+backup and the 0.28.0 images until you no longer need to
+[roll back](#6-rollback-and-downgrade).
 
 #### 5. Optional: enable directory sign-in (SSO)
 

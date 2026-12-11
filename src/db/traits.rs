@@ -473,6 +473,19 @@ pub trait RepositoryTrait: Send + Sync {
     /// Remove expired pending sign-ins and grants. Expiry never depends on it.
     async fn delete_expired_oidc(&self) -> Result<()>;
 
+    /// Move an unexpired dashboard session's expiry to `idle` from now, but no
+    /// later than `cap`, when that moves it later by more than `step`. Only an
+    /// existing row changes, and only its expiry, so a deleted or expired
+    /// session stays gone. Returns the whole seconds left after the change, or
+    /// `None` when nothing changed.
+    async fn extend_session(
+        &self,
+        session_id: &str,
+        idle: std::time::Duration,
+        step: std::time::Duration,
+        cap: DateTime<Utc>,
+    ) -> Result<Option<i64>>;
+
     // API tokens (ADR 034). The plaintext is never stored; rows hold its SHA-256.
     /// Store a token and its creation audit entry in one transaction. A name
     /// already used, by a revoked token too, is a `Conflict`.
