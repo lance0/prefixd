@@ -129,7 +129,8 @@ impl From<crate::auth::SessionUser> for LoginResponse {
 )]
 pub async fn login(
     State(state): State<Arc<AppState>>,
-    mut auth_session: crate::auth::AuthSession,
+    auth_session: crate::auth::AuthSession,
+    session: tower_sessions::Session,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, StatusCode> {
     use crate::auth::Credentials;
@@ -162,7 +163,7 @@ pub async fn login(
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
-    crate::auth::establish_session(&mut auth_session, &user)
+    crate::auth::establish_session(&auth_session, &session, &user)
         .await
         .map_err(|e| {
             tracing::error!(target: "prefixd::api::handlers", error = %e, "login failed");
@@ -183,15 +184,16 @@ pub async fn login(
         (status = 200, description = "Logout successful")
     )
 )]
-pub async fn logout(mut auth_session: crate::auth::AuthSession) -> StatusCode {
+pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
     // For a directory session either deletion ends access. The grant goes first
     // so a session that another request saves again has nothing to use.
     let grant = auth_session
-        .user
+        .user()
+        .await
         .as_ref()
         .and_then(crate::auth::SessionUser::grant);
     if let Some(grant) = grant {
-        auth_session.backend.revoke_grant(grant).await;
+        auth_session.backend().revoke_grant(grant).await;
     }
     if let Err(e) = auth_session.logout().await {
         tracing::warn!(target: "prefixd::api::handlers", error = %e, "logout failed");
@@ -212,7 +214,7 @@ pub async fn logout(mut auth_session: crate::auth::AuthSession) -> StatusCode {
 pub async fn get_me(
     auth_session: crate::auth::AuthSession,
 ) -> Result<Json<LoginResponse>, StatusCode> {
-    let user = auth_session.user.ok_or(StatusCode::UNAUTHORIZED)?;
+    let user = auth_session.user().await.ok_or(StatusCode::UNAUTHORIZED)?;
     Ok(Json(user.into()))
 }
 

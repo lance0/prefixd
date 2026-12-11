@@ -24,20 +24,21 @@ pub async fn ws_handler(
 ) -> Result<impl IntoResponse, StatusCode> {
     let auth_disabled = matches!(state.settings.http.auth.mode, AuthMode::None);
 
-    if !auth_disabled && auth_session.user.is_none() {
+    // One snapshot, so the check, the username and the deadline agree.
+    let user = auth_session.user().await;
+    if !auth_disabled && user.is_none() {
         tracing::debug!("WebSocket connection rejected: no authenticated session");
         return Err(StatusCode::UNAUTHORIZED);
     }
 
-    let username = auth_session
-        .user
+    let username = user
         .as_ref()
         .map(|user| user.operator.username.clone())
         .unwrap_or_else(|| "anonymous".to_string());
 
     tracing::info!(username = %username, "WebSocket connection established");
 
-    let deadline = auth_session.user.as_ref().and_then(|user| user.deadline);
+    let deadline = user.and_then(|user| user.deadline);
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, username, deadline)))
 }
 

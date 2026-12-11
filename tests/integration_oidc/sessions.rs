@@ -743,12 +743,10 @@ pub async fn released_session(
     let app = axum::Router::new()
         .route(
             "/login",
-            axum::routing::get(
-                async |mut auth: axum_login::AuthSession<released::Backend>| {
-                    let user = auth.authenticate(()).await.unwrap().unwrap();
-                    auth.login(&user).await.unwrap();
-                },
-            ),
+            axum::routing::get(async |auth: axum_login::AuthSession<released::Backend>| {
+                let user = auth.authenticate(()).await.unwrap().unwrap();
+                auth.login(&user).await.unwrap();
+            }),
         )
         .layer(axum_login::AuthManagerLayerBuilder::new(backend, sessions).build());
     let mut browser = Browser::default();

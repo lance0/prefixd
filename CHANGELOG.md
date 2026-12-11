@@ -276,6 +276,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timeouts are otherwise unchanged. prefixd sets the listener's TLS policy
   itself, so axum-server's TLS defaults do not apply and operators have nothing
   to do.
+- **The dashboard session stack uses tower-sessions 0.15 and axum-login 0.19.**
+  The PostgreSQL session store moves to tower-sessions-sqlx-store 0.15.1, still
+  on sqlx 0.8 and Rust 1.89. Stored sessions keep their encoding, so existing
+  dashboard sessions stay signed in. Every sign-in still rotates the session
+  ID, and directory sessions still end at their grant deadline. This is the
+  first step of [ADR 037](docs/adr/037-sqlx-09-session-store-upgrade.md);
+  operators have nothing to do.
 
 ### Fixed
 
