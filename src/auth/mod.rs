@@ -8,7 +8,7 @@ use axum_login::AuthManagerLayerBuilder;
 use sqlx::PgPool;
 use std::sync::Arc;
 use std::time::Duration;
-use tower_sessions::{ExpiredDeletion, Expiry, cookie::time::OffsetDateTime};
+use tower_sessions::{ExpiredDeletion, Expiry, Session, cookie::time::OffsetDateTime};
 use tower_sessions_sqlx_store::PostgresStore;
 
 use crate::db::RepositoryTrait;
@@ -22,25 +22,29 @@ pub type AuthSession = axum_login::AuthSession<AuthBackend>;
 /// hash, and an earlier sign-in leaves one behind even after its account or
 /// grant is gone. `flush` first is not enough: the session can then be saved
 /// under its old ID. So rotate explicitly, every time.
+///
+/// `session` is the request's `Session` extractor. It shares its state with the
+/// session inside `auth`, which axum-login no longer exposes.
 pub async fn establish_session(
-    auth: &mut AuthSession,
+    auth: &AuthSession,
+    session: &Session,
     user: &SessionUser,
 ) -> Result<(), axum_login::Error<AuthBackend>> {
     // Unknown when no user was loaded. That grant loses its only session here
     // and ends at its deadline.
-    let replaced = auth.user.as_ref().and_then(SessionUser::grant);
-    auth.session.cycle_id().await?;
+    let replaced = auth.user().await.as_ref().and_then(SessionUser::grant);
+    session.cycle_id().await?;
     auth.login(user).await?;
     if let Some(deadline) = user.deadline {
         // Only cleanup: a later save recalculates it. The grant is what ends
         // the session.
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        auth.session.set_expiry(Some(Expiry::AtDateTime(
+        session.set_expiry(Some(Expiry::AtDateTime(
             OffsetDateTime::now_utc() + remaining,
         )));
     }
     if let Some(grant) = replaced {
-        auth.backend.revoke_grant(grant).await;
+        auth.backend().revoke_grant(grant).await;
     }
     Ok(())
 }

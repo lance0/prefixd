@@ -28,6 +28,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
+use tower_sessions::Session;
 use tower_sessions::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
 
 use super::{AuthSession, SessionUser, establish_session};
@@ -808,6 +809,7 @@ pub async fn callback(
     headers: HeaderMap,
     query: Result<Query<CallbackParams>, QueryRejection>,
     auth: AuthSession,
+    session: Session,
 ) -> Response {
     let claimed = match claim(&state, &headers, query).await {
         Ok(claimed) => claimed,
@@ -816,7 +818,7 @@ pub async fn callback(
     };
     // Leave the sign-in cookie alone. Another tab may have replaced it since
     // this one started. Once claimed, a leftover cookie matches nothing.
-    match finish(&state, claimed, auth).await {
+    match finish(&state, claimed, &auth, &session).await {
         Ok(()) => Redirect::to("/").into_response(),
         Err(failure) => failure.into_response(),
     }
@@ -864,7 +866,8 @@ async fn claim<'a>(
 async fn finish(
     state: &AppState,
     claimed: Claimed<'_>,
-    mut auth: AuthSession,
+    auth: &AuthSession,
+    session: &Session,
 ) -> Result<(), Failure> {
     let Claimed {
         config,
@@ -927,7 +930,7 @@ async fn finish(
         .map_err(|error| Failure::database("grant", &error))?
         .ok_or_else(|| Failure::new(Code::LoginExpired, "grant", "account_deleted"))?;
     let user = SessionUser::directory(grant, config.config_hash(), read_at);
-    establish_session(&mut auth, &user)
+    establish_session(auth, session, &user)
         .await
         .map_err(|_| Failure::new(Code::InternalError, "session", "session_store"))?;
     tracing::info!(

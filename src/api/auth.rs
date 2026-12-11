@@ -153,14 +153,11 @@ impl AuthPrincipal {
                 Credential::Mtls,
             )),
             AuthMode::Credentials => match bearer(headers) {
-                None => session
-                    .and_then(|session| session.user.as_ref())
-                    .map(|user| {
-                        Principal::Operator(
-                            user.operator.clone(),
-                            Credential::Session(user.session.clone()),
-                        )
-                    }),
+                None => match session {
+                    Some(session) => session.user().await,
+                    None => None,
+                }
+                .map(|user| Principal::Operator(user.operator, Credential::Session(user.session))),
                 Some(None) => {
                     return Err(PrefixdError::Unauthorized(
                         "send exactly one Authorization header".into(),
