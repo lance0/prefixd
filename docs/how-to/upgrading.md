@@ -1967,9 +1967,14 @@ export PREFIXD_PROFILE=rustbgpd
 export PREFIXD_SERVICE=prefixd-rustbgpd
 export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.0
 export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.0
-umask 077
-mkdir -p .prefixd
+mkdir -p .prefixd && chmod 700 .prefixd
 ```
+
+`.prefixd` holds the backup and the rollback files, so only you can open it.
+The commands that write those files set `umask 077` in a subshell for
+themselves alone. Do not set it in your shell: the checkout update in step 2
+would then write files that only you can read, and the controller, which runs
+as UID 999, could not read its configuration.
 
 On bare metal, apply the same order to the
 [bare-metal commands](#bare-metal-upgrade). The commands below also need `jq`
@@ -2082,10 +2087,14 @@ The shipped Compose files set none of them, so this prints nothing. On bare meta
 check the systemd unit and any wrapper script. If `PGHOSTADDR` is set, it must
 be the IP address you mean to connect to. If the controller can read a
 `.pgpass` file, count its lines that contain a backslash, as the service user.
-The command prints only the count, never a line of the file:
+The shipped Compose controller cannot read a `.pgpass` on the host, so skip
+this there unless you mount one into the container. The command prints only
+the count, never a line of the file, and prints `0` when the file does not
+exist:
 
 ```bash
-grep -c '\\' "${PGPASSFILE:-$HOME/.pgpass}"
+pgpass="${PGPASSFILE:-$HOME/.pgpass}"
+if [ -e "$pgpass" ]; then grep -c '\\' "$pgpass"; else echo 0; fi
 ```
 
 It must print `0`. Otherwise, open the file and check that each of those
@@ -2106,7 +2115,32 @@ bundled FastNetMon script.
 1. Update the checkout to the release, keeping your configuration and local
    overrides as in [Docker Compose upgrade](#docker-compose-upgrade). Its
    Compose file gives the controller a 65-second `stop_grace_period`: a
-   30-second drain, then up to 30 seconds for open connections.
+   30-second drain, then up to 30 seconds for open connections. Then check
+   the updated configuration with the new image, while 0.28.0 still runs. The
+   check reads the mounted files as the controller's user, UID 999, so it also
+   catches a file the update left unreadable:
+
+   ```bash
+   docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check
+   ```
+
+   It must print `configuration OK:`, as in step 1. If it reports
+   `Permission denied`, the controller cannot read `configs/prefixd.yaml`
+   (`configs/prefixd-gobgp.yaml` for GoBGP), the one configuration file
+   Compose mounts from the checkout. That file can hold inline secrets: a
+   password in `storage.connection_string`, and the webhook URLs, headers and
+   secrets of an inline `alerting` section. Give the controller's group read
+   access and keep it from other users:
+
+   ```bash
+   sudo chgrp 999 configs/prefixd.yaml && chmod 640 configs/prefixd.yaml
+   ```
+
+   Use `chmod 644` instead only when the file holds no inline secret, as the
+   shipped one does not. Treat any file you mount yourself, such as a TLS
+   private key, the same way. Run the check again, and do not stop a
+   controller until it passes. On bare metal, run the step 1 check again after
+   installing the new configuration.
 2. Pause detectors and other inputs. They stay paused until the checks in
    [step 3](#3-check-after-the-upgrade) pass.
 3. Stop **every controller that shares the database**, including standbys on
@@ -2124,24 +2158,28 @@ bundled FastNetMon script.
    recorded on a mitigation, a withdrawal or a scrubber diversion, read from
    the database at full precision. If it fails, the block starts the old
    controller again; start the old controllers on other hosts too, check that
-   their leases are renewing, and stop the upgrade:
+   their leases are renewing, and stop the upgrade. Both files are created
+   mode 0600 by the subshell's own `umask 077`:
 
    ```bash
    backup=".prefixd/prefixd-pre-0.29.0-$(date -u +%Y%m%dT%H%M%SZ).sql"
    boundary="${backup%.sql}.boundary"
-   if docker compose exec -T postgres psql -X -At -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
-       -c "SELECT coalesce(greatest((SELECT max(created_at) FROM mitigations),
-             (SELECT max(requested_at) FROM withdrawal_requests),
-             (SELECT max(created_at) FROM scrubber_diversions)), '-infinity')" \
-       > "$boundary.tmp" &&
-     docker compose exec -T postgres pg_dump -U prefixd prefixd > "$backup.tmp" &&
-     mv -n "$boundary.tmp" "$boundary" && [ ! -e "$boundary.tmp" ] &&
-     mv -n "$backup.tmp" "$backup" && [ ! -e "$backup.tmp" ]; then
-     echo "Final backup: $backup"
-   else
-     echo "Backup failed: start the 0.28.0 controllers again and stop the upgrade." >&2
-     docker compose start "$PREFIXD_SERVICE"
-   fi
+   (
+     umask 077
+     if docker compose exec -T postgres psql -X -At -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
+         -c "SELECT coalesce(greatest((SELECT max(created_at) FROM mitigations),
+               (SELECT max(requested_at) FROM withdrawal_requests),
+               (SELECT max(created_at) FROM scrubber_diversions)), '-infinity')" \
+         > "$boundary.tmp" &&
+       docker compose exec -T postgres pg_dump -U prefixd prefixd > "$backup.tmp" &&
+       mv -n "$boundary.tmp" "$boundary" && [ ! -e "$boundary.tmp" ] &&
+       mv -n "$backup.tmp" "$backup" && [ ! -e "$backup.tmp" ]; then
+       echo "Final backup: $backup"
+     else
+       echo "Backup failed: start the 0.28.0 controllers again and stop the upgrade." >&2
+       docker compose start "$PREFIXD_SERVICE"
+     fi
+   )
    ```
 
    Only continue after it prints `Final backup:`. Keep that file and the
@@ -2154,16 +2192,19 @@ bundled FastNetMon script.
    docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
      "$PREFIXD_SERVICE" dashboard
    i=0
-   until curl -fsS --max-time 5 http://localhost/v1/ready; do
+   until ready=$(curl -fsS --max-time 5 http://localhost/v1/ready 2>&1); do
      i=$((i + 1))
-     if [ "$i" -ge 90 ]; then echo "not ready after 90 attempts" >&2; break; fi
+     if [ "$i" -ge 90 ]; then ready="not ready after 90 attempts: $ready"; break; fi
      sleep 2
    done
+   echo "$ready"
    docker compose logs --tail 100 "$PREFIXD_SERVICE"
    docker compose exec -T "$PREFIXD_SERVICE" prefixdctl migrations
    ```
 
-   The wait must print `{"status":"ready"}`, the log must include
+   The wait prints nothing while the controller starts and nginx answers
+   `502`. It must print `{"status":"ready"}`; when it gives up, it prints the
+   last error instead. The log must include
    `database migrations checked`, and `prefixdctl migrations` must list
    version 27, `oidc_sign_in`. If the wait gives up, read the log. A refused
    migration leaves its transaction unapplied: keep the failed run, diagnose
@@ -2180,23 +2221,64 @@ backup. See [schema version 27](#schema-version-27) and
 #### 3. Check after the upgrade
 
 Check authenticated health at the configured ingress (the local Compose
-ingress is shown). In `credentials` mode, use an operator or Admin token file,
-here `operator.token`; in `none` mode, drop the `-H @-` option and the
-`printf` before it:
+ingress is shown). In `credentials` mode, use an operator or Admin token file:
+`.prefixd/cli.token` is the operator token that `scripts/compose-bootstrap.sh`
+wrote; use your own file if you minted the token yourself. In `none` mode, drop
+the `-H @-` option and the `printf` before it:
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$(cat operator.token)" |
+printf 'Authorization: Bearer %s\n' "$(cat .prefixd/cli.token)" |
   curl -fsS -H @- http://localhost/v1/health/detail |
-  jq '{status, mode, pop, backend: .speaker.backend, lease: .speaker.lease}'
+  jq -r '
+    def summaries: .speaker | {flowspec: .flowspec_exports, blackhole: .blackhole_exports}
+      | to_entries[] | select(.value);
+    [ (select(.status != "healthy" and .status != "degraded") | "status is \(.status)"),
+      (select(.database != "connected") | "database: \(.database)"),
+      (select(.gobgp.status == "error") | "peer observation failed"),
+      (.speaker.daemon | (select(.status == "error") | "speaker daemon did not answer"),
+        (select(.ready == false) | "speaker daemon not ready")),
+      (.speaker.lease // empty
+        | select(.has_leased_intent != false and (.renewal_overdue
+          or .state == "renewal_failing" or .state == "expired"
+          or (.has_leased_intent == true and .state != "live")))
+        | "lease \(.state), renewal_overdue \(.renewal_overdue)"),
+      (summaries | .key as $k | .value
+        | (select(.historical) | "\($k) export evidence is historical"),
+          (select(.errors > 0) | "\($k) export errors: \(.errors)"),
+          (select(.no_local_route > 0) | "\($k) no_local_route: \(.no_local_route)"),
+          (.unexported[] | select(.reason != "no_established_peer")
+            | "\($k) \(.prefix) unexported: \(.reason)"))
+    ] as $problems
+    | [summaries | .value.unexported[] | select(.reason == "no_established_peer") | .prefix] as $nopeer
+    | ($problems + if .status == "degraded" and ($nopeer | length) == 0
+        then ["degraded with no cause this check knows"] else [] end) as $problems
+    | "mode \(.mode), pop \(.pop), backend \(.speaker.backend)",
+      "bgp_sessions: \(.bgp_sessions | tojson)",
+      if ($nopeer | length) > 0 then "no Established peer for: \($nopeer | join(", "))" else empty end,
+      if ($problems | length) == 0 then "PASS: \(.status)" else "FAIL: \($problems | join("; "))" end
+  '
 ```
 
-`status` must be `healthy`, not `standby` or `degraded`, and `mode`, `pop` and
-`backend` must match your configuration. `lease` is present only with leased
-FlowSpec or leased blackholes, as in the shipped rustbgpd configuration; GoBGP
-and unleased deployments have none. When it is present and
-`has_leased_intent` is true, `state` must be `live` and `renewal_overdue`
-false. **Administration → Status** in the dashboard shows the status, version
-and POP, but not the mode, backend or lease.
+It must end with `PASS:`, and `mode`, `pop` and `backend` must match your
+configuration. `status` must be `healthy`, or `degraded` only when
+`no_established_peer` is its sole cause. The check fails on `standby`, a
+database error, a failed peer observation, a speaker daemon that did not
+answer or is not ready, a failing lease, and export evidence that is
+historical, has `errors` or `no_local_route`, or is unexported for any other
+reason; see [health detail](../reference/api.md#health-detail-authenticated).
+It also fails a `degraded` status that shows no cause it knows. The lease is
+present only with leased FlowSpec or leased blackholes, as in the shipped
+rustbgpd configuration; GoBGP and unleased deployments have none. When it is
+present and `has_leased_intent` is true, its `state` must be `live` and
+`renewal_overdue` false. **Administration → Status** in the dashboard shows
+the status, version and POP, but not the mode, backend or lease.
+
+`no_established_peer` means the speaker holds the rule, but no router peer
+session is Established, so no router receives it. That is expected where no
+router peers yet, such as a lab that keeps the shipped documentation peer
+`192.0.2.1`, and 0.28.0 reported it the same way. Anywhere else, a router
+session is down: every router peer you expect must show `established` in
+`bgp_sessions`, and on the router, before you resume inputs.
 
 Then check that:
 
@@ -2383,29 +2465,32 @@ rollback cannot tell the two releases' changes apart. Then:
        AND (w.requested_at > :'boundary'
             OR (m.status IN ('active', 'escalated')
                 AND m.expires_at <= :'export_now'))"
-   if export_now=$(rollback_sql "SELECT now()") && [ -n "$export_now" ] &&
-     rollback_sql "COPY (
-         SELECT m.mitigation_id, m.pop, m.victim_ip, m.status, m.expires_at,
-                m.vector, m.action_type, m.match_json, m.action_params_json,
-                w.operation_id, w.terminal_status, w.actor_type, w.actor, w.reason,
-                w.requested_at, w.rule_json
-         $selection ORDER BY m.mitigation_id
-       ) TO STDOUT WITH CSV HEADER" > .prefixd/rollback-export.csv.tmp &&
-     rollback_sql "COPY (SELECT DISTINCT m.mitigation_id $selection) TO STDOUT" \
-       > .prefixd/rollback-ids.txt.tmp &&
-     exported=$(rollback_sql "SELECT count(DISTINCT m.mitigation_id) $selection") &&
-     [ -s .prefixd/rollback-export.csv.tmp ] &&
-     [ "$(wc -l < .prefixd/rollback-ids.txt.tmp)" -eq "$exported" ] &&
-     mv -n .prefixd/rollback-export.csv.tmp .prefixd/rollback-export.csv &&
-     [ ! -e .prefixd/rollback-export.csv.tmp ] &&
-     mv -n .prefixd/rollback-ids.txt.tmp .prefixd/rollback-ids.txt &&
-     [ ! -e .prefixd/rollback-ids.txt.tmp ]; then
-     echo "Export complete: $exported mitigations, as of $export_now"
-   else
-     rm -f .prefixd/rollback-export.csv .prefixd/rollback-ids.txt \
-       .prefixd/rollback-export.csv.tmp .prefixd/rollback-ids.txt.tmp
-     echo "Export failed: do not drop the database." >&2
-   fi
+   (
+     umask 077
+     if export_now=$(rollback_sql "SELECT now()") && [ -n "$export_now" ] &&
+       rollback_sql "COPY (
+           SELECT m.mitigation_id, m.pop, m.victim_ip, m.status, m.expires_at,
+                  m.vector, m.action_type, m.match_json, m.action_params_json,
+                  w.operation_id, w.terminal_status, w.actor_type, w.actor, w.reason,
+                  w.requested_at, w.rule_json
+           $selection ORDER BY m.mitigation_id
+         ) TO STDOUT WITH CSV HEADER" > .prefixd/rollback-export.csv.tmp &&
+       rollback_sql "COPY (SELECT DISTINCT m.mitigation_id $selection) TO STDOUT" \
+         > .prefixd/rollback-ids.txt.tmp &&
+       exported=$(rollback_sql "SELECT count(DISTINCT m.mitigation_id) $selection") &&
+       [ -s .prefixd/rollback-export.csv.tmp ] &&
+       [ "$(wc -l < .prefixd/rollback-ids.txt.tmp)" -eq "$exported" ] &&
+       mv -n .prefixd/rollback-export.csv.tmp .prefixd/rollback-export.csv &&
+       [ ! -e .prefixd/rollback-export.csv.tmp ] &&
+       mv -n .prefixd/rollback-ids.txt.tmp .prefixd/rollback-ids.txt &&
+       [ ! -e .prefixd/rollback-ids.txt.tmp ]; then
+       echo "Export complete: $exported mitigations, as of $export_now"
+     else
+       rm -f .prefixd/rollback-export.csv .prefixd/rollback-ids.txt \
+         .prefixd/rollback-export.csv.tmp .prefixd/rollback-ids.txt.tmp
+       echo "Export failed: do not drop the database." >&2
+     fi
+   )
    ```
 
    Only continue after it prints `Export complete:`, and note the number.
@@ -2426,11 +2511,13 @@ rollback cannot tell the two releases' changes apart. Then:
    ```bash
    access=.prefixd/rollback-access.csv
    rm -f "$access" "$access.tmp"
-   if [ "$(grep -c '^COPY public\.operators (' "$backup")" -eq 1 ] &&
-     { echo 'CREATE TEMP TABLE backup_operators AS SELECT * FROM operators WITH NO DATA;'
-       sed -n '/^COPY public\.operators (/,/^\\\.$/p' "$backup" |
-         sed '1s/^COPY public\.operators /COPY backup_operators /'
-       cat <<'SQL'
+   (
+     umask 077
+     if [ "$(grep -c '^COPY public\.operators (' "$backup")" -eq 1 ] &&
+       { echo 'CREATE TEMP TABLE backup_operators AS SELECT * FROM operators WITH NO DATA;'
+         sed -n '/^COPY public\.operators (/,/^\\\.$/p' "$backup" |
+           sed '1s/^COPY public\.operators /COPY backup_operators /'
+         cat <<'SQL'
    COPY (
      SELECT 'revoke token' AS change, name, token_id::text AS id, revoked_at::text AS at
      FROM api_tokens WHERE revoked_at > :'boundary'
@@ -2442,15 +2529,16 @@ rollback cannot tell the two releases' changes apart. Then:
      ORDER BY 1, 2
    ) TO STDOUT WITH CSV HEADER;
    SQL
-     } | docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd \
-       -d prefixd -v boundary="$boundary" > "$access.tmp" &&
-     mv -n "$access.tmp" "$access" && [ ! -e "$access.tmp" ]; then
-     echo "Access export complete: $(($(wc -l < "$access") - 1)) changes"
-     cat "$access"
-   else
-     rm -f "$access" "$access.tmp"
-     echo "Access export failed: do not drop the database." >&2
-   fi
+       } | docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd \
+         -d prefixd -v boundary="$boundary" > "$access.tmp" &&
+       mv -n "$access.tmp" "$access" && [ ! -e "$access.tmp" ]; then
+       echo "Access export complete: $(($(wc -l < "$access") - 1)) changes"
+       cat "$access"
+     else
+       rm -f "$access" "$access.tmp"
+       echo "Access export failed: do not drop the database." >&2
+     fi
+   )
    ```
 
    Only continue after it prints `Access export complete:`. The number can be
@@ -2767,9 +2855,15 @@ the profile you already run; for GoBGP, set `PREFIXD_PROFILE=gobgp`,
 export PREFIXD_PROFILE=rustbgpd
 export PREFIXD_SERVICE=prefixd-rustbgpd
 export PREFIXD_MAIN_CONFIG=configs/prefixd.yaml
-umask 077
 mkdir -p .prefixd/upgrade-config .prefixd/upgrade-tokens
+chmod 700 .prefixd .prefixd/upgrade-config .prefixd/upgrade-tokens
 ```
+
+Only you can open `.prefixd` and the two directories in it. The commands that
+write the backups and token files set `umask 077` in a subshell for themselves
+alone. Do not set it in your shell: installing the release's files in step 2
+would then write files that only you can read, and containers that run as
+another user, such as the controller and Prometheus, could not read them.
 
 #### 1. Prepare while 0.27.0 is running
 
@@ -2791,7 +2885,7 @@ playbooks, rather than assuming the checkout matches the named volume:
 
 ```bash
 docker compose cp "$PREFIXD_SERVICE:/etc/prefixd/." .prefixd/upgrade-config/
-docker compose exec -T postgres pg_dump -U prefixd prefixd > .prefixd/prefixd-pre-0.28.0.sql
+(umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd > .prefixd/prefixd-pre-0.28.0.sql)
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd <<'SQL'
 SELECT username FROM operators
 WHERE username !~ '^[A-Za-z0-9_-]{1,64}$'
@@ -2961,8 +3055,8 @@ with the saved configuration and image references. Do not install new controller
 configuration or recreate the stopped containers until the backup succeeds:
 
 ```bash
-if docker compose exec -T postgres pg_dump -U prefixd prefixd \
-  > .prefixd/prefixd-pre-0.28.0.sql.tmp &&
+if (umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd \
+  > .prefixd/prefixd-pre-0.28.0.sql.tmp) &&
   mv .prefixd/prefixd-pre-0.28.0.sql.tmp .prefixd/prefixd-pre-0.28.0.sql; then
   echo "Final backup complete; continue with step 4."
 else
@@ -3051,12 +3145,12 @@ Now mint one token per client. Replace the example name and `iad1` with the
 planned name and configured POP. Capture the one-time secret into a private file:
 
 ```bash
-(set -C; docker compose exec -T "$PREFIXD_SERVICE" prefixdctl tokens create \
+(set -C; umask 077; docker compose exec -T "$PREFIXD_SERVICE" prefixdctl tokens create \
   --name fnm-pop1 --scope ingest --source fastnetmon --pop iad1 \
   > .prefixd/upgrade-tokens/fnm-pop1.token) || exit 1
 docker compose exec -T "$PREFIXD_SERVICE" prefixdctl tokens verify \
   < .prefixd/upgrade-tokens/fnm-pop1.token || exit 1
-(set -C; docker compose exec -T "$PREFIXD_SERVICE" prefixdctl tokens create \
+(set -C; umask 077; docker compose exec -T "$PREFIXD_SERVICE" prefixdctl tokens create \
   --name ops-cutover --scope operator --pop iad1 \
   > .prefixd/upgrade-tokens/ops-cutover.token) || exit 1
 docker compose exec -T "$PREFIXD_SERVICE" prefixdctl tokens verify \

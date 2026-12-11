@@ -65,7 +65,7 @@ case "$args" in
             for _ in $(seq 300); do [[ -e "$FAKE_LOG.release" ]] && break; sleep 0.1; done
         fi
         [[ "$name" != "${FAKE_FAIL_ON:-none}"* ]] || { echo "error: database error" >&2; exit 1; }
-        echo "Created token '$name'. The token below is shown once." >&2
+        echo "Created token '$name' (scope: $scope, source: $source, pop: any, expires: never). The token below is shown once." >&2
         body="prefixd_$(printf '%s' "$name" | sha256sum | head -c 42)"
         echo "$name ${body}A $scope $source" >> "$FAKE_LOG.tokens"
         case "${FAKE_TOKEN:-}" in
@@ -156,6 +156,16 @@ class Bootstrap(Harness):
             # The secret is never printed or passed on a command line.
             self.assertNotIn(secret, result.stdout + result.stderr)
             self.assertNotIn(secret, self.log.read_text())
+            # The message names the file and no "token below" that never comes.
+            self.assertRegex(
+                result.stdout,
+                rf"Wrote {re.escape(str(token))} \(token '{name}-\d{{8}}-\d{{6}}'\)\. "
+                r"The token is not printed, and this file is its only copy\.",
+            )
+            self.assertRegex(
+                result.stderr, rf"Created token '{name}-\d{{8}}-\d{{6}}' \(scope: [^)\n]*\)\.\n"
+            )
+        self.assertNotIn("shown once", result.stdout + result.stderr)
         calls = self.calls()
         self.assertTrue(all("--profile rustbgpd" in call for call in calls), calls)
         creates = self.calls("operators create")
@@ -269,6 +279,7 @@ class Bootstrap(Harness):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(self.files(), ["fastnetmon.token", "fastnetmon.token.name"])
         self.assertIn("minting 'cli-", result.stderr)
+        self.assertIn("error: database error", result.stderr)
         self.assertIn("revoke it: docker compose exec prefixd-rustbgpd", result.stderr)
         first = (self.tokens / "fastnetmon.token").read_text()
         self.log.write_text("")
