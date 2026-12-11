@@ -265,22 +265,18 @@ microsecond precision. A `NULL` in a required field must still fail as
 - The sqlx tracing field `aquired_after_secs` is now spelled correctly (#3486).
   prefixd does not read it.
 
-**`.pgpass` lines in logs.** When sqlx reads a `.pgpass` file, it logs each
-malformed line in full at `warn` under the target
-`sqlx_postgres::options::pgpass`, and a line can hold a password. sqlx 0.8.6
-logs the same thing, so the risk exists today and the upgrade does not create
-it. prefixd's default filter does not suppress that target.
-
-prefixd suppresses it: the filter built in `src/observability/mod.rs` appends
-`sqlx_postgres::options::pgpass=off` at every configured level, not only at
-`info`. An operator who sets `RUST_LOG` replaces the whole filter, and the
-configuration reference says that this can re-enable the target. The
-alternative, documenting the risk and leaving the target on, would let a
-password reach the logs by default, against the rule that secrets stay out of
-logs. This lands as its own fix, ahead of the upgrade, since the current stack
-needs it too. Its test writes a malformed `.pgpass` line holding a seeded
-secret and asserts the secret is absent from captured logs. The negative
-control removes the directive once, and the secret must then appear.
+**Secrets in SQLx log events.** When sqlx reads a `.pgpass` file, it logs
+each malformed line in full at `warn` under the target
+`sqlx_postgres::options::pgpass`, and a line can hold a password. It also logs
+the value of an unrecognized connection URL parameter, such as `?passwd=...`,
+under `sqlx_postgres::options::parse`. sqlx 0.8.6 does both, so the upgrade
+does not create the risk. PR 540 already handles it with the event filter in
+`src/observability/mod.rs`. A layer beside the level filter drops events on
+`sqlx_postgres::options::pgpass` that have a `line` field and events on
+`sqlx_postgres::options::parse` that have a `value` field. Neither
+`log_level` nor `RUST_LOG` can turn them back on. The filter matches SQLx's
+target and field names, so step 2 has to show that sqlx 0.9.1 still uses them
+(section 7).
 
 **Audit exceptions.** sqlx 0.9.1 allows `libsqlite3-sys` 0.39 (#4502), which
 fixes RUSTSEC-2026-0459. Step 2 removes that ignore from the `cargo audit`
@@ -385,6 +381,13 @@ filter actually ran tests.
    is regenerated in each step and builds on its pinned nightly toolchain.
    `cargo deny` and `cargo audit` show no new findings outside the documented
    exceptions. After step 2, they pass without the RUSTSEC-2026-0459 ignore.
+8. **Secret events stay dropped (step 2).** Both tests pass on sqlx 0.9.1:
+   `sqlx_connect_option_secrets_stay_out_of_the_log_under_any_filter` in
+   `tests/integration_config_check.rs`, and
+   `observability::tests::sqlx_secret_events_carry_the_secret_and_the_stack_drops_them`.
+   The unit test also proves that each secret-bearing SQLx event still exists
+   under the same target and field names. If sqlx renames one, the test fails
+   instead of the leak silently reopening.
 
 ## Consequences
 
