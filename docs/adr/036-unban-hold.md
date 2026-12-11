@@ -15,7 +15,7 @@ On many routers a FlowSpec action runs before NetFlow, IPFIX or sFlow samples
 the packet. The M3AAWG
 [FlowSpec best practices](https://www.m3aawg.org/flowspec-BP) (section VI)
 describe the result: the attack is "incorrectly detected as stopped as soon as
-the Flowspec rules are installed", and one suggested fix is to "continue the
+the Flowspec rules are installed". One fix they suggest is to "continue the
 DDoS mitigation for a fixed amount of time that is longer than the average
 length of an attack".
 
@@ -25,11 +25,11 @@ In prefixd the cycle runs like this today:
 2. The rule drops the attack, so the detector stops seeing it and sends an
    unban.
 3. `handle_unban_with_selection` in `src/api/handlers.rs` selects the
-   source's live mitigations for the victim, commits immutable withdrawal
+   source's live mitigations for the victim. It commits immutable withdrawal
    intent with the unban's replay record (`begin_unban`), then makes one
    bounded delete per rule. Nothing compares the unban with the time since
    the ban or with the remaining TTL.
-4. The attack returns. The next ban finds no owner and creates a new
+4. The attack returns. The next ban finds no owner, so it creates a new
    mitigation and a new announcement.
 
 Each round costs a speaker add and delete, router TCAM or PFE programming, and
@@ -40,194 +40,263 @@ fastest.
 FastNetMon's `unban_only_if_attack_finished` does not prevent this. In the
 Community source snapshot `2436f447` that
 [ADR 029](029-upstream-blackholing.md) inspected, the unban watchdog waits
-until `ban_time` (1900 seconds by default) has passed, then calls
+until `ban_time` (1900 seconds by default) has passed. It then calls
 `attack_is_finished` on FastNetMon's own host counters. Those counters come
 from the same sampled traffic that FlowSpec hides, so a blinded attack looks
-finished and the unban is sent at `ban_time`. The option only delays an unban
-while the detector can still see the attack.
+finished and the unban is sent at `ban_time`.
 
-`timers.quiet_period_after_withdraw_seconds` is parsed
-(`src/config/settings.rs`) and documented as a quiet period before
+`timers.quiet_period_after_withdraw_seconds` is parsed in
+`src/config/settings.rs` and documented as a quiet period before
 re-announcing a destination, but no code reads it. Its documented behavior
-would also lengthen the unprotected gap after a withdrawal, the opposite of
-what this problem needs.
+would also lengthen the unprotected gap after a withdrawal.
 
 ## Decision
 
-### 1. Mechanism: a minimum hold measured from the latest ban
+### 1. Mechanism: a hold from the latest ban, enforced through TTL expiry
 
-A mitigation created or extended by a detector ban records
-`unban_hold_until = min(ban time + hold_seconds, expires_at)`. Every ban that
-extends the mitigation recomputes it. A detector unban that arrives before
-`unban_hold_until` is deferred to that time instead of withdrawing. An unban
-that arrives later withdraws at once, as today.
+Every detector ban that creates or extends a mitigation sets
+`unban_hold_until = min(ban time + hold_seconds, expires_at)`.
 
-The hold runs from the latest ban, not from the unban. A detector that already
-waits before unbanning therefore sends its unban after the hold has passed,
-and prefixd withdraws immediately (section 6).
+When a detector unban selects a live mitigation:
 
-Alternatives considered:
+- **After the hold** (`now >= unban_hold_until`, or no hold): the unban
+  withdraws at once, as today.
+- **Inside the hold:** the unban persists no withdrawal intent. In one
+  transaction under the lifecycle mutex and row lock, it sets
+  `expires_at = min(expires_at, unban_hold_until)` and records `deferred_by`
+  on the mitigation. `deferred_by` holds a new operation ID, the unban event
+  ID, the source, the actor type, the actor, the reason and `deferred_at`. The
+  same transaction writes the unban's replay record and an `unban_deferred`
+  audit entry. The unban then answers `unban_deferred`.
 
-- **Exponential backoff on repeated bans of the same canonical rule.**
-  Rejected. It acts only after a flap has already happened, so the first
-  unprotected interval still occurs. It also needs flap history across
-  terminated mitigations of the same `scope_hash`, plus a decay or reset rule
-  with its own restart semantics. A fixed hold prevents the first flap. With
-  a hold `H` and a detection interval `D`, a sustained attack is unprotected
-  for `D / (H + D)` of the time. Operators lower that fraction by raising `H`
-  up to the step TTL. Backoff can be added later from the stored history
-  without a schema change if a fixed hold proves insufficient.
-- **Both.** Rejected for the same reasons: backoff's extra state buys little
-  once a hold covers the detection interval.
-- **A delay after the unban (`unban time + H`).** Rejected. It stacks with any
-  delay the detector already applies, so FastNetMon's unban at `ban_time`
-  would hold for `ban_time + H`.
-- **Ignore detector unbans and let the TTL expire.** Rejected as the only
-  behavior, because it removes the fast path for a false positive. An operator
-  who wants it sets the hold equal to the step TTL.
-- **Reuse `quiet_period_after_withdraw_seconds`.** Rejected. It is unused, and
-  its documented meaning suppresses re-announcement, which lengthens exposure.
-  The key is removed (section 5).
+From then on the existing TTL expiry path in
+`src/scheduler/reconcile.rs` (`expire_mitigations`) withdraws the rule. It
+already handles the deadline, restart, fence handover, standby, the
+lifecycle mutex, `RetryPolicy::Durable` and ambiguous deletes.
 
-### 2. Bounds
+The hold runs from the ban, not from the unban. A detector that already waits
+before unbanning sends its unban after the hold, and prefixd withdraws at once
+(section 6).
 
-- **Never past the TTL.** `unban_hold_until` is at most `expires_at`, and the
-  hold never writes `expires_at`. A hold cannot extend a mitigation past
-  `max_ttl_seconds`, `blackhole.max_ttl_seconds` or `max_lifetime_seconds`,
-  because the existing guardrails already bound `expires_at`. When TTL expiry
-  and a deferred unban are both due, the deferred unban completes first, so
-  the record names the detector that asked for it.
-- **Never past the lease.** The lease keeper's `renew_until` is derived from
-  leased `expires_at` values ([ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)).
-  The hold does not change `expires_at`, so it does not change renewal. A
-  rustbgpd `leased_flowspec` rule is still withdrawn within one lease after
-  prefixd stops.
-- **Only detector mitigations.** Manual mitigations have no hold
-  (`unban_hold_until` is null), and detector unbans never select them today.
+### 2. Attribution and the operation ID
 
-### 3. Operator path
+When expiry ends a mitigation with `deferred_by` set, it builds the
+withdrawal request from `deferred_by`, not as a TTL expiry. The request
+reuses the stored operation ID, actor type, actor, reason and
+`detector_source`, with `terminal_status: withdrawn`. The completion audit,
+`prefixd_mitigations_withdrawn_total{reason="detector_unban"}` and the
+`mitigation.withdrawn` alert therefore match an unban that withdrew at once.
+`prefixd_mitigations_expired_total` does not count it.
 
-Operator single and bulk withdrawal (`POST /v1/mitigations/{id}/withdraw`,
-`POST /v1/mitigations/withdraw`, the dashboard and `prefixdctl mitigations
-withdraw`) ignore any hold and withdraw at once. They keep their own actor,
-reason and a new operation ID. The same transaction that persists the
-operator's withdrawal request resolves the open deferral as `superseded`.
-The safelist recheck resolves it the same way. TTL expiry never does: a
-deferral is due no later than `expires_at`, and it completes first.
+`deferred_by` can only be set inside the hold, which lowers `expires_at` to
+`unban_hold_until`. A mitigation with `deferred_by` set therefore always
+expires at the deferral deadline, and attribution never depends on which of
+two deadlines came first.
 
-A deferred unban that reaches its deadline keeps its original identity. The
-deferral is assigned an operation ID when it is recorded, and the withdrawal
-request created at the deadline reuses that operation ID with the detector's
-actor type, actor, reason and `detector_source`. The completion audit and
-`prefixd_mitigations_withdrawn_total{reason="detector_unban"}` therefore match
-an unban that withdrew immediately.
+The operation ID is assigned when the unban is deferred. That keeps the ID
+from the moment the withdrawal was decided. This fits the immutable-withdrawal
+rule because `deferred_by` is a decision, not withdrawal intent. Nothing has
+been sent to the speaker, so a later ban may still clear it. The immutable
+request exists from the moment expiry persists it, before any RPC. Its rule,
+target, actor, reason and operation ID then stay fixed through every retry.
 
-### 4. Audit, API and metrics
+### 3. What clears or overrides a deferral
 
-New state is visible in every surface that shows the mitigation:
+- **A detector ban that extends the mitigation** restores the TTL, because
+  `extend_ttl` takes the later expiry. It also clears `deferred_by` and sets a
+  new `unban_hold_until`. No speaker call is made. A ban from another source
+  that extends the mitigation does the same: another detector still sees the
+  attack.
+- **`POST /v1/mitigations/{id}/extend`** clears `deferred_by` in the same
+  write that sets the operator's expiry. It leaves `unban_hold_until`
+  unchanged, because an extension is not a ban.
+- **A ban refused by `max_lifetime_seconds`** changes nothing. `deferred_by`
+  stays, and the rule expires at the hold deadline.
+- **Operator single and bulk withdrawal** (the dashboard, both
+  `/v1/mitigations` withdraw routes and `prefixdctl mitigations withdraw`) are
+  unchanged. They withdraw at once with their own actor, reason and new
+  operation ID. Every other non-expiry withdrawal is unchanged as well,
+  including the safelist rechecks, ownership loss found by inventory recheck
+  and admission retire. A mitigation that reaches a terminal status ends its
+  deferral with it; no other row needs resolving.
 
-| Surface | Change |
+### 4. Repeats and replays
+
+The `min()` makes a repeated unban idempotent:
+
+- **A second unban inside the hold**, with any event ID, finds `deferred_by`
+  already set. It keeps the first deferral and its operation ID, records its
+  own replay record and event outcome, and answers `unban_deferred`.
+- **An unban after the hold** that finds `deferred_by` set, before
+  reconciliation has expired the row, completes the deferral's withdrawal
+  with the stored identity instead of minting a new one.
+
+A resend of an unban event ID is resolved per stored target, without a fresh
+selection:
+
+| Target state | Replay result |
 | --- | --- |
-| Mitigation JSON (`GET /v1/mitigations`, `GET /v1/mitigations/{id}`, WebSocket `mitigation`) | Adds `unban_hold_until` (nullable timestamp) and `deferred_unban` (null, or `{operation_id, source, requested_at, hold_until}`) |
-| Ingest response (`/v1/events`, batch, every `/v1/signals/*` adapter) | New `status` value `unban_deferred` when at least one target was deferred. `mitigation_ids` lists every target, withdrawn or deferred |
-| Event outcomes | New write-once outcome `unban_deferred`, filterable through `outcome`. An older controller reads it as `not_recorded` |
-| Audit log | New actions `unban_deferred` (detector actor; details `operation_id`, `source`, `unban_event_id`, `hold_until`) and `unban_deferral_canceled` (actor of the ban or withdrawal that resolved it; details `operation_id`, `resolution`). Completion uses the existing `withdraw` action with the deferral's `operation_id` and a `deferred_at` field |
-| WebSocket | No new frame type. Deferral and cancellation broadcast `mitigation_updated`; completion broadcasts `mitigation_withdrawn` |
-| Metrics | New counters `prefixd_unbans_deferred_total{pop}` and `prefixd_unban_deferrals_resolved_total{pop, resolution}`, where `resolution` is `withdrawn`, `rebanned` or `superseded` |
-| Alerts | Unchanged. `mitigation.withdrawn` fires when the withdrawal completes |
-| Dashboard | Mitigation list and detail show the hold deadline and the deferring source next to expiry |
+| Terminal | Done |
+| Pending withdrawal request | Retried, as today |
+| Active with `deferred_by` set | `unban_deferred`; nothing changes |
+| Active, with no deferral or pending request, and `updated_at` later than the unban event's ingestion | Reclaimed by a later ban or extension; skipped without error |
+| Any other active state | `409`, as today |
 
-Every row in the table is a compatibility surface and gets reference
-documentation, tests and a CHANGELOG entry. Detectors that parse the ingest
-`status` must accept `unban_deferred`. The shipped
-`scripts/prefixd-fastnetmon.sh` only logs `status` and branches on the HTTP
-code and `mitigation_id`, so it needs no change. The metrics leave out a `source` label to keep their cardinality
-bounded; the audit entry carries the source.
+The response status is `unban_deferred` when any target is deferred, and
+`withdrawn` otherwise. A failed immediate delete still returns `503` with its
+intent pending. A mixed unban therefore keeps retrying its immediate targets,
+and a replay after a re-ban answers without a `409` loop.
 
-### 5. Configuration
+### 5. Bounds
 
-- `timers.unban_hold_seconds`: global default, `0` (off). It must be at or
-  below `timers.max_ttl_seconds`.
-- `unban_hold_seconds` on a playbook: optional override of the global value
-  for that playbook's mitigations, including `0` to turn the hold off. It must
-  be at or below the playbook step's `ttl_seconds`; startup, reload and
-  `PUT /v1/config/playbooks` refuse a larger value, naming the playbook.
-- The hold is resolved at ban time and stored as `unban_hold_until`, so a
-  playbook reload changes later bans only.
-
-The hold is off by default. Whether a router samples before or after FlowSpec
-is a platform fact prefixd cannot observe. On a platform that samples first,
-a hold only delays the withdrawal of a false positive. The FastNetMon and
-detector guides tell operators to enable it after a lab test shows blinding,
-as M3AAWG recommends. Because the default is off, enabling the feature needs
-no upgrade action.
-
-`timers.quiet_period_after_withdraw_seconds` moves to the removed-keys table,
-so a configuration that sets it fails to load with a message naming the key.
-The `timers` object in `GET /v1/config/settings` loses that field and gains
-`unban_hold_seconds`. Both changes need an upgrade note.
+- **Never past the TTL.** The hold only ever lowers `expires_at`. It cannot
+  extend a mitigation past `max_ttl_seconds`, `blackhole.max_ttl_seconds` or
+  `max_lifetime_seconds`. The lowered expiry shows in the API and dashboard,
+  which is intended: it is when the rule will be withdrawn.
+- **Lease.** Lowering `expires_at` can only lower the lease keeper's
+  `renew_until` ([ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)).
+  A rustbgpd `leased_flowspec` rule is still withdrawn within one lease after
+  prefixd stops.
+- **Controller outage.** The ADR 003 caveat still applies. GoBGP rules and
+  unleased rustbgpd rules need the running controller to expire. If
+  prefixd stops during a hold, those rules stay installed until it returns or
+  the speaker drops them, even though the detector has already unbanned.
+  Without a hold the same unban would have withdrawn them at once.
+- **Detector and manual mitigations.** Manual creation sets no hold. A
+  detector ban that extends a manual rule (owners are matched by rule) sets
+  one, but detector unbans never select manual mitigations, so the hold has no
+  effect there.
 
 ### 6. Detector interaction
 
 prefixd does not need to know whether a detector dampens. The hold is a
 minimum lifetime since the latest ban, so the effective delay is the longer of
-the detector's wait and the hold, never their sum:
+the detector's wait and the hold, never their sum.
 
-- FastNetMon sends its unban no sooner than `ban_time` after the ban and does
-  not repeat a ban for a host it has already banned. With a hold at or below
-  `ban_time`, its unban arrives after the hold and withdraws immediately. A
-  longer hold applies only for the remaining time.
-- A detector that resolves at once, such as Alertmanager, is held for the full
-  hold.
-- A ban during the hold extends the mitigation, resolves the deferral as
-  `rebanned` and starts a new hold. No speaker call is made.
+- **FastNetMon** sends its unban no sooner than `ban_time` after the ban and
+  does not repeat a ban for a host it has already banned. With a hold at or
+  below `ban_time`, its unban withdraws at once.
+- **A detector that resolves at once,** such as Alertmanager, is held for the
+  full hold.
 
-### 7. Durability, restart and the fence
+### 7. Configuration
 
-- **Storage.** A new table `unban_deferrals` in PostgreSQL, added by a new
-  numbered migration, holds `operation_id` (primary key), `mitigation_id`,
-  `unban_event_id`, `pop`, `target_id`, `detector_source`, `actor_type`,
-  `actor`, `reason`, `requested_at`, `hold_until`, `resolved_at` and
-  `resolution`. A partial unique index allows one open deferral per
-  mitigation. The migration also adds a nullable `mitigations.unban_hold_until`.
-  Both are additive and need no row rewrite. Resolved rows are kept as
-  history. No other datastore is involved.
-- **Recording.** `begin_unban` writes deferrals for targets inside their hold
-  and withdrawal requests for the rest, in the same transaction as the
-  unban's replay record and under the same row locks. A resend of the same
-  unban event ID that finds a deferral from that event answers
-  `unban_deferred` and changes nothing. A replay after a re-ban resolved the
-  deferral therefore cannot withdraw the later ban's extension.
-- **Deadline.** The reconciliation `withdrawals` stage adds due open
-  deferrals to its candidates. For each one it takes the lifecycle mutex,
-  rereads the mitigation and the deferral, and checks that the speaker binding
-  still matches `target_id`. It then persists the withdrawal request and
-  resolves the deferral as `withdrawn` in one transaction, before any RPC.
-  The delete uses `RetryPolicy::Durable`. A deferral completes within one
-  `reconciliation_interval_seconds` after `hold_until`.
-- **Timeout or ambiguous delete.** After the deadline the deferral is an
-  ordinary immutable withdrawal request. A timed-out, failed or ambiguous
-  delete leaves it pending for retry. It never becomes an announcement, and a
-  fresh ban is refused while it is pending, as today.
-- **No re-add after the deadline.** A mitigation with a due open deferral is
-  excluded from announcement repair and leased re-add, as a pending
-  withdrawal is. The `withdrawals` stage already runs before `announcements`
-  in `reconcile()`, so a restart after a missed deadline withdraws before it
-  repairs.
-- **Restart and handover.** The deadline lives only in PostgreSQL. After a
-  restart or fence handover, the active controller's first reconciliation
-  pass completes every due deferral. A controller outage delays completion
-  but cannot extend a mitigation: TTL expiry and the lease bound still apply.
-- **Standby.** A standby records nothing and completes nothing. Ingest writes
-  are refused with `503` by the fenced repository, and its reconciliation
-  does no expiry work, as today.
-- **Lifecycle mutex.** Unban selection and deferral, ban extension, operator
-  withdrawal and deadline completion each hold the mutex and lock the
-  mitigation row. Every outcome is therefore serialized: a ban, a withdrawal
-  and a deadline can each find the deferral open, but only the first to
-  commit resolves it.
-- **Dry-run.** Holds apply in dry-run as in enforced mode, and the eventual
-  withdrawal stays local, as every dry-run withdrawal does.
+- **`timers.unban_hold_seconds`** is the global default: `0`, off. Like every
+  `timers` key it is restart-only: a reload reports it in `restart_required`
+  (`src/state.rs`). It must be at or below the effective FlowSpec TTL cap,
+  `guardrails.max_ttl_seconds` or else `timers.max_ttl_seconds`.
+- **`unban_hold_seconds` on a playbook** overrides the global value for that
+  playbook, including `0` to turn the hold off. Playbooks hot-reload. The
+  value must be at or below the first step's `ttl_seconds`, the only step
+  that runs. For a blackhole step, `blackhole.max_ttl_seconds` also caps it.
+  Startup, reload and `PUT /v1/config/playbooks` refuse a larger value and
+  name the playbook.
+- **An inherited global value above a step's TTL** is not refused. The
+  `min(…, expires_at)` cap means it holds until expiry. Startup, reload and
+  `prefixd --check` warn and name each such playbook.
+- **Timing.** The hold is resolved at ban time and stored as
+  `unban_hold_until`, so a change applies to later bans only.
+
+The hold is off by default. Whether a router samples before or after FlowSpec
+is a platform fact prefixd cannot observe, and on a platform that samples
+first a hold only delays the withdrawal of a false positive. The FastNetMon and
+detector guides tell operators to enable the hold after a lab test shows
+blinding, as M3AAWG recommends. Because it is off by default, it needs no
+upgrade action.
+
+`timers.quiet_period_after_withdraw_seconds` moves to the removed-keys table.
+A configuration that sets it fails to load with a message naming the key. This
+needs an upgrade note.
+
+### 8. Clock
+
+Hold decisions and expiry must use one clock that tests control. `AppState`
+and the reconciler gain an injectable clock, `Clock::now()`, with a system
+implementation in production. The following use it instead of `Utc::now()`:
+
+- ban admission and `Mitigation::extend_ttl`, which takes `now`
+- the unban hold check
+- operator extension (`validate_live`)
+- `expire_mitigations` and the `now` it binds in `expired_mitigation_inventory`
+- `reconcile`
+- the owner check in `validate_withdrawal_owner`
+
+Expiry already binds a Rust timestamp rather than SQL `NOW()`, so the
+due-check has no second clock.
+
+### 9. Schema, retention and compatibility surfaces
+
+A new numbered migration adds nullable columns to `mitigations`:
+
+- `unban_hold_until`
+- `deferred_unban_operation_id`
+- `deferred_unban_event_id`
+- `deferred_unban_source`
+- `deferred_unban_actor_type`
+- `deferred_unban_actor`
+- `deferred_unban_reason`
+- `deferred_unban_at`
+
+A `CHECK` constraint requires the `deferred_unban_*` columns to be all set or
+all null. Adding nullable columns rewrites no row. There is no new table. The
+retention prune in `docs/how-to/troubleshooting.md` keeps an event referenced
+by a retained mitigation's `deferred_unban_event_id`, as it already does for
+`triggering_event_id` and `last_event_id`, so the unban's replay record
+outlives its deferral.
+
+Compatibility surfaces, each with reference documentation, tests and a
+CHANGELOG entry:
+
+| Surface | Change |
+| --- | --- |
+| Mitigation JSON (`GET /v1/mitigations`, `GET /v1/mitigations/{id}`, WebSocket `mitigation`) | Adds `unban_hold_until` and `deferred_by` (null, or `{operation_id, event_id, source, deferred_at}`). `expires_at` drops to the hold deadline on deferral |
+| Ingest `status` (`/v1/events`, batch, `/v1/signals/*`) | New value `unban_deferred`. The Alertmanager and webhook result structs keep their single `mitigation_id` (the first target); the full list is in the event's `outcome_mitigation_ids` |
+| Event outcomes | New `unban_deferred`. It is write-once, so it stays `unban_deferred` after the rule is withdrawn; the mitigation's status is authoritative. An older controller reads it as `not_recorded` |
+| Audit log | New action `unban_deferred` (detector actor; `operation_id`, `source`, `unban_event_id`, `hold_until`). The completion `withdraw` entry adds `deferred_at` |
+| Metrics | New counter `prefixd_unbans_deferred_total{pop}`. Completion counts in `prefixd_mitigations_withdrawn_total{reason="detector_unban"}`. No `source` label, to keep cardinality bounded |
+| WebSocket | No new frame type. Deferral and clearing broadcast `mitigation_updated` |
+| Configuration and its API | New `timers.unban_hold_seconds` and playbook `unban_hold_seconds`; `GET /v1/config/settings` drops `quiet_period_after_withdraw_seconds` |
+| Database schema | The columns above |
+
+Documentation and code that enumerate unban statuses or event outcomes and
+must change together:
+
+- `docs/reference/api.md`: the unban statuses for ingest, the event-outcome
+  table and the Alertmanager result statuses
+- `docs/how-to/detectors/generic-webhook.md`: "Unbans report their outcome"
+- the result-status doc comments in `src/api/handlers/signals.rs`, including
+  the Alertmanager unban arm
+- the `outcome` filter description in `src/api/handlers.rs`
+- `EVENT_OUTCOMES` in `frontend/lib/api.ts` and the outcome labels in
+  `frontend/components/dashboard/status-pill.tsx`
+
+Detectors that parse `status` must accept `unban_deferred`. The shipped
+`scripts/prefixd-fastnetmon.sh` only logs `status` and branches on the HTTP
+code and `mitigation_id`, so it needs no change. Alerts are unchanged.
+
+## Alternatives considered
+
+- **A separate `unban_deferrals` table completed by reconciliation.**
+  Rejected. It duplicates the deadline, durability, restart, fence, retry and
+  ambiguous-delete handling that TTL expiry already has. It also needs a
+  resolution vocabulary written by every withdrawal path, and its partial
+  unique index gives a repeated or replayed unban no defined answer.
+- **Exponential backoff on repeated bans of the same canonical rule.**
+  Rejected. It acts only after a flap has happened, so the first unprotected
+  interval still occurs. It also needs flap history across terminated
+  mitigations of the same `scope_hash`, plus a reset rule. A fixed hold `H`
+  with detection interval `D` leaves a sustained blinded attack unprotected
+  for `D / (H + D)` of the time, and operators lower that fraction by raising
+  `H`. Backoff can be added later from stored history.
+- **A delay counted from the unban (`unban time + H`).** Rejected. It stacks
+  with a detector's own wait, so FastNetMon's unban at `ban_time` would be held
+  for `ban_time + H`.
+- **Ignore detector unbans and let the TTL expire.** Rejected as the only
+  behavior, because it removes the fast path for a false positive. An operator
+  who wants it sets the hold equal to the step TTL.
+- **Reuse `quiet_period_after_withdraw_seconds`.** Rejected. It is unused, and
+  its documented meaning suppresses re-announcement, which lengthens
+  exposure.
 
 ## Consequences
 
@@ -235,55 +304,58 @@ the detector's wait and the hold, never their sum:
 
 - A blinded attack keeps its rule for at least the hold instead of one
   detection interval, with no extra speaker mutations.
-- FastNetMon and other detectors that already wait are unaffected when the
-  hold is at or below their wait.
-- The hold never changes TTL, lease or withdrawal-intent guarantees.
+- Detectors that already wait are unaffected while the hold is at or below
+  their wait.
+- Deadline handling, restart, standby and retry reuse TTL expiry unchanged.
 
 **Negative:**
 
 - A false positive from a fast-resolving detector stays installed for up to
   the hold unless an operator withdraws it.
-- A sustained attack that the detector cannot see still flaps once per hold.
-  Raising the hold, or a later backoff, is the remedy.
-- The schema, ingest status, event outcomes, audit actions, metrics and
-  configuration all change, and `quiet_period_after_withdraw_seconds` is
-  refused.
+- A sustained attack the detector cannot see still flaps once per hold.
+- During a controller outage, an unleased rule under a hold outlives the
+  detector's unban.
+- The schema, ingest status, event outcomes, audit, metrics and configuration
+  change, and `quiet_period_after_withdraw_seconds` is refused.
 
 ## Test plan
 
-Hold decisions take `now` as an argument, and tests set `unban_hold_until`
-and `hold_until` directly. Interleavings use explicit ordering, never sleeps.
+Tests drive the injected clock and order interleavings explicitly; they never
+sleep.
 
-1. **Ban, unban, ban with a controlled clock.** With a 300-second hold:
-   ban at `t`, unban at `t + 10` is deferred, ban at `t + 40` extends and
-   resolves the deferral as `rebanned`, and the mock announcer records one
+1. **Ban, unban, ban under a controlled clock.** With a 300-second hold: a ban
+   at `t`, then an unban at `t + 10`, is deferred. A ban at `t + 40` extends,
+   clears `deferred_by` and restores the TTL. The mock announcer records one
    add and no delete.
-2. **Deferred and audited.** An unban inside the hold returns
-   `unban_deferred`, records the event outcome, writes the `unban_deferred`
-   audit entry, counts `prefixd_unbans_deferred_total`, and leaves the
-   mitigation active with `deferred_unban` set. Reconciliation at
-   `hold_until - 1s` does nothing; at `hold_until` it withdraws with the
-   deferral's operation ID, actor and `detector_source`.
-3. **Manual withdrawal inside the hold.** An operator withdrawal withdraws at
-   once with the operator's actor, reason and a new operation ID, resolves the
-   deferral as `superseded`, and a later reconciliation pass sends no second
-   delete.
-4. **Bounded by the TTL.** With a hold longer than the remaining TTL,
-   `unban_hold_until` equals `expires_at`, `expires_at` never moves, and a hold
-   above `max_ttl_seconds` or above the step TTL is refused at load, reload and
-   playbook `PUT`.
-5. **Negative control.** With the hold set to `0`, the same ban, unban, ban
-   sequence produces three speaker mutations: add, delete, add. With the hold
-   logic removed and the test kept, case 1 must fail.
-6. **Restart, standby and ambiguity.** A due deferral is completed by a new
-   controller after restart and is not re-added first. A standby leaves it
-   open. A delete that times out at the deadline leaves a pending withdrawal
-   request with the deferral's operation ID, and the rule is not re-announced.
-7. **Replay.** A resend of the deferred unban's event ID answers
-   `unban_deferred` and creates nothing; after a re-ban it still withdraws
-   nothing.
-8. **Every ingest path.** `/v1/events`, the batch route and every
-   `/v1/signals/*` adapter that can unban defer the same way.
+2. **Deferred and audited, with the boundary.** An unban inside the hold
+   answers `unban_deferred`, records the outcome, writes the audit entry,
+   counts the metric, and leaves the rule active with `expires_at` equal to
+   `unban_hold_until`. Reconciliation at `hold_until - 1s` does nothing. At
+   `hold_until` it withdraws once.
+3. **Expiry attribution.** That withdrawal carries the deferral's operation
+   ID, actor, reason and `detector_source`, counts
+   `withdrawn_total{reason="detector_unban"}` and not `expired_total`.
+   Negative control: with the attribution branch removed, the same test must
+   fail on a `TTL expired` system request.
+4. **Manual withdrawal inside the hold.** It withdraws at once with the
+   operator's actor, reason and a new operation ID. No later pass sends a
+   second delete.
+5. **Never past `max_ttl_seconds`.** With a hold longer than the remaining
+   TTL, `expires_at` never increases. A playbook override above the step TTL
+   and a global value above the effective cap are refused. Negative control:
+   with the `min(…, expires_at)` cap removed, the test must fail.
+6. **Negative control for the hold.** With the hold set to `0`, the same ban,
+   unban, ban sequence produces three speaker mutations: add, delete, add.
+7. **Repeats and replay.** A second unban with a new event ID inside the hold
+   keeps the first operation ID. A mixed replay, with one target past its hold
+   and pending and one deferred, retries the first and answers
+   `unban_deferred`. A replay after a re-ban answers without `409`.
+8. **Edges.** A ban refused by `max_lifetime_seconds` leaves `deferred_by`. An
+   operator extend clears it. A restart after a missed deadline withdraws with
+   detector attribution before repair. A standby does nothing. A delete that
+   times out stays pending under the deferral's operation ID. Every ingest
+   path (`/v1/events`, batch and each `/v1/signals/*` adapter that unbans)
+   defers the same way.
 
 These are controller tests. Whether a router drops traffic before export is
 router evidence and needs a dated receipt for each platform.
@@ -292,8 +364,8 @@ router evidence and needs a dated receipt for each platform.
 
 - Does IOS XR 7.7 with FlowSpec `local-install` drop matched traffic before
   NetFlow export on the line cards in use? The answer decides whether the
-  pilot enables the hold and sets its length. It needs a lab capture of
-  export records with a discard rule installed and removed.
-- Should the hold also apply to detector blackholes? This design applies it
-  to every detector mitigation of a playbook that sets it, because RTBH can
-  blind sampling too, but no platform has been qualified.
+  pilot enables the hold and how long to set it. It needs a lab capture of
+  export records while a discard rule is installed and after it is removed.
+- Should holds apply to detector blackholes? This design allows a hold on a
+  blackhole playbook, because RTBH can blind sampling too, but no platform
+  has been qualified.
