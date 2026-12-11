@@ -2274,8 +2274,9 @@ nothing that happened after it:
 
 - Mitigations created after it must be withdrawn before the restore. The
   restored database would not own their rules.
-- Mitigations withdrawn or expired after it come back active, and must be
-  withdrawn again after the restore.
+- Mitigations withdrawn or expired after it come back active. Before 0.28.0
+  starts, you mark them expired, so that 0.28.0 withdraws them instead of
+  announcing them again.
 - Everything else since the backup is lost. A mitigation whose TTL was
   extended comes back with the backup's expiry. Account deletions, password
   resets and token revocations are undone.
@@ -2317,11 +2318,12 @@ It must print a UTC time such as `2026-12-12T03:00:00Z`. Then:
 4. Export every mitigation that the restore brings back active but that must
    not be: withdrawn or expired after the backup, or past its expiry when the
    controllers stopped. Rows with a withdrawal keep its operation ID, actor,
-   reason and rule:
+   reason and rule. 0.28.0 records these mitigations as TTL expiries, so keep
+   this file with the backup as the record of who withdrew each one and why:
 
    ```bash
    docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
-     -v backup_time="$backup_time" > .prefixd/rewithdraw-after-restore.csv <<'SQL'
+     -v backup_time="$backup_time" > .prefixd/rollback-export.csv <<'SQL'
    COPY (
      SELECT m.mitigation_id, m.pop, m.victim_ip, m.status, m.expires_at,
             w.operation_id, w.terminal_status, w.actor_type, w.actor, w.reason,
@@ -2347,45 +2349,115 @@ It must print a UTC time such as `2026-12-12T03:00:00Z`. Then:
      -f - < "$backup"
    ```
 
-6. Put back the saved 0.28.0 checkout, configuration and images, and start
-   0.28.0 in the mode it ran before. Follow the
-   [database downgrade procedure](#database-schema-version-and-downgrade).
-7. As soon as it is ready, and before you resume inputs, withdraw every
-   mitigation in the export again. Each reason names the original operation
-   ID. A row without one, whose expiry had passed but was not yet processed,
-   gets `expired after the backup`. Run this with an operator or Admin token in
-   `credentials` mode, or without `--token-file` and its input in `none` mode:
+6. Before any 0.28.0 controller starts, mark every exported mitigation expired.
+   This shell function loads the IDs from the export into a temporary table,
+   so you never type them; the next step uses it too:
 
    ```bash
-   for row in $(tail -n +2 .prefixd/rewithdraw-after-restore.csv | cut -d, -f1,6); do
-     id=${row%%,*}
-     operation=${row#*,}
-     docker compose exec -T "$PREFIXD_SERVICE" prefixdctl --token-file /dev/stdin \
-       mitigations withdraw "$id" \
-       --reason "rollback to 0.28.0: ${operation:-expired after the backup}" \
-       < operator.token
-   done
+   rollback_ids() {
+     printf '%s\n' 'CREATE TEMP TABLE rollback_ids (mitigation_id uuid PRIMARY KEY);' \
+       'COPY rollback_ids FROM STDIN;'
+     tail -n +2 .prefixd/rollback-export.csv | cut -d, -f1 | sort -u
+     printf '%s\n' '\.'
+   }
+   { rollback_ids; cat <<'SQL'
+   BEGIN;
+   SELECT count(*) AS exported,
+          count(*) FILTER (WHERE m.status IN ('active', 'escalated')) AS will_change
+   FROM rollback_ids r LEFT JOIN mitigations m USING (mitigation_id);
+   UPDATE mitigations SET expires_at = now() - interval '1 second'
+   WHERE mitigation_id IN (SELECT mitigation_id FROM rollback_ids)
+     AND status IN ('active', 'escalated');
+   SELECT set_config('rollback.updated', :'ROW_COUNT', true) AS updated;
+   DO $$
+   DECLARE exported bigint := (SELECT count(*) FROM rollback_ids);
+   BEGIN
+     IF current_setting('rollback.updated')::bigint <> exported THEN
+       RAISE EXCEPTION 'updated % of % exported mitigations; nothing changed',
+         current_setting('rollback.updated'), exported;
+     END IF;
+   END $$;
+   COMMIT;
+   SQL
+   } | docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd
    ```
 
-   Confirm that each withdrawal completes. 0.28.0 may already have expired a
-   row whose expiry had passed; its withdraw then fails because the mitigation
-   is no longer active. Withdrawals that were pending at backup time come back
-   with their original rule and operation ID. Let 0.28.0 complete them, and
-   never delete their rows.
-8. Repeat every account deletion, password reset and token revocation made
+   `exported`, `will_change` and `updated` must be the same number. Every
+   exported mitigation was active at backup time, so the restore holds each
+   one as `active` or `escalated`. If the numbers differ, the command fails and
+   changes nothing: check that `$backup` is the file step 2 printed and that
+   the restore completed, then run it again. This SQL step is a stopgap until
+   prefixd has a supported rollback command.
+7. Put back the saved 0.28.0 checkout, configuration and images, and start
+   0.28.0 in the mode it ran before. Follow the
+   [database downgrade procedure](#database-schema-version-and-downgrade).
+   Starting it in dry-run is not a workaround: a dry-run controller stops
+   renewing the injection lease and can leave unleased routes orphaned on the
+   speaker.
+
+   0.28.0 withdraws the expired mitigations through its own TTL path and never
+   announces them. Each reconciliation pass runs its expiry stage before its
+   announcement and blackhole stages, and the first pass starts as soon as the
+   controller holds the fence. The announcement and blackhole stages, including
+   the startup re-add of leased rules, skip a mitigation whose expiry has
+   passed or that has a pending withdrawal. Withdrawals that were pending at
+   backup time come back with their original rule and operation ID; 0.28.0
+   completes them too. Never delete their rows.
+8. Before you resume inputs, check that every exported mitigation is expired
+   or withdrawn. The query must return no rows:
+
+   ```bash
+   { rollback_ids; cat <<'SQL'
+   SELECT m.mitigation_id, m.status, w.operation_id AS pending_operation
+   FROM rollback_ids r JOIN mitigations m USING (mitigation_id)
+   LEFT JOIN withdrawal_requests w
+     ON w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
+   WHERE m.status NOT IN ('expired', 'withdrawn');
+   SQL
+   } | docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd -d prefixd
+   ```
+
+   Both speakers treat a delete of a rule that is already gone as done, so a
+   rule that 0.29.0 already withdrew completes on the first pass. If a delete
+   fails, for example because the speaker does not answer, 0.28.0 logs
+   `withdrawal remains pending` with the `mitigation_id` and the error, and
+   `prefixd_reconciliation_runs_total{status="error"}` increases. The query
+   then shows that mitigation as `active` with a `pending_operation`. It is not
+   announced, because its expiry has passed and its withdrawal is pending.
+   0.28.0 retries the same operation every reconciliation interval. Fix the
+   speaker and wait until the query returns no rows. Never delete the
+   withdrawal row.
+
+   Then check that no exported rule is advertised. List each peer's advertised
+   FlowSpec routes and compare them with the export; another active mitigation
+   for the same victim can still have its own rule. The commands use
+   `198.51.100.1` for a peer and `203.0.113.10/32` for a blackhole victim's
+   host route (`/128` for IPv6). Run them for each peer, and the blackhole
+   command for each exported blackhole.
+   With rustbgpd, `rbgp neighbor` lists the peers:
+
+   ```bash
+   rbgp() { docker compose exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock "$@"; }
+   rbgp neighbor
+   rbgp flowspec advertised 198.51.100.1 -a ipv4_flowspec
+   rbgp flowspec advertised 198.51.100.1 -a ipv6_flowspec
+   rbgp rib --prefix 203.0.113.10/32 advertised 198.51.100.1
+   ```
+
+   With GoBGP, check its local RIB and each established peer's
+   Adj-RIB-Out:
+
+   ```bash
+   docker compose exec -T gobgp gobgp global rib -a ipv4-flowspec
+   docker compose exec -T gobgp gobgp global rib -a ipv6-flowspec
+   docker compose exec -T gobgp gobgp neighbor 198.51.100.1 adj-out -a ipv4-flowspec
+   docker compose exec -T gobgp gobgp neighbor 198.51.100.1 adj-out -a ipv6-flowspec
+   ```
+
+   A restore does not undo speaker mutations, so also check that the speaker
+   holds every rule the restored database still has active.
+9. Repeat every account deletion, password reset and token revocation made
    after the backup.
-
-**The rules in the export are announced again until step 7 completes.**
-0.28.0 starts enforced, and its startup reconciliation announces every
-mitigation that is active in the restored database, including those. This
-guide has no supported way to restore without that window, so keep it short:
-have the token and the export ready before step 6. Starting 0.28.0 in dry-run
-is not a workaround. A dry-run controller never renews the injection lease, so
-every other leased rule lapses at the speaker, and a mode switch brings its own
-startup checks; see [mitigation origin mode](#mitigation-origin-mode).
-
-A restore does not undo speaker mutations. Verify that speaker state matches
-the restored intent before resuming inputs.
 
 ### v0.27.0 → 0.28.0
 
