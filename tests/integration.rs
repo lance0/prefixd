@@ -16430,6 +16430,80 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
     server.abort();
 }
 
+/// Against the real router, whose 401 carries a JSON error: `prefixdctl` without
+/// a credential exits 1 with the token hint, and an unknown token is reported as
+/// rejected without printing it.
+#[tokio::test]
+async fn prefixdctl_names_the_token_variables_on_an_unauthenticated_401() {
+    const TOKEN: &str = "prefixd_cliunknowntokenAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut settings = test_settings();
+    settings.http.auth.mode = AuthMode::Credentials;
+    let mut state = AppState::new(
+        settings,
+        test_inventory(),
+        test_playbooks(),
+        Arc::new(MockRepository::new()),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    Arc::get_mut(&mut state).unwrap().settings.http.auth.mode = AuthMode::Credentials;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, create_test_router(state))
+            .await
+            .unwrap();
+    });
+    let run = |token: Option<&str>| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
+        command
+            .args(["--api", &api])
+            .env_remove("PREFIXD_TOKEN")
+            .env_remove("PREFIXD_TOKEN_FILE")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .env_remove("PREFIXD_API_TOKEN")
+            .kill_on_drop(true);
+        if let Some(token) = token {
+            command.env("PREFIXD_TOKEN", token);
+        }
+        command.arg("status");
+        async move {
+            let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap();
+            (
+                output.status.code(),
+                String::from_utf8(output.stdout).unwrap(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        }
+    };
+
+    let (code, stdout, stderr) = run(None).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("401 Unauthorized: unauthorized: authentication required"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API token, or --session-cookie"
+        ),
+        "{stderr}"
+    );
+
+    let (code, _, stderr) = run(Some(TOKEN)).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("401 Unauthorized"), "{stderr}");
+    assert!(stderr.contains("the API token was rejected"), "{stderr}");
+    assert!(!stderr.contains("PREFIXD_TOKEN_FILE"), "{stderr}");
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+    server.abort();
+}
+
 /// ADR 028 slice 6: optional source-port, fragment and packet-length fields on
 /// manual FlowSpec creation, through the same guardrails, opt-ins and capability check.
 mod manual_amplification_match {

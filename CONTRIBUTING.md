@@ -78,7 +78,7 @@ promtool tests, the pinned rustbgpd proto
 checksum, both locked Rust test and Clippy feature combinations,
 minimum-compiler checks, the release build,
 frozen dashboard install/types/tests/build, advisory checks and the owned GoBGP
-and rustbgpd 0.83.0 (minimum) and 0.86.0 (newest) fixtures, sequentially. It needs Docker and the tools
+and rustbgpd 0.83.0 (minimum), 0.86.0 and 0.87.0 (newest) fixtures, sequentially. It needs Docker and the tools
 listed above; it does not install missing tools or Rust toolchains.
 Prose-only changes need affected-link checks and `git diff --check`.
 

@@ -99,8 +99,18 @@ controller would use only the token. A token together with `user:password` in
 `--api` (`PREFIXD_API`) is a usage error too: the userinfo would become an
 `Authorization: Basic` header beside the token, which the controller refuses.
 
-`PREFIXD_API_TOKEN` is no longer read. When it is set and `PREFIXD_TOKEN` is
-not, prefixdctl warns `PREFIXD_API_TOKEN is set but no longer read; set
+An empty or whitespace-only token or session cookie, from a flag or the
+environment, counts as unset. prefixdctl sends no credential for it and does not
+treat it as a second credential, so `PREFIXD_TOKEN=` beside a valid
+`PREFIXD_TOKEN_FILE` uses the file. A token file that is empty or holds only
+whitespace is still a usage error (exit 2).
+
+A 401 ends with the hint to set a credential only when none is left after blank
+values are dropped. When prefixdctl sent a token or session cookie, including
+one read from a token file, a 401 says that credential was rejected instead.
+
+`PREFIXD_API_TOKEN` is no longer read. When it is set and no token or token file
+is, prefixdctl warns `PREFIXD_API_TOKEN is set but no longer read; set
 PREFIXD_TOKEN to an API token`, so a stale shell gets a clear message instead of
 a bare 401.
 
@@ -603,9 +613,14 @@ prefixdctl -f json mitigations list
 | 2 | Invalid command-line usage, such as an unknown command, a missing argument, or a token and a session cookie together |
 
 Scripts that need the failure kind should read the stderr message, which
-includes the HTTP status for API errors. When a 401 or 403 response carries no
-error message, stderr names it as an authentication failure, with the hint `set
-PREFIXD_TOKEN to an API token, or --session-cookie`, or a permission denial.
+includes the HTTP status for API errors and the controller's error message.
+When a 403 response carries no message, stderr names it as a permission denial.
+Every 401 says what to do next, whether or not the response carries a message.
+Sent without a token or session cookie, where a blank one counts as none, it
+ends with the hint `set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API token, or
+--session-cookie`. Sent with one, it
+says `the API token was rejected` or `the session cookie was rejected`, without
+printing the credential.
 
 ---
 
