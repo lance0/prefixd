@@ -2306,7 +2306,8 @@ nothing that happened after it:
   announcing them again.
 - Everything else since the backup is lost. A mitigation whose TTL was
   extended comes back with the backup's expiry. Account deletions, password
-  resets and token revocations are undone.
+  resets and token revocations are undone too: step 4 records them, and steps
+  7 and 9 repeat them before anyone but you can reach the API.
 
 No rule may be left announced without the mitigation or diversion that owns it.
 
@@ -2407,6 +2408,51 @@ rollback cannot tell the two releases' changes apart. Then:
 
    Only continue after it prints `Export complete:`, and note the number.
    It can be 0 when nothing was withdrawn or expired after the backup.
+
+   Then record the access changes that the restore undoes. A token revoked
+   after the backup, perhaps because it leaked, would authenticate again, and a
+   deleted account or an old password would sign in again. The block writes
+   `rollback-access.csv`, a checklist for steps 7 and 9, not SQL to replay. It
+   lists each API token revoked after the boundary, by name, ID and revocation
+   time, and each local account in the backup that was deleted, or whose
+   password changed, since then. prefixd does not audit account deletions or
+   password changes, so the block compares the backup's accounts with the
+   database's inside PostgreSQL. The file holds names and IDs, never a password
+   or token hash. Like the export above, it writes a temporary file and moves
+   it into place only when the export succeeded:
+
+   ```bash
+   access=.prefixd/rollback-access.csv
+   rm -f "$access" "$access.tmp"
+   if [ "$(grep -c '^COPY public\.operators (' "$backup")" -eq 1 ] &&
+     { echo 'CREATE TEMP TABLE backup_operators AS SELECT * FROM operators WITH NO DATA;'
+       sed -n '/^COPY public\.operators (/,/^\\\.$/p' "$backup" |
+         sed '1s/^COPY public\.operators /COPY backup_operators /'
+       cat <<'SQL'
+   COPY (
+     SELECT 'revoke token' AS change, name, token_id::text AS id, revoked_at::text AS at
+     FROM api_tokens WHERE revoked_at > :'boundary'
+     UNION ALL
+     SELECT CASE WHEN o.operator_id IS NULL THEN 'delete account' ELSE 'reset password' END,
+            b.username, b.operator_id::text, NULL
+     FROM backup_operators b LEFT JOIN operators o USING (operator_id)
+     WHERE o.operator_id IS NULL OR o.password_hash IS DISTINCT FROM b.password_hash
+     ORDER BY 1, 2
+   ) TO STDOUT WITH CSV HEADER;
+   SQL
+     } | docker compose exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U prefixd \
+       -d prefixd -v boundary="$boundary" > "$access.tmp" &&
+     mv -n "$access.tmp" "$access" && [ ! -e "$access.tmp" ]; then
+     echo "Access export complete: $(($(wc -l < "$access") - 1)) changes"
+     cat "$access"
+   else
+     rm -f "$access" "$access.tmp"
+     echo "Access export failed: do not drop the database." >&2
+   fi
+   ```
+
+   Only continue after it prints `Access export complete:`. The number can be
+   0. Keep the file with the backup.
 5. Drop and recreate the database, then restore the backup into it. The block
    first checks that `$backup` is a complete plain-format dump from `pg_dump`,
    as step 2 writes: readable, not empty, starting with pg_dump's header and
@@ -2478,10 +2524,37 @@ rollback cannot tell the two releases' changes apart. Then:
    the command fails and changes nothing: check that `$backup` is the file
    step 2 printed and that the restore completed, then run it again. This SQL
    step is a stopgap until prefixd has a supported rollback command.
-7. Put back the saved 0.28.0 checkout, configuration and images, and start
-   0.28.0 in the mode it ran before. Follow the
+7. Put back the saved 0.28.0 checkout, configuration and images. Before
+   0.28.0 starts, revoke again each token that `rollback-access.csv` lists as
+   `revoke token`. 0.28.0's `prefixdctl tokens revoke` writes to the database
+   directly and needs no running controller. Then stop the Compose ingress,
+   so that only you can reach the API until step 9, and start the 0.28.0
+   controller and dashboard in the mode 0.28.0 ran before:
+
+   ```bash
+   export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.28.0
+   export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.28.0
+   awk -F, '$1 == "revoke token" { print $2 }' .prefixd/rollback-access.csv |
+     while read -r name; do
+       docker compose --profile "$PREFIXD_PROFILE" run --rm -T --no-deps \
+         --entrypoint prefixdctl "$PREFIXD_SERVICE" tokens revoke "$name" </dev/null ||
+         echo "revoke failed: $name" >&2
+     done
+   docker compose stop nginx
+   docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
+     "$PREFIXD_SERVICE" dashboard
+   ```
+
+   Each listed token must print `Revoked token`. A token created after the
+   backup is not in the restored database, so its revoke fails with
+   `not found` and needs nothing more. Any other failure, such as a database
+   connection error, must be fixed and the revoke run again before the
+   controller starts. On bare metal, run `prefixdctl tokens revoke` as the
+   service user with the controller's `DATABASE_URL`, and keep the listener and
+   any proxy closed to everyone but you, for example with a firewall rule.
+   Follow the
    [database downgrade procedure](#database-schema-version-and-downgrade).
-   Starting it in dry-run is not a workaround: a dry-run controller stops
+   Starting 0.28.0 in dry-run is not a workaround: a dry-run controller stops
    renewing the injection lease and can leave unleased routes orphaned on the
    speaker.
 
@@ -2593,8 +2666,31 @@ rollback cannot tell the two releases' changes apart. Then:
 
    A restore does not undo speaker mutations, so also check that the speaker
    holds every rule the restored database still has active.
-9. Repeat every account deletion, password reset and token revocation made
-   after the backup.
+9. Repeat the account changes from `rollback-access.csv` before anyone else
+   can reach the API: before you resume inputs and before you start the
+   Compose ingress again. Deleting an account or resetting a password needs a
+   signed-in Admin session, so open a temporary ingress that listens only on
+   the controller host's loopback address:
+
+   ```bash
+   docker compose run -d --rm --no-deps --name prefixd-rollback-ingress \
+     -p 127.0.0.1:80:80 nginx
+   ```
+
+   From the controller host, or through an SSH tunnel to that address, sign in
+   at `http://localhost` as a local Admin. In **Administration → Users**,
+   delete each account listed as `delete account`, and set a new password for
+   each one listed as `reset password` and give it to the account's owner.
+   Both end the account's restored sessions. Accounts created after the backup
+   are gone; create again any that are still needed. Then close the temporary
+   ingress, start the Compose ingress again and resume inputs:
+
+   ```bash
+   docker stop prefixd-rollback-ingress
+   docker compose up -d --no-deps nginx
+   ```
+
+   If the file lists no account changes, skip the temporary ingress.
 
 ### v0.27.0 → 0.28.0
 
