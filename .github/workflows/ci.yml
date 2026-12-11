@@ -81,7 +81,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Seeded failure control (temporary)
-        if: matrix.suite.recipe == 'test-gobgp'
+        if: matrix.suite.recipe == 'test-all'
         run: exit 1
 
       - name: ${{ matrix.suite.step }}
