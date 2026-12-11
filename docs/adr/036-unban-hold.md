@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed 2026-12-11. Extends [ADR 003](003-fail-open-ttl.md),
+Accepted (design only). Proposed 2026-12-11 and accepted 2026-12-11. Extends [ADR 003](003-fail-open-ttl.md),
 [ADR 012](012-playbook-policy-engine.md) and the unban amendments of
 [ADR 034](034-source-bound-api-tokens.md#amendment-unban-by-victim). It keeps
 the immutable withdrawal intent of
