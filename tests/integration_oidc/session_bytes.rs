@@ -15,7 +15,9 @@
 //!
 //! To regenerate the fixtures, run this test with
 //! `PREFIXD_BLESS_SESSION_FIXTURES=1`. Do that only on the stack that wrote the
-//! rows operators already have, never to make an upgrade pass.
+//! rows operators already have, never to make an upgrade pass. That run writes
+//! the fixtures and then fails, so new bytes are always reviewed and committed
+//! before any run can pass with them. Any other value compares as usual.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,8 +59,9 @@ fn record(id: Id, user: SessionId, auth_hash: &[u8]) -> Record {
     Record {
         id,
         data: data(user, auth_hash),
-        // 3000-01-01T00:00:00Z.
-        expiry_date: OffsetDateTime::from_unix_timestamp(32_503_680_000).unwrap(),
+        // 3000-01-01T00:00:00.123456Z: a nonzero fraction, as a real sign-in
+        // writes, at the microsecond precision `timestamptz` keeps.
+        expiry_date: OffsetDateTime::from_unix_timestamp_nanos(32_503_680_000_123_456_000).unwrap(),
     }
 }
 
@@ -87,7 +90,7 @@ impl Row {
     /// The committed fixture, after writing `self` to it when blessing.
     fn fixture(&self, name: &str) -> Row {
         let path = Self::path(name);
-        if std::env::var_os(BLESS).is_some() {
+        if blessing() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, self.encode()).unwrap();
         }
@@ -104,6 +107,11 @@ impl Row {
             expiry: field("expiry_date: "),
         }
     }
+}
+
+/// Only exactly `1` regenerates the fixtures.
+fn blessing() -> bool {
+    std::env::var(BLESS).is_ok_and(|value| value == "1")
 }
 
 async fn stored(w: &World, id: Id) -> Option<Row> {
@@ -227,6 +235,10 @@ issuer_test!(stored_session_bytes_load_on_the_current_stack, |env| {
         assert_eq!(row.encode(), fixture.encode(), "{name}");
         fixtures.push(fixture);
     }
+    assert!(
+        !blessing(),
+        "{BLESS}=1 regenerated tests/fixtures/sessions/; review and commit them, then run without it"
+    );
     let [local, dir] = <[Row; 2]>::try_from(fixtures).unwrap();
 
     // The accounts the fixtures name. The grant takes the configuration hash of
@@ -237,12 +249,15 @@ issuer_test!(stored_session_bytes_load_on_the_current_stack, |env| {
              ('{OTHER_OPERATOR}', 'other', '$argon2id$other', 'admin');
          INSERT INTO oidc_identities (identity_id, issuer, subject) VALUES
              ('{ACCOUNT}', 'https://issuer.example.org', 'golden'),
-             ('{OTHER_ACCOUNT}', 'https://issuer.example.org', 'other');
-         INSERT INTO oidc_grants (grant_id, identity_id, role, config_hash, expires_at)
-             SELECT '{GRANT}', '{ACCOUNT}', 'admin', config_hash, NOW() + INTERVAL '1 hour'
-             FROM oidc_grants WHERE grant_id = '{grant}'"
+             ('{OTHER_ACCOUNT}', 'https://issuer.example.org', 'other')"
     ))
     .await;
+    let insert_grant = format!(
+        "INSERT INTO oidc_grants (grant_id, identity_id, role, config_hash, expires_at)
+             SELECT '{GRANT}', '{ACCOUNT}', 'admin', config_hash, NOW() + INTERVAL '1 hour'
+             FROM oidc_grants WHERE grant_id = '{grant}'"
+    );
+    assert_eq!(w.execute(&insert_grant).await, 1);
 
     // The local fixture loads its operator and role.
     install(&w, LOCAL, &local.data, &local.expiry).await;
@@ -283,16 +298,20 @@ issuer_test!(stored_session_bytes_load_on_the_current_stack, |env| {
     );
     assert_eq!(b.get(&app, "/v1/operators").await.status, StatusCode::OK);
     // The grant's deadline ends it, while the session row lasts for days.
-    let deadline = |interval: &str| {
-        format!(
-            "UPDATE oidc_grants SET created_at = NOW() - INTERVAL '2 hours', \
-             expires_at = NOW() + INTERVAL '{interval}' WHERE grant_id = '{GRANT}'"
-        )
-    };
-    w.execute(&deadline("-1 second")).await;
+    let expire = format!(
+        "UPDATE oidc_grants SET created_at = NOW() - INTERVAL '2 hours', \
+         expires_at = NOW() - INTERVAL '1 second' WHERE grant_id = '{GRANT}'"
+    );
+    assert_eq!(w.execute(&expire).await, 1);
     assert!(b.me(&app).await.is_none(), "outlived its grant");
     assert!(stored(&w, DIRECTORY).await.is_some(), "precondition");
-    w.execute(&deadline("1 hour")).await;
+    // The controller's cleanup may already have deleted the expired grant, so
+    // replace it rather than update it.
+    w.execute(&format!(
+        "DELETE FROM oidc_grants WHERE grant_id = '{GRANT}'"
+    ))
+    .await;
+    assert_eq!(w.execute(&insert_grant).await, 1);
     assert!(b.me(&app).await.is_some(), "the grant is valid again");
 
     // A corrupt blob fails closed before routing, and the cookie stays.
@@ -331,6 +350,8 @@ issuer_test!(stored_session_bytes_load_on_the_current_stack, |env| {
     install(&w, DIRECTORY, &tampered, &dir.expiry).await;
     let reply = browser(DIRECTORY).get(&app, "/v1/auth/me").await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED, "{reply:?}");
+    // No user is not a hash mismatch, so the session is refused but kept.
+    assert!(stored(&w, DIRECTORY).await.is_some());
 
     assert_eq!(PANICS.load(SeqCst), 0, "something panicked");
 });
