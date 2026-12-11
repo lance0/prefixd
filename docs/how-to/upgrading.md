@@ -2123,10 +2123,22 @@ bundled FastNetMon script.
    ```
 
    It must print `configuration OK:`, as in step 1. If it reports
-   `Permission denied`, make the file readable again, for example with
-   `chmod 644 configs/prefixd.yaml` (`configs/prefixd-gobgp.yaml` for GoBGP),
-   and run the check again. Do not stop a controller until it passes. On bare
-   metal, run the step 1 check again after installing the new configuration.
+   `Permission denied`, the controller cannot read `configs/prefixd.yaml`
+   (`configs/prefixd-gobgp.yaml` for GoBGP), the one configuration file
+   Compose mounts from the checkout. That file can hold inline secrets: a
+   password in `storage.connection_string`, and the webhook URLs, headers and
+   secrets of an inline `alerting` section. Give the controller's group read
+   access and keep it from other users:
+
+   ```bash
+   sudo chgrp 999 configs/prefixd.yaml && chmod 640 configs/prefixd.yaml
+   ```
+
+   Use `chmod 644` instead only when the file holds no inline secret, as the
+   shipped one does not. Treat any file you mount yourself, such as a TLS
+   private key, the same way. Run the check again, and do not stop a
+   controller until it passes. On bare metal, run the step 1 check again after
+   installing the new configuration.
 2. Pause detectors and other inputs. They stay paused until the checks in
    [step 3](#3-check-after-the-upgrade) pass.
 3. Stop **every controller that shares the database**, including standbys on
@@ -2215,36 +2227,56 @@ the `-H @-` option and the `printf` before it:
 ```bash
 printf 'Authorization: Bearer %s\n' "$(cat .prefixd/cli.token)" |
   curl -fsS -H @- http://localhost/v1/health/detail |
-  jq '{status, mode, pop, backend: .speaker.backend, lease: .speaker.lease}'
+  jq -r '
+    def summaries: .speaker | {flowspec: .flowspec_exports, blackhole: .blackhole_exports}
+      | to_entries[] | select(.value);
+    [ (select(.status != "healthy" and .status != "degraded") | "status is \(.status)"),
+      (select(.database != "connected") | "database: \(.database)"),
+      (select(.gobgp.status == "error") | "peer observation failed"),
+      (.speaker.daemon | (select(.status == "error") | "speaker daemon did not answer"),
+        (select(.ready == false) | "speaker daemon not ready")),
+      (.speaker.lease // empty
+        | select(.has_leased_intent != false and (.renewal_overdue
+          or .state == "renewal_failing" or .state == "expired"
+          or (.has_leased_intent == true and .state != "live")))
+        | "lease \(.state), renewal_overdue \(.renewal_overdue)"),
+      (summaries | .key as $k | .value
+        | (select(.historical) | "\($k) export evidence is historical"),
+          (select(.errors > 0) | "\($k) export errors: \(.errors)"),
+          (select(.no_local_route > 0) | "\($k) no_local_route: \(.no_local_route)"),
+          (.unexported[] | select(.reason != "no_established_peer")
+            | "\($k) \(.prefix) unexported: \(.reason)"))
+    ] as $problems
+    | [summaries | .value.unexported[] | select(.reason == "no_established_peer") | .prefix] as $nopeer
+    | ($problems + if .status == "degraded" and ($nopeer | length) == 0
+        then ["degraded with no cause this check knows"] else [] end) as $problems
+    | "mode \(.mode), pop \(.pop), backend \(.speaker.backend)",
+      "bgp_sessions: \(.bgp_sessions | tojson)",
+      if ($nopeer | length) > 0 then "no Established peer for: \($nopeer | join(", "))" else empty end,
+      if ($problems | length) == 0 then "PASS: \(.status)" else "FAIL: \($problems | join("; "))" end
+  '
 ```
 
-`status` must be `healthy`, not `standby` or `degraded`, and `mode`, `pop` and
-`backend` must match your configuration. `lease` is present only with leased
-FlowSpec or leased blackholes, as in the shipped rustbgpd configuration; GoBGP
-and unleased deployments have none. When it is present and
-`has_leased_intent` is true, `state` must be `live` and `renewal_overdue`
-false. **Administration → Status** in the dashboard shows the status, version
-and POP, but not the mode, backend or lease.
+It must end with `PASS:`, and `mode`, `pop` and `backend` must match your
+configuration. `status` must be `healthy`, or `degraded` only when
+`no_established_peer` is its sole cause. The check fails on `standby`, a
+database error, a failed peer observation, a speaker daemon that did not
+answer or is not ready, a failing lease, and export evidence that is
+historical, has `errors` or `no_local_route`, or is unexported for any other
+reason; see [health detail](../reference/api.md#health-detail-authenticated).
+It also fails a `degraded` status that shows no cause it knows. The lease is
+present only with leased FlowSpec or leased blackholes, as in the shipped
+rustbgpd configuration; GoBGP and unleased deployments have none. When it is
+present and `has_leased_intent` is true, its `state` must be `live` and
+`renewal_overdue` false. **Administration → Status** in the dashboard shows
+the status, version and POP, but not the mode, backend or lease.
 
-If `status` is `degraded`, read the peer sessions and the export evidence
-before you fail the check:
-
-```bash
-printf 'Authorization: Bearer %s\n' "$(cat .prefixd/cli.token)" |
-  curl -fsS -H @- http://localhost/v1/health/detail |
-  jq '{bgp_sessions, flowspec: .speaker.flowspec_exports, blackhole: .speaker.blackhole_exports}'
-```
-
-`no_established_peer` as the `reason` of an `unexported` entry means the
-speaker holds the rule, but no router peer session is Established, so no
-router receives it. That is expected where no router peers yet, such as a lab
-that keeps the shipped documentation peer `192.0.2.1`, and 0.28.0 reported it
-the same way. Anywhere else, a router session is down: every router peer you
-expect must show `established` in `bgp_sessions`, and on the router, before you
-resume inputs. Any
-other `reason`, `historical` true, `errors` or `no_local_route` above 0, or a
-lease that fails the check above is a failure; see
-[health detail](../reference/api.md#health-detail-authenticated).
+`no_established_peer` means the speaker holds the rule, but no router peer
+session is Established, so no router receives it. That is expected where no
+router peers yet, such as a lab that keeps the shipped documentation peer
+`192.0.2.1`, and 0.28.0 reported it the same way. Anywhere else, a router
+session is down: every router peer you expect must show `established` in
+`bgp_sessions`, and on the router, before you resume inputs.
 
 Then check that:
 

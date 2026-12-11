@@ -356,6 +356,12 @@ services:
     ports: !reset []
 ```
 
+The `!override` and `!reset` tags need Docker Compose 2.24.4 or later; check
+with `docker compose version`. On older Compose, upgrade it, or instead change
+the ports in a copy of `docker-compose.yml`, list that copy in place of
+`docker-compose.yml` in `COMPOSE_FILE` in `.env`, and make the copy again
+after each checkout update.
+
 Prometheus and Grafana take the same form, with their container ports 9090
 and 3000; keep the `127.0.0.1:` prefix so they stay on loopback, for example
 `"127.0.0.1:9092:9090"`. A router peers with the speaker on port 179, so
