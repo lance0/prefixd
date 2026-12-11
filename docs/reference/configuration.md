@@ -2172,6 +2172,14 @@ instead of the IPv6 redirect, for 478 octets. A scrubber return leg's export
 community appears only on a global rule, which has no RD or route targets.
 The error names `bgp.vpn_scopes.NAME.route_targets`, its count and the cap.
 
+A scope that 0.28.0 accepted with more than 32 targets must be drained before
+its list is shortened. Rules recorded with the long list keep it, and startup
+refuses a live rule whose recorded route targets differ from its configured
+scope. `prefixd --check` does not read the database, so it cannot see those
+rules, and 0.29.0 refuses only after migration 027 has run. The upgrade guide's
+[pre-upgrade query](../how-to/upgrading.md#1-check-before-you-upgrade) lists
+every such rule while 0.28.0 still serves.
+
 The [VPN procedure](../how-to/vpn-flowspec.md) documents source-only opt-in,
 family-specific source prefix floors, short TTL and independent quota fields,
 plus the [TRANSIT BGP example](../../configs/vpn-scopes.yaml.example).

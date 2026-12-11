@@ -1983,11 +1983,12 @@ later) on the host where you run them.
 
 #### 1. Check before you upgrade
 
-Run these checks while 0.28.0 is still serving. Each one tells you whether
-something will break, so fix any failure before you stop a controller. The
-shipped Compose stack serves prefixd over plain HTTP behind nginx, reaches
-rustbgpd over a Unix socket and uses container images, so it can skip the two
-TLS checks and the source-build check. Every other check applies to it,
+Run these checks while 0.28.0 is still serving, and fix every finding before
+you stop a controller. Each command catches only what it tests: the API client
+review, and TLS clients built on another library, need your own review or
+testing. The shipped Compose stack serves prefixd over plain HTTP behind nginx,
+reaches rustbgpd over a Unix socket and uses container images, so it can skip
+the two TLS checks and the source-build check. Every other check applies to it,
 including the API client changes, which apply over plain HTTP too.
 
 **Configuration.** Pull the new images and check your configuration with the
@@ -2012,12 +2013,50 @@ The check also refuses community lists longer than the new maximums, which
 well inside one 4,096-octet BGP UPDATE and leave room for communities that
 export policy adds. The error names the key, its count and the maximum, for
 example `blackhole.communities has 65 entries; the maximum is 64, which leaves
-room in one BGP UPDATE for export policy`. Shorten the list before you upgrade.
-Active blackholes keep the communities they were created with until they
-expire. A VPN scope's route targets change only with that scope's rules
-drained, so drain them on 0.28.0 before you shorten the list. See
-[blackhole](../reference/configuration.md#blackhole)
-and [VPN FlowSpec scopes](../reference/configuration.md#vpn-flowspec-scopes).
+room in one BGP UPDATE for export policy`. Shorten a blackhole list before you
+upgrade; active blackholes keep the communities they were created with until
+they expire. Before you shorten a VPN scope's list, run the query below. See
+[blackhole](../reference/configuration.md#blackhole).
+
+**VPN scopes over 32 route targets.** Shortening a scope's `route_targets`
+makes `--check` pass, but it cannot see rules already recorded with the long
+list. 0.29.0 refuses to start while a live rule's recorded route targets differ
+from its configured scope, and it applies migration 027 before that check, so
+the refusal leaves a database that 0.28.0 cannot open. Recovery would then
+need the backup and a [rollback](#6-rollback-and-downgrade). With 0.28.0 still
+serving, list every live VPN rule recorded with more than 32 route targets. The
+query only reads:
+
+```bash
+docker compose exec -T postgres psql -X -At -v ON_ERROR_STOP=1 -U prefixd -d prefixd -c "
+SELECT 'mitigation', mitigation_id, pop, match_json::jsonb #>> '{scope,name}',
+       jsonb_array_length(match_json::jsonb #> '{scope,route_targets}')
+  FROM mitigations
+ WHERE status IN ('active', 'escalated')
+   AND jsonb_array_length(match_json::jsonb #> '{scope,route_targets}') > 32
+UNION ALL
+SELECT 'withdrawal', mitigation_id, pop, rule_json::jsonb #>> '{nlri,scope,rd}',
+       jsonb_array_length(rule_json::jsonb -> 'route_targets')
+  FROM withdrawal_requests
+ WHERE completed_at IS NULL
+   AND jsonb_array_length(rule_json::jsonb -> 'route_targets') > 32
+UNION ALL
+SELECT 'diversion', id, pop, snapshot_json::jsonb #>> '{rule,nlri,scope,rd}',
+       jsonb_array_length(snapshot_json::jsonb #> '{rule,route_targets}')
+  FROM scrubber_diversions
+ WHERE status IN ('pending', 'active', 'withdrawing')
+   AND jsonb_array_length(snapshot_json::jsonb #> '{rule,route_targets}') > 32"
+```
+
+It must print nothing. On bare metal, run the same `SELECT` with `psql -X -At`
+against the controller's database. Each row names the kind, the mitigation or
+diversion ID, the POP, the scope name or RD, and the recorded count. For any
+row, withdraw those rules on 0.28.0, or let them expire, and wait for each
+pending withdrawal to complete. Run the query again until it prints nothing, and only
+then shorten the list and continue. These are the same rules that 0.29.0 reads
+at startup: active and escalated mitigations, pending withdrawals and
+outstanding scrubber diversions. See
+[VPN FlowSpec scopes](../reference/configuration.md#vpn-flowspec-scopes).
 
 **Native HTTPS listener, only with `http.tls`.** The upgraded listener accepts
 only TLS 1.3, with the key exchange groups X25519MLKEM768, SecP256r1MLKEM768,
