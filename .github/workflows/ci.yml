@@ -326,8 +326,14 @@ jobs:
           name: prefixd-linux-amd64
           path: target/release
 
-      - name: Install Chrome for the existing browser smoke
-        run: bunx playwright install --with-deps chrome
+      # The runner image ships Google Chrome, and the smoke launches it through
+      # Playwright's `chrome` channel, which uses this fixed path. Installing it
+      # here would run apt, and the image's apt sources are not reliable.
+      - name: Require the runner image's Google Chrome
+        run: |
+          chrome=/opt/google/chrome/chrome
+          test -x "$chrome" || { echo "::error::Google Chrome is not installed at $chrome on this runner image"; exit 1; }
+          "$chrome" --version
 
       - name: Authenticated browser withdrawal against an owned stack
         working-directory: .
