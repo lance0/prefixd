@@ -6508,7 +6508,7 @@ async fn test_creation_audit_is_atomic_with_admission() {
         let context = TestContext::new().await;
         let (state, speaker) =
             quota_state(&context, "audit-a", common::test_settings().quotas).await;
-        sqlx::raw_sql(&format!("CREATE FUNCTION fail_insert() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END; $$ LANGUAGE plpgsql; CREATE TRIGGER fail_insert BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION fail_insert();"))
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE FUNCTION fail_insert() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END; $$ LANGUAGE plpgsql; CREATE TRIGGER fail_insert BEFORE INSERT ON {table} FOR EACH ROW EXECUTE FUNCTION fail_insert();")))
             .execute(&context.pool).await.unwrap();
         let app = prefixd::api::create_test_router(state);
         for kind in ["manual", "detector"] {
@@ -7048,7 +7048,7 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
         .await
         .unwrap();
     let error = reconciler.reconcile().await.unwrap_err();
-    assert!(format!("{error:#}").contains("supported finite range"));
+    assert!(format!("{error:#}").contains("TIMESTAMP out of range"));
     // Ownership validation fails closed for this POP; no write may bypass the corrupt inventory.
     assert_eq!(
         ctx.repo
@@ -7134,7 +7134,7 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
     .await
     .unwrap();
     let error = reconciler.reconcile().await.unwrap_err();
-    assert!(format!("{error:#}").contains("supported finite range"));
+    assert!(format!("{error:#}").contains("TIMESTAMP out of range"));
     assert_eq!(speaker.list_active().await.unwrap().len(), 1);
     assert_eq!(speaker.announcements.lock().unwrap().len(), 1);
     assert_eq!(speaker.withdrawals.lock().unwrap().len(), 2);
@@ -7180,7 +7180,7 @@ async fn checked_timestamp_cli_rows_fail_with_database_errors_after_valid_contro
                 );
                 // Names come only from the fixed fixture cases above, never request input.
                 let update = format!("UPDATE {table} SET {field} = $1::text::timestamptz");
-                sqlx::query(&update)
+                sqlx::query(sqlx::AssertSqlSafe(update))
                     .bind(bad)
                     .execute(&ctx.pool)
                     .await
@@ -7197,10 +7197,13 @@ async fn checked_timestamp_cli_rows_fail_with_database_errors_after_valid_contro
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success());
                 assert!(stderr.contains("database error"), "{stderr}");
-                assert!(stderr.contains("supported finite range"), "{stderr}");
+                assert!(stderr.contains("TIMESTAMP out of range"), "{stderr}");
                 assert!(!stderr.contains("panicked"), "{stderr}");
                 let restore = format!("UPDATE {table} SET {field} = NOW()");
-                sqlx::query(&restore).execute(&ctx.pool).await.unwrap();
+                sqlx::query(sqlx::AssertSqlSafe(restore))
+                    .execute(&ctx.pool)
+                    .await
+                    .unwrap();
             }
         }
     }
@@ -9719,10 +9722,10 @@ async fn atomic_unban_empty_http_replay_preserves_a_later_matching_mitigation_po
 async fn atomic_unban_storage_failure_rolls_back_every_target_postgres() {
     let ctx = TestContext::new().await;
     let targets = atomic_unban_targets(&ctx).await;
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION reject_unban_target() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.mitigation_id = '{}'::uuid THEN RAISE EXCEPTION 'seeded intent failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER reject_unban_target BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_unban_target();",
         targets[1].request.mitigation_id
-    )).execute(&ctx.pool).await.unwrap();
+    ))).execute(&ctx.pool).await.unwrap();
     let event = atomic_unban_event("atomic-failure");
     assert!(
         ctx.repo
@@ -9771,10 +9774,10 @@ async fn atomic_unban_cancel_before_commit_rolls_back_postgres() {
         .execute(&mut *blocker)
         .await
         .unwrap();
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION block_unban_target() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.mitigation_id = '{}'::uuid THEN PERFORM pg_advisory_xact_lock(1886545528, 337301); END IF; RETURN NEW; END $$; CREATE TRIGGER block_unban_target BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION block_unban_target();",
         targets[1].request.mitigation_id
-    )).execute(&ctx.pool).await.unwrap();
+    ))).execute(&ctx.pool).await.unwrap();
     let write = {
         let repo = ctx.repo.clone();
         tokio::spawn(async move {

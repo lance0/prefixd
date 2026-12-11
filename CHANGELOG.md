@@ -123,6 +123,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `openssl s_client -verify_return_error -CAfile <ca_cert_path> -no-CApath -connect host:port </dev/null`.
   See [the rustbgpd client trusts only `ca_cert_path`](docs/how-to/upgrading.md#the-rustbgpd-client-trusts-only-ca_cert_path).
 
+- **Source builds need Rust 1.94.0 or later,** up from 1.89, because prefixd now
+  uses sqlx 0.9.1. Container images need no Rust change. sqlx 0.9.1 also
+  changes how it reads the libpq environment and `.pgpass`, whatever the
+  connection URL:
+  - `.pgpass` passwords are unescaped as in libpq (`\:` and `\\`).
+  - An IP address in `PGHOSTADDR` is now dialed in place of the URL host,
+    while TLS still verifies the host name.
+  - A `PGHOSTADDR` that is not an IP address is silently ignored.
+
+  Before upgrading, check the controller's environment for `PGHOSTADDR`,
+  `PGHOST` and `PGPASSFILE`, and any `.pgpass` for backslashes. See
+  [sqlx 0.9 and Rust 1.94](docs/how-to/upgrading.md#sqlx-09-and-rust-194).
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -192,6 +205,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RUST_LOG` value shows them. Those two warnings are gone entirely, including
   the name of an unrecognized parameter. SQLx's other `.pgpass` messages still
   log. See [observability](docs/reference/configuration.md#observability).
+- **libsqlite3-sys** — Updated 0.30.1 → 0.40.0 in both lockfiles, which sqlx
+  0.9.1 allows, and removed the RUSTSEC-2026-0459 exception from both
+  full-lock audits. SQLx's SQLite driver is still never compiled. sqlx 0.9.1
+  no longer locks rsa through its MySQL driver, so the rsa exception now
+  covers only openidconnect.
 
 ### Added
 
@@ -276,13 +294,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   timeouts are otherwise unchanged. prefixd sets the listener's TLS policy
   itself, so axum-server's TLS defaults do not apply and operators have nothing
   to do.
-- **The dashboard session stack uses tower-sessions 0.15 and axum-login 0.19.**
-  The PostgreSQL session store moves to tower-sessions-sqlx-store 0.15.1, still
-  on sqlx 0.8 and Rust 1.89. Stored sessions keep their encoding, so existing
-  dashboard sessions stay signed in. Every sign-in still rotates the session
-  ID, and directory sessions still end at their grant deadline. This is the
-  first step of [ADR 037](docs/adr/037-sqlx-09-session-store-upgrade.md);
-  operators have nothing to do.
+- **The database and session stack moves to sqlx 0.9.1,** tower-sessions 0.15,
+  axum-login 0.19 and tower-sessions-sqlx-store 0.16.0, with time 0.3.55,
+  which that store requires. This follows
+  [ADR 037](docs/adr/037-sqlx-09-session-store-upgrade.md) and supersedes
+  Dependabot PR 507.
+  - The schema and the stored session encoding do not change, so existing
+    dashboard sessions stay signed in.
+  - Every sign-in still rotates the session ID, and directory sessions still
+    end at their grant deadline.
+  - sqlx now rejects an `infinity` or out-of-range timestamp itself, so
+    prefixd's own timestamp check is removed. Such a row still fails the
+    request or command with a database error and never stops the process.
+    Every controller and `prefixdctl` query reads timestamps in binary
+    format, where the message now reads `Postgres TIMESTAMP out of range`
+    instead of `outside the supported finite range`. A text-format read
+    reports a timestamp parse error.
+  - IPv6 literal hosts in connection URLs, such as
+    `postgres://prefixd:password@[2001:db8::10]/prefixd`, are handled
+    throughout, including the name the TLS handshake verifies.
+  - The migration runner binds its lock timeout as a parameter instead of
+    formatting it into SQL. It keeps the same transaction-local scope.
+
+  Source builds need Rust 1.94; see the upgrade notes.
 
 ### Fixed
 

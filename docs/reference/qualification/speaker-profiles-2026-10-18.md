@@ -12,7 +12,7 @@ The build used the pinned
 `rust:1.99.1-trixie@sha256:e259494b14672950a909b4c54527e19d29cae6ebf980672114c8bb85e5594e4a`
 builder. Cargo used three jobs; the actual builder, Cargo, Rust and C compiler
 processes were observed on CPUs 32–63. This historical checkpoint recorded a
-declared Rust 1.88 minimum. The current declared and CI-checked minimum is 1.89.0.
+declared Rust 1.88 minimum. The current declared and CI-checked minimum is 1.94.0.
 All owned build and runtime resources were cleaned afterward;
 the local image and raw successful/failed receipts were retained.
 

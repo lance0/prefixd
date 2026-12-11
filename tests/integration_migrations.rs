@@ -514,6 +514,51 @@ async fn blocked_migration_rolls_back_and_releases_the_bootstrap_lock() {
     assert_eq!(pending_state(&setup).await, (true, true));
 }
 
+/// The runner's bound covers its own transaction and nothing after it on the
+/// same connection, as `SET LOCAL` would.
+#[tokio::test]
+async fn migration_lock_timeout_ends_with_its_transaction() {
+    use prefixd::db::migrate::{LOCK_TIMEOUT, set_local_lock_timeout};
+    use sqlx::Connection;
+
+    async fn show(connection: &mut sqlx::PgConnection) -> String {
+        sqlx::query_scalar("SHOW lock_timeout")
+            .fetch_one(connection)
+            .await
+            .expect("read lock_timeout")
+    }
+
+    let fixture = start_postgres().await;
+    let mut connection = sqlx::PgConnection::connect(&fixture.url)
+        .await
+        .expect("connect to the test database");
+    let default = show(&mut connection).await;
+
+    let mut transaction = connection.begin().await.expect("open a transaction");
+    set_local_lock_timeout(&mut transaction)
+        .await
+        .expect("set the migration bound");
+    let bound: i64 =
+        sqlx::query_scalar("SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout'")
+            .fetch_one(&mut *transaction)
+            .await
+            .expect("read the bound in milliseconds");
+    assert_eq!(
+        u128::try_from(bound).ok(),
+        Some(LOCK_TIMEOUT.as_millis()),
+        "the transaction runs under the runner's bound"
+    );
+    let inside = show(&mut transaction).await;
+    assert_ne!(inside, default, "the bound differs from the server default");
+    transaction.commit().await.expect("commit");
+
+    assert_eq!(
+        show(&mut connection).await,
+        default,
+        "the bound outlived its transaction"
+    );
+}
+
 #[tokio::test]
 async fn transient_blocker_released_mid_retry_lets_the_start_succeed() {
     use prefixd::db::migrate::LOCK_TIMEOUT;
@@ -606,7 +651,7 @@ async fn scope_index_covers_only_live_statuses_after_fresh_and_020_starts() {
     // 0.27.0 replays 001-020 on every start. Migration 001's IF NOT EXISTS
     // keeps the narrowed index, so starting it again is unaffected.
     for (version, _, sql) in MIGRATIONS.iter().filter(|(version, _, _)| *version <= 20) {
-        sqlx::raw_sql(sql)
+        sqlx::raw_sql(*sql)
             .execute(&setup)
             .await
             .unwrap_or_else(|error| panic!("replay migration {version}: {error}"));
@@ -653,7 +698,7 @@ async fn initialize_at_021(pool: &PgPool) {
     let history = &MIGRATIONS[..21];
     assert_eq!(history.last().unwrap().0, 21);
     for (_, _, sql) in history {
-        sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        sqlx::raw_sql(*sql).execute(pool).await.unwrap();
     }
     for (version, name, _) in history {
         sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, $2)")
@@ -816,7 +861,10 @@ async fn api_token_migration_refuses_invalid_usernames_without_rewriting_them() 
     let [query] = &guide_queries("### Operator usernames")[..] else {
         panic!("one username query");
     };
-    let mut flagged: Vec<String> = sqlx::query_scalar(query).fetch_all(&setup).await.unwrap();
+    let mut flagged: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
+        .fetch_all(&setup)
+        .await
+        .unwrap();
     flagged.sort();
     assert_eq!(flagged, ["ops admin", "ops@example"]);
 
@@ -865,7 +913,10 @@ async fn api_token_migration_refuses_reserved_usernames_and_unknown_roles() {
     let [query] = &guide_queries("### Operator usernames")[..] else {
         panic!("one username query");
     };
-    let mut flagged: Vec<String> = sqlx::query_scalar(query).fetch_all(&setup).await.unwrap();
+    let mut flagged: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(query.as_str()))
+        .fetch_all(&setup)
+        .await
+        .unwrap();
     flagged.sort();
     assert_eq!(flagged, ["Anonymous", "mtls-client", "prefixdctl"]);
 
@@ -890,7 +941,10 @@ async fn api_token_migration_refuses_reserved_usernames_and_unknown_roles() {
     let [query] = &guide_queries("### Operator roles")[..] else {
         panic!("one role query");
     };
-    let flagged: Vec<(String, String)> = sqlx::query_as(query).fetch_all(&setup).await.unwrap();
+    let flagged: Vec<(String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(query.as_str()))
+        .fetch_all(&setup)
+        .await
+        .unwrap();
     assert_eq!(flagged, [("root-user".to_string(), "root".to_string())]);
 
     sqlx::raw_sql("UPDATE operators SET role = 'operator' WHERE username = 'root-user';")
@@ -1067,9 +1121,9 @@ async fn force_parallel(connection: &mut sqlx::PgConnection) {
     } else {
         "force_parallel_mode"
     };
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "SET {setting} = on; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0;"
-    ))
+    )))
     .execute(&mut *connection)
     .await
     .unwrap();
@@ -1171,27 +1225,29 @@ async fn the_guides_concurrent_index_build_matches_migration_023() {
     .execute(&setup)
     .await
     .expect("seed duplicate victim history");
-    let (_, count): (String, i64) = sqlx::query_as(size)
+    let (_, count): (String, i64) = sqlx::query_as(sqlx::AssertSqlSafe(size.as_str()))
         .fetch_one(&setup)
         .await
         .expect("the guide's size query");
     assert_eq!(count, 2);
-    sqlx::raw_sql(function)
+    sqlx::raw_sql(sqlx::AssertSqlSafe(function.as_str()))
         .execute(&setup)
         .await
         .expect("the guide's function");
 
     // A failed concurrent build leaves a real invalid index with the same name.
-    let error = sqlx::raw_sql(&index.replace("CREATE INDEX", "CREATE UNIQUE INDEX"))
-        .execute(&setup)
-        .await
-        .expect_err("duplicate history refuses the unique concurrent index");
+    let error = sqlx::raw_sql(sqlx::AssertSqlSafe(
+        index.replace("CREATE INDEX", "CREATE UNIQUE INDEX"),
+    ))
+    .execute(&setup)
+    .await
+    .expect_err("duplicate history refuses the unique concurrent index");
     assert_eq!(
         error.as_database_error().unwrap().code().as_deref(),
         Some("23505"),
         "{error}"
     );
-    let invalid: Vec<(bool, String)> = sqlx::query_as(validation)
+    let invalid: Vec<(bool, String)> = sqlx::query_as(sqlx::AssertSqlSafe(validation.as_str()))
         .fetch_all(&setup)
         .await
         .expect("the guide's validation of the failed build");
@@ -1201,11 +1257,11 @@ async fn the_guides_concurrent_index_build_matches_migration_023() {
         .execute(&setup)
         .await
         .expect("drop the invalid index before rebuilding");
-    sqlx::raw_sql(index)
+    sqlx::raw_sql(sqlx::AssertSqlSafe(index.as_str()))
         .execute(&setup)
         .await
         .expect("the guide's index");
-    let valid: Vec<(bool, String)> = sqlx::query_as(validation)
+    let valid: Vec<(bool, String)> = sqlx::query_as(sqlx::AssertSqlSafe(validation.as_str()))
         .fetch_all(&setup)
         .await
         .expect("the guide's validation of the rebuilt index");

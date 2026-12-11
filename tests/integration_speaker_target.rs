@@ -977,7 +977,12 @@ async fn documented_drained_transfer_preserves_completed_history_and_allows_rest
             &binding.target_id().to_string(),
         );
     // An active row and then a pending queue entry independently block the transfer.
-    assert!(sqlx::raw_sql(&sql).execute(&ctx.pool).await.is_err());
+    assert!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&ctx.pool)
+            .await
+            .is_err()
+    );
     let request = request_withdrawal(
         ctx.repo.as_ref(),
         &row,
@@ -995,7 +1000,12 @@ async fn documented_drained_transfer_preserves_completed_history_and_allows_rest
         .execute(&ctx.pool)
         .await
         .unwrap();
-    assert!(sqlx::raw_sql(&sql).execute(&ctx.pool).await.is_err());
+    assert!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&ctx.pool)
+            .await
+            .is_err()
+    );
     sqlx::query("UPDATE mitigations SET status = 'active' WHERE mitigation_id = $1")
         .bind(row.mitigation_id)
         .execute(&ctx.pool)
@@ -1013,7 +1023,12 @@ async fn documented_drained_transfer_preserves_completed_history_and_allows_rest
     .unwrap();
     sqlx::query("INSERT INTO flowspec_announcements (announcement_id, mitigation_id, pop, peer_name, peer_address, nlri_hash, nlri_json, action_json, status) VALUES ($1, $2, 'iad1', 'router', '192.0.2.1', 'old-key', '{}', '{}', 'pending')")
         .bind(Uuid::new_v4()).bind(row.mitigation_id).execute(&ctx.pool).await.unwrap();
-    assert!(sqlx::raw_sql(&sql).execute(&ctx.pool).await.is_err());
+    assert!(
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&ctx.pool)
+            .await
+            .is_err()
+    );
     sqlx::query("UPDATE flowspec_announcements SET status = 'withdrawn' WHERE pop = 'iad1'")
         .execute(&ctx.pool)
         .await
@@ -1025,7 +1040,10 @@ async fn documented_drained_transfer_preserves_completed_history_and_allows_rest
             .fetch_one(&ctx.pool)
             .await
             .unwrap();
-    sqlx::raw_sql(&sql).execute(&ctx.pool).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
     let replacement =
         SpeakerTarget::from_config(&settings("iad1", "new-speaker.example:50051").bgp).unwrap();
     let restarted = ctx

@@ -17,11 +17,8 @@
 # RUSTSEC-2023-0071: rsa can leak a private key through operation timing. The fix
 # needs 0.10, but openidconnect 4.1.0 requires 0.9. prefixd has no RSA private
 # key in this path: it only checks issuer signatures with public keys. The bans
-# rule below rejects any other user of rsa.
-# The separate full-lock cargo-audit gate also keeps explicit exceptions for rsa
-# (openidconnect's signature checks and SQLx's optional MySQL driver) and
-# libsqlite3-sys (SQLx's optional SQLite driver, capped below the patched 0.39.0
-# by sqlx). The drivers are never compiled.
+# rule below rejects any other user of rsa. The separate full-lock cargo-audit
+# gate keeps the same rsa exception.
 ignore = ["RUSTSEC-2026-0440", "RUSTSEC-2026-0543", "RUSTSEC-2023-0071"]
 
 [licenses]

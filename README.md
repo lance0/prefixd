@@ -195,7 +195,7 @@ from the same revision.
 
 - **Run the containers:** follow [image selection](docs/how-to/deployment.md#image-publication-and-selection)
   and the [deployment guide](docs/how-to/deployment.md).
-- **Build from source:** Rust 1.89 or later and PostgreSQL 14 or later.
+- **Build from source:** Rust 1.94 or later and PostgreSQL 14 or later.
   `cargo build --release` builds `prefixd` and `prefixdctl` with both speaker
   adapters; see [bare-metal deployment](docs/how-to/deployment.md#bare-metal-deployment)
   and [contributing](CONTRIBUTING.md#setup).

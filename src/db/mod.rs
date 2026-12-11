@@ -1,7 +1,3 @@
-mod timestamp;
-#[doc(hidden)]
-pub use timestamp::CheckedTimestamp;
-
 pub mod migrate;
 pub mod mock;
 pub mod repository;
