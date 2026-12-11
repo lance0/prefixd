@@ -665,20 +665,33 @@ fn https_rustbgpd_needs_system_ca_certificates_only_without_ca_cert_path() {
     }
 }
 
-/// SQLx parses `PGPASSFILE` while it builds the connect options from a URL
-/// without a password, which startup does before any connection, and logs a
-/// malformed line whole. That line can hold a password, so no configured log
-/// level shows it. `RUST_LOG` replaces the whole filter, so with it the line
-/// appears: the control that proves this path reads the file.
+/// SQLx logs two secrets while startup builds the connect options, before any
+/// connection: a malformed `PGPASSFILE` line, read when the URL has no
+/// password, and an unrecognized URL parameter's value. Neither appears under
+/// any `log_level` or `RUST_LOG`. The controls show startup reads the file and
+/// other SQLx pgpass events still log; the observability unit tests show SQLx
+/// logs the parameter value when nothing drops it.
 #[test]
-fn a_malformed_pgpass_line_stays_out_of_the_log_at_every_configured_level() {
-    const SECRET: &str = "pgpass-canary-7f3a9c";
+fn sqlx_connect_option_secrets_stay_out_of_the_log_under_any_filter() {
+    const PGPASS_SECRET: &str = "pgpass-canary-7f3a9c";
+    const DSN_SECRET: &str = "dsn-canary-4b1e";
     let home = tempfile::tempdir().unwrap();
-    let pgpass = home.path().join("pgpass");
-    // `=` instead of `:` before the password: the user field never ends.
-    std::fs::write(&pgpass, format!("127.0.0.1:1:prefixd:prefixd={SECRET}\n")).unwrap();
-    std::fs::set_permissions(&pgpass, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-    let run = |level: &str, rust_log: Option<&str>| {
+    let write_pgpass = |name: &str, mode: u32| {
+        let path = home.path().join(name);
+        // `=` instead of `:` before the password: the user field never ends.
+        std::fs::write(
+            &path,
+            format!("127.0.0.1:1:prefixd:prefixd={PGPASS_SECRET}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(mode))
+            .unwrap();
+        path
+    };
+    let strict = write_pgpass("pgpass", 0o600);
+    // SQLx refuses a file others can read before reading a line.
+    let loose = write_pgpass("pgpass-loose", 0o644);
+    let run = |level: &str, rust_log: Option<&str>, pgpass: &Path| {
         let directory = tempfile::tempdir().unwrap();
         // The empty GoBGP endpoint is refused after the database URL is
         // parsed, so startup stops there instead of dialing PostgreSQL.
@@ -690,6 +703,10 @@ fn a_malformed_pgpass_line_stays_out_of_the_log_at_every_configured_level() {
                     "  backend: mock\n",
                     "  backend: gobgp\n  gobgp_grpc: \"\"\n",
                 ),
+                (
+                    "127.0.0.1:1/prefixd\"",
+                    &format!("127.0.0.1:1/prefixd?passwd={DSN_SECRET}\""),
+                ),
             ]),
         );
         let mut command = Command::new(env!("CARGO_BIN_EXE_prefixd"));
@@ -700,41 +717,74 @@ fn a_malformed_pgpass_line_stays_out_of_the_log_at_every_configured_level() {
             .env_remove("PREFIXD_API_TOKEN")
             .env_remove("RUST_LOG")
             .env("HOME", home.path())
-            .env("PGPASSFILE", &pgpass);
+            .env("PGPASSFILE", pgpass);
         if let Some(rust_log) = rust_log {
             command.env("RUST_LOG", rust_log);
         }
         let output = command.output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert!(!output.status.success(), "{level}: {stderr}");
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        let case = format!("log_level={level:?} RUST_LOG={rust_log:?}");
+        assert!(!output.status.success(), "{case}: {text}");
         assert!(
-            stderr.contains("bgp.gobgp_grpc is required"),
-            "{level}: {stderr}"
+            text.contains("bgp.gobgp_grpc is required"),
+            "{case}: {text}"
         );
-        (stdout, stderr)
-    };
-    for level in [
-        "trace",
-        "debug",
-        "info",
-        "warn",
-        "error",
-        "info,sqlx_postgres=trace",
-        "info,sqlx_postgres::options::pgpass=trace",
-    ] {
-        let (stdout, stderr) = run(level, None);
-        if level != "warn" && level != "error" {
-            assert!(stdout.contains("starting prefixd"), "{level}: {stdout}");
+        for secret in [PGPASS_SECRET, DSN_SECRET] {
+            assert!(!text.contains(secret), "{case}: logged {secret}\n{text}");
         }
-        assert!(
-            !stdout.contains(SECRET) && !stderr.contains(SECRET),
-            "{level}: logged the pgpass line\n{stdout}{stderr}"
+        text
+    };
+    // (log_level, RUST_LOG, whether SQLx's harmless pgpass debug event shows)
+    let cases = [
+        ("trace", None, true),
+        ("debug", None, true),
+        ("info", None, false),
+        ("warn", None, false),
+        ("error", None, false),
+        ("info,sqlx_postgres=trace", None, true),
+        ("info,sqlx_postgres::options::pgpass=trace", None, true),
+        (
+            "info,sqlx_postgres::options::pgpass[{line}]=warn",
+            None,
+            false,
+        ),
+        (
+            "info,sqlx_postgres::options::parse[{value}]=warn",
+            None,
+            false,
+        ),
+        ("info,[{line}]=trace,[{value}]=trace", None, false),
+        ("info,sqlx_postgres[connect]=trace", None, false),
+        ("info", Some("trace"), true),
+        (
+            "info",
+            Some("sqlx_postgres::options::pgpass[{line}]=trace"),
+            false,
+        ),
+        (
+            "info",
+            Some("sqlx_postgres::options::parse[{value}]=trace"),
+            false,
+        ),
+        ("info", Some("[{line}]=trace,[{value}]=trace"), false),
+    ];
+    for (level, rust_log, debug_shown) in cases {
+        let text = run(level, rust_log, &strict);
+        // Control: SQLx fell through from PGPASSFILE to `$HOME/.pgpass`, so
+        // it read the file without finding a password, and only the secret
+        // event was dropped from its pgpass target.
+        assert_eq!(
+            text.contains("`.pgpass` file not found"),
+            debug_shown,
+            "log_level={level:?} RUST_LOG={rust_log:?}: {text}"
         );
     }
-    let (stdout, _) = run("info", Some("warn"));
+    // Control: startup opens PGPASSFILE, and SQLx's other pgpass warnings log.
+    let text = run("info", None, &loose);
     assert!(
-        stdout.contains("Malformed line in pgpass file") && stdout.contains(SECRET),
-        "{stdout}"
+        text.contains("Ignoring path. Permissions are not strict enough")
+            && text.contains(&loose.display().to_string()),
+        "{text}"
     );
 }
