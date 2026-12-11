@@ -734,14 +734,14 @@ impl World {
     }
 
     pub async fn count(&self, table: &str) -> i64 {
-        sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM {table}")))
             .fetch_one(&self.ctx.pool)
             .await
             .unwrap()
     }
 
     pub async fn execute(&self, sql: &str) -> u64 {
-        sqlx::raw_sql(sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&self.ctx.pool)
             .await
             .unwrap()

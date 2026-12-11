@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use sqlx::postgres::PgTransaction;
 use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::error::{PrefixdError, Result};
@@ -344,7 +345,7 @@ async fn apply(
     connection: &mut PgConnection,
     version: i32,
     name: &'static str,
-    sql: &str,
+    sql: &'static str,
 ) -> Result<()> {
     let mut attempt = 1;
     loop {
@@ -396,15 +397,10 @@ async fn apply_once(
     connection: &mut PgConnection,
     version: i32,
     name: &str,
-    sql: &str,
+    sql: &'static str,
 ) -> std::result::Result<(), sqlx::Error> {
     let mut transaction = connection.begin().await?;
-    sqlx::query(&format!(
-        "SET LOCAL lock_timeout = '{}ms'",
-        LOCK_TIMEOUT.as_millis()
-    ))
-    .execute(&mut *transaction)
-    .await?;
+    set_local_lock_timeout(&mut transaction).await?;
     sqlx::raw_sql(sql).execute(&mut *transaction).await?;
     sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, $2)")
         .bind(version)
@@ -412,6 +408,21 @@ async fn apply_once(
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await
+}
+
+/// Bound lock waits in `transaction` by `LOCK_TIMEOUT` until it commits or
+/// rolls back, as `SET LOCAL` does (`is_local = true`). Taking the transaction
+/// keeps the bound from reaching later statements on the connection. Public
+/// only so the replay tests can check that scope.
+#[doc(hidden)]
+pub async fn set_local_lock_timeout(
+    transaction: &mut PgTransaction<'_>,
+) -> std::result::Result<(), sqlx::Error> {
+    sqlx::query("SELECT set_config('lock_timeout', $1, true)")
+        .bind(format!("{}ms", LOCK_TIMEOUT.as_millis()))
+        .execute(&mut **transaction)
+        .await?;
+    Ok(())
 }
 
 fn is_lock_timeout(error: &sqlx::Error) -> bool {

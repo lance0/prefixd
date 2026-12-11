@@ -6,7 +6,7 @@ Thanks for your interest in contributing!
 
 ### Prerequisites
 
-- Rust 1.89+ (`rustup update stable`)
+- Rust 1.94+ (`rustup update stable`)
 - Docker and Docker Compose
 - PostgreSQL 14+ (or use Docker)
 - protobuf compiler (`protoc`)
@@ -16,14 +16,14 @@ Thanks for your interest in contributing!
 - [uv](https://docs.astral.sh/uv/) for `just python`, which runs the pinned ruff
 - ShellCheck for `just shell`
 
-CI checks the locked dependency graph on Linux with Rust 1.89.0, including
+CI checks the locked dependency graph on Linux with Rust 1.94.0, including
 development dependencies, alongside the current stable tests and lints. To
 repeat the minimum-compiler checks with that toolchain installed:
 
 ```bash
-cargo +1.89.0 check --locked --bins --features bgp-rustbgpd
-cargo +1.89.0 check --locked --all-targets --all-features
-cargo +1.89.0 check --locked --no-default-features --bins
+cargo +1.94.0 check --locked --bins --features bgp-rustbgpd
+cargo +1.94.0 check --locked --all-targets --all-features
+cargo +1.94.0 check --locked --no-default-features --bins
 ```
 
 The production Docker builder pins Rust 1.99.1 and its image digest in
@@ -87,7 +87,7 @@ Use `just --list` for focused checks such as `just fmt`, `just python`, `just sh
 `just frontend`. Recipes expose ordinary commands, and CI shares them while
 retaining separate jobs and speaker versions.
 The Rust advisory recipe audits both the controller and separate fuzz lockfiles
-with CI's explicit `rsa` and `libsqlite3-sys` exceptions; warnings remain visible.
+with CI's explicit `rsa` exception; warnings remain visible.
 
 Pull requests changing only the known root documentation files, Markdown under
 `docs/`, images under `docs/images/`, `lab/README.md`, or the two vendored-lint
@@ -219,12 +219,9 @@ for unmaintained crates: `astral-tokio-tar` (RUSTSEC-2026-0440) and `chrono`
 (RUSTSEC-2026-0543). The third is for `rsa` (RUSTSEC-2023-0071), which
 `openidconnect` compiles to check ID token signatures with public keys. A bans
 rule rejects any other crate that uses that `rsa` version. The separate full-lock
-Rust advisory audit reports unmaintained crates as warnings and has two
-exceptions. The `rsa` exception covers `openidconnect` and SQLx's optional MySQL
-driver. The `libsqlite3-sys` exception (RUSTSEC-2026-0459) covers SQLx's optional
-SQLite driver. Neither driver is compiled, and cargo-deny's selected graph does
-not include `libsqlite3-sys`. Passing cargo-deny is not an exception-free full-lock
-audit.
+Rust advisory audit reports unmaintained crates as warnings and has one
+exception, the same `rsa` advisory for `openidconnect`. Passing cargo-deny is not
+an exception-free full-lock audit.
 The Rust advisory checks cover both `Cargo.lock` and `fuzz/Cargo.lock`; they
 and the frontend `bun audit` check remain required in CI.
 

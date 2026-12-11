@@ -1,6 +1,6 @@
 # Local verification. Tool installation, publication and browser fixtures are separate.
 export RUSTUP_AUTO_INSTALL := "0"
-msrv_toolchain := "1.89.0"
+msrv_toolchain := "1.94.0"
 fuzz_toolchain := "nightly-2026-07-07"
 ruff_version := "0.16.0"
 prometheus_image := "prom/prometheus:v3.15.0"
@@ -115,13 +115,12 @@ browser-smoke:
     python3 scripts/test-browser.py --self-test
     python3 scripts/test-browser.py
 
-# Audit both lockfiles with CI's explicit exceptions. openidconnect uses rsa only
-# to check signatures with public keys, and requires a version below the fix. SQLx
-# also locks rsa and libsqlite3-sys for optional drivers that are never compiled.
+# Audit both lockfiles with CI's explicit exception. openidconnect uses rsa only
+# to check signatures with public keys, and requires a version below the fix.
 # Other vulnerabilities fail; warnings stay visible.
 audit-rust:
-    cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459
-    cargo audit --file fuzz/Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0459
+    cargo audit --ignore RUSTSEC-2023-0071
+    cargo audit --file fuzz/Cargo.lock --ignore RUSTSEC-2023-0071
 
 # Check the dependency policy alongside the advisory-only audit.
 deny:

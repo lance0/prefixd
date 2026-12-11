@@ -76,7 +76,7 @@ pub async fn pause(
     event: &str,
     table: &str,
 ) -> sqlx::Transaction<'static, sqlx::Postgres> {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION pause() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
              PERFORM pg_advisory_xact_lock_shared(35);
@@ -85,7 +85,7 @@ pub async fn pause(
          END $$;
          CREATE TRIGGER pause BEFORE {event} ON {table}
              FOR EACH ROW EXECUTE FUNCTION pause();"
-    ))
+    )))
     .execute(pool)
     .await
     .unwrap();
@@ -411,13 +411,13 @@ async fn cleanup_removes_only_expired_rows_and_never_waits() {
         login.state_hash = [state; 32];
         ctx.repo.create_oidc_login(&login).await.unwrap();
     }
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "UPDATE oidc_grants SET created_at = NOW() - INTERVAL '2 hours', \
              expires_at = NOW() - INTERVAL '1 hour' WHERE grant_id <> '{}'; \
          UPDATE oidc_logins SET expires_at = NOW() - INTERVAL '1 hour' \
              WHERE state_hash <> decode(repeat('01', 32), 'hex')",
         live.grant_id
-    ))
+    )))
     .execute(&ctx.pool)
     .await
     .unwrap();
@@ -425,9 +425,9 @@ async fn cleanup_removes_only_expired_rows_and_never_waits() {
     // Another transaction holds one expired row of each kind.
     let mut gate = ctx.pool.begin().await.unwrap();
     for table in ["oidc_grants", "oidc_logins"] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT 1 FROM {table} WHERE expires_at <= NOW() LIMIT 1 FOR UPDATE"
-        ))
+        )))
         .execute(&mut *gate)
         .await
         .unwrap();

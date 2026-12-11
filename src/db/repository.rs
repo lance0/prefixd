@@ -46,6 +46,14 @@ macro_rules! diversion_rules {
     };
 }
 
+/// The `ApiTokenRow` columns, spliced with `concat!` so each query stays static.
+macro_rules! api_token_columns {
+    () => {
+        "token_id, name, scope, source, pop, created_at, created_by, \
+         expires_at, last_used_at, revoked_at, revoked_by"
+    };
+}
+
 /// Live or pending outstanding diversions whose return leg selects a victim
 /// inside the source prefix `$2` at POP `$1` (ADR 030 R5).
 const PAIR_VICTIM_IN_SOURCE: &str = "SELECT EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim <<= $2::inet AND snapshot_json::jsonb->'return_rule' IS NOT NULL AND status IN ('pending','active','withdrawing'))";
@@ -65,7 +73,6 @@ pub(super) fn check_new_mitigation_rate(current: u32, max: u32) -> Result<()> {
 #[derive(Debug, FromRow)]
 struct AuditRow {
     audit_id: Uuid,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     timestamp: DateTime<Utc>,
     schema_version: i32,
     actor_type: String,
@@ -2312,8 +2319,10 @@ impl RepositoryTrait for Repository {
     }
 
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {
-        let row = sqlx::query_as::<_, ApiTokenRow>(&format!(
-            "SELECT {API_TOKEN_COLUMNS} FROM api_tokens WHERE token_hash = $1"
+        let row = sqlx::query_as::<_, ApiTokenRow>(concat!(
+            "SELECT ",
+            api_token_columns!(),
+            " FROM api_tokens WHERE token_hash = $1"
         ))
         .bind(&token_hash[..])
         .fetch_optional(&self.pool)
@@ -2322,8 +2331,10 @@ impl RepositoryTrait for Repository {
     }
 
     async fn list_api_tokens(&self, created_by: Option<&str>) -> Result<Vec<ApiToken>> {
-        let rows = sqlx::query_as::<_, ApiTokenRow>(&format!(
-            "SELECT {API_TOKEN_COLUMNS} FROM api_tokens
+        let rows = sqlx::query_as::<_, ApiTokenRow>(concat!(
+            "SELECT ",
+            api_token_columns!(),
+            " FROM api_tokens
              WHERE $1::text IS NULL OR created_by = $1
              ORDER BY created_at ASC, name ASC"
         ))
@@ -2341,10 +2352,11 @@ impl RepositoryTrait for Repository {
         audit: &AuditEntry,
     ) -> Result<Option<ApiToken>> {
         let mut tx = self.pool.begin().await?;
-        let revoked = sqlx::query_as::<_, ApiTokenRow>(&format!(
+        let revoked = sqlx::query_as::<_, ApiTokenRow>(concat!(
             "UPDATE api_tokens SET revoked_at = $2, revoked_by = $3
              WHERE name = $1 AND revoked_at IS NULL
-             RETURNING {API_TOKEN_COLUMNS}"
+             RETURNING ",
+            api_token_columns!()
         ))
         .bind(name)
         .bind(now)
@@ -2357,8 +2369,10 @@ impl RepositoryTrait for Repository {
                 Some(row)
             }
             None => {
-                sqlx::query_as::<_, ApiTokenRow>(&format!(
-                    "SELECT {API_TOKEN_COLUMNS} FROM api_tokens WHERE name = $1"
+                sqlx::query_as::<_, ApiTokenRow>(concat!(
+                    "SELECT ",
+                    api_token_columns!(),
+                    " FROM api_tokens WHERE name = $1"
                 ))
                 .bind(name)
                 .fetch_optional(&mut *tx)
@@ -3011,7 +3025,7 @@ impl RepositoryTrait for Repository {
         // the cache for late fan-out is counted once per table; the
         // dashboard treats this as "activity volume" rather than "distinct
         // signals", which is accurate enough for a health indicator.
-        let rows: Vec<(String, crate::db::CheckedTimestamp, i64)> = sqlx::query_as(
+        let rows: Vec<(String, Option<DateTime<Utc>>, i64)> = sqlx::query_as(
             r#"
             SELECT source,
                    MAX(ingested_at) AS last_seen,
@@ -3040,7 +3054,7 @@ impl RepositoryTrait for Repository {
             .map(
                 |(source, last_seen, n)| crate::db::traits::CorroboratorSourceActivity {
                     source,
-                    last_seen: last_seen.into(),
+                    last_seen,
                     count: n.max(0) as u64,
                 },
             )
@@ -3059,9 +3073,7 @@ struct CorroboratingSignalRow {
     interface: Option<String>,
     confidence: Option<f32>,
     weight: f32,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     ingested_at: DateTime<Utc>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     expires_at: DateTime<Utc>,
     raw_details: Option<serde_json::Value>,
     attached_group_ids: Vec<Uuid>,
@@ -3094,9 +3106,7 @@ struct SignalGroupRow {
     group_id: Uuid,
     victim_ip: String,
     vector: String,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     created_at: DateTime<Utc>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     window_expires_at: DateTime<Utc>,
     derived_confidence: f32,
     source_count: i32,
@@ -3137,7 +3147,6 @@ struct SignalGroupEventRow {
     is_corroborating: bool,
     source: Option<String>,
     confidence: Option<f32>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     ingested_at: Option<DateTime<Utc>>,
 }
 
@@ -3165,11 +3174,9 @@ struct NotifPrefRow {
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct SafelistEntry {
     pub prefix: String,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     pub added_at: chrono::DateTime<Utc>,
     pub added_by: String,
     pub reason: Option<String>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     pub expires_at: Option<chrono::DateTime<Utc>>,
 }
 
@@ -3197,7 +3204,6 @@ pub struct PopStats {
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct TimeseriesBucket {
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     pub bucket: DateTime<Utc>,
     pub count: i64,
 }
@@ -3209,10 +3215,8 @@ struct OperatorRow {
     #[sqlx(try_from = "String")]
     password_hash: crate::domain::SecretString,
     role: String,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     created_at: DateTime<Utc>,
     created_by: Option<String>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     last_login_at: Option<DateTime<Utc>>,
 }
 
@@ -3233,9 +3237,7 @@ struct OidcGrantRow {
     identity_id: Uuid,
     role: String,
     display_name: Option<String>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     created_at: DateTime<Utc>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     last_login_at: DateTime<Utc>,
     remaining: f64,
 }
@@ -3267,11 +3269,8 @@ struct SsoAccountRow {
     issuer: String,
     subject: String,
     display_name: Option<String>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     created_at: DateTime<Utc>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     last_login_at: DateTime<Utc>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     deleted_at: Option<DateTime<Utc>>,
 }
 
@@ -3290,9 +3289,6 @@ impl From<SsoAccountRow> for SsoAccount {
     }
 }
 
-const API_TOKEN_COLUMNS: &str = "token_id, name, scope, source, pop, created_at, created_by, \
-    expires_at, last_used_at, revoked_at, revoked_by";
-
 #[derive(Debug, FromRow)]
 struct ApiTokenRow {
     token_id: Uuid,
@@ -3300,14 +3296,10 @@ struct ApiTokenRow {
     scope: String,
     source: Option<String>,
     pop: Option<String>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     created_at: DateTime<Utc>,
     created_by: String,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     expires_at: Option<DateTime<Utc>>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     last_used_at: Option<DateTime<Utc>>,
-    #[sqlx(try_from = "crate::db::CheckedTimestamp")]
     revoked_at: Option<DateTime<Utc>>,
     revoked_by: Option<String>,
 }
@@ -3361,6 +3353,7 @@ impl TryFrom<OperatorRow> for Operator {
 mod checked_timestamp_rows {
     use super::*;
     use chrono::{TimeZone, Timelike};
+    use sqlx::AssertSqlSafe;
     use testcontainers::{ImageExt, runners::AsyncRunner};
     use testcontainers_modules::postgres::Postgres;
 
@@ -3398,7 +3391,7 @@ mod checked_timestamp_rows {
                 let query = format!("SELECT {}{}", $base,
                     fields.iter().map(|field| format!(", $1::timestamptz AS {field}")).collect::<String>());
                 for expected in valid {
-                    let row = sqlx::query_as::<_, $row>(&query).bind(expected).fetch_one(&pool).await.unwrap();
+                    let row = sqlx::query_as::<_, $row>(AssertSqlSafe(query.as_str())).bind(expected).fetch_one(&pool).await.unwrap();
                     $(assert_eq!(row.$required, expected);)*
                     $(assert_eq!(row.$optional, Some(expected));)*
                 }
@@ -3407,18 +3400,27 @@ mod checked_timestamp_rows {
                 let null_query = format!("SELECT {}{}{}", $base,
                     required_fields.iter().map(|field| format!(", TIMESTAMPTZ '2000-01-01' AS {field}")).collect::<String>(),
                     optional_fields.iter().map(|field| format!(", NULL::timestamptz AS {field}")).collect::<String>());
-                let row = sqlx::query_as::<_, $row>(&null_query).fetch_one(&pool).await.unwrap();
+                let row = sqlx::query_as::<_, $row>(AssertSqlSafe(null_query)).fetch_one(&pool).await.unwrap();
                 $(assert!(row.$optional.is_none());)*
                 let _ = row;
+                for target in required_fields {
+                    let query = format!("SELECT {}{}", $base,
+                        fields.iter().map(|field| if field == target {
+                            format!(", NULL::timestamptz AS {field}")
+                        } else { format!(", TIMESTAMPTZ '2000-01-01' AS {field}") }).collect::<String>());
+                    let result = sqlx::query_as::<_, $row>(AssertSqlSafe(query)).fetch_one(&pool).await;
+                    assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })),
+                        "{}.{target} accepted NULL: {:?}", stringify!($row), result.err());
+                }
                 for target in fields {
                     let query = format!("SELECT {}{}", $base,
                         fields.iter().map(|field| if *field == target {
                             format!(", $1::text::timestamptz AS {field}")
                         } else { format!(", TIMESTAMPTZ '2000-01-01' AS {field}") }).collect::<String>());
                     for bad in ["infinity", "-infinity", "280000-01-01 00:00:00+00"] {
-                        let result = sqlx::query_as::<_, $row>(&query).bind(bad).fetch_one(&pool).await;
+                        let result = sqlx::query_as::<_, $row>(AssertSqlSafe(query.as_str())).bind(bad).fetch_one(&pool).await;
                         assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })),
-                            "{}.{target} accepted {bad}: {result:?}", stringify!($row));
+                            "{}.{target} accepted {bad}: {:?}", stringify!($row), result.err());
                     }
                 }
             }};
@@ -3478,32 +3480,56 @@ mod checked_timestamp_rows {
             [created_at],
             [last_login_at]
         );
+        check_row!(
+            OidcGrantRow,
+            "gen_random_uuid() AS grant_id, gen_random_uuid() AS identity_id, 'admin'::text AS role, NULL::text AS display_name, 60::float8 AS remaining",
+            [created_at, last_login_at],
+            []
+        );
+        check_row!(
+            SsoAccountRow,
+            "gen_random_uuid() AS identity_id, 'https://idp.example'::text AS issuer, 'subject'::text AS subject, NULL::text AS display_name",
+            [created_at, last_login_at],
+            [deleted_at]
+        );
+        check_row!(
+            ApiTokenRow,
+            "gen_random_uuid() AS token_id, 'token'::text AS name, 'detector'::text AS scope, NULL::text AS source, NULL::text AS pop, 'admin'::text AS created_by, NULL::text AS revoked_by",
+            [created_at],
+            [expires_at, last_used_at, revoked_at]
+        );
         // The MAX tuple is a separate Decode surface from the derived rows.
-        let tuple: (String, crate::db::CheckedTimestamp, i64) = sqlx::query_as(
+        let tuple: (String, Option<DateTime<Utc>>, i64) = sqlx::query_as(
             "SELECT 'source'::text, MAX(ts), 1::bigint FROM (VALUES ($1::timestamptz)) AS input(ts)")
             .bind(valid[0]).fetch_one(&pool).await.unwrap();
-        assert_eq!(Option::<DateTime<Utc>>::from(tuple.1), Some(valid[0]));
-        let tuple: (String, crate::db::CheckedTimestamp, i64) = sqlx::query_as(
+        assert_eq!(tuple.1, Some(valid[0]));
+        let tuple: (String, Option<DateTime<Utc>>, i64) = sqlx::query_as(
             "SELECT 'source'::text, MAX(ts), 0::bigint FROM (VALUES (NULL::timestamptz)) AS input(ts)")
             .fetch_one(&pool).await.unwrap();
-        assert_eq!(Option::<DateTime<Utc>>::from(tuple.1), None);
+        assert_eq!(tuple.1, None);
+        // raw_sql uses the simple query protocol, so these decode the text format.
         let row = sqlx::raw_sql("SELECT TIMESTAMPTZ '1969-12-31 23:59:59.123456+00' AS ts")
             .fetch_one(&pool)
             .await
             .unwrap();
-        let checked: crate::db::CheckedTimestamp = sqlx::Row::try_get(&row, "ts").unwrap();
-        assert_eq!(DateTime::<Utc>::try_from(checked).unwrap(), valid[0]);
+        let decoded: DateTime<Utc> = sqlx::Row::try_get(&row, "ts").unwrap();
+        assert_eq!(decoded, valid[0]);
+        let row = sqlx::raw_sql("SELECT NULL::timestamptz AS ts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let result: std::result::Result<DateTime<Utc>, _> = sqlx::Row::try_get(&row, "ts");
+        assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })));
         for bad in ["infinity", "-infinity", "280000-01-01 00:00:00+00"] {
-            let row = sqlx::raw_sql(&format!("SELECT TIMESTAMPTZ '{bad}' AS ts"))
+            let row = sqlx::raw_sql(AssertSqlSafe(format!("SELECT TIMESTAMPTZ '{bad}' AS ts")))
                 .fetch_one(&pool)
                 .await
                 .unwrap();
-            let result: std::result::Result<crate::db::CheckedTimestamp, _> =
-                sqlx::Row::try_get(&row, "ts");
+            let result: std::result::Result<DateTime<Utc>, _> = sqlx::Row::try_get(&row, "ts");
             assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })));
         }
         for bad in ["infinity", "-infinity", "280000-01-01 00:00:00+00"] {
-            let result = sqlx::query_as::<_, (String, crate::db::CheckedTimestamp, i64)>(
+            let result = sqlx::query_as::<_, (String, Option<DateTime<Utc>>, i64)>(
                 "SELECT 'source'::text, MAX(ts), 1::bigint FROM (VALUES ($1::text::timestamptz)) AS input(ts)")
                 .bind(bad).fetch_one(&pool).await;
             assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })));
