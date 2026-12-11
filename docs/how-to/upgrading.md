@@ -2191,16 +2191,18 @@ FastNetMon script.
    `docker compose config` merges the release's Compose file with every file
    that `COMPOSE_FILE` names, so it reads the stop timeout that 0.29.0 will
    run with. The block reads the drain from `configs/prefixd.yaml`, in block
-   or flow style; set `f=configs/prefixd-gobgp.yaml` for GoBGP. The filter
-   prints only the verdict: keep it, because the merged configuration holds
-   the database password.
+   or flow style, and skips comments; set `f=configs/prefixd-gobgp.yaml` for
+   GoBGP. The filter prints only the verdict: keep it, because the merged
+   configuration holds the database password.
 
    ```bash
    f=configs/prefixd.yaml src=
-   drain=$(grep -oE 'drain_timeout_seconds[[:space:]]*:[[:space:]]*[0-9]+' "$f" |
-     grep -oE '[0-9]+$' | sort -n | tail -n 1)
-   if [ -n "$drain" ]; then src="drain $drain s"
-   elif ! grep -q drain_timeout_seconds "$f"; then drain=30 src="drain not set, default 30 s"
+   live=$(sed -E 's/(^|[[:space:]])#.*//' "$f" | grep drain_timeout_seconds)
+   if [ -z "$live" ]; then drain=30 src="drain not set, default 30 s"
+   elif [ "$(printf '%s\n' "$live" | grep -o drain_timeout_seconds | wc -l)" -eq 1 ]; then
+     drain=$(printf '%s\n' "$live" | sed -nE \
+       's/.*drain_timeout_seconds[[:space:]]*:[[:space:]]*([0-9]+)[[:space:]]*([,}].*)?$/\1/p')
+     if [ -n "$drain" ]; then src="drain $drain s"; fi
    fi
    if [ -z "$src" ]; then
      echo "CHECK MANUALLY: could not read drain_timeout_seconds from $f"
@@ -2219,10 +2221,10 @@ FastNetMon script.
    `TOO SHORT`, set the controller service's `stop_grace_period` in your own
    override file a few seconds above the drain plus 30 seconds, and run the
    block again before you stop a controller. On `CHECK MANUALLY`, the file
-   sets the drain in a form the block cannot read, such as a quoted value,
-   an anchor or a substitution: read the drain yourself and compare it with
-   the controller's `stop_grace_period` from `docker compose config`,
-   printing only that field.
+   sets the drain more than once or in a form the block cannot read, such as
+   a quoted value, an anchor or a substitution: read the drain yourself and
+   compare it with the controller's `stop_grace_period` from
+   `docker compose config`, printing only that field.
 2. Pause detectors and other inputs. They stay paused until the checks in
    [step 3](#3-check-after-the-upgrade) pass.
 3. Stop **every controller that shares the database**, including standbys on
