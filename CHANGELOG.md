@@ -147,9 +147,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `route_targets` is a route-target change that `--check` cannot see against
   recorded rules: 0.29.0 refuses to start while a live rule keeps the longer
   list, after migration 027 has run, so only a backup restore gets back to
-  0.28.0. Before you shorten the list or stop a controller, run the read-only
-  pre-upgrade query for live VPN rules with more than 32 route targets, and
-  drain or let expire every rule it lists on 0.28.0.
+  0.28.0. Before you shorten the list, run the read-only pre-upgrade query
+  for live VPN rules with more than 32 route targets, and drain or let expire
+  every rule it lists on 0.28.0. Run it again after pausing inputs, and stop
+  no controller until it prints nothing.
   See
   [blackhole](docs/reference/configuration.md#blackhole) and the
   [pre-upgrade checks](docs/how-to/upgrading.md#1-check-before-you-upgrade).

@@ -2072,10 +2072,13 @@ It must print nothing. On bare metal, run the same `SELECT` with `psql -X -At`
 against the controller's database. Each row names the kind, the mitigation or
 diversion ID, the POP, the scope name or RD, and the recorded count. For any
 row, withdraw those rules on 0.28.0, or let them expire, and wait for each
-pending withdrawal to complete. Run the query again until it prints nothing, and only
-then shorten the list and continue. These are the same rules that 0.29.0 reads
-at startup: active and escalated mitigations, pending withdrawals and
-outstanding scrubber diversions. See
+pending withdrawal to complete. Run the query again until it prints nothing,
+and only then shorten the list and continue. These are the same rules that
+0.29.0 reads at startup: active and escalated mitigations, pending withdrawals
+and outstanding scrubber diversions. This run is the early warning: 0.28.0
+keeps admitting events with the list it loaded, so a new rule can still take
+the long list. The run in [step 2](#2-upgrade), after inputs are paused, is the
+gate. See
 [VPN FlowSpec scopes](../reference/configuration.md#vpn-flowspec-scopes).
 
 **Native HTTPS listener, only with `http.tls`.** The upgraded listener accepts
@@ -2280,7 +2283,11 @@ FastNetMon script.
    compare it with the controller's `stop_grace_period` from
    `docker compose config`, printing only that field.
 2. Pause detectors and other inputs. They stay paused until the checks in
-   [step 3](#3-check-after-the-upgrade) pass.
+   [step 3](#3-check-after-the-upgrade) pass. With `bgp.vpn_scopes`, wait for
+   requests already in flight to finish, then run the
+   [VPN scope query](#1-check-before-you-upgrade) from step 1 again. It must
+   print nothing. For any row, withdraw those rules on 0.28.0 as in step 1
+   and run the query again. Do not stop a controller until it prints nothing.
 3. Stop **every controller that shares the database**, including standbys on
    other hosts. Keep PostgreSQL and the speaker running, and do not use
    `docker compose down`:
