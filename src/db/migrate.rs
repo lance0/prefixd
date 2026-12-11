@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use sqlx::postgres::PgTransaction;
 use sqlx::{Connection, PgConnection, PgPool};
 
 use crate::error::{PrefixdError, Result};
@@ -409,15 +410,17 @@ async fn apply_once(
     transaction.commit().await
 }
 
-/// Bound lock waits by `LOCK_TIMEOUT` until the current transaction ends, as
-/// `SET LOCAL` does (`is_local = true`). Public so the replay tests can check
-/// that the bound never outlives the migration's transaction.
+/// Bound lock waits in `transaction` by `LOCK_TIMEOUT` until it commits or
+/// rolls back, as `SET LOCAL` does (`is_local = true`). Taking the transaction
+/// keeps the bound from reaching later statements on the connection. Public
+/// only so the replay tests can check that scope.
+#[doc(hidden)]
 pub async fn set_local_lock_timeout(
-    transaction: &mut PgConnection,
+    transaction: &mut PgTransaction<'_>,
 ) -> std::result::Result<(), sqlx::Error> {
     sqlx::query("SELECT set_config('lock_timeout', $1, true)")
         .bind(format!("{}ms", LOCK_TIMEOUT.as_millis()))
-        .execute(transaction)
+        .execute(&mut **transaction)
         .await?;
     Ok(())
 }

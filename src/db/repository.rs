@@ -3410,7 +3410,7 @@ mod checked_timestamp_rows {
                         } else { format!(", TIMESTAMPTZ '2000-01-01' AS {field}") }).collect::<String>());
                     let result = sqlx::query_as::<_, $row>(AssertSqlSafe(query)).fetch_one(&pool).await;
                     assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })),
-                        "{}.{target} accepted NULL: {result:?}", stringify!($row));
+                        "{}.{target} accepted NULL: {:?}", stringify!($row), result.err());
                 }
                 for target in fields {
                     let query = format!("SELECT {}{}", $base,
@@ -3420,7 +3420,7 @@ mod checked_timestamp_rows {
                     for bad in ["infinity", "-infinity", "280000-01-01 00:00:00+00"] {
                         let result = sqlx::query_as::<_, $row>(AssertSqlSafe(query.as_str())).bind(bad).fetch_one(&pool).await;
                         assert!(matches!(result, Err(sqlx::Error::ColumnDecode { .. })),
-                            "{}.{target} accepted {bad}: {result:?}", stringify!($row));
+                            "{}.{target} accepted {bad}: {:?}", stringify!($row), result.err());
                     }
                 }
             }};
@@ -3479,6 +3479,24 @@ mod checked_timestamp_rows {
             "gen_random_uuid() AS operator_id, 'test'::text AS username, 'hash'::text AS password_hash, 'admin'::text AS role, NULL::text AS created_by",
             [created_at],
             [last_login_at]
+        );
+        check_row!(
+            OidcGrantRow,
+            "gen_random_uuid() AS grant_id, gen_random_uuid() AS identity_id, 'admin'::text AS role, NULL::text AS display_name, 60::float8 AS remaining",
+            [created_at, last_login_at],
+            []
+        );
+        check_row!(
+            SsoAccountRow,
+            "gen_random_uuid() AS identity_id, 'https://idp.example'::text AS issuer, 'subject'::text AS subject, NULL::text AS display_name",
+            [created_at, last_login_at],
+            [deleted_at]
+        );
+        check_row!(
+            ApiTokenRow,
+            "gen_random_uuid() AS token_id, 'token'::text AS name, 'detector'::text AS scope, NULL::text AS source, NULL::text AS pop, 'admin'::text AS created_by, NULL::text AS revoked_by",
+            [created_at],
+            [expires_at, last_used_at, revoked_at]
         );
         // The MAX tuple is a separate Decode surface from the derived rows.
         let tuple: (String, Option<DateTime<Utc>>, i64) = sqlx::query_as(
