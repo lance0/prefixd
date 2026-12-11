@@ -123,6 +123,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `openssl s_client -verify_return_error -CAfile <ca_cert_path> -no-CApath -connect host:port </dev/null`.
   See [the rustbgpd client trusts only `ca_cert_path`](docs/how-to/upgrading.md#the-rustbgpd-client-trusts-only-ca_cert_path).
 
+- **Source builds need Rust 1.94.0 or later,** up from 1.89, because prefixd now
+  uses sqlx 0.9.1. Container images are unaffected. sqlx 0.9.1 also changes how
+  it reads connection settings: `.pgpass` passwords now have `\:` and `\\`
+  escapes processed, as in libpq, and `PGHOSTADDR` must be an IP address. A
+  `PGHOSTADDR` holding a host name is now silently ignored, and the controller
+  connects to `PGHOST`, or to a local socket or `localhost`, with no error.
+  Move a host name to `PGHOST` before upgrading. See
+  [sqlx 0.9 and Rust 1.94](docs/how-to/upgrading.md#sqlx-09-and-rust-194).
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -192,6 +201,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RUST_LOG` value shows them. Those two warnings are gone entirely, including
   the name of an unrecognized parameter. SQLx's other `.pgpass` messages still
   log. See [observability](docs/reference/configuration.md#observability).
+- **libsqlite3-sys** — Updated 0.30.1 → 0.40.0 in both lockfiles, which sqlx
+  0.9.1 allows, and removed the RUSTSEC-2026-0459 exception from both
+  full-lock audits. SQLx's SQLite driver is still never compiled. sqlx 0.9.1
+  no longer locks rsa through its MySQL driver, so the rsa exception now
+  covers only openidconnect.
 
 ### Added
 
@@ -283,6 +297,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ID, and directory sessions still end at their grant deadline. This is the
   first step of [ADR 037](docs/adr/037-sqlx-09-session-store-upgrade.md);
   operators have nothing to do.
+- **The PostgreSQL driver is sqlx 0.9.1,** with tower-sessions-sqlx-store
+  0.16.0 and time 0.3.55, which that store requires. This is the second step
+  of [ADR 037](docs/adr/037-sqlx-09-session-store-upgrade.md). The schema and
+  the stored session encoding do not change, so existing dashboard sessions
+  stay signed in. sqlx now reports an `infinity` or out-of-range timestamp as
+  a decode error itself, so prefixd's own timestamp check is removed. Such a
+  row still fails the request or command with a database error and never
+  stops the process; the message now reads `Postgres TIMESTAMP out of range`
+  instead of `outside the supported finite range`. Connection URLs with an
+  IPv6 literal host, such as `postgres://prefixd:password@[2001:db8::10]/prefixd`,
+  now work. The migration runner binds its lock timeout as a parameter
+  instead of formatting it into SQL, with the same transaction-local scope.
+  This supersedes Dependabot PR 507.
 
 ### Fixed
 

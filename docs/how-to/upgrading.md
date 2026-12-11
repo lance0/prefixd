@@ -158,6 +158,38 @@ controller no longer needs any system CA certificate for this connection. A
 replaced CA file takes effect when the controller restarts. See
 [remote mTLS](../reference/speaker-backends.md#remote-mtls).
 
+## sqlx 0.9 and Rust 1.94
+
+prefixd now uses sqlx 0.9.1, which requires Rust 1.94. Source builds need
+Rust 1.94.0 or later; run `rustup update stable` before building. Container
+images are unaffected, because the controller image already builds with a newer
+pinned toolchain. The schema does not change, no migration runs, and existing
+dashboard sessions stay signed in.
+
+sqlx 0.9.1 changes how it reads a few PostgreSQL connection settings. Check
+these before upgrading if the controller connects through anything other than
+a plain `postgres://` URL in `storage.connection_string` or `DATABASE_URL`:
+
+- **`.pgpass` backslash escapes.** sqlx now processes `\:` and `\\` in
+  `.pgpass` passwords, as libpq does. A password written with a literal
+  backslash must now escape it as `\\`. A file written for libpq already
+  works.
+- **`PGHOSTADDR` must be an IP address.** sqlx 0.8 used `PGHOSTADDR` as the
+  host name. sqlx 0.9.1 follows libpq: `PGHOSTADDR` is the IP address to
+  connect to, and `PGHOST` stays the server name used for TLS verification.
+  A `PGHOSTADDR` that does not parse as an IP address is now **silently
+  ignored**. The controller then connects to `PGHOST`, or, if that is unset,
+  to a local Unix socket or `localhost`, with no error. If you set
+  `PGHOSTADDR` to a host name, move it to `PGHOST`, or to the host in the
+  connection URL, before upgrading. A `hostaddr` URL parameter that is not an
+  IP address fails at startup instead.
+- **IPv6 literal hosts work in connection URLs,** such as
+  `postgres://prefixd:password@[2001:db8::10]:5432/prefixd`.
+
+Secrets that sqlx can log while reading `.pgpass` or connection URL parameters
+stay out of the log, as before. See
+[observability](../reference/configuration.md#observability).
+
 ## Interrupted detector bans
 
 Migration 026 adds a nullable internal admission POP to `events` without
