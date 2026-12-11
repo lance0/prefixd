@@ -377,6 +377,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `prefixdctl` run without a token again ends a `401 Unauthorized` with the
+  hint to set `PREFIXD_TOKEN` or `PREFIXD_TOKEN_FILE`, or `--session-cookie`.
+  The controller's 401 now carries a JSON error message, and the CLI showed the
+  hint only when the body was empty. It now keeps the message and adds the hint
+  whenever no credential was sent. When a token or session cookie was sent, it
+  says that credential was rejected instead, without printing it. An empty or
+  whitespace-only token or session cookie, such as `PREFIXD_TOKEN=`, now counts
+  as unset: prefixdctl no longer sends an empty `Authorization: Bearer` header
+  or calls it rejected, and `PREFIXD_TOKEN=` beside `PREFIXD_TOKEN_FILE` uses
+  the file instead of failing as two token sources. The hint appears only when
+  no credential is left after that; a 401 for a token from the file says the
+  API token was rejected.
 - A request whose session ends while it waits for its body or for the database can
   no longer create an operator or API token, or change a password. It gets `401`.
 - Having no CA certificates no longer stops the controller because of alerts or

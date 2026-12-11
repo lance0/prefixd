@@ -479,6 +479,206 @@ async fn cli_reads_the_token_file_and_status_shows_the_mode() {
     server.abort();
 }
 
+/// A blank or whitespace-only token or session cookie, from the environment or
+/// a flag, is unset: no credential is sent and the 401 carries the token hint.
+/// `PREFIXD_TOKEN=` beside a token file or a session cookie is no second
+/// credential, so the other one is sent; the controller's rejection of it is
+/// named without printing it. A whitespace-only token file stays a usage error.
+#[tokio::test]
+async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
+    const TOKEN: &str = "prefixd_blankfilecanaryAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const COOKIE: &str = "id=blank-cookie-canary";
+    const HINT: &str =
+        "set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API token, or --session-cookie";
+    type Seen = (Option<String>, Option<String>);
+    let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel::<Seen>();
+    let app = Router::new().fallback(move |headers: HeaderMap| {
+        let sent = sent.clone();
+        async move {
+            let header = |name: &str| {
+                headers
+                    .get(name)
+                    .map(|value| value.to_str().unwrap().to_owned())
+            };
+            sent.send((header("authorization"), header("cookie")))
+                .unwrap();
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "unauthorized: authentication required" })),
+            )
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cli.token");
+    std::fs::write(&file, format!("{TOKEN}\n")).unwrap();
+    let file = file.display().to_string();
+    let blank_file = dir.path().join("blank.token");
+    std::fs::write(&blank_file, " \t\n").unwrap();
+    let blank_file = blank_file.display().to_string();
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
+        command
+            .arg("--api")
+            .arg(&api)
+            .args(args)
+            .arg("status")
+            .env_remove("PREFIXD_TOKEN")
+            .env_remove("PREFIXD_TOKEN_FILE")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .env_remove("PREFIXD_API_TOKEN")
+            .envs(env.iter().copied())
+            .kill_on_drop(true);
+        async move {
+            let output = tokio::time::timeout(std::time::Duration::from_secs(15), command.output())
+                .await
+                .unwrap()
+                .unwrap();
+            (
+                output.status.code(),
+                String::from_utf8(output.stderr).unwrap(),
+            )
+        }
+    };
+    let bearer = Some(format!("Bearer {TOKEN}"));
+    let cookie = Some(COOKIE.to_owned());
+    // Label, flags, environment, exit code, expected stderr and the headers
+    // each request carried, or `None` when no request may be sent.
+    type Case<'a> = (
+        &'a str,
+        &'a [&'a str],
+        &'a [(&'a str, &'a str)],
+        i32,
+        &'a str,
+        Option<Seen>,
+    );
+    let cases: [Case; 11] = [
+        (
+            "empty PREFIXD_TOKEN",
+            &[],
+            &[("PREFIXD_TOKEN", "")],
+            1,
+            HINT,
+            Some((None, None)),
+        ),
+        (
+            "whitespace PREFIXD_TOKEN",
+            &[],
+            &[("PREFIXD_TOKEN", " \t ")],
+            1,
+            HINT,
+            Some((None, None)),
+        ),
+        (
+            "empty --token",
+            &["--token", ""],
+            &[],
+            1,
+            HINT,
+            Some((None, None)),
+        ),
+        (
+            "whitespace --token",
+            &["--token", "  "],
+            &[],
+            1,
+            HINT,
+            Some((None, None)),
+        ),
+        (
+            "empty PREFIXD_SESSION_COOKIE",
+            &[],
+            &[("PREFIXD_SESSION_COOKIE", "")],
+            1,
+            HINT,
+            Some((None, None)),
+        ),
+        (
+            "whitespace --session-cookie",
+            &["--session-cookie", " "],
+            &[],
+            1,
+            HINT,
+            Some((None, None)),
+        ),
+        (
+            "blank token and blank cookie",
+            &[],
+            &[("PREFIXD_TOKEN", " "), ("PREFIXD_SESSION_COOKIE", "")],
+            1,
+            HINT,
+            Some((None, None)),
+        ),
+        (
+            "token file alone",
+            &[],
+            &[("PREFIXD_TOKEN_FILE", &file)],
+            1,
+            "the API token was rejected",
+            Some((bearer.clone(), None)),
+        ),
+        (
+            "empty PREFIXD_TOKEN beside a token file",
+            &[],
+            &[("PREFIXD_TOKEN", ""), ("PREFIXD_TOKEN_FILE", &file)],
+            1,
+            "the API token was rejected",
+            Some((bearer, None)),
+        ),
+        (
+            "whitespace PREFIXD_TOKEN beside a session cookie",
+            &[],
+            &[("PREFIXD_TOKEN", " "), ("PREFIXD_SESSION_COOKIE", COOKIE)],
+            1,
+            "the session cookie was rejected",
+            Some((None, cookie)),
+        ),
+        (
+            "whitespace-only token file",
+            &[],
+            &[("PREFIXD_TOKEN", ""), ("PREFIXD_TOKEN_FILE", &blank_file)],
+            2,
+            "one token on one line",
+            None,
+        ),
+    ];
+    for (label, args, env, code, expected, headers) in cases {
+        let (exit, stderr) = run(args, env).await;
+        assert_eq!(exit, Some(code), "{label}: {stderr}");
+        assert!(stderr.contains(expected), "{label}: {stderr}");
+        assert!(
+            !stderr.contains(TOKEN) && !stderr.contains(COOKIE),
+            "{label}: {stderr}"
+        );
+        if expected != HINT {
+            assert!(!stderr.contains(HINT), "{label}: {stderr}");
+        }
+        let mut seen = Vec::new();
+        while let Ok(request) = requests.try_recv() {
+            seen.push(request);
+        }
+        match headers {
+            Some(headers) => {
+                assert!(!seen.is_empty(), "{label} sent no request");
+                assert!(seen.iter().all(|s| *s == headers), "{label}: {seen:?}");
+            }
+            None => assert!(seen.is_empty(), "{label} sent a request"),
+        }
+    }
+
+    // A blank PREFIXD_TOKEN leaves the stale variable unread, so it warns.
+    let (_, stderr) = run(&[], &[("PREFIXD_API_TOKEN", TOKEN), ("PREFIXD_TOKEN", "")]).await;
+    assert!(
+        stderr.contains("PREFIXD_API_TOKEN is set but no longer read"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(TOKEN), "{stderr}");
+    server.abort();
+}
+
 /// An unreadable mode never hides the health that loaded: `status` prints
 /// `Mode: unavailable`, leaves `mode` out of the JSON, warns on stderr and
 /// keeps its exit code. A failed health read still exits 1.
