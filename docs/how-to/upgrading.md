@@ -130,8 +130,9 @@ only the proxy's own connection to prefixd if that uses the native listener.
 
 With an `https://` `bgp.rustbgpd.endpoint`, prefixd now connects with TLS 1.3
 only, using the native listener's key exchange groups. A direct connection
-keeps working: rustbgpd v0.87.0 and later negotiate X25519MLKEM768, and older
-releases fall back to P-384. A proxy, load
+keeps working: prefixd's client negotiates X25519MLKEM768 with rustbgpd
+v0.87.0 and later, and P-384 with older releases. The v0.87.0 listener still
+accepts P-384 from clients without ML-KEM. A proxy, load
 balancer or TLS terminator between prefixd and rustbgpd that offers only TLS
 1.2, or only X25519 and P-256, fails the handshake, and the controller does
 not start. Before upgrading, check from the controller host:

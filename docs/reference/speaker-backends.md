@@ -262,8 +262,9 @@ tls_client_ca_file = "/etc/rustbgpd/credentials/client-ca.pem"
 ```
 
 prefixd connects with TLS 1.3 only, using the same key exchange groups and
-cipher suites as its native listener. rustbgpd v0.87.0 and later negotiate
-X25519MLKEM768; older releases fall back to P-384.
+cipher suites as its native listener. prefixd's client negotiates
+X25519MLKEM768 with rustbgpd v0.87.0 and later, and P-384 with older releases.
+The v0.87.0 listener still accepts P-384 from clients without ML-KEM.
 A rustbgpd listener, or a proxy in front of it, that offers only TLS 1.2, or
 only X25519 and P-256 key exchange, fails the handshake. See
 [outbound connections](configuration.md#outbound-connections).
