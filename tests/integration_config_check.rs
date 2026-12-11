@@ -664,3 +664,77 @@ fn https_rustbgpd_needs_system_ca_certificates_only_without_ca_cert_path() {
         assert!(text.contains(DATABASE_URL), "{text}");
     }
 }
+
+/// SQLx parses `PGPASSFILE` while it builds the connect options from a URL
+/// without a password, which startup does before any connection, and logs a
+/// malformed line whole. That line can hold a password, so no configured log
+/// level shows it. `RUST_LOG` replaces the whole filter, so with it the line
+/// appears: the control that proves this path reads the file.
+#[test]
+fn a_malformed_pgpass_line_stays_out_of_the_log_at_every_configured_level() {
+    const SECRET: &str = "pgpass-canary-7f3a9c";
+    let home = tempfile::tempdir().unwrap();
+    let pgpass = home.path().join("pgpass");
+    // `=` instead of `:` before the password: the user field never ends.
+    std::fs::write(&pgpass, format!("127.0.0.1:1:prefixd:prefixd={SECRET}\n")).unwrap();
+    std::fs::set_permissions(&pgpass, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let run = |level: &str, rust_log: Option<&str>| {
+        let directory = tempfile::tempdir().unwrap();
+        // The empty GoBGP endpoint is refused after the database URL is
+        // parsed, so startup stops there instead of dialing PostgreSQL.
+        write_directory(
+            directory.path(),
+            &variant(&[
+                ("log_level: info", &format!("log_level: \"{level}\"")),
+                (
+                    "  backend: mock\n",
+                    "  backend: gobgp\n  gobgp_grpc: \"\"\n",
+                ),
+            ]),
+        );
+        let mut command = Command::new(env!("CARGO_BIN_EXE_prefixd"));
+        command
+            .arg("--config")
+            .arg(directory.path())
+            .env_remove("DATABASE_URL")
+            .env_remove("PREFIXD_API_TOKEN")
+            .env_remove("RUST_LOG")
+            .env("HOME", home.path())
+            .env("PGPASSFILE", &pgpass);
+        if let Some(rust_log) = rust_log {
+            command.env("RUST_LOG", rust_log);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "{level}: {stderr}");
+        assert!(
+            stderr.contains("bgp.gobgp_grpc is required"),
+            "{level}: {stderr}"
+        );
+        (stdout, stderr)
+    };
+    for level in [
+        "trace",
+        "debug",
+        "info",
+        "warn",
+        "error",
+        "info,sqlx_postgres=trace",
+        "info,sqlx_postgres::options::pgpass=trace",
+    ] {
+        let (stdout, stderr) = run(level, None);
+        if level != "warn" && level != "error" {
+            assert!(stdout.contains("starting prefixd"), "{level}: {stdout}");
+        }
+        assert!(
+            !stdout.contains(SECRET) && !stderr.contains(SECRET),
+            "{level}: logged the pgpass line\n{stdout}{stderr}"
+        );
+    }
+    let (stdout, _) = run("info", Some("warn"));
+    assert!(
+        stdout.contains("Malformed line in pgpass file") && stdout.contains(SECRET),
+        "{stdout}"
+    );
+}

@@ -123,6 +123,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `openssl s_client -verify_return_error -CAfile <ca_cert_path> -no-CApath -connect host:port </dev/null`.
   See [the rustbgpd client trusts only `ca_cert_path`](docs/how-to/upgrading.md#the-rustbgpd-client-trusts-only-ca_cert_path).
 
+- **If you set `RUST_LOG`, add `sqlx_postgres::options::pgpass=off` to it.**
+  `RUST_LOG` replaces the whole built-in filter, including the new `.pgpass`
+  suppression. The shipped Compose file and systemd unit already include it.
+  See [observability](docs/reference/configuration.md#observability).
+
 ### Security
 
 - **url, cookie** — Updated url 2.5.8 → 2.5.9, with the form_urlencoded 1.2.2 →
@@ -184,6 +189,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, the system store is used as before. No configuration connects
   unverified. See
   [ADR 023](docs/adr/023-rustbgpd-over-grpc.md#amendment-the-configured-ca-is-the-only-trust-anchor).
+- **Malformed `.pgpass` lines stay out of the log.** When the database URL has
+  no password, SQLx reads `.pgpass` or `PGPASSFILE` and logs a malformed line
+  whole at `warn`, so a formatting error could put a database password in the
+  log. The built-in filter now ends with `sqlx_postgres::options::pgpass=off` at
+  every configured `log_level`, and a `log_level` directive cannot turn it back
+  on. A `RUST_LOG` value replaces the whole filter, so the shipped Compose file
+  and systemd unit now add the same directive to theirs. See
+  [observability](docs/reference/configuration.md#observability).
 
 ### Added
 

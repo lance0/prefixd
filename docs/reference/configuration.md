@@ -726,9 +726,19 @@ NOTICE messages with `sqlx::postgres::notice=warn`. PostgreSQL warnings/errors
 and ordinary controller INFO remain enabled. Any other configured filter
 replaces this default unchanged, including `debug`, `error`, `off` and
 per-target directives. To restore notices, use `log_level: debug` or
-`log_level: "info,sqlx::postgres::notice=info"`. A valid `RUST_LOG` replaces the
-whole configured filter unchanged. The shipped Compose and systemd examples
-set `RUST_LOG=sqlx::postgres::notice=warn,info` explicitly.
+`log_level: "info,sqlx::postgres::notice=info"`.
+
+Every configured filter also ends with `sqlx_postgres::options::pgpass=off`.
+SQLx reads the `.pgpass` file, or `PGPASSFILE`, when the database URL has no
+password, and logs a malformed line whole, password included. A
+`log_level` directive for that target cannot turn it back on.
+
+A valid `RUST_LOG` replaces the whole configured filter unchanged, including
+that suppression. If you set `RUST_LOG`, add
+`sqlx_postgres::options::pgpass=off` to it yourself. The shipped Compose and
+systemd examples set
+`RUST_LOG=sqlx::postgres::notice=warn,info,sqlx_postgres::options::pgpass=off`
+explicitly.
 
 Prometheus scrapes unauthenticated `/metrics` on the same `http.listen` API
 listener. There is no separate metrics listener. Keep that listener on a trusted

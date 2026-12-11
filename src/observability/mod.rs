@@ -8,6 +8,11 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 
 use crate::config::LogFormat;
 
+/// SQLx logs a malformed `.pgpass` line whole, and the line can hold a
+/// password. Added last, so it replaces any configured directive for this
+/// target; only a `RUST_LOG` that replaces the whole filter can enable it.
+const PGPASS_OFF: &str = "sqlx_postgres::options::pgpass=off";
+
 fn log_filter(level: &str, environment: Option<EnvFilter>) -> EnvFilter {
     environment.unwrap_or_else(|| {
         EnvFilter::new(if level == "info" {
@@ -15,6 +20,7 @@ fn log_filter(level: &str, environment: Option<EnvFilter>) -> EnvFilter {
         } else {
             level
         })
+        .add_directive(PGPASS_OFF.parse().expect("static directive"))
     })
 }
 

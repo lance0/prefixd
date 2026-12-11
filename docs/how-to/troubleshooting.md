@@ -627,16 +627,21 @@ wscat -c ws://localhost/v1/ws/feed -H "Cookie: session=..."
 
 ### Enable Debug Logging
 
-In Compose, change `environment.RUST_LOG` to `debug` for the selected controller
-in `docker-compose.yml`, then recreate that controller:
+`RUST_LOG` replaces the whole built-in filter, so keep
+`sqlx_postgres::options::pgpass=off` in any value you set. It keeps a malformed
+`.pgpass` line, which can hold a password, out of the log.
+
+In Compose, change `environment.RUST_LOG` to
+`debug,sqlx_postgres::options::pgpass=off` for the selected controller in
+`docker-compose.yml`, then recreate that controller:
 
 ```bash
 docker compose --profile rustbgpd up -d --no-deps --no-build prefixd-rustbgpd
 ```
 
-For a native service, set `RUST_LOG=debug` in its environment or use the config
-below when `RUST_LOG` is unset. The Compose file's explicit environment takes
-precedence over this setting:
+For a native service, set `RUST_LOG=debug,sqlx_postgres::options::pgpass=off`
+in its environment or use the config below when `RUST_LOG` is unset. The
+Compose file's explicit environment takes precedence over this setting:
 
 ```yaml
 observability:
@@ -645,7 +650,8 @@ observability:
 
 Setting `debug` also restores PostgreSQL NOTICE messages. For NOTICE diagnostics
 while keeping other logging at INFO, use
-`RUST_LOG=info,sqlx::postgres::notice=info` and restart or recreate the controller.
+`RUST_LOG=info,sqlx::postgres::notice=info,sqlx_postgres::options::pgpass=off`
+and restart or recreate the controller.
 See the [logging filter reference](../reference/configuration.md#observability)
 for configuration precedence and the quiet defaults.
 

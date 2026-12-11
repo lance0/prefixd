@@ -30,7 +30,7 @@ ReadWritePaths=/etc/prefixd
 PrivateTmp=yes
 
 # Environment
-Environment=RUST_LOG=sqlx::postgres::notice=warn,info
+Environment=RUST_LOG=sqlx::postgres::notice=warn,info,sqlx_postgres::options::pgpass=off
 # Root-owned secrets, outside the writable /etc/prefixd; systemd reads it as root.
 EnvironmentFile=-/etc/default/prefixd
 

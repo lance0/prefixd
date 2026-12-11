@@ -7,7 +7,7 @@ x-controller: &controller
   container_name: prefixd
   user: "999:999"
   environment:
-    RUST_LOG: sqlx::postgres::notice=warn,info
+    RUST_LOG: sqlx::postgres::notice=warn,info,sqlx_postgres::options::pgpass=off
     # prefixdctl in this container talks to the controller's own listener, not nginx.
     PREFIXD_API: http://127.0.0.1:8080
     DATABASE_URL: postgres://prefixd:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env generates one}@postgres:5432/prefixd
