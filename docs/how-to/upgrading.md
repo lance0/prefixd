@@ -1,6 +1,10 @@
 # Upgrade Guide
 
-Upgrading from 0.27.0? Follow [v0.27.0 → 0.28.0](#v0270--0280).
+Upgrading from 0.28.0? Follow [v0.28.0 → 0.29.0](#v0280--0290). It gives the
+checks to run first, then the upgrade in order. Without SSO, its first four
+steps are the whole upgrade.
+
+Upgrading from 0.27.0? Follow [v0.27.0 → 0.28.0](#v0270--0280) first.
 It orders the configuration, database and detector changes for one maintenance
 window. The shared bearer token is removed, so stage the detector scripts and
 token-file paths before the window, then create tokens after migration.
@@ -17,20 +21,20 @@ From v0.23.0, follow [v0.23.0 → 0.23.1](#v0230--0231) first; from v0.22.1,
 [v0.20.0 → 0.21.0](#v0200--0210) before that; and from v0.19.1,
 [v0.19.1 → 0.20.0](#v0191--0200) before that.
 
-## Dashboard SSO and schema version 27
+## Schema version 27
 
-Migration 027 adds tables for [directory sign-in](oidc.md). It runs at startup
-even if you do not configure SSO. It drops the foreign key from
-`notification_preferences` to `operators`, so preferences can belong to a local
-or a directory account. The `operators` table does not change. Existing accounts,
-preferences and local sessions are kept. The migration briefly locks
-`notification_preferences` and `operators`, within the usual migration lock
-timeout.
+Migration 027 runs at startup on every deployment, whether or not you
+configure SSO. It adds the tables for optional [directory sign-in](oidc.md) and
+drops the foreign key from `notification_preferences` to `operators`, so
+preferences can belong to a local or a directory account. The `operators` table
+does not change. Existing accounts, preferences, local sessions and API tokens
+are kept. The migration briefly locks `notification_preferences` and
+`operators`, within the usual migration lock timeout.
 
 **Upgrade with every controller stopped.** This upgrade is one-way, and a rolling
-upgrade is not safe. An older controller cannot read directory sessions, and its
-account deletion does not protect the last local Admin or remove the account's
-notification preferences.
+upgrade is not safe. An older controller cannot read the new session tables, and
+its account deletion does not protect the last local Admin or remove the
+account's notification preferences.
 
 1. Prepare the new release on every host, including any image pull, while the old
    controllers are still running.
@@ -40,8 +44,7 @@ notification preferences.
 4. Take the final backup now. If it fails, start the old controllers again, check
    that their leases are renewing, and stop the upgrade.
 5. Install the new release on every host, then start the controllers.
-6. Resume the inputs. To use SSO, follow the [setup guide](oidc.md) after every
-   controller is upgraded.
+6. Resume the inputs.
 
 **Plan for the lease.** Count the whole stop against the remaining lease, from the
 first controller's shutdown until each new controller first extends its lease. That
@@ -51,37 +54,51 @@ again. Unleased rules, including every GoBGP rule, can outlive their TTL during 
 stop. [Controller restart](#controller-restart) explains how much lease can remain.
 
 To roll back, follow the
-[database downgrade procedure](#database-schema-version-and-downgrade). Restoring
-the backup also removes directory accounts and their audit IDs, and brings back
-access removed after it was taken. **Do not use an earlier backup.** It can also
-bring back mitigations that were withdrawn after it was taken. Stop every controller
-before you restore, then repeat every later account deletion, password reset and
-token revocation. Restore the whole database, because a deleted account's protection
-depends on the `oidc_sign_in_order` sequence as well as its tables. If you restore
-or copy the tables without it, an old sign-in could work again.
+[database downgrade procedure](#database-schema-version-and-downgrade) with the
+final backup from step 4. Restoring it brings back access removed after it was
+taken, and removes any directory accounts and their audit IDs. **Do not use an
+earlier backup.** It can also bring back mitigations that were withdrawn after it
+was taken. Stop every controller before you restore, then repeat every later
+account deletion, password reset and token revocation. Restore the whole
+database, because a deleted directory account's protection depends on the
+`oidc_sign_in_order` sequence as well as its tables. If you restore or copy the
+tables without it, an old sign-in could work again.
 
-**Custom nginx or proxy configuration.** If you do not use the shipped
-`configs/nginx.conf`, update your configuration before you enable SSO so it
-[keeps the callback out of its logs](deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+## Listener, API and startup changes
 
-**Other changes:**
+These changes apply to every deployment, with or without SSO:
 
 - With no CA certificates, mitigation and local sign-in still work, and so does
   `prefixdctl` with an `http://` API. Startup and `--check` refuse to run only if
   rustbgpd uses `https://`, or scrubbers are enabled and their readiness client
   cannot be built. See
   [what stops without CA certificates](deployment.md#what-stops-without-ca-certificates).
+- A request body has 30 seconds in total to arrive, starting when the controller
+  first reads it. After that, the request gets `408` and nothing is accepted. Give
+  any custom detector a retry for `408` that sends the same event ID. Reinstall the
+  bundled FastNetMon script to get this.
+- A new connection must send its first complete request head within 10 seconds
+  of the TLS handshake, or of connecting over plain HTTP. An HTTP/1 connection
+  that idles 120 seconds between requests, or takes that long to send a request
+  head, is closed. A probe or script that opens a connection and waits before
+  sending must change. A client with an unbounded connection pool, such as a
+  Python `requests.Session`, needs a pool idle timeout under 120 seconds, or a
+  retry only where a resend is safe. See
+  [connection timeouts](../reference/configuration.md#connection-timeouts) and
+  [retrying after a connection error](../reference/api.md#retrying-after-a-connection-error).
 - Over HTTP/1, a response sent before the request body was fully read now includes
   `Connection: close`, and the connection closes. Clients must open a new one. This
   includes early errors and requests with unread bodies, including empty chunked
   bodies sent to routes that never read them. See
   [connection reuse](../reference/api.md#connection-reuse).
-- A request body has 30 seconds in total to arrive, starting when the controller
-  first reads it. After that, the request gets `408` and nothing is accepted. Give
-  any custom detector a retry for `408` that sends the same event ID. Reinstall the
-  bundled FastNetMon script to get this.
+- Compose gives the controller 65 seconds to stop, up from 35. After the
+  30-second drain, the listener gives open connections up to 30 seconds over
+  plain HTTP as well as HTTPS. If you set your own `stop_grace_period` or
+  systemd `TimeoutStopSec`, make it longer than the drain plus 30 seconds. See
+  [shutdown](../reference/configuration.md#shutdown).
 - A request with no credential now gets `401` before its body, query or path values
   are checked. If any of those are also invalid, it no longer gets that error.
+  Password sign-in and webhook routes still read the body first.
 - Creating an operator or API token, or changing a password, returns `401` if the
   session ended before the change was saved.
 - `DELETE /v1/operators/{id}` returns `409` for the last local Admin, even when two
@@ -90,8 +107,14 @@ or copy the tables without it, an old sign-in could work again.
   existing session.
 - The controller now retries expired-session cleanup after a database error.
   Before, one error stopped it until the next restart.
-- The dashboard's proxy error log now has only a fixed message and a known error
-  code. Update any log rule that matches `Proxy error:`.
+- The dashboard's proxy error log now has only `Proxy request failed:` and a known
+  error code. Update any log rule that matches `Proxy error:`.
+- `POST /v1/signals/fastnetmon` reads a payload with `alert_scope: "hostgroup"`
+  as a FastNetMon Advanced total-hostgroup alert, and refuses any scope other
+  than `host` or `hostgroup` with `400`. Before, such a payload with an `ip`
+  became a host event under `fastnetmon-hostgroup`. Send host alerts with
+  `alert_scope: "host"` or without it. See
+  [carpet bombing and prefix events](detectors/fastnetmon.md#carpet-bombing-and-prefix-events).
 
 ## TLS 1.3 on the native HTTPS listener
 
@@ -201,6 +224,11 @@ and `PGPASSFILE`. Remove a `PGHOSTADDR` you did not mean to dial, and move a
 host name in it to `PGHOST` or the URL. If the controller can read a `.pgpass`
 file, check its password fields for backslashes and write them as libpq
 expects. The shipped Compose files set none of these variables.
+
+An `infinity` or out-of-range timestamp in a row still fails the request or
+command with a database error. The message now reads `Postgres TIMESTAMP out of
+range` instead of `outside the supported finite range`; update any log rule that
+matches the old text.
 
 Secrets that sqlx can log while reading `.pgpass` or connection URL parameters
 stay out of the log, as before. See
@@ -1900,6 +1928,294 @@ prefixdctl migrations
 ---
 
 ## Version-Specific Notes
+
+### v0.28.0 → 0.29.0
+
+This is the procedure for the 0.29.0 release. It applies migration 027, which
+is one-way: **stop every controller that shares the database before starting
+any new one.** The release also limits the native HTTPS listener and the
+rustbgpd client to TLS 1.3, and bounds slow request bodies and idle
+connections. Keep the POP, operation mode, speaker backend and speaker endpoint
+unchanged, and keep the speaker running. rustbgpd 0.83.0 remains the minimum.
+
+**Without SSO, steps 1 to 4 are the whole upgrade.** Directory sign-in (SSO) is
+new and optional. If your configuration has no `http.auth.oidc` block, nothing
+about SSO applies to you, and you can skip step 5. Migration 027 runs either
+way; local accounts, sessions and API tokens carry over unchanged.
+
+The Compose commands use the rustbgpd profile. For GoBGP, set
+`PREFIXD_PROFILE=gobgp` and `PREFIXD_SERVICE=prefixd-gobgp` instead:
+
+```bash
+export PREFIXD_PROFILE=rustbgpd
+export PREFIXD_SERVICE=prefixd-rustbgpd
+export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.0
+export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.0
+umask 077
+mkdir -p .prefixd
+```
+
+On bare metal, apply the same order to the
+[bare-metal commands](#bare-metal-upgrade).
+
+#### 1. Check before you upgrade
+
+Run these checks while 0.28.0 is still serving. Each one tells you whether
+something will break, so fix any failure before you stop a controller. On the
+shipped Compose stack, which serves prefixd over plain HTTP behind nginx and
+reaches rustbgpd over a Unix socket, only the configuration and database
+environment checks apply.
+
+**Configuration.** Pull the new images and check your configuration with the
+new binary. The check contacts neither PostgreSQL nor the speaker:
+
+```bash
+docker compose --profile "$PREFIXD_PROFILE" pull "$PREFIXD_SERVICE" dashboard init
+docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check
+```
+
+It must exit 0 and print `configuration OK:`, followed by `skipped:` lines for
+the checks that need a database, speaker or listener. On bare metal, run the new
+binary as the service user, with the service's environment:
+`prefixd --check --config /etc/prefixd`. The check also fails if a rustbgpd
+`ca_cert_path` or client certificate file holds no valid certificate. See
+[validation](../reference/configuration.md#validation).
+
+**Native HTTPS listener, only with `http.tls`.** The upgraded listener accepts
+only TLS 1.3, with the key exchange groups X25519MLKEM768, SecP256r1MLKEM768,
+MLKEM1024 and P-384 (secp384r1). Test every client that connects to it
+directly, such as detector scripts, `prefixdctl`, monitoring probes and
+automation, against a stand-in server with the same policy. On the client's
+host, start one:
+
+```bash
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes \
+  -subj /CN=tls-probe -days 1 -keyout probe.key -out probe.crt
+openssl s_server -accept 127.0.0.1:8444 -cert probe.crt -key probe.key -www \
+  -tls1_3 -groups X25519MLKEM768:SecP256r1MLKEM768:MLKEM1024:secp384r1
+```
+
+OpenSSL before 3.5 has no ML-KEM; use `-groups P-384` there instead. That is
+stricter than the listener, so a client that passes it also passes the
+listener. From a second shell on the same host:
+
+```bash
+openssl s_client -connect 127.0.0.1:8444 -tls1_3 </dev/null 2>&1 | grep -E 'group|Temp Key|^New'
+openssl s_client -connect 127.0.0.1:8444 -tls1_2 </dev/null 2>&1 | grep -E 'alert|^New'
+curl -k -sS -o /dev/null -w '%{http_code}\n' https://127.0.0.1:8444/
+```
+
+The first command must print `New, TLSv1.3` and the group:
+`Negotiated TLS1.3 group: X25519MLKEM768` with OpenSSL 3.5 and later, or a
+`Server Temp Key` or `Peer Temp Key` line with `secp384r1`. The second must
+fail with `alert protocol version` and `New, (NONE)`: that is the refusal a
+TLS 1.2 client gets from 0.29.0. The `curl` line tests the client itself and
+must print `200`. If it exits 35 with `alert protocol version` or
+`alert handshake failure`, that client cannot connect to 0.29.0; upgrade its
+TLS library, or route it through a proxy. Test any other client the same way
+with its own command, then stop `s_server` and delete the probe files.
+
+FastNetMon sends through the notify script, which uses the host's `curl`, so the
+`curl` line covers FastNetMon Community and Advanced. If FastNetMon Advanced's
+own web callback posts to the listener directly, point it at the stand-in and
+confirm the request arrives: its TLS client has not been tested with this
+policy. See
+[TLS 1.3 on the native HTTPS listener](#tls-13-on-the-native-https-listener),
+which also covers moving off P-256 certificates.
+
+**rustbgpd channel, only with an `https://` endpoint.** From the controller
+host, with the host and port from `bgp.rustbgpd.endpoint` and your
+`ca_cert_path`:
+
+```bash
+openssl s_client -tls1_3 -groups P-384 -connect speaker.example:50051 </dev/null
+openssl s_client -verify_return_error -CAfile /etc/prefixd/credentials/server-ca.pem -no-CApath -connect speaker.example:50051 </dev/null
+```
+
+The first must print `New, TLSv1.3`. The second must print
+`Verify return code: 0 (ok)`, which shows that the speaker's certificate chains
+to the CA in `ca_cert_path` alone; 0.29.0 no longer adds the system CA store.
+Unix socket and loopback `http://` endpoints are unaffected. See
+[TLS 1.3 on the rustbgpd client](#tls-13-on-the-rustbgpd-client) and
+[the rustbgpd client trusts only `ca_cert_path`](#the-rustbgpd-client-trusts-only-ca_cert_path).
+
+**Database environment.** The new database driver reads `PG*` variables and
+`.pgpass` as libpq does. List what the controller sees:
+
+```bash
+docker compose exec -T "$PREFIXD_SERVICE" env | grep '^PG'
+```
+
+The shipped Compose files set none, so this prints nothing. On bare metal,
+check the systemd unit and any wrapper script. If `PGHOSTADDR` is set, it must
+be the IP address you mean to connect to. If the controller can read a
+`.pgpass` file, `grep -n '\\' "${PGPASSFILE:-$HOME/.pgpass}"`, run as the
+service user, must print nothing, or only backslashes written as libpq expects.
+See [sqlx 0.9 and Rust 1.94](#sqlx-09-and-rust-194).
+
+**Source builds.** `rustc --version` must report 1.94.0 or later. Containers
+need no Rust change.
+
+**API clients.** Review custom detectors, probes and automation for the new
+30-second body limit, the connection timeouts and the other changes in
+[listener, API and startup changes](#listener-api-and-startup-changes). Give a
+custom detector a retry for `408` with the same event ID, and reinstall the
+bundled FastNetMon script.
+
+#### 2. Upgrade
+
+1. Update the checkout to the release, keeping your configuration and local
+   overrides as in [Docker Compose upgrade](#docker-compose-upgrade). Its
+   Compose file gives the controller a 65-second `stop_grace_period`: a
+   30-second drain, then up to 30 seconds for open connections.
+2. Pause detectors and other inputs.
+3. Stop **every controller that shares the database**, including standbys on
+   other hosts. Keep PostgreSQL and the speaker running, and do not use
+   `docker compose down`:
+
+   ```bash
+   docker compose stop "$PREFIXD_SERVICE"
+   ```
+
+4. Only after every controller has stopped, take the final backup. If it fails,
+   start the old controllers again, check that their leases are renewing, and
+   stop the upgrade:
+
+   ```bash
+   if docker compose exec -T postgres pg_dump -U prefixd prefixd \
+     > .prefixd/prefixd-pre-0.29.0.sql.tmp &&
+     mv .prefixd/prefixd-pre-0.29.0.sql.tmp .prefixd/prefixd-pre-0.29.0.sql; then
+     echo "Final backup complete; start the new controllers."
+   else
+     docker compose start "$PREFIXD_SERVICE"
+     echo "Backup failed: restart every remaining 0.28.0 controller and stop the upgrade." >&2
+     exit 1
+   fi
+   ```
+
+5. Start the new controller and dashboard. Start the other controllers on the
+   same database once the first has migrated:
+
+   ```bash
+   docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
+     "$PREFIXD_SERVICE" dashboard
+   docker compose logs --tail 100 "$PREFIXD_SERVICE"
+   docker compose exec -T "$PREFIXD_SERVICE" prefixdctl migrations
+   ```
+
+   `prefixdctl migrations` must list version 27, `oidc_sign_in`. A refused
+   migration leaves its transaction unapplied: keep the failed run, diagnose
+   it, and do not start a 0.28.0 controller to get past it.
+6. Resume the inputs.
+
+Count the whole stop against the remaining lease, from the first controller's
+shutdown until each new controller first extends its lease, including the
+backup. See [schema version 27](#schema-version-27) and
+[controller restart](#controller-restart).
+
+#### 3. Check after the upgrade
+
+Check readiness at the configured ingress (the local Compose ingress is shown).
+It must return `{"status":"ready"}`:
+
+```bash
+curl --fail http://localhost/v1/ready
+```
+
+Check authenticated health. In `credentials` mode, pass an operator or Admin
+token file, here `operator.token`, or open **Administration → Status** in the
+dashboard. In `none` mode, leave out the token file:
+
+```bash
+docker compose exec -T "$PREFIXD_SERVICE" prefixdctl --token-file /dev/stdin status \
+  < operator.token
+```
+
+It must show the expected mode, an active fence, the speaker target and a
+renewing lease. Then check that:
+
+- the first reconciliation succeeded:
+  `curl -s http://localhost/metrics | grep '^prefixd_reconciliation_runs_total'`
+  shows a `status="success"` count and no `status="error"` series. Startup
+  re-adds retained leased rules, which can count as repairs; there must be no
+  missing-rule or action-drift repairs;
+- the same mitigation IDs are still active, and pending withdrawals keep their
+  original rule, actor, reason and operation ID;
+- a dashboard tab that was signed in before the upgrade is still signed in
+  after a reload;
+- existing API tokens still work: the `status` command above, and a
+  controlled detector ban and unban for each integration;
+- with `http.tls`, the real listener now refuses TLS 1.2 and accepts TLS 1.3.
+  Run the two `openssl s_client` commands from step 1 against the listener's
+  host and port; the results must match;
+- log and alert rules that matched `Proxy error:` or
+  `outside the supported finite range` now match `Proxy request failed:` and
+  `Postgres TIMESTAMP out of range`.
+
+Local speaker acceptance does not prove router enforcement. Record whether any
+route lapsed during the stop.
+
+#### 4. Without SSO, you are done
+
+If your configuration has no `http.auth.oidc` block, the upgrade is complete.
+Nothing in step 5 applies to you. The dashboard shows no directory sign-in or
+directory accounts, and `prefixd --check` and startup print no OIDC warnings.
+Local accounts, sessions, API tokens and audit actors are unchanged. Keep the
+final backup and the 0.28.0 images until you no longer need to
+[roll back](#6-rollback-and-downgrade).
+
+#### 5. Optional: enable directory sign-in (SSO)
+
+Skip this step unless you want directory sign-in. Enable it only after every
+controller on the database runs 0.29.0, and keep at least one local Admin.
+
+- **Proxy configuration.** The SSO callback URL contains a one-time code and
+  state. The shipped `configs/nginx.conf` keeps them out of its logs. If you use
+  your own nginx or another proxy, update it before you enable SSO, so it
+  [keeps the callback out of proxy logs](deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+- **Groups and access.** Roles come from directory groups, and the highest
+  mapped role wins. Groups are checked only at sign-in, and a session lasts up
+  to 8 hours by default, so removing a group does not end access. To remove
+  someone, change their access at the identity provider, delete their directory
+  account, and check for it again later. See [remove access](oidc.md#remove-access).
+- **Changing or removing the `oidc` block** does not remove access either. The
+  controller then refuses sessions made under the old block, but does not end
+  them, and the unexpired ones work again if the old block is restored. To end
+  a person's sessions, delete their account.
+- **Account retention.** A deleted directory account keeps its issuer, subject
+  and display name in the database, so audit entries can still be matched to a
+  person. Cover this in your retention policy. See
+  [accounts and audit](oidc.md#accounts-and-audit).
+
+Then follow the [setup guide](oidc.md).
+
+#### 6. Rollback and downgrade
+
+The upgrade is one-way. A 0.28.0 controller refuses the migrated database:
+
+```text
+database schema is newer than this binary: it records migration 27, this binary
+knows up to 26; start a release that includes that migration, or restore the
+pre-upgrade database backup
+```
+
+To go back to 0.28.0, restore the final backup from step 2:
+
+1. With 0.29.0 still running, pause inputs. Remove any `udp_amplification`
+   prefix playbook, which 0.28.0 refuses at load; see
+   [detector prefix events and downgrade](#detector-prefix-events-and-downgrade).
+2. Withdraw every mitigation created after the upgrade, and drain pending
+   withdrawals on the original speaker target. The backup does not know those
+   rules, so 0.28.0 would not own them.
+3. Stop every controller, restore the whole database from the final backup, and
+   start 0.28.0 with its saved configuration and images. Follow
+   [schema version 27](#schema-version-27) and the
+   [database downgrade procedure](#database-schema-version-and-downgrade).
+4. Repeat every account deletion, password reset and token revocation made
+   after the backup.
+
+A restore does not undo speaker mutations. Verify that speaker state matches
+the restored intent before resuming inputs.
 
 ### v0.27.0 → 0.28.0
 
