@@ -235,12 +235,16 @@ issuer_test!(no_connection_to_the_issuer_is_reused, |env| {
     w.logs.clear();
     Browser::default().sign_in(&app, &w.issuer).await;
     assert!(w.logs.failures().is_empty());
-    let clients = w.issuer.behavior().clients.clone();
-    let distinct: HashSet<_> = clients.iter().collect();
+    let connections = w.issuer.behavior().connections.clone();
+    let distinct: HashSet<_> = connections.iter().collect();
     // Discovery and keys for each start, then both and the token for each
-    // callback.
-    assert_eq!(clients.len(), 10, "{clients:?}");
-    assert_eq!(distinct.len(), clients.len(), "a connection was reused");
+    // callback, each on its own accepted connection.
+    assert_eq!(connections.len(), 10, "{connections:?}");
+    assert_eq!(
+        distinct.len(),
+        10,
+        "a connection was reused: {connections:?}"
+    );
 });
 
 issuer_test!(the_client_is_built_once_and_can_fail_safely, |env| {
