@@ -2490,12 +2490,15 @@ Then check that:
   `re-adding leased FlowSpec rule` with `reason` `lease re-add`, and counts in
   `prefixd_reconciliation_repairs_total` too. A missing rule or a changed
   action logs `repairing local announcement` with `reason` `missing` or
-  `action_drift`. This procedure keeps the speaker running, so that line must
-  not appear; it is expected only after the speaker itself restarts, as after
+  `action_drift`. On rustbgpd, the only speaker that carries blackhole
+  mitigations, a missing or changed blackhole route logs
+  `repairing local blackhole route` with `reason` `missing` or `drift`. This
+  procedure keeps the speaker running, so neither line may appear; they are
+  expected only after the speaker itself restarts, as after
   `docker compose down`:
 
   ```bash
-  docker compose logs "$PREFIXD_SERVICE" | grep 'repairing local announcement'
+  docker compose logs "$PREFIXD_SERVICE" | grep -E 'repairing local (announcement|blackhole route)'
   ```
 
 - the same mitigation IDs are still active, and pending withdrawals keep their

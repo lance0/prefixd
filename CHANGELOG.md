@@ -139,7 +139,8 @@ X25519MLKEM768.
   the profile, and `scripts/compose-bootstrap.sh rustbgpd|gobgp` refuses to
   run until `.env` records it. Both read `.env` as Compose does and refuse an
   unreadable `.env`, mismatched quotes, or a `COMPOSE_PROFILES` that is not
-  exactly `rustbgpd` or `gobgp`, changing nothing. See
+  exactly `rustbgpd` or `gobgp`, changing nothing. They also refuse an
+  exported `COMPOSE_ENV_FILES` or `COMPOSE_DISABLE_ENV_FILE`. See
   [step 3](docs/how-to/upgrading.md#3-check-after-the-upgrade).
 
 - **Over HTTP/1, a response sent before the request body was fully read now includes
@@ -242,7 +243,8 @@ X25519MLKEM768.
   leased rule (`lease re-add`) counts in
   `prefixd_reconciliation_repairs_total{status="success"}`, so an alert on that
   series' increase fires on every restart. To tell a real repair apart, look
-  for `repairing local announcement` in the controller log.
+  in the controller log for `repairing local announcement` or, for a blackhole
+  mitigation, `repairing local blackhole route`.
 - With no BGP peer Established, each reconciliation pass logs
   `last complete export observation has no committed Established peer` and
   reads export status once per rule, so the log and the speaker reads grow with
