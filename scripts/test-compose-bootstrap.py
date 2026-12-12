@@ -28,6 +28,13 @@ case "$args" in
             for _ in $(seq 300); do [[ -e "$FAKE_LOG.release" ]] && break; sleep 0.1; done
         fi
         echo "name: prefixd" ;;
+    "compose"*"config --services"*)
+        # The script must ask what .env alone selects.
+        [[ -z "${COMPOSE_PROFILES+set}" ]] || { echo "shell COMPOSE_PROFILES leaked" >&2; exit 98; }
+        [[ "$args" != *--profile* ]] || { echo "--profile passed" >&2; exit 98; }
+        [[ -z "${FAKE_CONFIG_FAIL:-}" ]] || { echo "error: invalid .env" >&2; exit 1; }
+        printf '%s\n' postgres nginx dashboard prometheus grafana
+        [[ -n "${FAKE_UNSELECTED:-}" ]] || printf '%s\n' init prefixd-rustbgpd rustbgpd prefixd-gobgp gobgp ;;
     "volume ls"*)
         [[ -z "${FAKE_VOLUME_FAIL:-}" ]] || { echo "permission denied" >&2; exit 1; }
         [[ -z "${FAKE_PG_VOLUME:-}" ]] || echo prefixd_postgres-data ;;
@@ -174,7 +181,8 @@ class Bootstrap(Harness):
             )
         self.assertNotIn("shown once", result.stdout + result.stderr)
         calls = self.calls()
-        self.assertTrue(all("--profile rustbgpd" in call for call in calls), calls)
+        self.assertEqual(calls[0], "compose config --services")
+        self.assertTrue(all("--profile rustbgpd" in call for call in calls[1:]), calls)
         creates = self.calls("operators create")
         self.assertEqual(len(creates), 1)
         self.assertIn(
@@ -652,6 +660,59 @@ class Profile(Harness):
                     self.assertIn("unset COMPOSE_PROFILES", result.stderr)
         self.assertFalse(self.calls(), "a refused run called docker")
         result = self.run_script("env", "rustbgpd", extra={"COMPOSE_PROFILES": "rustbgpd"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_profile_compose_does_not_select_is_refused_and_changes_nothing(self):
+        # What the line reading cannot see, e.g. COMPOSE_PROFILES inside a value
+        # with an escaped quote: Compose decides, and the run fails closed.
+        hides = "Compose does not select the rustbgpd profile from .env"
+        recorded = "POSTGRES_PASSWORD=x\nCOMPOSE_PROFILES=rustbgpd\n"
+        # A fresh .env, one gaining the profile, one kept whole, and bootstrap.
+        cases = (
+            (("env", "rustbgpd"), None),
+            (("env", "rustbgpd"), "POSTGRES_PASSWORD=x\n"),
+            (("env", "rustbgpd"), recorded),
+            (("rustbgpd",), recorded),
+        )
+        for fake, message in (({"unselected": "1"}, hides), ({"config_fail": "1"}, "cannot list")):
+            for args, content in cases:
+                with self.subTest(fake=fake, args=args, content=content):
+                    if content is None:
+                        self.env_file().unlink(missing_ok=True)
+                    else:
+                        self.env_file().write_text(content)
+                    self.log.unlink(missing_ok=True)
+                    shutil.rmtree(self.tokens, ignore_errors=True)
+                    result = self.run_script(*args, **fake)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(message, result.stderr)
+                    if content is None:
+                        self.assertFalse(self.env_file().exists())
+                    else:
+                        self.assertEqual(self.env_file().read_text(), content)
+                    self.assertEqual(
+                        sorted(p.name for p in self.repo.iterdir()),
+                        ["scripts"] if content is None else [".env", "scripts"],
+                    )
+                    self.assertTrue(self.calls("config --services"))
+                    self.assertFalse(self.calls("--profile"), "acted after the refusal")
+
+    def test_a_multiline_value_is_refused_before_its_lines_are_read(self):
+        # Compose reads the inner line as quoted content, not an assignment.
+        for opener in ("NOTE='first line", 'NOTE="first line', "export NOTE: 'x"):
+            content = f"POSTGRES_PASSWORD=x\n{opener}\nCOMPOSE_PROFILES=rustbgpd\nend'\n"
+            for args in (("env", "rustbgpd"), ("rustbgpd",)):
+                with self.subTest(opener=opener, args=args):
+                    self.env_file().write_text(content)
+                    result = self.run_script(*args)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("line 2 of", result.stderr)
+                    self.assertIn("multiline value", result.stderr)
+                    self.assertEqual(self.env_file().read_text(), content)
+        self.assertFalse(self.calls(), "a refused run called docker")
+        # A quote inside an unquoted value or a closed one is not an opener.
+        self.env_file().write_text("POSTGRES_PASSWORD=it's\nNOTE='a' # it's\n")
+        result = self.run_script("env", "rustbgpd")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_bootstrap_needs_the_recorded_profile(self):

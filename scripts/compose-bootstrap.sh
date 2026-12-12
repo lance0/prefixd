@@ -13,6 +13,10 @@
 #   included, act on the controller and speaker too. It keeps a matching value
 #   and refuses a different one: a deployment runs one speaker profile.
 #
+# Both modes refuse a .env with a quote left open on its line (a multiline
+# value), and require `docker compose config --services` to select the
+# profile's controller and speaker from .env before acting.
+#
 # rustbgpd|gobgp: requires .env to record that profile, then, in the running
 # controller service,
 # - creates an Admin operator (PREFIXD_ADMIN_USER, default "admin") at a
@@ -78,6 +82,14 @@ read_env() {
     local key=$1 line status=0 quote rest
     value='' found=''
     [[ -e "$env_file" ]] || return 0
+    # A quote left open on its line starts a multiline value, whose inner lines
+    # are content to Compose but would look like assignments to the grep below.
+    # confirm_compose_profile catches what this misses, such as an escaped quote.
+    line=$(grep -nE "^[[:space:]]*(export[[:space:]]+)?[^#[:space:]=:]+[[:space:]]*[=:][[:space:]]*(\"[^\"]*|'[^']*)\$" "$env_file") || status=$?
+    [[ $status -le 1 ]] || die "cannot read $env_file (see the error above); fix its permissions, then rerun"
+    [[ $status -eq 1 ]] ||
+        die "line ${line%%:*} of $env_file opens a quote and does not close it on that line; Compose reads that as a multiline value, which can hide COMPOSE_PROFILES or POSTGRES_PASSWORD from this script. Close the quote or move that value out of .env"
+    status=0
     line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*[=:]" "$env_file") || status=$?
     [[ $status -le 1 ]] || die "cannot read $env_file (see the error above); fix its permissions, then rerun"
     [[ $status -eq 0 ]] || return 0
@@ -119,9 +131,25 @@ read_recorded_profile() {
     recorded=$value
 }
 
+# Dies unless Compose itself, given no --profile and no shell COMPOSE_PROFILES,
+# selects the controller and speaker of $profile from .env, or from the file
+# named by `--env-file FILE` in $@. The line reading above is not a full .env
+# parser, so this check is what makes a misread fail closed.
+confirm_compose_profile() {
+    local services
+    services=$(
+        unset COMPOSE_PROFILES
+        docker compose "$@" config --services
+    ) || die "cannot list the services Compose selects (see the error above); check $env_file and that docker compose runs"
+    if ! grep -qx "prefixd-$profile" <<<"$services" || ! grep -qx "$profile" <<<"$services"; then
+        die "Compose does not select the $profile profile from .env; check .env for a multiline or quoted value that hides COMPOSE_PROFILES"
+    fi
+}
+
 # Writes .env once with its current bytes and the lines in $additions:
 # a private temporary file in the same directory, renamed over .env, so a
-# failure leaves the old file whole.
+# failure leaves the old file whole. Compose must select $profile from the new
+# file before it replaces .env.
 write_env() {
     env_temporary=$(mktemp "$root/.env.XXXXXX")
     if [[ -e "$env_file" ]]; then
@@ -132,6 +160,7 @@ write_env() {
     fi
     printf '%s\n' "${additions[@]}" >>"$env_temporary"
     chmod 0600 "$env_temporary"
+    confirm_compose_profile --env-file "$env_temporary"
     mv -f "$env_temporary" "$env_file"
     env_temporary=
 }
@@ -188,6 +217,7 @@ if [[ "$mode" == env ]]; then
     if ((${#additions[@]})); then
         write_env
     else
+        confirm_compose_profile
         chmod 0600 "$env_file"
     fi
     if [[ -n "$kept_password" ]]; then
@@ -208,6 +238,7 @@ fi
 read_recorded_profile
 [[ -n "$recorded" ]] ||
     die "$env_file does not record the speaker profile, so plain docker compose commands, down included, would miss the controller and speaker. Run 'scripts/compose-bootstrap.sh env $profile', which keeps the password .env sets, or add the line COMPOSE_PROFILES=$profile to $env_file; then rerun this"
+confirm_compose_profile
 
 service="prefixd-$mode"
 compose() { docker compose --profile "$mode" "$@"; }
