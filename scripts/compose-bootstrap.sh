@@ -7,8 +7,9 @@
 #
 # env PROFILE: writes a random POSTGRES_PASSWORD into the repository's .env
 #   (mode 0600), which Compose requires. It keeps a password .env already sets,
-#   and refuses when a PostgreSQL volume already exists, since that database
-#   keeps the password it was created with. It also records
+#   so a rerun on a running stack succeeds. If .env has no password, it refuses
+#   when a PostgreSQL volume already exists, since that database keeps the
+#   password it was created with. It also records
 #   COMPOSE_PROFILES=PROFILE, so plain `docker compose` commands, `down`
 #   included, act on the controller and speaker too. It keeps a matching value
 #   and refuses a different one: a deployment runs one speaker profile.
