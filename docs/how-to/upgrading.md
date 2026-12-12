@@ -170,7 +170,13 @@ must include `Verify return code: 0 (ok)`; a speaker that requires a client
 certificate may close the connection after that line. If verification fails
 with `unable to get local issuer certificate`, either point `ca_cert_path` at
 the CA that issued the speaker's certificate, or unset `ca_cert_path` to trust
-the system CA store. Without `ca_cert_path`, nothing changes. With it set, the
+the system CA store. If the controller fails to start anyway, its error names
+the cause: `rustbgpd connection to <host:port> failed: TLS handshake failed:
+unknown CA: ...` means this check, `name mismatch` means the certificate does
+not cover the endpoint host, and `no common protocol version` or `no common key
+exchange group` means the TLS 1.3 check above. See
+[connection errors](../reference/speaker-backends.md#connection-errors) for
+every cause. Without `ca_cert_path`, nothing changes. With it set, the
 controller no longer needs any system CA certificate for this connection. A
 replaced CA file takes effect when the controller restarts. See
 [remote mTLS](../reference/speaker-backends.md#remote-mtls).

@@ -368,6 +368,34 @@ default. It requires configured per-POP profiles, qualified forwarding and expor
 isolation, fresh authenticated readiness and explicit arm/re-arm. It supports
 host destinations and same-family targets, with no copying or legacy fallback.
 
+### Connection errors
+
+When prefixd cannot reach rustbgpd at startup, it exits with
+`rustbgpd connection to <host:port> failed: <cause>`. For a Unix endpoint the
+target is `unix:<path>`. The target is the endpoint's host and port, never its
+userinfo. The cause comes from the error's source chain, not from rustbgpd's
+log, and is one of these fixed phrases, so no token, credential path,
+certificate field or peer-supplied text reaches it:
+
+| Cause | Meaning |
+| --- | --- |
+| `TLS handshake failed: unknown CA: ...` | The speaker's certificate does not chain to `ca_cert_path`, or to the system store when it is unset. |
+| `TLS handshake failed: name mismatch: ...` | The certificate is not valid for the endpoint's host name or IP address. |
+| `TLS handshake failed: the server certificate is expired or not yet valid` | Check the certificate dates and both clocks. |
+| `TLS handshake failed: no common protocol version: prefixd requires TLS 1.3` | The speaker, or a proxy in front of it, offers only TLS 1.2. |
+| `TLS handshake failed: the server refused the handshake: no common key exchange group or cipher suite` | The speaker offers neither ML-KEM nor P-384. |
+| `TLS handshake failed: the server requires a client certificate` | Set `client_cert_path` and `client_key_path`. |
+| `TLS handshake failed: the server refused the client certificate` | The speaker does not trust the client certificate. |
+| `the server did not negotiate HTTP/2 (ALPN h2)` | The endpoint is not a gRPC listener. |
+| `connection refused: nothing listens there` | No listener on that address and port. |
+| `DNS lookup of the endpoint host failed` | The host name does not resolve from the controller. |
+| `connection timed out` | No connection and handshake within the ten-second budget. |
+| `no such socket` or `permission denied: ...` | The Unix socket is missing, or it or its directory is not owner-only. |
+
+The controller exits nonzero as before. A durable RPC that fails while the
+channel reconnects logs `retrying rustbgpd RPC` with the same phrase in its
+`cause` field, and its final error ends with `RPC failed: Unavailable: <cause>`.
+
 ### Scoped and interface-only neighbors
 
 Peer observations keep an IPv6 link-local endpoint scoped as `fe80::1%eth0`.
