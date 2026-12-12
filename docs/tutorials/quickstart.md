@@ -30,9 +30,10 @@ one.
 - **Database password.** Compose refuses to start without
   `POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env rustbgpd` writes a
   random one into `.env`, mode 0600, before the first start. It keeps a
-  password `.env` already sets, and refuses when a PostgreSQL volume already
-  exists, because that database keeps the password it was created with. It
-  also refuses while `POSTGRES_PASSWORD` is exported in your shell, which would
+  password `.env` already sets, so a rerun on a running stack succeeds. If
+  `.env` has no password, it refuses when a PostgreSQL volume already exists,
+  because that database keeps the password it was created with. It also
+  refuses while `POSTGRES_PASSWORD` is exported in your shell, which would
   override `.env` for every Compose command; keep it unset.
 - **The speaker profile.** The same command records
   `COMPOSE_PROFILES=rustbgpd` in `.env`, so plain `docker compose` commands,
@@ -308,7 +309,28 @@ After the write, sign in to the dashboard as an administrator, open **Config**
 and select **Reload**. Confirm that the reload succeeds before relying on the new
 inventory. This request uses your authenticated browser session.
 
-### Stop and start the stack
+## Choose GoBGP instead
+
+For a **fresh** deployment:
+
+```bash
+scripts/compose-bootstrap.sh env gobgp
+docker compose --profile gobgp up -d --pull always --no-build
+scripts/compose-bootstrap.sh gobgp
+docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-gobgp prefixdctl status < .prefixd/cli.token
+```
+
+The rehearsal works the same way, on a fresh stack only: edit
+`configs/prefixd-gobgp.yaml`, recreate `prefixd-gobgp`, and run the CLI there.
+
+The controller shares GoBGP's network namespace; management listens only on
+`127.0.0.1:50051`. Recreate both together if that namespace owner is recreated:
+`docker compose --profile gobgp up -d --force-recreate gobgp prefixd-gobgp`.
+Do not select both profiles. Profile selection does not transfer an existing
+database's speaker ownership binding, and the bootstrap refuses to change the
+profile `.env` records.
+
+## Stop and start the stack
 
 `docker compose down` stops and removes every container of the deployment: the
 controller, the speaker and `init` too, because `.env` records the profile. It
@@ -338,27 +360,6 @@ withdrawn, not announced. The first pass logs each re-announced rule:
 
 To replace only the controller and keep the speaker's sessions and rules, see
 [controller restart](../how-to/upgrading.md#controller-restart).
-
-## Choose GoBGP instead
-
-For a **fresh** deployment:
-
-```bash
-scripts/compose-bootstrap.sh env gobgp
-docker compose --profile gobgp up -d --pull always --no-build
-scripts/compose-bootstrap.sh gobgp
-docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-gobgp prefixdctl status < .prefixd/cli.token
-```
-
-The rehearsal works the same way, on a fresh stack only: edit
-`configs/prefixd-gobgp.yaml`, recreate `prefixd-gobgp`, and run the CLI there.
-
-The controller shares GoBGP's network namespace; management listens only on
-`127.0.0.1:50051`. Recreate both together if that namespace owner is recreated:
-`docker compose --profile gobgp up -d --force-recreate gobgp prefixd-gobgp`.
-Do not select both profiles. Profile selection does not transfer an existing
-database's speaker ownership binding, and the bootstrap refuses to change the
-profile `.env` records.
 
 ## Verify and troubleshoot
 
@@ -422,7 +423,14 @@ writes, and without it fails with `required variable POSTGRES_PASSWORD is missin
 docker compose --profile rustbgpd config nginx rustbgpd | grep -E '^  (nginx|rustbgpd):|published'
 ```
 
-It must print `published: "8080"` under `nginx` and no port under `rustbgpd`.
+For GoBGP:
+
+```bash
+docker compose --profile gobgp config nginx gobgp | grep -E '^  (nginx|gobgp):|published'
+```
+
+It must print `published: "8080"` under `nginx` and no port under the speaker,
+`rustbgpd` or `gobgp`.
 Then use your port wherever this guide uses `http://localhost`, such as
 `http://localhost:8080`.
 
