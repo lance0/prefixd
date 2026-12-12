@@ -509,8 +509,8 @@ async fn bounded_connect(
 ) -> anyhow::Result<Channel> {
     let cause = match tokio::time::timeout(CONNECT_BUDGET, connect).await {
         Ok(Ok(channel)) => return Ok(channel),
-        Ok(Err(error)) => connect_cause(&error).unwrap_or_else(|| "unclassified error".into()),
-        Err(_) => "connection timed out".into(),
+        Ok(Err(error)) => connect_cause(&error).unwrap_or(cause::UNCLASSIFIED),
+        Err(_) => cause::TIMED_OUT,
     };
     anyhow::bail!("rustbgpd connection to {target} failed: {cause}")
 }
@@ -527,14 +527,100 @@ fn host_port(uri: &tonic::codegen::http::Uri) -> String {
     format!("{}:{port}", uri.host().unwrap_or_default())
 }
 
+/// Why a connection to the daemon failed. Each cause is a fixed phrase, so no
+/// peer-supplied text, address, path, certificate field or credential reaches
+/// a message or log. The connection-errors table in
+/// `docs/reference/speaker-backends.md` lists every one; a test holds it to
+/// `ALL`.
+mod cause {
+    pub(super) const UNKNOWN_CA: &str = "TLS handshake failed: unknown CA: the server certificate \
+         does not chain to ca_cert_path (or to the system store when ca_cert_path is unset)";
+    pub(super) const NAME_MISMATCH: &str = "TLS handshake failed: name mismatch: the server \
+         certificate is not valid for the endpoint host";
+    pub(super) const CERT_DATES: &str =
+        "TLS handshake failed: the server certificate is expired or not yet valid";
+    pub(super) const CERT_INVALID: &str = "TLS handshake failed: the server certificate is invalid";
+    pub(super) const NO_VERSION: &str =
+        "TLS handshake failed: no common protocol version: prefixd requires TLS 1.3";
+    /// Only when rustls itself finds no common group or suite.
+    pub(super) const NO_KX_OR_SUITE: &str =
+        "TLS handshake failed: no common key exchange group or cipher suite";
+    /// `handshake_failure` covers any unacceptable parameter (RFC 8446 §6.2).
+    pub(super) const REFUSED: &str = "TLS handshake failed: the server refused the handshake";
+    pub(super) const CERT_REQUIRED: &str =
+        "TLS handshake failed: the server requires a client certificate";
+    pub(super) const CLIENT_CERT_REFUSED: &str =
+        "TLS handshake failed: the server refused the client certificate";
+    /// `access_denied` proves only that access control refused the peer.
+    pub(super) const ACCESS_DENIED: &str = "TLS handshake failed: the server denied access, \
+         for example because its policy rejects the client certificate";
+    pub(super) const ALERT: &str = "TLS handshake failed: the server sent a TLS alert";
+    pub(super) const NO_PARAMETERS: &str = "TLS handshake failed: no common TLS parameters";
+    pub(super) const NOT_TLS: &str = "TLS handshake failed: the server did not speak TLS as \
+         expected; is the endpoint a TLS listener?";
+    pub(super) const TLS: &str = "TLS handshake failed: TLS error";
+    pub(super) const NO_H2: &str = "the server did not negotiate HTTP/2 (ALPN h2)";
+    pub(super) const DNS: &str = "DNS lookup of the endpoint host failed";
+    pub(super) const REFUSED_CONNECTION: &str = "connection refused: nothing listens there";
+    pub(super) const TIMED_OUT: &str = "connection timed out";
+    pub(super) const NO_SOCKET: &str = "no such socket";
+    /// Only from prefixd's own Unix socket ownership check.
+    pub(super) const NOT_OWNER_ONLY: &str =
+        "permission denied: a Unix socket and its directory must be owner-only";
+    pub(super) const PERMISSION_DENIED: &str = "permission denied";
+    pub(super) const UNREACHABLE: &str = "host or network unreachable";
+    pub(super) const CLOSED: &str = "the server closed the connection";
+    pub(super) const UNCLASSIFIED: &str = "unclassified error";
+
+    /// Every cause above, for the test that holds the reference to them.
+    #[cfg(test)]
+    pub(super) const ALL: &[&str] = &[
+        UNKNOWN_CA,
+        NAME_MISMATCH,
+        CERT_DATES,
+        CERT_INVALID,
+        NO_VERSION,
+        NO_KX_OR_SUITE,
+        REFUSED,
+        CERT_REQUIRED,
+        CLIENT_CERT_REFUSED,
+        ACCESS_DENIED,
+        ALERT,
+        NO_PARAMETERS,
+        NOT_TLS,
+        TLS,
+        NO_H2,
+        DNS,
+        REFUSED_CONNECTION,
+        TIMED_OUT,
+        NO_SOCKET,
+        NOT_OWNER_ONLY,
+        PERMISSION_DENIED,
+        UNREACHABLE,
+        CLOSED,
+        UNCLASSIFIED,
+    ];
+}
+
+/// A refusal by prefixd's own connector, carrying its cause. A private type,
+/// so no OS error of the same kind can pass for it.
+#[derive(Debug)]
+struct Refusal(&'static str);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
 /// Why a connection to the daemon failed, read from the error's source chain.
-/// Each class is a fixed phrase, so no peer-supplied text, address, path,
-/// certificate field or credential reaches a message or log. `None` when the
-/// chain holds no connection failure, as for a status the daemon returned.
-fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<String> {
+/// `None` when the chain holds no connection failure, as for a status the
+/// daemon returned.
+fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
     use rustls::{AlertDescription as Alert, CertificateError as Cert, PeerIncompatible as Peer};
     use std::io::ErrorKind;
-    let tls = |cause: &str| Some(format!("TLS handshake failed: {cause}"));
     // `io::Error::source` skips the error it wraps, so step into it instead.
     fn next<'a>(
         error: &&'a (dyn std::error::Error + 'static),
@@ -549,82 +635,68 @@ fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<String> {
     }
     for error in std::iter::successors(Some(error), next) {
         if let Some(error) = error.downcast_ref::<rustls::Error>() {
-            return match error {
-                rustls::Error::InvalidCertificate(Cert::UnknownIssuer) => tls(
-                    "unknown CA: the server certificate does not chain to ca_cert_path \
-                     (or to the system store when ca_cert_path is unset)",
-                ),
+            return Some(match error {
+                rustls::Error::InvalidCertificate(Cert::UnknownIssuer) => cause::UNKNOWN_CA,
                 rustls::Error::InvalidCertificate(
                     Cert::NotValidForName | Cert::NotValidForNameContext { .. },
-                ) => {
-                    tls("name mismatch: the server certificate is not valid for the endpoint host")
-                }
+                ) => cause::NAME_MISMATCH,
                 rustls::Error::InvalidCertificate(
                     Cert::Expired
                     | Cert::ExpiredContext { .. }
                     | Cert::NotValidYet
                     | Cert::NotValidYetContext { .. },
-                ) => tls("the server certificate is expired or not yet valid"),
-                rustls::Error::InvalidCertificate(_) => tls("the server certificate is invalid"),
+                ) => cause::CERT_DATES,
+                rustls::Error::InvalidCertificate(_) => cause::CERT_INVALID,
                 rustls::Error::AlertReceived(Alert::ProtocolVersion)
                 | rustls::Error::PeerIncompatible(
                     Peer::ServerTlsVersionIsDisabledByOurConfig
                     | Peer::ServerDoesNotSupportTls12Or13
                     | Peer::SupportedVersionsExtensionRequired,
-                ) => tls("no common protocol version: prefixd requires TLS 1.3"),
-                rustls::Error::AlertReceived(Alert::HandshakeFailure)
-                | rustls::Error::PeerIncompatible(
+                ) => cause::NO_VERSION,
+                rustls::Error::PeerIncompatible(
                     Peer::NoKxGroupsInCommon | Peer::NoCipherSuitesInCommon,
-                ) => tls(
-                    "the server refused the handshake: no common key exchange group or \
-                     cipher suite",
-                ),
-                rustls::Error::AlertReceived(Alert::CertificateRequired) => {
-                    tls("the server requires a client certificate")
-                }
+                ) => cause::NO_KX_OR_SUITE,
+                rustls::Error::AlertReceived(Alert::HandshakeFailure) => cause::REFUSED,
+                rustls::Error::AlertReceived(Alert::NoApplicationProtocol) => cause::NO_H2,
+                rustls::Error::AlertReceived(Alert::CertificateRequired) => cause::CERT_REQUIRED,
                 rustls::Error::AlertReceived(
                     Alert::BadCertificate
                     | Alert::UnknownCA
                     | Alert::CertificateUnknown
                     | Alert::CertificateExpired
                     | Alert::CertificateRevoked
-                    | Alert::UnsupportedCertificate
-                    | Alert::AccessDenied,
-                ) => tls("the server refused the client certificate"),
-                rustls::Error::AlertReceived(_) => tls("the server sent a TLS alert"),
-                rustls::Error::PeerIncompatible(_) => tls("no common TLS parameters"),
+                    | Alert::UnsupportedCertificate,
+                ) => cause::CLIENT_CERT_REFUSED,
+                rustls::Error::AlertReceived(Alert::AccessDenied) => cause::ACCESS_DENIED,
+                rustls::Error::AlertReceived(_) => cause::ALERT,
+                rustls::Error::PeerIncompatible(_) => cause::NO_PARAMETERS,
                 rustls::Error::InvalidMessage(_)
                 | rustls::Error::PeerMisbehaved(_)
                 | rustls::Error::InappropriateMessage { .. }
-                | rustls::Error::InappropriateHandshakeMessage { .. } => {
-                    tls("the server did not speak TLS as expected; is the endpoint a TLS listener?")
-                }
-                _ => tls("TLS error"),
-            };
+                | rustls::Error::InappropriateHandshakeMessage { .. } => cause::NOT_TLS,
+                _ => cause::TLS,
+            });
         }
         // hyper-util's resolver failure; its type is private, its message fixed.
         if error.to_string() == "dns error" {
-            return Some("DNS lookup of the endpoint host failed".into());
+            return Some(cause::DNS);
         }
         if let Some(error) = error.downcast_ref::<std::io::Error>() {
-            let cause = match error.kind() {
-                ErrorKind::ConnectionRefused => "connection refused: nothing listens there",
-                ErrorKind::TimedOut => "connection timed out",
-                ErrorKind::NotFound => "no such socket",
-                ErrorKind::PermissionDenied => {
-                    "permission denied: a Unix socket and its directory must be owner-only"
-                }
-                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
-                    "host or network unreachable"
-                }
+            if let Some(Refusal(cause)) = error.get_ref().and_then(|inner| inner.downcast_ref()) {
+                return Some(cause);
+            }
+            return Some(match error.kind() {
+                ErrorKind::ConnectionRefused => cause::REFUSED_CONNECTION,
+                ErrorKind::TimedOut => cause::TIMED_OUT,
+                ErrorKind::NotFound => cause::NO_SOCKET,
+                ErrorKind::PermissionDenied => cause::PERMISSION_DENIED,
+                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => cause::UNREACHABLE,
                 ErrorKind::ConnectionReset
                 | ErrorKind::ConnectionAborted
                 | ErrorKind::BrokenPipe
-                | ErrorKind::UnexpectedEof => "the server closed the connection",
-                ErrorKind::Unsupported => "the server did not negotiate HTTP/2 (ALPN h2)",
+                | ErrorKind::UnexpectedEof => cause::CLOSED,
                 _ => continue,
-            };
-            return Some(cause.into());
+            });
         }
     }
     None
@@ -740,10 +812,7 @@ impl TlsDial {
                 .await?;
             // gRPC needs HTTP/2, which tonic's client also required.
             if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Unsupported,
-                    "HTTP/2 was not negotiated",
-                ));
+                return Err(std::io::Error::other(Refusal(cause::NO_H2)));
             }
             Ok(hyper_util::rt::TokioIo::new(tls))
         })
@@ -869,7 +938,7 @@ async fn connect_owner_socket(path: &std::path::Path) -> std::io::Result<tokio::
     let denied = || {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "rustbgpd socket must be owner-only",
+            Refusal(cause::NOT_OWNER_ONLY),
         )
     };
     let parent = path.parent().ok_or_else(denied)?;

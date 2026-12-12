@@ -405,9 +405,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rustbgpd connection failed`, so a wrong `ca_cert_path` showed its cause only
   in rustbgpd's log. The error is now
   `rustbgpd connection to <host:port> failed: <cause>`, and the cause names the
-  class: TLS unknown CA, name mismatch, no common protocol version or key
-  exchange group, a refused or unresolvable endpoint, or the connection
-  timeout. A timeout was `rustbgpd connection timed out` and now ends
+  class: TLS unknown CA, name mismatch, no common protocol version, a refused
+  handshake or client certificate, a missing HTTP/2, a refused or unresolvable
+  endpoint, or the connection timeout. A TLS alert cause names only what the
+  alert proves. A timeout was `rustbgpd connection timed out` and now ends
   `failed: connection timed out`. A Unix socket failure names `unix:<path>`.
   The `retrying rustbgpd RPC` log gains a `cause` field, and an RPC that fails
   while the channel reconnects ends its error with the cause. Causes are fixed

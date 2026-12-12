@@ -374,23 +374,37 @@ When prefixd cannot reach rustbgpd at startup, it exits with
 `rustbgpd connection to <host:port> failed: <cause>`. For a Unix endpoint the
 target is `unix:<path>`. The target is the endpoint's host and port, never its
 userinfo. The cause comes from the error's source chain, not from rustbgpd's
-log, and is one of these fixed phrases, so no token, credential path,
-certificate field or peer-supplied text reaches it:
+log, and is always one of these fixed phrases, so no token, credential path,
+certificate field or peer-supplied text reaches it. A TLS alert proves only
+what its description says, so an alert cause names the refusal and the
+Meaning column lists likely reasons.
 
 | Cause | Meaning |
 | --- | --- |
-| `TLS handshake failed: unknown CA: ...` | The speaker's certificate does not chain to `ca_cert_path`, or to the system store when it is unset. |
-| `TLS handshake failed: name mismatch: ...` | The certificate is not valid for the endpoint's host name or IP address. |
+| `TLS handshake failed: unknown CA: the server certificate does not chain to ca_cert_path (or to the system store when ca_cert_path is unset)` | The speaker's certificate does not chain to `ca_cert_path`, or to the system store when it is unset. |
+| `TLS handshake failed: name mismatch: the server certificate is not valid for the endpoint host` | The certificate is not valid for the endpoint's host name or IP address. |
 | `TLS handshake failed: the server certificate is expired or not yet valid` | Check the certificate dates and both clocks. |
+| `TLS handshake failed: the server certificate is invalid` | prefixd rejected the certificate for another reason, such as a bad signature or wrong key usage. |
 | `TLS handshake failed: no common protocol version: prefixd requires TLS 1.3` | The speaker, or a proxy in front of it, offers only TLS 1.2. |
-| `TLS handshake failed: the server refused the handshake: no common key exchange group or cipher suite` | The speaker offers neither ML-KEM nor P-384. |
+| `TLS handshake failed: the server refused the handshake` | The speaker sent `handshake_failure`: it found no acceptable parameters. For example, it supports neither ML-KEM nor P-384, no TLS 1.3 cipher suite prefixd offers, or no signature scheme prefixd accepts, or its policy refused. |
+| `TLS handshake failed: no common key exchange group or cipher suite` | prefixd itself found no key exchange group or cipher suite in common with the speaker. |
 | `TLS handshake failed: the server requires a client certificate` | Set `client_cert_path` and `client_key_path`. |
-| `TLS handshake failed: the server refused the client certificate` | The speaker does not trust the client certificate. |
-| `the server did not negotiate HTTP/2 (ALPN h2)` | The endpoint is not a gRPC listener. |
+| `TLS handshake failed: the server refused the client certificate` | The speaker rejected the client certificate, for example because it does not trust its issuer or the certificate expired. |
+| `TLS handshake failed: the server denied access, for example because its policy rejects the client certificate` | The speaker sent `access_denied`: its access control refused the connection after checking the credentials. |
+| `TLS handshake failed: the server sent a TLS alert` | The speaker sent another TLS alert. Check its log. |
+| `TLS handshake failed: no common TLS parameters` | The speaker lacks another TLS feature prefixd requires. |
+| `TLS handshake failed: the server did not speak TLS as expected; is the endpoint a TLS listener?` | The endpoint answered with something other than a valid TLS handshake, such as plaintext gRPC on an `https://` endpoint. |
+| `TLS handshake failed: TLS error` | Another TLS failure. |
+| `the server did not negotiate HTTP/2 (ALPN h2)` | The endpoint is not a gRPC listener: it did not select `h2`, or it advertises only other protocols such as `http/1.1`. |
 | `connection refused: nothing listens there` | No listener on that address and port. |
 | `DNS lookup of the endpoint host failed` | The host name does not resolve from the controller. |
+| `host or network unreachable` | No route to the endpoint from the controller. |
 | `connection timed out` | No connection and handshake within the ten-second budget. |
-| `no such socket` or `permission denied: ...` | The Unix socket is missing, or it or its directory is not owner-only. |
+| `the server closed the connection` | The speaker or something in the path reset or closed the connection during setup. |
+| `permission denied` | The operating system refused the connection, for example a local firewall or SELinux policy. |
+| `no such socket` | The Unix socket does not exist. |
+| `permission denied: a Unix socket and its directory must be owner-only` | The Unix socket or its directory is not owned by the controller's user, or is group- or world-accessible. |
+| `unclassified error` | The connection failed in a way prefixd does not classify. |
 
 The controller exits nonzero as before. A durable RPC that fails while the
 channel reconnects logs `retrying rustbgpd RPC` with the same phrase in its
