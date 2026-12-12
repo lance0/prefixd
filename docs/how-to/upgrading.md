@@ -1989,7 +1989,9 @@ would then write files that only you can read, and the controller, which runs
 as UID 999, could not read its configuration.
 
 On bare metal, apply the same order to the
-[bare-metal commands](#bare-metal-upgrade). The commands below also need `jq`
+[bare-metal commands](#bare-metal-upgrade), building the `v0.29.0` tag
+(`git fetch --tags origin && git checkout --detach v0.29.0`) rather than
+`main`. The commands below also need `jq`
 and a curl that reads headers from standard input with `-H @-` (curl 7.55 and
 later) on the host where you run them.
 
@@ -2234,9 +2236,17 @@ FastNetMon script.
    earlier run already saved the checkout: keep that file, because after the
    update this command would record the 0.29.0 checkout instead.
 
-   Update the checkout to the release, keeping your configuration and local
-   overrides as in [Docker Compose upgrade](#docker-compose-upgrade). Its
-   Compose file gives the controller a 65-second `stop_grace_period`: a
+   Update the checkout to the `v0.29.0` tag, keeping your configuration and
+   local overrides as in [Docker Compose upgrade](#docker-compose-upgrade):
+
+   ```bash
+   git fetch --tags origin && git checkout --detach v0.29.0
+   ```
+
+   Git keeps local edits that the release does not touch. If it refuses
+   because the checkout would overwrite one, it changes nothing: move that
+   edit aside, update, and apply it again. The release's Compose file gives
+   the controller a 65-second `stop_grace_period`: a
    30-second drain, then up to 30 seconds for open connections. Then check
    the updated configuration with the new image, while 0.28.0 still runs. The
    check reads the mounted files as the controller's user, UID 999, so it also
