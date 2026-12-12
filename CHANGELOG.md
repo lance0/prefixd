@@ -25,10 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [schema version 27](docs/how-to/upgrading.md#schema-version-27).
 
 - **Scrubber diversions end at the controller stop.** rustbgpd withdraws each
-  outstanding diversion's redirect within 30 seconds of the stop, and 0.29.0
-  starts with every profile unarmed and drains the saved diversions. Plan the
-  window for a time when no diversion is needed, or arm the profile and create
-  the diversion again after the post-upgrade checks; see
+  outstanding diversion's redirect within the remaining lease window after the
+  stop: normally 30 seconds, up to 2 minutes. 0.29.0 starts with every profile
+  unarmed and drains the saved diversions. Plan the window for a time when no
+  diversion is needed, or arm the profile and create the diversion again after
+  the post-upgrade checks; see
   [step 2 of the procedure](docs/how-to/upgrading.md#2-upgrade).
 
 - **The native HTTPS listener refuses TLS 1.2 and plain X25519 or P-256 key

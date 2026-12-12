@@ -2224,11 +2224,13 @@ FastNetMon script.
    `.prefixd`, beside the backup that step 4 writes:
 
    ```bash
-   git rev-parse HEAD > .prefixd/pre-0.29.0.checkout && cat .prefixd/pre-0.29.0.checkout
+   ref=$(git rev-parse HEAD) && (set -C; echo "$ref" > .prefixd/pre-0.29.0.checkout) &&
+     cat .prefixd/pre-0.29.0.checkout
    ```
 
-   It must print a commit ID. Run it only before the update; afterward it
-   would record the 0.29.0 checkout instead.
+   It must print a commit ID. If the shell refuses to overwrite the file, an
+   earlier run already saved the checkout: keep that file, because after the
+   update this command would record the 0.29.0 checkout instead.
 
    Update the checkout to the release, keeping your configuration and local
    overrides as in [Docker Compose upgrade](#docker-compose-upgrade). Its
@@ -2307,12 +2309,13 @@ FastNetMon script.
    and run the query again. Do not stop a controller until it prints nothing.
 3. **Outstanding scrubber diversions end at this stop.** A controller stops
    renewing a diversion's speaker lease as soon as its drain begins, and
-   rustbgpd withdraws the redirect within 30 seconds. 0.29.0 starts with every
-   scrubber profile unarmed and drains the saved diversions to `withdrawn`,
-   without announcing them again. Plan the window for a time when no diversion
-   is needed, or after [step 3](#3-check-after-the-upgrade), arm the profile
-   and create again any diversion you still need. GoBGP deployments have no
-   diversions: scrubber diversion needs the rustbgpd backend.
+   rustbgpd withdraws the redirect within the remaining lease window: normally
+   30 seconds, up to 2 minutes. 0.29.0 starts with every scrubber profile
+   unarmed and drains the saved diversions to `withdrawn`, without announcing
+   them again. Plan the window for a time when no diversion is needed, or
+   after [step 3](#3-check-after-the-upgrade), arm the profile and create
+   again any diversion you still need. GoBGP deployments have no diversions:
+   scrubber diversion needs the rustbgpd backend.
 
    Stop **every controller that shares the database**, including standbys on
    other hosts. Keep PostgreSQL and the speaker running, and do not use
@@ -2486,11 +2489,17 @@ Then check that:
   rustbgpd's 2-minute cap on a lease window that an earlier controller
   issued, then records each saved diversion as `withdrawn`, which removes it
   from the list, usually within 3 minutes of its start. Run this until it
-  prints nothing:
+  prints nothing. It reads the list before filtering it, so a failed request,
+  such as a standby controller or a rejected token, prints `FAIL:` instead of
+  an empty list:
 
   ```bash
-  docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin "$PREFIXD_SERVICE" \
-    prefixdctl diversions list < .prefixd/cli.token | jq -r '.[] | "\(.id) \(.status)"'
+  if out=$(docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin "$PREFIXD_SERVICE" \
+      prefixdctl diversions list < .prefixd/cli.token); then
+    printf '%s\n' "$out" | jq -r '.[] | "\(.id) \(.status)"'
+  else
+    echo "FAIL: could not list diversions" >&2
+  fi
   ```
 
   A profile cannot be armed while it has an outstanding diversion. Once the
@@ -2614,25 +2623,27 @@ rollback cannot tell the two releases' changes apart. Then:
    prefix playbook, which 0.28.0 refuses at load; see
    [detector prefix events and downgrade](#detector-prefix-events-and-downgrade).
    0.28.0 refuses a playbook by its vector and scope, whatever its name, and
-   accepts a host `udp_amplification` playbook. This block prints the name
-   line of each playbook whose `match` has both `vector: udp_amplification`
-   and `scope: prefix`, and skips comments, such as the commented example in
-   the shipped file:
+   accepts a host `udp_amplification` playbook. Check the configuration with
+   0.28.0's own validation. Compose runs the 0.28.0 image with the
+   controller's user, environment and mounts, so it reads the configuration
+   volume's `playbooks.yaml` and the checkout's `configs/prefixd.yaml`
+   (`configs/prefixd-gobgp.yaml` for GoBGP), with any credential and
+   certificate files they name, as the 0.28.0 controller will after step 7:
 
    ```bash
-   if playbooks=$(docker compose exec -T "$PREFIXD_SERVICE" cat /etc/prefixd/playbooks.yaml); then
-     printf '%s\n' "$playbooks" | awk '{ sub(/(^|[[:space:]])#.*/, "") }
-       /^[[:space:]]*-[[:space:]]*name:/ { if (amp && pfx) print name; name = $0; amp = pfx = 0 }
-       /vector:[[:space:]]*["\047]?udp_amplification["\047]?([[:space:],}]|$)/ { amp = 1 }
-       /scope:[[:space:]]*["\047]?prefix["\047]?([[:space:],}]|$)/ { pfx = 1 }
-       END { if (amp && pfx) print name }'
-   else
-     echo "cannot read playbooks.yaml: check it before you continue" >&2
-   fi
+   PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.28.0 \
+     docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check
    ```
 
-   It must print nothing. Remove each playbook it names, reload, and run it
-   again.
+   It must print `configuration OK:`. Otherwise it exits nonzero and names
+   each refused playbook, for example
+   `playbook[5] ("reflector_prefix"): prefix playbooks support udp_flood, syn_flood and ack_flood only`.
+   It also fails if it cannot read `playbooks.yaml`, and on anything else
+   that 0.28.0 refuses at load. Remove each playbook it names, reload, and
+   run the check again. A line that names an unknown key, such as
+   `http.auth.oidc`, is not a failure: 0.28.0 ignores that key, so directory
+   sign-in stops after the rollback. On bare metal, run the 0.28.0 binary's
+   `prefixd --check --config /etc/prefixd` as the service user.
 2. Withdraw every mitigation created after the backup, and let 0.29.0
    complete every pending withdrawal on the original speaker target. End every
    scrubber diversion created after the backup with
@@ -3041,11 +3052,11 @@ rollback cannot tell the two releases' changes apart. Then:
    signed-in Admin session, so open a temporary ingress that listens only on
    the controller host's loopback address. Step 7 stopped the Compose
    ingress, so host port 80 is normally free. If that port or the container
-   name is taken, change `ingress_port` or `ingress_name`, and keep the
-   `127.0.0.1` address:
+   name is taken, set `ingress_port` or `ingress_name` before you run the
+   block, and keep the `127.0.0.1` address:
 
    ```bash
-   ingress_name=prefixd-rollback-ingress ingress_port=80
+   ingress_name=${ingress_name:-prefixd-rollback-ingress} ingress_port=${ingress_port:-80}
    docker compose run -d --rm --no-deps --name "$ingress_name" \
      -p "127.0.0.1:$ingress_port:80" nginx
    ```
@@ -3057,11 +3068,11 @@ rollback cannot tell the two releases' changes apart. Then:
    `reset password` and give it to the account's owner.
    Both end the account's restored sessions. Accounts created after the backup
    are gone; create again any that are still needed. Then close the temporary
-   ingress, start the Compose ingress again and resume inputs. Use the name
-   you chose above:
+   ingress, start the Compose ingress again and resume inputs. In a new
+   shell, set `ingress_name` again first if you chose your own:
 
    ```bash
-   ingress_name=prefixd-rollback-ingress
+   ingress_name=${ingress_name:-prefixd-rollback-ingress}
    docker stop "$ingress_name"
    docker compose up -d --no-deps nginx
    ```
