@@ -1905,7 +1905,8 @@ to alert destinations as needed.
 | `PREFIXD_TOKEN_FILE` | File holding prefixdctl's API token, such as `/dev/stdin`; conflicts with `PREFIXD_TOKEN` | None |
 | `PREFIXD_API` | API URL for prefixdctl; the Compose controller services set `http://127.0.0.1:8080` | `http://127.0.0.1` |
 | `PREFIXD_API_TOKEN` | No longer read. The controller logs a warning naming it, `prefixd --check` prints one, and prefixdctl warns when it is set without `PREFIXD_TOKEN` or `PREFIXD_TOKEN_FILE`; none of them refuses | None |
-| `POSTGRES_PASSWORD` | Compose only: the PostgreSQL password, required; `scripts/compose-bootstrap.sh env` writes one into `.env` | None; Compose refuses to start |
+| `POSTGRES_PASSWORD` | Compose only: the PostgreSQL password, required; `scripts/compose-bootstrap.sh env <profile>` writes one into `.env` | None; Compose refuses to start |
+| `COMPOSE_PROFILES` | Compose only: the speaker profile, `rustbgpd` or `gobgp`, so commands without `--profile`, `down` included, act on the controller and speaker; `scripts/compose-bootstrap.sh env <profile>` writes it into `.env`. An explicit `--profile` replaces it for one command, and a value in the shell overrides `.env` | None; plain commands skip the controller and speaker |
 | `RUST_LOG` | Complete tracing filter override | Configured filter; default `info` quiets PostgreSQL notices |
 | `DATABASE_URL` | PostgreSQL connection | Config value |
 

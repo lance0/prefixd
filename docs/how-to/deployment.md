@@ -571,16 +571,17 @@ postgres:
   environment:
     POSTGRES_DB: prefixd
     POSTGRES_USER: prefixd
-    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env generates one}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one}
   volumes:
     - postgres-data:/var/lib/postgresql/data
 ```
 
 There is no default password: Compose refuses to start until `.env` sets
-`POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env` writes a random one,
-mode 0600, on a fresh checkout. PostgreSQL keeps the password its data volume
-was created with, so changing the variable later locks the controller out
-until you also change it in the database.
+`POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env rustbgpd` (or `gobgp`)
+writes a random one, mode 0600, on a fresh checkout, and records that profile
+as `COMPOSE_PROFILES`. PostgreSQL keeps the password its data volume was
+created with, so changing the variable later locks the controller out until
+you also change it in the database.
 
 ### External PostgreSQL
 
