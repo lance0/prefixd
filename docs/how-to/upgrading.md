@@ -404,8 +404,8 @@ docker compose --profile rustbgpd config --quiet
 
 A `POSTGRES_PASSWORD` exported in your shell overrides `.env` for every
 Compose command; keep it unset, or set to the same value. Do not expect
-`scripts/compose-bootstrap.sh env` to set an existing stack's password: it
-refuses when a PostgreSQL volume exists, or when it cannot list volumes,
+`scripts/compose-bootstrap.sh env <profile>` to set an existing stack's
+password: it refuses when a PostgreSQL volume exists, or when it cannot list volumes,
 because a new random password would lock the controller out of its database.
 A controller that cannot authenticate to PostgreSQL cannot start, and with leased FlowSpec its rules lapse within one
 lease while it is down.
@@ -1718,8 +1718,8 @@ Select exactly one profile and its matching controller service:
 
 The examples below use rustbgpd. For GoBGP, substitute both the profile and
 controller service. A command without `--profile` selects a controller only
-through `COMPOSE_PROFILES` in `.env`, which `scripts/compose-bootstrap.sh env`
-records; an explicit `--profile` replaces it for that command. Do not enable
+through `COMPOSE_PROFILES` in `.env`, which
+`scripts/compose-bootstrap.sh env <profile>` records; an explicit `--profile` replaces it for that command. Do not enable
 both profiles. Profile selection does not change an existing database's
 speaker ownership binding.
 
@@ -2542,23 +2542,26 @@ On Compose, record the speaker profile in `.env` once, if an earlier bootstrap
 did not. Without it, a plain `docker compose down` stops PostgreSQL, nginx and
 the dashboard but leaves the controller and speaker running, so the speaker
 keeps announcing under a controller in standby. Run
-`scripts/compose-bootstrap.sh env` from the updated checkout: it adds the line
-and keeps the password `.env` already sets. It refuses, and changes nothing,
-when `.env` has no password or records another profile. Then list the
-services that plain commands act on.
-Use `config --services`, not `ps`: `ps` lists every running container of the
+`scripts/compose-bootstrap.sh env "$PREFIXD_PROFILE"` from the updated
+checkout: it adds the line and keeps the password `.env` already sets. It
+refuses, and changes nothing, when `.env` has no password or records another
+profile. Then check that plain commands act on the controller and the speaker,
+whose service is named after the profile, `rustbgpd` or `gobgp`. Use
+`config --services`, not `ps`: `ps` lists every running container of the
 project whether or not a profile selects it.
 
 ```bash
 scripts/compose-bootstrap.sh env "$PREFIXD_PROFILE"
-docker compose config --services
+services=$(docker compose config --services) &&
+  printf '%s\n' "$services" | grep -qx "$PREFIXD_SERVICE" &&
+  printf '%s\n' "$services" | grep -qx "$PREFIXD_PROFILE" &&
+  echo OK || { echo "FAIL: plain docker compose commands miss the controller or speaker; check COMPOSE_PROFILES in .env"; false; }
 ```
 
-The list must include `$PREFIXD_SERVICE` and the speaker, `rustbgpd` or
-`gobgp`. Adding `COMPOSE_PROFILES=rustbgpd` (or `gobgp`) to `.env` yourself
-does the same. The line changes no running container, and the commands in
-this guide keep working: their explicit `--profile` replaces it for that
-command.
+It must print `OK`. Adding `COMPOSE_PROFILES=rustbgpd` (or `gobgp`) to `.env`
+yourself does the same. The line changes no running container, and the
+commands in this guide keep working: their explicit `--profile` replaces it
+for that command.
 
 When every check passes, resume the inputs.
 

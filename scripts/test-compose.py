@@ -132,7 +132,9 @@ class Profiles(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("required variable POSTGRES_PASSWORD is missing", result.stderr)
-                self.assertIn("scripts/compose-bootstrap.sh env", result.stderr)
+                self.assertIn(
+                    "scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one", result.stderr
+                )
 
     def test_env_profile_covers_plain_commands_and_a_flag_replaces_it(self):
         # The bootstrap records COMPOSE_PROFILES in .env, so plain commands

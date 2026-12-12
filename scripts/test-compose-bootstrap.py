@@ -361,7 +361,9 @@ class EnvFile(Harness):
         text = self.env_file().read_text()
         self.assertRegex(text, r"^POSTGRES_PASSWORD=[0-9a-f]{64}\nCOMPOSE_PROFILES=rustbgpd\n$")
         self.assert_private(self.env_file())
-        self.assertNotIn(text.split("=")[1].strip(), result.stdout + result.stderr)
+        password = re.search(r"^POSTGRES_PASSWORD=(.*)$", text, re.MULTILINE).group(1)
+        self.assertRegex(password, r"^[0-9a-f]{64}$")
+        self.assertNotIn(password, result.stdout + result.stderr)
 
     def test_existing_env_is_extended_or_kept(self):
         self.env_file().write_text("COMPOSE_FILE=a.yml:b.yml")
@@ -432,6 +434,77 @@ class EnvFile(Harness):
         )
         self.assertFalse((self.repo / ".env.lock").exists())
 
+    def test_a_rerun_changes_no_byte_of_an_existing_env_or_token(self):
+        # CRLF, comments, an unquoted inline comment and no final newline: the
+        # profile is added after the existing bytes, which stay as they were.
+        original = (
+            b"# local settings\r\nCOMPOSE_FILE=a.yml:b.yml\r\n"
+            b"POSTGRES_PASSWORD = \"kept-'secret'#1\" # set by hand"
+        )
+        self.env_file().write_bytes(original)
+        self.env_file().chmod(0o644)
+        self.tokens.mkdir(mode=0o700)
+        (self.tokens / "cli.token").write_bytes(b"kept-token\n")
+        result = self.run_script("env", "rustbgpd", pg_volume="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Kept the POSTGRES_PASSWORD", result.stdout)
+        self.assertNotIn("kept-'secret'", result.stdout + result.stderr)
+        self.assertEqual(self.env_file().read_bytes(), original + b"\nCOMPOSE_PROFILES=rustbgpd\n")
+        self.assert_private(self.env_file())
+        written = self.env_file().read_bytes()
+        result = self.run_script("env", "rustbgpd", pg_volume="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.env_file().read_bytes(), written)
+        self.assertEqual((self.tokens / "cli.token").read_bytes(), b"kept-token\n")
+        self.assertEqual(
+            sorted(p.name for p in self.repo.iterdir()), [".env", ".prefixd", "scripts"]
+        )
+        self.assertFalse(self.calls("volume ls"))
+
+    def test_password_lines_are_read_as_compose_reads_them(self):
+        for line in ("POSTGRES_PASSWORD: kept", "export POSTGRES_PASSWORD='kept'"):
+            with self.subTest(line=line):
+                self.env_file().write_text(f"{line}\n")
+                result = self.run_script("env", "rustbgpd", pg_volume="1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    self.env_file().read_text(), f"{line}\nCOMPOSE_PROFILES=rustbgpd\n"
+                )
+        for line, message in (
+            ("POSTGRES_PASSWORD=''", "is empty"),
+            ('POSTGRES_PASSWORD="" # unset', "is empty"),
+            ('POSTGRES_PASSWORD="canary-secret', "does not close it"),
+            ("POSTGRES_PASSWORD=\"canary-secret'", "does not close it"),
+            ('POSTGRES_PASSWORD="canary"-secret', "text after its closing quote"),
+        ):
+            with self.subTest(line=line):
+                self.env_file().write_text(f"{line}\n")
+                result = self.run_script("env", "rustbgpd")
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("canary", result.stdout + result.stderr)
+                self.assertEqual(self.env_file().read_text(), f"{line}\n")
+        self.assertFalse(self.calls("volume ls"))
+
+    def test_an_unreadable_env_is_refused_in_both_modes_and_left_unchanged(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads any file")
+        content = "POSTGRES_PASSWORD=x\n"
+        self.env_file().write_text(content)
+        self.addCleanup(self.env_file().chmod, 0o600)
+        for mode in (0o200, 0o000):
+            for args in (("env", "rustbgpd"), ("rustbgpd",)):
+                with self.subTest(mode=oct(mode), args=args):
+                    self.env_file().chmod(mode)
+                    result = self.run_script(*args)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("cannot read", result.stderr)
+                    self.assertEqual(stat.S_IMODE(self.env_file().stat().st_mode), mode)
+                    self.env_file().chmod(0o600)
+                    self.assertEqual(self.env_file().read_text(), content)
+        self.assertFalse(self.calls(), "a refused run called docker")
+        self.assertFalse((self.repo / ".env.lock").exists())
+
     def test_a_failed_volume_listing_writes_no_password(self):
         result = self.run_script("env", "rustbgpd", volume_fail="1")
         self.assertNotEqual(result.returncode, 0)
@@ -465,8 +538,14 @@ class Profile(Harness):
     def env_file(self):
         return self.repo / ".env"
 
-    def test_env_requires_a_profile(self):
-        for args in (("env",), ("env", "both")):
+    def test_env_requires_a_profile_and_nothing_more(self):
+        for args in (
+            ("env",),
+            ("env", "both"),
+            ("env", "rustbgpd", "gobgp"),
+            ("env", "rustbgpd", ""),
+            ("rustbgpd", "gobgp"),
+        ):
             with self.subTest(args=args):
                 result = self.run_script(*args)
                 self.assertEqual(result.returncode, 2)
@@ -509,31 +588,59 @@ class Profile(Harness):
         self.assertFalse(self.calls("volume ls"))
 
     def test_equivalent_spellings_are_kept(self):
+        # Each makes Compose 2.24.4 and 5.1.0 select exactly the rustbgpd profile.
         for line in (
             'COMPOSE_PROFILES="rustbgpd"',
+            "COMPOSE_PROFILES='rustbgpd'",
             "export COMPOSE_PROFILES='rustbgpd'",
+            "export\tCOMPOSE_PROFILES=rustbgpd",
             "  COMPOSE_PROFILES = rustbgpd ",
+            "COMPOSE_PROFILES: rustbgpd",
+            "COMPOSE_PROFILES=rustbgpd # speaker",
+            'COMPOSE_PROFILES="rustbgpd" # speaker',
+            'COMPOSE_PROFILES="rustbgpd"# speaker',
+            "COMPOSE_PROFILES=rustbgpd\r",
+            'COMPOSE_PROFILES="rustbgpd"\r',
         ):
             with self.subTest(line=line):
-                content = f"POSTGRES_PASSWORD=x\n{line}\n"
-                self.env_file().write_text(content)
+                content = f"POSTGRES_PASSWORD=x\n{line}\n".encode()
+                self.env_file().write_bytes(content)
                 result = self.run_script("env", "rustbgpd")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.env_file().read_text(), content)
+                self.assertEqual(self.env_file().read_bytes(), content)
+                result = self.run_script("rustbgpd", admin="1")
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_empty_duplicate_and_mixed_values_are_refused(self):
         for line, message in (
             ("COMPOSE_PROFILES=", "is empty"),
             ("COMPOSE_PROFILES=rustbgpd\nCOMPOSE_PROFILES=rustbgpd", "more than once"),
-            ("COMPOSE_PROFILES=rustbgpd,gobgp", "not rustbgpd"),
+            ('COMPOSE_PROFILES=""', "is empty"),
+            ("COMPOSE_PROFILES=rustbgpd,gobgp", "not rustbgpd or gobgp"),
+            # Compose reads each of these as something other than one profile,
+            # or refuses the file.
+            ('COMPOSE_PROFILES="rust bgpd"', "not rustbgpd or gobgp"),
+            ('COMPOSE_PROFILES=" rustbgpd "', "not rustbgpd or gobgp"),
+            ("COMPOSE_PROFILES=rust bgpd", "not rustbgpd or gobgp"),
+            ("COMPOSE_PROFILES=rustbgpd# speaker", "not rustbgpd or gobgp"),
+            ("COMPOSE_PROFILES=rustbgpd\t# speaker", "not rustbgpd or gobgp"),
+            ("COMPOSE_PROFILES=${PROFILE:-rustbgpd}", "not rustbgpd or gobgp"),
+            ("COMPOSE_PROFILES=\"rustbgpd'", "does not close it"),
+            ("COMPOSE_PROFILES='rustbgpd\"", "does not close it"),
+            ('COMPOSE_PROFILES="rustbgpd', "does not close it"),
+            ('COMPOSE_PROFILES="rustbgpd" gobgp', "text after its closing quote"),
+            ("COMPOSE_PROFILES=rustbgpd\nexport COMPOSE_PROFILES=rustbgpd", "more than once"),
+            ("COMPOSE_PROFILES=rustbgpd\nCOMPOSE_PROFILES: gobgp", "more than once"),
         ):
             with self.subTest(line=line):
-                content = f"POSTGRES_PASSWORD=x\n{line}\n"
-                self.env_file().write_text(content)
-                result = self.run_script("env", "rustbgpd")
-                self.assertEqual(result.returncode, 1, result.stdout)
-                self.assertIn(message, result.stderr)
-                self.assertEqual(self.env_file().read_text(), content)
+                content = f"POSTGRES_PASSWORD=x\n{line}\n".encode()
+                self.env_file().write_bytes(content)
+                for args in (("env", "rustbgpd"), ("rustbgpd",)):
+                    result = self.run_script(*args)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(self.env_file().read_bytes(), content)
+        self.assertFalse(self.calls(), "a refused run called docker")
 
     def test_a_shell_profile_that_differs_is_refused_in_both_modes(self):
         for value in ("gobgp", ""):

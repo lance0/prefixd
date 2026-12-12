@@ -571,7 +571,7 @@ postgres:
   environment:
     POSTGRES_DB: prefixd
     POSTGRES_USER: prefixd
-    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env generates one}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one}
   volumes:
     - postgres-data:/var/lib/postgresql/data
 ```

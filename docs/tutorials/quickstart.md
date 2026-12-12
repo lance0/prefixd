@@ -387,8 +387,8 @@ not expire rules.
 
 `docker-compose.yml` fixes the host ports, and no setting changes them. If one
 is already in use, change it in a Compose override file after
-`scripts/compose-bootstrap.sh env` and before you start the stack. Compose
-reads `docker-compose.override.yml` from the repository root after
+`scripts/compose-bootstrap.sh env <profile>` and before you start the stack.
+Compose reads `docker-compose.override.yml` from the repository root after
 `docker-compose.yml`, and `!override` replaces a service's port list
 instead of adding to it. For example, to serve the dashboard and API on port
 8080 and, for a local trial with no router, not publish BGP port 179:
@@ -415,8 +415,8 @@ Prometheus and Grafana take the same form, with their container ports 9090
 and 3000; keep the `127.0.0.1:` prefix so they stay on loopback, for example
 `"127.0.0.1:9092:9090"`. A router peers with the speaker on port 179, so
 restore that mapping before you peer with one. Check the merged configuration;
-it needs the password that `scripts/compose-bootstrap.sh env` writes, and
-without it fails with `required variable POSTGRES_PASSWORD is missing`:
+it needs the password that `scripts/compose-bootstrap.sh env <profile>`
+writes, and without it fails with `required variable POSTGRES_PASSWORD is missing`:
 
 ```bash
 docker compose --profile rustbgpd config nginx rustbgpd | grep -E '^  (nginx|rustbgpd):|published'

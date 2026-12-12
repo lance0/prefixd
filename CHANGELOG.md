@@ -122,7 +122,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adds `COMPOSE_PROFILES`. Then `docker compose config --services` must list
   the controller and speaker. `scripts/compose-bootstrap.sh env` now requires
   the profile, and `scripts/compose-bootstrap.sh rustbgpd|gobgp` refuses to
-  run until `.env` records it. See
+  run until `.env` records it. Both read `.env` as Compose does and refuse an
+  unreadable `.env`, mismatched quotes, or a `COMPOSE_PROFILES` that is not
+  exactly `rustbgpd` or `gobgp`, changing nothing. See
   [step 3](docs/how-to/upgrading.md#3-check-after-the-upgrade).
 
 - **Over HTTP/1, a response sent before the request body was fully read now includes

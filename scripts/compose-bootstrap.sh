@@ -38,9 +38,10 @@ die() {
 
 mode=${1:-}
 profile=$mode
-[[ "$mode" != env ]] || profile=${2:-}
-case "$profile" in
-    rustbgpd | gobgp) ;;
+arguments=1
+[[ "$mode" != env ]] || { profile=${2:-} && arguments=2; }
+case "$#:$profile" in
+    "$arguments:rustbgpd" | "$arguments:gobgp") ;;
     *)
         echo "usage: $0 env rustbgpd|gobgp, then $0 rustbgpd|gobgp" >&2
         exit 2
@@ -66,31 +67,73 @@ env_file=$root/.env
 
 switch_help="a deployment runs one speaker profile. To switch speakers, follow the drained target transfer in docs/how-to/upgrading.md, stop the stack with 'docker compose down' (never -v), then change COMPOSE_PROFILES in $env_file"
 
-# Sets $recorded to the profile .env records, or to nothing when no line sets
-# it; dies on a line it cannot trust, and on a different profile.
-read_recorded_profile() {
-    local line
-    recorded=
-    [[ -e "$env_file" ]] && line=$(grep -E '^[[:space:]]*(export[[:space:]]+)?COMPOSE_PROFILES[[:space:]]*=' "$env_file") ||
-        return 0
-    [[ "$line" != *$'\n'* ]] || die "$env_file sets COMPOSE_PROFILES more than once; keep one"
-    line=${line#*=}
-    line=${line//[[:space:]]/}
-    line=${line#[\"\']}
-    line=${line%[\"\']}
-    [[ -n "$line" ]] || die "COMPOSE_PROFILES in $env_file is empty; set it to $profile or delete the line"
-    [[ "$line" == "$profile" ]] || die "$env_file records COMPOSE_PROFILES=$line, not $profile; $switch_help"
-    recorded=$line
+# Sets $value to what .env assigns to $1, read the way Compose reads it, and
+# $found to whether a line assigns it. Compose takes `KEY=VALUE`, `KEY: VALUE`
+# and `export KEY=VALUE`, ignores whitespace around the value and a CR line
+# end, keeps a quoted value's content as written, and ends an unquoted value
+# at " #". Dies when .env cannot be read, since an unreadable file is not one
+# without the line, and on any form it cannot read exactly. Never prints the
+# value: it may be a secret.
+read_env() {
+    local key=$1 line status=0 quote rest
+    value='' found=''
+    [[ -e "$env_file" ]] || return 0
+    line=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*[=:]" "$env_file") || status=$?
+    [[ $status -le 1 ]] || die "cannot read $env_file (see the error above); fix its permissions, then rerun"
+    [[ $status -eq 0 ]] || return 0
+    [[ "$line" != *$'\n'* ]] || die "$env_file sets $key more than once; keep one"
+    found=1
+    line=${line#*"$key"}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line:1}
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    quote=${line:0:1}
+    if [[ "$quote" == '"' || "$quote" == "'" ]]; then
+        rest=${line:1}
+        [[ "$rest" == *"$quote"* ]] ||
+            die "$key in $env_file opens a $quote quote and does not close it with the same quote"
+        value=${rest%%"$quote"*}
+        rest=${rest#*"$quote"}
+        rest=${rest#"${rest%%[![:space:]]*}"}
+        [[ -z "$rest" || "$rest" == "#"* ]] ||
+            die "$key in $env_file has text after its closing quote; quote the whole value once"
+    else
+        value=${line%% #*}
+        value=${value%"${value##*[![:space:]]}"}
+    fi
 }
 
-# Appends one line to .env, mode 0600, after a missing final newline.
-append_env() {
-    touch "$env_file"
-    chmod 0600 "$env_file"
-    if [[ -s "$env_file" && -n "$(tail -c 1 "$env_file")" ]]; then
-        printf '\n' >>"$env_file"
+# Sets $recorded to the profile .env records, or to nothing when no line sets
+# it; dies on a value that is not exactly one profile, and on a different one.
+read_recorded_profile() {
+    read_env COMPOSE_PROFILES
+    recorded=
+    [[ -n "$found" ]] || return 0
+    [[ -n "$value" ]] || die "COMPOSE_PROFILES in $env_file is empty; set it to $profile or delete the line"
+    case "$value" in
+        rustbgpd | gobgp) ;;
+        *) die "COMPOSE_PROFILES in $env_file is '$value', not rustbgpd or gobgp; set it to exactly $profile" ;;
+    esac
+    [[ "$value" == "$profile" ]] || die "$env_file records COMPOSE_PROFILES=$value, not $profile; $switch_help"
+    recorded=$value
+}
+
+# Writes .env once with its current bytes and the lines in $additions:
+# a private temporary file in the same directory, renamed over .env, so a
+# failure leaves the old file whole.
+write_env() {
+    env_temporary=$(mktemp "$root/.env.XXXXXX")
+    if [[ -e "$env_file" ]]; then
+        cat "$env_file" >"$env_temporary"
+        if [[ -s "$env_temporary" && -n "$(tail -c 1 "$env_temporary")" ]]; then
+            printf '\n' >>"$env_temporary"
+        fi
     fi
-    printf '%s\n' "$1" >>"$env_file"
+    printf '%s\n' "${additions[@]}" >>"$env_temporary"
+    chmod 0600 "$env_temporary"
+    mv -f "$env_temporary" "$env_file"
+    env_temporary=
 }
 
 if [[ "$mode" == env ]]; then
@@ -107,22 +150,22 @@ if [[ "$mode" == env ]]; then
             die "another 'env' run holds $env_lock; if none is running, remove that directory and rerun"
         die "cannot create the lock directory $env_lock; check that you may write to $root"
     fi
-    trap 'rmdir "$env_lock"' EXIT
+    env_temporary=
+    trap 'rm -f "$env_temporary"; rmdir "$env_lock"' EXIT
     # Check the profile before writing anything, so a refusal changes nothing.
     read_recorded_profile
-    assignment='^[[:space:]]*(export[[:space:]]+)?POSTGRES_PASSWORD='
-    if [[ -e "$env_file" ]] && current=$(grep -E "$assignment" "$env_file"); then
-        [[ "$current" != *$'\n'* ]] || die "$env_file sets POSTGRES_PASSWORD more than once; keep one"
-        case "${current#*=}" in
-            "" | '""' | "''")
+    additions=()
+    read_env POSTGRES_PASSWORD
+    if [[ -n "$found" ]]; then
+        case "$value" in
+            "")
                 die "POSTGRES_PASSWORD in $env_file is empty; on an existing stack set the password its database was created with, otherwise delete the line and rerun"
                 ;;
             prefixd_secret | your-secure-password)
                 echo "warning: POSTGRES_PASSWORD is a published example value; PostgreSQL is not published, but change it in the database and in $env_file when you can" >&2
                 ;;
         esac
-        chmod 0600 "$env_file"
-        echo "Kept the POSTGRES_PASSWORD in $env_file; mode 0600."
+        kept_password=1
     else
         # A database created earlier keeps its password; a new one would lock the
         # controller out of it. Compose needs some value only to name the project.
@@ -138,13 +181,23 @@ if [[ "$mode" == env ]]; then
         fi
         password=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
         [[ ${#password} -eq 64 ]] || die "could not read 32 random bytes"
-        append_env "POSTGRES_PASSWORD=$password"
+        additions+=("POSTGRES_PASSWORD=$password")
+        kept_password=
+    fi
+    [[ -n "$recorded" ]] || additions+=("COMPOSE_PROFILES=$profile")
+    if ((${#additions[@]})); then
+        write_env
+    else
+        chmod 0600 "$env_file"
+    fi
+    if [[ -n "$kept_password" ]]; then
+        echo "Kept the POSTGRES_PASSWORD in $env_file; mode 0600."
+    else
         echo "Wrote a random POSTGRES_PASSWORD to $env_file (mode 0600). The database is created with it, so keep it."
     fi
     if [[ -n "$recorded" ]]; then
         echo "Kept COMPOSE_PROFILES=$profile in $env_file."
     else
-        append_env "COMPOSE_PROFILES=$profile"
         echo "Recorded COMPOSE_PROFILES=$profile in $env_file, so plain docker compose commands, down included, also cover the controller and speaker."
     fi
     exit 0
