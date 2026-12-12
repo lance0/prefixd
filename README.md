@@ -26,13 +26,15 @@ to announce a FlowSpec rule with a mandatory TTL. No detector speaks BGP.
 **Status:** pre-1.0. The `/v1/` API is stable within 0.x: a breaking change is
 called out in its release's upgrade notes
 ([API versioning](docs/reference/api-versioning.md)). The latest release,
-[v0.28.0](https://github.com/lance0/prefixd/releases/tag/v0.28.0), adds
-source-bound API tokens, recoverable detector admissions and lease-risk
-visibility. Shared bearer credentials are removed, and the database upgrade is
-one-way: stop every controller sharing the database for one maintenance window.
-rustbgpd v0.83.0 or later is required (Compose pins v0.83.0). Follow the
-[upgrade guide](docs/how-to/upgrading.md#v0270--0280) before replacing the
-controller or detector credentials.
+[v0.29.0](https://github.com/lance0/prefixd/releases/tag/v0.29.0), adds
+optional dashboard sign-in through OpenID Connect, reflector source-port prefix
+rules and FastNetMon Advanced total-hostgroup alerts. The native HTTPS listener
+and the rustbgpd client now require TLS 1.3 with post-quantum or P-384 key
+exchange, and the database upgrade is one-way: stop every controller sharing
+the database for one maintenance window. rustbgpd v0.83.0 or later is required
+(Compose pins v0.83.0); v0.87.0 and later negotiate post-quantum key exchange.
+Follow the [upgrade guide](docs/how-to/upgrading.md#v0280--0290) before
+replacing the controller.
 
 ## Choose your path
 

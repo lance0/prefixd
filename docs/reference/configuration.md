@@ -2040,7 +2040,7 @@ check the new image against the deployment's config volume before replacing the
 controller. Export the image once so the check and the restart use the same one:
 
 ```bash
-export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.28.0
+export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.0
 docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
 docker compose --profile rustbgpd up -d --no-build
 ```

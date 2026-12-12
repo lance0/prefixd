@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-12
+
+prefixd 0.29.0 adds optional dashboard sign-in through OpenID Connect, with
+roles from directory groups and permanent audit IDs for directory accounts. A
+deployment without an `oidc` block keeps the single local operator path. Detector
+prefix events gain reflector source-port police rules and FastNetMon Advanced
+total-hostgroup alerts. The native HTTPS listener and the rustbgpd client now
+accept only TLS 1.3 with post-quantum or P-384 key exchange, and with
+`ca_cert_path` set the rustbgpd client trusts only that CA. The listener bounds
+slow request bodies and idle connections, rustbgpd FlowSpec inventory reads are
+paged, and SQLx warnings that can carry a database password stay out of the
+log. It applies migration 027, which is one-way, and source builds need Rust
+1.94. rustbgpd v0.83.0 remains the minimum; v0.87.0 and later negotiate
+X25519MLKEM768.
+
 ### Upgrade notes
 
 - Follow the ordered [0.28.0 → 0.29.0 procedure](docs/how-to/upgrading.md#v0280--0290).
@@ -124,7 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the profile, and `scripts/compose-bootstrap.sh rustbgpd|gobgp` refuses to
   run until `.env` records it. Both read `.env` as Compose does and refuse an
   unreadable `.env`, mismatched quotes, or a `COMPOSE_PROFILES` that is not
-  exactly `rustbgpd` or `gobgp`, changing nothing. See
+  exactly `rustbgpd` or `gobgp`, changing nothing. They also refuse an
+  exported `COMPOSE_ENV_FILES` or `COMPOSE_DISABLE_ENV_FILE`. See
   [step 3](docs/how-to/upgrading.md#3-check-after-the-upgrade).
 
 - **Over HTTP/1, a response sent before the request body was fully read now includes
@@ -217,6 +233,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   issuer, subject and display name stay in the database so audit entries can be
   matched to a person. Cover this in your retention policy. See
   [enable directory sign-in](docs/how-to/upgrading.md#5-optional-enable-directory-sign-in-sso).
+
+### Known limitations
+
+- This release was qualified on the control plane against lab peers. The
+  upgrade and rollback proofs observed IPv4 FlowSpec at an FRR peer on
+  rustbgpd and GoBGP; no router platform's enforcement was tested.
+- After a controller restart against rustbgpd, the startup re-add of each
+  leased rule (`lease re-add`) counts in
+  `prefixd_reconciliation_repairs_total{status="success"}`, so an alert on that
+  series' increase fires on every restart. To tell a real repair apart, look
+  in the controller log for `repairing local announcement` or, for a blackhole
+  mitigation, `repairing local blackhole route`.
+- With no BGP peer Established, each reconciliation pass logs
+  `last complete export observation has no committed Established peer` and
+  reads export status once per rule, so the log and the speaker reads grow with
+  the rule count.
+- FastNetMon Advanced total-hostgroup alerts are covered by controller
+  integration tests and a manual run of FastNetMon's published example
+  payload. The FastNetMon interop lane runs FastNetMon Community only.
 
 ### Security
 
@@ -4583,7 +4618,8 @@ Startup now refuses the configuration keys removed in 0.20.0, and requires
 - Safelist prevents mitigation of protected infrastructure
 - Guardrails block overly broad mitigations
 
-[Unreleased]: https://github.com/lance0/prefixd/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/lance0/prefixd/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/lance0/prefixd/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/lance0/prefixd/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/lance0/prefixd/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/lance0/prefixd/compare/v0.25.0...v0.26.0
