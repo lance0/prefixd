@@ -14,7 +14,7 @@ cargo build --release
 Or use the Docker image:
 
 ```bash
-docker run --rm --entrypoint prefixdctl ghcr.io/lance0/prefixd:0.28.0 --help
+docker run --rm --entrypoint prefixdctl ghcr.io/lance0/prefixd:0.29.0 --help
 ```
 
 Use the release tag that matches your controller. `latest` and `main` follow
@@ -148,7 +148,7 @@ that exits 2. See
 [configuration validation](configuration.md#validation) for the Compose
 one-liner and the full list of checks.
 
-`prefixd --version` prints the daemon version, such as `prefixd 0.28.0`, and
+`prefixd --version` prints the daemon version, such as `prefixd 0.29.0`, and
 exits.
 
 ## Commands
@@ -700,11 +700,14 @@ A missing scope acknowledgment, a changed confirmation or an unavailable
 controller stops creation. It never retries through a global endpoint.
 Plain global request files retain their existing format and endpoint.
 
-Writes require an administrator. Supply an authenticated administrator session
-through `--session-cookie` or `PREFIXD_SESSION_COOKIE`; the value is a complete
-Cookie header and is hidden from help output. Sign in with
-[`POST /v1/auth/login`](api.md#login) and copy the session cookie it sets, and
-unset `PREFIXD_TOKEN` for the command. Operator tokens keep the Operator role. See [manual scrubber diversion](../how-to/scrubber-diversion.md).
+Writes require an administrator. Supply an Admin-scope API token through
+`--token-file` or `PREFIXD_TOKEN_FILE`, or an authenticated administrator
+session through `--session-cookie` or `PREFIXD_SESSION_COOKIE`. The session
+value is a complete Cookie header and is hidden from help output: sign in with
+[`POST /v1/auth/login`](api.md#login) and copy the session cookie it sets. With
+a cookie, unset `PREFIXD_TOKEN` and `PREFIXD_TOKEN_FILE` for the command, because
+`prefixdctl` refuses both credentials together. An Operator-scope token can only
+read profiles and diversions. See [manual scrubber diversion](../how-to/scrubber-diversion.md).
 
 ## Manual VPN FlowSpec
 

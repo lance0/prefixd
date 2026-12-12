@@ -1989,7 +1989,9 @@ would then write files that only you can read, and the controller, which runs
 as UID 999, could not read its configuration.
 
 On bare metal, apply the same order to the
-[bare-metal commands](#bare-metal-upgrade). The commands below also need `jq`
+[bare-metal commands](#bare-metal-upgrade), building the `v0.29.0` tag
+(`git fetch --tags origin && git checkout --detach v0.29.0`) rather than
+`main`. The commands below also need `jq`
 and a curl that reads headers from standard input with `-H @-` (curl 7.55 and
 later) on the host where you run them.
 
@@ -2173,12 +2175,15 @@ be the IP address you mean to connect to. If the controller can read a
 `.pgpass` file, count its lines that contain a backslash, as the service user.
 The shipped Compose controller cannot read a `.pgpass` on the host, so skip
 this there unless you mount one into the container. The command prints only
-the count, never a line of the file, and prints `0` when the file does not
-exist:
+the count, never a line of the file. It prints `0` when the file does not
+exist, and `FAIL:` when it cannot read the file:
 
 ```bash
 pgpass="${PGPASSFILE:-$HOME/.pgpass}"
-if [ -e "$pgpass" ]; then grep -c '\\' "$pgpass"; else echo 0; fi
+if [ -e "$pgpass" ]; then
+  grep -c '\\' "$pgpass" || [ $? -eq 1 ] ||
+    { echo "FAIL: cannot read $pgpass" >&2; false; }
+else echo 0; fi
 ```
 
 It must print `0`. Otherwise, open the file and check that each of those
@@ -2234,9 +2239,17 @@ FastNetMon script.
    earlier run already saved the checkout: keep that file, because after the
    update this command would record the 0.29.0 checkout instead.
 
-   Update the checkout to the release, keeping your configuration and local
-   overrides as in [Docker Compose upgrade](#docker-compose-upgrade). Its
-   Compose file gives the controller a 65-second `stop_grace_period`: a
+   Update the checkout to the `v0.29.0` tag, keeping your configuration and
+   local overrides as in [Docker Compose upgrade](#docker-compose-upgrade):
+
+   ```bash
+   git fetch --tags origin && git checkout --detach v0.29.0
+   ```
+
+   Git keeps local edits that the release does not touch. If it refuses
+   because the checkout would overwrite one, it changes nothing: move that
+   edit aside, update, and apply it again. The release's Compose file gives
+   the controller a 65-second `stop_grace_period`: a
    30-second drain, then up to 30 seconds for open connections. Then check
    the updated configuration with the new image, while 0.28.0 still runs. The
    check reads the mounted files as the controller's user, UID 999, so it also
@@ -2285,12 +2298,14 @@ FastNetMon script.
    if [ -z "$src" ]; then
      echo "CHECK MANUALLY: could not read drain_timeout_seconds from $f"
    else
-     docker compose --profile "$PREFIXD_PROFILE" config --format json |
+     ( set -o pipefail
+       docker compose --profile "$PREFIXD_PROFILE" config --format json |
        jq -r --arg s "$PREFIXD_SERVICE" --arg src "$src" --argjson need "$(( drain + 30 ))" '
          (.services[$s].stop_grace_period // "10s") as $t
          | ([$t | scan("([0-9.]+)(h|ms|m|s)")]
             | map((.[0] | tonumber) * {h: 3600, m: 60, s: 1, ms: 0.001}[.[1]]) | add) as $grace
          | "stop_grace_period \($t): \(if $grace > $need then "OK" else "TOO SHORT" end), \($src); drain + 30 s is \($need) s"'
+     ) || { echo "FAIL: could not check the merged Compose configuration" >&2; false; }
    fi
    ```
 
@@ -2298,7 +2313,8 @@ FastNetMon script.
    `stop_grace_period 1m5s: OK, drain 30 s; drain + 30 s is 60 s`. On
    `TOO SHORT`, set the controller service's `stop_grace_period` in your own
    override file a few seconds above the drain plus 30 seconds, and run the
-   block again before you stop a controller. On `CHECK MANUALLY`, the file
+   block again before you stop a controller. On `FAIL:`, fix the error printed
+   above it and run the block again. On `CHECK MANUALLY`, the file
    sets the drain more than once or in a form the block cannot read, such as
    a quoted value, an anchor or a substitution: read the drain yourself and
    compare it with the controller's `stop_grace_period` from
@@ -2403,9 +2419,10 @@ wrote; use your own file if you minted the token yourself. In `none` mode, drop
 the `-H @-` option and the `printf` before it:
 
 ```bash
-printf 'Authorization: Bearer %s\n' "$(cat .prefixd/cli.token)" |
+( set -o pipefail
+  printf 'Authorization: Bearer %s\n' "$(cat .prefixd/cli.token)" |
   curl -fsS -H @- http://localhost/v1/health/detail |
-  jq -r '
+  jq -er '
     def summaries: .speaker | {flowspec: .flowspec_exports, blackhole: .blackhole_exports}
       | to_entries[] | select(.value);
     [ (select(.status != "healthy" and .status != "degraded") | "status is \(.status)"),
@@ -2433,9 +2450,12 @@ printf 'Authorization: Bearer %s\n' "$(cat .prefixd/cli.token)" |
       if ($nopeer | length) > 0 then "no Established peer for: \($nopeer | join(", "))" else empty end,
       if ($problems | length) == 0 then "PASS: \(.status)" else "FAIL: \($problems | join("; "))" end
   '
+) || { echo "FAIL: could not read health detail" >&2; false; }
 ```
 
-It must end with `PASS:`, and `mode`, `pop` and `backend` must match your
+If the request fails, for example on a rejected token, it prints
+`FAIL: could not read health detail` and returns a nonzero status. It must end
+with `PASS:`, and `mode`, `pop` and `backend` must match your
 configuration. `status` must be `healthy`, or `degraded` only when
 `no_established_peer` is its sole cause. The check fails on `standby`, a
 database error, a failed peer observation, a speaker daemon that did not
@@ -2480,12 +2500,15 @@ Then check that:
   `re-adding leased FlowSpec rule` with `reason` `lease re-add`, and counts in
   `prefixd_reconciliation_repairs_total` too. A missing rule or a changed
   action logs `repairing local announcement` with `reason` `missing` or
-  `action_drift`. This procedure keeps the speaker running, so that line must
-  not appear; it is expected only after the speaker itself restarts, as after
+  `action_drift`. On rustbgpd, the only speaker that carries blackhole
+  mitigations, a missing or changed blackhole route logs
+  `repairing local blackhole route` with `reason` `missing` or `drift`. This
+  procedure keeps the speaker running, so neither line may appear; they are
+  expected only after the speaker itself restarts, as after
   `docker compose down`:
 
   ```bash
-  docker compose logs "$PREFIXD_SERVICE" | grep 'repairing local announcement'
+  docker compose logs "$PREFIXD_SERVICE" | grep -E 'repairing local (announcement|blackhole route)'
   ```
 
 - the same mitigation IDs are still active, and pending withdrawals keep their
@@ -2521,10 +2544,10 @@ Then check that:
   see [dashboard session lifetime](#dashboard-session-lifetime). Without a
   browser, use a cookie jar saved by signing in with
   [`POST /v1/auth/login`](../reference/api.md#login) before the upgrade, for
-  example with `curl -c cookies.txt`. This must print `200`:
+  example with `curl -c .prefixd/cookies.txt`. This must print `200`:
 
   ```bash
-  curl -sS -o /dev/null -w '%{http_code}\n' -b cookies.txt http://localhost/v1/auth/me
+  curl -sS -o /dev/null -w '%{http_code}\n' -b .prefixd/cookies.txt http://localhost/v1/auth/me
   ```
 - existing API tokens still work: the health check above, and a controlled
   detector ban and unban for each integration;
@@ -2562,6 +2585,28 @@ It must print `OK`. Adding `COMPOSE_PROFILES=rustbgpd` (or `gobgp`) to `.env`
 yourself does the same. The line changes no running container, and the
 commands in this guide keep working: their explicit `--profile` replaces it
 for that command.
+
+Then record the image versions in `.env` too. Until now, only this shell sets
+them, so a plain `docker compose up -d` from any other shell starts the version
+that `.env` names, or `:main` if it names none. An old 0.28.0 pin there cannot
+start on the migrated database, and leased rules lapse while it fails. The
+block replaces any earlier lines for the two images, keeps every other line and
+leaves `.env` readable only by you. If either variable is unset or `.env`
+cannot be read, it fails and leaves `.env` as it was. Running it again is safe:
+
+```bash
+( : "${PREFIXD_IMAGE:?}" "${PREFIXD_DASHBOARD_IMAGE:?}" &&
+  tmp=$(mktemp .prefixd/env.XXXXXX) && trap 'rm -f "$tmp"' EXIT &&
+  awk '/^[ \t]*(export[ \t]+)?PREFIXD_(DASHBOARD_)?IMAGE[ \t]*[=:]/ { next } { print }' .env > "$tmp" &&
+  printf '%s\n' "PREFIXD_IMAGE=$PREFIXD_IMAGE" "PREFIXD_DASHBOARD_IMAGE=$PREFIXD_DASHBOARD_IMAGE" >> "$tmp" &&
+  mv -f "$tmp" .env ) &&
+  env -u PREFIXD_IMAGE -u PREFIXD_DASHBOARD_IMAGE \
+    docker compose --profile "$PREFIXD_PROFILE" config --images | grep /prefixd
+```
+
+It must print the dashboard image once and the controller image twice, because
+the initializer uses it too. Every line must end in `:0.29.0`. These are the
+images that `.env` now selects without your shell's variables.
 
 When every check passes, resume the inputs.
 
@@ -2639,6 +2684,20 @@ nothing that happened after it:
 
 No rule may be left announced without the mitigation or diversion that owns it.
 
+The Compose commands below use the variables from the upgrade. In a new shell,
+set them again. For GoBGP, set `PREFIXD_PROFILE=gobgp` and
+`PREFIXD_SERVICE=prefixd-gobgp` instead:
+
+```bash
+export PREFIXD_PROFILE=rustbgpd
+export PREFIXD_SERVICE=prefixd-rustbgpd
+export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.0
+export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.0
+```
+
+From step 7 on, use `0.28.0` in both image names. If you change shells during
+the rollback, also set `backup` and `boundary` again with the next block.
+
 Set `backup` to the path step 2 printed, and read the boundary that step 2
 saved beside it. Every creation and withdrawal time that 0.28.0 recorded is
 at or before the boundary, and it was read after every 0.28.0 controller
@@ -2682,9 +2741,24 @@ rollback cannot tell the two releases' changes apart. Then:
    `prefixd --check --config /etc/prefixd` as the service user.
 2. Withdraw every mitigation created after the backup, and let 0.29.0
    complete every pending withdrawal on the original speaker target. End every
-   scrubber diversion created after the backup with
-   `prefixdctl diversions withdraw`, and wait until each one shows `withdrawn`
-   in `prefixdctl diversions get`:
+   scrubber diversion created after the backup. That needs an Admin: the
+   operator token in `.prefixd/cli.token` gets `403`. In the dashboard, sign in
+   as an Admin, open **Scrubbers** and withdraw each one. Or create an
+   Admin-scope token, which the restore removes again, and use it for each
+   diversion ID:
+
+   ```bash
+   (set -C; umask 077; docker compose exec -T "$PREFIXD_SERVICE" \
+     prefixdctl tokens create --name rollback-admin --scope admin > .prefixd/admin.token)
+   docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin "$PREFIXD_SERVICE" \
+     prefixdctl diversions withdraw <id> --reason '<text>' < .prefixd/admin.token
+   ```
+
+   If the first command fails or says that the file exists, delete
+   `.prefixd/admin.token` and run the block again with another token name, such
+   as `rollback-admin-2`: token names are never reused.
+
+   Wait until each one shows `withdrawn` in `prefixdctl diversions get <id>`:
    0.29.0 records that only after it reads back that the diversion's rules are
    gone from the speaker. It first waits out the diversion's lease window:
    about 30 seconds after the withdrawal for a diversion that the running
@@ -2692,9 +2766,17 @@ rollback cannot tell the two releases' changes apart. Then:
    last start. A diversion still `withdrawing` after that has a delete the
    speaker has not confirmed; `prefixdctl diversions get` shows its
    `last_error`. The queries in the next step, run now, list what is left.
-3. Stop every controller. The database no longer changes, so the checks and
+3. Read steps 3 to 7 before you stop anything, and plan for a gap in
+   protection. With rustbgpd's leased rules, as shipped, the speaker withdraws
+   the active mitigations within one lease, 60 seconds by default, after the
+   last controller stops. 0.28.0 announces the unexpired ones again when step 7
+   starts it. Rules added without a lease, including every GoBGP rule, stay
+   announced.
+
+   Stop every controller. The database no longer changes, so the checks and
    the export below are final. All three queries must return no rows. If any
-   returns a row, start 0.29.0 again and go back to step 2:
+   returns a row, start 0.29.0 again with
+   `docker compose start "$PREFIXD_SERVICE"` and go back to step 2:
 
    ```bash
    docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd -d prefixd \
@@ -2959,6 +3041,24 @@ rollback cannot tell the two releases' changes apart. Then:
    renewing the injection lease and can leave unleased routes orphaned on the
    speaker.
 
+   On Compose, once the block has started 0.28.0, record its images in `.env`,
+   as [step 3 of the upgrade](#3-check-after-the-upgrade) did for 0.29.0.
+   Otherwise a plain `docker compose up -d` from another shell starts 0.29.0 or
+   `:main`, and either one migrates the restored database again. The block above
+   set both variables to 0.28.0; in a new shell, set them again first:
+
+   ```bash
+   ( : "${PREFIXD_IMAGE:?}" "${PREFIXD_DASHBOARD_IMAGE:?}" &&
+     tmp=$(mktemp .prefixd/env.XXXXXX) && trap 'rm -f "$tmp"' EXIT &&
+     awk '/^[ \t]*(export[ \t]+)?PREFIXD_(DASHBOARD_)?IMAGE[ \t]*[=:]/ { next } { print }' .env > "$tmp" &&
+     printf '%s\n' "PREFIXD_IMAGE=$PREFIXD_IMAGE" "PREFIXD_DASHBOARD_IMAGE=$PREFIXD_DASHBOARD_IMAGE" >> "$tmp" &&
+     mv -f "$tmp" .env ) &&
+     env -u PREFIXD_IMAGE -u PREFIXD_DASHBOARD_IMAGE \
+       docker compose --profile "$PREFIXD_PROFILE" config --images | grep /prefixd
+   ```
+
+   Every line must end in `:0.28.0`.
+
    0.28.0 withdraws the expired mitigations through its own TTL path and never
    announces them. Each reconciliation pass runs its expiry stage before its
    announcement and blackhole stages, and the first pass starts as soon as the
@@ -3078,6 +3178,9 @@ rollback cannot tell the two releases' changes apart. Then:
    docker compose exec -T gobgp gobgp neighbor 198.51.100.1 adj-out -a ipv4-flowspec
    docker compose exec -T gobgp gobgp neighbor 198.51.100.1 adj-out -a ipv6-flowspec
    ```
+
+   GoBGP prints `Network not in table` for a family with no rules; that is not
+   an error.
 
    A restore does not undo speaker mutations, so also check that each POP's
    speaker holds every rule the restored database still has active for that
