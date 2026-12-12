@@ -34,7 +34,7 @@ fn generation(value: Option<pb::LeaseGeneration>) -> Result<GuardedStamp> {
     })
 }
 
-fn encode_guarded(rule: &GuardedRule) -> Result<pb::AddFlowSpecRequest> {
+pub(super) fn encode_guarded(rule: &GuardedRule) -> Result<pb::AddFlowSpecRequest> {
     rule.validate()?;
     // A validated rule with a community is a return leg (ADR 030 R2).
     let communities = rule

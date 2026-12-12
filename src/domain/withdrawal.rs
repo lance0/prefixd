@@ -757,6 +757,62 @@ mod tests {
         );
     }
 
+    /// The route-target cap bounds configuration only. A scope recorded with
+    /// more targets than a configuration may now hold still loads, and its
+    /// mitigation withdraws with the recorded targets.
+    #[tokio::test]
+    async fn recorded_scope_over_the_route_target_cap_stays_withdrawable() {
+        let targets = |count: usize| (0..count).map(|n| format!("64500:{n}")).collect::<Vec<_>>();
+        let config = |count: usize| {
+            crate::config::parse_yaml::<crate::config::BgpConfig>(&format!(
+                "backend: mock\nlocal_asn: 65000\nrouter_id: 192.0.2.1\nvpn_scopes:\n  TRANSIT:\n    \
+                 family: ipv4\n    rd: '64500:40'\n    route_targets: {:?}\n",
+                targets(count)
+            ))
+            .is_ok_and(|config| config.validate_vpn_scopes().is_ok())
+        };
+        assert!(!config(33) && config(32));
+        let recorded: super::super::VpnScopeSnapshot = serde_json::from_value(serde_json::json!({
+            "name": "TRANSIT",
+            "identity": {"family": "ipv4", "rd": "64500:40"},
+            "route_targets": targets(33),
+        }))
+        .unwrap();
+        let mut mitigation = mitigation("192.0.2.1/32");
+        mitigation.match_criteria.scope = Some(recorded);
+        mitigation.scope_hash = mitigation.match_criteria.compute_scope_hash();
+        let repo = MockRepository::new();
+        let writer = MockAnnouncer::new();
+        repo.insert_mitigation(&mitigation).await.unwrap();
+        writer
+            .announce(&mitigation_rule(&mitigation).unwrap())
+            .await
+            .unwrap();
+        let request = request_withdrawal(
+            &repo,
+            &mitigation,
+            false,
+            "operator",
+            "alice",
+            "drain".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(request.flowspec_rule().unwrap().route_targets, targets(33));
+        execute_withdrawal(&repo, &writer, false, &request, None, RetryPolicy::Durable)
+            .await
+            .unwrap();
+        assert!(writer.list_active().await.unwrap().is_empty());
+        let stored = repo
+            .get_mitigation(mitigation.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stored.is_active());
+    }
+
     #[tokio::test]
     async fn canonical_shared_owner_blocks_delete_before_intent_or_rpc() {
         let repo = MockRepository::new();

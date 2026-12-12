@@ -7614,6 +7614,54 @@ async fn reload_refuses_bearer_mode_and_changes_nothing() {
     assert!(reloaded.to_string().contains("reload-canary"), "{reloaded}");
 }
 
+/// Reload refuses a `prefixd.yaml` whose blackhole communities exceed the cap
+/// with 422 and applies nothing; the same file at the cap reloads.
+#[tokio::test]
+async fn reload_refuses_over_cap_blackhole_communities_and_changes_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let (_, playbooks_before) =
+        correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
+    let (_, settings_before) =
+        correlation_config_request(&app, "GET", "/v1/config/settings", "").await;
+    std::fs::write(
+        directory.path().join("playbooks.yaml"),
+        "playbooks: [{name: reload-canary, match: {vector: udp_flood}, steps: \
+         [{action: discard, ttl_seconds: 60}]}]\n",
+    )
+    .unwrap();
+    let settings = |communities: u32| {
+        let list = (0..communities)
+            .map(|n| format!("'64496:{n}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{}\nblackhole:\n  communities: [{list}]\n",
+            include_str!("../configs/prefixd.yaml")
+        )
+    };
+    std::fs::write(directory.path().join("prefixd.yaml"), settings(65)).unwrap();
+    let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(
+        body["error"],
+        "reload failed: prefixd.yaml is invalid; running configuration unchanged; see controller log"
+    );
+    let (_, playbooks_after) =
+        correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
+    assert_eq!(playbooks_after["playbooks"], playbooks_before["playbooks"]);
+    let (_, settings_after) =
+        correlation_config_request(&app, "GET", "/v1/config/settings", "").await;
+    assert_eq!(settings_after["settings"], settings_before["settings"]);
+
+    // Control: the same file at the cap reloads, with the same playbook.
+    std::fs::write(directory.path().join("prefixd.yaml"), settings(64)).unwrap();
+    let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, reloaded) = correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
+    assert!(reloaded.to_string().contains("reload-canary"), "{reloaded}");
+}
+
 /// VAL-ADAPT-016: POST /v1/config/reload refreshes correlation config from YAML
 #[tokio::test]
 async fn test_reload_picks_up_correlation_config() {

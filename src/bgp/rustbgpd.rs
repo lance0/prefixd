@@ -2366,6 +2366,226 @@ mod tests {
     use super::*;
     use crate::domain::ActionType;
 
+    /// Octets of the largest UPDATE a peer can receive for `request`: the
+    /// request's own attributes, plus what export may add per peer (a prepended
+    /// 4-octet AS in both AS_PATH and AS4_PATH, LOCAL_PREF, MED, a 32-octet
+    /// IPv6 next hop and an Add-Path identifier). RFC 4271 §4.3 and RFC 4760.
+    fn worst_case_update_octets(request: &pb::AddPathRequest) -> usize {
+        // Flags and type, then a 1-octet length or, above 255, a 2-octet one.
+        let attribute = |value: usize| value + if value > 255 { 4 } else { 3 };
+        let list = |count: usize, octets: usize| {
+            if count == 0 {
+                0
+            } else {
+                attribute(count * octets)
+            }
+        };
+        let path_and_prefix = 4 + 1 + (request.prefix_length as usize).div_ceil(8);
+        let reach = if request.prefix.parse::<std::net::Ipv4Addr>().is_ok() {
+            attribute(4) + path_and_prefix // NEXT_HOP, NLRI in the body
+        } else {
+            // AFI, SAFI, next-hop length, global and link-local, reserved.
+            attribute(2 + 1 + 1 + 32 + 1 + path_and_prefix)
+        };
+        let as_path = attribute(2 + 4 * (request.as_path.len() + 1));
+        19 + 2 + 2 // header, withdrawn length, attribute length
+            + attribute(1) // ORIGIN
+            + 2 * as_path
+            + attribute(4) // LOCAL_PREF
+            + attribute(4) // MED
+            + reach
+            + list(request.communities.len(), 4)
+            + list(request.extended_communities.len(), 8)
+            + list(request.large_communities.len(), 12)
+    }
+
+    /// A blackhole built from a configuration at both community caps fits the
+    /// 4,096-octet base BGP message in either family.
+    #[test]
+    fn blackhole_at_the_community_caps_fits_one_base_bgp_message() {
+        use crate::config::{MAX_BLACKHOLE_COMMUNITIES, MAX_BLACKHOLE_LARGE_COMMUNITIES};
+        let encoded = |prefix: &str, next_hop: &str, standard: u32, large: u32| {
+            encode_blackhole(
+                &BlackholeRoute::new(
+                    prefix.parse().unwrap(),
+                    next_hop.parse().unwrap(),
+                    (0..standard).map(|n| (64496 << 16) | n).collect(),
+                    (0..large).map(|n| [64496, n, 666]).collect(),
+                )
+                .unwrap(),
+            )
+        };
+        let (standard, large) = (
+            MAX_BLACKHOLE_COMMUNITIES as u32,
+            MAX_BLACKHOLE_LARGE_COMMUNITIES as u32,
+        );
+        let ipv6 = encoded("2001:db8::1/128", "2001:db8::66", standard, large);
+        let ipv4 = encoded("192.0.2.1/32", "192.0.2.66", standard, large);
+        for request in [&ipv6, &ipv4] {
+            // BLACKHOLE is added to the configured communities.
+            assert_eq!(request.communities.len(), MAX_BLACKHOLE_COMMUNITIES + 1);
+            assert_eq!(
+                request.large_communities.len(),
+                MAX_BLACKHOLE_LARGE_COMMUNITIES
+            );
+            assert!(request.as_path.is_empty() && request.extended_communities.is_empty());
+            assert!(request.local_pref.is_none() && request.med.is_none());
+        }
+        // The figures in the configuration reference.
+        assert_eq!(worst_case_update_octets(&ipv6), 772);
+        assert_eq!(worst_case_update_octets(&ipv4), 727);
+        assert!(worst_case_update_octets(&ipv6) <= 4096);
+        // Control: the measure refuses lists an unbounded configuration allowed.
+        let unbounded = encoded("2001:db8::1/128", "2001:db8::66", 1024, 0);
+        assert!(worst_case_update_octets(&unbounded) > 4096);
+        let unbounded = encoded("2001:db8::1/128", "2001:db8::66", 16_384, 0);
+        assert!(worst_case_update_octets(&unbounded) > 65_535);
+    }
+
+    /// Octets of the largest UPDATE a peer can receive for a FlowSpec
+    /// `request`: its own attributes plus what export may add per peer, as for
+    /// a blackhole. The NLRI follows RFC 8955 §4.1 (a 1-octet length below 240,
+    /// otherwise 2) with the 8-octet RD of RFC 8955 §8, and IPv6 prefixes carry
+    /// the RFC 8956 offset octet. Each operator term is an operator octet and
+    /// the smallest value width. Actions and scope route targets are RFC 4360
+    /// extended communities, except an IPv6 target-IP redirect, which is a
+    /// 20-octet RFC 5701 community in its own attribute.
+    fn worst_case_flowspec_update_octets(request: &pb::AddFlowSpecRequest) -> usize {
+        let attribute = |value: usize| value + if value > 255 { 4 } else { 3 };
+        let list = |count: usize, octets: usize| {
+            if count == 0 {
+                0
+            } else {
+                attribute(count * octets)
+            }
+        };
+        let ipv6 = matches!(request.afi_safi, 4 | 14);
+        let components: usize = request
+            .components
+            .iter()
+            .map(|component| {
+                1 + if matches!(component.r#type, 1 | 2) {
+                    let (_, length) = component.prefix.split_once('/').unwrap();
+                    1 + usize::from(ipv6) + length.parse::<usize>().unwrap().div_ceil(8)
+                } else {
+                    component
+                        .value
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .filter(|term| !term.is_empty())
+                        .map(|term| {
+                            let value = match term.strip_prefix("0x") {
+                                Some(hex) => u64::from_str_radix(hex, 16),
+                                None => term.parse(),
+                            }
+                            .unwrap();
+                            1 + match value {
+                                0..=0xff => 1,
+                                0x100..=0xffff => 2,
+                                _ => 4,
+                            }
+                        })
+                        .sum()
+                }
+            })
+            .sum();
+        let nlri = if request.rd.is_empty() { 0 } else { 8 } + components;
+        let nlri = nlri + if nlri < 240 { 1 } else { 2 };
+        let ipv6_redirects = request
+            .actions
+            .iter()
+            .filter(|action| {
+                matches!(&action.action,
+                    Some(pb::flow_spec_action::Action::RedirectIp(target))
+                        if target.address.contains(':'))
+            })
+            .count();
+        let extended = request.actions.len() - ipv6_redirects
+            + request.route_targets.len()
+            + request.extended_communities.len();
+        19 + 2 + 2 // header, withdrawn length, attribute length
+            + attribute(1) // ORIGIN
+            + 2 * attribute(2 + 4) // AS_PATH and AS4_PATH, one prepended AS each
+            + attribute(4) // LOCAL_PREF
+            + attribute(4) // MED
+            // AFI, SAFI, next-hop length, a 32-octet next hop, reserved, Add-Path ID.
+            + attribute(2 + 1 + 1 + 32 + 1 + 4 + nlri)
+            + list(request.communities.len(), 4)
+            + list(extended, 8)
+            + list(ipv6_redirects + request.ipv6_extended_communities.len(), 20)
+    }
+
+    /// The largest VPN FlowSpec rule prefixd builds, in a scope at the
+    /// route-target cap, fits the 4,096-octet base BGP message. A guarded VPN
+    /// diversion to an IPv6 target is the largest: its RFC 5701 redirect is
+    /// larger than the one extended community of an ordinary rule's action or
+    /// a VRF redirect.
+    #[test]
+    fn vpn_flowspec_at_the_route_target_cap_fits_one_base_bgp_message() {
+        use crate::bgp::GuardedRule;
+        use crate::config::MAX_VPN_ROUTE_TARGETS;
+        // The largest admissible IPv6 match: both host prefixes, UDP, eight
+        // two-octet ports in each list and a packet length range. TCP flags
+        // need TCP, and a fragment cannot share a rule with source ports.
+        let rule = |targets: usize| {
+            FlowSpecRule::new(
+                FlowSpecNlri {
+                    scope: Some(
+                        VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv6, "64500:40").unwrap(),
+                    ),
+                    dst_prefix: "2001:db8::1/128".into(),
+                    src_prefix: Some("2001:db8:1::1/128".into()),
+                    protocol: Some(17),
+                    dst_ports: (1024..1032).collect(),
+                    src_ports: (2048..2056).collect(),
+                    packet_length: Some(PacketLengthRange {
+                        min: 512,
+                        max: 1500,
+                    }),
+                    ..Default::default()
+                },
+                FlowSpecAction::discard(),
+            )
+            .with_route_targets((0..targets).map(|n| format!("64500:{n}")).collect())
+        };
+        let diversion = |rule: FlowSpecRule, target: Option<&str>, vrf: Option<&str>| GuardedRule {
+            nlri: rule.nlri,
+            route_targets: rule.route_targets,
+            target: target.map(|target| target.parse().unwrap()),
+            redirect_route_target: vrf.map(str::to_owned),
+            owner: "prefixd.scrub.a".into(),
+            revision: 1,
+            export_community: None,
+        };
+        let at_cap = rule(MAX_VPN_ROUTE_TARGETS);
+        let ordinary = encode(&at_cap).unwrap();
+        let to_vrf =
+            guarded::encode_guarded(&diversion(at_cap.clone(), None, Some("64500:888"))).unwrap();
+        let to_ip = guarded::encode_guarded(&diversion(at_cap.clone(), Some("2001:db8::99"), None))
+            .unwrap();
+        for request in [&ordinary, &to_vrf, &to_ip] {
+            assert_eq!(request.rd, "64500:40");
+            assert_eq!(request.route_targets.len(), MAX_VPN_ROUTE_TARGETS);
+            assert_eq!(request.components.len(), 6);
+            assert_eq!(request.actions.len(), 1);
+            assert!(request.communities.is_empty() && request.extended_communities.is_empty());
+        }
+        // The figures in the configuration reference.
+        assert_eq!(worst_case_flowspec_update_octets(&ordinary), 478);
+        assert_eq!(worst_case_flowspec_update_octets(&to_vrf), 478);
+        assert_eq!(worst_case_flowspec_update_octets(&to_ip), 493);
+        // The export community rides only a global return leg, which has no RD
+        // or scope targets, and a diversion has exactly one redirect.
+        let mut with_community = diversion(at_cap.clone(), Some("2001:db8::99"), None);
+        with_community.export_community = Some("64496:100".into());
+        assert!(guarded::encode_guarded(&with_community).is_err());
+        let both = diversion(at_cap, Some("2001:db8::99"), Some("64500:888"));
+        assert!(guarded::encode_guarded(&both).is_err());
+        // Control: the measure refuses a scope an unbounded configuration allowed.
+        let unbounded =
+            guarded::encode_guarded(&diversion(rule(512), Some("2001:db8::99"), None)).unwrap();
+        assert!(worst_case_flowspec_update_octets(&unbounded) > 4096);
+    }
+
     #[test]
     fn default_max_ports_guardrail_fits_under_the_encoder_cap() {
         let guardrails: crate::config::GuardrailsConfig = crate::config::parse_yaml("{}").unwrap();

@@ -70,9 +70,10 @@ pub async fn check_vpn_startup(
 fn check_named_snapshot(config: &BgpConfig, saved: &VpnScopeSnapshot) -> Result<()> {
     match config.resolve_scope(&saved.name)? {
         Some(configured) if configured == *saved => Ok(()),
-        _ => Err(PrefixdError::Config(
-            "drain outstanding VPN mitigation before changing its scope snapshot".into(),
-        )),
+        _ => Err(PrefixdError::Config(format!(
+            "drain outstanding VPN mitigation on scope {} before changing its scope snapshot",
+            saved.name
+        ))),
     }
 }
 
@@ -125,6 +126,66 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The 0.29.0 upgrade trap: a scope recorded on 0.28.0 with 33 targets,
+    /// then shortened to the 32-target cap, refuses startup and mutates nothing.
+    #[tokio::test]
+    async fn startup_refuses_a_live_scope_shortened_to_the_route_target_cap() {
+        use crate::bgp::FlowSpecReader;
+        use crate::domain::{
+            ActionParams, ActionType, AttackVector, MatchCriteria, Mitigation, MitigationIntent,
+        };
+        let targets = |count: usize| (0..count).map(|n| format!("64500:{n}")).collect::<Vec<_>>();
+        let mut config = config();
+        config.vpn_scopes.get_mut("TRANSIT").unwrap().route_targets = targets(32);
+        let recorded: VpnScopeSnapshot = serde_json::from_value(serde_json::json!({
+            "name": "TRANSIT",
+            "identity": {"family": "ipv4", "rd": "64500:40"},
+            "route_targets": targets(33),
+        }))
+        .unwrap();
+        let mut mitigation = Mitigation::from_intent(
+            MitigationIntent {
+                event_id: uuid::Uuid::new_v4(),
+                customer_id: None,
+                service_id: None,
+                pop: "pop".into(),
+                match_criteria: MatchCriteria {
+                    scope: Some(recorded),
+                    dst_prefix: "192.0.2.1/32".into(),
+                    protocol: Some(17),
+                    dst_ports: vec![53],
+                    ..Default::default()
+                },
+                action_type: ActionType::Discard,
+                action_params: ActionParams::default(),
+                ttl_seconds: 60,
+                reason: "test".into(),
+            },
+            "192.0.2.1".into(),
+            AttackVector::UdpFlood,
+        );
+        mitigation.activate();
+        let repo = crate::db::mock::MockRepository::new();
+        repo.insert_mitigation(&mitigation).await.unwrap();
+        let speaker = crate::bgp::MockAnnouncer::new();
+
+        let error = check_vpn_startup(&config, "pop", &speaker, &repo)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("scope TRANSIT"), "{error}");
+
+        let stored = repo
+            .get_mitigation(mitigation.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.is_active());
+        assert_eq!(stored.match_criteria, mitigation.match_criteria);
+        assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
+        assert!(speaker.list_active().await.unwrap().is_empty());
     }
 
     #[tokio::test]
