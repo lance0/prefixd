@@ -2219,7 +2219,20 @@ FastNetMon script.
 
 #### 2. Upgrade
 
-1. Update the checkout to the release, keeping your configuration and local
+1. Record the 0.28.0 checkout first, so that a
+   [rollback](#6-rollback-and-downgrade) can put it back. The file goes in
+   `.prefixd`, beside the backup that step 4 writes:
+
+   ```bash
+   ref=$(git rev-parse HEAD) && (set -C; echo "$ref" > .prefixd/pre-0.29.0.checkout) &&
+     cat .prefixd/pre-0.29.0.checkout
+   ```
+
+   It must print a commit ID. If the shell refuses to overwrite the file, an
+   earlier run already saved the checkout: keep that file, because after the
+   update this command would record the 0.29.0 checkout instead.
+
+   Update the checkout to the release, keeping your configuration and local
    overrides as in [Docker Compose upgrade](#docker-compose-upgrade). Its
    Compose file gives the controller a 65-second `stop_grace_period`: a
    30-second drain, then up to 30 seconds for open connections. Then check
@@ -2294,7 +2307,17 @@ FastNetMon script.
    [VPN scope query](#1-check-before-you-upgrade) from step 1 again. It must
    print nothing. For any row, withdraw those rules on 0.28.0 as in step 1
    and run the query again. Do not stop a controller until it prints nothing.
-3. Stop **every controller that shares the database**, including standbys on
+3. **Outstanding scrubber diversions end at this stop.** A controller stops
+   renewing a diversion's speaker lease as soon as its drain begins, and
+   rustbgpd withdraws the redirect within the remaining lease window: normally
+   30 seconds, up to 2 minutes. 0.29.0 starts with every scrubber profile
+   unarmed and drains the saved diversions to `withdrawn`, without announcing
+   them again. Plan the window for a time when no diversion is needed, or
+   after [step 3](#3-check-after-the-upgrade), arm the profile and create
+   again any diversion you still need. GoBGP deployments have no diversions:
+   scrubber diversion needs the rustbgpd backend.
+
+   Stop **every controller that shares the database**, including standbys on
    other hosts. Keep PostgreSQL and the speaker running, and do not use
    `docker compose down`:
 
@@ -2431,6 +2454,12 @@ router peers yet, such as a lab that keeps the shipped documentation peer
 session is down: every router peer you expect must show `established` in
 `bgp_sessions`, and on the router, before you resume inputs.
 
+On GoBGP, this check proves the peer sessions only. Per-rule export evidence,
+`speaker.flowspec_exports`, comes only from rustbgpd, so the check cannot see
+a rule that a peer was not sent. Run the GoBGP commands from
+[rollback step 8](#6-rollback-and-downgrade) for each established peer, and
+check that its Adj-RIB-Out holds the rule of every active mitigation.
+
 Then check that:
 
 - the first reconciliation succeeded. Wait one
@@ -2455,9 +2484,42 @@ Then check that:
 
 - the same mitigation IDs are still active, and pending withdrawals keep their
   original rule, actor, reason and operation ID;
+- with `scrubber.enabled`, the diversions saved before the stop have drained.
+  The list holds only outstanding diversions. 0.29.0 first waits out
+  rustbgpd's 2-minute cap on a lease window that an earlier controller
+  issued, then records each saved diversion as `withdrawn`, which removes it
+  from the list, usually within 3 minutes of its start. Run this until it
+  prints nothing. It reads the list before filtering it, so a failed request,
+  such as a rejected token or a missing token file, prints `FAIL:` and returns
+  a nonzero status instead of an empty list. A standby controller still lists
+  the shared database's diversions, so run it against the controller whose
+  health check passed: the active one, which drains them. Use the token file
+  from the health check above. In `none` mode, drop the
+  `-e PREFIXD_TOKEN_FILE=/dev/stdin` option and the `< .prefixd/cli.token`
+  redirect:
+
+  ```bash
+  if out=$(docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin "$PREFIXD_SERVICE" \
+      prefixdctl diversions list < .prefixd/cli.token); then
+    printf '%s\n' "$out" | jq -r '.[] | "\(.id) \(.status)"'
+  else
+    echo "FAIL: could not list diversions" >&2; false
+  fi
+  ```
+
+  A profile cannot be armed while it has an outstanding diversion. Once the
+  list is empty, arm the profile and create again any diversion you still
+  need; see [manual scrubber diversion](scrubber-diversion.md#preview-confirm-and-withdraw);
 - a dashboard tab that was signed in before the upgrade is still signed in
   after a reload. That session keeps its 7-day expiry until its next sign-in;
-  see [dashboard session lifetime](#dashboard-session-lifetime);
+  see [dashboard session lifetime](#dashboard-session-lifetime). Without a
+  browser, use a cookie jar saved by signing in with
+  [`POST /v1/auth/login`](../reference/api.md#login) before the upgrade, for
+  example with `curl -c cookies.txt`. This must print `200`:
+
+  ```bash
+  curl -sS -o /dev/null -w '%{http_code}\n' -b cookies.txt http://localhost/v1/auth/me
+  ```
 - existing API tokens still work: the health check above, and a controlled
   detector ban and unban for each integration;
 - with `http.tls`, the real listener now refuses TLS 1.2 and accepts TLS 1.3.
@@ -2565,13 +2627,40 @@ rollback cannot tell the two releases' changes apart. Then:
 1. With 0.29.0 still running, pause inputs. Remove any `udp_amplification`
    prefix playbook, which 0.28.0 refuses at load; see
    [detector prefix events and downgrade](#detector-prefix-events-and-downgrade).
+   0.28.0 refuses a playbook by its vector and scope, whatever its name, and
+   accepts a host `udp_amplification` playbook. Check the configuration with
+   0.28.0's own validation. Compose runs the 0.28.0 image with the
+   controller's user, environment and mounts, so it reads the configuration
+   volume's `playbooks.yaml` and the checkout's `configs/prefixd.yaml`
+   (`configs/prefixd-gobgp.yaml` for GoBGP), with any credential and
+   certificate files they name, as the 0.28.0 controller will after step 7:
+
+   ```bash
+   PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.28.0 \
+     docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check
+   ```
+
+   It must print `configuration OK:`. Otherwise it exits nonzero and names
+   each refused playbook, for example
+   `playbook[5] ("reflector_prefix"): prefix playbooks support udp_flood, syn_flood and ack_flood only`.
+   It also fails if it cannot read `playbooks.yaml`, and on anything else
+   that 0.28.0 refuses at load. Remove each playbook it names, reload, and
+   run the check again. A line that names an unknown key, such as
+   `http.auth.oidc`, is not a failure: 0.28.0 ignores that key, so directory
+   sign-in stops after the rollback. On bare metal, run the 0.28.0 binary's
+   `prefixd --check --config /etc/prefixd` as the service user.
 2. Withdraw every mitigation created after the backup, and let 0.29.0
    complete every pending withdrawal on the original speaker target. End every
    scrubber diversion created after the backup with
-   `prefixdctl diversions withdraw`, and wait until each one shows `withdrawn`:
+   `prefixdctl diversions withdraw`, and wait until each one shows `withdrawn`
+   in `prefixdctl diversions get`:
    0.29.0 records that only after it reads back that the diversion's rules are
-   gone from the speaker. The queries in the next step, run now, list what is
-   left.
+   gone from the speaker. It first waits out the diversion's lease window:
+   about 30 seconds after the withdrawal for a diversion that the running
+   controller created, and 2 minutes for one created before the controller's
+   last start. A diversion still `withdrawing` after that has a delete the
+   speaker has not confirmed; `prefixdctl diversions get` shows its
+   `last_error`. The queries in the next step, run now, list what is left.
 3. Stop every controller. The database no longer changes, so the checks and
    the export below are final. All three queries must return no rows. If any
    returns a row, start 0.29.0 again and go back to step 2:
@@ -2716,13 +2805,16 @@ rollback cannot tell the two releases' changes apart. Then:
    fi
    ```
 
-   Only continue after it prints `Restore complete:`. If the drop failed,
-   the database is unchanged: stop what is still connected and run the block
-   again. If the create or the restore failed, fix the cause and run the block
-   again; it drops any partial database and restores the backup from the start.
+   Before that line, the restore prints a `set_config` row with an empty
+   value and a `setval` row for each sequence. They are the results of the
+   dump's own calls, and expected. Only continue after it prints
+   `Restore complete:`. If the drop failed, the database is unchanged: stop
+   what is still connected and run the block again. If the create or the
+   restore failed, fix the cause and run the block again; it drops any partial
+   database and restores the backup from the start.
 6. Before any 0.28.0 controller starts, mark every exported mitigation expired.
    This shell function loads the IDs from `rollback-ids.txt` into a temporary
-   table, so you never type them; step 8 uses it too. If the file is missing or
+   table, so you never type them; step 8 repeats it. If the file is missing or
    unreadable, it prints an error and loads nothing, and the SQL after it fails
    before it changes anything:
 
@@ -2765,13 +2857,23 @@ rollback cannot tell the two releases' changes apart. Then:
    the command fails and changes nothing: check that `$backup` is the file
    step 2 printed and that the restore completed, then run it again. This SQL
    step is a stopgap until prefixd has a supported rollback command.
-7. Put back the saved 0.28.0 checkout, configuration and images. Before
-   0.28.0 starts, revoke again each token that `rollback-access.csv` lists as
-   `revoke token`. 0.28.0's `prefixdctl tokens revoke` writes to the database
-   directly and needs no running controller. Only when every revoke succeeds
-   does the block stop the Compose ingress, so that only you can reach the API
-   until step 9, and start the 0.28.0 controller and dashboard in the mode
-   0.28.0 ran before.
+7. Put back the saved 0.28.0 checkout, configuration and images. Step 2
+   recorded the checkout's commit:
+
+   ```bash
+   ref=$(cat .prefixd/pre-0.29.0.checkout) && git checkout --detach "$ref" &&
+     git log -1 --oneline
+   ```
+
+   Git refuses, and changes nothing, if the checkout would overwrite a local
+   edit; keep your configuration as you did in step 2, then run it again.
+
+   Before 0.28.0 starts, revoke again each token that `rollback-access.csv`
+   lists as `revoke token`. 0.28.0's `prefixdctl tokens revoke` writes to the
+   database directly and needs no running controller. Only when every revoke
+   succeeds does the block stop the Compose ingress, so that only you can reach
+   the API until step 9, and start the 0.28.0 controller and dashboard in the
+   mode 0.28.0 ran before.
 
    Each listed token must print `Revoked:`. A token created after the backup is
    not in the restored database, so 0.28.0 reports it as not found; the block
@@ -2835,9 +2937,20 @@ rollback cannot tell the two releases' changes apart. Then:
    backup time come back with their original rule and operation ID; 0.28.0
    completes them too. Never delete their rows.
 8. Before you resume inputs, check that every exported mitigation is expired
-   or withdrawn. The query must return no rows:
+   or withdrawn. The block repeats the `rollback_ids` function from step 6,
+   so it also runs in a new shell. The query must return no rows:
 
    ```bash
+   rollback_ids() {
+     if [ ! -r .prefixd/rollback-ids.txt ]; then
+       echo "cannot read .prefixd/rollback-ids.txt: stop the rollback" >&2
+       return 1
+     fi
+     printf '%s\n' 'CREATE TEMP TABLE rollback_ids (mitigation_id uuid PRIMARY KEY);' \
+       'COPY rollback_ids FROM STDIN;'
+     cat .prefixd/rollback-ids.txt || return 1
+     printf '%s\n' '\.'
+   }
    { rollback_ids; cat <<'SQL'
    SELECT m.mitigation_id, m.pop, m.status, w.operation_id AS pending_operation
    FROM rollback_ids r JOIN mitigations m USING (mitigation_id)
@@ -2942,23 +3055,30 @@ rollback cannot tell the two releases' changes apart. Then:
    can reach the API: before you resume inputs and before you start the
    Compose ingress again. Deleting an account or resetting a password needs a
    signed-in Admin session, so open a temporary ingress that listens only on
-   the controller host's loopback address:
+   the controller host's loopback address. Step 7 stopped the Compose
+   ingress, so host port 80 is normally free. If that port or the container
+   name is taken, set `ingress_port` or `ingress_name` before you run the
+   block, and keep the `127.0.0.1` address:
 
    ```bash
-   docker compose run -d --rm --no-deps --name prefixd-rollback-ingress \
-     -p 127.0.0.1:80:80 nginx
+   ingress_name=${ingress_name:-prefixd-rollback-ingress} ingress_port=${ingress_port:-80}
+   docker compose run -d --rm --no-deps --name "$ingress_name" \
+     -p "127.0.0.1:$ingress_port:80" nginx
    ```
 
    From the controller host, or through an SSH tunnel to that address, sign in
-   at `http://localhost` as a local Admin. In **Administration → Users**,
-   delete each account listed as `delete account`, and set a new password for
-   each one listed as `reset password` and give it to the account's owner.
+   at `http://localhost`, adding `:$ingress_port` if you changed it, as a
+   local Admin. In **Administration → Users**, delete each account listed as
+   `delete account`, and set a new password for each one listed as
+   `reset password` and give it to the account's owner.
    Both end the account's restored sessions. Accounts created after the backup
    are gone; create again any that are still needed. Then close the temporary
-   ingress, start the Compose ingress again and resume inputs:
+   ingress, start the Compose ingress again and resume inputs. In a new
+   shell, set `ingress_name` again first if you chose your own:
 
    ```bash
-   docker stop prefixd-rollback-ingress
+   ingress_name=${ingress_name:-prefixd-rollback-ingress}
+   docker stop "$ingress_name"
    docker compose up -d --no-deps nginx
    ```
 
