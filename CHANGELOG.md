@@ -401,6 +401,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed rustbgpd connection now says why. Startup failed with only
+  `rustbgpd connection failed`, so a wrong `ca_cert_path` showed its cause only
+  in rustbgpd's log. The error is now
+  `rustbgpd connection to <host:port> failed: <cause>`, and the cause names the
+  class: TLS unknown CA, name mismatch, no common protocol version, a refused
+  handshake or client certificate, a missing HTTP/2, a refused or unresolvable
+  endpoint, or the connection timeout. A TLS alert cause names only what the
+  alert proves. A timeout was `rustbgpd connection timed out` and now ends
+  `failed: connection timed out`. A Unix socket failure names `unix:<path>`.
+  The `retrying rustbgpd RPC` log gains a `cause` field, and an RPC that fails
+  while the channel reconnects ends its error with the cause. Causes are fixed
+  phrases, so no userinfo, token, credential path or certificate content
+  appears. Exit behavior is unchanged. See
+  [connection errors](docs/reference/speaker-backends.md#connection-errors).
+
 - `prefixdctl` run without a token again ends a `401 Unauthorized` with the
   hint to set `PREFIXD_TOKEN` or `PREFIXD_TOKEN_FILE`, or `--session-cookie`.
   The controller's 401 now carries a JSON error message, and the CLI showed the

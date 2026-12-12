@@ -1626,7 +1626,370 @@ async fn initial_connection_bounds_a_stalled_tls_handshake() {
         "stalled TLS negotiation exceeded the connection budget"
     );
     let error = result.unwrap().unwrap().err().unwrap().to_string();
-    assert_eq!(error, "rustbgpd connection timed out");
+    assert_eq!(
+        error,
+        format!("rustbgpd connection to {address} failed: connection timed out")
+    );
+}
+
+/// The startup error for `config`, which must fail.
+async fn connect_error(config: &RustBgpdConfig) -> String {
+    RustBgpdAnnouncer::connect_with_token(config, "test-secret")
+        .await
+        .err()
+        .expect("the connection was accepted")
+        .to_string()
+}
+
+/// Serves the fake daemon over `tls` on a loopback port.
+async fn serve_tls(tls: rustls::ServerConfig) -> (std::net::SocketAddr, TlsServer) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    (address, TlsServer::start(tls, listener, Fake::default()))
+}
+
+fn connect_failure(address: impl std::fmt::Display, cause: &str) -> String {
+    format!("rustbgpd connection to {address} failed: {cause}")
+}
+
+/// Each TLS refusal names the endpoint and its own cause, read from the rustls
+/// error in the source chain.
+#[tokio::test]
+async fn startup_error_names_the_endpoint_and_the_tls_cause() {
+    use rustls::crypto::aws_lc_rs::{
+        ALL_KX_GROUPS, DEFAULT_KX_GROUPS,
+        kx_group::{SECP256R1, X25519},
+    };
+    use rustls::version::{TLS12, TLS13};
+
+    // A speaker certificate from another CA than `ca_cert_path`.
+    let (address, _server) = serve_tls(server_tls(
+        &[&TLS13],
+        DEFAULT_KX_GROUPS,
+        include_bytes!("testdata/transport-server-cert.pem"),
+        include_bytes!("testdata/transport-server-key.pem"),
+    ))
+    .await;
+    assert_eq!(
+        connect_error(&fixture_client(address)).await,
+        connect_failure(address, cause::UNKNOWN_CA)
+    );
+
+    // A certificate from the configured CA for another name. Its name is
+    // certificate content and stays out of the message.
+    let (certificate, key, anchor) = self_signed(&["canary-san.example"]);
+    let (address, _server) = serve_tls(server_tls(
+        &[&TLS13],
+        DEFAULT_KX_GROUPS,
+        certificate.as_bytes(),
+        key.as_bytes(),
+    ))
+    .await;
+    let config = RustBgpdConfig {
+        ca_cert_path: Some(anchor.path().to_str().unwrap().to_owned()),
+        ..fixture_client(address)
+    };
+    let error = connect_error(&config).await;
+    assert_eq!(error, connect_failure(address, cause::NAME_MISMATCH));
+    assert!(!error.contains("canary"), "{error}");
+
+    let (config, _server) = tls_policy_speaker(&[&TLS12], ALL_KX_GROUPS).await;
+    let address = config.endpoint.strip_prefix("https://").unwrap().to_owned();
+    assert_eq!(
+        connect_error(&config).await,
+        connect_failure(&address, cause::NO_VERSION)
+    );
+
+    // No common group sends `handshake_failure`, which also covers signature
+    // schemes and policy, so the cause names only the refusal.
+    let (config, _server) = tls_policy_speaker(&[&TLS12, &TLS13], &[X25519, SECP256R1]).await;
+    let address = config.endpoint.strip_prefix("https://").unwrap().to_owned();
+    assert_eq!(
+        connect_error(&config).await,
+        connect_failure(
+            &address,
+            "TLS handshake failed: the server refused the handshake"
+        )
+    );
+}
+
+/// A server that ignores ALPN, and one that advertises only `http/1.1` and so
+/// answers the `h2` offer with `no_application_protocol`, both fail as no h2.
+#[tokio::test]
+async fn startup_error_names_missing_http2() {
+    use rustls::{crypto::aws_lc_rs::DEFAULT_KX_GROUPS, version::TLS13};
+    let no_h2 = "the server did not negotiate HTTP/2 (ALPN h2)";
+    for (alpn, refused) in [(vec![], false), (vec![b"http/1.1".to_vec()], true)] {
+        let mut tls = fixture_server_tls(&[&TLS13], DEFAULT_KX_GROUPS);
+        tls.alpn_protocols = alpn;
+        let (address, mut server) = serve_tls(tls).await;
+        assert_eq!(
+            connect_error(&fixture_client(address)).await,
+            connect_failure(address, no_h2)
+        );
+        // The http/1.1-only server refused the handshake itself.
+        let handshake = server.handshakes.recv().await.unwrap();
+        assert_eq!(
+            handshake.err(),
+            refused.then_some(Some(rustls::Error::NoApplicationProtocol))
+        );
+    }
+}
+
+/// Refused, unresolvable and unusable endpoints each name their own cause,
+/// through tonic's plaintext connector, `TlsDial` and the Unix connector.
+#[tokio::test]
+async fn startup_error_names_refused_unresolved_and_unusable_endpoints() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let refused = format!(
+        "rustbgpd connection to {address} failed: connection refused: nothing listens there"
+    );
+    let plaintext = RustBgpdConfig {
+        endpoint: format!("http://{address}"),
+        ..Default::default()
+    };
+    assert_eq!(connect_error(&plaintext).await, refused);
+    assert_eq!(connect_error(&fixture_client(address)).await, refused);
+
+    // `.invalid` never resolves (RFC 6761).
+    let unresolved = RustBgpdConfig {
+        endpoint: "https://prefixd-test.invalid:50051".into(),
+        ..fixture_client(address)
+    };
+    assert_eq!(
+        connect_error(&unresolved).await,
+        "rustbgpd connection to prefixd-test.invalid:50051 failed: \
+         DNS lookup of the endpoint host failed"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let path = directory.path().join("grpc.sock");
+        let socket = RustBgpdConfig {
+            endpoint: format!("unix://{}", path.display()),
+            ..Default::default()
+        };
+        assert_eq!(
+            connect_error(&socket).await,
+            format!(
+                "rustbgpd connection to unix:{} failed: no such socket",
+                path.display()
+            )
+        );
+        let _listener = tokio::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        assert_eq!(
+            connect_error(&socket).await,
+            format!(
+                "rustbgpd connection to unix:{} failed: permission denied: \
+                 a Unix socket and its directory must be owner-only",
+                path.display()
+            )
+        );
+    }
+}
+
+/// An OS error of the kind prefixd's own refusals use is not taken for one:
+/// a TCP `EACCES` from a firewall or SELinux is plain permission denied, and
+/// `ENOTSUP` is not a missing h2.
+#[test]
+fn os_errors_do_not_pass_for_prefixd_refusals() {
+    use std::io::{Error, ErrorKind};
+    let of = |error: Error| connect_cause(&error);
+    assert_eq!(
+        of(Error::from(ErrorKind::PermissionDenied)),
+        Some("permission denied")
+    );
+    assert_eq!(of(Error::from(ErrorKind::Unsupported)), None);
+    assert_eq!(
+        of(Error::new(
+            ErrorKind::PermissionDenied,
+            Refusal(cause::NOT_OWNER_ONLY)
+        )),
+        Some("permission denied: a Unix socket and its directory must be owner-only")
+    );
+    assert_eq!(
+        of(Error::other(Refusal(cause::NO_H2))),
+        Some("the server did not negotiate HTTP/2 (ALPN h2)")
+    );
+}
+
+/// A TLS alert names only what it proves; the specific group or suite phrase
+/// is for rustls's own finding.
+#[test]
+fn tls_alerts_name_only_what_they_prove() {
+    use rustls::{AlertDescription as Alert, Error, PeerIncompatible as Peer};
+    let of = |error: Error| connect_cause(&error);
+    assert_eq!(
+        of(Error::AlertReceived(Alert::HandshakeFailure)),
+        Some("TLS handshake failed: the server refused the handshake")
+    );
+    assert_eq!(
+        of(Error::AlertReceived(Alert::AccessDenied)),
+        Some(
+            "TLS handshake failed: the server denied access, \
+             for example because its policy rejects the client certificate"
+        )
+    );
+    for peer in [Peer::NoKxGroupsInCommon, Peer::NoCipherSuitesInCommon] {
+        assert_eq!(
+            of(Error::PeerIncompatible(peer)),
+            Some("TLS handshake failed: no common key exchange group or cipher suite")
+        );
+    }
+}
+
+/// The connection-errors reference lists every cause a connection can report.
+#[test]
+fn every_connect_cause_is_documented() {
+    let reference = include_str!("../../docs/reference/speaker-backends.md");
+    let table = &reference[reference.find("### Connection errors").unwrap()..];
+    let table = &table[..table[1..].find("\n### ").unwrap()];
+    for phrase in cause::ALL {
+        assert!(
+            table.contains(&format!("| `{phrase}` |")),
+            "{phrase} is missing from the connection-errors table"
+        );
+    }
+}
+
+/// Captured JSON log lines.
+#[derive(Clone, Default)]
+struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl LogCapture {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// A reconnect failure names its cause in the retry log and the final error,
+/// and neither carries endpoint userinfo, credential paths or the token.
+#[tokio::test]
+async fn reconnect_failure_names_the_cause_without_secrets() {
+    // With a single live dispatcher, tracing-core computes the interest of a
+    // callsite first reached on another test's thread from that thread's
+    // default, which disables it here too. A second live one makes it
+    // consult every live dispatcher.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let logs = LogCapture::default();
+    let writer = logs.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    // Every credential file sits under a canary path.
+    let canary = tempfile::Builder::new()
+        .prefix("canary-path")
+        .tempdir()
+        .unwrap();
+    let copy = |name: &str| {
+        let path = canary.path().join(name);
+        std::fs::copy(testdata(name), &path).unwrap();
+        Some(path.to_str().unwrap().to_owned())
+    };
+    let (config, server) = tls_policy_speaker(
+        &[&rustls::version::TLS13],
+        rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS,
+    )
+    .await;
+    let config = RustBgpdConfig {
+        ca_cert_path: copy("server-cert.pem"),
+        client_cert_path: copy("transport-client-cert.pem"),
+        client_key_path: copy("transport-client-key.pem"),
+        ..config
+    };
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    add_once(&speaker, RetryPolicy::Durable).await.unwrap();
+    // `stop` returns only after the server task, and with it the listener,
+    // is gone. Its graceful shutdown waits for the client to answer GOAWAY,
+    // and the client closes its idle connection when it reads that GOAWAY, so
+    // the first attempt reconnects and is refused.
+    server.stop().await;
+    let payload = encode(&rule("192.0.2.231/32", 0)).unwrap();
+    let status = speaker
+        .call_with_policy("AddFlowSpec", RetryPolicy::Durable, || async {
+            pb::injection_service_client::InjectionServiceClient::new(speaker.channel.clone())
+                .add_flow_spec(speaker.request(payload.clone()))
+                .await
+        })
+        .await
+        .unwrap_err();
+    let refused = "connection refused: nothing listens there";
+    let error = failed("AddFlowSpec", &status).to_string();
+    assert_eq!(
+        error,
+        format!("internal error: rustbgpd: AddFlowSpec RPC failed: Unavailable: {refused}")
+    );
+    let text = logs.text();
+    let causes: Vec<_> = text
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["fields"].clone())
+        .filter(|fields| fields["message"] == "retrying rustbgpd RPC")
+        .map(|fields| fields["cause"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        causes,
+        vec![refused; RetryPolicy::Durable.attempts() as usize - 1]
+    );
+
+    // Userinfo never gets past configuration, and `host_port` drops it anyway.
+    let address = config.endpoint.strip_prefix("https://").unwrap().to_owned();
+    for endpoint in [
+        format!("https://user:canary-secret@{address}"),
+        format!("http://user:canary-secret@{address}"),
+    ] {
+        let error = connect_error(&RustBgpdConfig {
+            endpoint,
+            ..config.clone()
+        })
+        .await;
+        assert_eq!(error, "invalid rustbgpd endpoint");
+    }
+    assert_eq!(
+        host_port(
+            &format!("https://user:canary-secret@{address}")
+                .parse()
+                .unwrap()
+        ),
+        address
+    );
+    assert_eq!(
+        host_port(
+            &"https://user:canary-secret@speaker.example"
+                .parse()
+                .unwrap()
+        ),
+        "speaker.example:443"
+    );
+    for (name, output) in [("error", &error), ("log", &text)] {
+        assert!(!output.contains("canary"), "{name}: {output}");
+        assert!(!output.contains("test-secret"), "{name}: {output}");
+        assert!(!output.contains("BEGIN"), "{name}: {output}");
+    }
 }
 
 /// Retained unicast local intent served one route per page, so a family with

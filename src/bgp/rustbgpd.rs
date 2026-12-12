@@ -149,21 +149,30 @@ impl RustBgpdAnnouncer {
         let channel = match transport {
             // The connector bounds each connection itself; see `CONNECT_BUDGET`.
             #[cfg(unix)]
-            Transport::Unix(path) => Endpoint::from_static("http://[::]:50051")
-                .timeout(Duration::from_secs(30))
-                .connect_with_connector(tower::service_fn(move |_| {
-                    let path = path.clone();
-                    within_connect_budget(async move {
-                        connect_owner_socket(&path)
-                            .await
-                            .map(hyper_util::rt::TokioIo::new)
-                    })
-                }))
-                .await
-                .map_err(|_| anyhow::anyhow!("rustbgpd Unix connection failed"))?,
-            Transport::Tcp(endpoint) => bounded_connect(endpoint.connect()).await?,
-            Transport::Tls(endpoint, tls) => {
+            Transport::Unix(path) => {
+                let target = format!("unix:{}", path.display());
                 bounded_connect(
+                    &target,
+                    Endpoint::from_static("http://[::]:50051")
+                        .timeout(Duration::from_secs(30))
+                        .connect_with_connector(tower::service_fn(move |_| {
+                            let path = path.clone();
+                            within_connect_budget(async move {
+                                connect_owner_socket(&path)
+                                    .await
+                                    .map(hyper_util::rt::TokioIo::new)
+                            })
+                        })),
+                )
+                .await?
+            }
+            Transport::Tcp(endpoint) => {
+                bounded_connect(&host_port(endpoint.uri()), endpoint.connect()).await?
+            }
+            Transport::Tls(endpoint, tls) => {
+                let target = host_port(&tls.uri);
+                bounded_connect(
+                    &target,
                     endpoint
                         .connect_with_connector(tower::service_fn(move |_| tls.clone().connect())),
                 )
@@ -276,7 +285,7 @@ impl RustBgpdAnnouncer {
                     if attempt + 1 < policy.attempts()
                         && matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded) =>
                 {
-                    tracing::warn!(operation, attempt = attempt + 1, code = ?status.code(), "retrying rustbgpd RPC");
+                    warn_retry(operation, attempt, &status);
                     tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
                 }
                 Err(status) => return Err(ScopedRpcError::Mutation(status)),
@@ -392,7 +401,7 @@ impl RustBgpdAnnouncer {
                     if attempt + 1 < policy.attempts()
                         && matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded) =>
                 {
-                    tracing::warn!(operation, attempt = attempt + 1, code = ?status.code(), "retrying rustbgpd RPC");
+                    warn_retry(operation, attempt, &status);
                     tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
                 }
                 Err(status) => return Err(status),
@@ -433,7 +442,23 @@ impl RustBgpdAnnouncer {
 }
 
 fn failed(operation: &str, status: &tonic::Status) -> PrefixdError {
-    invalid(&format!("{operation} RPC failed: {:?}", status.code()))
+    let code = status.code();
+    match connect_cause(status) {
+        Some(cause) => invalid(&format!("{operation} RPC failed: {code:?}: {cause}")),
+        None => invalid(&format!("{operation} RPC failed: {code:?}")),
+    }
+}
+
+/// A reconnect failure reaches a call as a status whose source chain holds the
+/// cause, so the retry log names it.
+fn warn_retry(operation: &str, attempt: u32, status: &tonic::Status) {
+    tracing::warn!(
+        operation,
+        attempt = attempt + 1,
+        code = ?status.code(),
+        cause = connect_cause(status).unwrap_or_default(),
+        "retrying rustbgpd RPC"
+    );
 }
 
 fn generation(value: Option<pb::LeaseGeneration>) -> Result<LeaseGeneration> {
@@ -476,22 +501,205 @@ async fn within_connect_budget<T>(
 
 /// The initial connection, bounded as a whole. This bound and the connector's
 /// both use `CONNECT_BUDGET`, and either one expiring reports a timeout.
+/// `target` is the endpoint's host and port (or Unix socket path), never its
+/// userinfo.
 async fn bounded_connect(
+    target: &str,
     connect: impl Future<Output = std::result::Result<Channel, tonic::transport::Error>>,
 ) -> anyhow::Result<Channel> {
-    match tokio::time::timeout(CONNECT_BUDGET, connect).await {
-        Ok(Ok(channel)) => Ok(channel),
-        Ok(Err(error)) if !timed_out(&error) => anyhow::bail!("rustbgpd connection failed"),
-        _ => anyhow::bail!("rustbgpd connection timed out"),
+    let cause = match tokio::time::timeout(CONNECT_BUDGET, connect).await {
+        Ok(Ok(channel)) => return Ok(channel),
+        Ok(Err(error)) => connect_cause(&error).unwrap_or(cause::UNCLASSIFIED),
+        Err(_) => cause::TIMED_OUT,
+    };
+    anyhow::bail!("rustbgpd connection to {target} failed: {cause}")
+}
+
+/// `host:port` of a URI, with the scheme's default port, and never userinfo.
+fn host_port(uri: &tonic::codegen::http::Uri) -> String {
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        });
+    format!("{}:{port}", uri.host().unwrap_or_default())
+}
+
+/// Why a connection to the daemon failed. Each cause is a fixed phrase, so no
+/// peer-supplied text, address, path, certificate field or credential reaches
+/// a message or log. The connection-errors table in
+/// `docs/reference/speaker-backends.md` lists every one; a test holds it to
+/// `ALL`.
+mod cause {
+    pub(super) const UNKNOWN_CA: &str = "TLS handshake failed: unknown CA: the server certificate \
+         does not chain to ca_cert_path (or to the system store when ca_cert_path is unset)";
+    pub(super) const NAME_MISMATCH: &str = "TLS handshake failed: name mismatch: the server \
+         certificate is not valid for the endpoint host";
+    pub(super) const CERT_DATES: &str =
+        "TLS handshake failed: the server certificate is expired or not yet valid";
+    pub(super) const CERT_INVALID: &str = "TLS handshake failed: the server certificate is invalid";
+    pub(super) const NO_VERSION: &str =
+        "TLS handshake failed: no common protocol version: prefixd requires TLS 1.3";
+    /// Only when rustls itself finds no common group or suite.
+    pub(super) const NO_KX_OR_SUITE: &str =
+        "TLS handshake failed: no common key exchange group or cipher suite";
+    /// `handshake_failure` covers any unacceptable parameter (RFC 8446 §6.2).
+    pub(super) const REFUSED: &str = "TLS handshake failed: the server refused the handshake";
+    pub(super) const CERT_REQUIRED: &str =
+        "TLS handshake failed: the server requires a client certificate";
+    pub(super) const CLIENT_CERT_REFUSED: &str =
+        "TLS handshake failed: the server refused the client certificate";
+    /// `access_denied` proves only that access control refused the peer.
+    pub(super) const ACCESS_DENIED: &str = "TLS handshake failed: the server denied access, \
+         for example because its policy rejects the client certificate";
+    pub(super) const ALERT: &str = "TLS handshake failed: the server sent a TLS alert";
+    pub(super) const NO_PARAMETERS: &str = "TLS handshake failed: no common TLS parameters";
+    pub(super) const NOT_TLS: &str = "TLS handshake failed: the server did not speak TLS as \
+         expected; is the endpoint a TLS listener?";
+    pub(super) const TLS: &str = "TLS handshake failed: TLS error";
+    pub(super) const NO_H2: &str = "the server did not negotiate HTTP/2 (ALPN h2)";
+    pub(super) const DNS: &str = "DNS lookup of the endpoint host failed";
+    pub(super) const REFUSED_CONNECTION: &str = "connection refused: nothing listens there";
+    pub(super) const TIMED_OUT: &str = "connection timed out";
+    pub(super) const NO_SOCKET: &str = "no such socket";
+    /// Only from prefixd's own Unix socket ownership check.
+    pub(super) const NOT_OWNER_ONLY: &str =
+        "permission denied: a Unix socket and its directory must be owner-only";
+    pub(super) const PERMISSION_DENIED: &str = "permission denied";
+    pub(super) const UNREACHABLE: &str = "host or network unreachable";
+    pub(super) const CLOSED: &str = "the server closed the connection";
+    pub(super) const UNCLASSIFIED: &str = "unclassified error";
+
+    /// Every cause above, for the test that holds the reference to them.
+    #[cfg(test)]
+    pub(super) const ALL: &[&str] = &[
+        UNKNOWN_CA,
+        NAME_MISMATCH,
+        CERT_DATES,
+        CERT_INVALID,
+        NO_VERSION,
+        NO_KX_OR_SUITE,
+        REFUSED,
+        CERT_REQUIRED,
+        CLIENT_CERT_REFUSED,
+        ACCESS_DENIED,
+        ALERT,
+        NO_PARAMETERS,
+        NOT_TLS,
+        TLS,
+        NO_H2,
+        DNS,
+        REFUSED_CONNECTION,
+        TIMED_OUT,
+        NO_SOCKET,
+        NOT_OWNER_ONLY,
+        PERMISSION_DENIED,
+        UNREACHABLE,
+        CLOSED,
+        UNCLASSIFIED,
+    ];
+}
+
+/// A refusal by prefixd's own connector, carrying its cause. A private type,
+/// so no OS error of the same kind can pass for it.
+#[derive(Debug)]
+struct Refusal(&'static str);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
     }
 }
 
-fn timed_out(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source()).any(|error| {
-        error
+impl std::error::Error for Refusal {}
+
+/// Why a connection to the daemon failed, read from the error's source chain.
+/// `None` when the chain holds no connection failure, as for a status the
+/// daemon returned.
+fn connect_cause(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    use rustls::{AlertDescription as Alert, CertificateError as Cert, PeerIncompatible as Peer};
+    use std::io::ErrorKind;
+    // `io::Error::source` skips the error it wraps, so step into it instead.
+    fn next<'a>(
+        error: &&'a (dyn std::error::Error + 'static),
+    ) -> Option<&'a (dyn std::error::Error + 'static)> {
+        match error
             .downcast_ref::<std::io::Error>()
-            .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut)
-    })
+            .and_then(std::io::Error::get_ref)
+        {
+            Some(inner) => Some(inner),
+            None => error.source(),
+        }
+    }
+    for error in std::iter::successors(Some(error), next) {
+        if let Some(error) = error.downcast_ref::<rustls::Error>() {
+            return Some(match error {
+                rustls::Error::InvalidCertificate(Cert::UnknownIssuer) => cause::UNKNOWN_CA,
+                rustls::Error::InvalidCertificate(
+                    Cert::NotValidForName | Cert::NotValidForNameContext { .. },
+                ) => cause::NAME_MISMATCH,
+                rustls::Error::InvalidCertificate(
+                    Cert::Expired
+                    | Cert::ExpiredContext { .. }
+                    | Cert::NotValidYet
+                    | Cert::NotValidYetContext { .. },
+                ) => cause::CERT_DATES,
+                rustls::Error::InvalidCertificate(_) => cause::CERT_INVALID,
+                rustls::Error::AlertReceived(Alert::ProtocolVersion)
+                | rustls::Error::PeerIncompatible(
+                    Peer::ServerTlsVersionIsDisabledByOurConfig
+                    | Peer::ServerDoesNotSupportTls12Or13
+                    | Peer::SupportedVersionsExtensionRequired,
+                ) => cause::NO_VERSION,
+                rustls::Error::PeerIncompatible(
+                    Peer::NoKxGroupsInCommon | Peer::NoCipherSuitesInCommon,
+                ) => cause::NO_KX_OR_SUITE,
+                rustls::Error::AlertReceived(Alert::HandshakeFailure) => cause::REFUSED,
+                rustls::Error::AlertReceived(Alert::NoApplicationProtocol) => cause::NO_H2,
+                rustls::Error::AlertReceived(Alert::CertificateRequired) => cause::CERT_REQUIRED,
+                rustls::Error::AlertReceived(
+                    Alert::BadCertificate
+                    | Alert::UnknownCA
+                    | Alert::CertificateUnknown
+                    | Alert::CertificateExpired
+                    | Alert::CertificateRevoked
+                    | Alert::UnsupportedCertificate,
+                ) => cause::CLIENT_CERT_REFUSED,
+                rustls::Error::AlertReceived(Alert::AccessDenied) => cause::ACCESS_DENIED,
+                rustls::Error::AlertReceived(_) => cause::ALERT,
+                rustls::Error::PeerIncompatible(_) => cause::NO_PARAMETERS,
+                rustls::Error::InvalidMessage(_)
+                | rustls::Error::PeerMisbehaved(_)
+                | rustls::Error::InappropriateMessage { .. }
+                | rustls::Error::InappropriateHandshakeMessage { .. } => cause::NOT_TLS,
+                _ => cause::TLS,
+            });
+        }
+        // hyper-util's resolver failure; its type is private, its message fixed.
+        if error.to_string() == "dns error" {
+            return Some(cause::DNS);
+        }
+        if let Some(error) = error.downcast_ref::<std::io::Error>() {
+            if let Some(Refusal(cause)) = error.get_ref().and_then(|inner| inner.downcast_ref()) {
+                return Some(cause);
+            }
+            return Some(match error.kind() {
+                ErrorKind::ConnectionRefused => cause::REFUSED_CONNECTION,
+                ErrorKind::TimedOut => cause::TIMED_OUT,
+                ErrorKind::NotFound => cause::NO_SOCKET,
+                ErrorKind::PermissionDenied => cause::PERMISSION_DENIED,
+                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => cause::UNREACHABLE,
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof => cause::CLOSED,
+                _ => continue,
+            });
+        }
+    }
+    None
 }
 
 /// A TLS connection to the daemon under prefixd's own policy: TLS 1.3 only,
@@ -604,7 +812,7 @@ impl TlsDial {
                 .await?;
             // gRPC needs HTTP/2, which tonic's client also required.
             if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
-                return Err(std::io::Error::other("HTTP/2 was not negotiated"));
+                return Err(std::io::Error::other(Refusal(cause::NO_H2)));
             }
             Ok(hyper_util::rt::TokioIo::new(tls))
         })
@@ -730,7 +938,7 @@ async fn connect_owner_socket(path: &std::path::Path) -> std::io::Result<tokio::
     let denied = || {
         std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
-            "rustbgpd socket must be owner-only",
+            Refusal(cause::NOT_OWNER_ONLY),
         )
     };
     let parent = path.parent().ok_or_else(denied)?;
