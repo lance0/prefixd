@@ -2604,9 +2604,9 @@ cannot be read, it fails and leaves `.env` as it was. Running it again is safe:
     docker compose --profile "$PREFIXD_PROFILE" config --images | grep /prefixd
 ```
 
-It must print the controller and dashboard images, and every line must end in
-`:0.29.0`. These are the images that `.env` now selects without your shell's
-variables.
+It must print the dashboard image once and the controller image twice, because
+the initializer uses it too. Every line must end in `:0.29.0`. These are the
+images that `.env` now selects without your shell's variables.
 
 When every check passes, resume the inputs.
 
@@ -2753,6 +2753,10 @@ rollback cannot tell the two releases' changes apart. Then:
    docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin "$PREFIXD_SERVICE" \
      prefixdctl diversions withdraw <id> --reason '<text>' < .prefixd/admin.token
    ```
+
+   If the first command fails or says that the file exists, delete
+   `.prefixd/admin.token` and run the block again with another token name, such
+   as `rollback-admin-2`: token names are never reused.
 
    Wait until each one shows `withdrawn` in `prefixdctl diversions get <id>`:
    0.29.0 records that only after it reads back that the diversion's rules are
