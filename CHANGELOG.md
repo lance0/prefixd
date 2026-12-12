@@ -430,7 +430,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   standby, and `down -v` deleted the database that would let a later
   controller withdraw those rules. `scripts/compose-bootstrap.sh env <profile>`
   now records `COMPOSE_PROFILES` in `.env`, keeps a matching value, and refuses
-  a different one or a different exported `COMPOSE_PROFILES`. The quickstart
+  a different one or a different exported `COMPOSE_PROFILES`. It also refuses
+  an exported `COMPOSE_ENV_FILES` or `COMPOSE_DISABLE_ENV_FILE`, which make
+  plain Compose commands read a file other than `.env`, or none. The quickstart
   says what happens to announced rules across `down` and `up` on each speaker.
   See [stop and start the stack](docs/tutorials/quickstart.md#stop-and-start-the-stack).
 

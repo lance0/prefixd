@@ -68,6 +68,12 @@ env_file=$root/.env
 # records for every Compose command without --profile.
 [[ -z "${COMPOSE_PROFILES+set}" || "$COMPOSE_PROFILES" == "$profile" ]] ||
     die "COMPOSE_PROFILES is set to '$COMPOSE_PROFILES' in your environment, and it overrides .env for every Compose command; run 'unset COMPOSE_PROFILES', rerun this, and keep it unset for later Compose commands"
+# These change which file plain Compose commands read instead of .env, so the
+# check below would confirm a different configuration than the one they use.
+for variable in COMPOSE_DISABLE_ENV_FILE COMPOSE_ENV_FILES; do
+    [[ -z "${!variable+set}" ]] ||
+        die "$variable is set in your environment, and it changes which env file every Compose command reads instead of $env_file; run 'unset $variable', rerun this, and keep it unset for later Compose commands"
+done
 
 switch_help="a deployment runs one speaker profile. To switch speakers, follow the drained target transfer in docs/how-to/upgrading.md, stop the stack with 'docker compose down' (never -v), then change COMPOSE_PROFILES in $env_file"
 

@@ -662,6 +662,37 @@ class Profile(Harness):
         result = self.run_script("env", "rustbgpd", extra={"COMPOSE_PROFILES": "rustbgpd"})
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_a_shell_env_file_override_is_refused_in_both_modes(self):
+        # Each makes plain Compose read another file, or none, instead of .env.
+        for variable in ("COMPOSE_DISABLE_ENV_FILE", "COMPOSE_ENV_FILES"):
+            for value in ("1", "other.env", ""):
+                for content in (
+                    None,
+                    "POSTGRES_PASSWORD=x\n",
+                    "POSTGRES_PASSWORD=x\nCOMPOSE_PROFILES=rustbgpd\n",
+                ):
+                    for args in (("env", "rustbgpd"), ("rustbgpd",)):
+                        with self.subTest(
+                            variable=variable, value=value, content=content, args=args
+                        ):
+                            if content is None:
+                                self.env_file().unlink(missing_ok=True)
+                            else:
+                                self.env_file().write_text(content)
+                            result = self.run_script(*args, extra={variable: value})
+                            self.assertEqual(result.returncode, 1, result.stdout)
+                            self.assertIn(f"{variable} is set in your environment", result.stderr)
+                            self.assertIn(f"unset {variable}", result.stderr)
+                            if content is None:
+                                self.assertFalse(self.env_file().exists())
+                            else:
+                                self.assertEqual(self.env_file().read_text(), content)
+                            self.assertEqual(
+                                sorted(p.name for p in self.repo.iterdir()),
+                                ["scripts"] if content is None else [".env", "scripts"],
+                            )
+        self.assertFalse(self.calls(), "a refused run called docker")
+
     def test_a_profile_compose_does_not_select_is_refused_and_changes_nothing(self):
         # What the line reading cannot see, e.g. COMPOSE_PROFILES inside a value
         # with an escaped quote: Compose decides, and the run fails closed.

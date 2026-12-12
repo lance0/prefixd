@@ -2551,11 +2551,11 @@ whose service is named after the profile, `rustbgpd` or `gobgp`. Use
 project whether or not a profile selects it.
 
 ```bash
-scripts/compose-bootstrap.sh env "$PREFIXD_PROFILE"
-services=$(docker compose config --services) &&
+scripts/compose-bootstrap.sh env "$PREFIXD_PROFILE" &&
+  services=$(docker compose config --services) &&
   printf '%s\n' "$services" | grep -qx "$PREFIXD_SERVICE" &&
   printf '%s\n' "$services" | grep -qx "$PREFIXD_PROFILE" &&
-  echo OK || { echo "FAIL: plain docker compose commands miss the controller or speaker; check COMPOSE_PROFILES in .env"; false; }
+  echo OK || { echo "FAIL: the bootstrap refused (see its error), or plain docker compose commands miss the controller or speaker; check COMPOSE_PROFILES in .env"; false; }
 ```
 
 It must print `OK`. Adding `COMPOSE_PROFILES=rustbgpd` (or `gobgp`) to `.env`
