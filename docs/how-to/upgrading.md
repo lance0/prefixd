@@ -2490,9 +2490,11 @@ Then check that:
   issued, then records each saved diversion as `withdrawn`, which removes it
   from the list, usually within 3 minutes of its start. Run this until it
   prints nothing. It reads the list before filtering it, so a failed request,
-  such as a standby controller, a rejected token or a missing token file,
-  prints `FAIL:` and returns a nonzero status instead of an empty list. Use the
-  token file from the health check above. In `none` mode, drop the
+  such as a rejected token or a missing token file, prints `FAIL:` and returns
+  a nonzero status instead of an empty list. A standby controller still lists
+  the shared database's diversions, so run it against the controller whose
+  health check passed: the active one, which drains them. Use the token file
+  from the health check above. In `none` mode, drop the
   `-e PREFIXD_TOKEN_FILE=/dev/stdin` option and the `< .prefixd/cli.token`
   redirect:
 
