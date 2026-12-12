@@ -2490,15 +2490,18 @@ Then check that:
   issued, then records each saved diversion as `withdrawn`, which removes it
   from the list, usually within 3 minutes of its start. Run this until it
   prints nothing. It reads the list before filtering it, so a failed request,
-  such as a standby controller or a rejected token, prints `FAIL:` instead of
-  an empty list:
+  such as a standby controller, a rejected token or a missing token file,
+  prints `FAIL:` and returns a nonzero status instead of an empty list. Use the
+  token file from the health check above. In `none` mode, drop the
+  `-e PREFIXD_TOKEN_FILE=/dev/stdin` option and the `< .prefixd/cli.token`
+  redirect:
 
   ```bash
   if out=$(docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin "$PREFIXD_SERVICE" \
       prefixdctl diversions list < .prefixd/cli.token); then
     printf '%s\n' "$out" | jq -r '.[] | "\(.id) \(.status)"'
   else
-    echo "FAIL: could not list diversions" >&2
+    echo "FAIL: could not list diversions" >&2; false
   fi
   ```
 
