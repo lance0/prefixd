@@ -2,15 +2,19 @@
 # Bootstrap a fresh Compose stack without any shared or default secret.
 #
 # Usage:
-#   scripts/compose-bootstrap.sh env              before the first `up`
-#   scripts/compose-bootstrap.sh rustbgpd|gobgp   once the controller runs
+#   scripts/compose-bootstrap.sh env rustbgpd|gobgp   before the first `up`
+#   scripts/compose-bootstrap.sh rustbgpd|gobgp       once the controller runs
 #
-# env: writes a random POSTGRES_PASSWORD into the repository's .env (mode
-#   0600), which Compose requires. It keeps a password .env already sets, and
-#   refuses when a PostgreSQL volume already exists, since that database keeps
-#   the password it was created with.
+# env PROFILE: writes a random POSTGRES_PASSWORD into the repository's .env
+#   (mode 0600), which Compose requires. It keeps a password .env already sets,
+#   and refuses when a PostgreSQL volume already exists, since that database
+#   keeps the password it was created with. It also records
+#   COMPOSE_PROFILES=PROFILE, so plain `docker compose` commands, `down`
+#   included, act on the controller and speaker too. It keeps a matching value
+#   and refuses a different one: a deployment runs one speaker profile.
 #
-# rustbgpd|gobgp: in the running controller service,
+# rustbgpd|gobgp: requires .env to record that profile, then, in the running
+# controller service,
 # - creates an Admin operator (PREFIXD_ADMIN_USER, default "admin") at a
 #   hidden password prompt, unless an Admin already exists;
 # - mints an ingest token bound to source "fastnetmon" for the detector and an
@@ -33,10 +37,12 @@ die() {
 }
 
 mode=${1:-}
-case "$mode" in
-    env | rustbgpd | gobgp) ;;
+profile=$mode
+[[ "$mode" != env ]] || profile=${2:-}
+case "$profile" in
+    rustbgpd | gobgp) ;;
     *)
-        echo "usage: $0 env|rustbgpd|gobgp" >&2
+        echo "usage: $0 env rustbgpd|gobgp, then $0 rustbgpd|gobgp" >&2
         exit 2
         ;;
 esac
@@ -51,13 +57,47 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root"
 token_dir=${token_dir:-$root/.prefixd}
 umask 077
+env_file=$root/.env
+
+# A shell COMPOSE_PROFILES, even an empty one, replaces the profile .env
+# records for every Compose command without --profile.
+[[ -z "${COMPOSE_PROFILES+set}" || "$COMPOSE_PROFILES" == "$profile" ]] ||
+    die "COMPOSE_PROFILES is set to '$COMPOSE_PROFILES' in your environment, and it overrides .env for every Compose command; run 'unset COMPOSE_PROFILES', rerun this, and keep it unset for later Compose commands"
+
+switch_help="a deployment runs one speaker profile. To switch speakers, follow the drained target transfer in docs/how-to/upgrading.md, stop the stack with 'docker compose down' (never -v), then change COMPOSE_PROFILES in $env_file"
+
+# Sets $recorded to the profile .env records, or to nothing when no line sets
+# it; dies on a line it cannot trust, and on a different profile.
+read_recorded_profile() {
+    local line
+    recorded=
+    [[ -e "$env_file" ]] && line=$(grep -E '^[[:space:]]*(export[[:space:]]+)?COMPOSE_PROFILES[[:space:]]*=' "$env_file") ||
+        return 0
+    [[ "$line" != *$'\n'* ]] || die "$env_file sets COMPOSE_PROFILES more than once; keep one"
+    line=${line#*=}
+    line=${line//[[:space:]]/}
+    line=${line#[\"\']}
+    line=${line%[\"\']}
+    [[ -n "$line" ]] || die "COMPOSE_PROFILES in $env_file is empty; set it to $profile or delete the line"
+    [[ "$line" == "$profile" ]] || die "$env_file records COMPOSE_PROFILES=$line, not $profile; $switch_help"
+    recorded=$line
+}
+
+# Appends one line to .env, mode 0600, after a missing final newline.
+append_env() {
+    touch "$env_file"
+    chmod 0600 "$env_file"
+    if [[ -s "$env_file" && -n "$(tail -c 1 "$env_file")" ]]; then
+        printf '\n' >>"$env_file"
+    fi
+    printf '%s\n' "$1" >>"$env_file"
+}
 
 if [[ "$mode" == env ]]; then
     # The shell environment beats .env for every Compose command, so an
     # exported value would initialize PostgreSQL with a password .env lacks.
     [[ -z "${POSTGRES_PASSWORD+set}" ]] ||
         die "POSTGRES_PASSWORD is set in your environment, and it overrides .env for every Compose command; run 'unset POSTGRES_PASSWORD', rerun this, and keep it unset for later Compose commands"
-    env_file=$root/.env
     [[ ! -L "$env_file" ]] || die "$env_file is a symbolic link; edit the intended file directly"
     # One env run at a time, from the first read of .env through the write:
     # two concurrent runs would both find no password and both append one.
@@ -68,6 +108,8 @@ if [[ "$mode" == env ]]; then
         die "cannot create the lock directory $env_lock; check that you may write to $root"
     fi
     trap 'rmdir "$env_lock"' EXIT
+    # Check the profile before writing anything, so a refusal changes nothing.
+    read_recorded_profile
     assignment='^[[:space:]]*(export[[:space:]]+)?POSTGRES_PASSWORD='
     if [[ -e "$env_file" ]] && current=$(grep -E "$assignment" "$env_file"); then
         [[ "$current" != *$'\n'* ]] || die "$env_file sets POSTGRES_PASSWORD more than once; keep one"
@@ -81,31 +123,38 @@ if [[ "$mode" == env ]]; then
         esac
         chmod 0600 "$env_file"
         echo "Kept the POSTGRES_PASSWORD in $env_file; mode 0600."
-        exit 0
+    else
+        # A database created earlier keeps its password; a new one would lock the
+        # controller out of it. Compose needs some value only to name the project.
+        project=$(POSTGRES_PASSWORD=unused docker compose config --format yaml | sed -n '1s/^name: //p') ||
+            die "cannot read the Compose project name; check that Docker runs and that you may use it"
+        [[ -n "$project" ]] || die "cannot read the Compose project name"
+        # A failed listing is not an empty one: it must never lead to a new password.
+        volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$project" \
+            --filter label=com.docker.compose.volume=postgres-data) ||
+            die "cannot list Docker volumes, so cannot tell whether a database already exists; check that Docker runs and that you may use it, then rerun"
+        if [[ -n "$volumes" ]]; then
+            die "Compose project $project already has a PostgreSQL volume, created with an earlier password. Set POSTGRES_PASSWORD in $env_file to that password (prefixd_secret if it was never set) instead"
+        fi
+        password=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+        [[ ${#password} -eq 64 ]] || die "could not read 32 random bytes"
+        append_env "POSTGRES_PASSWORD=$password"
+        echo "Wrote a random POSTGRES_PASSWORD to $env_file (mode 0600). The database is created with it, so keep it."
     fi
-    # A database created earlier keeps its password; a new one would lock the
-    # controller out of it. Compose needs some value only to name the project.
-    project=$(POSTGRES_PASSWORD=unused docker compose config --format yaml | sed -n '1s/^name: //p') ||
-        die "cannot read the Compose project name; check that Docker runs and that you may use it"
-    [[ -n "$project" ]] || die "cannot read the Compose project name"
-    # A failed listing is not an empty one: it must never lead to a new password.
-    volumes=$(docker volume ls -q --filter "label=com.docker.compose.project=$project" \
-        --filter label=com.docker.compose.volume=postgres-data) ||
-        die "cannot list Docker volumes, so cannot tell whether a database already exists; check that Docker runs and that you may use it, then rerun"
-    if [[ -n "$volumes" ]]; then
-        die "Compose project $project already has a PostgreSQL volume, created with an earlier password. Set POSTGRES_PASSWORD in $env_file to that password (prefixd_secret if it was never set) instead"
+    if [[ -n "$recorded" ]]; then
+        echo "Kept COMPOSE_PROFILES=$profile in $env_file."
+    else
+        append_env "COMPOSE_PROFILES=$profile"
+        echo "Recorded COMPOSE_PROFILES=$profile in $env_file, so plain docker compose commands, down included, also cover the controller and speaker."
     fi
-    password=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-    [[ ${#password} -eq 64 ]] || die "could not read 32 random bytes"
-    touch "$env_file"
-    chmod 0600 "$env_file"
-    if [[ -s "$env_file" && -n "$(tail -c 1 "$env_file")" ]]; then
-        printf '\n' >>"$env_file"
-    fi
-    printf 'POSTGRES_PASSWORD=%s\n' "$password" >>"$env_file"
-    echo "Wrote a random POSTGRES_PASSWORD to $env_file (mode 0600). The database is created with it, so keep it."
     exit 0
 fi
+
+# The bootstrap acts on the profile the deployment records, so the operator's
+# own plain Compose commands act on the same services.
+read_recorded_profile
+[[ -n "$recorded" ]] ||
+    die "$env_file does not record the speaker profile, so plain docker compose commands, down included, would miss the controller and speaker. Run 'scripts/compose-bootstrap.sh env $profile', which keeps the password .env sets, or add the line COMPOSE_PROFILES=$profile to $env_file; then rerun this"
 
 service="prefixd-$mode"
 compose() { docker compose --profile "$mode" "$@"; }

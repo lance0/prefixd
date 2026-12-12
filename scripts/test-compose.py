@@ -134,6 +134,39 @@ class Profiles(unittest.TestCase):
                 self.assertIn("required variable POSTGRES_PASSWORD is missing", result.stderr)
                 self.assertIn("scripts/compose-bootstrap.sh env", result.stderr)
 
+    def test_env_profile_covers_plain_commands_and_a_flag_replaces_it(self):
+        # The bootstrap records COMPOSE_PROFILES in .env, so plain commands
+        # (down included) see the controller and speaker; --profile still wins.
+        profiled = {"init", "rustbgpd", "prefixd-rustbgpd", "gobgp", "prefixd-gobgp"}
+        env = {k: v for k, v in os.environ.items() if k != "COMPOSE_PROFILES"}
+        env["POSTGRES_PASSWORD"] = DB_PASSWORD
+        with tempfile.TemporaryDirectory() as project:
+            dotenv = Path(project) / ".env"
+
+            def services(*flags, shell=None):
+                run_env = env if shell is None else {**env, "COMPOSE_PROFILES": shell}
+                result = docker(
+                    "compose",
+                    "--project-directory",
+                    project,
+                    "-f",
+                    str(ROOT / "docker-compose.yml"),
+                    *flags,
+                    "config",
+                    "--services",
+                    env=run_env,
+                )
+                return set(result.stdout.split()) & profiled
+
+            dotenv.write_text("")
+            self.assertEqual(services(), set())
+            dotenv.write_text("COMPOSE_PROFILES=rustbgpd\n")
+            self.assertEqual(services(), {"init", "rustbgpd", "prefixd-rustbgpd"})
+            gobgp = {"init", "gobgp", "prefixd-gobgp"}
+            self.assertEqual(services("--profile", "gobgp"), gobgp)
+            self.assertEqual(services(shell="gobgp"), gobgp)
+            self.assertEqual(services(shell=""), set())
+
     def test_two_profiles_fail_before_startup(self):
         result = docker(
             "compose",

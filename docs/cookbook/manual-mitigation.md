@@ -163,7 +163,9 @@ docker compose exec gobgp gobgp global rib -a ipv4-flowspec
 ```
 
 Either listing shows the rule for `203.0.113.10/32`. Neither proves that a peer
-received it or that a router installed it.
+received it or that a router installed it. The speakers print the police rate
+as FlowSpec carries it, in bytes per second: the request's 8,000,000 bits per
+second shows as `rate=1000000` or `rate: 1000000.000000`.
 
 ## 5. Withdraw with a reason
 

@@ -403,11 +403,11 @@ docker compose --profile rustbgpd config --quiet
 ```
 
 A `POSTGRES_PASSWORD` exported in your shell overrides `.env` for every
-Compose command; keep it unset, or set to the same value. Do not run
-`scripts/compose-bootstrap.sh env` on an existing stack: it refuses when a
-PostgreSQL volume exists, or when it cannot list volumes, because a new random password would lock the
-controller out of its database. A controller that cannot authenticate to
-PostgreSQL cannot start, and with leased FlowSpec its rules lapse within one
+Compose command; keep it unset, or set to the same value. Do not expect
+`scripts/compose-bootstrap.sh env` to set an existing stack's password: it
+refuses when a PostgreSQL volume exists, or when it cannot list volumes,
+because a new random password would lock the controller out of its database.
+A controller that cannot authenticate to PostgreSQL cannot start, and with leased FlowSpec its rules lapse within one
 lease while it is down.
 To retire `prefixd_secret`, change it in the database with `ALTER ROLE prefixd
 PASSWORD ...`, then in `.env`, then recreate the controller.
@@ -1717,9 +1717,11 @@ Select exactly one profile and its matching controller service:
 | GoBGP | `gobgp` | `prefixd-gobgp` | `configs/prefixd-gobgp.yaml` |
 
 The examples below use rustbgpd. For GoBGP, substitute both the profile and
-controller service. Bare `docker compose up -d` does not select a controller.
-Do not enable both profiles. Profile selection does not change an existing
-database's speaker ownership binding.
+controller service. A command without `--profile` selects a controller only
+through `COMPOSE_PROFILES` in `.env`, which `scripts/compose-bootstrap.sh env`
+records; an explicit `--profile` replaces it for that command. Do not enable
+both profiles. Profile selection does not change an existing database's
+speaker ownership binding.
 
 Keep your existing configuration and image references before pulling code. The
 checkout's main-config examples select different immutable targets; retain your
@@ -2458,7 +2460,9 @@ On GoBGP, this check proves the peer sessions only. Per-rule export evidence,
 `speaker.flowspec_exports`, comes only from rustbgpd, so the check cannot see
 a rule that a peer was not sent. Run the GoBGP commands from
 [rollback step 8](#6-rollback-and-downgrade) for each established peer, and
-check that its Adj-RIB-Out holds the rule of every active mitigation.
+check that its Adj-RIB-Out holds the rule of every active mitigation created in
+enforced mode. A mitigation created in dry-run is never announced, and enforced
+startup refuses to run while one is unexpired.
 
 Then check that:
 
@@ -2476,7 +2480,9 @@ Then check that:
   `re-adding leased FlowSpec rule` with `reason` `lease re-add`, and counts in
   `prefixd_reconciliation_repairs_total` too. A missing rule or a changed
   action logs `repairing local announcement` with `reason` `missing` or
-  `action_drift`. That line must not appear:
+  `action_drift`. This procedure keeps the speaker running, so that line must
+  not appear; it is expected only after the speaker itself restarts, as after
+  `docker compose down`:
 
   ```bash
   docker compose logs "$PREFIXD_SERVICE" | grep 'repairing local announcement'
@@ -2531,6 +2537,28 @@ Then check that:
 
 Local speaker acceptance does not prove router enforcement. Record whether any
 route lapsed during the stop.
+
+On Compose, record the speaker profile in `.env` once, if an earlier bootstrap
+did not. Without it, a plain `docker compose down` stops PostgreSQL, nginx and
+the dashboard but leaves the controller and speaker running, so the speaker
+keeps announcing under a controller in standby. Run
+`scripts/compose-bootstrap.sh env` from the updated checkout: it adds the line
+and keeps the password `.env` already sets. It refuses, and changes nothing,
+when `.env` has no password or records another profile. Then list the
+services that plain commands act on.
+Use `config --services`, not `ps`: `ps` lists every running container of the
+project whether or not a profile selects it.
+
+```bash
+scripts/compose-bootstrap.sh env "$PREFIXD_PROFILE"
+docker compose config --services
+```
+
+The list must include `$PREFIXD_SERVICE` and the speaker, `rustbgpd` or
+`gobgp`. Adding `COMPOSE_PROFILES=rustbgpd` (or `gobgp`) to `.env` yourself
+does the same. The line changes no running container, and the commands in
+this guide keep working: their explicit `--profile` replaces it for that
+command.
 
 When every check passes, resume the inputs.
 

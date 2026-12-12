@@ -114,6 +114,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes)
   and [shutdown](docs/reference/configuration.md#shutdown).
 
+- **Record the Compose speaker profile in `.env`.** Without it, a plain
+  `docker compose down` stops PostgreSQL but leaves the controller and speaker
+  running, and `down -v` deletes the database under them. On an existing
+  Compose install, run `scripts/compose-bootstrap.sh env rustbgpd` (or
+  `gobgp`) from the updated checkout: it keeps the password `.env` sets and
+  adds `COMPOSE_PROFILES`. Then `docker compose config --services` must list
+  the controller and speaker. `scripts/compose-bootstrap.sh env` now requires
+  the profile, and `scripts/compose-bootstrap.sh rustbgpd|gobgp` refuses to
+  run until `.env` records it. See
+  [step 3](docs/how-to/upgrading.md#3-check-after-the-upgrade).
+
 - **Over HTTP/1, a response sent before the request body was fully read now includes
   `Connection: close`,** and the connection closes. Clients must open a new one. This
   includes early errors and requests with unread bodies, including empty chunked
@@ -408,6 +419,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [dashboard session lifetime](docs/how-to/upgrading.md#dashboard-session-lifetime).
 
 ### Fixed
+
+- A plain `docker compose down` now stops the whole Compose deployment. The
+  controller and speaker services belong to a profile, and the documented
+  `down` and `down -v` named none, so they stopped PostgreSQL, nginx, the
+  dashboard and monitoring but left the controller, the speaker and `init`
+  running, and exited 0. The speaker kept announcing under a controller in
+  standby, and `down -v` deleted the database that would let a later
+  controller withdraw those rules. `scripts/compose-bootstrap.sh env <profile>`
+  now records `COMPOSE_PROFILES` in `.env`, keeps a matching value, and refuses
+  a different one or a different exported `COMPOSE_PROFILES`. The quickstart
+  says what happens to announced rules across `down` and `up` on each speaker.
+  See [stop and start the stack](docs/tutorials/quickstart.md#stop-and-start-the-stack).
 
 - A failed rustbgpd connection now says why. Startup failed with only
   `rustbgpd connection failed`, so a wrong `ca_cert_path` showed its cause only

@@ -82,12 +82,14 @@ forwarding; see [vendor compatibility](docs/reference/vendors.md) for their scop
 With Git and Docker Compose installed, start the controller, dashboard,
 PostgreSQL and rustbgpd from published images. Nothing compiles locally. The
 first command writes a random database password into `.env` (mode 0600);
-Compose refuses to start without one.
+Compose refuses to start without one. It also records the `rustbgpd` profile
+there, so plain `docker compose` commands, `down` included, cover the
+controller and speaker.
 
 ```bash
 git clone https://github.com/lance0/prefixd.git
 cd prefixd
-scripts/compose-bootstrap.sh env
+scripts/compose-bootstrap.sh env rustbgpd
 docker compose --profile rustbgpd up -d --pull always --no-build
 ```
 
@@ -124,13 +126,14 @@ and browser-memory limits.
 
 *Synthetic data; router installation is unobserved.*
 
-For GoBGP, start a fresh deployment with `scripts/compose-bootstrap.sh env`
-and `docker compose --profile gobgp up -d --pull always --no-build`, run
+For GoBGP, start a fresh deployment with
+`scripts/compose-bootstrap.sh env gobgp` and
+`docker compose --profile gobgp up -d --pull always --no-build`, run
 `scripts/compose-bootstrap.sh gobgp`, and run controller commands in
-`prefixd-gobgp`. Run one profile at a time: switching
-doesn't move active rules or the database's speaker binding. The
+`prefixd-gobgp`. Run one profile at a time: switching doesn't move active
+rules or the database's speaker binding. The
 [quickstart](docs/tutorials/quickstart.md) covers configuration storage,
-building from source and troubleshooting.
+stopping the stack, building from source and troubleshooting.
 
 ## Guardrails run before the speaker sees a rule
 

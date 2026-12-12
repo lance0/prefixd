@@ -14,7 +14,7 @@ If either port is in use on this host, change it before the `up` command; see
 ```bash
 git clone https://github.com/lance0/prefixd.git
 cd prefixd
-scripts/compose-bootstrap.sh env
+scripts/compose-bootstrap.sh env rustbgpd
 docker compose --profile rustbgpd up -d --pull always --no-build
 docker compose --profile rustbgpd ps
 curl http://localhost/v1/health
@@ -28,12 +28,19 @@ There is no default or shared credential; the bootstrap script creates each
 one.
 
 - **Database password.** Compose refuses to start without
-  `POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env` writes a random one
-  into `.env`, mode 0600, before the first start. It keeps a password `.env`
-  already sets, and refuses when a PostgreSQL volume already exists, because
-  that database keeps the password it was created with. It also refuses while
-  `POSTGRES_PASSWORD` is exported in your shell, which would override `.env`
-  for every Compose command; keep it unset.
+  `POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env rustbgpd` writes a
+  random one into `.env`, mode 0600, before the first start. It keeps a
+  password `.env` already sets, and refuses when a PostgreSQL volume already
+  exists, because that database keeps the password it was created with. It
+  also refuses while `POSTGRES_PASSWORD` is exported in your shell, which would
+  override `.env` for every Compose command; keep it unset.
+- **The speaker profile.** The same command records
+  `COMPOSE_PROFILES=rustbgpd` in `.env`, so plain `docker compose` commands,
+  such as `ps`, `logs` and `down`, act on the controller and speaker too. A
+  rerun keeps the line. It refuses when `.env` already records another
+  profile, or while `COMPOSE_PROFILES` is exported in your shell with another
+  value, which would override `.env`. An explicit `--profile`, as in the
+  commands here, replaces it for that one command.
 - **The first Admin.** `scripts/compose-bootstrap.sh rustbgpd` runs
   `prefixdctl` inside `prefixd-rustbgpd`, which already has `DATABASE_URL`.
   It runs `prefixdctl operators create --username admin --role admin` at a
@@ -104,12 +111,14 @@ controller so it reads the edited file, wait up to two minutes for it to answer
 
 ```bash
 docker compose --profile rustbgpd up -d --no-build --force-recreate --no-deps prefixd-rustbgpd
-for i in $(seq 60); do curl -fsS http://localhost/v1/health && break; sleep 2; done
+for i in $(seq 60); do curl -fs http://localhost/v1/health && break; sleep 2; done
 docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl status < .prefixd/cli.token
 ```
 
-The output must include `Mode: dry-run`. If it still says `enforced`, stop:
-the controller did not read the edited file.
+The wait prints nothing while nginx answers `502` for the controller being
+recreated, then the health response. The output must include `Mode: dry-run`.
+If it still says `enforced`, stop: the controller did not read the edited
+file.
 
 Post a ban with the detector's ingest token. curl reads the header from a
 config on stdin (`-K -`), so the token stays off the command line:
@@ -299,15 +308,43 @@ After the write, sign in to the dashboard as an administrator, open **Config**
 and select **Reload**. Confirm that the reload succeeds before relying on the new
 inventory. This request uses your authenticated browser session.
 
-`docker compose down` preserves named volumes. `down -v` destroys configuration,
-state and history; do not use it as an upgrade or speaker-switch procedure.
+### Stop and start the stack
+
+`docker compose down` stops and removes every container of the deployment: the
+controller, the speaker and `init` too, because `.env` records the profile. It
+keeps the named volumes, so `docker compose up -d --no-build` brings back the
+same mitigations, operators, tokens and audit history. `down -v` also deletes
+those volumes: configuration, state and history. Do not use it as an upgrade or
+speaker-switch procedure. Check that nothing of the deployment is left running:
+
+```bash
+docker compose down
+docker compose ps --all
+```
+
+`ps --all` must list no container. A `down` stops the speaker, which forgets
+its rules, so routers lose them until the controller's first pass after `up`
+announces every active mitigation again; nothing is announced in between.
+TTLs keep running: a mitigation that expired while the stack was down is
+withdrawn, not announced. The first pass logs each re-announced rule:
+
+- **rustbgpd:** `re-adding leased FlowSpec rule` with `reason` `lease re-add`.
+  With the shipped [leased FlowSpec](../reference/configuration.md#leased-flowspec),
+  a controller that stops while rustbgpd keeps running lets its rules lapse
+  within one lease, 60 seconds by default.
+- **GoBGP:** `repairing local announcement` with `reason` `missing`, once per
+  rule. That is expected after a speaker restart. GoBGP keeps no rule across
+  its own restart, and keeps every rule while only the controller is stopped.
+
+To replace only the controller and keep the speaker's sessions and rules, see
+[controller restart](../how-to/upgrading.md#controller-restart).
 
 ## Choose GoBGP instead
 
 For a **fresh** deployment:
 
 ```bash
-scripts/compose-bootstrap.sh env
+scripts/compose-bootstrap.sh env gobgp
 docker compose --profile gobgp up -d --pull always --no-build
 scripts/compose-bootstrap.sh gobgp
 docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-gobgp prefixdctl status < .prefixd/cli.token
@@ -320,7 +357,8 @@ The controller shares GoBGP's network namespace; management listens only on
 `127.0.0.1:50051`. Recreate both together if that namespace owner is recreated:
 `docker compose --profile gobgp up -d --force-recreate gobgp prefixd-gobgp`.
 Do not select both profiles. Profile selection does not transfer an existing
-database's speaker ownership binding.
+database's speaker ownership binding, and the bootstrap refuses to change the
+profile `.env` records.
 
 ## Verify and troubleshoot
 
@@ -328,6 +366,14 @@ database's speaker ownership binding.
 docker compose logs prefixd-rustbgpd rustbgpd
 docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock health
 docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock neighbor
+```
+
+For GoBGP:
+
+```bash
+docker compose logs prefixd-gobgp gobgp
+docker compose exec gobgp gobgp neighbor
+docker compose exec gobgp gobgp global rib -a ipv4-flowspec
 ```
 
 nginx serves HTTP/WebSocket on port 80. The selected speaker publishes BGP port
@@ -340,9 +386,10 @@ not expire rules.
 ### Host ports
 
 `docker-compose.yml` fixes the host ports, and no setting changes them. If one
-is already in use, change it in a Compose override file before you start the
-stack. Compose reads `docker-compose.override.yml` from the repository root
-after `docker-compose.yml`, and `!override` replaces a service's port list
+is already in use, change it in a Compose override file after
+`scripts/compose-bootstrap.sh env` and before you start the stack. Compose
+reads `docker-compose.override.yml` from the repository root after
+`docker-compose.yml`, and `!override` replaces a service's port list
 instead of adding to it. For example, to serve the dashboard and API on port
 8080 and, for a local trial with no router, not publish BGP port 179:
 
@@ -367,7 +414,9 @@ after each checkout update.
 Prometheus and Grafana take the same form, with their container ports 9090
 and 3000; keep the `127.0.0.1:` prefix so they stay on loopback, for example
 `"127.0.0.1:9092:9090"`. A router peers with the speaker on port 179, so
-restore that mapping before you peer with one. Check the merged configuration:
+restore that mapping before you peer with one. Check the merged configuration;
+it needs the password that `scripts/compose-bootstrap.sh env` writes, and
+without it fails with `required variable POSTGRES_PASSWORD is missing`:
 
 ```bash
 docker compose --profile rustbgpd config nginx rustbgpd | grep -E '^  (nginx|rustbgpd):|published'
