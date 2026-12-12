@@ -132,6 +132,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without it. See
   [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes).
 
+- **Long community lists are now refused at load.** `blackhole.communities`
+  takes at most 64 entries, `blackhole.large_communities` at most 32, and each
+  `bgp.vpn_scopes` entry at most 32 `route_targets`. These conservative
+  maximums keep every route well inside one 4,096-octet BGP UPDATE, with room
+  left for communities that export policy adds. A configuration that 0.28.0
+  accepted with more fails `prefixd --check` and startup with an error that
+  names the key, its count and the maximum, for example
+  `blackhole.communities has 65 entries; the maximum is 64, which leaves room
+  in one BGP UPDATE for export policy`. Run
+  `prefixd --check --config /etc/prefixd` with the new binary before
+  upgrading. Active blackholes keep the communities they were created with
+  until they expire or are withdrawn. Shortening a VPN scope's
+  `route_targets` is a route-target change that `--check` cannot see against
+  recorded rules: 0.29.0 refuses to start while a live rule keeps the longer
+  list, after migration 027 has run, so only a backup restore gets back to
+  0.28.0. Before you shorten the list, run the read-only pre-upgrade query
+  for live VPN rules with more than 32 route targets, and drain or let expire
+  every rule it lists on 0.28.0. Run it again after pausing inputs, and stop
+  no controller until it prints nothing.
+  See
+  [blackhole](docs/reference/configuration.md#blackhole) and the
+  [pre-upgrade checks](docs/how-to/upgrading.md#1-check-before-you-upgrade).
+
 - **Remove any `udp_amplification` prefix playbook before downgrading.** prefixd
   0.27 and 0.28 refuse it at load. prefixd 0.26 and older ignore `scope` and
   load it as a host playbook. See
@@ -461,6 +484,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   host ports that are already in use with a `docker-compose.override.yml`,
   which needs Docker Compose 2.24.4 or later, and gives the dashboard URL
   instead of the macOS-only `open` command.
+- A blackhole or VPN scope configuration can no longer describe a route too
+  large for one BGP UPDATE. Before, an unbounded `blackhole.communities`,
+  `blackhole.large_communities` or VPN `route_targets` list passed validation,
+  and a long enough list made a route the speaker refused, or could not send
+  to a peer without the extended message capability.
 
 ## [0.28.0] - 2026-11-16
 

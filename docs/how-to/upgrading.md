@@ -1987,9 +1987,10 @@ later) on the host where you run them.
 
 #### 1. Check before you upgrade
 
-Run these checks while 0.28.0 is still serving. Each one tells you whether
-something will break, so fix any failure before you stop a controller. None of
-them stops, restarts or changes the running stack.
+Run these checks while 0.28.0 is still serving, and fix every finding before
+you stop a controller. None of them stops, restarts or changes the running
+stack. Each command catches only what it tests: the API client review, and TLS
+clients built on another library, need your own review or testing.
 
 **Will this break me?** Copy this list into your change record, and tick each
 line when its check below passes. The first column says who needs it: `all`
@@ -2001,6 +2002,7 @@ client changes apply over plain HTTP too.
 
 ```text
 [ ] all          Configuration: the 0.29.0 image's --check passes on today's configuration
+[ ] vpn_scopes   VPN scopes: the route target query prints nothing, here and again in step 2
 [ ] http.tls     Listener clients: each one does TLS 1.3 with ML-KEM or P-384
 [ ] https://     rustbgpd channel: TLS 1.3, and the speaker chains to ca_cert_path alone
 [ ] all          Database environment: PGHOSTADDR is intended, .pgpass escapes match libpq
@@ -2023,6 +2025,61 @@ binary as the service user, with the service's environment:
 `prefixd --check --config /etc/prefixd`. The check also fails if a rustbgpd
 `ca_cert_path` or client certificate file holds no valid certificate. See
 [validation](../reference/configuration.md#validation).
+
+The check also refuses community lists longer than the new maximums, which
+0.28.0 accepted: more than 64 `blackhole.communities`, more than 32
+`blackhole.large_communities`, or more than 32 `route_targets` in a
+`bgp.vpn_scopes` entry. The maximums are conservative: they keep each route
+well inside one 4,096-octet BGP UPDATE and leave room for communities that
+export policy adds. The error names the key, its count and the maximum, for
+example `blackhole.communities has 65 entries; the maximum is 64, which leaves
+room in one BGP UPDATE for export policy`. Shorten a blackhole list before you
+upgrade; active blackholes keep the communities they were created with until
+they expire. Before you shorten a VPN scope's list, run the query below. See
+[blackhole](../reference/configuration.md#blackhole).
+
+**VPN scopes over 32 route targets.** Shortening a scope's `route_targets`
+makes `--check` pass, but it cannot see rules already recorded with the long
+list. 0.29.0 refuses to start while a live rule's recorded route targets differ
+from its configured scope, and it applies migration 027 before that check, so
+the refusal leaves a database that 0.28.0 cannot open. Recovery would then
+need the backup and a [rollback](#6-rollback-and-downgrade). With 0.28.0 still
+serving, list every live VPN rule recorded with more than 32 route targets. The
+query only reads:
+
+```bash
+docker compose exec -T postgres psql -X -At -v ON_ERROR_STOP=1 -U prefixd -d prefixd -c "
+SELECT 'mitigation', mitigation_id, pop, match_json::jsonb #>> '{scope,name}',
+       jsonb_array_length(match_json::jsonb #> '{scope,route_targets}')
+  FROM mitigations
+ WHERE status IN ('active', 'escalated')
+   AND jsonb_array_length(match_json::jsonb #> '{scope,route_targets}') > 32
+UNION ALL
+SELECT 'withdrawal', mitigation_id, pop, rule_json::jsonb #>> '{nlri,scope,rd}',
+       jsonb_array_length(rule_json::jsonb -> 'route_targets')
+  FROM withdrawal_requests
+ WHERE completed_at IS NULL
+   AND jsonb_array_length(rule_json::jsonb -> 'route_targets') > 32
+UNION ALL
+SELECT 'diversion', id, pop, snapshot_json::jsonb #>> '{rule,nlri,scope,rd}',
+       jsonb_array_length(snapshot_json::jsonb #> '{rule,route_targets}')
+  FROM scrubber_diversions
+ WHERE status IN ('pending', 'active', 'withdrawing')
+   AND jsonb_array_length(snapshot_json::jsonb #> '{rule,route_targets}') > 32"
+```
+
+It must print nothing. On bare metal, run the same `SELECT` with `psql -X -At`
+against the controller's database. Each row names the kind, the mitigation or
+diversion ID, the POP, the scope name or RD, and the recorded count. For any
+row, withdraw those rules on 0.28.0, or let them expire, and wait for each
+pending withdrawal to complete. Run the query again until it prints nothing,
+and only then shorten the list and continue. These are the same rules that
+0.29.0 reads at startup: active and escalated mitigations, pending withdrawals
+and outstanding scrubber diversions. This run is the early warning: 0.28.0
+keeps admitting events with the list it loaded, so a new rule can still take
+the long list. The run in [step 2](#2-upgrade), after inputs are paused, is the
+gate. See
+[VPN FlowSpec scopes](../reference/configuration.md#vpn-flowspec-scopes).
 
 **Native HTTPS listener, only with `http.tls`.** The upgraded listener accepts
 only TLS 1.3, with the key exchange groups X25519MLKEM768, SecP256r1MLKEM768,
@@ -2226,7 +2283,11 @@ FastNetMon script.
    compare it with the controller's `stop_grace_period` from
    `docker compose config`, printing only that field.
 2. Pause detectors and other inputs. They stay paused until the checks in
-   [step 3](#3-check-after-the-upgrade) pass.
+   [step 3](#3-check-after-the-upgrade) pass. With `bgp.vpn_scopes`, wait for
+   requests already in flight to finish, then run the
+   [VPN scope query](#1-check-before-you-upgrade) from step 1 again. It must
+   print nothing. For any row, withdraw those rules on 0.28.0 as in step 1
+   and run the query again. Do not stop a controller until it prints nothing.
 3. Stop **every controller that shares the database**, including standbys on
    other hosts. Keep PostgreSQL and the speaker running, and do not use
    `docker compose down`:
