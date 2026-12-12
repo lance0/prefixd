@@ -294,8 +294,11 @@ authenticated administrator session through `--session-cookie` or
 `PREFIXD_SESSION_COOKIE`. Obtain one by signing in with
 [`POST /v1/auth/login`](../reference/api.md#login), then pass the returned
 `Set-Cookie` name and value as a Cookie header, for example
-`PREFIXD_SESSION_COOKIE='id=...'`. Treat it as a credential. Ordinary bearer
-tokens retain their Operator role and cannot divert traffic.
+`PREFIXD_SESSION_COOKIE='id=...'`. An Admin-scope API token, through
+`--token-file` or `PREFIXD_TOKEN_FILE`, can do the same: arm a profile, and
+preview, create and withdraw diversions. Treat either as a credential. An
+Operator-scope token can only read profiles and diversions, and gets `403` for
+the rest. An ingest token gets `403` for all of them.
 
 ```bash
 prefixdctl scrubbers list

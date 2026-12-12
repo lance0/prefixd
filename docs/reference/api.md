@@ -2783,7 +2783,7 @@ Content-Type: application/json
 | `current_password` | string | required for self-change, optional for admin reset | Current password. Must match the operator's existing password when changing own password. Ignored for admin resets of other operators. |
 | `new_password` | string | yes | New password, 8–256 UTF-8 bytes. |
 
-Admins can change any operator's password without supplying the current password (admin reset). Non-admins can only change their own password and must provide `current_password`, which is verified against the password hash the session signed in with. If that password has changed since, the request gets `401`.
+Admins can reset another operator's password without supplying the current password. Non-admins can only change their own password. Changing your own password requires `current_password`, for Admins too; it is verified against the password hash the session signed in with. If that password has changed since, the request gets `401`.
 
 **Response (204 No Content)**
 

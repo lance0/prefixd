@@ -129,19 +129,22 @@ X25519MLKEM768.
   [listener, API and startup changes](docs/how-to/upgrading.md#listener-api-and-startup-changes)
   and [shutdown](docs/reference/configuration.md#shutdown).
 
-- **Record the Compose speaker profile in `.env`.** Without it, a plain
-  `docker compose down` stops PostgreSQL but leaves the controller and speaker
-  running, and `down -v` deletes the database under them. On an existing
-  Compose install, run `scripts/compose-bootstrap.sh env rustbgpd` (or
-  `gobgp`) from the updated checkout: it keeps the password `.env` sets and
-  adds `COMPOSE_PROFILES`. Then `docker compose config --services` must list
+- **Record the Compose speaker profile and image versions in `.env`.** Without
+  the profile, a plain `docker compose down` stops PostgreSQL but leaves the
+  controller and speaker running, and `down -v` deletes the database under them.
+  On an existing Compose install, run
+  `scripts/compose-bootstrap.sh env rustbgpd` (or `gobgp`) from the updated
+  checkout: it keeps the password `.env` sets and adds `COMPOSE_PROFILES`. Then `docker compose config --services` must list
   the controller and speaker. `scripts/compose-bootstrap.sh env` now requires
   the profile, and `scripts/compose-bootstrap.sh rustbgpd|gobgp` refuses to
   run until `.env` records it. Both read `.env` as Compose does and refuse an
   unreadable `.env`, mismatched quotes, or a `COMPOSE_PROFILES` that is not
   exactly `rustbgpd` or `gobgp`, changing nothing. They also refuse an
-  exported `COMPOSE_ENV_FILES` or `COMPOSE_DISABLE_ENV_FILE`. See
-  [step 3](docs/how-to/upgrading.md#3-check-after-the-upgrade).
+  exported `COMPOSE_ENV_FILES` or `COMPOSE_DISABLE_ENV_FILE`. Also record
+  `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`. If only the upgrade
+  shell sets them, a plain `docker compose up -d` from another shell starts an
+  old 0.28.0 pin, which cannot open the migrated database, or `:main`. See
+  [step 3](docs/how-to/upgrading.md#3-check-after-the-upgrade) for both.
 
 - **Over HTTP/1, a response sent before the request body was fully read now includes
   `Connection: close`,** and the connection closes. Clients must open a new one. This
