@@ -7,8 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-14
+
+prefixd 0.29.1 fixes a crash that affects every release from 0.9.0 through
+0.29.0. Upgrade soon. Many overlapping API requests could end the controller
+process, and the requests did not need an account. Until you upgrade, let only
+trusted networks reach the API, and do not raise `http.rate_limit`. This release
+also stops clients without credentials from filling the disk with log lines, and
+keeps a blank `RUST_LOG` from turning off all logging. There is no migration and
+no change to `prefixd.yaml`. If you run your own Compose file or systemd unit,
+update its `RUST_LOG`.
+
 ### Upgrade notes
 
+- Follow [0.29.0 → 0.29.1](docs/how-to/upgrading.md#v0290--0291): replace the
+  controller and dashboard, and check `RUST_LOG`. The schema stays at version 27,
+  so controllers that share a database can be upgraded one at a time, and going
+  back to 0.29.0 needs no database restore. rustbgpd 0.83.0 remains the minimum.
+  From a release older than 0.29.0, follow the sections up to
+  [0.28.0 → 0.29.0](docs/how-to/upgrading.md#v0280--0290) first.
+- **Update `RUST_LOG`.** The Compose file and systemd unit of earlier releases
+  set it, and it replaces the default log filter. The fix below for HTTP/2 and
+  TLS library warnings therefore does not apply to a deployment that keeps the
+  old value. Take the new file, or copy its `RUST_LOG`. A `log_level` with
+  per-target directives needs the same change. See
+  [library warnings from clients](docs/how-to/upgrading.md#library-warnings-from-clients).
 - **`prefixd_reconciliation_repairs_total` no longer rises on a plain
   controller restart.** Against rustbgpd, re-adding a leased rule or blackhole
   route that the speaker still holds unchanged now counts in the new
@@ -26,22 +49,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   these lines or collect client addresses from them need a change; use
   `prefixd_http_rate_limited_total{class}` for the count. See
   [rate-limit warnings](docs/how-to/upgrading.md#rate-limit-warnings).
-- **Update `RUST_LOG` or a custom `log_level` if you set one.** `RUST_LOG`
-  replaces the default log filter, so the fix below for HTTP/2 and TLS library
-  warnings does not apply to a deployment that keeps the value from an earlier
-  Compose file or systemd unit. A `log_level` with per-target directives needs the
-  same change. See
-  [library warnings from clients](docs/how-to/upgrading.md#library-warnings-from-clients).
+- A failed blackhole announcement during reconciliation now logs
+  `failed to re-announce blackhole route` instead of
+  `failed to repair blackhole route`, because it can be a lease re-add. Update
+  any log search for the old text.
 
-### Fixed
+### Known limitations
+
+- The shipped Compose file still sets no limit on container logs, and nginx logs
+  every request. Set a limit for every service; see
+  [log size](docs/how-to/deployment.md#log-size).
+- The [0.29.0 known limitations](https://github.com/lance0/prefixd/releases/tag/v0.29.0)
+  still apply, except that a controller restart no longer counts retained leased
+  rules as repairs.
+
+### Security
 
 - **Many overlapping API requests could crash the controller.** A request that
   waited, for example on the database, could leave its log span active on a
   thread that then served other work. With enough overlapping requests the spans
   nested until closing them overflowed the thread's stack, which ended the
-  process. Log lines from other requests and from background work could also
-  carry the wrong `request_id`. All releases since 0.9.0 are affected, at the
-  default log level.
+  process. All releases from 0.9.0 through 0.29.0 are affected, at the default
+  log level.
+  - **Who can trigger it:** any client that can send enough overlapping requests
+    to the API. No account is needed. On an unfixed release build with the rate
+    limit raised, failed sign-in attempts alone crashed the controller, and so did
+    load on a read endpoint.
+  - **What the rate limit does:** with the stock limit, one client address did not
+    crash it in a 120-second test. The limit applies to each client address, so
+    many addresses that can reach the controller directly could together exceed
+    it; that was not tested. Behind a reverse proxy, such as the nginx in the
+    shipped Compose stack, all clients share one limit.
+  - **Until you upgrade:** let only trusted networks reach the API, and do not
+    raise `http.rate_limit`.
+  - While the controller is down, it withdraws and expires nothing, and rustbgpd
+    withdraws leased rules if it does not return within the lease.
+
+  Log lines from other requests and from background work could also carry the
+  wrong `request_id`.
 
 - **Refused requests could fill the disk with log lines.** The rate limiter
   logged a warning for every request it refused, before authentication, so a
@@ -50,9 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   logged, however many requests or client addresses there are. In a 30-second
   test with 200 connections from one client, the old code logged 6.9 million
   warnings (1.9 GB) and the new code logged one. Status codes, responses, limits
-  and metrics do not change. The deployment guide now covers [log
-  size](docs/how-to/deployment.md#log-size) for every service: the shipped
-  Compose file still sets no limit.
+  and metrics do not change.
 
 - **A client with direct access to the listener could fill the log through
   library warnings.** This is separate from refused requests: the lines came
@@ -67,9 +110,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they do not end the connection; `debug` shows them. prefixd still reports a
   failed connection itself.
 
+### Changed
+
+- **Dependency updates.** Controller: rustls 0.23.47 → 0.23.48, http-body
+  1.0.1 → 1.1.0, clap 4.6.7 → 4.6.10, regex 1.13.1 → 1.13.2 and serde 1.0.229 →
+  1.0.230. Dashboard: motion 14.3.0 → 15.0.2 and lucide-react 1.86.0 → 1.89.0.
+  Development only: oxlint and @oxlint/plugins 1.96.0 → 1.97.0,
+  @testing-library/jest-dom 7.0.1 → 8.0.0 and @types/node 26.6.5 → 26.6.11.
+
+### Fixed
+
 - **A blank `RUST_LOG` turned off all logging, errors included.** It now counts as
   unset, so `log_level` applies.
-
 - A controller restart against rustbgpd no longer counts every retained leased
   rule as a reconciliation repair. A full leased re-add is now classified by what
   the speaker held in the same pass: unchanged is a `lease re-add`, counted in
@@ -79,10 +131,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   across a controller restart now shows as a repair; before, it was logged as a
   `lease re-add` like every other leased rule. Which rules are sent again does
   not change.
-- A failed blackhole announcement during reconciliation now logs
-  `failed to re-announce blackhole route` instead of
-  `failed to repair blackhole route`, because it can be a lease re-add. Update
-  any log search for the old text.
+- The deployment guide now covers [log size](docs/how-to/deployment.md#log-size)
+  for every service. The 0.28.0 → 0.29.0 upgrade checks now show a lapsed lease:
+  through 0.29.0, the repair counter and the `lease re-add` log lines could not.
 
 ## [0.29.0] - 2026-12-12
 
@@ -4699,7 +4750,8 @@ Startup now refuses the configuration keys removed in 0.20.0, and requires
 - Safelist prevents mitigation of protected infrastructure
 - Guardrails block overly broad mitigations
 
-[Unreleased]: https://github.com/lance0/prefixd/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/lance0/prefixd/compare/v0.29.1...HEAD
+[0.29.1]: https://github.com/lance0/prefixd/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/lance0/prefixd/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/lance0/prefixd/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/lance0/prefixd/compare/v0.26.0...v0.27.0

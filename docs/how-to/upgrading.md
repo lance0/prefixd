@@ -1,8 +1,12 @@
 # Upgrade Guide
 
-Upgrading from 0.28.0? Follow [v0.28.0 → 0.29.0](#v0280--0290). It gives the
-checks to run first, then the upgrade in order. Without SSO, its first four
-steps are the whole upgrade.
+Upgrading from 0.29.0? Follow [v0.29.0 → 0.29.1](#v0290--0291). It fixes a crash,
+so upgrade soon. There is no migration.
+
+Upgrading from 0.28.0? Follow [v0.28.0 → 0.29.0](#v0280--0290), then
+[v0.29.0 → 0.29.1](#v0290--0291). The first gives the checks to run first, then
+the upgrade in order. Without SSO, its first four steps are the whole upgrade to
+0.29.0.
 
 Upgrading from 0.27.0? Follow [v0.27.0 → 0.28.0](#v0270--0280) first.
 It orders the configuration, database and detector changes for one maintenance
@@ -371,8 +375,9 @@ warning for each unrequested PING reply, and the TLS library for each malformed
 handshake. With the shipped Compose stack, clients connect to nginx instead,
 which does not pass these on.
 
-Later releases hide these warnings by default, but **`RUST_LOG` replaces the
-default**. The earlier Compose file and systemd unit set it, so update your copy:
+From 0.29.1, the default filter hides these warnings, but **`RUST_LOG` replaces
+the default**. The earlier Compose file and systemd unit set it, so update your
+copy:
 
 - **Compose:** use the new `docker-compose.yml`, or change `RUST_LOG` in yours,
   then recreate the controller.
@@ -398,8 +403,9 @@ had withdrawn them. Comparing the speaker's rules before and after
 shows only what differs now, not a rule that was lost and sent again.
 [0.29.0 step 3](#3-check-after-the-upgrade) has both checks.
 
-Releases after 0.29.0 classify by what the speaker held when prefixd read it, so
-a rule lost across a controller restart now shows as a warning and a repair:
+From 0.29.1, prefixd classifies each one by what the speaker held when prefixd
+read it, so a rule lost across a controller restart shows as a warning and a
+repair:
 
 | Speaker held | Counter | Log |
 | --- | --- | --- |
@@ -423,8 +429,8 @@ succeeds, the pass also counts in
 Through 0.29.0, every request refused by the
 [rate limiter](../reference/api.md#rate-limiting) logged a `rate limit exceeded`
 warning. The limiter runs before authentication, so a client without credentials
-could fill the disk. Later releases log the first refusal in a request class at
-once, then at most one line per class every 60 seconds.
+could fill the disk. From 0.29.1, prefixd logs the first refusal in a request
+class at once, then at most one line per class every 60 seconds.
 
 - A `suppressed` field has the number of refusals in that class since its
   previous line that logged nothing. The other fields keep their names, but
@@ -2033,6 +2039,160 @@ prefixdctl migrations
 
 ## Version-Specific Notes
 
+### v0.29.0 → 0.29.1
+
+Upgrade soon. Through 0.29.0, many overlapping API requests could crash the
+controller, and the requests did not need an account. Until you upgrade, let only
+trusted networks reach the API, and do not raise `http.rate_limit`. The
+[0.29.1 changelog](../../CHANGELOG.md) says who can trigger the crash and what was
+tested.
+
+This patch replaces the controller and the dashboard:
+
+- **No migration.** The schema stays at version 27. Controllers that share a
+  database can be upgraded one at a time, standbys first, and
+  [going back to 0.29.0](#going-back-to-0290) needs no database restore.
+- **No configuration file change.** A 0.29.0 `prefixd.yaml` loads as it is. Only
+  `RUST_LOG`, in the Compose file and the systemd unit, changes.
+- **No speaker change.** rustbgpd 0.83.0 remains the minimum and the Compose pin,
+  and GoBGP is unchanged. The bundled alert rules and dashboards are unchanged
+  too. Keep the POP, `mode` and speaker target as they are.
+
+**From a release older than 0.29.0,** follow the sections for your release in
+order first, up to and including step 3 of [v0.28.0 → 0.29.0](#v0280--0290).
+Migration 027 in that section is one-way and needs every controller stopped. Then
+follow this section. Both fit in one maintenance window, with inputs paused.
+
+#### Before the 0.29.1 upgrade
+
+1. **Find every `RUST_LOG` you set yourself.** It replaces the default log filter,
+   so an old value keeps the [library warnings](#library-warnings-from-clients)
+   that clients can cause without limit. Look in your own Compose files, a systemd
+   drop-in and `/etc/default/prefixd`. A `log_level` with per-target directives
+   needs the same change.
+2. **Update alerts and log searches:**
+
+   | If you use | Change |
+   | --- | --- |
+   | `prefixd_reconciliation_repairs_total` | Remove any allowance for controller restarts, and add `prefixd_lease_readds_total{status="error"}` to an alert on errors. See [lease re-adds and repairs](#lease-re-adds-and-repairs) |
+   | Counts of `rate limit exceeded`, or of `SSO sign-in failed` with `reason` `rate_limited` | Use `prefixd_http_rate_limited_total`. See [rate-limit warnings](#rate-limit-warnings) |
+   | `failed to repair blackhole route` | Search for `failed to re-announce blackhole route` |
+
+3. **Plan the restart.** The speaker keeps running, and its BGP sessions stay up.
+   - **Leased rules**, as in the shipped rustbgpd configuration, stay announced
+     only until the old controller's lease runs out: as little as 40 seconds after
+     it exits, with the default 60-second lease. If the new controller starts
+     later, rustbgpd withdraws them until it adds them again. Pull or build first.
+   - **Unleased rules**, including every GoBGP rule, stay announced, and can
+     outlive their TTL until the new controller starts.
+   - **Scrubber diversions** end at this restart, as at every controller restart.
+
+   See [controller restart](#controller-restart).
+
+#### Install 0.29.1 with Compose
+
+Run these in the deployment's checkout, keeping your configuration and overrides.
+For GoBGP, set `PREFIXD_PROFILE=gobgp` and `PREFIXD_SERVICE=prefixd-gobgp`:
+
+```bash
+export PREFIXD_PROFILE=rustbgpd
+export PREFIXD_SERVICE=prefixd-rustbgpd
+export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.1
+export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.1
+
+# 1. Back up the database
+mkdir -p .prefixd && chmod 700 .prefixd
+( umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd \
+    > ".prefixd/prefixd-pre-0.29.1-$(date -u +%Y%m%dT%H%M%SZ).sql" )
+
+# 2. Update the checkout, which brings the new RUST_LOG in docker-compose.yml
+git fetch --tags origin && git checkout --detach v0.29.1
+
+# 3. Pull the images and check your configuration while 0.29.0 still runs
+docker compose --profile "$PREFIXD_PROFILE" pull "$PREFIXD_SERVICE" dashboard init
+docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check
+```
+
+The check must print `configuration OK:`. If you keep your own Compose file, copy
+the `RUST_LOG` line from the new one. Then replace the controller and dashboard:
+
+```bash
+docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
+  "$PREFIXD_SERVICE" dashboard
+```
+
+Record the new images in `.env`, or a plain `docker compose up -d` from another
+shell goes back to the version that `.env` names. Run the `.env` block at the end
+of [0.29.0 step 3](#3-check-after-the-upgrade) in this shell. Every line it prints
+must end in `:0.29.1`.
+
+#### Install 0.29.1 on bare metal
+
+`install` replaces the whole unit. If you edited yours in place, skip that line
+and change only its `RUST_LOG`:
+
+```bash
+( umask 077; pg_dump -U prefixd prefixd > "backup-$(date +%F).sql" )
+git fetch --tags origin && git checkout --detach v0.29.1
+cargo build --release --locked
+sudo install -m 0644 dist/systemd/prefixd.service /etc/systemd/system/prefixd.service
+sudo systemctl daemon-reload
+sudo systemctl stop prefixd
+sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
+sudo systemctl start prefixd
+```
+
+#### Check the 0.29.1 upgrade
+
+On Compose, check the version, readiness, log filter and schema:
+
+```bash
+curl -fsS http://localhost/v1/health
+curl -fsS http://localhost/v1/ready
+docker compose exec -T "$PREFIXD_SERVICE" printenv RUST_LOG
+docker compose exec -T "$PREFIXD_SERVICE" prefixdctl migrations
+```
+
+They must show `"version":"0.29.1"`, `{"status":"ready"}`, a filter that contains
+`h2::proto::ping_pong=error`, and version 27 as the last migration. A standby
+answers `503` on `/v1/ready`. On bare metal, read the filter from the running
+process:
+
+```bash
+sudo cat "/proc/$(systemctl show -p MainPID --value prefixd)/environ" |
+  tr '\0' '\n' | grep '^RUST_LOG='
+```
+
+Then read the reconciliation counters. They start at `0` with the process, and the
+first pass runs as soon as the controller is active:
+
+```bash
+docker compose exec -T prometheus wget -qO- http://prefixd:8080/metrics |
+  grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
+```
+
+- `prefixd_reconciliation_runs_total{status="success"}` must be above `0`, and
+  every `status="error"` series must stay `0`.
+- `prefixd_lease_readds_total{status="success"}` rises by one for each leased rule
+  and blackhole that the speaker still held. It stays `0` on GoBGP, without leases
+  and in dry-run.
+- `prefixd_reconciliation_repairs_total{status="success"}` must be `0`. If it is
+  not, the speaker had lost or changed a rule, most often because the lease ran out
+  during the restart. The log names each one with a `repairing local` warning.
+
+Finally, run the authenticated health check from
+[0.29.0 step 3](#3-check-after-the-upgrade). Local speaker acceptance does not
+prove router enforcement.
+
+#### Going back to 0.29.0
+
+0.29.0 runs on the same database, without a restore, but it brings the crash and
+the log floods back. Set both image variables to `0.29.0`, run the same
+`docker compose up` command, and record the images in `.env` again. On bare metal,
+install the 0.29.0 binaries. The new `RUST_LOG` also works with 0.29.0. Put back
+your old alert on the repair counter: 0.29.0 raises it for every leased rule at
+each restart, and does not export `prefixd_lease_readds_total`.
+
 ### v0.28.0 → 0.29.0
 
 **Without SSO, steps 1 to 4 are the whole upgrade.** Most deployments have
@@ -2749,7 +2909,8 @@ directory accounts, and `prefixd --check` and startup print no OIDC warnings.
 Local accounts, API tokens and audit actors carry over, and a dashboard that
 was signed in stays signed in until its existing 7-day expiry. Keep the final
 backup and the 0.28.0 images until you no longer need to
-[roll back](#6-rollback-and-downgrade).
+[roll back](#6-rollback-and-downgrade). Then continue with
+[v0.29.0 → 0.29.1](#v0290--0291), which fixes a crash.
 
 #### 5. Optional: enable directory sign-in (SSO)
 
