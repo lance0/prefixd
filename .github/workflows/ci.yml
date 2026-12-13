@@ -56,7 +56,7 @@ jobs:
       # Each feature set reports on its own; one failure must not hide the other.
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(github.event_name == 'push' && '["amd64","arm64"]' || '["amd64"]') }}
+        arch: ${{ fromJSON(true && '["amd64","arm64"]' || '["amd64"]') }}
         suite:
           - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp }
           - { name: all features, step: Test all backend features, recipe: test-all }
@@ -424,7 +424,7 @@ jobs:
       fail-fast: false
       matrix:
         image: [prefixd, prefixd-dashboard]
-        arch: ${{ fromJSON(github.event_name == 'push' && '["amd64","arm64"]' || '["amd64"]') }}
+        arch: ${{ fromJSON(true && '["amd64","arm64"]' || '["amd64"]') }}
         include:
           - image: prefixd
             context: .
