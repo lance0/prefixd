@@ -33,8 +33,6 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
-  # TEMPORARY: dry run on this pull request; removed before review.
-  pull_request:
 
 permissions:
   contents: read
@@ -95,7 +93,7 @@ jobs:
           push)
             tag="$GITHUB_REF_NAME"
             ;;
-          workflow_dispatch | pull_request)
+          workflow_dispatch)
             tag="v$version"
             publish=false
             ;;
@@ -124,7 +122,7 @@ jobs:
             exit 1
             ;;
           esac
-          [ "$GITHUB_EVENT_NAME" = pull_request ] || scripts/release-check.sh "$tag" "$sha"
+          scripts/release-check.sh "$tag" "$sha"
           if [ "$publish" = true ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::a GitHub Release for $tag already exists; fix forward with a new version"
             exit 1
@@ -206,11 +204,11 @@ jobs:
 
       # One SBOM: Cargo.lock resolves the same packages for both architectures.
       - name: Generate SBOM
+        if: matrix.arch == 'amd64'
         run: |
           cargo install --locked cargo-cyclonedx --version 0.5.9
           cargo cyclonedx --format json --override-filename prefixd-sbom.cdx
-          [ ${{ matrix.arch }} = arm64 ] || cp prefixd-sbom.cdx.json release-assets/
-          python3 -c 'import json; [print("SBOM-PURL", c["name"], c["version"]) for c in json.load(open("prefixd-sbom.cdx.json"))["components"]]' || jq -r '.components[] | "SBOM-PURL \(.name) \(.version)"' prefixd-sbom.cdx.json
+          cp prefixd-sbom.cdx.json release-assets/
 
       # `release` joins these, so SHA256SUMS covers the bytes built here.
       - name: Checksum
@@ -237,7 +235,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      packages: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -329,7 +327,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read # create the annotated tag
+      contents: write # create the annotated tag
     steps:
       - name: Create annotated tag
         if: needs.verify.outputs.create == 'true'
@@ -356,7 +354,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-      packages: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -425,7 +423,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read # create the release
+      contents: write # create the release
     env:
       TAG: ${{ needs.verify.outputs.tag }}
       PREVIOUS: ${{ needs.verify.outputs.previous }}
