@@ -1209,6 +1209,7 @@ scrape_configs:
 | `prefixd_bgp_session_up` | BGP session status |
 | `prefixd_guardrail_rejections_total` | Rejected events |
 | `prefixd_http_requests_total` | HTTP requests |
+| `prefixd_http_rate_limited_total` | Requests refused by the rate limiter, by class |
 | `prefixd_http_request_duration_seconds` | Request latency histogram |
 | `prefixd_db_pool_connections` | DB pool stats (active, idle, total) |
 | `prefixd_db_row_parse_errors_total` | Corrupted row parse errors |
@@ -1260,6 +1261,88 @@ prefixdctl status
 prefixdctl peers
 ```
 
+### Log size
+
+Keep logs from filling the disk that PostgreSQL uses. prefixd limits its own
+[rate-limit warnings](../reference/api.md#rate-limiting), but other services log
+too. For example, the shipped nginx logs every request, including those from
+clients without credentials.
+
+**Compose.** The shipped `docker-compose.yml` sets no log options, so each
+container uses the Docker host's logging driver. Docker's default, `json-file`,
+has no size limit. Compose cannot set a limit without also choosing the driver,
+which would replace a driver such as `journald` or `fluentd` that you configured
+for the host. Check yours first:
+
+```bash
+docker info --format '{{.LoggingDriver}}'
+```
+
+If it prints `json-file`, save this as `docker-compose.logging.yml` beside
+`docker-compose.yml`. It keeps at most about 200 MB for each service. For any
+other driver, set the limit in that driver or where it sends the logs.
+
+```yaml
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "4"
+
+services:
+  nginx:
+    logging: *logging
+  prefixd-rustbgpd:
+    logging: *logging
+  prefixd-gobgp:
+    logging: *logging
+  dashboard:
+    logging: *logging
+  postgres:
+    logging: *logging
+  rustbgpd:
+    logging: *logging
+  gobgp:
+    logging: *logging
+  prometheus:
+    logging: *logging
+  grafana:
+    logging: *logging
+```
+
+Add the file to `COMPOSE_FILE` in `.env`, after any other overlay you use, and
+check the result for your profile:
+
+```dotenv
+COMPOSE_FILE=docker-compose.yml:docker-compose.logging.yml
+```
+
+```bash
+docker compose --profile rustbgpd config --quiet
+```
+
+Docker applies log options only when it creates a container. The next
+`docker compose up -d` therefore recreates every service, including PostgreSQL
+and the speaker, whose BGP sessions drop. Do this before the first start or in a
+maintenance window. Recreating a container also deletes its old log.
+
+The same options can go in `log-opts` in `/etc/docker/daemon.json`, for every
+container on the host. They also apply only to new containers, and Docker must
+restart to read them, which stops the speaker unless the host uses live restore.
+
+With a limit, Docker deletes the oldest lines. `docker compose logs` still works
+and reads all the files that remain. Upgrade checks that search the whole log
+can miss a line that was already deleted, so run them soon after the start, and
+send logs elsewhere if you need a longer history.
+
+**systemd.** The shipped unit logs to the journal, which has its own limits. By
+default, systemd limits the persistent journal to 10% of its file system, and no
+more than 4 GB, for all services together. It also drops messages from a service
+that logs more than 10,000 in 30 seconds; that number rises with free disk
+space. Check the current size with `journalctl --disk-usage`, and change
+`SystemMaxUse=` in `/etc/systemd/journald.conf` if needed. A forwarder such as
+rsyslog writes its own copy, which needs its own rotation.
+
 ### Request Tracing
 
 Every request is assigned an `x-request-id` header (UUID). If the client sends one, it is preserved; otherwise prefixd generates it. The ID is:
@@ -1295,7 +1378,7 @@ curl -v http://localhost/v1/health 2>&1 | grep x-request-id
 
 - [ ] PostgreSQL high availability
 - [ ] prefixd unit installed and enabled, with the [restart behavior](#restart-behavior) understood
-- [ ] Log rotation
+- [ ] [Log size](#log-size) limited for every service
 - [ ] Backup strategy for database (required for rollback, see [Upgrade Guide](upgrading.md))
 
 ### Monitoring

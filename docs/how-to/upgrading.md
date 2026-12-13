@@ -395,6 +395,28 @@ a failed re-add of a rule the speaker still holds. Add
 succeeds, the pass also counts in
 `prefixd_reconciliation_runs_total{status="error"}`.
 
+## Rate-limit warnings
+
+Through 0.29.0, every request refused by the
+[rate limiter](../reference/api.md#rate-limiting) logged a `rate limit exceeded`
+warning. The limiter runs before authentication, so a client without credentials
+could fill the disk. Later releases log the first refusal in a request class at
+once, then at most one line per class every 60 seconds.
+
+- A `suppressed` field has the number of refusals in that class since its
+  previous line that logged nothing. The other fields keep their names, but
+  `client` is now only the client of the one request that caused the line.
+- `SSO sign-in failed` with `reason` `rate_limited` follows the same limit and
+  has the same field. Other sign-in failures still log one line each.
+- Do not count log lines to measure refusals, and do not use them to list or
+  block client addresses. Alert on
+  `rate(prefixd_http_rate_limited_total[5m])`, which counts every refusal by
+  `class`. No metric has the client address; use a firewall or proxy log for it.
+
+The log of an earlier release stays on disk until its container is recreated or
+its journal rotates. See [log size](deployment.md#log-size) for limits that
+cover all services.
+
 ## Unknown configuration keys
 
 The release that introduces this check ignores keys it does not recognize after

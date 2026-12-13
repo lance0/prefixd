@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   watch failed announcements of leased rules, include
   `prefixd_lease_readds_total{status="error"}`. See
   [lease re-adds and repairs](docs/how-to/upgrading.md#lease-re-adds-and-repairs).
+- **`rate limit exceeded` is no longer logged for every refused request.** Each
+  request class logs its first refusal, then at most one line every 60 seconds.
+  The new `suppressed` field counts the refusals in between, and `client` is only
+  the client of the request that caused the line. `SSO sign-in failed` with
+  `reason` `rate_limited` follows the same limit. Alerts and scripts that count
+  these lines or collect client addresses from them need a change; use
+  `prefixd_http_rate_limited_total{class}` for the count. See
+  [rate-limit warnings](docs/how-to/upgrading.md#rate-limit-warnings).
 
 ### Fixed
 
@@ -28,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process. Log lines from other requests and from background work could also
   carry the wrong `request_id`. All releases since 0.9.0 are affected, at the
   default log level.
+
+- **Refused requests could fill the disk with log lines.** The rate limiter
+  logged a warning for every request it refused, before authentication, so a
+  client without credentials controlled how many. It now logs at most one line
+  per request class every 60 seconds, with the number of refusals that were not
+  logged, however many requests or client addresses there are. In a 30-second
+  test with 200 connections from one client, the old code logged 6.9 million
+  warnings (1.9 GB) and the new code logged one. Status codes, responses, limits
+  and metrics do not change. The deployment guide now covers [log
+  size](docs/how-to/deployment.md#log-size) for every service: the shipped
+  Compose file still sets no limit.
 
 - A controller restart against rustbgpd no longer counts every retained leased
   rule as a reconciliation repair. A full leased re-add is now classified by what

@@ -14,7 +14,7 @@ use utoipa::OpenApi;
 use super::{
     handlers,
     openapi::ApiDoc,
-    ratelimit::{RateLimiter, rate_limit_middleware},
+    ratelimit::{RateLimiter, RefusalLog, rate_limit_middleware},
 };
 use crate::AppState;
 use crate::auth::{AuthBackend, AuthLayer, oidc};
@@ -242,7 +242,10 @@ fn common_layers(router: Router, state: &AppState) -> Router {
         ))
         // Outside the session and rate-limit layers, whose own failures would
         // otherwise leave a browser on a blank page.
-        .layer(axum::middleware::from_fn(oidc::redirect_failures))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::<std::sync::Mutex<RefusalLog>>::default(),
+            oidc::redirect_failures,
+        ))
 }
 
 /// Outside every other layer, because any of them can respond before the body
