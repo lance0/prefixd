@@ -369,9 +369,9 @@ leaves both counters below alone. Through 0.29.0 each one raised
 `prefixd_reconciliation_repairs_total` and logged `reason` `lease re-add`,
 whether the speaker still held it, had lost it or held a different one, so
 neither shows a loss across a restart. On those releases, look for
-`speaker provides the injection lease` in the log of each start:
-`generation: None` with leased rules active means the lease had lapsed and
-rustbgpd had withdrawn them. Comparing the speaker's rules before and after
+`speaker provides the injection lease` in the log of each start: a `generation`
+field of `None` with leased rules active means the lease had lapsed and rustbgpd
+had withdrawn them. Comparing the speaker's rules before and after
 shows only what differs now, not a rule that was lost and sent again.
 [0.29.0 step 3](#3-check-after-the-upgrade) has both checks.
 
@@ -2374,7 +2374,8 @@ FastNetMon script.
        curl -fsS --max-time 30 -H @- http://localhost/v1/speaker/routes |
        jq -eS '.routes | sort' | jq -c '.[]' > .prefixd/rules-before.jsonl &&
        echo "$(wc -l < .prefixd/rules-before.jsonl) rules saved"
-   ) || { echo "FAIL: could not save the speaker's rules" >&2; false; }
+   ) || { rm -f .prefixd/rules-before.jsonl
+     echo "FAIL: could not save the speaker's rules" >&2; false; }
    ```
 
    Do not stop a controller until it prints the number of rules saved.
@@ -2565,8 +2566,8 @@ Then check that:
   ```
 
   - **Lease:** with leased rules or blackholes active before the stop, every
-    start must show `generation: Some(`. `None` means the lease had lapsed, and
-    routers had no leased rule until prefixd sent them again.
+    start's `generation` field must be `Some(...)`. `None` means the lease had
+    lapsed, and routers had no leased rule until prefixd sent them again.
     `injection lease probe failed` means that start could not tell. GoBGP and
     unleased deployments print no line.
   - **Repairs:** this must be empty. It cannot show a leased rule on the first
