@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Exercise release admission against disposable Git history and recorded workflow runs."""
+"""Exercise release admission, the image join and the install contract against
+disposable Git history, recorded workflow runs and a fake docker."""
 
+import hashlib
 import json
 import os
 import subprocess
+import tarfile
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().with_name("release-check.sh")
@@ -33,6 +37,50 @@ result = subprocess.run(
 )
 sys.exit(result.returncode)
 """
+
+# Knows the images in TEST_IMAGES, {"repo@digest" or "repo:tag": index}, and logs
+# each `imagetools create` that is not a dry run.
+FAKE_DOCKER = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+
+images = json.loads(os.environ["TEST_IMAGES"])
+args = sys.argv[1:]
+if args[:3] == ["buildx", "imagetools", "create"]:
+    sources = [arg for arg in args if "@" in arg]
+    if "--dry-run" in args:
+        manifests = [m for source in sources for m in images[source]["manifests"]]
+        print(json.dumps({"manifests": manifests}))
+    else:
+        with open(os.environ["TEST_LOG"], "a") as log:
+            log.write(" ".join(args[3:]) + "\n")
+elif args[:3] == ["buildx", "imagetools", "inspect"]:
+    print(json.dumps(images[args[3]]))
+elif args[:2] == ["image", "inspect"]:
+    print("1.2.3")
+elif args[0] == "run":
+    name = "prefixdctl" if "prefixdctl" in args else "prefixd"
+    print({"--version": name + " 1.2.3", "-u": "999"}.get(args[-1], "container"))
+elif args[0] == "port":
+    print("127.0.0.1:1")
+else:
+    assert args[0] in ("pull", "rm"), args
+"""
+REPO = "ghcr.io/example/prefixd"
+
+
+def index(digest, *architectures):
+    """An index of the given architectures, each with its attestation manifest."""
+    platforms = [
+        platform
+        for architecture in architectures
+        for platform in (("linux", architecture), ("unknown", "unknown"))
+    ]
+    return {
+        "digest": digest,
+        "manifests": [{"platform": {"os": o, "architecture": a}} for o, a in platforms],
+    }
 
 
 def run(conclusion="success", status="completed"):
@@ -167,6 +215,155 @@ class ReleaseCheckTests(unittest.TestCase):
         self.assertEqual((self.repo / ".git/config").read_bytes(), config)
         self.assertEqual((self.repo / ".git/index").read_bytes(), index)
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.sha)
+
+
+class FakeDockerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.executable(self.bin / "docker", FAKE_DOCKER)
+        self.images = {}
+
+    def executable(self, path, text):
+        path.write_text(text)
+        path.chmod(0o755)
+
+    def run_script(self, name, *args):
+        return subprocess.run(
+            ["bash", str(SCRIPT.with_name(name)), *args],
+            env={
+                **os.environ,
+                "PATH": f"{self.bin}:{os.environ['PATH']}",
+                "TEST_IMAGES": json.dumps(self.images),
+                "TEST_LOG": str(self.root / "log"),
+            },
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+
+    def refused(self, result, message):
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn(message, result.stderr)
+
+
+class JoinImageTests(FakeDockerTests):
+    AMD64, ARM64, JOINED = (f"sha256:{c * 64}" for c in "abc")
+    TAGS = (f"{REPO}:1.2.3", f"{REPO}:1.2")
+
+    def setUp(self):
+        super().setUp()
+        self.images = {
+            f"{REPO}@{self.AMD64}": index(self.AMD64, "amd64"),
+            f"{REPO}@{self.ARM64}": index(self.ARM64, "arm64"),
+            **{tag: index(self.JOINED, "amd64", "arm64") for tag in self.TAGS},
+        }
+
+    def join(self, *digests, tags=TAGS):
+        return self.run_script("release-join-image.sh", REPO, *digests, *tags)
+
+    def assert_no_tag_moved(self):
+        self.assertFalse((self.root / "log").exists())
+
+    def test_both_architectures_move_every_tag_to_one_index(self):
+        result = self.join(self.AMD64, self.ARM64)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, f"{REPO} {self.JOINED}\n")
+        self.assertEqual(
+            (self.root / "log").read_text(),
+            f"--tag {self.TAGS[0]} --tag {self.TAGS[1]} {REPO}@{self.AMD64} {REPO}@{self.ARM64}\n",
+        )
+
+    def test_index_without_arm64_moves_no_tag(self):
+        self.images[f"{REPO}@{self.ARM64}"] = index(self.ARM64)
+        self.refused(self.join(self.AMD64, self.ARM64), "would hold 'linux/amd64'")
+        self.refused(self.join(self.AMD64, self.AMD64), "would hold 'linux/amd64")
+        self.assert_no_tag_moved()
+
+    def test_missing_digest_or_foreign_tag_moves_no_tag(self):
+        self.refused(self.join(self.AMD64, ""), "bad digest ''")
+        self.refused(
+            self.join(self.AMD64, self.ARM64, tags=["ghcr.io/example/other:1.2.3"]), "is not in"
+        )
+        self.assert_no_tag_moved()
+
+    def test_tags_must_resolve_to_one_index(self):
+        self.images[self.TAGS[1]] = index(self.AMD64, "amd64")
+        self.refused(self.join(self.AMD64, self.ARM64), f"expected {self.JOINED}")
+
+
+class InstallContractTests(FakeDockerTests):
+    DIGEST = f"sha256:{'d' * 64}"
+
+    def setUp(self):
+        super().setUp()
+        self.executable(self.bin / "uname", '#!/bin/sh\necho "$TEST_MACHINE"\n')
+        self.executable(self.bin / "curl", "#!/bin/sh\nprintf 200\n")
+        self.assets = self.root / "assets"
+        self.assets.mkdir()
+        for architecture, machine in (("amd64", "x86_64"), ("arm64", "aarch64")):
+            # Each tarball's programs run only on their own architecture.
+            with tarfile.open(self.assets / f"prefixd-linux-{architecture}.tar.gz", "w:gz") as tar:
+                for name in ("prefixd", "prefixdctl"):
+                    program = self.root / name
+                    self.executable(
+                        program,
+                        f'#!/bin/sh\n[ "$(uname -m)" = {machine} ] && echo "{name} 1.2.3"\n',
+                    )
+                    tar.add(program, name)
+        (self.assets / "prefixd-sbom.cdx.json").write_text('{"bomFormat": "CycloneDX"}')
+        self.checksum()
+        repos = (REPO, f"{REPO}-dashboard")
+        (self.assets / "image-digests.txt").write_text(
+            "".join(f"{repo} {self.DIGEST}\n" for repo in repos)
+        )
+        self.images = {
+            f"{repo}{reference}": index(self.DIGEST, "amd64", "arm64")
+            for repo in repos
+            for reference in (":1.2.3", ":1.2", f"@{self.DIGEST}")
+        }
+
+    def checksum(self):
+        (self.assets / "SHA256SUMS").write_text(
+            "".join(
+                f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+                for path in sorted(self.assets.glob("prefixd-*"))
+            )
+        )
+
+    def contract(self, machine):
+        with unittest.mock.patch.dict(os.environ, {"TEST_MACHINE": machine}):
+            return self.run_script("release-install-contract.sh", "v1.2.3", str(self.assets))
+
+    def test_each_architecture_runs_its_own_tarball(self):
+        for machine, architecture in (("x86_64", "amd64"), ("aarch64", "arm64")):
+            with self.subTest(machine=machine):
+                result = self.contract(machine)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"ok: {architecture} tarball binaries run", result.stdout)
+
+    def test_missing_arm64_tarball_fails_on_both_architectures(self):
+        (self.assets / "prefixd-linux-arm64.tar.gz").unlink()
+        self.checksum()
+        for machine in ("x86_64", "aarch64"):
+            with self.subTest(machine=machine):
+                self.refused(self.contract(machine), "v1.2.3 has no prefixd-linux-arm64.tar.gz")
+
+    def test_arm64_tarball_must_be_in_the_checksums(self):
+        sums = self.assets / "SHA256SUMS"
+        lines = sums.read_text().splitlines(keepends=True)
+        sums.write_text("".join(line for line in lines if "arm64" not in line))
+        self.refused(self.contract("x86_64"), "prefixd-linux-arm64.tar.gz is not covered")
+
+    def test_index_without_arm64_fails_on_both_architectures(self):
+        self.images[f"{REPO}-dashboard@{self.DIGEST}"] = index(self.DIGEST, "amd64")
+        for machine in ("x86_64", "aarch64"):
+            with self.subTest(machine=machine):
+                self.refused(self.contract(machine), "holds 'linux/amd64'")
 
 
 if __name__ == "__main__":

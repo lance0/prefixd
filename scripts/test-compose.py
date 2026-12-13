@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
-"""Check profile isolation and missing-only initialization using the built image."""
+"""Check profile isolation and missing-only initialization using the built image.
+
+PREFIXD_TEST_QUICKSTART=1 also starts the quickstart's whole rustbgpd stack. That
+uses host ports 80 and 179 and the fixed container names, so set it only on a
+disposable host.
+"""
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.request
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -366,6 +376,88 @@ done
                     self.assertFalse(inventory.exists())
                 finally:
                     docker(*base, "--profile", profile, "down", "--volumes", check=False)
+
+
+@unittest.skipUnless(
+    os.environ.get("PREFIXD_TEST_QUICKSTART"), "starts a stack on host ports 80 and 179"
+)
+class Quickstart(unittest.TestCase):
+    """docs/tutorials/quickstart.md on the rustbgpd profile, with the built images."""
+
+    def get(self, path, request=None):
+        with urllib.request.urlopen(request or f"http://localhost{path}", timeout=5) as response:
+            return response.read().decode()
+
+    def wait(self, path):
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                return self.get(path)
+            except (urllib.error.URLError, OSError):
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(2)
+
+    def test_rustbgpd_stack_announces_a_detector_event(self):
+        env = dict(os.environ)
+        tokens = ROOT / ".prefixd"
+        for path in (ROOT / ".env", tokens):
+            self.assertFalse(path.exists(), f"{path} belongs to another stack")
+
+        ctl_command = shlex.split(
+            "docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl"
+        )
+
+        def bootstrap(*args):
+            subprocess.run(["scripts/compose-bootstrap.sh", *args], cwd=ROOT, check=True)
+
+        def ctl(*args):
+            return subprocess.run(
+                [*ctl_command, *args],
+                cwd=ROOT,
+                input=(tokens / "cli.token").read_text(),
+                text=True,
+                stdout=subprocess.PIPE,
+                check=True,
+            ).stdout
+
+        try:
+            bootstrap("env", "rustbgpd")
+            docker("compose", "--profile", "rustbgpd", "up", "-d", "--no-build", env=env)
+            self.wait("/v1/ready")
+            self.assertIn("<html", self.wait("/login"))
+            # The bootstrap would ask for this password on a terminal.
+            create = "compose exec -T prefixd-rustbgpd prefixdctl operators create"
+            create += f" --username admin --role admin --password {uuid.uuid4().hex}"
+            docker(*shlex.split(create), env=env)
+            bootstrap("rustbgpd")
+            self.assertIn("Mode: enforced", ctl("status"))
+            event = {
+                "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "source": "fastnetmon",
+                "victim_ip": "203.0.113.10",
+                "vector": "udp_flood",
+                "bps": 5000000000,
+                "confidence": 0.9,
+            }
+            token = (tokens / "fastnetmon.token").read_text().strip()
+            answer = self.get(
+                None,
+                urllib.request.Request(
+                    "http://localhost/v1/events",
+                    json.dumps(event).encode(),
+                    {"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                ),
+            )
+            self.assertEqual(json.loads(answer)["status"], "accepted", answer)
+            self.assertIn("203.0.113.10/32", ctl("speaker", "list-routes"))
+        except BaseException:
+            print(docker("compose", "logs", "--tail", "50", check=False, env=env).stdout)
+            raise
+        finally:
+            docker("compose", "down", "--volumes", check=False, env=env)
+            (ROOT / ".env").unlink(missing_ok=True)
+            shutil.rmtree(tokens, ignore_errors=True)
 
 
 if __name__ == "__main__":
