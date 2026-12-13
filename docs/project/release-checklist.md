@@ -186,8 +186,9 @@ Check these on the release candidate before opening the release PR:
       - migrations apply;
       - any required adoption step runs once;
       - authenticated health is healthy;
-      - the first reconciliation succeeds; record expected leased-rule startup
-        re-adds separately, with no missing-rule or action-drift repairs;
+      - the first reconciliation succeeds; leased-rule startup re-adds count in
+        `prefixd_lease_readds_total`, and
+        `prefixd_reconciliation_repairs_total` stays 0;
       - the same mitigation IDs stay active, with pending withdrawal operations
         retaining their original rule, actor, reason and operation ID;
       - retained speaker rules keep their payload, owner and lease generation,

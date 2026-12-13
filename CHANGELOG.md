@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **`prefixd_reconciliation_repairs_total` no longer rises on a plain
+  controller restart.** Against rustbgpd, re-adding a leased rule or blackhole
+  route that the speaker still holds unchanged now counts in the new
+  `prefixd_lease_readds_total{status}`. Review alerts and dashboards that
+  allowed for the old rise: any increase in the repair counter is now a missing
+  or changed rule. It still rises after a speaker restart or a lapsed lease. To
+  watch failed announcements of leased rules, include
+  `prefixd_lease_readds_total{status="error"}`. See
+  [lease re-adds and repairs](docs/how-to/upgrading.md#lease-re-adds-and-repairs).
+
+### Fixed
+
+- A controller restart against rustbgpd no longer counts every retained leased
+  rule as a reconciliation repair. A full leased re-add is now classified by what
+  the speaker held in the same pass: unchanged is a `lease re-add`, counted in
+  `prefixd_lease_readds_total`; missing or different is a repair, counted in
+  `prefixd_reconciliation_repairs_total` and logged as a warning with `reason`
+  `missing`, `action_drift` or, for a blackhole route, `drift`. A rule lost
+  across a controller restart now shows as a repair; before, it was logged as a
+  `lease re-add` like every other leased rule. Which rules are sent again does
+  not change.
+- A failed blackhole announcement during reconciliation now logs
+  `failed to re-announce blackhole route` instead of
+  `failed to repair blackhole route`, because it can be a lease re-add. Update
+  any log search for the old text.
+
 ## [0.29.0] - 2026-12-12
 
 prefixd 0.29.0 adds optional dashboard sign-in through OpenID Connect, with
