@@ -45,19 +45,24 @@ jobs:
           fi
 
   # The two feature sets build different artifacts, so each runs in parallel
-  # with its own cache.
+  # with its own cache. Main pushes also run the all-features suite natively on
+  # arm64; pull requests stay amd64 only.
   test-suite:
-    name: Test (${{ matrix.suite.name }})
+    name: Test (${{ matrix.suite.name }}, ${{ matrix.arch }})
     needs: scope
     if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
       # Each feature set reports on its own; one failure must not hide the other.
       fail-fast: false
       matrix:
+        arch: ${{ fromJSON(github.event_name == 'push' && '["amd64","arm64"]' || '["amd64"]') }}
         suite:
           - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp }
           - { name: all features, step: Test all backend features, recipe: test-all }
+        exclude:
+          - arch: arm64
+            suite: { recipe: test-gobgp }
     steps:
       - name: Refuse failed scope check
         if: needs.scope.result != 'success'
@@ -83,7 +88,7 @@ jobs:
       - name: ${{ matrix.suite.step }}
         run: just ${{ matrix.suite.recipe }}
 
-  # One stable check for both feature sets. Anything but success fails it,
+  # One stable check for every suite. Anything but success fails it,
   # except a docs-only change that skipped the suites on purpose.
   test:
     name: Test
@@ -91,7 +96,7 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require both feature-set suites
+      - name: Require every suite
         env:
           SCOPE: ${{ needs.scope.result }}
           DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
@@ -404,9 +409,12 @@ jobs:
         # unfixed upstream advisory and an explicit reason in the shared recipe.
         run: just audit-frontend
 
+  # Pull requests build amd64 only. A main push builds each architecture on its
+  # own runner and pushes it by digest, without a tag; `publish` then moves the
+  # tags, only if every architecture of both images passed here.
   docker:
-    name: Docker
-    runs-on: ubuntu-latest
+    name: Docker (${{ matrix.image }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     needs: [scope, test, msrv, lint, frontend, security, gobgp, rustbgpd]
     if: needs.scope.outputs.docs_only != 'true'
     permissions:
@@ -415,13 +423,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        image: [prefixd, prefixd-dashboard]
+        arch: ${{ fromJSON(github.event_name == 'push' && '["amd64","arm64"]' || '["amd64"]') }}
         include:
           - image: prefixd
             context: .
-            file: ./Dockerfile
           - image: prefixd-dashboard
             context: ./frontend
-            file: ./frontend/Dockerfile
+    env:
+      REPOSITORY: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+      # interop.yml and release.yml read these scopes too.
+      CACHE_SCOPE: ${{ matrix.image }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -440,42 +452,117 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
-          tags: |
-            type=sha,prefix=
-            type=ref,event=branch
-            type=raw,value=latest,enable={{is_default_branch}}
+          images: ${{ env.REPOSITORY }}
 
-      - name: Build images (publish dashboard on push only)
+      - name: Build image
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          push: ${{ github.event_name == 'push' && matrix.image != 'prefixd' }}
           load: ${{ matrix.image == 'prefixd' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ matrix.image }}:ci
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
           # Cache export failures must not fail an otherwise successful build.
-          cache-to: type=gha,scope=${{ matrix.image }},mode=max,ignore-error=true
+          cache-to: type=gha,scope=${{ env.CACHE_SCOPE }},mode=max,ignore-error=true
 
       - name: Check that the SSO callback query stays out of nginx logs
         if: matrix.image == 'prefixd'
         run: scripts/test-nginx-logs.sh
 
+      # The arm64 Compose check below starts the whole quickstart stack.
+      - name: Build dashboard for the arm64 quickstart
+        if: matrix.image == 'prefixd' && matrix.arch == 'arm64'
+        uses: docker/build-push-action@v7
+        with:
+          context: ./frontend
+          load: true
+          tags: prefixd-dashboard:ci
+          cache-from: type=gha,scope=prefixd-dashboard-arm64
+
       - name: Check Compose profiles, inventory mounts and configuration persistence
         if: matrix.image == 'prefixd'
         env:
-          PREFIXD_IMAGE: ${{ fromJSON(steps.meta.outputs.json).tags[0] }}
+          PREFIXD_IMAGE: prefixd:ci
+          PREFIXD_DASHBOARD_IMAGE: ${{ matrix.arch == 'arm64' && 'prefixd-dashboard:ci' || '' }}
+          PREFIXD_TEST_QUICKSTART: ${{ matrix.arch == 'arm64' && '1' || '' }}
         run: python3 scripts/test-compose.py
 
-      # Reuse the local BuildKit cache, publishing only after the checks succeed.
-      - name: Publish controller after Compose checks
-        if: github.event_name == 'push' && matrix.image == 'prefixd'
+      # Reuse the local BuildKit cache, pushing only after the checks succeed.
+      - name: Push by digest after the checks
+        if: github.event_name == 'push'
+        id: push
         uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.REPOSITORY }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record digest
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir arch-digests
+          echo "$DIGEST" > "arch-digests/${{ matrix.image }}-${{ matrix.arch }}"
+
+      - name: Upload digest
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v7
+        with:
+          name: arch-digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: arch-digests/
+          if-no-files-found: error
+
+  publish:
+    name: Publish (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: docker
+    if: github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [prefixd, prefixd-dashboard]
+    env:
+      REPOSITORY: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: arch-digest-*
+          path: arch-digests
+          merge-multiple: true
+
+      - name: Image tags
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REPOSITORY }}
+          tags: |
+            type=sha,prefix=
+            type=ref,event=branch
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Join both architectures under the tags
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          mapfile -t tags <<<"$TAGS"
+          scripts/release-join-image.sh "$REPOSITORY" \
+            "$(cat "arch-digests/${{ matrix.image }}-amd64")" \
+            "$(cat "arch-digests/${{ matrix.image }}-arm64")" "${tags[@]}"

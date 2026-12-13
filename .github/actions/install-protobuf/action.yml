@@ -1,6 +1,6 @@
-# Ported from rustbgpd's install-protobuf action. The only change is that the
-# version and SHA-256 are pinned here instead of in rustbgpd's pinned-archives
-# manifest; bump both together.
+# Ported from rustbgpd's install-protobuf action. The changes are that the
+# version and each architecture's SHA-256 are pinned here instead of in
+# rustbgpd's pinned-archives manifest; bump them together.
 name: "Install pinned protobuf compiler"
 description: >-
   Install the official protoc 25.3 archive after verifying its checksum and
@@ -16,19 +16,27 @@ runs:
       run: |
         set -euo pipefail
 
-        if [[ "$(uname -m)" != "x86_64" ]]; then
-          echo "::error::the pinned protoc archive supports only x86_64 runners"
-          exit 1
-        fi
-
         version="25.3"
-        name="protoc-${version}-linux-x86_64.zip"
-        sha256="f853e691868d0557425ea290bf7ba6384eef2fa9b04c323afab49a770ba9da80"
+        case "$(uname -m)" in
+        x86_64)
+          arch=x86_64
+          sha256="f853e691868d0557425ea290bf7ba6384eef2fa9b04c323afab49a770ba9da80"
+          ;;
+        aarch64)
+          arch=aarch_64
+          sha256="9eae1f20f70cccc912d1c318c3929b86aebf5afd4b0f32c196ef682c222ed5ae"
+          ;;
+        *)
+          echo "::error::no pinned protoc archive for $(uname -m) runners"
+          exit 1
+          ;;
+        esac
+        name="protoc-${version}-linux-${arch}.zip"
         {
           echo "version=${version}"
           echo "name=${name}"
           echo "sha256=${sha256}"
-          echo "key=protoc-${version}-linux-x86_64-${sha256}"
+          echo "key=protoc-${version}-linux-${arch}-${sha256}"
         } >> "$GITHUB_OUTPUT"
 
     # The key carries the pinned digest, so a new pin never reuses an old

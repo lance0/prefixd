@@ -81,12 +81,18 @@ backend or rolling back an existing database.
 ## Image publication and selection
 
 CI publishes `ghcr.io/lance0/prefixd` and `ghcr.io/lance0/prefixd-dashboard`.
-Main pushes publish `main`, `latest` and the short commit tag; the controller is
-published only after `scripts/test-compose.py` passes against the built image.
-The release workflow publishes the version and major.minor tags, and the GitHub
-Release records each image's digest. Pull requests build the images without
-publishing them. Select the controller/dashboard pair from the same source
-revision.
+Main pushes publish `main`, `latest` and the short commit tag, after
+`scripts/test-compose.py` passes against the controller image on each
+architecture. The release workflow publishes the version and major.minor tags,
+and the GitHub Release records each image's digest. Pull requests build the
+amd64 images without publishing them. Select the controller/dashboard pair from
+the same source revision.
+
+Each tag is one index for linux/amd64 and linux/arm64, and Docker pulls the
+host's architecture. Version tags carry arm64 from the release after v0.29.0.
+Both architectures are built natively. CI runs the all-features Rust tests and
+one Compose quickstart on the rustbgpd profile on arm64; the speaker, browser
+and router interop suites run on amd64 only.
 
 Compose uses the prebuilt `main` tags by default. `PREFIXD_IMAGE` overrides both
 the controller and its initializer; `PREFIXD_DASHBOARD_IMAGE` overrides the

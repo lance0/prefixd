@@ -1,11 +1,14 @@
 name: Release install contract
 
 # Check a published release's artifacts install and start: SHA256SUMS verifies
-# the assets, the tarball binaries run, and both images resolve to the digests
-# recorded in the release and pass the same smoke test as the release build.
+# the assets, and on a native runner of each architecture the tarball binaries
+# run, and both images resolve to the digests recorded in the release, hold both
+# architectures and pass the same smoke test as the release build.
 # The Release workflow calls this after it publishes, whether a tag push or the
 # automatic tag after main CI started it. Dispatch it by hand for any published
-# release tag, for example after rerunning a Release job.
+# release tag, for example after rerunning a Release job. Releases up to v0.29.0
+# are amd64 only and fail here with that message; dispatch those with
+# `--ref vX.Y.Z` too, which runs the contract they shipped with.
 on:
   workflow_call:
     inputs:
@@ -25,9 +28,13 @@ permissions:
 
 jobs:
   contract:
-    name: Verify published release
-    runs-on: ubuntu-latest
+    name: Verify published release (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
     permissions:
       contents: read # published releases and their assets
       packages: read

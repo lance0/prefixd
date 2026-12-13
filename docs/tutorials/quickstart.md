@@ -2,8 +2,9 @@
 
 This walkthrough starts a local controller and dashboard with rustbgpd as the
 speaker. Docker Engine and Docker Compose with profiles are required. The default
-uses prebuilt controller/dashboard images from the published `main` build; no
-Rust or JavaScript toolchain is needed. Run commands from the repository root.
+uses prebuilt controller/dashboard images from the published `main` build, for
+linux/amd64 and linux/arm64; no Rust or JavaScript toolchain is needed. Run
+commands from the repository root.
 
 ## Start and log in
 
