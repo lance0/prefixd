@@ -4050,6 +4050,12 @@ gauges count database state, not router enforcement. A refused
 | `NewMitigationRateExceeded` | `quotas.max_new_per_minute` is reached |
 | `BlackholeSourceNotAllowed` | A detector event matched a blackhole step, but its `source` is not in `blackhole.detector_sources` |
 
+`prefixd_reconciliation_repairs_total{status}` counts repairs of missing or
+different local announcements, and `prefixd_lease_readds_total{status}` counts
+leased ones sent again although the speaker held them unchanged, both by RPC
+outcome (`success` or `error`). See
+[what each one means after a restart](speaker-backends.md#released-controller-qualification).
+
 `prefixd_unknown_local_routes{kind}` counts local speaker routes prefixd does
 not own, by `kind` (`blackhole` or `flowspec`), from the last successful read.
 
