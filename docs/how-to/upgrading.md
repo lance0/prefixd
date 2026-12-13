@@ -413,9 +413,9 @@ once, then at most one line per class every 60 seconds.
   `rate(prefixd_http_rate_limited_total[5m])`, which counts every refusal by
   `class`. No metric has the client address; use a firewall or proxy log for it.
 
-The log of an earlier release stays on disk until its container is recreated or
-its journal rotates. See [log size](deployment.md#log-size) for limits that
-cover all services.
+The log of an earlier release stays on disk until its container is recreated, or
+until a size limit on the container log or the journal removes it. See
+[log size](deployment.md#log-size) for limits that cover all services.
 
 ## Unknown configuration keys
 

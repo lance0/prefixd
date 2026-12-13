@@ -1270,9 +1270,10 @@ clients without credentials.
 
 **Compose.** The shipped `docker-compose.yml` sets no log options, so each
 container uses the Docker host's logging driver. Docker's default, `json-file`,
-has no size limit. Compose cannot set a limit without also choosing the driver,
-which would replace a driver such as `journald` or `fluentd` that you configured
-for the host. Check yours first:
+has no size limit. The `max-size` option works only with a driver that supports
+it, such as `json-file`. Docker refuses to create a container that passes it to
+`journald`. The overlay below therefore names `json-file`, which replaces any
+other driver that you configured for the host. Check yours first:
 
 ```bash
 docker info --format '{{.LoggingDriver}}'
@@ -1292,6 +1293,8 @@ x-logging: &logging
 services:
   nginx:
     logging: *logging
+  init:
+    logging: *logging
   prefixd-rustbgpd:
     logging: *logging
   prefixd-gobgp:
@@ -1310,12 +1313,24 @@ services:
     logging: *logging
 ```
 
-Add the file to `COMPOSE_FILE` in `.env`, after any other overlay you use, and
-check the result for your profile:
+Then set `COMPOSE_FILE` in `.env`. If it is already set, append
+`:docker-compose.logging.yml` to its value. Do not replace the value: without
+`docker-compose.inventory.yml`, for example, the controller loses its
+[host-managed inventory](../tutorials/quickstart.md#host-managed-inventory).
+
+Without another overlay:
 
 ```dotenv
 COMPOSE_FILE=docker-compose.yml:docker-compose.logging.yml
 ```
+
+With the inventory overlay:
+
+```dotenv
+COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml:docker-compose.logging.yml
+```
+
+Check the result for your profile:
 
 ```bash
 docker compose --profile rustbgpd config --quiet
@@ -1326,9 +1341,10 @@ Docker applies log options only when it creates a container. The next
 and the speaker, whose BGP sessions drop. Do this before the first start or in a
 maintenance window. Recreating a container also deletes its old log.
 
-The same options can go in `log-opts` in `/etc/docker/daemon.json`, for every
-container on the host. They also apply only to new containers, and Docker must
-restart to read them, which stops the speaker unless the host uses live restore.
+The same options can go in `log-opts` in `/etc/docker/daemon.json`. There they
+are defaults for new containers that use the daemon's default driver and set no
+log options of their own. Docker must restart to read them, which stops the
+speaker unless the host uses live restore.
 
 With a limit, Docker deletes the oldest lines. `docker compose logs` still works
 and reads all the files that remain. Upgrade checks that search the whole log
