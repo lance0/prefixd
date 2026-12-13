@@ -722,14 +722,35 @@ configuration loading, and the [removed keys](#removed-keys) fail it with a
 message naming them. Audit records are stored in PostgreSQL and available
 through the dashboard or `GET /v1/audit`.
 
-When `RUST_LOG` is unset, the default `log_level: info` quiets routine PostgreSQL
-NOTICE messages with `sqlx::postgres::notice=warn`. PostgreSQL warnings/errors
-and ordinary controller INFO remain enabled. Any other configured filter
-replaces this default unchanged, including `debug`, `error`, `off` and
-per-target directives. To restore notices, use `log_level: debug` or
-`log_level: "info,sqlx::postgres::notice=info"`. A valid `RUST_LOG` replaces the
-whole configured filter unchanged. The shipped Compose and systemd examples
-set `RUST_LOG=sqlx::postgres::notice=warn,info` explicitly.
+When `RUST_LOG` is unset, a plain `log_level: info` or `warn` quiets two kinds of
+library message:
+
+- Routine PostgreSQL NOTICE messages, which are logged at `info`.
+  PostgreSQL warnings and errors remain enabled.
+- HTTP/2 and TLS warnings that a client can cause before it signs in, some of
+  them without limit. They come from the targets `h2::proto::ping_pong`,
+  `h2::proto::streams`, `rustls::check`, `rustls::common_state` and
+  `rustls::msgs::handshake`. Their errors remain enabled.
+
+At `info`, the result is this filter, which the shipped Compose file and systemd
+unit also set as `RUST_LOG`:
+
+```text
+info,sqlx::postgres::notice=warn,h2::proto::ping_pong=error,h2::proto::streams=error,rustls::check=error,rustls::common_state=error,rustls::msgs::handshake=error
+```
+
+Any other `log_level` is used as written, including `debug`, `trace`, `error`,
+`off` and per-target directives. A valid `RUST_LOG` replaces the whole configured
+filter. A filter of your own that starts from `info` or `warn` therefore brings
+the HTTP/2 and TLS warnings back. If clients that you do not trust can connect to
+the native listener, start from the filter above instead.
+
+To see notices, use `log_level: debug` or
+`log_level: "info,sqlx::postgres::notice=info"`. To see why a TLS client failed,
+enable `prefixd::api::https=debug`; see
+[native TLS policy](#native-tls-policy). A failed outbound connection, such as
+the one to rustbgpd, is reported in prefixd's own error and does not depend on
+these library warnings.
 
 Two SQLx warnings can carry a database password, so the controller drops them
 before any filter, under every `log_level` and `RUST_LOG` value:
@@ -1907,7 +1928,7 @@ to alert destinations as needed.
 | `PREFIXD_API_TOKEN` | No longer read. The controller logs a warning naming it, `prefixd --check` prints one, and prefixdctl warns when it is set without `PREFIXD_TOKEN` or `PREFIXD_TOKEN_FILE`; none of them refuses | None |
 | `POSTGRES_PASSWORD` | Compose only: the PostgreSQL password, required; `scripts/compose-bootstrap.sh env <profile>` writes one into `.env` | None; Compose refuses to start |
 | `COMPOSE_PROFILES` | Compose only: the speaker profile, `rustbgpd` or `gobgp`, so commands without `--profile`, `down` included, act on the controller and speaker; `scripts/compose-bootstrap.sh env <profile>` writes it into `.env`. An explicit `--profile` replaces it for one command, and a value in the shell overrides `.env` | None; plain commands skip the controller and speaker |
-| `RUST_LOG` | Complete tracing filter override | Configured filter; default `info` quiets PostgreSQL notices |
+| `RUST_LOG` | Complete tracing filter override | Configured filter; plain `info` and `warn` quiet some [library messages](#observability) |
 | `DATABASE_URL` | PostgreSQL connection | Config value |
 
 ### Using Environment Variables in Config

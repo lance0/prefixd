@@ -361,6 +361,27 @@ intent from unleased rules and warns about failed scrapes or overdue renewal;
 it does not prove router enforcement. See [availability alerts](grafana.md#availability-alerts)
 for its one-hour outage lookback and notification timing limits.
 
+## Library warnings from clients
+
+Through 0.29.0, a client that could connect directly to the controller's
+listener could fill the log without credentials. The HTTP/2 library logged a
+warning for each unrequested PING reply, and the TLS library for each malformed
+handshake. With the shipped Compose stack, clients connect to nginx instead,
+which does not pass these on.
+
+Later releases hide these warnings by default, but **`RUST_LOG` replaces the
+default**. The earlier Compose file and systemd unit set it, so update your copy:
+
+- **Compose:** use the new `docker-compose.yml`, or change `RUST_LOG` in yours,
+  then recreate the controller.
+- **systemd:** install the new
+  [`prefixd.service`](../../dist/systemd/prefixd.service), run
+  `sudo systemctl daemon-reload` and restart prefixd. Check any drop-in and
+  `/etc/default/prefixd` for a `RUST_LOG` of their own.
+- **Otherwise:** unset `RUST_LOG`, or use the filter in
+  [observability](../reference/configuration.md#observability). A custom
+  `log_level` with per-target directives needs the same targets.
+
 ## Lease re-adds and repairs
 
 After a controller restart against rustbgpd, prefixd sends every leased rule and

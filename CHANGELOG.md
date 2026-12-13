@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   watch failed announcements of leased rules, include
   `prefixd_lease_readds_total{status="error"}`. See
   [lease re-adds and repairs](docs/how-to/upgrading.md#lease-re-adds-and-repairs).
+- **Update `RUST_LOG` if you set it.** It replaces the default log filter, so the
+  fix below for HTTP/2 and TLS library warnings does not apply to a deployment
+  that keeps the value from an earlier Compose file or systemd unit. See
+  [library warnings from clients](docs/how-to/upgrading.md#library-warnings-from-clients).
 
 ### Fixed
 
@@ -28,6 +32,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process. Log lines from other requests and from background work could also
   carry the wrong `request_id`. All releases since 0.9.0 are affected, at the
   default log level.
+
+- **A client with direct access to the listener could fill the log through
+  library warnings.** It needed no credentials. The HTTP/2 library logged a
+  warning for every unrequested PING reply, and the TLS library for every
+  malformed handshake, so one connection that sent 1.7 MB of PING replies
+  produced 100,000 warnings (27 MB). At `log_level` `info` and `warn`, the
+  default filter now hides the warnings of the library modules that can log them.
+  The shipped Compose file and systemd unit have the new filter. With the shipped
+  Compose stack, clients connect to nginx and do not have this access.
 
 - A controller restart against rustbgpd no longer counts every retained leased
   rule as a reconciliation repair. A full leased re-add is now classified by what

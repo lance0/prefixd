@@ -7,7 +7,8 @@ x-controller: &controller
   container_name: prefixd
   user: "999:999"
   environment:
-    RUST_LOG: sqlx::postgres::notice=warn,info
+    # The controller's default filter for log_level: info. RUST_LOG replaces log_level.
+    RUST_LOG: info,sqlx::postgres::notice=warn,h2::proto::ping_pong=error,h2::proto::streams=error,rustls::check=error,rustls::common_state=error,rustls::msgs::handshake=error
     # prefixdctl in this container talks to the controller's own listener, not nginx.
     PREFIXD_API: http://127.0.0.1:8080
     DATABASE_URL: postgres://prefixd:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one}@postgres:5432/prefixd
