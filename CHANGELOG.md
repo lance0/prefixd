@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Many overlapping API requests could crash the controller.** A request that
+  waited, for example on the database, could leave its log span active on a
+  thread that then served other work. With enough overlapping requests the spans
+  nested until closing them overflowed the thread's stack, which ended the
+  process. Log lines from other requests and from background work could also
+  carry the wrong `request_id`. All releases since 0.9.0 are affected, at the
+  default log level.
+
 - A controller restart against rustbgpd no longer counts every retained leased
   rule as a reconciliation repair. A full leased re-add is now classified by what
   the speaker held in the same pass: unchanged is a `lease re-add`, counted in
