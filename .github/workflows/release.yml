@@ -202,10 +202,21 @@ jobs:
           # Version-less name, so releases/latest/download/ URLs stay stable.
           tar -C staging -czf "release-assets/prefixd-linux-${{ matrix.arch }}.tar.gz" prefixd prefixdctl LICENSE
 
-      # One SBOM: Cargo.lock resolves the same packages for both architectures.
+      # One SBOM, from amd64. Fail if arm64 ever has a package that it would miss.
       - name: Generate SBOM
         if: matrix.arch == 'amd64'
         run: |
+          packages() {
+            cargo tree --locked --prefix none -e normal,build --target "$1-unknown-linux-gnu" |
+              sed 's/ (\*)$//' | sort -u
+          }
+          packages x86_64 > "$RUNNER_TEMP/amd64"
+          packages aarch64 > "$RUNNER_TEMP/arm64"
+          missing="$(comm -13 "$RUNNER_TEMP/amd64" "$RUNNER_TEMP/arm64")"
+          if [ -n "$missing" ]; then
+            echo "::error::the amd64 SBOM would miss arm64 packages: $missing"
+            exit 1
+          fi
           cargo install --locked cargo-cyclonedx --version 0.5.9
           cargo cyclonedx --format json --override-filename prefixd-sbom.cdx
           cp prefixd-sbom.cdx.json release-assets/
