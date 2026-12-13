@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Many overlapping API requests could crash the controller.** A request that
+  waited, for example on the database, could leave its log span active on a
+  thread that then served other work. With enough overlapping requests the spans
+  nested until closing them overflowed the thread's stack, which ended the
+  process. Log lines from other requests and from background work could also
+  carry the wrong `request_id`. All releases since 0.9.0 are affected, at the
+  default log level.
+
 ## [0.29.0] - 2026-12-12
 
 prefixd 0.29.0 adds optional dashboard sign-in through OpenID Connect, with
