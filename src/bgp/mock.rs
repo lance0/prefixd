@@ -626,8 +626,11 @@ impl FlowSpecWriter for FaultyBlackholes {
     }
 
     async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.flowspec_adds
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering::SeqCst;
+        self.flowspec_adds.fetch_add(1, SeqCst);
+        if self.fail_adds.load(SeqCst) {
+            return Err(PrefixdError::BgpAnnouncementFailed("add failed".into()));
+        }
         self.inner.announce(rule).await
     }
     async fn announce_leased(

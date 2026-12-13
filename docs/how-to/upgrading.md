@@ -309,9 +309,11 @@ the protection; drain affected rules or accept that policy change explicitly.
   not establish downgrade compatibility.
 - PostgreSQL retains mitigation intent. Reconciliation checks eligible intent
   after restart; stored Active status does not prove router enforcement.
-- A leased restart re-adds retained rules and increments the repair counter.
-  Historical zero-repair checks below need this qualification: record expected
-  lease re-adds separately and require no missing-rule or action-drift repairs.
+- A leased restart re-adds retained rules. Through 0.29.0 each one also
+  increments the repair counter, so zero-repair checks for those releases need
+  the log to tell them apart; see
+  [lease re-adds and repairs](#lease-re-adds-and-repairs). Require no
+  missing-rule or action-drift repairs.
 - The independent speaker can retain rules while prefixd is stopped. Application
   TTL cleanup pauses until the controller resumes.
 - **Upgrade without changing `mode`.** Start the upgraded binary in the mode the
@@ -358,6 +360,30 @@ scrape job named `prefixd`, with a stable `instance` per target and the shipped
 intent from unleased rules and warns about failed scrapes or overdue renewal;
 it does not prove router enforcement. See [availability alerts](grafana.md#availability-alerts)
 for its one-hour outage lookback and notification timing limits.
+
+## Lease re-adds and repairs
+
+After a controller restart against rustbgpd, prefixd sends every leased rule and
+blackhole route again. Through 0.29.0 each one raised
+`prefixd_reconciliation_repairs_total`, so that counter rose on every restart.
+Releases after 0.29.0 count by what the speaker held when prefixd read it:
+
+| Speaker held | Counter | Log |
+| --- | --- | --- |
+| The same rule, unchanged | `prefixd_lease_readds_total{status}` | Info, `reason` `lease re-add` |
+| No such rule | `prefixd_reconciliation_repairs_total{status}` | Warning, `reason` `missing` |
+| A different action or attributes | `prefixd_reconciliation_repairs_total{status}` | Warning, `reason` `action_drift`, or `drift` for a blackhole route |
+
+A controller restart while the speaker keeps running and the lease stays live
+should leave the repair counter at `0`. Remove any allowance for restarts from
+alerts on it. A speaker restart or a lapsed lease loses the rules, so the repair
+counter still rises then. Both counters start at `0` with the controller process.
+
+An alert on `prefixd_reconciliation_repairs_total{status="error"}` no longer sees
+a failed re-add of a rule the speaker still holds. Add
+`prefixd_lease_readds_total{status="error"}` to it; until a later re-add
+succeeds, the pass also counts in
+`prefixd_reconciliation_runs_total{status="error"}`.
 
 ## Unknown configuration keys
 
@@ -3661,9 +3687,10 @@ failed health read.
 
 Compare retained mitigation IDs, rule matches/actions, pending withdrawals and
 audit history with the pre-upgrade inventory. Observe the speaker RIB through
-restart and the first reconciliation. Startup re-adds retained leased rules and
-can increment the repair counter; distinguish those expected lease re-adds from
-missing-rule or action-drift repairs. Local speaker acceptance does not prove
+restart and the first reconciliation. Startup re-adds retained leased rules and,
+through 0.29.0, increments the repair counter for each; distinguish those
+expected [lease re-adds](#lease-re-adds-and-repairs) from missing-rule or
+action-drift repairs. Local speaker acceptance does not prove
 router enforcement. Record whether any route lapsed during the window.
 
 Review rules created before cutover that custom integrations can no longer

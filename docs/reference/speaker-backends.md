@@ -466,8 +466,18 @@ local intent and `{status="error"}` for rejected repairs. Repair errors also mak
 `prefixd_reconciliation_runs_total{status="error"}` increase; other missing
 rules are still attempted. For example, alert on
 `increase(prefixd_reconciliation_repairs_total{status="error"}[5m]) > 0`, and
-investigate unexpected repair spikes after restarts. These metrics report local
-RPC outcomes, not downstream enforcement or a confirmed restart count.
+investigate unexpected repair spikes after restarts.
+
+A [full leased re-add](#injection-lease) also sends rules the speaker still
+holds. Each rule is classified by the inventory read in the same pass. One held
+with the same action and attributes counts in
+`prefixd_lease_readds_total{status}` and logs `reason` `lease re-add`; a missing
+or different one is a repair. A controller restart within the lease therefore
+raises only `prefixd_lease_readds_total`, while a speaker restart raises the
+repair counter. Alert on `prefixd_lease_readds_total{status="error"}` as well;
+a failed re-add stays pending and is retried on the next pass. These metrics
+report local RPC outcomes, not downstream enforcement or a confirmed restart
+count.
 
 ## Rule and reconciliation semantics
 

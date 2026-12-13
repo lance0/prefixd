@@ -981,6 +981,7 @@ async fn live_rustbgpd_restart_recovers_with_the_same_client_and_desired_state()
     for metric in [
         "prefixd_reconciliation_runs_total",
         "prefixd_reconciliation_repairs_total",
+        "prefixd_lease_readds_total",
     ] {
         for status in ["success", "error"] {
             assert!(
@@ -1423,6 +1424,18 @@ impl LeasedHarness {
     }
 }
 
+/// Successful (lease re-adds, repairs) so far in this process.
+fn readds_and_repairs() -> (f64, f64) {
+    use prefixd::observability::metrics;
+    let success = ["success"];
+    (
+        metrics::LEASE_READDS.with_label_values(&success).get(),
+        metrics::RECONCILIATION_REPAIRS
+            .with_label_values(&success)
+            .get(),
+    )
+}
+
 fn leased_config() -> prefixd::config::BlackholeConfig {
     prefixd::config::BlackholeConfig {
         enabled: true,
@@ -1565,7 +1578,13 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
     let restarted = harness.controller().await;
     assert_eq!(restarted.generation(), Some(generation));
     let before = harness.ours().await;
+    let (readds, repairs) = readds_and_repairs();
     harness.reconciler(&restarted).reconcile().await.unwrap();
+    assert_eq!(
+        readds_and_repairs(),
+        (readds + 2.0, repairs),
+        "a plain controller restart repairs nothing"
+    );
     assert!(
         !restarted.take_readd(),
         "joining the live lease is not a loss"
@@ -1625,7 +1644,13 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
         None,
         "an expired lease is not adopted"
     );
+    let (readds, repairs) = readds_and_repairs();
     harness.reconciler(&returned).reconcile().await.unwrap();
+    assert_eq!(
+        readds_and_repairs(),
+        (readds, repairs + 2.0),
+        "lapsed intent is repaired"
+    );
     let readded = returned.generation().unwrap();
     assert_ne!(readded, generation);
     assert_eq!(harness.ours().await.len(), 2);
@@ -1664,7 +1689,13 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
             .is_ok()
     );
     let reconciler = harness.reconciler(&returned);
+    let (readds, repairs) = readds_and_repairs();
     reconciler.reconcile().await.unwrap();
+    assert_eq!(
+        readds_and_repairs(),
+        (readds, repairs + 2.0),
+        "a speaker restart loses the routes"
+    );
     let after_restart = returned.generation().unwrap();
     assert_ne!(after_restart.incarnation, readded.incarnation);
     let rows = harness.ours().await;
@@ -1857,7 +1888,13 @@ async fn live_rustbgpd_leased_flowspec_renewal_restart_and_expiry() {
     // prefixd restarts within the lease: same generation, no duplicate state.
     let restarted = harness.controller().await;
     assert_eq!(restarted.generation(), Some(generation));
+    let (readds, repairs) = readds_and_repairs();
     harness.reconciler(&restarted).reconcile().await.unwrap();
+    assert_eq!(
+        readds_and_repairs(),
+        (readds + 2.0, repairs),
+        "a plain controller restart repairs nothing"
+    );
     assert!(!restarted.take_readd());
     assert_eq!(restarted.generation(), Some(generation));
     assert_eq!(rows(owner.clone()).await.len(), 2);
@@ -1889,7 +1926,13 @@ async fn live_rustbgpd_leased_flowspec_renewal_restart_and_expiry() {
     }
     let returned = harness.controller().await;
     assert_eq!(returned.generation(), None);
+    let (readds, repairs) = readds_and_repairs();
     harness.reconciler(&returned).reconcile().await.unwrap();
+    assert_eq!(
+        readds_and_repairs(),
+        (readds, repairs + 2.0),
+        "lapsed intent is repaired"
+    );
     let readded = returned.generation().unwrap();
     assert_ne!(readded, generation);
     assert_eq!(rows(owner.clone()).await.len(), 2);
@@ -1917,7 +1960,13 @@ async fn live_rustbgpd_leased_flowspec_renewal_restart_and_expiry() {
             .unwrap(),
         "the old generation remains non-renewable after early detection"
     );
+    let (readds, repairs) = readds_and_repairs();
     harness.reconciler(&returned).reconcile().await.unwrap();
+    assert_eq!(
+        readds_and_repairs(),
+        (readds, repairs + 2.0),
+        "a speaker restart loses the rules"
+    );
     let after_restart = returned.generation().unwrap();
     assert_ne!(after_restart.incarnation, readded.incarnation);
     let ours = rows(owner.clone()).await;
