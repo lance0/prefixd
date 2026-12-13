@@ -26,6 +26,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   these lines or collect client addresses from them need a change; use
   `prefixd_http_rate_limited_total{class}` for the count. See
   [rate-limit warnings](docs/how-to/upgrading.md#rate-limit-warnings).
+- **Update `RUST_LOG` or a custom `log_level` if you set one.** `RUST_LOG`
+  replaces the default log filter, so the fix below for HTTP/2 and TLS library
+  warnings does not apply to a deployment that keeps the value from an earlier
+  Compose file or systemd unit. A `log_level` with per-target directives needs the
+  same change. See
+  [library warnings from clients](docs/how-to/upgrading.md#library-warnings-from-clients).
 
 ### Fixed
 
@@ -47,6 +53,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and metrics do not change. The deployment guide now covers [log
   size](docs/how-to/deployment.md#log-size) for every service: the shipped
   Compose file still sets no limit.
+
+- **A client with direct access to the listener could fill the log through
+  library warnings.** This is separate from refused requests: the lines came
+  from libraries below the rate limiter. The client needed no credentials. The
+  HTTP/2 library logged a warning for every unrequested PING reply, and the TLS
+  library for every malformed handshake, so one connection that sent 1.7 MB of
+  PING replies produced 100,000 warnings (27 MB). At `log_level` `info` and
+  `warn`, the default filter now hides the warnings of the library modules that
+  can log them. The shipped Compose file and systemd unit have the new filter.
+  With the shipped Compose stack, clients connect to nginx and do not have this
+  access. The filter also hides TLS alerts from servers prefixd connects to when
+  they do not end the connection; `debug` shows them. prefixd still reports a
+  failed connection itself.
+
+- **A blank `RUST_LOG` turned off all logging, errors included.** It now counts as
+  unset, so `log_level` applies.
 
 - A controller restart against rustbgpd no longer counts every retained leased
   rule as a reconciliation repair. A full leased re-add is now classified by what

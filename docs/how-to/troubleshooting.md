@@ -634,20 +634,32 @@ in `docker-compose.yml`, then recreate that controller:
 docker compose --profile rustbgpd up -d --no-deps --no-build prefixd-rustbgpd
 ```
 
-For a native service, set `RUST_LOG=debug` in its environment or use the config
-below when `RUST_LOG` is unset. The Compose file's explicit environment takes
-precedence over this setting:
+With the shipped systemd unit, add this line to `/etc/default/prefixd`, then run
+`sudo systemctl restart prefixd`:
+
+```text
+RUST_LOG=debug
+```
+
+This file overrides the `RUST_LOG` in the unit. A drop-in from
+`sudo systemctl edit prefixd` with `Environment=RUST_LOG=debug` under `[Service]`
+also works, unless `/etc/default/prefixd` sets `RUST_LOG` too.
+
+The Compose file and the systemd unit both set `RUST_LOG`, which replaces
+`log_level`, so changing only `log_level` does nothing there. Where `RUST_LOG` is
+unset or blank, use:
 
 ```yaml
 observability:
   log_level: debug
 ```
 
-Setting `debug` also restores PostgreSQL NOTICE messages. For NOTICE diagnostics
-while keeping other logging at INFO, use
-`RUST_LOG=info,sqlx::postgres::notice=info` and restart or recreate the controller.
-See the [logging filter reference](../reference/configuration.md#observability)
-for configuration precedence and the quiet defaults.
+Setting `debug` also restores PostgreSQL NOTICE messages and
+[library warnings](../reference/configuration.md#observability) that clients can
+cause without limit, so restore the previous value when you are done. To keep only
+the NOTICE messages, use the full filter in the
+[logging filter reference](../reference/configuration.md#observability) with
+`sqlx::postgres::notice=info` instead of `warn`.
 
 ### Key Log Messages
 
