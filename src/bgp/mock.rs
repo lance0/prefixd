@@ -503,7 +503,8 @@ impl PeerObserver for MockAnnouncer {
     }
 }
 
-/// Test speaker with injectable blackhole faults; FlowSpec passes through.
+/// Test speaker with injectable faults: `fail_adds` covers blackhole and FlowSpec
+/// adds, and the other blackhole faults leave FlowSpec alone.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct FaultyBlackholes {

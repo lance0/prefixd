@@ -1505,7 +1505,7 @@ impl ReconciliationLoop {
                 Err(error) => {
                     attempts.with_label_values(&["error"]).inc();
                     tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
-                        "failed to repair blackhole route");
+                        "failed to re-announce blackhole route");
                     // An ownership refusal will not clear by re-adding everything
                     // again: report it each pass without re-triggering the re-add.
                     forced_failure |= forced
@@ -6302,7 +6302,8 @@ mod tests {
                 [0, 1].map(|status| after[counter][status] - before[counter][status])
             })
         };
-        // `held`: the speaker's copy is identical, different or absent.
+        // `held`: the speaker's copy is identical, different or absent. A held
+        // copy's generation is known, so only a pending retry forces pass two.
         for (name, leased, held, reasons) in [
             ("leased present", true, Some(true), ["lease re-add"; 2]),
             (
@@ -6337,14 +6338,16 @@ mod tests {
                         }
                         let route = frozen(&observed);
                         let inner = &speaker.inner;
-                        inner.announce_leased_blackhole(&route, 60).await.unwrap();
+                        let added = inner.announce_leased_blackhole(&route, 60).await;
+                        lease.observe_add(added.unwrap().0);
                     } else {
                         if !identical {
                             observed.action_type = ActionType::Police;
                             observed.action_params.rate_bps = Some(7);
                         }
                         let rule = crate::domain::mitigation_rule(&observed).unwrap();
-                        speaker.inner.announce_leased(&rule, 60).await.unwrap();
+                        let added = speaker.inner.announce_leased(&rule, 60).await;
+                        lease.observe_add(added.unwrap());
                     }
                 }
                 let adds = || {
@@ -6387,7 +6390,12 @@ mod tests {
                 for part in [level, message, &reason] {
                     assert!(logged[0].contains(part), "{case}: {output}");
                 }
-                // A failed pass is retried, a completed one is not.
+                // A failed leased re-add stays pending, a completed one does not.
+                let pending = lease.take_readd();
+                assert_eq!(pending, leased && fail, "{case}");
+                if pending {
+                    lease.retry_readd();
+                }
                 speaker.fail_adds.store(false, SeqCst);
                 reconciler.reconcile().await.unwrap();
                 assert_eq!(adds(), 1 + usize::from(fail), "{case}");

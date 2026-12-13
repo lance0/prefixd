@@ -309,11 +309,11 @@ the protection; drain affected rules or accept that policy change explicitly.
   not establish downgrade compatibility.
 - PostgreSQL retains mitigation intent. Reconciliation checks eligible intent
   after restart; stored Active status does not prove router enforcement.
-- A leased restart re-adds retained rules. Through 0.29.0 each one also
-  increments the repair counter, so zero-repair checks for those releases need
-  the log to tell them apart; see
-  [lease re-adds and repairs](#lease-re-adds-and-repairs). Require no
-  missing-rule or action-drift repairs.
+- A leased restart re-adds every leased rule. Through 0.29.0 each one raises the
+  repair counter and logs `lease re-add`, even if the speaker had lost or changed
+  it, so neither shows a rule lost across the restart. For those releases,
+  compare the speaker's rules from before the restart with those after it; see
+  [lease re-adds and repairs](#lease-re-adds-and-repairs).
 - The independent speaker can retain rules while prefixd is stopped. Application
   TTL cleanup pauses until the controller resumes.
 - **Upgrade without changing `mode`.** Start the upgraded binary in the mode the
@@ -365,8 +365,14 @@ for its one-hour outage lookback and notification timing limits.
 
 After a controller restart against rustbgpd, prefixd sends every leased rule and
 blackhole route again. Through 0.29.0 each one raised
-`prefixd_reconciliation_repairs_total`, so that counter rose on every restart.
-Releases after 0.29.0 count by what the speaker held when prefixd read it:
+`prefixd_reconciliation_repairs_total` and logged `reason` `lease re-add`,
+whether the speaker still held it, had lost it or held a different one. On those
+releases, neither the counter nor that log line shows a loss across a restart;
+compare the speaker's rules instead, as in
+[0.29.0 step 3](#3-check-after-the-upgrade).
+
+Releases after 0.29.0 classify by what the speaker held when prefixd read it, so
+a rule lost across a controller restart now shows as a warning and a repair:
 
 | Speaker held | Counter | Log |
 | --- | --- | --- |
@@ -2351,6 +2357,22 @@ FastNetMon script.
    [VPN scope query](#1-check-before-you-upgrade) from step 1 again. It must
    print nothing. For any row, withdraw those rules on 0.28.0 as in step 1
    and run the query again. Do not stop a controller until it prints nothing.
+
+   Save the speaker's FlowSpec rules, so that step 3 can compare them. The
+   request reads the speaker through the local Compose ingress. As in step 3,
+   use your own token file if you minted one, and in `none` mode drop the
+   `-H @-` option and the `printf` before it:
+
+   ```bash
+   ( set -o pipefail; umask 077
+     printf 'Authorization: Bearer %s\n' "$(cat .prefixd/cli.token)" |
+       curl -fsS -H @- http://localhost/v1/speaker/routes |
+       jq -eS '.routes | sort' > .prefixd/rules-before.json &&
+       jq '"\(length) rules saved"' .prefixd/rules-before.json
+   ) || { echo "FAIL: could not save the speaker's rules" >&2; false; }
+   ```
+
+   Do not stop a controller until it prints the number of rules saved.
 3. **Outstanding scrubber diversions end at this stop.** A controller stops
    renewing a diversion's speaker lease as soon as its drain begins, and
    rustbgpd withdraws the redirect within the remaining lease window: normally
@@ -2522,19 +2544,57 @@ Then check that:
   ```
 
   The `status="success"` count must be above 0 and the `status="error"` count
-  must stay 0. Startup re-adds retained leased rules; each logs
-  `re-adding leased FlowSpec rule` with `reason` `lease re-add`, and counts in
-  `prefixd_reconciliation_repairs_total` too. A missing rule or a changed
-  action logs `repairing local announcement` with `reason` `missing` or
-  `action_drift`. On rustbgpd, the only speaker that carries blackhole
-  mitigations, a missing or changed blackhole route logs
-  `repairing local blackhole route` with `reason` `missing` or `drift`. This
-  procedure keeps the speaker running, so neither line may appear; they are
-  expected only after the speaker itself restarts, as after
-  `docker compose down`:
+  must stay 0. This procedure keeps the speaker running, so this command must
+  print nothing:
 
   ```bash
   docker compose logs "$PREFIXD_SERVICE" | grep -E 'repairing local (announcement|blackhole route)'
+  ```
+
+  These lines report a missing or changed rule or blackhole route, but **not for
+  leased ones on the first pass after a start**. That pass sends every leased
+  rule again. In 0.29.0 it logs each one as `re-adding leased FlowSpec rule` or
+  `re-adding leased blackhole route` with `reason` `lease re-add`, and counts it
+  in `prefixd_reconciliation_repairs_total`, even if the speaker had lost or
+  changed it. Use the next checks for that pass;
+- the speaker holds the same FlowSpec rules as before the stop. Compare them
+  with the list saved in [step 2](#2-upgrade):
+
+  ```bash
+  ( set -o pipefail; umask 077
+    printf 'Authorization: Bearer %s\n' "$(cat .prefixd/cli.token)" |
+      curl -fsS -H @- http://localhost/v1/speaker/routes |
+      jq -eS '.routes | sort' > .prefixd/rules-after.json &&
+      diff .prefixd/rules-before.json .prefixd/rules-after.json &&
+      echo "PASS: same rules"
+  ) || { echo "FAIL: rules differ or could not be read" >&2; false; }
+  ```
+
+  `diff` marks a rule that is gone with `<` and a new one with `>`. A rule whose
+  mitigation expired or was withdrawn since the list was saved is expected to be
+  gone; explain every other difference before you resume inputs. A rule that was
+  lost or changed only during the stop, and that prefixd then restored, does not
+  show here. The next check covers the usual cause, a lapsed lease; nothing in
+  0.29.0 reports a FlowSpec rule that another tool removed while the lease was
+  live;
+- leased rules did not lapse during the stop. With leased FlowSpec rules or
+  leased blackholes active before the stop, the first controller you started
+  must have adopted the lease that the old one left:
+
+  ```bash
+  docker compose logs "$PREFIXD_SERVICE" | grep 'adopted the live injection lease'
+  ```
+
+  If it prints nothing, the lease had ended: rustbgpd withdrew the leased rules,
+  and prefixd announced them again at startup. GoBGP and unleased deployments
+  never print it;
+- with blackhole mitigations, which only rustbgpd carries, the speaker still
+  held each route. Before you resume inputs, this must print nothing; a
+  `Created` or `Replaced` outcome is a route that was lost or changed:
+
+  ```bash
+  docker compose logs "$PREFIXD_SERVICE" |
+    grep 'blackhole route accepted by the speaker' | grep -v Unchanged
   ```
 
 - the same mitigation IDs are still active, and pending withdrawals keep their
@@ -3687,11 +3747,12 @@ failed health read.
 
 Compare retained mitigation IDs, rule matches/actions, pending withdrawals and
 audit history with the pre-upgrade inventory. Observe the speaker RIB through
-restart and the first reconciliation. Startup re-adds retained leased rules and,
-through 0.29.0, increments the repair counter for each; distinguish those
-expected [lease re-adds](#lease-re-adds-and-repairs) from missing-rule or
-action-drift repairs. Local speaker acceptance does not prove
-router enforcement. Record whether any route lapsed during the window.
+restart and the first reconciliation. Startup re-adds every leased rule and,
+through 0.29.0, logs and counts each one the same way even if the speaker had
+lost or changed it, so rely on this comparison, not on the repair log or
+counter; see [lease re-adds and repairs](#lease-re-adds-and-repairs). Local
+speaker acceptance does not prove router enforcement. Record whether any route
+lapsed during the window.
 
 Review rules created before cutover that custom integrations can no longer
 unban, and withdraw them with a reason or let them expire. Keep the old backup

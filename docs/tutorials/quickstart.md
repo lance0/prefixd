@@ -348,7 +348,7 @@ docker compose ps --all
 its rules, so routers lose them until the controller's first pass after `up`
 announces every active mitigation again; nothing is announced in between.
 TTLs keep running: a mitigation that expired while the stack was down is
-withdrawn, not announced. The first pass logs each re-announced rule:
+withdrawn, not announced. The first pass logs each re-announced FlowSpec rule:
 
 - **rustbgpd:** `repairing local announcement` with `reason` `missing`, once
   per rule. A restart of only the controller logs `re-adding leased FlowSpec
