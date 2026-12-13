@@ -62,21 +62,26 @@ rustls::check=error,rustls::common_state=error,rustls::msgs::handshake=error";
 /// `RUST_LOG`, or else `log_level`. A plain `info` or `warn` gets the quiet
 /// defaults. Anything else is used as written: `debug` and `trace` ask for
 /// library output, `error` and `off` already hide it, and an operator's own
-/// directives win.
-fn log_filter(level: &str, environment: Option<EnvFilter>) -> EnvFilter {
-    environment.unwrap_or_else(|| {
-        EnvFilter::new(match level.parse() {
-            Ok(LevelFilter::INFO) => {
-                format!("info,sqlx::postgres::notice=warn,{QUIET_CLIENT_WARNINGS}")
-            }
-            Ok(LevelFilter::WARN) => format!("warn,{QUIET_CLIENT_WARNINGS}"),
-            _ => level.to_owned(),
+/// directives win. An invalid `RUST_LOG` is ignored, and so is a blank one:
+/// `EnvFilter` would take it as `off` and hide even errors.
+fn log_filter(level: &str, environment: Option<&str>) -> EnvFilter {
+    environment
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| {
+            EnvFilter::new(match level.trim().parse() {
+                Ok(LevelFilter::INFO) => {
+                    format!("info,sqlx::postgres::notice=warn,{QUIET_CLIENT_WARNINGS}")
+                }
+                Ok(LevelFilter::WARN) => format!("warn,{QUIET_CLIENT_WARNINGS}"),
+                _ => level.to_owned(),
+            })
         })
-    })
 }
 
 pub fn init_tracing(format: LogFormat, level: &str) {
-    let registry = filtered_registry(log_filter(level, EnvFilter::try_from_default_env().ok()));
+    let environment = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let registry = filtered_registry(log_filter(level, environment.as_deref()));
 
     match format {
         LogFormat::Json => registry.with(fmt::layer().json()).init(),
@@ -236,13 +241,14 @@ mod tests {
             ("error", Some("info"), [true, true, true, true, true]),
             ("info", Some("error"), [false, false, true, false, true]),
             ("info", Some("off"), [false, false, false, false, false]),
+            ("info", Some(""), [false, true, true, true, true]),
+            ("info", Some(" \t"), [false, true, true, true, true]),
+            ("info", Some("["), [false, true, true, true, true]),
+            (" info ", None, [false, true, true, true, true]),
             ("", None, [false, false, true, false, true]),
             ("[", None, [false, false, true, false, true]),
         ] {
-            let filter = log_filter(
-                configured,
-                environment.map(|value| EnvFilter::try_new(value).unwrap()),
-            );
+            let filter = log_filter(configured, environment);
             let enabled = tracing::subscriber::with_default(
                 tracing_subscriber::registry().with(filter),
                 || {
@@ -328,7 +334,7 @@ mod tests {
             ("info", Some("info"), [true, true, true]),
             ("info", Some("off"), [false, false, false]),
         ] {
-            let filter = log_filter(configured, environment.map(EnvFilter::new));
+            let filter = log_filter(configured, environment);
             assert_eq!(
                 library_events(filter),
                 expected,

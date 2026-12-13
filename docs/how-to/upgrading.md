@@ -124,6 +124,8 @@ P-256. Replace P-256 listener, CA and client certificates with P-384 ECDSA or
 RSA-3072 ones; prefixd still accepts P-256 certificates. To find
 them after the upgrade, enable
 `RUST_LOG=info,prefixd::api::https=debug` and look for `TLS handshake failed`.
+This also brings back the [library warnings](../reference/configuration.md#observability)
+that are hidden by default, so restore the previous value afterwards.
 A reverse proxy that terminates TLS keeps its own policy; this change affects
 only the proxy's own connection to prefixd if that uses the native listener.
 
