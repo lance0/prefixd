@@ -4355,7 +4355,22 @@ instead. Other routes return:
 }
 ```
 
-Rejections increment `prefixd_http_rate_limited_total{class}`.
+Every rejection increments `prefixd_http_rate_limited_total{class}`. The log
+does not have a line for each one. The first rejection in a class logs the
+warning `rate limit exceeded`, and then that class logs at most one more every
+60 seconds, for all clients together:
+
+| Field | Meaning |
+| --- | --- |
+| `class` | The request class |
+| `client` | The address of the one request that caused this line; other clients may have been rejected too. An IPv6 client is shown as its /64 |
+| `retry_after_seconds` | The wait for that request |
+| `suppressed` | Rejections in this class since its previous line that logged nothing |
+
+Only a later rejection can report `suppressed`. When a flood stops, the
+rejections after its last line stay out of the log until the class rejects
+another request, and are never logged if the controller stops first. Use the
+metric for totals and alerts.
 
 ## Manual scrubber diversion
 

@@ -286,7 +286,10 @@ backups.
 
 After a failed sign-in, the login page shows a fixed message. The controller logs
 `SSO sign-in failed` with a `stage` and a `reason`. It never logs the issuer's own
-text.
+text. Requests refused by the [rate limiter](../reference/api.md#rate-limiting)
+(`stage` `request`, `reason` `rate_limited`) share one line every 60 seconds.
+Its `suppressed` field counts the ones since the previous line that logged
+nothing.
 
 | `sso_error` in the URL | What to check |
 | --- | --- |

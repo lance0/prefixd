@@ -7,7 +7,11 @@
 //! reason. Library errors are never formatted: some hold provider text, and a
 //! token parse error holds the whole response body.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 
 use axum::{
     extract::{MatchedPath, Query, Request, State, rejection::QueryRejection},
@@ -34,6 +38,7 @@ use tower_sessions::cookie::{Cookie, SameSite, time::Duration as CookieDuration}
 use super::{AuthSession, SessionUser, establish_session};
 use crate::{
     AppState,
+    api::ratelimit::RefusalLog,
     config::OidcConfig,
     domain::{
         ClaimedOidcLogin, NewOidcGrant, NewOidcLogin, OidcLoginSecrets, OperatorRole, SecretString,
@@ -112,6 +117,8 @@ struct Failure {
     http_status: Option<u16>,
     oauth_error: Option<&'static str>,
     sqlstate: Option<String>,
+    /// Rate-limited requests since the last such line that logged none.
+    suppressed: Option<u64>,
 }
 
 impl Failure {
@@ -123,6 +130,7 @@ impl Failure {
             http_status: None,
             oauth_error: None,
             sqlstate: None,
+            suppressed: None,
         }
     }
 
@@ -156,6 +164,7 @@ impl Failure {
             http_status = self.http_status,
             oauth_error = self.oauth_error,
             sqlstate = self.sqlstate.as_deref(),
+            suppressed = self.suppressed,
             "SSO sign-in failed"
         );
     }
@@ -943,8 +952,14 @@ async fn finish(
 
 /// Turn any other response from the two browser routes into the same redirect,
 /// such as a `429` or a session-store failure outside the handler. Its other
-/// headers are kept.
-pub async fn redirect_failures(request: Request, next: Next) -> Response {
+/// headers are kept. A `429` comes only from the rate limiter, before any
+/// sign-in step, so it logs at most one line per
+/// [`REFUSAL_LOG_WINDOW`](crate::api::ratelimit::REFUSAL_LOG_WINDOW).
+pub async fn redirect_failures(
+    State(refusals): State<Arc<Mutex<RefusalLog>>>,
+    request: Request,
+    next: Next,
+) -> Response {
     let browser_route = request
         .extensions()
         .get::<MatchedPath>()
@@ -954,10 +969,24 @@ pub async fn redirect_failures(request: Request, next: Next) -> Response {
         return response;
     }
     let failure = match response.status() {
-        StatusCode::TOO_MANY_REQUESTS => Failure::new(Code::RateLimited, "request", "rate_limited"),
-        status => Failure::new(Code::InternalError, "request", "http_status").http(Some(status)),
+        StatusCode::TOO_MANY_REQUESTS => {
+            let mut failure = Failure::new(Code::RateLimited, "request", "rate_limited");
+            failure.suppressed = refusals
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .refused(Instant::now());
+            if failure.suppressed.is_some() {
+                failure.log();
+            }
+            failure
+        }
+        status => {
+            let failure =
+                Failure::new(Code::InternalError, "request", "http_status").http(Some(status));
+            failure.log();
+            failure
+        }
     };
-    failure.log();
     let (mut parts, _) = response.into_parts();
     parts.status = StatusCode::SEE_OTHER;
     parts.headers.remove(header::CONTENT_TYPE);
