@@ -604,6 +604,8 @@ pub async fn run_action_reconciliation_contract(
                 action_params: ActionParams::default(),
                 ttl_seconds: 300,
                 reason: "action drift qualification".into(),
+
+                unban_hold_seconds: 0,
             },
             prefix.split('/').next().unwrap().into(),
             AttackVector::UdpFlood,

@@ -431,6 +431,7 @@ pub async fn admit_blackhole(
     announcer: &dyn FlowSpecAnnouncer,
     binding: Option<&VerifiedSpeakerBinding>,
     lease: Option<&LeaseKeeper>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<BlackholeAdmission> {
     let config = &settings.blackhole;
     if !config.enabled {
@@ -490,7 +491,7 @@ pub async fn admit_blackhole(
         }
     }
     intent.action_params.blackhole = Some(rule);
-    let mut mitigation = Mitigation::from_intent(intent, victim, vector);
+    let mut mitigation = Mitigation::from_intent_at(intent, victim, vector, now);
     mitigation.signal_group_id = signal_group_id;
     mitigation.activate();
     mitigation.origin_mode = Some(settings.mode);
@@ -583,6 +584,8 @@ pub fn extend_blackhole(
     mitigation: &mut Mitigation,
     ttl_seconds: u32,
     event_id: Uuid,
+    now: chrono::DateTime<chrono::Utc>,
+    unban_hold_seconds: u32,
 ) -> Result<()> {
     if mitigation.action_type != ActionType::Blackhole {
         return Err(refused("mitigation is not a blackhole"));
@@ -592,7 +595,12 @@ pub fn extend_blackhole(
             GuardrailError::TtlRequired,
         ));
     }
-    mitigation.extend_ttl(ttl_seconds.min(config.max_ttl_seconds), event_id);
+    mitigation.extend_ttl(
+        ttl_seconds.min(config.max_ttl_seconds),
+        event_id,
+        now,
+        unban_hold_seconds,
+    );
     Ok(())
 }
 
@@ -641,6 +649,7 @@ mod tests {
             action_type: ActionType::Blackhole,
             action_params: ActionParams::default(),
             ttl_seconds: 600,
+            unban_hold_seconds: 0,
             reason: "manual blackhole".into(),
         }
     }
@@ -667,6 +676,7 @@ mod tests {
             &speaker,
             None,
             None,
+            chrono::Utc::now(),
         )
         .await
         .map(|admission| admission.mitigation)
@@ -764,6 +774,7 @@ mod tests {
             speaker,
             None,
             None,
+            chrono::Utc::now(),
         )
         .await
     }
@@ -869,6 +880,7 @@ mod tests {
                 &speaker,
                 None,
                 leased.then_some(&lease),
+                chrono::Utc::now(),
             )
             .await
             .unwrap();
@@ -1095,6 +1107,7 @@ mod tests {
         let settings = settings();
         let with_ttl = |ttl| MitigationIntent {
             ttl_seconds: ttl,
+            unban_hold_seconds: 0,
             ..intent("203.0.113.10/32")
         };
         let error = rejected_then_admitted(
@@ -1283,6 +1296,7 @@ mod tests {
                         dst_ports: vec![53],
                         ..Default::default()
                     },
+                    unban_hold_seconds: 0,
                     ..intent("203.0.113.9/32")
                 },
                 "203.0.113.9".into(),
@@ -1301,6 +1315,7 @@ mod tests {
             other_settings.pop = "pop-b".into();
             let other_pop = MitigationIntent {
                 pop: "pop-b".into(),
+                unban_hold_seconds: 0,
                 ..intent("203.0.113.11/32")
             };
             let result = admit(&repo, &other_settings, &owned, other_pop).await;
@@ -1347,7 +1362,15 @@ mod tests {
             AttackVector::Unknown,
         );
         let event = Uuid::new_v4();
-        extend_blackhole(&config, &mut mitigation, 86_400, event).unwrap();
+        extend_blackhole(
+            &config,
+            &mut mitigation,
+            86_400,
+            event,
+            chrono::Utc::now(),
+            0,
+        )
+        .unwrap();
         let cap = Utc::now() + Duration::seconds(3600);
         assert!(mitigation.expires_at <= cap);
         assert!(mitigation.expires_at > cap - Duration::seconds(5));
@@ -1355,18 +1378,20 @@ mod tests {
         // Negative control: a TTL inside the cap is honored as asked.
         let mut short = mitigation.clone();
         short.expires_at = Utc::now();
-        extend_blackhole(&config, &mut short, 60, event).unwrap();
+        extend_blackhole(&config, &mut short, 60, event, chrono::Utc::now(), 0).unwrap();
         assert!(short.expires_at <= Utc::now() + Duration::seconds(60));
         assert!(short.expires_at > Utc::now() + Duration::seconds(55));
         assert!(matches!(
-            extend_blackhole(&config, &mut mitigation, 0, event),
+            extend_blackhole(&config, &mut mitigation, 0, event, chrono::Utc::now(), 0),
             Err(PrefixdError::GuardrailViolation(
                 GuardrailError::TtlRequired
             ))
         ));
         let mut flowspec = mitigation.clone();
         flowspec.action_type = ActionType::Discard;
-        reason(extend_blackhole(&config, &mut flowspec, 60, event).unwrap_err());
+        reason(
+            extend_blackhole(&config, &mut flowspec, 60, event, chrono::Utc::now(), 0).unwrap_err(),
+        );
     }
 
     #[tokio::test]
@@ -1539,6 +1564,7 @@ mod tests {
             speaker,
             None,
             lease,
+            chrono::Utc::now(),
         )
         .await
     }
@@ -1965,6 +1991,7 @@ mod tests {
                     ..Default::default()
                 },
                 action_type: ActionType::Discard,
+                unban_hold_seconds: 0,
                 ..intent("203.0.113.10/32")
             },
             "203.0.113.10".into(),
@@ -2043,6 +2070,7 @@ mod tests {
                     ..Default::default()
                 },
                 action_type: ActionType::Discard,
+                unban_hold_seconds: 0,
                 ..intent("203.0.113.10/32")
             },
             "203.0.113.10".into(),

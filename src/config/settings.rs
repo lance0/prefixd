@@ -673,8 +673,9 @@ pub struct TimersConfig {
     pub max_ttl_seconds: u32,
     #[serde(default = "default_reconciliation_interval")]
     pub reconciliation_interval_seconds: u32,
-    #[serde(default = "default_quiet_period")]
-    pub quiet_period_after_withdraw_seconds: u32,
+    /// Global detector-unban hold in seconds (ADR 036), restart-only. `0` is off.
+    #[serde(default)]
+    pub unban_hold_seconds: u32,
 }
 
 fn default_ttl() -> u32 {
@@ -688,9 +689,6 @@ fn default_max_ttl() -> u32 {
 }
 fn default_reconciliation_interval() -> u32 {
     30
-}
-fn default_quiet_period() -> u32 {
-    120
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -1086,6 +1084,7 @@ pub const REMOVED_KEYS: &[(&str, &str)] = &[
     ("observability.metrics_listen", "0.20.0"),
     ("shutdown.preserve_announcements", "0.20.0"),
     ("http.auth.bearer_token_env", TOKENS_RELEASE),
+    ("timers.quiet_period_after_withdraw_seconds", "0.30.0"),
 ];
 
 /// The release that replaced the shared bearer token with API tokens. It must
@@ -1201,6 +1200,16 @@ impl Settings {
         }
         if self.quotas.max_active_prefix_per_customer == 0 {
             errors.push("quotas.max_active_prefix_per_customer must be nonzero".to_string());
+        }
+        let flowspec_ttl_cap = self
+            .guardrails
+            .max_ttl_seconds
+            .unwrap_or(self.timers.max_ttl_seconds);
+        if self.timers.unban_hold_seconds > flowspec_ttl_cap {
+            errors.push(format!(
+                "timers.unban_hold_seconds {} exceeds the FlowSpec TTL cap {}",
+                self.timers.unban_hold_seconds, flowspec_ttl_cap
+            ));
         }
         for (key, sources) in [
             (
@@ -2190,5 +2199,38 @@ correlation: {}
         }
         assert!(parse("reflector_port: []").is_err());
         assert!(parse("reflector_ports: [{port: 53}]").is_err());
+    }
+}
+
+#[cfg(test)]
+mod unban_hold_tests {
+    use super::*;
+
+    #[test]
+    fn global_hold_must_fit_the_effective_flow_spec_ttl_cap() {
+        let mut settings: Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.guardrails.max_ttl_seconds = None;
+        settings.timers.max_ttl_seconds = 600;
+        settings.timers.unban_hold_seconds = 601;
+        assert!(settings.validate_errors().iter().any(|error| {
+            error.contains("timers.unban_hold_seconds 601 exceeds the FlowSpec TTL cap 600")
+        }));
+        settings.timers.unban_hold_seconds = 600;
+        assert!(
+            !settings
+                .validate_errors()
+                .iter()
+                .any(|error| error.contains("timers.unban_hold_seconds"))
+        );
+    }
+
+    #[test]
+    fn quiet_period_is_a_removed_key() {
+        let error = Settings::from_yaml("timers:\n  quiet_period_after_withdraw_seconds: 120\n")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timers.quiet_period_after_withdraw_seconds"));
+        assert!(error.contains("0.30.0"));
     }
 }

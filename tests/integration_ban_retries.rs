@@ -609,7 +609,7 @@ async fn postgres_extension_checks_complete_snapshot_without_timestamp_change() 
     );
     ctx.repo.insert_event(&attempt).await.unwrap();
     let mut proposed = expected.clone();
-    proposed.extend_ttl(600, attempt.event_id);
+    proposed.extend_ttl(600, attempt.event_id, chrono::Utc::now(), 0);
     let mut changed = expected.clone();
     changed.action_params.injection_owner = "new-owner".into();
     ctx.repo.update_mitigation(&changed).await.unwrap();
@@ -617,7 +617,11 @@ async fn postgres_extension_checks_complete_snapshot_without_timestamp_change() 
     assert_eq!(changed.updated_at, expected.updated_at);
     assert!(matches!(
         ctx.repo
-            .extend_mitigation_for_event(&expected, &proposed)
+            .extend_mitigation_for_event(
+                &expected,
+                &proposed,
+                &prefixd::observability::CreationActor::detector("test")
+            )
             .await,
         Err(prefixd::error::PrefixdError::BanAdmissionChanged),
     ));

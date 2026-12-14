@@ -384,6 +384,8 @@ async fn test_repair_yields_to_operator_and_rechecks_stale_candidate() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             format!("203.0.113.{suffix}"),
             AttackVector::UdpFlood,
@@ -576,6 +578,8 @@ async fn test_authenticated_single_and_bulk_withdrawals_record_session_actor() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             format!("203.0.113.{suffix}"),
             AttackVector::UdpFlood,
@@ -738,6 +742,8 @@ async fn test_foreign_pop_cannot_delete_local_rule_or_receive_local_repair() {
             action_params: ActionParams::default(),
             ttl_seconds: 600,
             reason: "local".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.10".into(),
         AttackVector::UdpFlood,
@@ -917,6 +923,8 @@ async fn test_disjoint_detector_ports_reject_without_mutating_mitigations_or_spe
                             action_params: ActionParams::default(),
                             ttl_seconds: 30,
                             reason: "existing owner".into(),
+
+                            unban_hold_seconds: 0,
                         },
                         "203.0.113.10".into(),
                         vector,
@@ -1019,6 +1027,8 @@ async fn test_canonical_owner_preflight_preserves_existing_rule_and_reuses_detec
             action_params: ActionParams::default(),
             ttl_seconds: 30,
             reason: "original".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.10".into(),
         AttackVector::UdpFlood,
@@ -1179,7 +1189,7 @@ fn test_settings() -> Settings {
             min_ttl_seconds: 30,
             max_ttl_seconds: 1800,
             reconciliation_interval_seconds: 30,
-            quiet_period_after_withdraw_seconds: 120,
+            unban_hold_seconds: 0,
         },
         storage: StorageConfig {
             connection_string: "postgres://unused:unused@localhost/unused".to_string(),
@@ -1230,6 +1240,7 @@ fn test_playbooks() -> Playbooks {
                 scope: Default::default(),
             },
             correlation: None,
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Police),
                 rate_bps: Some(5_000_000),
@@ -3304,6 +3315,8 @@ async fn test_mitigation_cursor_preserves_ties_and_nanosecond_positions() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 300,
                 reason: "cursor fixture".into(),
+
+                unban_hold_seconds: 0,
             },
             "203.0.113.10".into(),
             AttackVector::UdpFlood,
@@ -9451,6 +9464,7 @@ async fn test_late_corroborator_finalizes_with_playbook_override() {
                 confidence_threshold: Some(0.5),
                 ..Default::default()
             }),
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Police),
                 rate_bps: Some(5_000_000),
@@ -13966,6 +13980,8 @@ mod list_filter_validation {
                 action_params: ActionParams::default(),
                 ttl_seconds: 300,
                 reason: "filter fixture".into(),
+
+                unban_hold_seconds: 0,
             },
             ip,
             AttackVector::UdpFlood,
@@ -14662,6 +14678,8 @@ mod reason_and_bulk_validation {
                         action_params: ActionParams::default(),
                         ttl_seconds: 300,
                         reason: "seed reason".into(),
+
+                        unban_hold_seconds: 0,
                     },
                     ip,
                     AttackVector::UdpFlood,
@@ -15217,6 +15235,8 @@ mod query_router_validator_boundaries {
                     action_params: ActionParams::default(),
                     ttl_seconds: 300,
                     reason: "query boundary fixture".into(),
+
+                    unban_hold_seconds: 0,
                 },
                 "203.0.113.10".into(),
                 AttackVector::UdpFlood,
@@ -16099,6 +16119,8 @@ fn dry_run_row(ttl_seconds: u32) -> prefixd::domain::Mitigation {
             action_params: ActionParams::default(),
             ttl_seconds,
             reason: "simulated".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.10".into(),
         AttackVector::UdpFlood,
@@ -16392,6 +16414,8 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
             action_params: ActionParams::default(),
             ttl_seconds: 600,
             reason: "manual blackhole".into(),
+
+            unban_hold_seconds: 0,
         },
         AttackVector::Unknown,
         None,
@@ -16399,6 +16423,7 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
         speaker.as_ref(),
         None,
         None,
+        chrono::Utc::now(),
     )
     .await
     .unwrap()

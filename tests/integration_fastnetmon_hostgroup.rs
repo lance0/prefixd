@@ -116,6 +116,7 @@ fn prefix_playbook(vector: AttackVector, action: PlaybookAction) -> Playbook {
             scope: EventScope::Prefix,
         },
         correlation: None,
+        unban_hold_seconds: None,
         steps: vec![PlaybookStep {
             action: Some(action),
             rate_bps: (action == PlaybookAction::Police).then_some(50_000_000),

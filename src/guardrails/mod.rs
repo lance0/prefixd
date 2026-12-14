@@ -409,6 +409,8 @@ mod tests {
             action_params: ActionParams::default(),
             ttl_seconds: 60,
             reason: "action validation".into(),
+
+            unban_hold_seconds: 0,
         };
         for rate in [None, Some(0), Some(16_777_217), Some(u64::MAX)] {
             intent.action_params.rate_bps = rate;
@@ -445,6 +447,7 @@ mod tests {
             action_type: ActionType::Discard,
             action_params: ActionParams::default(),
             ttl_seconds: 60,
+            unban_hold_seconds: 0,
             reason: "amplification guardrails".into(),
         }
     }
@@ -737,6 +740,8 @@ mod tests {
             action_params: ActionParams::default(),
             ttl_seconds: 60,
             reason: "test".into(),
+
+            unban_hold_seconds: 0,
         };
         let quota = |result: Result<()>| {
             matches!(result, Err(PrefixdError::GuardrailViolation(

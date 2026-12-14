@@ -226,7 +226,7 @@ async fn main() -> anyhow::Result<()> {
     if !playbook_errors.is_empty() {
         anyhow::bail!("playbooks.yaml: {}", playbook_errors.join("; "));
     }
-    config.playbooks.log_warnings(&config.settings.guardrails);
+    config.playbooks.log_warnings(&config.settings);
     // The lease probe is the capability check and recovers a live generation
     // after a restart (ADR 027); it is asked only when the lease is configured.
     let blackhole = &config.settings.blackhole;

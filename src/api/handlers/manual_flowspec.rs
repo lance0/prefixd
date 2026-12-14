@@ -314,6 +314,8 @@ pub(super) async fn prepare_manual_flowspec(
             },
             ttl_seconds: req.ttl_seconds,
             reason: req.reason,
+
+            unban_hold_seconds: 0,
         },
     })
 }

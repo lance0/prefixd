@@ -272,6 +272,8 @@ fn source_only_quota_row(
             action_params: ActionParams::default(),
             ttl_seconds: 60,
             reason: "source quota regression".into(),
+
+            unban_hold_seconds: 0,
         },
         "any".into(),
         AttackVector::Unknown,
@@ -371,6 +373,8 @@ async fn prefix_quota_row(
             action_params: ActionParams::default(),
             ttl_seconds: 60,
             reason: "prefix quota".into(),
+
+            unban_hold_seconds: 0,
         },
         prefix.into(),
         AttackVector::UdpFlood,

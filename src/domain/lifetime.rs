@@ -213,7 +213,8 @@ pub async fn extend_flowspec_lifetime(
             action_params: expected.action_params.clone(),
             ttl_seconds,
             reason: expected.reason.clone(),
-        };
+
+            unban_hold_seconds: 0,};
         let guardrails = crate::guardrails::Guardrails::with_timers(
             state.settings.guardrails.clone(),
             state.settings.quotas.clone(),
@@ -305,6 +306,8 @@ mod tests {
                 },
                 ttl_seconds: 120,
                 reason: "original detector reason".into(),
+
+                unban_hold_seconds: 0,
             },
             prefix.split('/').next().unwrap().into(),
             AttackVector::UdpFlood,

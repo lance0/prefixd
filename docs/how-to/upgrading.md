@@ -1,5 +1,8 @@
 # Upgrade Guide
 
+Upgrading from 0.29.1? Read [v0.29.1 → 0.30.0](#v0291--0300). It adds
+migration 028 and refuses `timers.quiet_period_after_withdraw_seconds`.
+
 Upgrading from 0.29.0? Follow [v0.29.0 → 0.29.1](#v0290--0291). It fixes a crash,
 so upgrade soon. There is no migration.
 
@@ -23,6 +26,24 @@ From v0.23.0, follow [v0.23.0 → 0.23.1](#v0230--0231) first; from v0.22.1,
 [v0.21.0 → 0.22.0](#v0210--0220) before that; from v0.20.0,
 [v0.20.0 → 0.21.0](#v0200--0210) before that; and from v0.19.1,
 [v0.19.1 → 0.20.0](#v0191--0200) before that.
+
+## v0.29.1 → 0.30.0
+
+Migration 028 adds nullable detector-unban-hold columns to `mitigations`,
+their all-or-none `CHECK`, and `events.unban_deferred_ids`. It rewrites no row,
+but adding the `CHECK` scans `mitigations` while holding the migration lock,
+within the usual bounded `lock_timeout`. A large table can lengthen startup;
+plan a maintenance window if the scan cannot fit the timeout.
+
+The controller refuses `timers.quiet_period_after_withdraw_seconds` at startup,
+reload and `prefixd --check`; it was parsed but never read. Remove it before
+upgrading.
+
+Detector unban holds are off by default, so no behavior changes until
+`timers.unban_hold_seconds` or a playbook `unban_hold_seconds` is set. Enable
+it only after a lab test shows FlowSpec hides the attack from the detector's
+sampling. A detector that already waits before unbanning is unaffected when the
+hold is at or below its wait.
 
 ## Schema version 27
 

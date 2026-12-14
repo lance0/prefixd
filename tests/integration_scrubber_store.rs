@@ -87,6 +87,8 @@ fn ordinary(pop: &str, prefix: &str) -> Mitigation {
             action_params: ActionParams::default(),
             ttl_seconds: 60,
             reason: "ordinary control".into(),
+
+            unban_hold_seconds: 0,
         },
         prefix.into(),
         AttackVector::Unknown,

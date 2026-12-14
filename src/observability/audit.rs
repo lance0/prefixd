@@ -23,6 +23,16 @@ impl ActorType {
             Self::Operator => "operator",
         }
     }
+
+    /// The persisted `actor_type` of a withdrawal, deferral or audit record.
+    /// An unknown value falls back to `System`, never a privileged kind.
+    pub fn from_recorded(value: &str) -> Self {
+        match value {
+            "operator" => Self::Operator,
+            "detector" => Self::Detector,
+            _ => Self::System,
+        }
+    }
 }
 
 /// Who created a mitigation. `Operator` is a manual mitigation by that
@@ -153,6 +163,51 @@ impl AuditEntry {
             Some("mitigation"),
             Some(m.mitigation_id.to_string()),
             details,
+        )
+    }
+
+    /// The unban recorded inside the ban's hold (ADR 036). It keeps the
+    /// credential's kind: an Admin claiming the source is an operator, not a
+    /// detector.
+    pub fn unban_deferred(
+        mitigation: &crate::domain::Mitigation,
+        deferred: &crate::domain::DeferredUnban,
+        hold_until: chrono::DateTime<Utc>,
+    ) -> Self {
+        Self::new(
+            ActorType::from_recorded(&deferred.actor_type),
+            Some(deferred.actor.clone()),
+            "unban_deferred",
+            Some("mitigation"),
+            Some(mitigation.mitigation_id.to_string()),
+            serde_json::json!({
+                "operation_id": deferred.operation_id,
+                "source": deferred.source,
+                "unban_event_id": deferred.event_id,
+                "hold_until": hold_until,
+            }),
+        )
+    }
+
+    /// A re-ban or operator extension cleared a deferral (ADR 036 §3).
+    pub fn unban_deferral_cleared(
+        mitigation: &crate::domain::Mitigation,
+        deferred: &crate::domain::DeferredUnban,
+        actor_type: ActorType,
+        actor: &str,
+        cleared_by: &str,
+    ) -> Self {
+        Self::new(
+            actor_type,
+            Some(actor.to_string()),
+            "unban_deferral_cleared",
+            Some("mitigation"),
+            Some(mitigation.mitigation_id.to_string()),
+            serde_json::json!({
+                "operation_id": deferred.operation_id,
+                "unban_event_id": deferred.event_id,
+                "cleared_by": cleared_by,
+            }),
         )
     }
 
@@ -292,6 +347,51 @@ mod tests {
         let json = serde_json::to_string(&entry).unwrap();
         assert!(json.contains("\"action\":\"ingest\""));
         assert!(json.contains("\"actor_type\":\"detector\""));
+    }
+
+    /// A deferred unban keeps the authenticated credential's kind; an Admin
+    /// claiming the source is an operator, not a detector (ADR 036).
+    #[test]
+    fn deferred_unban_audit_preserves_actor_kind() {
+        use crate::domain::{
+            ActionParams, ActionType, AttackVector, DeferredUnban, MatchCriteria, MitigationIntent,
+        };
+        let mitigation = crate::domain::Mitigation::from_intent(
+            MitigationIntent {
+                event_id: Uuid::new_v4(),
+                customer_id: None,
+                service_id: None,
+                pop: "test".into(),
+                match_criteria: MatchCriteria::default(),
+                action_type: ActionType::Discard,
+                action_params: ActionParams::default(),
+                ttl_seconds: 60,
+                reason: "test".into(),
+                unban_hold_seconds: 300,
+            },
+            "192.0.2.1".into(),
+            AttackVector::UdpFlood,
+        );
+        for (actor_type, expected) in [
+            ("operator", ActorType::Operator),
+            ("detector", ActorType::Detector),
+            ("system", ActorType::System),
+            ("unknown", ActorType::System),
+        ] {
+            let deferred = DeferredUnban {
+                operation_id: Uuid::new_v4(),
+                event_id: Uuid::new_v4(),
+                source: "hold-test".into(),
+                actor_type: actor_type.into(),
+                actor: "anonymous".into(),
+                reason: "Detector unban: hold-test".into(),
+                deferred_at: Utc::now(),
+            };
+            let entry = AuditEntry::unban_deferred(&mitigation, &deferred, mitigation.expires_at);
+            assert_eq!(entry.actor_type, expected, "{actor_type}");
+            assert_eq!(entry.actor_id.as_deref(), Some("anonymous"));
+            assert_eq!(entry.action, "unban_deferred");
+        }
     }
 
     #[test]

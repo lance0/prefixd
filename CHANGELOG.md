@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Detector unban holds are opt-in.** `timers.unban_hold_seconds` and a
+  playbook `unban_hold_seconds` hold a detector ban for at least that long
+  after the latest ban, for routers that run FlowSpec before sampling
+  (ADR 036). Both default to off (`0`). A deferred unban answers
+  `unban_deferred` and the existing TTL expiry withdraws the rule with the
+  detector's identity. Test in a lab before enabling.
+- **`timers.quiet_period_after_withdraw_seconds` is refused.** It was parsed
+  but never read. Remove it from `prefixd.yaml`; the controller refuses to
+  load while it is present.
+- **Migration 028** adds nullable `mitigations` columns and their `CHECK`, and
+  `events.unban_deferred_ids`. Adding the `CHECK` scans `mitigations` while
+  holding the migration lock, within its lock timeout. No row is rewritten.
 - **Check sign-in log alerts.** Repeated directory sign-in failures before
   token validation now share a warning per reason each minute. Use
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
@@ -16,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Detector unban holds (ADR 036).** With `timers.unban_hold_seconds` or a
+  playbook `unban_hold_seconds` above zero, an unban inside the hold is
+  recorded as `unban_deferred` and the mitigation expires at the hold
+  deadline. A re-ban or operator extension clears the deferral. New audit
+  actions `unban_deferred` and `unban_deferral_cleared`, the
+  `prefixd_unbans_deferred_total{pop}` counter, and
+  `unban_hold_until`/`deferred_by` in mitigation responses make the decision
+  visible. Off by default.
 - **Check for a stable release** from Administration → Status or with
   `prefixdctl update check`. Both compare the running controller with the
   latest stable GitHub release and link to its notes and the
