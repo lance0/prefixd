@@ -724,12 +724,12 @@ export interface FlowSpecAdmissionPreview {
   reason: string | null
 }
 
-function isRecord(value: JsonValue | undefined): value is { [key: string]: JsonValue } {
+export function isRecord(value: JsonValue | undefined): value is { [key: string]: JsonValue } {
   return value instanceof Object && !Array.isArray(value)
 }
 
 /** JSON.parse supplies only JSON values; boxed primitive identity distinguishes text. */
-function isText(value: JsonValue | undefined): value is string {
+export function isText(value: JsonValue | undefined): value is string {
   return Object(value) instanceof String
 }
 

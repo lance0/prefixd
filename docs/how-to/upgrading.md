@@ -293,6 +293,37 @@ outcome and complete mitigation UUIDs, and logs `INTENT_RECORDED`.
 Refused or interrupted outcomes remain errors. This log proves historical local
 intent only; inspect mitigation and export evidence for current enforcement.
 
+## Check for a release
+
+<!-- The advisory check reads level-three headings of the form “vX.Y.Z → X.Y.Z”.
+Keep old anchors, but start a superseded procedure's first paragraph with “Skip ”. -->
+
+In **Administration → Status**, choose **Check for updates**, or run
+[`prefixdctl update check`](../reference/cli.md). Both compare the controller's
+reported version with the latest stable release on GitHub. They do not check
+the dashboard, CLI or speaker version. A matching number does not prove that
+you run a release build: `main` and the `latest` image tag follow development.
+
+Only the browser or CLI contacts GitHub, and only when you ask. It reads the
+public release metadata from `api.github.com` and, for a newer release, the
+current guide from `raw.githubusercontent.com`. It sends neither controller
+credentials nor version numbers to those sites. The browser does send the
+dashboard origin (scheme, host and port). Use the CLI if you prefer not to
+share it. If those requests are blocked, compare your version with the
+[release notes](https://github.com/lance0/prefixd/releases)
+and use a local copy of this guide.
+
+Follow the linked procedure for your starting version. If there are several
+steps, finish and verify the first before continuing. If the check cannot
+find a documented path, review the intervening releases manually. Never
+assume a direct jump or a rolling upgrade is safe. For example, going from
+[0.28.0 to 0.29.1](#v0280--0291) requires a coordinated stop for migration
+027; [0.29.0 to 0.29.1](#v0290--0291) does not.
+
+The check neither verifies release signatures nor installs anything. Before
+restarting, back up the database, drain diversions and check whether leased
+rules could lapse while the controller is down.
+
 ## General Principles
 
 **Linux architecture.** Releases through v0.29.1 are amd64 only. For newer

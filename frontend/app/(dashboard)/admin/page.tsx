@@ -50,6 +50,7 @@ import {
 import { PageHeader } from "@/components/dashboard/page-header"
 import { ApiTokensPanel } from "@/components/dashboard/api-tokens"
 import { SsoAccountsPanel } from "@/components/dashboard/sso-accounts"
+import { UpdateCheck } from "@/components/dashboard/update-check"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Tag } from "@/components/dashboard/status-pill"
 import { MISSING } from "@/lib/format"
@@ -303,10 +304,15 @@ export default function AdminPage() {
                   <CardContent>
                     <dl className="space-y-2">
                       <Row label="Status"><StatusPill tone={healthTone(health.status)}>{health.status}</StatusPill></Row>
-                      <Row label="Version"><span className="font-mono">{health.version || "dev"}</span></Row>
+                      <Row label="Version"><span className="font-mono">{health.version || MISSING}</span></Row>
                       <Row label="POP"><span className="font-mono">{health.pop}</span></Row>
                       <Row label="Uptime"><span className="tabular-nums">{formatUptime(health.uptime_seconds)}</span></Row>
                     </dl>
+                    {health.version ? (
+                      <UpdateCheck currentVersion={health.version} />
+                    ) : (
+                      <p className="mt-3 text-xs text-muted-foreground">Controller did not report a version. Cannot check for updates.</p>
+                    )}
                   </CardContent>
                 </Card>
               ) : null}

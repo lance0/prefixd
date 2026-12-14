@@ -6,6 +6,9 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
 
+#[path = "prefixdctl/update.rs"]
+mod update;
+
 #[derive(Parser)]
 #[command(name = "prefixdctl", about = "Control CLI for prefixd", version)]
 struct Cli {
@@ -58,6 +61,10 @@ enum Commands {
     Diversions(DiversionCommands),
     /// Show daemon status and health
     Status,
+
+    /// Check the selected controller against the latest published release
+    #[command(subcommand)]
+    Update(UpdateCommands),
 
     /// Manage mitigations
     #[command(subcommand)]
@@ -119,6 +126,12 @@ enum Commands {
         #[arg(long)]
         confidence: Option<f32>,
     },
+}
+
+#[derive(Subcommand)]
+enum UpdateCommands {
+    /// Check GitHub for a stable release; print notes and upgrade steps without installing
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -952,15 +965,14 @@ async fn main() -> ExitCode {
             "warning: {REMOVED_TOKEN_ENV} is set but no longer read; set PREFIXD_TOKEN to an API token"
         );
     }
-    // Local database commands send no request: reading the API token file for
-    // them would consume a `tokens verify` secret on stdin, and an unreadable
-    // file would block them.
-    let local = matches!(
+    // Database commands and the public version check need no API credential.
+    // Don't consume a `tokens verify` secret on stdin or require a token file.
+    let no_token = matches!(
         cli.command,
-        Commands::Operators(_) | Commands::Tokens(_) | Commands::Migrations
+        Commands::Operators(_) | Commands::Tokens(_) | Commands::Migrations | Commands::Update(_)
     );
     let token = match &cli.token_file {
-        Some(_) if local => None,
+        Some(_) if no_token => None,
         Some(path) => match read_token_file(path) {
             Ok(token) => Some(token),
             Err(error) => {
@@ -972,26 +984,27 @@ async fn main() -> ExitCode {
     };
     let (command, format) = (cli.command, cli.format);
     // Only commands that call the API build the client.
-    let client = || {
-        let mut client = Client::new(cli.api, token)?;
+    let client = |api| {
+        let mut client = Client::new(api, token)?;
         client.session_cookie = cli.session_cookie;
         Ok::<_, String>(client)
     };
 
     let result = async {
         match command {
-            Commands::Scrubbers(command) => cmd_scrubbers(&client()?, command).await,
-            Commands::Diversions(command) => cmd_diversions(&client()?, command).await,
-            Commands::Status => cmd_status(&client()?, format).await,
-            Commands::Mitigations(cmd) => cmd_mitigations(&client()?, cmd, format).await,
-            Commands::Safelist(cmd) => cmd_safelist(&client()?, cmd, format).await,
+            Commands::Scrubbers(command) => cmd_scrubbers(&client(cli.api)?, command).await,
+            Commands::Diversions(command) => cmd_diversions(&client(cli.api)?, command).await,
+            Commands::Status => cmd_status(&client(cli.api)?, format).await,
+            Commands::Update(UpdateCommands::Check) => update::check(&cli.api, format).await,
+            Commands::Mitigations(cmd) => cmd_mitigations(&client(cli.api)?, cmd, format).await,
+            Commands::Safelist(cmd) => cmd_safelist(&client(cli.api)?, cmd, format).await,
             Commands::Operators(cmd) => cmd_operators(cmd, format).await,
             Commands::Tokens(cmd) => cmd_tokens(cmd, format).await,
-            Commands::Peers => cmd_peers(&client()?, format).await,
+            Commands::Peers => cmd_peers(&client(cli.api)?, format).await,
             Commands::Speaker(SpeakerCommands::ListRoutes) => {
-                cmd_speaker_routes(&client()?, format).await
+                cmd_speaker_routes(&client(cli.api)?, format).await
             }
-            Commands::Reload => cmd_reload(&client()?, format).await,
+            Commands::Reload => cmd_reload(&client(cli.api)?, format).await,
             Commands::Migrations => cmd_migrations(format).await,
             Commands::SendCorroborator {
                 source,
@@ -1003,7 +1016,7 @@ async fn main() -> ExitCode {
                 confidence,
             } => {
                 cmd_send_corroborator(
-                    &client()?,
+                    &client(cli.api)?,
                     source,
                     vector,
                     customer_id,

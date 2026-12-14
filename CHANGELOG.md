@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Check for a stable release** from Administration → Status or with
+  `prefixdctl update check`. Both compare the running controller with the
+  latest stable GitHub release and link to its notes and the
+  [upgrade steps](docs/how-to/upgrading.md#check-for-a-release).
+  Checks run only on request and install nothing.
 - **Linux arm64 images and tarball.** The `prefixd` and `prefixd-dashboard`
   images are now one index for linux/amd64 and linux/arm64, under `main`,
   `latest`, commit and version tags, and each release adds
