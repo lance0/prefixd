@@ -42,6 +42,9 @@ pub async fn ws_handler(
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, username, deadline)))
 }
 
+/// Runs in the task axum spawns for the upgraded connection. It deliberately
+/// does not carry the handshake's span: the request ends with the `101`, so a
+/// long-lived socket never keeps the request span open.
 async fn handle_socket(
     socket: WebSocket,
     state: Arc<AppState>,
