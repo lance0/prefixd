@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Check sign-in log alerts.** Repeated directory sign-in failures before
+  token validation now share a warning per reason each minute. Use
+  [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
+  how many failures went unreported between warnings.
+
 ### Added
 
 - **Linux arm64 images and tarball.** The `prefixd` and `prefixd-dashboard`
@@ -24,6 +31,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On the Mitigations page, `n` and **Mitigate now** in the command palette
   reopen the form without clearing filters. On phones, each audit entry gives
   the actor a full line instead of squeezing the name between columns.
+- **Failed password sign-ins are visible at the default log level.** The
+  controller warns at most once a minute, with the transport peer and a count
+  of skipped warnings. It no longer logs attempted usernames at debug level.
+- **Repeated directory sign-in requests no longer fill the log.** This
+  includes requests when SSO is off. A burst of one failure does not hide
+  another reason. Token validation, role, grant and session failures still
+  log every time.
 
 ## [0.29.1] - 2026-12-14
 

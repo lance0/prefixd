@@ -3,15 +3,11 @@
 //! `start` stores a pending sign-in and sends the browser to the issuer.
 //! `callback` claims it, verifies the issuer's ID token, maps its role and
 //! signs the browser in with a new grant. Every failure becomes a redirect to
-//! the login page with a fixed code, and a log line with a fixed stage and
-//! reason. Library errors are never formatted: some hold provider text, and a
+//! the login page with a fixed code. Warnings use a fixed stage and reason.
+//! Library errors are never formatted: some hold provider text, and a
 //! token parse error holds the whole response body.
 
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex, PoisonError},
-    time::Duration,
-};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use axum::{
     extract::{MatchedPath, Query, Request, State, rejection::QueryRejection},
@@ -35,10 +31,10 @@ use tokio::time::Instant;
 use tower_sessions::Session;
 use tower_sessions::cookie::{Cookie, SameSite, time::Duration as CookieDuration};
 
+use super::failures::{Repeatable, SignInFailures};
 use super::{AuthSession, SessionUser, establish_session};
 use crate::{
     AppState,
-    api::ratelimit::RefusalLog,
     config::OidcConfig,
     domain::{
         ClaimedOidcLogin, NewOidcGrant, NewOidcLogin, OidcLoginSecrets, OperatorRole, SecretString,
@@ -117,8 +113,6 @@ struct Failure {
     http_status: Option<u16>,
     oauth_error: Option<&'static str>,
     sqlstate: Option<String>,
-    /// Rate-limited requests since the last such line that logged none.
-    suppressed: Option<u64>,
 }
 
 impl Failure {
@@ -130,7 +124,6 @@ impl Failure {
             http_status: None,
             oauth_error: None,
             sqlstate: None,
-            suppressed: None,
         }
     }
 
@@ -157,23 +150,35 @@ impl Failure {
         Self::new(Code::ProviderUnavailable, stage, error.reason).http(error.status)
     }
 
-    fn log(&self) {
+    fn log(&self, failures: &SignInFailures) {
+        // A claimed state does not prove identity. A browser can start a login
+        // and present a bogus code, even when the issuer is healthy.
+        let suppressed = match self.stage {
+            "id_token" | "role" | "grant" | "session" => None,
+            _ => match failures.record(Repeatable::Sso {
+                stage: self.stage,
+                reason: self.reason,
+                oauth_error: self.oauth_error,
+            }) {
+                Some(count) => Some(count),
+                None => return,
+            },
+        };
         tracing::warn!(
             stage = self.stage,
             reason = self.reason,
             http_status = self.http_status,
             oauth_error = self.oauth_error,
             sqlstate = self.sqlstate.as_deref(),
-            suppressed = self.suppressed,
+            suppressed,
             "SSO sign-in failed"
         );
     }
-}
 
-impl IntoResponse for Failure {
-    fn into_response(self) -> Response {
-        self.log();
-        Redirect::to(self.code.location()).into_response()
+    fn into_response(self, failures: &SignInFailures) -> Response {
+        let location = self.code.location();
+        self.log(failures);
+        Redirect::to(location).into_response()
     }
 }
 
@@ -745,7 +750,7 @@ fn enabled(state: &AppState) -> Result<(&OidcConfig, &IssuerAccess), Failure> {
 pub async fn start(State(state): State<Arc<AppState>>) -> Response {
     match begin(&state).await {
         Ok(response) => response,
-        Err(failure) => failure.into_response(),
+        Err(failure) => failure.into_response(&state.sign_in_failures),
     }
 }
 
@@ -815,6 +820,7 @@ pub struct CallbackParams {
 ))]
 pub async fn callback(
     State(state): State<Arc<AppState>>,
+    axum::Extension(pending): axum::Extension<PendingSession>,
     headers: HeaderMap,
     query: Result<Query<CallbackParams>, QueryRejection>,
     auth: AuthSession,
@@ -823,13 +829,18 @@ pub async fn callback(
     let claimed = match claim(&state, &headers, query).await {
         Ok(claimed) => claimed,
         // Nothing was claimed, so this browser's sign-in may still finish.
-        Err(failure) => return failure.into_response(),
+        Err(failure) => {
+            return failure.into_response(&state.sign_in_failures);
+        }
     };
     // Leave the sign-in cookie alone. Another tab may have replaced it since
     // this one started. Once claimed, a leftover cookie matches nothing.
     match finish(&state, claimed, &auth, &session).await {
-        Ok(()) => Redirect::to("/").into_response(),
-        Err(failure) => failure.into_response(),
+        Ok((actor, role)) => {
+            pending.get_or_init(|| (actor, role, tracing::Span::current()));
+            Redirect::to("/").into_response()
+        }
+        Err(failure) => failure.into_response(&state.sign_in_failures),
     }
 }
 
@@ -871,13 +882,17 @@ async fn claim<'a>(
     })
 }
 
+// The session layer can replace a successful callback response with a 500
+// while saving. Carry only the log fields across that layer, not the session.
+type PendingSession = Arc<std::sync::OnceLock<(String, OperatorRole, tracing::Span)>>;
+
 /// Nothing here touches the browser's session until the grant is committed.
 async fn finish(
     state: &AppState,
     claimed: Claimed<'_>,
     auth: &AuthSession,
     session: &Session,
-) -> Result<(), Failure> {
+) -> Result<(String, OperatorRole), Failure> {
     let Claimed {
         config,
         access,
@@ -903,9 +918,11 @@ async fn finish(
     // After the claim, so a refused callback uses up its sign-in.
     let slot = issuer_slot(&access.callbacks)?;
     let provider = Provider::discover(config, access).await?;
-    // Only here: anyone can start a sign-in, so logging there could be abused.
-    if provider.removed != RemovedKeys::default() {
+    if provider.removed != RemovedKeys::default()
+        && let Some(suppressed) = state.sign_in_failures.record(Repeatable::SigningKeys)
+    {
         tracing::warn!(
+            suppressed,
             rsa_key_too_small = provider.removed.too_small,
             rsa_key_invalid = provider.removed.invalid,
             "ignored unusable SSO issuer signing keys"
@@ -942,51 +959,51 @@ async fn finish(
     establish_session(auth, session, &user)
         .await
         .map_err(|_| Failure::new(Code::InternalError, "session", "session_store"))?;
-    tracing::info!(
-        actor = %user.operator.username,
-        role = %user.operator.role,
-        "SSO sign-in succeeded"
-    );
-    Ok(())
+    Ok((user.operator.username, user.operator.role))
 }
 
 /// Turn any other response from the two browser routes into the same redirect,
 /// such as a `429` or a session-store failure outside the handler. Its other
 /// headers are kept. A `429` comes only from the rate limiter, before any
-/// sign-in step, so it logs at most one line per
-/// [`REFUSAL_LOG_WINDOW`](crate::api::ratelimit::REFUSAL_LOG_WINDOW).
+/// sign-in step. These failures use the same per-reason windows as the
+/// handlers, so one reason never silences another.
 pub async fn redirect_failures(
-    State(refusals): State<Arc<Mutex<RefusalLog>>>,
-    request: Request,
+    State(failures): State<Arc<SignInFailures>>,
+    mut request: Request,
     next: Next,
 ) -> Response {
-    let browser_route = request
+    let pending = match request
         .extensions()
         .get::<MatchedPath>()
-        .is_some_and(|path| matches!(path.as_str(), LOGIN_PATH | CALLBACK_PATH));
+        .map(MatchedPath::as_str)
+    {
+        Some(CALLBACK_PATH) => {
+            let pending = PendingSession::default();
+            request.extensions_mut().insert(pending.clone());
+            Some(pending)
+        }
+        Some(LOGIN_PATH) => None,
+        _ => return next.run(request).await,
+    };
     let response = next.run(request).await;
-    if !browser_route || response.status().is_redirection() {
+    let actor = pending.as_ref().and_then(|pending| pending.get());
+    // The inner request-ID middleware has exited. Re-enter only for the
+    // synchronous completion log, never across an await.
+    let _callback = actor.map(|(_, _, span)| span.enter());
+    if response.status().is_redirection() {
+        if let Some((actor, role, _)) = actor {
+            tracing::info!(%actor, %role, "SSO sign-in succeeded");
+        }
         return response;
     }
     let failure = match response.status() {
-        StatusCode::TOO_MANY_REQUESTS => {
-            let mut failure = Failure::new(Code::RateLimited, "request", "rate_limited");
-            failure.suppressed = refusals
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .refused(Instant::now());
-            if failure.suppressed.is_some() {
-                failure.log();
-            }
-            failure
+        status if actor.is_some() => {
+            Failure::new(Code::InternalError, "session", "session_store").http(Some(status))
         }
-        status => {
-            let failure =
-                Failure::new(Code::InternalError, "request", "http_status").http(Some(status));
-            failure.log();
-            failure
-        }
+        StatusCode::TOO_MANY_REQUESTS => Failure::new(Code::RateLimited, "request", "rate_limited"),
+        status => Failure::new(Code::InternalError, "request", "http_status").http(Some(status)),
     };
+    failure.log(&failures);
     let (mut parts, _) = response.into_parts();
     parts.status = StatusCode::SEE_OTHER;
     parts.headers.remove(header::CONTENT_TYPE);
@@ -1102,13 +1119,70 @@ mod tests {
                 .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
                 .filter(|fields| fields["message"] == "SSO sign-in failed")
                 .collect();
-            assert_eq!(failures.len(), 1, "{path}: {logs}");
-            assert_eq!(failures[0]["stage"], "provider", "{path}");
-            assert_eq!(failures[0]["reason"], "issuer_busy", "{path}");
+            // The first refusal of this repeatable reason logs; the callback's
+            // is suppressed until the window opens again.
+            if callback {
+                assert!(failures.is_empty(), "{path}: {logs}");
+            } else {
+                assert_eq!(failures.len(), 1, "{path}: {logs}");
+                assert_eq!(failures[0]["stage"], "provider", "{path}");
+                assert_eq!(failures[0]["reason"], "issuer_busy", "{path}");
+            }
             // A start stored nothing, and a callback used up its sign-in.
             assert!(repo.oidc_logins.lock().unwrap().is_empty(), "{path}");
             drop(held);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeatable_failures_are_bounded_per_reason_and_real_ones_are_not() {
+        use crate::api::ratelimit::REFUSAL_LOG_WINDOW;
+
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || LogWriter(writer.clone()))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let failures = SignInFailures::default();
+        let no_cookie = Failure::new(Code::LoginExpired, "claim_login", "no_cookie");
+        for failure in [
+            &no_cookie,
+            &Failure::new(Code::LoginExpired, "claim_login", "no_match"),
+            &Failure::new(Code::ProviderUnavailable, "discovery", "timeout"),
+            &Failure::new(Code::ProviderUnavailable, "token_exchange", "oauth_error")
+                .oauth("invalid_grant"),
+            &Failure::new(Code::ProviderUnavailable, "token_exchange", "oauth_error")
+                .oauth("invalid_client"),
+            &Failure::new(Code::NoRole, "role", "no_mapped_role"),
+        ] {
+            failure.log(&failures);
+            failure.log(&failures);
+        }
+        tokio::time::advance(REFUSAL_LOG_WINDOW).await;
+        no_cookie.log(&failures);
+        drop(guard);
+
+        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let failures: Vec<Value> = logs
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
+            .filter(|fields| fields["message"] == "SSO sign-in failed")
+            .collect();
+        assert_eq!(failures.len(), 8, "{logs}");
+        assert_eq!(failures[0]["reason"], "no_cookie");
+        assert_eq!(failures[0]["suppressed"], 0);
+        assert_eq!(failures[1]["reason"], "no_match");
+        assert_eq!(failures[2]["reason"], "timeout");
+        assert_eq!(failures[3]["oauth_error"], "invalid_grant");
+        assert_eq!(failures[4]["oauth_error"], "invalid_client");
+        assert_eq!(failures[5]["reason"], "no_mapped_role");
+        assert_eq!(failures[6]["reason"], "no_mapped_role");
+        assert_eq!(failures[7]["reason"], "no_cookie");
+        assert_eq!(failures[7]["suppressed"], 1);
     }
 
     struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);

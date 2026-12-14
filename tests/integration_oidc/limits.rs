@@ -86,7 +86,7 @@ issuer_test!(starts_and_callbacks_have_separate_limits, |env| {
         .collect();
     w.issuer.received("discovery", 2 * LIMIT).await;
     let reply = extra.get(&app, &extra_callback).await;
-    busy(&w, &reply);
+    assert_eq!(reply.sso_error(), "rate_limited");
     all_held(&gate, &starts);
     all_held(&gate, &finishing);
     // The refused callback was claimed first, so its sign-in is used up. Every
@@ -125,7 +125,7 @@ issuer_test!(starts_and_callbacks_have_separate_limits, |env| {
         .collect();
     w.issuer.received("token", LIMIT).await;
     let reply = extra.get(&app, &extra_callback).await;
-    busy(&w, &reply);
+    assert_eq!(reply.sso_error(), "rate_limited");
     all_held(&gate, &finishing);
     gate.add_permits(LIMIT);
     for finished in finishing {
@@ -193,7 +193,7 @@ issuer_test!(a_slot_is_released_however_its_step_ends, |env| {
             if released {
                 break;
             }
-            busy(&w, &reply);
+            assert_eq!(reply.sso_error(), "rate_limited");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(released, "callbacks={callbacks}: no slot came back");
