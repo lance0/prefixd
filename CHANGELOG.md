@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Verify a signed release before installing it.** Releases now publish
+  `prefixd-release-manifest.json` and its Sigstore bundle. The install contract
+  refuses a missing manifest or signature, a tag or commit mismatch, a changed
+  image digest and a platform mismatch; there is no unsigned fallback. Releases
+  through 0.29.1 have no manifest, so follow the instructions that shipped with
+  them. See [Verify a signed release](docs/how-to/upgrading.md#verify-a-signed-release).
 - **Check sign-in log alerts.** Repeated directory sign-in failures before
   token validation now share a warning per reason each minute. Use
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
@@ -16,6 +22,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Signed release manifest.** Each release publishes a versioned manifest
+  binding its version, tag and source commit to the controller and dashboard
+  image index digests, linux/amd64 and linux/arm64, the tarball and SBOM
+  digests, the rustbgpd minimum and every qualified upgrade path with its
+  operator guide and one-way-migration facts. The release workflow signs it
+  keylessly as this repository's reviewed release workflow at that commit, and
+  the install contract verifies the signature and image digests on both
+  architectures. Install by digest from the verified manifest, not by tag. See
+  [Release manifest](docs/reference/release-manifest.md).
 - **Check for a stable release** from Administration → Status or with
   `prefixdctl update check`. Both compare the running controller with the
   latest stable GitHub release and link to its notes and the

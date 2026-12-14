@@ -324,6 +324,43 @@ The check neither verifies release signatures nor installs anything. Before
 restarting, back up the database, drain diversions and check whether leased
 rules could lapse while the controller is down.
 
+## Verify a signed release
+
+Releases that publish `prefixd-release-manifest.json` also publish
+`prefixd-release-manifest.sigstore.json`. The manifest binds the version, tag
+and source commit to the controller and dashboard image index digests, the
+supported platforms, the tarball and SBOM digests, the rustbgpd minimum and
+each qualified upgrade path. Verify the signature and the exact `X.Y.Z` image
+digests before installing anything:
+
+```bash
+set -eu
+tag=${1:?provide the target release tag}
+installed=${2:?provide the installed version without v}
+version=${tag#v}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+gh release download "$tag" --repo lance0/prefixd --dir "$work"
+commit=$(gh api "repos/lance0/prefixd/commits/refs/tags/$tag" --jq .sha)
+scripts/release-manifest.py verify-release \
+  --manifest "$work/prefixd-release-manifest.json" \
+  --bundle "$work/prefixd-release-manifest.sigstore.json" \
+  --tag "$tag" --version "$version" --commit "$commit" \
+  --assets "$work" --check-registry --from-version "$installed"
+```
+
+The check refuses a missing manifest, a signature from another repository or
+workflow, a tag that resolves to another commit, a changed image digest, a
+platform mismatch and a missing migration fact. Install from the manifest's
+image digests, not from a version tag. Do not install
+from `latest`, `main`, a short commit tag or the moving `X.Y` alias. See
+[Release manifest](../reference/release-manifest.md) for the schema, trust
+root and rotation.
+
+Releases through v0.29.1 predate the manifest. They are not treated as signed,
+and there is no unsigned fallback for them; follow the instructions that
+shipped with that release.
+
 ## General Principles
 
 **Linux architecture.** Releases through v0.29.1 are amd64 only. For newer

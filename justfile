@@ -35,6 +35,7 @@ fmt:
 python:
     python3 scripts/test-compose-bootstrap.py
     python3 scripts/test-release-check.py
+    python3 scripts/test-release-manifest.py
     uvx ruff@{{ruff_version}} check .
     uvx ruff@{{ruff_version}} format --check .
 

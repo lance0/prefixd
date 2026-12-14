@@ -31,6 +31,7 @@ covers the daemon.
 | Deploy beyond the local stack | [Deployment](how-to/deployment.md) |
 | Optionally sign dashboard users in with Entra, Keycloak or another OIDC issuer, alongside local passwords | [Directory sign-in](how-to/oidc.md) |
 | Change speaker, POP or version safely | [Upgrading and rollback](how-to/upgrading.md) |
+| Verify a downloaded release before installing it | [Release manifest](reference/release-manifest.md) |
 | Find why a mitigation didn't reach the router | [Troubleshooting](how-to/troubleshooting.md) |
 | Script against prefixd | [HTTP API](reference/api.md) · [CLI](reference/cli.md) |
 | Choose between rustbgpd and GoBGP | [Speaker backends](reference/speaker-backends.md) |
@@ -82,6 +83,7 @@ Look up settings, interfaces and support boundaries.
 | [HTTP API](reference/api.md) | Endpoints, payloads and responses. |
 | [API versioning](reference/api-versioning.md) | Compatibility and deprecation policy. |
 | [CLI](reference/cli.md) | prefixdctl commands and options. |
+| [Release manifest](reference/release-manifest.md) | Signed per-release identity, trust root, verification and qualified upgrade paths. |
 | [Speaker backends](reference/speaker-backends.md) | Supported choices, pins, controller tests and operational limits. |
 | [Vendor compatibility](reference/vendors.md) | Router support and explicitly scoped lab receipts. |
 

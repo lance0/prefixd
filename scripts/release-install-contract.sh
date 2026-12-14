@@ -7,15 +7,22 @@
 #   it starts are this machine's.
 #
 # Checks:
-#   - SHA256SUMS verifies, and lists every asset except itself and image-digests.txt;
+#   - the release has a signed prefixd-release-manifest.json and its Sigstore
+#     bundle; there is no unsigned path and no fallback for older releases;
+#   - the tag resolves to the manifest's source commit, the signature names this
+#     repository's reviewed release workflow at that commit, and the manifest is
+#     structurally valid;
+#   - every tarball and the SBOM match the digest in the signed manifest, and
+#     SHA256SUMS covers and verifies every asset except itself and
+#     image-digests.txt;
 #   - both architectures' tarballs exist. A release before arm64 artifacts fails
 #     here; see the release checklist for archived releases;
 #   - this architecture's prefixd and prefixdctl run and report the release version;
 #   - the SBOM is CycloneDX JSON;
-#   - each image in image-digests.txt resolves to the recorded digest by its
-#     X.Y.Z tag and, for a final release, its X.Y tag; that digest is an index
-#     of exactly linux/amd64 and linux/arm64, and this architecture's image
-#     passes scripts/release-smoke-image.sh.
+#   - each image in the signed manifest resolves by its X.Y.Z tag to the recorded
+#     index digest, that digest is an index of exactly linux/amd64 and
+#     linux/arm64, image-digests.txt repeats those exact digests, and this
+#     architecture's image passes scripts/release-smoke-image.sh.
 set -euo pipefail
 
 fail() {
@@ -30,14 +37,16 @@ x86_64) arch=amd64 ;;
 aarch64) arch=arm64 ;;
 *) fail "no release artifacts for $(uname -m)" ;;
 esac
-smoke="$(cd "$(dirname "$0")" && pwd)/release-smoke-image.sh"
+scripts="$(cd "$(dirname "$0")" && pwd)"
+smoke="$scripts/release-smoke-image.sh"
+manifest_tool="$scripts/release-manifest.py"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
 dir="${2:-}"
 if [ -z "$dir" ]; then
     dir="$work/assets"
-    gh release download "$tag" --dir "$dir"
+    gh release download "$tag" --repo lance0/prefixd --dir "$dir"
 fi
 cd "$dir"
 
@@ -45,13 +54,32 @@ for a in amd64 arm64; do
     [ -f "prefixd-linux-$a.tar.gz" ] ||
         fail "$tag has no prefixd-linux-$a.tar.gz. Releases through v0.29.1 are amd64 only; see Archived releases in docs/project/release-checklist.md"
 done
-sha256sum --check --strict SHA256SUMS
+[ -f prefixd-release-manifest.json ] ||
+    fail "$tag has no prefixd-release-manifest.json; unsigned releases are not accepted"
+[ -s prefixd-release-manifest.sigstore.json ] ||
+    fail "$tag has no Sigstore bundle; unsigned releases are not accepted"
+
+repo=lance0/prefixd
+commit="$(gh api "repos/$repo/commits/refs/tags/$tag" --jq .sha)" ||
+    fail "cannot resolve $tag to a commit in $repo"
+[[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "$tag resolved to an invalid commit '$commit'"
+"$manifest_tool" verify-release \
+    --manifest prefixd-release-manifest.json \
+    --bundle prefixd-release-manifest.sigstore.json \
+    --tag "$tag" --version "$version" --commit "$commit" --assets . \
+    --check-registry
+echo "ok: signed release manifest and registry digests"
+
+# verify-release has already checked each signed asset against SHA256SUMS.
+# Refuse extra files too, before extracting or running anything.
+shopt -s dotglob
 for f in *; do
-    case "$f" in SHA256SUMS | image-digests.txt) continue ;; esac
-    awk -v f="$f" '$2 == f { found = 1 } END { exit !found }' SHA256SUMS ||
-        fail "$f is not covered by SHA256SUMS"
+    case "$f" in
+        SHA256SUMS | image-digests.txt | prefixd-release-manifest.json | prefixd-release-manifest.sigstore.json | \
+        prefixd-linux-amd64.tar.gz | prefixd-linux-arm64.tar.gz | prefixd-sbom.cdx.json) ;;
+        *) fail "unexpected release asset: $f" ;;
+    esac
 done
-echo "ok: SHA256SUMS covers and verifies every asset"
 
 mkdir "$work/bin"
 tar -xzf "prefixd-linux-$arch.tar.gz" -C "$work/bin"
@@ -64,24 +92,10 @@ echo "ok: $arch tarball binaries run"
 jq -e '.bomFormat == "CycloneDX"' prefixd-sbom.cdx.json >/dev/null || fail "prefixd-sbom.cdx.json is not CycloneDX"
 echo "ok: SBOM is CycloneDX"
 
-tags=("$version")
-[[ "$version" == *-* ]] || tags+=("${version%.*}")
-images=0
-while read -r repo digest; do
-    [ -n "$repo" ] || continue
-    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "bad digest '$digest' for $repo"
-    for t in "${tags[@]}"; do
-        got="$(docker buildx imagetools inspect "$repo:$t" --format '{{json .Manifest}}' | jq -r .digest)"
-        [ "$got" = "$digest" ] || fail "$repo:$t is $got, release records $digest"
-    done
-    # An attestation manifest's platform is unknown/unknown.
-    platforms="$(docker buildx imagetools inspect "$repo@$digest" --raw |
-        jq -r '[.manifests[]?.platform | "\(.os)/\(.architecture)" | select(. != "unknown/unknown")] | sort | join(" ")')"
-    [ "$platforms" = "linux/amd64 linux/arm64" ] ||
-        fail "$repo@$digest holds '$platforms', expected 'linux/amd64 linux/arm64'"
-    docker pull --quiet "$repo@$digest" >/dev/null
-    "$smoke" "${repo##*/}" "$repo@$digest" "$version"
-    images=$((images + 1))
-done <image-digests.txt
-[ "$images" -eq 2 ] || fail "image-digests.txt lists $images images, expected 2"
+for role in controller dashboard; do
+    image=$(jq -er --arg role "$role" '.images[$role] | .repository + "@" + .index_digest' prefixd-release-manifest.json)
+    docker pull --quiet "$image" >/dev/null
+    name=${image%@*}
+    "$smoke" "${name##*/}" "$image" "$version" "$commit"
+done
 echo "ok: $tag release install contract on $arch"
