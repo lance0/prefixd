@@ -1893,7 +1893,7 @@ deadlines until cleanup resumes. This is not a zero-downtime promise.
 (
 # 1. Back up the database
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 
@@ -2136,18 +2136,27 @@ must end in `:0.29.1`.
 For the backup, use your service's `DATABASE_URL`, or its
 `storage.connection_string`, **without the password**. Keep the host, port,
 database and any `?` options. `pg_dump` asks for the password, so it stays out of
-the process list and the shell history. If the backup fails or is empty, the block
-stops before it changes anything.
+the process list and the shell history.
+
+The block stops at the first step that fails, and a failed or empty backup stops it
+before it changes anything. A failure before `systemctl stop` leaves 0.29.0 running.
+**A failure after `systemctl stop` leaves the service stopped,** and rustbgpd then
+withdraws leased rules when the lease runs out. Fix the error at once and run the
+`cp` and `systemctl start` lines again. If you cannot, run
+`sudo systemctl start prefixd` to start the binary that is installed, and check
+which one with `prefixd --version`.
 
 `install` replaces the whole unit. If you edited yours in place, skip that line
 and change only its `RUST_LOG`:
 
 ```bash
 (
+set -e
 backup="prefixd-pre-0.29.1-$(date -u +%Y%m%dT%H%M%SZ).sql"
 ( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "$backup" ) && test -s "$backup" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
-git fetch --tags origin && git checkout --detach v0.29.1
+git fetch --tags origin
+git checkout --detach v0.29.1
 cargo build --release --locked
 sudo install -m 0644 dist/systemd/prefixd.service /etc/systemd/system/prefixd.service
 sudo systemctl daemon-reload
@@ -2159,27 +2168,46 @@ sudo systemctl start prefixd
 
 #### Check the 0.29.1 upgrade
 
-On Compose, check the version, readiness, log filter and schema:
+First wait until the controller answers. nginx can return `502` for about 10 seconds
+after the controller is replaced. On bare metal, use
+`http://127.0.0.1:8080/v1/ready`, the default listener:
+
+```bash
+(
+end=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$end" ]; do
+  ready=$(curl -sS --max-time 5 http://localhost/v1/ready 2>&1)
+  case $ready in *'"status":"ready"'* | *'"status":"standby"'*) echo "$ready"; exit 0 ;; esac
+  sleep 2
+done
+echo "FAIL: the controller is not up after 2 minutes. Last answer: $ready" >&2; exit 1
+)
+```
+
+It must print `{"status":"ready"}` on the active controller, or
+`{"status":"standby"}` on a standby, which answers `503` by design. On `FAIL:`, read
+the controller's log before you go on.
+
+Then, on every controller, check the version, log filter and schema:
 
 ```bash
 curl -fsS http://localhost/v1/health
-curl -fsS http://localhost/v1/ready
-docker compose exec -T "$PREFIXD_SERVICE" printenv RUST_LOG
-docker compose exec -T "$PREFIXD_SERVICE" prefixdctl migrations
+docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" printenv RUST_LOG
+docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" prefixdctl migrations
 ```
 
-They must show `"version":"0.29.1"`, `{"status":"ready"}`, a filter that contains
-`h2::proto::ping_pong=error`, and version 27 as the last migration. A standby
-answers `503` on `/v1/ready`. On bare metal, read the filter from the running
-process:
+They must show `"version":"0.29.1"`, a filter that contains
+`h2::proto::ping_pong=error`, and version 27 as the last migration. An unset or
+blank `RUST_LOG`, which prints nothing or an empty line, is also right if `log_level`
+is a plain `info` or `warn`: 0.29.1 then applies the same protection itself. On bare
+metal, read the filter from the running process:
 
 ```bash
 sudo cat "/proc/$(systemctl show -p MainPID --value prefixd)/environ" |
   tr '\0' '\n' | grep '^RUST_LOG='
 ```
 
-Then read the reconciliation counters. They start at `0` with the process, and the
-first pass runs as soon as the controller is active:
+Then read the reconciliation counters, which start at `0` with the process:
 
 ```bash
 docker compose exec -T prometheus wget -qO- http://prefixd:8080/metrics |
@@ -2193,8 +2221,11 @@ curl -fsS http://127.0.0.1:8080/metrics |
   grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
-- `prefixd_reconciliation_runs_total{status="success"}` must be above `0`, and
-  every `status="error"` series must stay `0`.
+On the active controller:
+
+- `prefixd_reconciliation_runs_total{status="success"}` must be above `0`. The first
+  pass can take a moment, so if it is still `0`, read the counters again. Every
+  `status="error"` series must stay `0`.
 - `prefixd_lease_readds_total{status="success"}` rises by one for each leased rule
   and leased blackhole that the speaker still held. It stays `0` on GoBGP, without
   leases and in dry-run.
@@ -2203,17 +2234,23 @@ curl -fsS http://127.0.0.1:8080/metrics |
   during the restart. The log names each one with a `repairing local` warning.
 
 Finally, run the authenticated health check from
-[0.29.0 step 3](#3-check-after-the-upgrade). Local speaker acceptance does not
-prove router enforcement.
+[0.29.0 step 3](#3-check-after-the-upgrade) on the active controller. Local speaker
+acceptance does not prove router enforcement.
+
+**A healthy standby** does not reconcile, so all of these counters stay `0`, and the
+authenticated health check reports `FAIL: status is standby`. That is expected. When
+you replace the active controller, an upgraded standby takes over: run the checks for
+the active controller on the one that now answers `ready`.
 
 #### Going back to 0.29.0
 
 0.29.0 runs on the same database, without a restore, but it brings the crash and
 the log floods back. Set both image variables to `0.29.0`, run the same
 `docker compose up` command, and record the images in `.env` again. On bare metal,
-install the 0.29.0 binaries. The new `RUST_LOG` also works with 0.29.0. Put back
-your old alert on the repair counter: 0.29.0 raises it for every leased rule at
-each restart, and does not export `prefixd_lease_readds_total`.
+install the 0.29.0 binaries. The new `RUST_LOG` also works with 0.29.0, but do not
+leave it blank: 0.29.0 then logs nothing. Put back your old alert on the repair
+counter: 0.29.0 raises it for every leased rule at each restart, and does not export
+`prefixd_lease_readds_total`.
 
 ### v0.28.0 → 0.29.0
 
@@ -4131,7 +4168,7 @@ Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.27.0
@@ -4225,7 +4262,7 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.26.0
@@ -4347,7 +4384,7 @@ controller. Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.25.0
@@ -4532,7 +4569,7 @@ reconciliation pass of the running 0.23.1 controller, as above. Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.24.0
@@ -4639,7 +4676,7 @@ recreated.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.23.1
@@ -4763,7 +4800,7 @@ reconciliation pass of the running 0.22.1 controller, as above. Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.23.0
@@ -4849,7 +4886,7 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.22.1
@@ -4940,7 +4977,7 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.22.0
@@ -5053,7 +5090,7 @@ reconciliation pass of the running 0.20.0 controller, as above. Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.21.0
@@ -5242,7 +5279,7 @@ GoBGP process starts with an empty RIB.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
   { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 sudo cp -a /etc/prefixd /etc/prefixd.v0.19.1
