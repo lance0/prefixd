@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Linux arm64 images and tarball.** The `prefixd` and `prefixd-dashboard`
+  images are now one index for linux/amd64 and linux/arm64, under `main`,
+  `latest`, commit and version tags, and each release adds
+  `prefixd-linux-arm64.tar.gz`, covered by `SHA256SUMS` and built on Debian 12
+  (glibc 2.36) like the amd64 one. The amd64 names are unchanged, and
+  `image-digests.txt` records the index digests. arm64 is built natively, and CI
+  runs the all-features Rust tests and one Compose quickstart on the rustbgpd
+  profile there; the speaker, browser and router interop suites still run on
+  amd64 only.
+
 ## [0.29.1] - 2026-12-14
 
 prefixd 0.29.1 fixes a crash that affects every release from 0.9.0 through

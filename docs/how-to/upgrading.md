@@ -295,6 +295,14 @@ intent only; inspect mitigation and export evidence for current enforcement.
 
 ## General Principles
 
+**Linux architecture.** Releases through v0.29.1 are amd64 only. For newer
+[images](deployment.md#image-publication-and-selection), Docker selects
+linux/amd64 or linux/arm64 from the same tag. For a binary install, verify
+`SHA256SUMS` and use `prefixd-linux-amd64.tar.gz` on `x86_64` or
+`prefixd-linux-arm64.tar.gz` on `aarch64`. Keep a rollback build that runs
+on the host. CI tests the rustbgpd Compose quickstart on arm64, not router
+interop.
+
 `guardrails.max_lifetime_seconds` is optional and defaults to no total cap.
 If configured, its nonzero value bounds ordinary FlowSpec expiry from the saved
 row's original creation across new admissions, detector refreshes and operator

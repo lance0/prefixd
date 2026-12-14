@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Check profile isolation and missing-only initialization using the built image."""
+"""Check profile isolation and missing-only initialization using the built image.
+
+PREFIXD_TEST_QUICKSTART=1 also starts the rustbgpd stack in a disposable project.
+"""
 
 import json
 import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+import urllib.error
+import urllib.request
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -366,6 +373,129 @@ done
                     self.assertFalse(inventory.exists())
                 finally:
                     docker(*base, "--profile", profile, "down", "--volumes", check=False)
+
+
+@unittest.skipUnless(os.environ.get("PREFIXD_TEST_QUICKSTART") == "1", "starts a Compose stack")
+class Quickstart(unittest.TestCase):
+    """docs/tutorials/quickstart.md on the rustbgpd profile, with the built images."""
+
+    def get(self, path, request=None):
+        with urllib.request.urlopen(request or self.url + path, timeout=5) as response:
+            return response.read().decode()
+
+    def wait(self, path):
+        deadline = time.monotonic() + 120
+        while True:
+            try:
+                return self.get(path)
+            except (urllib.error.URLError, OSError):
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(2)
+
+    def test_rustbgpd_stack_announces_a_detector_event(self):
+        # Bootstrap and teardown must never use an operator's checkout, project or volumes.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tokens = root / ".prefixd"
+        env = {k: v for k, v in os.environ.items() if not k.startswith("COMPOSE_")}
+        env.pop("PREFIXD_TOKEN_DIR", None)
+        env["COMPOSE_PROJECT_NAME"] = f"prefixd-quickstart-{uuid.uuid4().hex}"
+        shutil.copy(ROOT / "docker-compose.yml", root)
+        (root / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/compose-bootstrap.sh", root / "scripts")
+        for directory in ("configs", "grafana"):
+            (root / directory).symlink_to(ROOT / directory)
+        (root / "docker-compose.override.yml").write_text(
+            """services:
+  nginx:
+    container_name: !reset null
+    ports: !override ["127.0.0.1::80"]
+  prefixd-rustbgpd:
+    container_name: !reset null
+  dashboard:
+    container_name: !reset null
+  postgres:
+    container_name: !reset null
+  rustbgpd:
+    container_name: !reset null
+    ports: !reset []
+  prometheus:
+    container_name: !reset null
+    ports: !reset []
+  grafana:
+    container_name: !reset null
+    ports: !reset []
+"""
+        )
+
+        def bootstrap(*args):
+            subprocess.run(["scripts/compose-bootstrap.sh", *args], cwd=root, env=env, check=True)
+
+        def compose(*args, stdin=None, check=True):
+            return subprocess.run(
+                ["docker", "compose", *args],
+                cwd=root,
+                env=env,
+                input=stdin,
+                text=True,
+                stdout=subprocess.PIPE,
+                check=check,
+            ).stdout
+
+        def ctl(*args):
+            return compose(
+                "exec",
+                "-T",
+                "-e",
+                "PREFIXD_TOKEN_FILE=/dev/stdin",
+                "prefixd-rustbgpd",
+                "prefixdctl",
+                *args,
+                stdin=(tokens / "cli.token").read_text(),
+            )
+
+        bootstrap("env", "rustbgpd")
+        try:
+            compose("up", "-d", "--no-build")
+            self.url = "http://" + compose("port", "nginx", "80").strip()
+            self.wait("/v1/ready")
+            self.assertIn("<html", self.wait("/login"))
+            # The bootstrap would ask for this password on a terminal.
+            compose(
+                "exec",
+                "-T",
+                "prefixd-rustbgpd",
+                "sh",
+                "-ec",
+                'read -r pw; prefixdctl operators create --username admin --role admin --password "$pw"',
+                stdin=uuid.uuid4().hex + "\n",
+            )
+            bootstrap("rustbgpd")
+            self.assertIn("Mode: enforced", ctl("status"))
+            event = {
+                "timestamp": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "source": "fastnetmon",
+                "victim_ip": "203.0.113.10",
+                "vector": "udp_flood",
+                "bps": 5000000000,
+                "confidence": 0.9,
+            }
+            token = (tokens / "fastnetmon.token").read_text().strip()
+            answer = self.get(
+                None,
+                urllib.request.Request(
+                    self.url + "/v1/events",
+                    json.dumps(event).encode(),
+                    {"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                ),
+            )
+            self.assertEqual(json.loads(answer)["status"], "accepted", answer)
+            self.assertIn("203.0.113.10/32", ctl("speaker", "list-routes"))
+        except BaseException:
+            print(compose("logs", "--tail", "50", check=False))
+            raise
+        finally:
+            compose("down", "--volumes")
 
 
 if __name__ == "__main__":

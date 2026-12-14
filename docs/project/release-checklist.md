@@ -3,10 +3,13 @@
 Follow this page for every prefixd release. A release publishes:
 
 - the `prefixd` and `prefixd-dashboard` images on `ghcr.io/lance0`, tagged
-  `X.Y.Z` and `X.Y`;
-- a Linux amd64 tarball holding `prefixd` and `prefixdctl`;
+  `X.Y.Z` and `X.Y`, each one index for linux/amd64 and linux/arm64;
+- a Linux amd64 tarball and a Linux arm64 tarball, each holding `prefixd` and
+  `prefixdctl`;
 - a CycloneDX SBOM;
-- `SHA256SUMS` and the image digests.
+- `SHA256SUMS` and the image index digests.
+
+Releases through v0.29.1 are amd64 only.
 
 The release starts automatically once the release PR merges and `ci.yml` passes
 on the `main` commit that sets a new Cargo.toml version. The
@@ -50,8 +53,9 @@ release. If a tag can't release, fix forward with the next patch version.
    merge commit succeeds, the release workflow starts from that run. Matching
    file contents on another commit don't count. Watch it with
    `gh run list --workflow release.yml --limit 3` and
-   `gh run watch <run-id> --exit-status`. Its jobs run in order, and each needs
-   the previous one:
+   `gh run watch <run-id> --exit-status`. `binaries` and `images` run side by
+   side, each on a native runner per architecture. Every other job needs the
+   ones before it:
    - `verify` resolves the tag from the Cargo version at the merge commit. It
      stops quietly if that commit didn't change the version, the tag already
      exists or the CHANGELOG has no dated section. Otherwise it runs
@@ -60,11 +64,16 @@ release. If a tag can't release, fix forward with the next patch version.
      Missing, pending, failed, canceled and skipped runs refuse publication;
      a successful run from another commit does not count. It also refuses a
      version that already has a release, then extracts the notes.
-   - `binaries` builds on Debian 12 (glibc 2.36) and produces the tarball,
-     SBOM and `SHA256SUMS`.
-   - `tag` creates the annotated `vX.Y.Z` tag on the merge commit.
-   - `images` builds each image, smoke-tests it, then pushes `X.Y.Z` and `X.Y`
-     and records the digest. `latest` stays with ci.yml's `main` images.
+   - `binaries` builds on Debian 12 (glibc 2.36) and produces each
+     architecture's tarball and checksums, and the SBOM.
+   - `images` builds each image for each architecture, smoke-tests it, then
+     pushes it by digest with no image tag.
+   - `tag` checks that both image indexes would contain exactly linux/amd64
+     and linux/arm64 before creating the annotated `vX.Y.Z` tag on the merge
+     commit. Both architectures' binaries and images must have passed.
+   - `index` joins each image's two digests into one index, points `X.Y.Z` and
+     `X.Y` at it and records the index digest. `latest` stays with ci.yml's
+     `main` images.
    - `release` publishes the GitHub Release. Its title is the tag, and its body
      is the CHANGELOG section, the digests and `SHA256SUMS`, then a compare
      link to the previous final release. A final release is marked latest
@@ -72,10 +81,13 @@ release. If a tag can't release, fix forward with the next patch version.
      a prerelease.
    - `install-contract` checks the published release; see step 4.
 
-   A failure before `tag` creates nothing. A failure at or after `tag` leaves
+   A failure before `tag` creates no Git tag, image tag or release; it can
+   leave untagged image digests in the registry, which nothing refers to. A
+   failure at or after `tag` leaves
    the version spent. See [Stop or recover](#stop-or-recover) for both.
 
-4. **Verify.** Each image's version tags resolve to the digest in the release:
+4. **Verify.** Each image's version tags resolve to the digest in the release,
+   an index listing `linux/amd64` and `linux/arm64`:
 
    ```bash
    docker buildx imagetools inspect ghcr.io/lance0/prefixd:X.Y.Z
@@ -83,19 +95,50 @@ release. If a tag can't release, fix forward with the next patch version.
    ```
 
    The [install contract](../../.github/workflows/release-install-contract.yml)
-   runs as the last job of the release run. It runs
-   `scripts/release-install-contract.sh`, which checks:
-   - every asset verifies against `SHA256SUMS`;
-   - the tarball binaries run and report `X.Y.Z`;
+   runs as the last job of the release run. On a native runner for each
+   architecture it runs `scripts/release-install-contract.sh`, which checks:
+   - both tarballs exist, and every asset verifies against `SHA256SUMS`;
+   - that architecture's tarball binaries run and report `X.Y.Z`;
    - the SBOM is CycloneDX;
-   - both images resolve to the recorded digests and pass the image smoke
-     test.
+   - both images resolve to the recorded digests, hold exactly linux/amd64 and
+     linux/arm64, and pass the image smoke test on that runner.
 
    If it didn't run, or after any rerun, start it by hand:
 
    ```bash
    gh workflow run release-install-contract.yml -f tag=vX.Y.Z
    ```
+
+   Use this while the minor tag still points at this release. For an older
+   patch or an amd64-only release, see [Archived releases](#archived-releases).
+
+## Archived releases
+
+The install contract checks the moving `X.Y` tag at publication. After the
+next patch moves it, compare the full `X.Y.Z` tag with the recorded digest
+instead. For example, on an amd64 host with `gh`, Docker Buildx and `jq`, run
+this from the repository root for releases that include `image-digests.txt`:
+
+```bash
+(
+  set -euo pipefail
+  version=0.29.0
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  gh release download "v$version" --dir "$work"
+  (cd "$work" && sha256sum --check --strict SHA256SUMS)
+  for image in prefixd prefixd-dashboard; do
+    repo="ghcr.io/lance0/$image"
+    digest=$(docker buildx imagetools inspect "$repo:$version" --format '{{json .Manifest}}' | jq -er .digest)
+    grep -Fx "$repo $digest" "$work/image-digests.txt"
+    docker pull "$repo@$digest"
+    scripts/release-smoke-image.sh "$image" "$repo@$digest" "$version"
+  done
+)
+```
+
+Older releases without a digest file have no such check. Use the checksums
+and installation instructions that shipped with that release.
 
 ## Stop or recover
 
@@ -105,12 +148,12 @@ release. If a tag can't release, fix forward with the next patch version.
   commit, rerun the failed release jobs with `gh run rerun <run-id> --failed`.
   A failed Interop run, including its FastNetMon lane, blocks publication.
 - **To stop a release in flight**, cancel the release run before its `tag` job
-  (`gh run cancel <run-id>`). Nothing is tagged or pushed until then. Don't
-  cancel after `tag`: the tag exists and the version is spent.
+  (`gh run cancel <run-id>`). Until then there is no Git tag and no image tag
+  has moved. Don't cancel after `tag`: the tag exists and the version is spent.
 - **A transient failure** (registry, runner, network): rerun the failed jobs
   with `gh run rerun <run-id> --failed`. The rerun keeps the verified tag and
-  commit. Rerunning `images` rebuilds and can move the version
-  tags to a new digest; the release records the final digests. Don't use
+  commit. Rerunning `index` joins the digests that `images` already pushed. A
+  failed `images` leg rebuilds only its own architecture. Don't use
   "Re-run all jobs": `verify` sees the existing tag and stops.
 - **A bad release or a failure that a rerun can't fix:** don't re-tag, delete
   the tag or edit published assets. Fix forward: land the fix and release the
@@ -139,9 +182,11 @@ gh workflow run release.yml --ref main
 ```
 
 It takes the tag name from that ref's Cargo.toml, runs `release-check.sh`
-without checking where an existing tag points, and runs every build, smoke
-test and body assembly. It creates no tag, pushes no image and creates no
-release. The run summary shows the release body it would publish. The ref's
+without checking where an existing tag points, and runs every build and smoke
+test on both architectures, the asset check and the body assembly. It creates no
+tag, pushes no image and creates no release, so only a real release exercises
+the push by digest, the index join, publication and the install contract.
+ci.yml's main pushes run the same push and join for the `main` images. The run summary shows the release body it would publish. The ref's
 commit must be on `main` with passing latest CI and Interop push runs, so a PR
 branch can't be dry-run.
 
@@ -163,6 +208,10 @@ Check these on the release candidate before opening the release PR:
       ```
 
       Use the pins in ci.yml's `rustbgpd` matrix if they have moved.
+- [ ] The arm64 legs of `ci.yml` pass on `main`: the all-features Rust suite and
+      one Compose quickstart on the `rustbgpd` profile. Pull requests don't run
+      them, and `just gate` covers only the host's architecture. A failure there
+      blocks the release.
 - [ ] Interop, including the FastNetMon lane, passes on the release candidate.
       Record its run URL and commit. After merge, the release gate also requires
       a successful Interop push run on the exact release commit.

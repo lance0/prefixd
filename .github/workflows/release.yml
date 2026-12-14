@@ -13,6 +13,12 @@ name: Release
 #   Cargo.toml, images are built and smoke-tested but never pushed, and no tag
 #   or release is created.
 #
+# linux/amd64 and linux/arm64 each build on a native runner. Both
+# architectures' binaries and images must build and pass their smoke tests
+# before the Git tag is created. By then a real release has pushed each image by
+# digest, with no image tag; `index` joins those digests under the version tags
+# after the Git tag exists.
+#
 # Before anything is tagged or pushed, scripts/release-check.sh requires the
 # tag to equal the Cargo.toml version, the commit to be on main, and the latest
 # ci.yml and interop.yml push runs to have passed on that exact commit.
@@ -158,11 +164,14 @@ jobs:
           if-no-files-found: error
 
   binaries:
-    name: Linux binaries and SBOM
+    name: Linux binaries (${{ matrix.arch }})
     needs: verify
     if: needs.verify.outputs.proceed == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 45
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
     # Debian 12 (glibc 2.36), same toolchain as the Dockerfile builder. Building
     # on the runner would link its newer glibc.
     container: rust:1.99.1-bookworm@sha256:e12566d5abc17a0da741628782cdb504b68b8961f5bfcf677936bf3e8b32de29
@@ -183,12 +192,7 @@ jobs:
       - name: Build release binaries
         run: cargo build --locked --release --bins
 
-      - name: Generate SBOM
-        run: |
-          cargo install --locked cargo-cyclonedx --version 0.5.9
-          cargo cyclonedx --format json --override-filename prefixd-sbom.cdx
-
-      - name: Package, smoke-test and checksum
+      - name: Package and smoke-test
         run: |
           set -euo pipefail
           mkdir -p staging release-assets
@@ -196,30 +200,173 @@ jobs:
           test "$(staging/prefixdctl --version)" = "prefixdctl $VERSION"
           test "$(staging/prefixd --version)" = "prefixd $VERSION"
           # Version-less name, so releases/latest/download/ URLs stay stable.
-          tar -C staging -czf release-assets/prefixd-linux-amd64.tar.gz prefixd prefixdctl LICENSE
+          tar -C staging -czf "release-assets/prefixd-linux-${{ matrix.arch }}.tar.gz" prefixd prefixdctl LICENSE
+
+      # One SBOM, from amd64. Fail if arm64 ever has a package that it would miss.
+      - name: Generate SBOM
+        if: matrix.arch == 'amd64'
+        run: |
+          packages() {
+            cargo tree --locked --prefix none -e normal,build --target "$1-unknown-linux-gnu" |
+              sed 's/ (\*)$//' | sort -u
+          }
+          packages x86_64 > "$RUNNER_TEMP/amd64"
+          packages aarch64 > "$RUNNER_TEMP/arm64"
+          missing="$(comm -13 "$RUNNER_TEMP/amd64" "$RUNNER_TEMP/arm64")"
+          if [ -n "$missing" ]; then
+            echo "::error::the amd64 SBOM would miss arm64 packages: $missing"
+            exit 1
+          fi
+          cargo install --locked cargo-cyclonedx --version 0.5.9
+          cargo cyclonedx --format json --override-filename prefixd-sbom.cdx
           cp prefixd-sbom.cdx.json release-assets/
+
+      # `release` joins these, so SHA256SUMS covers the bytes built here.
+      - name: Checksum
+        run: |
           cd release-assets
-          sha256sum prefixd-linux-amd64.tar.gz prefixd-sbom.cdx.json > SHA256SUMS
-          cat SHA256SUMS
+          sums="$(sha256sum -- *)"
+          echo "$sums" | tee "SHA256SUMS.${{ matrix.arch }}"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: binaries
+          name: binaries-${{ matrix.arch }}
           # Not dist/: the checkout tracks dist/systemd/, which would ship as a
           # directory in the artifact and break the asset upload.
           path: release-assets/
           if-no-files-found: error
 
+  images:
+    name: Image (${{ matrix.image }}, ${{ matrix.arch }})
+    # A real release pushes by digest only, after the smoke test; `index` adds
+    # the version tags.
+    needs: verify
+    if: needs.verify.outputs.proceed == 'true'
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [prefixd, prefixd-dashboard]
+        arch: [amd64, arm64]
+        include:
+          - image: prefixd
+            context: .
+          - image: prefixd-dashboard
+            context: ./frontend
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      SHA: ${{ needs.verify.outputs.sha }}
+      REPOSITORY: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
+      # Written by ci.yml's docker job.
+      CACHE_SCOPE: ${{ matrix.image }}${{ matrix.arch == 'arm64' && '-arm64' || '' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Image labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REPOSITORY }}
+          # Sets the version label.
+          tags: type=semver,pattern={{version}},value=${{ needs.verify.outputs.tag }}
+          # The default revision is github.sha, which is the default branch
+          # head on workflow_run; record the release commit instead.
+          labels: org.opencontainers.image.revision=${{ needs.verify.outputs.sha }}
+
+      - name: Build image for verification
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          load: true
+          tags: ${{ matrix.image }}:verify
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
+
+      - name: Smoke-test image
+        run: scripts/release-smoke-image.sh "${{ matrix.image }}" "${{ matrix.image }}:verify" "$VERSION" "$SHA"
+
+      - name: Log in to GitHub Container Registry
+        if: needs.verify.outputs.publish == 'true'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push by digest, untagged
+        if: needs.verify.outputs.publish == 'true'
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          tags: ${{ env.REPOSITORY }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
+          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
+
+      - name: Record digest
+        if: needs.verify.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::missing or invalid image digest"; exit 1; }
+          mkdir arch-digests
+          echo "$DIGEST" > "arch-digests/${{ matrix.image }}-${{ matrix.arch }}"
+
+      - name: Upload digest
+        if: needs.verify.outputs.publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: arch-digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: arch-digests/
+          if-no-files-found: error
+
   tag:
     name: Tag release commit
-    # Runs after the checks and the binary build pass and before any image is
-    # pushed. Only the workflow_run path creates a tag; the others pass through.
-    needs: [verify, binaries]
+    # Runs after the checks pass and every binary and image is built and
+    # smoke-tested on both architectures, and before any image tag moves. Only
+    # the workflow_run path creates a tag; the others pass through.
+    needs: [verify, binaries, images]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write # create the annotated tag
+      packages: read
     steps:
+      - uses: actions/checkout@v7
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+        if: needs.verify.outputs.publish == 'true'
+      - uses: docker/login-action@v4
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v8
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          pattern: arch-digest-*
+          path: arch-digests
+          merge-multiple: true
+      - name: Require both complete image indexes before tagging
+        if: needs.verify.outputs.publish == 'true'
+        env:
+          REGISTRY: ghcr.io/${{ github.repository_owner }}
+        run: scripts/release-join-image.sh --check-pair "$REGISTRY" arch-digests
+
       - name: Create annotated tag
         if: needs.verify.outputs.create == 'true'
         env:
@@ -237,28 +384,20 @@ jobs:
           gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" --silent
           echo "Tagged $SHA as $TAG"
 
-  images:
-    name: Image (${{ matrix.image }})
-    # Push no image unless the checks, binary build and tag passed.
-    needs: [verify, binaries, tag]
+  index:
+    name: Tag image index (${{ matrix.image }})
+    # The only job that moves a version tag. A dry run only computes the tags.
+    needs: [verify, images, tag]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: prefixd
-            context: .
-            file: ./Dockerfile
-          - image: prefixd-dashboard
-            context: ./frontend
-            file: ./frontend/Dockerfile
+        image: [prefixd, prefixd-dashboard]
     env:
-      VERSION: ${{ needs.verify.outputs.version }}
-      SHA: ${{ needs.verify.outputs.sha }}
       REPOSITORY: ghcr.io/${{ github.repository_owner }}/${{ matrix.image }}
     steps:
       - uses: actions/checkout@v7
@@ -268,7 +407,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@v4
 
-      - name: Image tags and labels
+      - name: Image tags
         id: meta
         uses: docker/metadata-action@v6
         with:
@@ -279,22 +418,6 @@ jobs:
           tags: |
             type=semver,pattern={{version}},value=${{ needs.verify.outputs.tag }}
             type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify.outputs.tag }}
-          # The default revision is github.sha, which is the default branch
-          # head on workflow_run; record the release commit instead.
-          labels: org.opencontainers.image.revision=${{ needs.verify.outputs.sha }}
-
-      - name: Build image for verification
-        uses: docker/build-push-action@v7
-        with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          load: true
-          tags: ${{ matrix.image }}:verify
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}
-
-      - name: Smoke-test image
-        run: scripts/release-smoke-image.sh "${{ matrix.image }}" "${{ matrix.image }}:verify" "$VERSION" "$SHA"
 
       - name: Log in to GitHub Container Registry
         if: needs.verify.outputs.publish == 'true'
@@ -304,27 +427,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push version tags
+      - uses: actions/download-artifact@v8
         if: needs.verify.outputs.publish == 'true'
-        id: push
-        uses: docker/build-push-action@v7
         with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.file }}
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.image }}
+          pattern: arch-digest-*
+          path: arch-digests
+          merge-multiple: true
 
-      - name: Record digest
+      - name: Join both architectures under the version tags
         if: needs.verify.outputs.publish == 'true'
         env:
-          DIGEST: ${{ steps.push.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
-          mkdir -p digests
-          echo "$REPOSITORY $DIGEST" > "digests/${{ matrix.image }}"
+          mapfile -t tags <<<"$TAGS"
+          mkdir digests
+          scripts/release-join-image.sh "$REPOSITORY" \
+            "$(cat "arch-digests/${{ matrix.image }}-amd64")" \
+            "$(cat "arch-digests/${{ matrix.image }}-arm64")" "${tags[@]}" |
+            tee "digests/${{ matrix.image }}"
 
       - name: Upload digest
         if: needs.verify.outputs.publish == 'true'
@@ -336,7 +457,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [verify, binaries, images]
+    needs: [verify, binaries, index]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -354,8 +475,9 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          name: binaries
+          pattern: binaries-*
           path: release-assets
+          merge-multiple: true
 
       - uses: actions/download-artifact@v8
         if: needs.verify.outputs.publish == 'true'
@@ -363,6 +485,12 @@ jobs:
           pattern: digest-*
           path: digests
           merge-multiple: true
+
+      - name: Join checksums
+        run: |
+          cd release-assets
+          cat SHA256SUMS.amd64 SHA256SUMS.arm64 > SHA256SUMS
+          rm SHA256SUMS.amd64 SHA256SUMS.arm64
 
       - name: Assemble release body
         run: |
@@ -405,7 +533,7 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          expected=(SHA256SUMS prefixd-linux-amd64.tar.gz prefixd-sbom.cdx.json)
+          expected=(SHA256SUMS prefixd-linux-{amd64,arm64}.tar.gz prefixd-sbom.cdx.json)
           if [ "$PUBLISH" = true ]; then expected+=(image-digests.txt); fi
           for f in *; do
             if [ ! -f "$f" ] || [ -L "$f" ]; then
@@ -420,6 +548,9 @@ jobs:
             diff <(echo "$want") <(echo "$got") || true
             exit 1
           fi
+          # --check alone accepts a valid subset, e.g. an empty arm64 manifest.
+          diff <(printf '%s\n' prefixd-linux-{amd64,arm64}.tar.gz prefixd-sbom.cdx.json | sort) \
+            <(awk '{print $2}' SHA256SUMS | sort)
           sha256sum --check --strict SHA256SUMS
 
       - name: Publish release
@@ -438,7 +569,7 @@ jobs:
           # Fails if a release for this tag already exists; nothing is overwritten.
           gh release create "$TAG" --verify-tag "${flags[@]}" \
             --title "$TAG" --notes-file release-body.md \
-            release-assets/{SHA256SUMS,prefixd-linux-amd64.tar.gz,prefixd-sbom.cdx.json,image-digests.txt}
+            release-assets/{SHA256SUMS,prefixd-linux-amd64.tar.gz,prefixd-linux-arm64.tar.gz,prefixd-sbom.cdx.json,image-digests.txt}
 
   install-contract:
     name: Install contract

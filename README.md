@@ -195,8 +195,10 @@ and prefixd re-adds the ones still desired when it returns. With GoBGP, or
 ## Install
 
 CI publishes the controller and dashboard images to `ghcr.io/lance0/prefixd`
-and `ghcr.io/lance0/prefixd-dashboard`. Pin a controller and dashboard built
-from the same revision.
+and `ghcr.io/lance0/prefixd-dashboard`, for linux/amd64 and linux/arm64. Pin a
+controller and dashboard built from the same revision. Releases through v0.29.1
+are amd64 only. New releases include both images and
+`prefixd-linux-arm64.tar.gz` for arm64.
 
 - **Run the containers:** follow [image selection](docs/how-to/deployment.md#image-publication-and-selection)
   and the [deployment guide](docs/how-to/deployment.md).
