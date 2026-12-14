@@ -197,7 +197,7 @@ fn startup_warns_about_an_unknown_key_instead_of_refusing() {
     // The warning is structured: the file and key are fields, so log
     // pipelines can match them.
     assert!(
-        stdout.contains("unknown configuration key ignored; the next release refuses it"),
+        stdout.contains("unknown configuration key ignored"),
         "{stdout}"
     );
     assert!(stdout.contains("guardrails.max_port"), "{stdout}");
@@ -270,8 +270,7 @@ fn check_names_an_oidc_block_only_when_one_is_configured() {
     assert!(!sso_words(&stderr).is_empty(), "{stderr}");
 }
 
-/// An unknown key is reported and the check still succeeds: this release warns,
-/// the next refuses.
+/// A warning about an ignored key does not fail the check.
 #[test]
 fn check_warns_about_an_unknown_key_and_exits_zero() {
     let directory = tempfile::tempdir().unwrap();
@@ -283,7 +282,7 @@ fn check_warns_about_an_unknown_key_and_exits_zero() {
     assert_eq!(
         stderr_lines(&output),
         vec![format!(
-            "{}: unknown key `guardrails.max_port`; ignored in this release, refused in the next",
+            "{}: unknown key `guardrails.max_port`; ignored",
             directory.path().join("prefixd.yaml").display()
         )]
     );
@@ -314,7 +313,7 @@ fn check_reports_every_error_one_per_line() {
     }
     assert!(
         lines.contains(&format!(
-            "{}: unknown key `guardrails.max_port`; ignored in this release, refused in the next",
+            "{}: unknown key `guardrails.max_port`; ignored",
             directory.path().join("prefixd.yaml").display()
         )),
         "{lines:?}"
@@ -341,7 +340,7 @@ fn check_reports_alerting_destination_typos_without_values() {
     assert_eq!(output.status.code(), Some(1), "{lines:?}");
     assert!(
         lines.contains(&format!(
-            "{}: unknown key `destinations[0].chanel`; ignored in this release, refused in the next",
+            "{}: unknown key `destinations[0].chanel`; ignored",
             directory.path().join("alerting.yaml").display()
         )),
         "{lines:?}"
