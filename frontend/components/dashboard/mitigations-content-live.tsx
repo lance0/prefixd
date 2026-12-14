@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { mitigationTargetHref } from "@/lib/destination"
-import { useRouter } from "next/navigation"
+import { usePathname, useRouter, useSearchParams } from "next/navigation"
 import { Ban, Eye, Search, ShieldPlus, Filter, RefreshCw, XCircle, Plus, Download, Trash2 } from "lucide-react"
 import { Checkbox } from "@/components/ui/checkbox"
 import { StatusBadge } from "@/components/dashboard/status-badge"
@@ -31,6 +31,7 @@ import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/stat
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatRelative, formatTimeRemaining } from "@/lib/format"
 import { useTimeFormat } from "@/components/time-zone-provider"
+import { subscribeMitigateNow } from "@/lib/mitigate-now"
 
 // Offer only statuses new admissions produce. Live rows are active and legacy
 // escalated; a stored pending row renders its pill without live controls.
@@ -47,12 +48,14 @@ function validSearch(value: string): boolean {
 
 interface MitigationsContentLiveProps {
   initialSearch?: string | null
-  initialMitigateOpen?: boolean
 }
 
-export function MitigationsContentLive({ initialSearch, initialMitigateOpen }: MitigationsContentLiveProps = {}) {
+export function MitigationsContentLive({ initialSearch }: MitigationsContentLiveProps = {}) {
   const { formatTime } = useTimeFormat()
   const router = useRouter()
+  const pathname = usePathname()
+  const searchParams = useSearchParams()
+  const mitigateRequested = searchParams.get("mitigate") === "true"
   const [statusFilters, setStatusFilters] = useState<string[]>(initialSearch && validSearch(initialSearch) ? [] : ["active"])
   const [searchDraft, setSearchDraft] = useState(initialSearch ?? "")
   const [searchQuery, setSearchQuery] = useState(() => validSearch(initialSearch ?? "") ? initialSearch ?? "" : "")
@@ -65,7 +68,7 @@ export function MitigationsContentLive({ initialSearch, initialMitigateOpen }: M
   const [withdrawError, setWithdrawError] = useState<string | null>(null)
   const withdrawTrigger = useRef<HTMLButtonElement | null>(null)
   const searchInput = useRef<HTMLInputElement | null>(null)
-  const [mitigateNowOpen, setMitigateNowOpen] = useState(initialMitigateOpen ?? false)
+  const [mitigateNowOpen, setMitigateNowOpen] = useState(mitigateRequested)
   const [blackholeOpen, setBlackholeOpen] = useState(false)
   const [ruleOpen, setRuleOpen] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
@@ -169,6 +172,20 @@ export function MitigationsContentLive({ initialSearch, initialMitigateOpen }: M
       return retained.length === previous.size ? previous : new Set(retained)
     })
   }, [bulkWithdrawOpen, error, mitigations, selectableIds])
+
+  useEffect(() => subscribeMitigateNow(() => setMitigateNowOpen(true)), [])
+
+  // Consume a deep link once, so Back doesn't reopen a dismissed form.
+  useEffect(() => {
+    if (!mitigateRequested) return
+
+    setMitigateNowOpen(true)
+
+    const remaining = new URLSearchParams(searchParams)
+    remaining.delete("mitigate")
+    const query = remaining.toString()
+    router.replace(`${pathname}${query ? `?${query}` : ""}${window.location.hash}`, { scroll: false })
+  }, [mitigateRequested, pathname, router, searchParams])
 
   const toggleSelectAll = () => {
     if (allSelected) {

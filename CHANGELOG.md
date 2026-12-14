@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   profile there; the speaker, browser and router interop suites still run on
   amd64 only.
 
+### Fixed
+
+- On the Mitigations page, `n` and **Mitigate now** in the command palette
+  reopen the form without clearing filters. On phones, each audit entry gives
+  the actor a full line instead of squeezing the name between columns.
+
 ## [0.29.1] - 2026-12-14
 
 prefixd 0.29.1 fixes a crash that affects every release from 0.9.0 through

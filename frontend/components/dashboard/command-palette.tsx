@@ -4,7 +4,7 @@ import { formatConfidence } from "@/lib/confidence"
 import { MISSING } from "@/lib/format"
 import { StatusPill, mitigationTone } from "@/components/dashboard/status-pill"
 import { useCallback, useState } from "react"
-import { useRouter } from "next/navigation"
+import { usePathname, useRouter } from "next/navigation"
 import {
   Command,
   CommandDialog,
@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/command"
 import { LayoutDashboard, Shield, ShieldAlert, Activity, FileText, Zap, Database, FileCode, History, Waypoints } from "lucide-react"
 import { useMitigations, useEvents } from "@/hooks/use-api"
+import { requestMitigateNow } from "@/lib/mitigate-now"
 
 interface CommandPaletteProps {
   open: boolean
@@ -28,6 +29,7 @@ interface CommandPaletteProps {
 
 export function CommandPalette({ open, onOpenChange, canMitigate = false }: CommandPaletteProps) {
   const router = useRouter()
+  const pathname = usePathname()
   const [search, setSearch] = useState("")
   
   const { data: mitigationsResp } = useMitigations({ limit: 50 })
@@ -172,7 +174,7 @@ export function CommandPalette({ open, onOpenChange, canMitigate = false }: Comm
           <CommandSeparator />
           <CommandGroup heading="Quick actions">
             {canMitigate && <CommandItem
-              onSelect={() => runCommand(() => router.push("/mitigations?mitigate=true"))}
+              onSelect={() => runCommand(() => requestMitigateNow(pathname, router))}
               className="text-sm"
             >
               <ShieldAlert className="mr-2 h-3 w-3 text-muted-foreground" />

@@ -39,6 +39,19 @@ afterEach(() => {
   else Reflect.deleteProperty(Element.prototype, "scrollIntoView")
 })
 
+describe("command palette quick actions", () => {
+  it("navigates to Mitigate now from another page", () => {
+    const { router } = renderApp(<CommandPalette open onOpenChange={vi.fn()} canMitigate />, { withoutAuth: true, url: "/events" })
+    fireEvent.click(screen.getByRole("option", { name: /Mitigate now/ }))
+    expect(router.push).toHaveBeenCalledWith("/mitigations?mitigate=true")
+  })
+
+  it("does not offer Mitigate now to a viewer", () => {
+    renderApp(<CommandPalette open onOpenChange={vi.fn()} />, { withoutAuth: true, url: "/mitigations" })
+    expect(screen.queryByRole("option", { name: /Mitigate now/ })).not.toBeInTheDocument()
+  })
+})
+
 describe("command palette search", () => {
   it.each([
     ["an event ID", event.event_id.slice(0, 13), "198.51.100.7", `/events?id=${event.event_id}`],
