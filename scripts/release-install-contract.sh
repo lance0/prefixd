@@ -9,7 +9,7 @@
 # Checks:
 #   - SHA256SUMS verifies, and lists every asset except itself and image-digests.txt;
 #   - both architectures' tarballs exist. A release before arm64 artifacts fails
-#     here; run the contract from its own tag instead;
+#     here; see the release checklist for archived releases;
 #   - this architecture's prefixd and prefixdctl run and report the release version;
 #   - the SBOM is CycloneDX JSON;
 #   - each image in image-digests.txt resolves to the recorded digest by its
@@ -43,7 +43,7 @@ cd "$dir"
 
 for a in amd64 arm64; do
     [ -f "prefixd-linux-$a.tar.gz" ] ||
-        fail "$tag has no prefixd-linux-$a.tar.gz. Releases up to v0.29.0 are amd64 only; check one with its own contract: gh workflow run release-install-contract.yml --ref $tag -f tag=$tag"
+        fail "$tag has no prefixd-linux-$a.tar.gz. Releases through v0.29.1 are amd64 only; see Archived releases in docs/project/release-checklist.md"
 done
 sha256sum --check --strict SHA256SUMS
 for f in *; do

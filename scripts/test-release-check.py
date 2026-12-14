@@ -278,6 +278,22 @@ class JoinImageTests(FakeDockerTests):
             f"--tag {self.TAGS[0]} --tag {self.TAGS[1]} {REPO}@{self.AMD64} {REPO}@{self.ARM64}\n",
         )
 
+    def test_preflight_checks_both_images_without_tagging(self):
+        owner = REPO.rsplit("/", 1)[0]
+        for image in ("prefixd", "prefixd-dashboard"):
+            for arch, digest in (("amd64", self.AMD64), ("arm64", self.ARM64)):
+                (self.root / f"{image}-{arch}").write_text(digest + "\n")
+                self.images[f"{owner}/{image}@{digest}"] = index(digest, arch)
+
+        def check():
+            return self.run_script("release-join-image.sh", "--check-pair", owner, str(self.root))
+
+        result = check()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.root / "prefixd-dashboard-arm64").write_text(self.AMD64)
+        self.refused(check(), f"{REPO}-dashboard would hold 'linux/amd64 linux/amd64'")
+        self.assert_no_tag_moved()
+
     def test_index_without_arm64_moves_no_tag(self):
         self.images[f"{REPO}@{self.ARM64}"] = index(self.ARM64)
         self.refused(self.join(self.AMD64, self.ARM64), "would hold 'linux/amd64'")

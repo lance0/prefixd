@@ -9,7 +9,7 @@ Follow this page for every prefixd release. A release publishes:
 - a CycloneDX SBOM;
 - `SHA256SUMS` and the image index digests.
 
-Releases up to v0.29.0 are amd64 only.
+Releases through v0.29.1 are amd64 only.
 
 The release starts automatically once the release PR merges and `ci.yml` passes
 on the `main` commit that sets a new Cargo.toml version. The
@@ -68,8 +68,9 @@ release. If a tag can't release, fix forward with the next patch version.
      architecture's tarball and checksums, and the SBOM.
    - `images` builds each image for each architecture, smoke-tests it, then
      pushes it by digest with no image tag.
-   - `tag` creates the annotated `vX.Y.Z` tag on the merge commit, once both
-     architectures' binaries and images have passed.
+   - `tag` checks that both image indexes would contain exactly linux/amd64
+     and linux/arm64 before creating the annotated `vX.Y.Z` tag on the merge
+     commit. Both architectures' binaries and images must have passed.
    - `index` joins each image's two digests into one index, points `X.Y.Z` and
      `X.Y` at it and records the index digest. `latest` stays with ci.yml's
      `main` images.
@@ -108,9 +109,36 @@ release. If a tag can't release, fix forward with the next patch version.
    gh workflow run release-install-contract.yml -f tag=vX.Y.Z
    ```
 
-   For a release up to v0.29.0, add `--ref vX.Y.Z` to run the amd64-only
-   contract it shipped with. The current contract refuses such a release
-   because it has no arm64 tarball.
+   Use this while the minor tag still points at this release. For an older
+   patch or an amd64-only release, see [Archived releases](#archived-releases).
+
+## Archived releases
+
+The install contract checks the moving `X.Y` tag at publication. After the
+next patch moves it, compare the full `X.Y.Z` tag with the recorded digest
+instead. For example, on an amd64 host with `gh`, Docker Buildx and `jq`, run
+this from the repository root for releases that include `image-digests.txt`:
+
+```bash
+(
+  set -euo pipefail
+  version=0.29.0
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  gh release download "v$version" --dir "$work"
+  (cd "$work" && sha256sum --check --strict SHA256SUMS)
+  for image in prefixd prefixd-dashboard; do
+    repo="ghcr.io/lance0/$image"
+    digest=$(docker buildx imagetools inspect "$repo:$version" --format '{{json .Manifest}}' | jq -er .digest)
+    grep -Fx "$repo $digest" "$work/image-digests.txt"
+    docker pull "$repo@$digest"
+    scripts/release-smoke-image.sh "$image" "$repo@$digest" "$version"
+  done
+)
+```
+
+Older releases without a digest file have no such check. Use the checksums
+and installation instructions that shipped with that release.
 
 ## Stop or recover
 

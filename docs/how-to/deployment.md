@@ -88,8 +88,8 @@ and the GitHub Release records each image's digest. Pull requests build the
 amd64 images without publishing them. Select the controller/dashboard pair from
 the same source revision.
 
-Each tag is one index for linux/amd64 and linux/arm64, and Docker pulls the
-host's architecture. Version tags carry arm64 from the release after v0.29.0.
+New tags point to an index for linux/amd64 and linux/arm64. Docker pulls the
+host's architecture. Releases through v0.29.1 are amd64 only.
 Both architectures are built natively. CI runs the all-features Rust tests and
 one Compose quickstart on the rustbgpd profile on arm64; the speaker, browser
 and router interop suites run on amd64 only.

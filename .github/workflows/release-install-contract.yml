@@ -5,10 +5,9 @@ name: Release install contract
 # run, and both images resolve to the digests recorded in the release, hold both
 # architectures and pass the same smoke test as the release build.
 # The Release workflow calls this after it publishes, whether a tag push or the
-# automatic tag after main CI started it. Dispatch it by hand for any published
-# release tag, for example after rerunning a Release job. Releases up to v0.29.0
-# are amd64 only and fail here with that message; dispatch those with
-# `--ref vX.Y.Z` too, which runs the contract they shipped with.
+# automatic tag after main CI started it. Dispatch it again before another patch
+# moves the minor alias. For archives and amd64-only releases through v0.29.1,
+# see docs/project/release-checklist.md.
 on:
   workflow_call:
     inputs:
