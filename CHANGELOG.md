@@ -13,9 +13,9 @@ prefixd 0.29.1 fixes a crash that affects every release from 0.9.0 through
 0.29.0. Upgrade soon. Many overlapping API requests could end the controller
 process, and the requests did not need an account. Until you upgrade, let only
 trusted networks reach the API, and do not raise `http.rate_limit`. This release
-also stops clients without credentials from filling the disk with log lines, and
-keeps a blank `RUST_LOG` from turning off all logging. There is no migration and
-no change to `prefixd.yaml`. If you run your own Compose file or systemd unit,
+also fixes two log floods that had no limit and needed no credentials, and keeps
+a blank `RUST_LOG` from turning off all logging. There is no migration and no
+change to `prefixd.yaml`. If you run your own Compose file or systemd unit,
 update its `RUST_LOG`.
 
 ### Upgrade notes
@@ -56,8 +56,12 @@ update its `RUST_LOG`.
 
 ### Known limitations
 
-- The shipped Compose file still sets no limit on container logs, and nginx logs
-  every request. Set a limit for every service; see
+- Clients without credentials can still make the log grow, at the rate that the
+  rate limiter admits. For example, each request to start an SSO sign-in logs
+  `SSO sign-in failed` with `reason` `not_enabled`, even when SSO is off. At the
+  stock limit, that was about 17 KB/s, or roughly 1.5 GB a day. nginx also logs
+  every request, and the shipped Compose file sets no limit on container logs.
+  Set a limit for every service; see
   [log size](docs/how-to/deployment.md#log-size).
 - The [0.29.0 known limitations](https://github.com/lance0/prefixd/releases/tag/v0.29.0)
   still apply, except that a controller restart no longer counts retained leased
@@ -72,18 +76,22 @@ update its `RUST_LOG`.
   process. All releases from 0.9.0 through 0.29.0 are affected, at the default
   log level.
   - **Who can trigger it:** any client that can send enough overlapping requests
-    to the API. No account is needed. On an unfixed release build with the rate
-    limit raised, failed sign-in attempts alone crashed the controller, and so did
-    load on a read endpoint.
-  - **What the rate limit does:** with the stock limit, one client address did not
-    crash it in a 120-second test. The limit applies to each client address, so
-    many addresses that can reach the controller directly could together exceed
-    it; that was not tested. Behind a reverse proxy, such as the nginx in the
-    shipped Compose stack, all clients share one limit.
+    to the API. No account is needed. With the rate limit raised, failed sign-in
+    attempts alone crashed the published 0.29.0 image, and so did load on a read
+    endpoint. 0.29.1 survived three runs of each.
+  - **What the rate limit does:** the crash was reproduced only with the limit
+    raised. With the stock limit, one client address did not crash an unfixed
+    build in a 120-second test. The limit applies to each client address, with
+    IPv6 clients grouped by /64, so many addresses that can reach the controller
+    directly could together exceed it; that was not tested. Behind a reverse
+    proxy, such as the nginx in the shipped Compose stack, all clients share one
+    limit.
   - **Until you upgrade:** let only trusted networks reach the API, and do not
     raise `http.rate_limit`.
-  - While the controller is down, it withdraws and expires nothing, and rustbgpd
-    withdraws leased rules if it does not return within the lease.
+  - **While the controller is down,** it withdraws and expires nothing. rustbgpd
+    withdraws leased rules if the controller does not return within the lease.
+    Unleased rules, including every GoBGP rule, stay announced and can outlive
+    their TTL.
 
   Log lines from other requests and from background work could also carry the
   wrong `request_id`.

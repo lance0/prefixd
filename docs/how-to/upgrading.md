@@ -1890,8 +1890,12 @@ deadlines until cleanup resumes. This is not a zero-downtime promise.
 ## Bare Metal Upgrade
 
 ```bash
+(
 # 1. Back up the database
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 
 # 2. Build new version
 git pull origin main
@@ -1910,6 +1914,7 @@ sudo systemctl start prefixd
 # 6. Verify
 prefixdctl status
 prefixdctl migrations
+)
 ```
 
 ---
@@ -2128,11 +2133,20 @@ must end in `:0.29.1`.
 
 #### Install 0.29.1 on bare metal
 
+For the backup, use your service's `DATABASE_URL`, or its
+`storage.connection_string`, **without the password**. Keep the host, port,
+database and any `?` options. `pg_dump` asks for the password, so it stays out of
+the process list and the shell history. If the backup fails or is empty, the block
+stops before it changes anything.
+
 `install` replaces the whole unit. If you edited yours in place, skip that line
 and change only its `RUST_LOG`:
 
 ```bash
-( umask 077; pg_dump -U prefixd prefixd > "backup-$(date +%F).sql" )
+(
+backup="prefixd-pre-0.29.1-$(date -u +%Y%m%dT%H%M%SZ).sql"
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "$backup" ) && test -s "$backup" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags origin && git checkout --detach v0.29.1
 cargo build --release --locked
 sudo install -m 0644 dist/systemd/prefixd.service /etc/systemd/system/prefixd.service
@@ -2140,6 +2154,7 @@ sudo systemctl daemon-reload
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the 0.29.1 upgrade
@@ -2171,11 +2186,18 @@ docker compose exec -T prometheus wget -qO- http://prefixd:8080/metrics |
   grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
+On bare metal, read them from the controller's own listener, here the default one:
+
+```bash
+curl -fsS http://127.0.0.1:8080/metrics |
+  grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
+```
+
 - `prefixd_reconciliation_runs_total{status="success"}` must be above `0`, and
   every `status="error"` series must stay `0`.
 - `prefixd_lease_readds_total{status="success"}` rises by one for each leased rule
-  and blackhole that the speaker still held. It stays `0` on GoBGP, without leases
-  and in dry-run.
+  and leased blackhole that the speaker still held. It stays `0` on GoBGP, without
+  leases and in dry-run.
 - `prefixd_reconciliation_repairs_total{status="success"}` must be `0`. If it is
   not, the speaker had lost or changed a rule, most often because the lease ran out
   during the restart. The log names each one with a `repairing local` warning.
@@ -4107,12 +4129,17 @@ it, and wait for the running 0.26.0 controller to repair its rules as above.
 Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.27.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 `leased_flowspec` defaults to `false`, so `/etc/prefixd/prefixd.yaml` stays
@@ -4196,12 +4223,17 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.26.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the 0.26.0 upgrade
@@ -4313,12 +4345,17 @@ global floor), and wait for one reconciliation pass of the running 0.24.0
 controller. Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.25.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 Ensure `/etc/prefixd/correlation.yaml` exists if the deployment relies on
@@ -4493,12 +4530,17 @@ Upgrade rustbgpd to 0.81.0 as its release notes describe and wait for one
 reconciliation pass of the running 0.23.1 controller, as above. Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.24.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 Then copy `grafana/prometheus-alerts.yml` to your Prometheus and reload it.
@@ -4595,12 +4637,17 @@ recreated.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.23.1
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 Then copy `grafana/prometheus-alerts.yml` to your Prometheus and reload it.
@@ -4714,12 +4761,17 @@ Upgrade rustbgpd to 0.80.1 as its release notes describe and wait for one
 reconciliation pass of the running 0.22.1 controller, as above. Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.23.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the 0.23.0 upgrade
@@ -4795,12 +4847,17 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.22.1
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 Then copy `grafana/prometheus-alerts.yml` to your Prometheus and reload it.
@@ -4881,12 +4938,17 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.22.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the 0.22.0 upgrade
@@ -4989,12 +5051,17 @@ Upgrade rustbgpd to 0.79.0 as its release notes describe and wait for one
 reconciliation pass of the running 0.20.0 controller, as above. Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 git fetch --tags && git checkout v0.21.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the upgrade
@@ -5173,7 +5240,11 @@ GoBGP process starts with an empty RIB.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 sudo cp -a /etc/prefixd /etc/prefixd.v0.19.1
 git fetch --tags && git checkout v0.20.0
 cargo build --release --locked
@@ -5183,6 +5254,7 @@ sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 # as the service user and with the service's DATABASE_URL:
 prefixd --config /etc/prefixd --adopt-legacy-speaker
 sudo systemctl start prefixd
+)
 ```
 
 #### Verify
