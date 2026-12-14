@@ -18,6 +18,25 @@ If either port is in use on this host, change it before the `up` command; see
 git clone https://github.com/lance0/prefixd.git
 cd prefixd
 scripts/compose-bootstrap.sh env rustbgpd
+```
+
+**Native arm64 only, with a checkout pinned to 0.29.1:** that release has
+no arm64 images. For a fresh lab, you can use the following matched
+development builds from `8c703d1` instead. They are not a stable release.
+Append these lines once, before first start. Skip this step on amd64 or
+when the pinned release includes arm64. Remove both overrides when switching
+to a compatible stable release using the [upgrade guide](../how-to/upgrading.md).
+
+```bash
+cat >> .env <<'EOF'
+PREFIXD_IMAGE=ghcr.io/lance0/prefixd:8c703d1
+PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:8c703d1
+EOF
+```
+
+Start the stack:
+
+```bash
 docker compose --profile rustbgpd up -d --pull always --no-build
 docker compose --profile rustbgpd ps
 curl http://localhost/v1/health
