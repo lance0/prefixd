@@ -1,10 +1,11 @@
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::StatusCode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
@@ -13,6 +14,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
+use crate::auth::Repeatable;
 use crate::db::NotificationPreferences;
 use crate::domain::{AccessWriter, SecretString, is_valid_username};
 use crate::error::PrefixdError;
@@ -139,6 +141,7 @@ impl From<crate::auth::SessionUser> for LoginResponse {
 )]
 pub async fn login(
     State(state): State<Arc<AppState>>,
+    connect_info: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
     auth_session: crate::auth::AuthSession,
     session: tower_sessions::Session,
     Json(req): Json<LoginRequest>,
@@ -169,7 +172,16 @@ pub async fn login(
 
     let user = match auth_session.authenticate(creds).await {
         Ok(Some(user)) => user,
-        Ok(None) => return Err(StatusCode::UNAUTHORIZED),
+        Ok(None) => {
+            // The transport peer, not a forwarded header. The line never names
+            // the account or the password, so it cannot say whether one exists.
+            if let Some(suppressed) = state.sign_in_failures.record(Repeatable::Password) {
+                let client = connect_info
+                    .map(|axum::Extension(ConnectInfo(addr))| tracing::field::display(addr.ip()));
+                tracing::warn!(client, suppressed, "password sign-in failed");
+            }
+            return Err(StatusCode::UNAUTHORIZED);
+        }
         Err(_) => return Err(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
@@ -623,6 +635,114 @@ mod tests {
         assert_eq!(blocked, Err(axum::http::StatusCode::TOO_MANY_REQUESTS));
 
         super::clear_login_attempts(user).await;
+    }
+
+    /// Failed password sign-ins leave one sampled line at the default level,
+    /// with the transport peer, and never name the account or the password,
+    /// including at debug. An unknown username and a wrong password look alike.
+    #[tokio::test(start_paused = true)]
+    async fn failed_password_sign_ins_are_sampled_without_naming_the_account() {
+        use crate::config::{AuthMode, BgpMode, Inventory, Playbooks, Settings, parse_yaml};
+        use crate::db::{MockRepository, RepositoryTrait};
+        use crate::domain::{AccessWriter, OperatorRole};
+        use argon2::{Argon2, PasswordHasher};
+        use axum::body::Body;
+        use axum::extract::ConnectInfo;
+        use axum::http::{Request, StatusCode};
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        const KNOWN: &str = "seed-known-account";
+        const UNKNOWN: &str = "seed-unknown-account";
+        const THIRD: &str = "seed-third-account";
+        const PASSWORD: &str = "seed-password-canary";
+
+        let mut settings: Settings =
+            parse_yaml(include_str!("../../../configs/prefixd.yaml")).unwrap();
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings.http.auth.mode = AuthMode::Credentials;
+        settings.http.rate_limit.events_per_second = 1000;
+        settings.http.rate_limit.burst = 1000;
+        let repo = Arc::new(MockRepository::new());
+        let hash = Argon2::default()
+            .hash_password(b"seed-correct-password")
+            .unwrap()
+            .to_string();
+        repo.create_operator(
+            KNOWN,
+            &hash,
+            OperatorRole::Admin,
+            None,
+            &AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
+        let state = crate::AppState::new(
+            settings,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            repo,
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+        let app = crate::api::create_test_router(state);
+
+        // Every line at debug, as an operator debugging sign-in would see it.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(Arc::new(log.reopen().unwrap()))
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+
+        let attempt = async |client: [u8; 4], username: &str| {
+            let request = Request::post("/v1/auth/login")
+                .header("content-type", "application/json")
+                .header("x-forwarded-for", "203.0.113.10")
+                .extension(ConnectInfo(SocketAddr::from((client, 4000))))
+                .body(Body::from(
+                    serde_json::json!({"username": username, "password": PASSWORD}).to_string(),
+                ))
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap().status()
+        };
+        for (octet, username) in [(1, KNOWN), (2, UNKNOWN), (3, THIRD)] {
+            assert_eq!(
+                attempt([192, 0, 2, octet], username).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        tokio::time::advance(crate::api::ratelimit::REFUSAL_LOG_WINDOW).await;
+        assert_eq!(
+            attempt([192, 0, 2, 4], UNKNOWN).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        for canary in [KNOWN, UNKNOWN, THIRD, PASSWORD, "seed-correct-password"] {
+            assert!(!output.contains(canary), "log named {canary}: {output}");
+        }
+        let warnings: Vec<_> = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|line| line["fields"]["message"] == "password sign-in failed")
+            .collect();
+        assert_eq!(warnings.len(), 2, "{output}");
+        for (line, client, count) in [
+            (&warnings[0], "192.0.2.1", 0),
+            (&warnings[1], "192.0.2.4", 2),
+        ] {
+            assert_eq!(line["level"], "WARN");
+            assert_eq!(line["fields"]["client"], client);
+            assert_eq!(line["fields"]["suppressed"], count);
+        }
     }
 
     /// The count restarts once 60 seconds have passed since the window opened,

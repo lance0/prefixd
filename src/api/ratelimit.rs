@@ -484,26 +484,29 @@ mod tests {
         assert_eq!(lines(), [line(LIMITED, "ingest", per_window - 1)]);
 
         // A browser sign-in route redirects instead, and logs its own line.
-        // Directory sign-in is off here, so each admitted request logs one too.
+        // Directory sign-in is off here, so the handler's not_enabled warning
+        // is sampled like a refusal rather than logged for every client.
+        const SIGN_IN: &str = "SSO sign-in failed";
         flood(Method::GET, oidc::LOGIN_PATH, StatusCode::SEE_OTHER).await;
-        let (admitted, refused): (Vec<_>, Vec<_>) = lines()
-            .into_iter()
-            .partition(|(_, kind, _)| kind == "not_enabled");
-        assert_eq!(admitted.len(), usize::from(CLIENTS));
-        let sign_in = "SSO sign-in failed";
         assert_eq!(
-            refused,
-            [line(LIMITED, "auth", 0), line(sign_in, "rate_limited", 0)]
+            lines(),
+            [
+                line(SIGN_IN, "not_enabled", 0),
+                line(LIMITED, "auth", 0),
+                line(SIGN_IN, "rate_limited", 0),
+            ]
         );
         tokio::time::advance(REFUSAL_LOG_WINDOW).await;
-        // Admitted, then refused.
+        // Admitted, then refused. Each reason reports its own count since its
+        // previous line: the other admitted clients, and every refusal.
         send(Method::GET, oidc::LOGIN_PATH, 0).await;
         send(Method::GET, oidc::LOGIN_PATH, 0).await;
         assert_eq!(
-            lines()[1..],
+            lines(),
             [
+                line(SIGN_IN, "not_enabled", u64::from(CLIENTS) - 1),
                 line(LIMITED, "auth", per_window - 1),
-                line(sign_in, "rate_limited", per_window - 1)
+                line(SIGN_IN, "rate_limited", per_window - 1),
             ]
         );
     }

@@ -8,7 +8,8 @@ use crate::fixture::{
     Browser, CALLBACK, CLIENT, Fault, Reply, Signing, World, issuer_test, leak, query,
 };
 
-/// Assert the one failure since the last `clear`, then clear.
+/// Assert the one failure since the last `clear`, then clear. Call this for
+/// the first occurrence of a repeatable reason; later ones are sampled.
 #[track_caller]
 fn failed(w: &World, reply: &Reply, code: &str, stage: &str, reason: &str) -> Value {
     assert_eq!(reply.sso_error(), code);
@@ -81,6 +82,7 @@ issuer_test!(only_allowed_algorithms_verify, |env| {
         json!(["ES512", "XX999"]),
         json!([]),
     ] {
+        let app = w.app().await;
         w.issuer.behavior().metadata = json!({"id_token_signing_alg_values_supported": advertised});
         w.logs.clear();
         let reply = Browser::default().get(&app, crate::fixture::LOGIN).await;
@@ -163,7 +165,8 @@ issuer_test!(a_small_rsa_key_never_verifies_a_token, |env| {
     sign(Signing::Es256, None);
     browser.sign_in(&app, &w.issuer).await;
 
-    // One warning per callback, with counts and nothing from the keys.
+    // Fresh warning window: key counts, but nothing from the keys.
+    let app = w.app().await;
     let mut empty = jwk(Signing::Rs256, Some("seed-kid-empty"));
     empty["n"] = json!("");
     let small = jwk(Signing::SmallRsa, Some("seed-kid-small"));
@@ -231,13 +234,13 @@ issuer_test!(every_id_token_check_refuses_a_bad_token, |env| {
 
 issuer_test!(a_malformed_token_response_is_not_a_bad_id_token, |env| {
     let w = World::new(&env).await;
-    let app = w.app().await;
     for body in [
         "{\"access_token\": \"seed-body-marker-55\", \"id_to".to_owned(),
         "seed-body-marker-55".to_owned(),
         json!({"id_token": "seed-body-marker-55"}).to_string(),
         String::new(),
     ] {
+        let app = w.app().await;
         w.issuer.behavior().token_body = Some(body.clone());
         w.logs.clear();
         let reply = Browser::default().attempt(&app, &w.issuer).await;
@@ -389,6 +392,7 @@ issuer_test!(client_authentication_follows_the_issuer, |env| {
         assert_eq!(request.contains_key("client_secret"), in_body, "{methods}");
     }
     for methods in [json!(["private_key_jwt"]), json!([])] {
+        let app = w.app().await;
         w.issuer.behavior().metadata = json!({"token_endpoint_auth_methods_supported": methods});
         w.logs.clear();
         let reply = Browser::default().get(&app, crate::fixture::LOGIN).await;
@@ -437,6 +441,8 @@ issuer_test!(
         assert!((270.0..=300.0).contains(&lifetime), "{lifetime}");
 
         // Each of these consumes nothing, and the browser keeps its cookie.
+        // Same config and database, separate windows for repeated diagnostics.
+        let fresh = w.app().await;
         let mut stranger = Browser::default();
         stranger.start(&app).await;
         for (case, mut from, at, uri, reason) in [
@@ -457,7 +463,7 @@ issuer_test!(
             (
                 "wrong state",
                 browser.clone(),
-                &app,
+                &fresh,
                 format!("{CALLBACK}?state=wrong&code={code}"),
                 "no_match",
             ),
@@ -488,7 +494,7 @@ issuer_test!(
             .header("authorization", "Bearer prefixd_anything")
             .body(axum::body::Body::empty())
             .unwrap();
-        let reply = browser.clone().send(&app, request).await;
+        let reply = browser.clone().send(&fresh, request).await;
         failed(&w, &reply, "login_expired", "claim_login", "no_cookie");
         assert!(w.issuer.behavior().token_requests.is_empty());
 
@@ -571,6 +577,7 @@ issuer_test!(a_provider_error_consumes_a_valid_state, |env| {
         ),
         ("", "invalid_response", "malformed_callback", json!(null)),
     ] {
+        let app = w.app().await;
         let mut browser = Browser::default();
         let callback = w.issuer.approve(&browser.start(&app).await);
         let (base, _) = callback.split_once("&code=").unwrap();

@@ -35,6 +35,7 @@ issuer_test!(http_endpoints_in_https_metadata_are_refused, |env| {
         ("jwks_uri", "discovery"),
         ("token_endpoint", "token_exchange"),
     ] {
+        let app = w.app().await;
         w.issuer.behavior().metadata = json!({field: insecure});
         w.logs.clear();
         let mut browser = Browser::default();
@@ -70,7 +71,6 @@ const ENDPOINTS: [(&str, &str); 3] = [
 
 issuer_test!(redirects_bad_statuses_and_large_bodies_are_refused, |env| {
     let w = World::new(&env).await;
-    let app = w.app().await;
     let text = "seed-provider-text-77";
     for (endpoint, stage) in ENDPOINTS {
         for (fault, reason, status) in [
@@ -93,6 +93,8 @@ issuer_test!(redirects_bad_statuses_and_large_bodies_are_refused, |env| {
             ),
         ] {
             let case = format!("{endpoint} {fault:?}");
+            // Each case needs a fresh warning window, not just an empty log.
+            let app = w.app().await;
             let mut browser = Browser::default();
             let authorize = browser.start(&app).await;
             w.issuer.behavior().faults.insert(endpoint, fault);
@@ -183,6 +185,7 @@ issuer_test!(a_wrong_content_type_has_its_own_reason, |env| {
         ("token", "token_exchange"),
     ] {
         for kind in ["text/html", "text/plain; charset=seed-provider-text"] {
+            let app = w.app().await;
             let mut browser = Browser::default();
             let callback = w.issuer.approve(&browser.start(&app).await);
             let fault = Fault::ContentType(kind);
