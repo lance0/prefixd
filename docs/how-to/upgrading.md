@@ -3,10 +3,9 @@
 Upgrading from 0.29.0? Follow [v0.29.0 → 0.29.1](#v0290--0291). It fixes a crash,
 so upgrade soon. There is no migration.
 
-Upgrading from 0.28.0? Follow [v0.28.0 → 0.29.0](#v0280--0290), then
-[v0.29.0 → 0.29.1](#v0290--0291). The first gives the checks to run first, then
-the upgrade in order. Without SSO, its first four steps are the whole upgrade to
-0.29.0.
+Upgrading from 0.28.0? Go [straight to 0.29.1](#v0280--0291). Skip 0.29.0.
+Migration 027 still requires one maintenance window with every controller on
+the database stopped. Without SSO, follow steps 1 to 4.
 
 Upgrading from 0.27.0? Follow [v0.27.0 → 0.28.0](#v0270--0280) first.
 It orders the configuration, database and detector changes for one maintenance
@@ -39,7 +38,7 @@ are kept. The migration briefly locks `notification_preferences` and
 upgrade is not safe. An older controller cannot read the new session tables, and
 its account deletion does not protect the last local Admin or remove the
 account's notification preferences. Follow the ordered
-[v0.28.0 → 0.29.0](#v0280--0290) procedure: it checks for breaking changes
+[v0.28.0 → 0.29.1](#v0280--0291) procedure: it checks for breaking changes
 first, then stops every controller, takes the final backup and starts the new
 release.
 
@@ -409,7 +408,7 @@ neither shows a loss across a restart. On those releases, look for
 field of `None` with leased rules active means the lease had lapsed and rustbgpd
 had withdrawn them. Comparing the speaker's rules before and after
 shows only what differs now, not a rule that was lost and sent again.
-[0.29.0 step 3](#3-check-after-the-upgrade) has both checks.
+[Step 3 of the direct upgrade](#3-check-after-the-upgrade) has both checks.
 
 From 0.29.1, prefixd classifies each one by what the speaker held when prefixd
 read it, so a rule lost across a controller restart shows as a warning and a
@@ -2071,10 +2070,8 @@ This patch replaces the controller and the dashboard:
   and GoBGP is unchanged. The bundled alert rules and dashboards are unchanged
   too. Keep the POP, `mode` and speaker target as they are.
 
-**From a release older than 0.29.0,** follow the sections for your release in
-order first, up to and including step 3 of [v0.28.0 → 0.29.0](#v0280--0290).
-Migration 027 in that section is one-way and needs every controller stopped. Then
-follow this section. Both fit in one maintenance window, with inputs paused.
+**Still on 0.28.0 or earlier?** Do not use this rolling procedure. Upgrade to
+0.28.0 first if needed, then follow [v0.28.0 → 0.29.1](#v0280--0291) instead.
 
 #### Before the 0.29.1 upgrade
 
@@ -2143,8 +2140,8 @@ docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
 
 Record the new images in `.env`, or a plain `docker compose up -d` from another
 shell goes back to the version that `.env` names. Run the `.env` block at the end
-of [0.29.0 step 3](#3-check-after-the-upgrade) in this shell. Every line it prints
-must end in `:0.29.1`.
+of [step 3 of the direct upgrade](#3-check-after-the-upgrade) in this shell.
+Every line it prints must end in `:0.29.1`.
 
 #### Install 0.29.1 on bare metal
 
@@ -2182,6 +2179,9 @@ sudo systemctl start prefixd
 ```
 
 #### Check the 0.29.1 upgrade
+
+These checks apply to both starting versions. If you came from 0.28.0,
+return to [step 3](#3-check-after-the-upgrade) after the counters.
 
 First wait until the controller answers. nginx can return `502` for about 10 seconds
 after the controller is replaced. On bare metal, use
@@ -2273,8 +2273,8 @@ On the active controller:
   during the restart. The log names each one with a `repairing local` warning.
 
 Finally, run the authenticated health check from
-[0.29.0 step 3](#3-check-after-the-upgrade) on the active controller. Local speaker
-acceptance does not prove router enforcement.
+[step 3 of the direct upgrade](#3-check-after-the-upgrade) on the active
+controller. Local speaker acceptance does not prove router enforcement.
 
 **A healthy standby** does not reconcile, so all of these counters stay `0`, and the
 authenticated health check reports `FAIL: status is standby`. That is expected. When
@@ -2293,6 +2293,26 @@ counter: 0.29.0 raises it for every leased rule at each restart, and does not ex
 
 ### v0.28.0 → 0.29.0
 
+Skip 0.29.0. It has the same schema as 0.29.1 but lacks the crash fix. Use
+the direct upgrade below. If you already installed 0.29.0, follow
+[v0.29.0 → 0.29.1](#v0290--0291). If you need to undo an earlier upgrade
+that saved `pre-0.29.0.checkout`, use the
+[original rollback procedure](https://github.com/lance0/prefixd/blob/v0.29.1/docs/how-to/upgrading.md#6-rollback-and-downgrade).
+
+### v0.28.0 → 0.29.1
+
+Install 0.29.1 once. It applies migration 027 to a 0.28.0 database at startup.
+**Do not use the rolling restart or the rollback to 0.29.0 above.** To return
+to 0.28.0, you need the final backup and [step 6](#6-rollback-and-downgrade).
+
+On 2026-12-14 we tested the published linux/amd64 controller and dashboard
+images with PostgreSQL 16.16, once with rustbgpd 0.83.0 and once with GoBGP
+4.10.0. Each database held an active manual rule, an active detector rule and
+one withdrawn mitigation. Both upgrades and both restores kept the IDs, rules,
+withdrawal record, local session and operator token. Authenticated health was
+`healthy`, and a GoBGP peer received both active rules. This checks peer
+receipt, not router enforcement or uninterrupted forwarding.
+
 **Without SSO, steps 1 to 4 are the whole upgrade.** Most deployments have
 local operators who sign in with a password, and no `http.auth.oidc` block in
 their configuration. Nothing about SSO applies to them: follow steps 1 to 4 and
@@ -2301,9 +2321,8 @@ either way; local accounts, signed-in dashboard sessions and API tokens carry
 over. A dashboard in use now stays signed in, and a local session ends 30 days
 after sign-in; see [dashboard session lifetime](#dashboard-session-lifetime).
 
-This is the procedure for the 0.29.0 release. It applies migration 027, which
-is one-way: **stop every controller that shares the database before starting
-any new one.** The release also limits the native HTTPS listener and the
+Migration 027 is one-way: **stop every controller that shares the database
+before starting any new one.** The release also limits the native HTTPS listener and the
 rustbgpd client to TLS 1.3, and bounds slow request bodies and idle
 connections. [Step 1](#1-check-before-you-upgrade) starts with a list that
 shows, against the deployment you run now, whether any of this will break you.
@@ -2316,8 +2335,8 @@ The Compose commands use the rustbgpd profile. For GoBGP, set
 ```bash
 export PREFIXD_PROFILE=rustbgpd
 export PREFIXD_SERVICE=prefixd-rustbgpd
-export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.0
-export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.0
+export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.1
+export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.1
 mkdir -p .prefixd && chmod 700 .prefixd
 ```
 
@@ -2327,10 +2346,10 @@ themselves alone. Do not set it in your shell: the checkout update in step 2
 would then write files that only you can read, and the controller, which runs
 as UID 999, could not read its configuration.
 
-On bare metal, apply the same order to the
-[bare-metal commands](#bare-metal-upgrade), building the `v0.29.0` tag
-(`git fetch --tags origin && git checkout --detach v0.29.0`) rather than
-`main`. The commands below also need `jq`
+On bare metal, follow the same order below, not the generic rolling or
+[bare-metal commands](#bare-metal-upgrade). Build `v0.29.1` before the stop,
+take the final backup **after** the stop and install both binaries before
+starting any controller. The commands below also need `jq`
 and a curl that reads headers from standard input with `-H @-` (curl 7.55 and
 later) on the host where you run them.
 
@@ -2350,7 +2369,8 @@ timeout only if you changed the drain or set your own stop timeout. The API
 client changes apply over plain HTTP too.
 
 ```text
-[ ] all          Configuration: the 0.29.0 image's --check passes on today's configuration
+[ ] all          Configuration: the 0.29.1 image's --check passes on today's configuration
+[ ] all          Logging and alerts: check RUST_LOG, rate-limit warnings and lease counters
 [ ] vpn_scopes   VPN scopes: the route target query prints nothing, here and again in step 2
 [ ] http.tls     Listener clients: each one does TLS 1.3 with ML-KEM or P-384
 [ ] https://     rustbgpd channel: TLS 1.3, and the speaker chains to ca_cert_path alone
@@ -2359,6 +2379,11 @@ client changes apply over plain HTTP too.
 [ ] source       Source builds: rustc 1.94.0 or later
 [ ] all          API clients: each change under API clients below, not only the 408 retry
 ```
+
+**Logging and alerts.** Follow [Before the 0.29.1 upgrade](#before-the-0291-upgrade)
+for the log filters, alert changes and restart budget. The new Compose file
+and systemd unit set `RUST_LOG`. If you keep your own, copy the new filter
+before starting 0.29.1. Include the final backup and migration in the downtime.
 
 **Configuration.** Pull the new images and check your configuration with the
 new binary. The check contacts neither PostgreSQL nor the speaker:
@@ -2389,7 +2414,7 @@ they expire. Before you shorten a VPN scope's list, run the query below. See
 
 **VPN scopes over 32 route targets.** Shortening a scope's `route_targets`
 makes `--check` pass, but it cannot see rules already recorded with the long
-list. 0.29.0 refuses to start while a live rule's recorded route targets differ
+list. 0.29.1 refuses to start while a live rule's recorded route targets differ
 from its configured scope, and it applies migration 027 before that check, so
 the refusal leaves a database that 0.28.0 cannot open. Recovery would then
 need the backup and a [rollback](#6-rollback-and-downgrade). With 0.28.0 still
@@ -2423,7 +2448,7 @@ diversion ID, the POP, the scope name or RD, and the recorded count. For any
 row, withdraw those rules on 0.28.0, or let them expire, and wait for each
 pending withdrawal to complete. Run the query again until it prints nothing,
 and only then shorten the list and continue. These are the same rules that
-0.29.0 reads at startup: active and escalated mitigations, pending withdrawals
+0.29.1 reads at startup: active and escalated mitigations, pending withdrawals
 and outstanding scrubber diversions. This run is the early warning: 0.28.0
 keeps admitting events with the list it loaded, so a new rule can still take
 the long list. The run in [step 2](#2-upgrade), after inputs are paused, is the
@@ -2463,9 +2488,9 @@ The first command must print `New, TLSv1.3` and the group:
 `Negotiated TLS1.3 group: X25519MLKEM768` with OpenSSL 3.5 and later, or a
 `Server Temp Key` or `Peer Temp Key` line with `secp384r1`. The second must
 fail with `alert protocol version` and `New, (NONE)`: that is the refusal a
-TLS 1.2 client gets from 0.29.0. The `curl` line tests the client itself and
+TLS 1.2 client gets from 0.29.1. The `curl` line tests the client itself and
 must print `200`. If it exits 35 with `alert protocol version` or
-`alert handshake failure`, that client cannot connect to 0.29.0; upgrade its
+`alert handshake failure`, that client cannot connect to 0.29.1; upgrade its
 TLS library, or route it through a proxy. Test any other client the same way,
 with certificate verification off or the probe certificate trusted, then stop
 `s_server` and delete the probe files.
@@ -2486,7 +2511,7 @@ openssl s_client -tls1_3 -groups P-384 -connect speaker.example:50051 </dev/null
 ```
 
 It must print `New, TLSv1.3`. If `ca_cert_path` is set, also check that the
-speaker's certificate chains to the CAs in that file alone, because 0.29.0 no
+speaker's certificate chains to the CAs in that file alone, because 0.29.1 no
 longer adds the system CA store. Use your `ca_cert_path`:
 
 ```bash
@@ -2530,14 +2555,14 @@ passwords escapes its backslashes and colons as libpq expects.
 See [sqlx 0.9 and Rust 1.94](#sqlx-09-and-rust-194).
 
 **Stop timeout, if you changed the drain or set your own stop timeout.**
-0.29.0 takes the `shutdown.drain_timeout_seconds` drain, 30 seconds by
+0.29.1 takes the `shutdown.drain_timeout_seconds` drain, 30 seconds by
 default, then gives open connections up to 30 seconds before it exits. The
 stop timeout must be longer than the drain plus 30 seconds, with a few seconds
 to spare: the release's Compose file allows 65 seconds, and systemd's default
 is 90. This applies if you raised the drain, or if any Compose file or the
 systemd unit sets its own `stop_grace_period` or `TimeoutStopSec`.
 
-On Compose, the stop timeout that will run comes from the 0.29.0 Compose file
+On Compose, the stop timeout that will run comes from the 0.29.1 Compose file
 merged with every file that `COMPOSE_FILE` names, so you check it in
 [step 2](#2-upgrade), right after updating the checkout and before stopping
 anything. Your current checkout still has 0.28.0's 35 seconds. On bare metal,
@@ -2570,19 +2595,22 @@ FastNetMon script.
    `.prefixd`, beside the backup that step 4 writes:
 
    ```bash
-   ref=$(git rev-parse HEAD) && (set -C; echo "$ref" > .prefixd/pre-0.29.0.checkout) &&
-     cat .prefixd/pre-0.29.0.checkout
+   ref=$(git rev-parse HEAD) && (set -C; echo "$ref" > .prefixd/pre-0.29.1.checkout) &&
+     cat .prefixd/pre-0.29.1.checkout
    ```
 
    It must print a commit ID. If the shell refuses to overwrite the file, an
    earlier run already saved the checkout: keep that file, because after the
-   update this command would record the 0.29.0 checkout instead.
+   update this command would record the 0.29.1 checkout instead.
 
-   Update the checkout to the `v0.29.0` tag, keeping your configuration and
+   Keep this guide open. The copy in the release predates the direct upgrade
+   test and still tells you to install 0.29.0 first.
+
+   Update the checkout to the `v0.29.1` tag, keeping your configuration and
    local overrides as in [Docker Compose upgrade](#docker-compose-upgrade):
 
    ```bash
-   git fetch --tags origin && git checkout --detach v0.29.0
+   git fetch --tags origin && git checkout --detach v0.29.1
    ```
 
    Git keeps local edits that the release does not touch. If it refuses
@@ -2616,10 +2644,23 @@ FastNetMon script.
    controller until it passes. On bare metal, run the step 1 check again after
    installing the new configuration.
 
+   **Bare metal:** from the `v0.29.1` checkout, run `cargo build --release --locked`.
+   Check `target/release/prefixd --check --config /etc/prefixd` as the service
+   user. If you use the stock unit, install the new one now:
+
+   ```bash
+   sudo install -m 0644 dist/systemd/prefixd.service /etc/systemd/system/prefixd.service &&
+     sudo systemctl daemon-reload
+   ```
+
+   For a customized unit, change only `RUST_LOG` to match the new unit,
+   check drop-ins and `/etc/default/prefixd`, then run `sudo systemctl daemon-reload`.
+   Do not restart yet. Continue with the input pause below.
+
    If you changed the drain or set your own stop timeout, check the
    [stop timeout](#1-check-before-you-upgrade) now, from the updated checkout.
    `docker compose config` merges the release's Compose file with every file
-   that `COMPOSE_FILE` names, so it reads the stop timeout that 0.29.0 will
+   that `COMPOSE_FILE` names, so it reads the stop timeout that 0.29.1 will
    run with. The block reads the drain from `configs/prefixd.yaml`, in block
    or flow style, and skips comments; set `f=configs/prefixd-gobgp.yaml` for
    GoBGP. The filter prints only the verdict: keep it, because the merged
@@ -2685,7 +2726,7 @@ FastNetMon script.
 3. **Outstanding scrubber diversions end at this stop.** A controller stops
    renewing a diversion's speaker lease as soon as its drain begins, and
    rustbgpd withdraws the redirect within the remaining lease window: normally
-   30 seconds, up to 2 minutes. 0.29.0 starts with every scrubber profile
+   30 seconds, up to 2 minutes. 0.29.1 starts with every scrubber profile
    unarmed and drains the saved diversions to `withdrawn`, without announcing
    them again. Plan the window for a time when no diversion is needed, or
    after [step 3](#3-check-after-the-upgrade), arm the profile and create
@@ -2694,7 +2735,8 @@ FastNetMon script.
 
    Stop **every controller that shares the database**, including standbys on
    other hosts. Keep PostgreSQL and the speaker running, and do not use
-   `docker compose down`:
+   `docker compose down`. On bare metal use `sudo systemctl stop prefixd`.
+   On Compose:
 
    ```bash
    docker compose stop "$PREFIXD_SERVICE"
@@ -2711,7 +2753,7 @@ FastNetMon script.
    mode 0600 by the subshell's own `umask 077`:
 
    ```bash
-   backup=".prefixd/prefixd-pre-0.29.0-$(date -u +%Y%m%dT%H%M%SZ).sql"
+   backup=".prefixd/prefixd-pre-0.29.1-$(date -u +%Y%m%dT%H%M%SZ).sql"
    boundary="${backup%.sql}.boundary"
    (
      umask 077
@@ -2733,9 +2775,23 @@ FastNetMon script.
 
    Only continue after it prints `Final backup:`. Keep that file and the
    `.boundary` file beside it until you no longer need to roll back.
+   On bare metal run the same boundary query and `pg_dump` against the
+   service's database with local `psql` and `pg_dump` instead of
+   `docker compose exec -T postgres`. If either fails, restart 0.28.0
+   with `sudo systemctl start prefixd` and stop the upgrade.
 5. Start the new controller and dashboard, and wait until the controller is
    ready. Migrations run before it is ready; one blocked by a table lock
-   retries for about 20 seconds before the start fails:
+   retries for about 20 seconds before the start fails.
+
+   On bare metal, install both binaries and start the service, then check
+   the journal and `prefixdctl migrations` as below:
+
+   ```bash
+   sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/ &&
+     sudo systemctl start prefixd
+   ```
+
+   On Compose:
 
    ```bash
    docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
@@ -2843,17 +2899,11 @@ startup refuses to run while one is unexpired.
 
 Then check that:
 
-- the first reconciliation succeeded. Wait one
-  `timers.reconciliation_interval_seconds`, then read the controller's metrics
-  through the Prometheus container:
-
-  ```bash
-  docker compose exec -T prometheus wget -qO- http://prefixd:8080/metrics |
-    grep '^prefixd_reconciliation_runs_total'
-  ```
-
-  The `status="success"` count must be above 0 and the `status="error"` count
-  must stay 0;
+- the version, `RUST_LOG`, schema and first reconciliation pass match
+  [Check the 0.29.1 upgrade](#check-the-0291-upgrade). Stop after the
+  counters and continue here. On the active controller expect at least
+  one successful pass, no errors and zero repairs. A retained leased rule
+  counts as a lease re-add, not a repair. GoBGP has no lease re-adds;
 - the controller's log shows no lost rule. Step 2 created a new container, so
   this reads every start since the upgrade:
 
@@ -2873,9 +2923,8 @@ Then check that:
     lapsed, and routers had no leased rule until prefixd sent them again.
     `injection lease probe failed` means that start could not tell. GoBGP and
     unleased deployments print no line.
-  - **Repairs:** this must be empty. It cannot show a leased rule on the first
-    pass after a start: 0.29.0 logs each of those as `lease re-add`, even if the
-    speaker had lost or changed it.
+  - **Repairs:** this must be empty. A warning means the speaker had lost or
+    changed a rule, even if the next check shows that prefixd put it back.
   - **Blackholes:** explain every line, `Unknown` included: the speaker did not
     confirm that it still held that route. One created after the start also
     prints `Created`. One that expired during the stop is not sent again and
@@ -2897,13 +2946,12 @@ Then check that:
   `FAIL:` when a detector rule expired meanwhile:** the shipped playbook TTLs
   are 60 to 300 seconds. An expired rule stays listed until the next
   reconciliation pass. Explain every other difference before you resume inputs.
-  `PASS:` covers only what differs now. A lapse shows under **Lease** above;
-  nothing in 0.29.0 reports a FlowSpec rule that another tool removed during the
-  stop while the lease was live;
+  `PASS:` covers only what differs now. Check **Lease** and **Repairs** above
+  for rules lost during the stop;
 - the same mitigation IDs are still active, and pending withdrawals keep their
   original rule, actor, reason and operation ID;
 - with `scrubber.enabled`, the diversions saved before the stop have drained.
-  The list holds only outstanding diversions. 0.29.0 first waits out
+  The list holds only outstanding diversions. 0.29.1 first waits out
   rustbgpd's 2-minute cap on a lease window that an earlier controller
   issued, then records each saved diversion as `withdrawn`, which removes it
   from the list, usually within 3 minutes of its start. Run this until it
@@ -2994,7 +3042,7 @@ cannot be read, it fails and leaves `.env` as it was. Running it again is safe:
 ```
 
 It must print the dashboard image once and the controller image twice, because
-the initializer uses it too. Every line must end in `:0.29.0`. These are the
+the initializer uses it too. Every line must end in `:0.29.1`. These are the
 images that `.env` now selects without your shell's variables.
 
 When every check passes, resume the inputs.
@@ -3007,13 +3055,12 @@ directory accounts, and `prefixd --check` and startup print no OIDC warnings.
 Local accounts, API tokens and audit actors carry over, and a dashboard that
 was signed in stays signed in until its existing 7-day expiry. Keep the final
 backup and the 0.28.0 images until you no longer need to
-[roll back](#6-rollback-and-downgrade). Then continue with
-[v0.29.0 → 0.29.1](#v0290--0291), which fixes a crash.
+[roll back](#6-rollback-and-downgrade).
 
 #### 5. Optional: enable directory sign-in (SSO)
 
 Skip this step unless you want directory sign-in. Enable it only after every
-controller on the database runs 0.29.0, and keep at least one local Admin.
+controller on the database runs 0.29.1, and keep at least one local Admin.
 
 - **Proxy configuration.** The SSO callback URL contains a one-time code and
   state. The release's `configs/nginx.conf` keeps them out of its logs; the
@@ -3081,8 +3128,8 @@ set them again. For GoBGP, set `PREFIXD_PROFILE=gobgp` and
 ```bash
 export PREFIXD_PROFILE=rustbgpd
 export PREFIXD_SERVICE=prefixd-rustbgpd
-export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.0
-export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.0
+export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.1
+export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.1
 ```
 
 From step 7 on, use `0.28.0` in both image names. If you change shells during
@@ -3091,12 +3138,12 @@ the rollback, also set `backup` and `boundary` again with the next block.
 Set `backup` to the path step 2 printed, and read the boundary that step 2
 saved beside it. Every creation and withdrawal time that 0.28.0 recorded is
 at or before the boundary, and it was read after every 0.28.0 controller
-stopped and before any 0.29.0 controller started, so it separates the two
+stopped and before any 0.29.1 controller started, so it separates the two
 releases' changes. Those times come from the controllers' clocks, so the
 boundary holds while the controller hosts keep synchronized clocks:
 
 ```bash
-backup=.prefixd/prefixd-pre-0.29.0-20261212T030000Z.sql  # replace with your path
+backup=.prefixd/prefixd-pre-0.29.1-20261214T030000Z.sql  # replace with your path
 boundary=$(cat "${backup%.sql}.boundary") && echo "$boundary"
 ```
 
@@ -3104,7 +3151,7 @@ It must print a time such as `2026-12-12 02:59:41.318204+00`, or `-infinity`
 if 0.28.0 had recorded nothing. If the file is missing, stop: without it, the
 rollback cannot tell the two releases' changes apart. Then:
 
-1. With 0.29.0 still running, pause inputs. Remove any `udp_amplification`
+1. With 0.29.1 still running, pause inputs. Remove any `udp_amplification`
    prefix playbook, which 0.28.0 refuses at load; see
    [detector prefix events and downgrade](#detector-prefix-events-and-downgrade).
    0.28.0 refuses a playbook by its vector and scope, whatever its name, and
@@ -3129,7 +3176,7 @@ rollback cannot tell the two releases' changes apart. Then:
    `http.auth.oidc`, is not a failure: 0.28.0 ignores that key, so directory
    sign-in stops after the rollback. On bare metal, run the 0.28.0 binary's
    `prefixd --check --config /etc/prefixd` as the service user.
-2. Withdraw every mitigation created after the backup, and let 0.29.0
+2. Withdraw every mitigation created after the backup, and let 0.29.1
    complete every pending withdrawal on the original speaker target. End every
    scrubber diversion created after the backup. That needs an Admin: the
    operator token in `.prefixd/cli.token` gets `403`. In the dashboard, sign in
@@ -3149,7 +3196,7 @@ rollback cannot tell the two releases' changes apart. Then:
    as `rollback-admin-2`: token names are never reused.
 
    Wait until each one shows `withdrawn` in `prefixdctl diversions get <id>`:
-   0.29.0 records that only after it reads back that the diversion's rules are
+   0.29.1 records that only after it reads back that the diversion's rules are
    gone from the speaker. It first waits out the diversion's lease window:
    about 30 seconds after the withdrawal for a diversion that the running
    controller created, and 2 minutes for one created before the controller's
@@ -3165,7 +3212,7 @@ rollback cannot tell the two releases' changes apart. Then:
 
    Stop every controller. The database no longer changes, so the checks and
    the export below are final. All three queries must return no rows. If any
-   returns a row, start 0.29.0 again with
+   returns a row, start 0.29.1 again with
    `docker compose start "$PREFIXD_SERVICE"` and go back to step 2:
 
    ```bash
@@ -3360,11 +3407,16 @@ rollback cannot tell the two releases' changes apart. Then:
    the command fails and changes nothing: check that `$backup` is the file
    step 2 printed and that the restore completed, then run it again. This SQL
    step is a stopgap until prefixd has a supported rollback command.
-7. Put back the saved 0.28.0 checkout, configuration and images. Step 2
+7. Before restarting 0.28.0, restore the old alert on
+   `prefixd_reconciliation_repairs_total`. That release counts every leased
+   rule sent again at startup as a repair, even when the speaker still holds
+   it. It has no `prefixd_lease_readds_total` counter.
+
+   Put back the saved 0.28.0 checkout, configuration and images. Step 2
    recorded the checkout's commit:
 
    ```bash
-   ref=$(cat .prefixd/pre-0.29.0.checkout) && git checkout --detach "$ref" &&
+   ref=$(cat .prefixd/pre-0.29.1.checkout) && git checkout --detach "$ref" &&
      git log -1 --oneline
    ```
 
@@ -3432,8 +3484,8 @@ rollback cannot tell the two releases' changes apart. Then:
    speaker.
 
    On Compose, once the block has started 0.28.0, record its images in `.env`,
-   as [step 3 of the upgrade](#3-check-after-the-upgrade) did for 0.29.0.
-   Otherwise a plain `docker compose up -d` from another shell starts 0.29.0 or
+   as [step 3 of the upgrade](#3-check-after-the-upgrade) did for 0.29.1.
+   Otherwise a plain `docker compose up -d` from another shell starts 0.29.1 or
    `:main`, and either one migrates the restored database again. The block above
    set both variables to 0.28.0; in a new shell, set them again first:
 
@@ -3483,7 +3535,7 @@ rollback cannot tell the two releases' changes apart. Then:
    ```
 
    Both speakers treat a delete of a rule that is already gone as done, so a
-   rule that 0.29.0 already withdrew completes on the first pass. If a delete
+   rule that 0.29.1 already withdrew completes on the first pass. If a delete
    fails, for example because the speaker does not answer, 0.28.0 logs
    `withdrawal remains pending` with the `mitigation_id` and the error, and
    `prefixd_reconciliation_runs_total{status="error"}` increases. The query
@@ -3497,7 +3549,7 @@ rollback cannot tell the two releases' changes apart. Then:
    `rollback-export.csv` and lists each exported mitigation's match, action and
    route as `must be absent`, beside every mitigation in the same POP on the
    same victim that the restored database still has active, as `keep`. The
-   export is the record of what 0.29.0 last held, so the listing reads the
+   export is the record of what 0.29.1 last held, so the listing reads the
    exported mitigations from it rather than from the restored rows. If the file
    is missing or unreadable, the query fails:
 
