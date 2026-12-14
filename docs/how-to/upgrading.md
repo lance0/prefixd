@@ -508,10 +508,10 @@ count of invalid passwords. See [failed sign-ins](oidc.md#failed-sign-ins).
 
 ## Unknown configuration keys
 
-The release that introduces this check ignores keys it does not recognize after
-naming them; **the following release refuses them at startup and on reload**.
-Run the check against your configuration before restarting and remove every key
-it reports:
+Earlier warnings said the next release would refuse ignored keys. No such
+change is scheduled. If you match log messages, use `unknown configuration
+key ignored` without the old suffix. Run the check before restarting and
+correct or remove ignored keys so your settings take effect:
 
 ```bash
 prefixd --check --config /etc/prefixd

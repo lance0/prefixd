@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Unknown configuration keys.** Startup and reload now log `unknown
+  configuration key ignored`. The warning and `prefixd --check` no longer
+  promise rejection in the next release. [Validation rules](docs/reference/configuration.md#unknown-keys)
+  are unchanged.
+
 - **Check sign-in log alerts.** Repeated directory sign-in failures before
   token validation now share a warning per reason each minute. Use
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
@@ -1265,7 +1270,7 @@ X25519MLKEM768.
   alert destination keys such as `alerting.destinations[0].chanel` and webhook
   adapter `auth` and `transforms` keys, and ignored
   in this release; the next release refuses them. Startup and reload log an
-  `unknown configuration key ignored; the next release refuses it` warning with
+  `unknown configuration key ignored` warning with
   `file` and `key` fields. Only key paths are reported, never values.
 - A startup refused while loading configuration reports every load error, one
   per line, instead of the first.
