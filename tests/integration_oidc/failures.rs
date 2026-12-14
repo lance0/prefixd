@@ -87,6 +87,16 @@ issuer_test!(
         w.execute("ALTER TABLE tower_sessions.hidden RENAME TO session")
             .await;
 
+        let correlated = |reply: &crate::fixture::Reply, message: &str| {
+            let id = reply.headers["x-request-id"].to_str().unwrap();
+            assert!(
+                w.logs
+                    .text()
+                    .lines()
+                    .any(|line| { line.contains(message) && line.contains(id) }),
+                "missing request ID {id} on {message}"
+            );
+        };
         // Allow session rotation, but fail the middleware's final write of the
         // signed-in session. The earlier pre-handler 500 must not mask either one.
         w.execute(
@@ -98,6 +108,7 @@ issuer_test!(
             w.logs.clear();
             let reply = Browser::default().attempt(&app, &w.issuer).await;
             assert!(!w.logs.text().contains("SSO sign-in succeeded"));
+            correlated(&reply, "SSO sign-in failed");
             assert_eq!(
                 check(&reply, "session", "session_store")["http_status"],
                 500
@@ -105,8 +116,11 @@ issuer_test!(
         }
         w.execute("ALTER TABLE tower_sessions.session DROP CONSTRAINT reject_sign_in")
             .await;
-        Browser::default().sign_in(&app, &w.issuer).await;
-        assert!(w.logs.text().contains("SSO sign-in succeeded"));
+        let mut recovered = Browser::default();
+        let reply = recovered.attempt(&app, &w.issuer).await;
+        assert_eq!(reply.location(), "/");
+        correlated(&reply, "SSO sign-in succeeded");
+        assert!(recovered.me(&app).await.is_some());
 
         // Startup refuses a missing secret. If one is missing anyway, so does this.
         let mut config = w.config();
