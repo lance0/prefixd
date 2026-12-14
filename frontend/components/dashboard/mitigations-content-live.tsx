@@ -68,6 +68,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const [withdrawError, setWithdrawError] = useState<string | null>(null)
   const withdrawTrigger = useRef<HTMLButtonElement | null>(null)
   const searchInput = useRef<HTMLInputElement | null>(null)
+  const mitigateNowButton = useRef<HTMLButtonElement | null>(null)
   const [mitigateNowOpen, setMitigateNowOpen] = useState(mitigateRequested)
   const [blackholeOpen, setBlackholeOpen] = useState(false)
   const [ruleOpen, setRuleOpen] = useState(false)
@@ -312,6 +313,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
           </div>
           {permissions.canWithdraw && (
             <Button
+              ref={mitigateNowButton}
               size="sm"
               className="h-9 shrink-0"
               onClick={() => setMitigateNowOpen(true)}
@@ -706,7 +708,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         )}
       </WithdrawConfirmDialog>
 
-      {permissions.canWithdraw && <FlowSpecRuleDialog open={mitigateNowOpen} onOpenChange={setMitigateNowOpen} canSourceOnly={permissions.isAdmin} fromPlaybook />}
+      {permissions.canWithdraw && <FlowSpecRuleDialog open={mitigateNowOpen} onOpenChange={setMitigateNowOpen} canSourceOnly={permissions.isAdmin} fromPlaybook fallbackFocus={mitigateNowButton} />}
       {permissions.canWithdraw && <FlowSpecRuleDialog open={ruleOpen} onOpenChange={setRuleOpen} canSourceOnly={permissions.isAdmin} />}
       {permissions.isAdmin && <BlackholeDialog open={blackholeOpen} onOpenChange={setBlackholeOpen} />}
     </div>

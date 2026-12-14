@@ -58,6 +58,9 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
 
       // n for Mitigate Now, for roles that can create a mitigation
       if (canMitigate && e.key === "n" && !e.metaKey && !e.ctrlKey) {
+        // A modal owns interaction while it is open; opening another would stack dialogs.
+        if (document.querySelector(':is([role="dialog"], [role="alertdialog"])[data-state="open"]')) return
+
         e.preventDefault()
         requestMitigateNow(pathname, router)
 

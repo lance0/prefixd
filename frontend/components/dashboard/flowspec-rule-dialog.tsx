@@ -1,6 +1,6 @@
 "use client"
 
-import { useRef, useState, type FormEvent } from "react"
+import { useRef, useState, type FormEvent, type RefObject } from "react"
 import { useRouter } from "next/navigation"
 import { RefreshCw, ShieldPlus } from "lucide-react"
 import { toast } from "sonner"
@@ -385,15 +385,19 @@ interface FlowSpecRuleDialogProps {
   canSourceOnly?: boolean
   /** Mitigate now: start from the playbook for a chosen attack vector. */
   fromPlaybook?: boolean
+  /** Opened without a trigger (shortcut, palette, deep link): focus here on close. */
+  fallbackFocus?: RefObject<HTMLElement | null>
 }
 
 /**
  * Manual FlowSpec rule (POST /v1/mitigations), including the ADR 028 source-port, fragment
  * and packet-length matches. Errors appear once a field is edited or submission is attempted.
  */
-export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, fromPlaybook = false }: FlowSpecRuleDialogProps) {
+export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, fromPlaybook = false, fallbackFocus }: FlowSpecRuleDialogProps) {
   const { formatTime } = useTimeFormat()
   const router = useRouter()
+  const returnFocus = useRef<HTMLElement | null>(null)
+  const navigating = useRef(false)
   const { data: settings } = useConfigSettings()
   const { data: playbooks, error: playbooksError } = useConfigPlaybooks(fromPlaybook && open)
   const [form, setForm] = useState<RuleForm>(EMPTY_FORM)
@@ -542,6 +546,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
       }
 
       reset()
+      navigating.current = true
       onOpenChange(false)
       router.push(`/mitigations/${mitigation.mitigation_id}`)
     } catch (e) {
@@ -570,7 +575,27 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
         if (!next) reset()
       }}
     >
-      <DialogContent className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-lg">
+      <DialogContent
+        className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-lg"
+        // Radix's modal dialog focuses the trigger on close, but these dialogs open
+        // without one. Capture what opened it before the focus scope moves inside.
+        onOpenAutoFocus={() => {
+          const active = document.activeElement
+          navigating.current = false
+
+          returnFocus.current = active instanceof HTMLElement && active.tabIndex >= 0 &&
+            !active.closest('[role="dialog"], [role="alertdialog"]') ? active : null
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault()
+
+          if (navigating.current || (event.currentTarget instanceof Element && event.currentTarget.isConnected)) return
+
+          const opener = returnFocus.current
+          const target = opener?.isConnected && !opener.matches(":disabled") ? opener : fallbackFocus?.current
+          target?.focus()
+        }}
+      >
         <form onSubmit={handleSubmit} noValidate className="grid gap-4">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-balance text-sm">

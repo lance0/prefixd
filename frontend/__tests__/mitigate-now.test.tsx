@@ -235,6 +235,127 @@ describe("mitigate now shortcut", () => {
   })
 })
 
+async function renderShortcutPage() {
+  signIn(controller, "credentials", operatorResponse("operator"))
+  const handles = renderApp(<MitigationsWithShortcuts />, { url: "/mitigations" })
+  await screen.findByRole("button", { name: "Mitigate now" })
+  await settle()
+
+  return handles
+}
+
+describe("mitigate now dialog stacking and focus", () => {
+  it("ignores n while a dialog has focus", async () => {
+    await renderShortcutPage()
+
+    fireEvent.click(screen.getByRole("button", { name: "Create FlowSpec rule" }))
+    const dialog = await screen.findByRole("dialog", { name: "Create FlowSpec rule" })
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" })
+
+    act(() => cancel.focus())
+    fireEvent.keyDown(cancel, { key: "n" })
+    await act(async () => {})
+
+    expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument()
+    expect(screen.getByRole("dialog", { name: "Create FlowSpec rule" })).toBeInTheDocument()
+  })
+
+  it("ignores n while an alertdialog has focus", async () => {
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [created], count: 1, next_cursor: null, has_more: false }))
+    await renderShortcutPage()
+
+    fireEvent.click((await screen.findAllByRole("button", { name: "Withdraw mitigation" }))[0])
+    const alert = await screen.findByRole("alertdialog", { name: "Withdraw mitigation" })
+    const cancel = within(alert).getByRole("button", { name: "Cancel" })
+
+    act(() => cancel.focus())
+    fireEvent.keyDown(cancel, { key: "n" })
+    await act(async () => {})
+
+    expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument()
+    expect(screen.getByRole("alertdialog", { name: "Withdraw mitigation" })).toBeInTheDocument()
+  })
+
+  it("falls back to the mitigate link on /mitigations before the page subscribes", () => {
+    const app = appWrapper({ withoutAuth: true, url: "/mitigations" })
+    renderHook(() => useKeyboardShortcuts({ canMitigate: true }), { wrapper: app.wrapper })
+    window.history.replaceState({}, "", "/mitigations?status=active&ip=203.0.113.10#top")
+
+    try {
+      fireEvent.keyDown(window, { key: "n" })
+      expect(app.handles.router.replace).toHaveBeenCalledWith(
+        "/mitigations?status=active&ip=203.0.113.10&mitigate=true#top",
+        { scroll: false },
+      )
+      expect(app.handles.router.push).not.toHaveBeenCalled()
+    } finally {
+      window.history.replaceState({}, "", "/")
+    }
+  })
+
+  it("falls back to the mitigate link from the palette before the page subscribes", () => {
+    window.history.replaceState({}, "", "/mitigations?ip=203.0.113.10")
+
+    try {
+      const { router } = renderApp(<CommandPalette open onOpenChange={vi.fn()} canMitigate />, { withoutAuth: true, url: "/mitigations" })
+      fireEvent.click(screen.getByRole("option", { name: /Mitigate now/ }))
+
+      expect(router.replace).toHaveBeenCalledWith("/mitigations?ip=203.0.113.10&mitigate=true", { scroll: false })
+      expect(router.push).not.toHaveBeenCalled()
+    } finally {
+      window.history.replaceState({}, "", "/")
+    }
+  })
+
+  it("returns focus to the invoking control after n closes", async () => {
+    await renderShortcutPage()
+    const filter = screen.getByRole("button", { name: "Refresh mitigations" })
+
+    act(() => filter.focus())
+    expect(filter).toHaveFocus()
+
+    fireEvent.keyDown(filter, { key: "n" })
+    const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
+    fireEvent.keyDown(dialog, { key: "Escape" })
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument())
+    await waitFor(() => expect(filter).toHaveFocus())
+  })
+
+  it("focuses the page Mitigate now button after the palette opens the dialog", async () => {
+    await renderShortcutPage()
+    const button = screen.getByRole("button", { name: "Mitigate now" })
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true })
+    fireEvent.click(await screen.findByRole("option", { name: /Mitigate now/ }))
+    const dialog = await screen.findByRole("dialog", { name: "Mitigate now" })
+    fireEvent.keyDown(dialog, { key: "Escape" })
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument())
+    await waitFor(() => expect(button).toHaveFocus())
+  })
+
+  it("does not return focus to the page after creating a rule navigates away", async () => {
+    const { router } = await openAs("operator")
+    const trigger = screen.getByRole("button", { name: "Mitigate now" })
+    act(() => trigger.focus())
+    fireEvent.click(trigger)
+    const dialog = within(await screen.findByRole("dialog", { name: "Mitigate now" }))
+
+    fireEvent.change(dialog.getByLabelText(/^Destination IP or CIDR/), { target: { value: "203.0.113.10" } })
+    fireEvent.change(dialog.getByLabelText(/^Reason/), { target: { value: "incident 42" } })
+    fireEvent.click(dialog.getByRole("button", { name: "Create rule" }))
+
+    await waitFor(() => expect(router.push).toHaveBeenCalledWith(`/mitigations/${created.mitigation_id}`))
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument())
+    // Let the focus scope's close timer run before asserting it was skipped.
+    const closed = Promise.withResolvers<void>()
+    setTimeout(closed.resolve, 0)
+    await act(() => closed.promise)
+    expect(trigger).not.toHaveFocus()
+  })
+})
+
 describe("playbook prefill", () => {
   const blank = { victimIp: "", dstPorts: "" }
 
