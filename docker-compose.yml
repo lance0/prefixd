@@ -2,7 +2,7 @@
 # To manage it on the host, also enable docker-compose.inventory.yml as documented in
 # docs/tutorials/quickstart.md#host-managed-inventory.
 x-controller: &controller
-  image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:main}
+  image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.29.1}
   build: .
   container_name: prefixd
   user: "999:999"
@@ -15,11 +15,23 @@ x-controller: &controller
   # Above shutdown.drain_timeout_seconds (30) plus the listener's 30 seconds for
   # open connections, so stop and restart let both finish.
   stop_grace_period: 65s
+  # Readiness, not liveness: standby and draining answer 503. The runtime image
+  # has bash but no curl, so probe /v1/ready over a loopback socket.
+  healthcheck:
+    test:
+      [
+        "CMD-SHELL",
+        "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080; printf \"GET /v1/ready HTTP/1.0\\r\\n\\r\\n\" >&3; read -r _ code _ <&3; [ \"$$code\" = 200 ]'",
+      ]
+    interval: 10s
+    timeout: 3s
+    retries: 3
+    start_period: 60s
   restart: unless-stopped
 
 services:
   nginx:
-    image: nginx:alpine
+    image: nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     container_name: prefixd-nginx
     ports:
       - "80:80"
@@ -30,7 +42,7 @@ services:
     restart: unless-stopped
 
   init:
-    image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:main}
+    image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.29.1}
     build: .
     profiles: [rustbgpd, gobgp]
     user: "0:0"
@@ -111,7 +123,7 @@ services:
         condition: service_healthy
 
   dashboard:
-    image: ${PREFIXD_DASHBOARD_IMAGE:-ghcr.io/lance0/prefixd-dashboard:main}
+    image: ${PREFIXD_DASHBOARD_IMAGE:-ghcr.io/lance0/prefixd-dashboard:0.29.1}
     build: ./frontend
     container_name: prefixd-dashboard
     expose: ["3000"]
@@ -120,7 +132,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: prefixd-postgres
     environment:
       POSTGRES_USER: prefixd
@@ -183,7 +195,7 @@ services:
     restart: unless-stopped
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.15.0@sha256:efd719c99d83b060d9daefdcf00360461adf279f45ef5391f8d111892118753e
     container_name: prefixd-prometheus
     ports:
       - "127.0.0.1:9091:9090"
@@ -194,7 +206,7 @@ services:
     restart: unless-stopped
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     container_name: prefixd-grafana
     ports:
       - "127.0.0.1:3001:3000"

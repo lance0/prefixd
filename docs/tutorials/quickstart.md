@@ -2,9 +2,11 @@
 
 This walkthrough starts a local controller and dashboard with rustbgpd as the
 speaker. Docker Engine and Docker Compose with profiles are required. The default
-uses prebuilt controller/dashboard images from the published `main` build, for
-linux/amd64 and linux/arm64; no Rust or JavaScript toolchain is needed. Run
-commands from the repository root.
+uses the controller and dashboard release pinned in `docker-compose.yml`; no Rust
+or JavaScript toolchain is needed. See
+[image publication](../how-to/deployment.md#image-publication-and-selection)
+for the architectures each release publishes. Run commands from the repository
+root.
 
 ## Start and log in
 
@@ -192,10 +194,13 @@ The image overrides apply equally to the initializer and either controller
 profile. Use the same values for later Compose commands. To return to published
 images, unset both variables and repeat the prebuilt startup command.
 
-Compose defaults to `ghcr.io/lance0/prefixd:main` and
-`ghcr.io/lance0/prefixd-dashboard:main`, published by CI after successful main
-builds. These tags move. For a controlled deployment, override both with the
-specific published commit tags or release references you have qualified; see
+Compose defaults both application images to the release tag in
+`docker-compose.yml`, which `scripts/release-prepare.sh` bumps with the version.
+`PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` override them; use matching
+references. The `main` and `latest` tags follow the main development branch and
+move; they are development channels, not stable aliases. For a controlled
+deployment, override both with the published commit tags or release references
+you have qualified; see
 [image publication](../how-to/deployment.md#image-publication-and-selection).
 
 ## Configure the edge
