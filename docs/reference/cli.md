@@ -185,6 +185,53 @@ or takes more than 3 seconds, body included, status prints `Mode: unavailable`, 
 stderr, and still reports the health it read; the exit code follows the
 health request alone.
 
+### Check for Updates
+
+```bash
+prefixdctl update check
+prefixdctl -f json update check
+```
+
+Reads the version from the selected controller's public `GET /v1/health`.
+No API token or session is needed. The CLI then checks the latest stable
+release on `api.github.com`. If it is newer, the CLI reads the current
+[upgrade guide](../how-to/upgrading.md#check-for-a-release) from
+`raw.githubusercontent.com` to find the first documented step. It does not
+install or verify release artifacts.
+
+These requests ignore proxy environment variables, refuse redirects and
+allow 10 seconds and 1 MiB per response. For offline networks, compare the
+version with a local copy of the guide instead.
+
+`-f json` prints one object. For example:
+
+```json
+{
+  "status": "update_available",
+  "current_version": "0.28.0",
+  "latest_version": "0.29.1",
+  "release_notes_url": "https://github.com/lance0/prefixd/releases/tag/v0.29.1",
+  "upgrade": {
+    "guide_url": "https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#v0280--0291",
+    "manual_review": false,
+    "step": {
+      "from": "0.28.0",
+      "to": "0.29.1",
+      "more_steps": false
+    }
+  }
+}
+```
+
+`upgrade` is present only for `update_available`. When manual review is needed,
+`manual_review` is `true`, `reason` explains why, `step` is absent, and
+`guide_url` is the general guide. For `same_version` and `ahead`, the report
+still names both versions and the release notes link.
+
+`same_version` compares version numbers only. A development build may report
+the same number as a release. `ahead` means the controller reports a higher
+version than the release. Do not downgrade based on this check.
+
 ### Peers
 
 ```bash
@@ -611,6 +658,12 @@ prefixdctl -f json mitigations list
 | 0 | Success |
 | 1 | Any command failure, including connection, authentication, not-found, validation and safety refusals; stderr carries the error |
 | 2 | Invalid command-line usage, such as an unknown command, a missing argument, or a token and a session cookie together |
+
+`update check` exits 0 for a completed comparison, including `update_available`,
+`same_version` and `ahead`. It exits 1 only when it cannot read a valid
+controller version or the published release, so a timer or script can
+distinguish "checked and found a newer release" from "could not check". See
+[Check for Updates](#check-for-updates).
 
 Scripts that need the failure kind should read the stderr message, which
 includes the HTTP status for API errors and the controller's error message.
