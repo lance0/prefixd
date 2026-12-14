@@ -1893,9 +1893,9 @@ deadlines until cleanup resumes. This is not a zero-downtime promise.
 (
 # 1. Back up the database
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 
 # 2. Build new version
 git pull origin main
@@ -2105,20 +2105,27 @@ export PREFIXD_SERVICE=prefixd-rustbgpd
 export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.1
 export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.1
 
+(
+set -e
 # 1. Back up the database
-mkdir -p .prefixd && chmod 700 .prefixd
-( umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd \
-    > ".prefixd/prefixd-pre-0.29.1-$(date -u +%Y%m%dT%H%M%SZ).sql" )
+mkdir -p .prefixd
+chmod 700 .prefixd
+backup=".prefixd/prefixd-pre-0.29.1-$(date -u +%Y%m%dT%H%M%SZ).sql"
+( umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd > "$backup" ) && test -s "$backup" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
 
 # 2. Update the checkout, which brings the new RUST_LOG in docker-compose.yml
-git fetch --tags origin && git checkout --detach v0.29.1
+git fetch --tags origin
+git checkout --detach v0.29.1
 
 # 3. Pull the images and check your configuration while 0.29.0 still runs
 docker compose --profile "$PREFIXD_PROFILE" pull "$PREFIXD_SERVICE" dashboard init
 docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check
+)
 ```
 
-The check must print `configuration OK:`. If you keep your own Compose file, copy
+The block stops at the first step that fails, and 0.29.0 keeps running. Go on only
+if its last step printed `configuration OK:`. If you keep your own Compose file, copy
 the `RUST_LOG` line from the new one. Then replace the controller and dashboard:
 
 ```bash
@@ -2188,7 +2195,7 @@ It must print `{"status":"ready"}` on the active controller, or
 `{"status":"standby"}` on a standby, which answers `503` by design. On `FAIL:`, read
 the controller's log before you go on.
 
-Then, on every controller, check the version, log filter and schema:
+Then, on every controller, check the version, log filter and schema. With Compose:
 
 ```bash
 curl -fsS http://localhost/v1/health
@@ -2196,16 +2203,40 @@ docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" printenv 
 docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" prefixdctl migrations
 ```
 
-They must show `"version":"0.29.1"`, a filter that contains
-`h2::proto::ping_pong=error`, and version 27 as the last migration. An unset or
-blank `RUST_LOG`, which prints nothing or an empty line, is also right if `log_level`
-is a plain `info` or `warn`: 0.29.1 then applies the same protection itself. On bare
-metal, read the filter from the running process:
+On bare metal, read the version from the controller's own listener, here the default
+one, and the filter from the running process:
 
 ```bash
+curl -fsS http://127.0.0.1:8080/v1/health
 sudo cat "/proc/$(systemctl show -p MainPID --value prefixd)/environ" |
   tr '\0' '\n' | grep '^RUST_LOG='
 ```
+
+There, `prefixdctl migrations` connects to the database itself. Use the same address
+as for the backup, again without the password. The block asks for it, which keeps it
+out of the process list and the shell history:
+
+```bash
+(
+printf 'Database password: ' >&2
+read -rs PGPASSWORD
+export PGPASSWORD
+DATABASE_URL='postgres://prefixd@localhost:5432/prefixd' prefixdctl migrations
+)
+```
+
+Both kinds of install must show `"version":"0.29.1"`, version 27 as the last migration, and a
+`RUST_LOG` with **all five** of these targets:
+
+- `h2::proto::ping_pong=error`
+- `h2::proto::streams=error`
+- `rustls::check=error`
+- `rustls::common_state=error`
+- `rustls::msgs::handshake=error`
+
+An unset or blank `RUST_LOG`, which prints nothing or an empty value, is also right
+if `log_level` is a plain `info` or `warn`: 0.29.1 then applies the same protection
+itself.
 
 Then read the reconciliation counters, which start at `0` with the process:
 
@@ -4168,9 +4199,9 @@ Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.27.0
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -4262,9 +4293,9 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.26.0
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -4384,9 +4415,9 @@ controller. Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.25.0
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -4569,9 +4600,9 @@ reconciliation pass of the running 0.23.1 controller, as above. Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.24.0
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -4676,9 +4707,9 @@ recreated.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.23.1
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -4800,9 +4831,9 @@ reconciliation pass of the running 0.22.1 controller, as above. Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.23.0
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -4886,9 +4917,9 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.22.1
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -4977,9 +5008,9 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.22.0
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -5090,9 +5121,9 @@ reconciliation pass of the running 0.20.0 controller, as above. Then:
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.21.0
 cargo build --release --locked
 sudo systemctl stop prefixd
@@ -5279,9 +5310,9 @@ GoBGP process starts with an empty RIB.
 ```bash
 (
 # Your DATABASE_URL without the password; pg_dump asks for it
-( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
   test -s "backup-$(date +%F).sql" ||
-  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 sudo cp -a /etc/prefixd /etc/prefixd.v0.19.1
 git fetch --tags && git checkout v0.20.0
 cargo build --release --locked
