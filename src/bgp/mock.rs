@@ -875,6 +875,8 @@ mod tests {
                         action_params: params,
                         ttl_seconds: 60,
                         reason: "synthetic historical mark fixture".into(),
+
+                        unban_hold_seconds: 0,
                     },
                     destination.into(),
                     AttackVector::Unknown,

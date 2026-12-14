@@ -7,8 +7,8 @@ use crate::db::RepositoryTrait;
 use crate::error::{PrefixdError, Result};
 
 use super::{
-    ActionParams, ActionType, FlowSpecAction, FlowSpecNlri, FlowSpecRule, MatchCriteria,
-    Mitigation, MitigationStatus,
+    ActionParams, ActionType, DeferredUnban, FlowSpecAction, FlowSpecNlri, FlowSpecRule,
+    MatchCriteria, Mitigation, MitigationStatus,
 };
 
 /// The speaker route a mitigation describes. FlowSpec-only paths match on the kind and
@@ -175,11 +175,7 @@ impl WithdrawalRequest {
     /// The completion audit for `finished`, the row this operation just ended.
     pub fn audit_entry(&self, finished: &Mitigation) -> crate::observability::AuditEntry {
         use crate::observability::{ActorType, AuditEntry};
-        let actor_type = match self.actor_type.as_str() {
-            "operator" => ActorType::Operator,
-            "detector" => ActorType::Detector,
-            _ => ActorType::System,
-        };
+        let actor_type = ActorType::from_recorded(&self.actor_type);
         let mut details = serde_json::json!({
             "reason": self.reason,
             "operation_id": self.operation_id,
@@ -189,6 +185,15 @@ impl WithdrawalRequest {
         });
         if let Some(source) = &self.detector_source {
             details["source"] = serde_json::json!(source);
+        }
+        // A deferred unban ends in exactly one completion entry: its own,
+        // carrying when it was deferred, or another operation's, naming it.
+        if let Some(deferred) = &finished.deferred_by {
+            if deferred.operation_id == self.operation_id {
+                details["deferred_at"] = serde_json::json!(deferred.deferred_at);
+            } else {
+                details["superseded_deferral"] = serde_json::json!(deferred.operation_id);
+            }
         }
         AuditEntry::new(
             actor_type,
@@ -305,6 +310,36 @@ pub async fn request_withdrawal(
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
 ) -> Result<WithdrawalRequest> {
+    request_withdrawal_at(
+        repo,
+        mitigation,
+        expired,
+        actor_type,
+        actor,
+        reason,
+        speaker_delete_required,
+        binding,
+        Utc::now(),
+    )
+    .await
+}
+
+/// [`request_withdrawal`] against the injected lifecycle clock.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Persist immutable withdrawal metadata with the injected clock"
+)]
+pub async fn request_withdrawal_at(
+    repo: &dyn RepositoryTrait,
+    mitigation: &Mitigation,
+    expired: bool,
+    actor_type: &str,
+    actor: &str,
+    reason: String,
+    speaker_delete_required: bool,
+    binding: Option<&super::VerifiedSpeakerBinding>,
+    now: DateTime<Utc>,
+) -> Result<WithdrawalRequest> {
     let request = WithdrawalRequest::new(
         mitigation,
         expired,
@@ -314,13 +349,138 @@ pub async fn request_withdrawal(
         // A simulation was never sent to the speaker, so its deletion stays local in any mode.
         speaker_delete_required && !mitigation.is_dry_run_origin(),
     )?;
-    persist_withdrawal(repo, request, binding).await
+    persist_withdrawal_at(repo, request, binding, now).await
+}
+
+/// Persist the immutable withdrawal intent a deferred unban decided at defer
+/// time (ADR 036 §2). It reuses the deferral's operation ID and attribution,
+/// so the completion audit, metric and alert match an immediate unban.
+pub async fn request_deferred_withdrawal(
+    repo: &dyn RepositoryTrait,
+    mitigation: &Mitigation,
+    speaker_delete_required: bool,
+    binding: Option<&super::VerifiedSpeakerBinding>,
+    now: DateTime<Utc>,
+) -> Result<WithdrawalRequest> {
+    let deferred = mitigation
+        .deferred_by
+        .as_ref()
+        .ok_or_else(|| PrefixdError::Internal("mitigation has no deferred unban".into()))?;
+    let mut request = WithdrawalRequest::new(
+        mitigation,
+        false,
+        &deferred.actor_type,
+        &deferred.actor,
+        deferred.reason.clone(),
+        speaker_delete_required && !mitigation.is_dry_run_origin(),
+    )?;
+    request.operation_id = deferred.operation_id;
+    request.detector_source = Some(deferred.source.clone());
+    // Shared-rule ownership protection must read the lifecycle clock that
+    // selected this row for deletion, not wall time.
+    persist_withdrawal_at(repo, request, binding, now).await
 }
 
 /// A detector's proposed immutable intent and its complete captured revision.
 pub struct PreparedDetectorWithdrawal {
     pub request: WithdrawalRequest,
     pub expected: Mitigation,
+}
+
+/// A detector unban to record inside the ban's hold (ADR 036 §1). Nothing is
+/// sent to the speaker; expiry completes it at the lowered deadline.
+pub struct PreparedDetectorDeferral {
+    pub mitigation_id: Uuid,
+    pub expected: Mitigation,
+    pub deferred: DeferredUnban,
+    pub hold_until: DateTime<Utc>,
+    /// The row already carries a deferral; this event records only its own
+    /// replay decision and keeps the first operation ID.
+    pub already_deferred: bool,
+}
+
+/// Persisted results of one unban's atomic commit.
+#[derive(Debug)]
+pub struct UnbanCommit {
+    /// Newly deferred rows as written, excluding repeats and pending withdrawals.
+    pub updated: Vec<Mitigation>,
+    pub requests: Vec<WithdrawalRequest>,
+    pub deferred_ids: Vec<Uuid>,
+}
+
+/// Validate a deferral target exactly as an immediate withdrawal is validated,
+/// then build the stored deferral identity. The operation ID is assigned here,
+/// at the moment the withdrawal was decided.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Prepare a deferral with its verified target and injected clock"
+)]
+pub async fn prepare_detector_deferral(
+    repo: &dyn RepositoryTrait,
+    mitigation: &Mitigation,
+    source: &str,
+    actor_type: &str,
+    actor: &str,
+    reason: String,
+    unban_event_id: Uuid,
+    hold_until: DateTime<Utc>,
+    binding: Option<&super::VerifiedSpeakerBinding>,
+    now: DateTime<Utc>,
+) -> Result<PreparedDetectorDeferral> {
+    let mut request =
+        WithdrawalRequest::new(mitigation, false, actor_type, actor, reason.clone(), false)?;
+    request.detector_source = Some(source.into());
+    request.target_id = binding.map(super::VerifiedSpeakerBinding::target_id);
+    if let Some(binding) = binding {
+        binding.validate_request(&request.pop, request.target_id)?;
+    }
+    check_withdrawal_owner_at(repo, &request, now).await?;
+    Ok(PreparedDetectorDeferral {
+        mitigation_id: mitigation.mitigation_id,
+        expected: mitigation.clone(),
+        deferred: DeferredUnban {
+            operation_id: request.operation_id,
+            event_id: unban_event_id,
+            source: source.into(),
+            actor_type: actor_type.into(),
+            actor: actor.into(),
+            reason,
+            deferred_at: now,
+        },
+        hold_until,
+        already_deferred: false,
+    })
+}
+
+/// Build the withdrawal intent of a deferral whose deadline has passed before
+/// reconciliation expired the row, reusing its stored identity (ADR 036 §4).
+pub fn prepare_stored_deferral_withdrawal(
+    mitigation: &Mitigation,
+    speaker_delete_required: bool,
+    binding: Option<&super::VerifiedSpeakerBinding>,
+) -> Result<PreparedDetectorWithdrawal> {
+    let deferred = mitigation
+        .deferred_by
+        .as_ref()
+        .ok_or_else(|| PrefixdError::Internal("mitigation has no deferred unban".into()))?;
+    let mut request = WithdrawalRequest::new(
+        mitigation,
+        false,
+        &deferred.actor_type,
+        &deferred.actor,
+        deferred.reason.clone(),
+        speaker_delete_required && !mitigation.is_dry_run_origin(),
+    )?;
+    request.operation_id = deferred.operation_id;
+    request.detector_source = Some(deferred.source.clone());
+    if let Some(binding) = binding {
+        request.target_id = Some(binding.target_id());
+        binding.validate_request(&request.pop, request.target_id)?;
+    }
+    Ok(PreparedDetectorWithdrawal {
+        request,
+        expected: mitigation.clone(),
+    })
 }
 
 /// Prepare a detector withdrawal without writing it. The repository commits
@@ -339,6 +499,36 @@ pub async fn prepare_detector_withdrawal(
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
 ) -> Result<PreparedDetectorWithdrawal> {
+    prepare_detector_withdrawal_at(
+        repo,
+        mitigation,
+        source,
+        actor_type,
+        actor,
+        reason,
+        speaker_delete_required,
+        binding,
+        Utc::now(),
+    )
+    .await
+}
+
+/// [`prepare_detector_withdrawal`] against the injected lifecycle clock.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Prepare immutable detector intent with its verified target and clock"
+)]
+pub async fn prepare_detector_withdrawal_at(
+    repo: &dyn RepositoryTrait,
+    mitigation: &Mitigation,
+    source: &str,
+    actor_type: &str,
+    actor: &str,
+    reason: String,
+    speaker_delete_required: bool,
+    binding: Option<&super::VerifiedSpeakerBinding>,
+    now: DateTime<Utc>,
+) -> Result<PreparedDetectorWithdrawal> {
     let mut request = WithdrawalRequest::new(
         mitigation,
         false,
@@ -352,23 +542,24 @@ pub async fn prepare_detector_withdrawal(
     if let Some(binding) = binding {
         binding.validate_request(&request.pop, request.target_id)?;
     }
-    check_withdrawal_owner(repo, &request).await?;
+    check_withdrawal_owner_at(repo, &request, now).await?;
     Ok(PreparedDetectorWithdrawal {
         request,
         expected: mitigation.clone(),
     })
 }
 
-async fn persist_withdrawal(
+async fn persist_withdrawal_at(
     repo: &dyn RepositoryTrait,
     mut request: WithdrawalRequest,
     binding: Option<&super::VerifiedSpeakerBinding>,
+    now: DateTime<Utc>,
 ) -> Result<WithdrawalRequest> {
     request.target_id = binding.map(super::VerifiedSpeakerBinding::target_id);
     if let Some(binding) = binding {
         binding.validate_request(&request.pop, request.target_id)?;
     }
-    check_withdrawal_owner(repo, &request).await?;
+    check_withdrawal_owner_at(repo, &request, now).await?;
     repo.begin_withdrawal(&request).await
 }
 
@@ -418,16 +609,26 @@ pub async fn find_mitigation_owner(
     Ok(owners.into_iter().next())
 }
 
+#[cfg(test)]
 async fn check_withdrawal_owner(
     repo: &dyn RepositoryTrait,
     request: &WithdrawalRequest,
+) -> Result<()> {
+    check_withdrawal_owner_at(repo, request, Utc::now()).await
+}
+
+/// Check ownership against the injected lifecycle clock.
+async fn check_withdrawal_owner_at(
+    repo: &dyn RepositoryTrait,
+    request: &WithdrawalRequest,
+    now: DateTime<Utc>,
 ) -> Result<()> {
     let current = repo
         .get_mitigation(request.mitigation_id)
         .await?
         .ok_or(PrefixdError::MitigationNotFound(request.mitigation_id))?;
     let owners = repo.active_mitigations_for_pop(&request.pop).await?;
-    validate_withdrawal_owner(request, &current, &owners)
+    validate_withdrawal_owner(request, &current, &owners, now)
 }
 
 /// The transaction repeats this check after locking the mitigation row.
@@ -435,6 +636,7 @@ pub(crate) fn validate_withdrawal_owner(
     request: &WithdrawalRequest,
     current: &Mitigation,
     owners: &[Mitigation],
+    now: DateTime<Utc>,
 ) -> Result<()> {
     if !current.is_active()
         || current.pop != request.pop
@@ -448,7 +650,6 @@ pub(crate) fn validate_withdrawal_owner(
     }
     let route = MitigationRoute::of(current);
     let key = route.ownership_key();
-    let now = Utc::now();
     if owners.iter().any(|owner| {
         owner.mitigation_id != request.mitigation_id
             && owner.is_active()
@@ -472,7 +673,16 @@ pub async fn execute_withdrawal(
     binding: Option<&super::VerifiedSpeakerBinding>,
     policy: RetryPolicy,
 ) -> Result<Mitigation> {
-    finish_withdrawal_request(repo, Some(announcer), dry_run, request, binding, policy).await
+    finish_withdrawal_request(
+        repo,
+        Some(announcer),
+        dry_run,
+        request,
+        binding,
+        policy,
+        &crate::clock::SystemClock,
+    )
+    .await
 }
 
 /// Complete a request that needs no speaker deletion, without a speaker connection.
@@ -482,16 +692,26 @@ pub async fn complete_local_withdrawal(
     binding: Option<&super::VerifiedSpeakerBinding>,
 ) -> Result<Mitigation> {
     // No speaker call happens, so the attempt budget cannot apply.
-    finish_withdrawal_request(repo, None, false, request, binding, RetryPolicy::Durable).await
+    finish_withdrawal_request(
+        repo,
+        None,
+        false,
+        request,
+        binding,
+        RetryPolicy::Durable,
+        &crate::clock::SystemClock,
+    )
+    .await
 }
 
-async fn finish_withdrawal_request(
+pub(crate) async fn finish_withdrawal_request(
     repo: &dyn RepositoryTrait,
     announcer: Option<&dyn FlowSpecAnnouncer>,
     dry_run: bool,
     request: &WithdrawalRequest,
     binding: Option<&super::VerifiedSpeakerBinding>,
     policy: RetryPolicy,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<Mitigation> {
     let validate_target = |request: &WithdrawalRequest| match binding {
         Some(binding) => {
@@ -527,7 +747,7 @@ async fn finish_withdrawal_request(
             "pending withdrawal requires a speaker deletion".into(),
         ));
     }
-    check_withdrawal_owner(repo, &request).await?;
+    check_withdrawal_owner_at(repo, &request, clock.now()).await?;
     let route = request.persisted_route()?;
     let start = std::time::Instant::now();
     if request.speaker_delete_required
@@ -671,6 +891,8 @@ mod tests {
                 action_params: ActionParams::default(),
                 ttl_seconds: 60,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             prefix.split('/').next().unwrap().into(),
             AttackVector::UdpFlood,
@@ -839,6 +1061,55 @@ mod tests {
             Err(PrefixdError::Conflict(message)) if message == "FlowSpec rule has another active owner"
         ));
         assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
+    }
+
+    /// A deferred withdrawal re-checks shared-rule ownership at the lifecycle
+    /// clock that selected the row, never wall time (ADR 036 §8).
+    #[tokio::test]
+    async fn deferred_withdrawal_protects_shared_rules_at_the_injected_clock() {
+        let repo = MockRepository::new();
+        let deferred_at = Utc::now() - chrono::Duration::hours(1);
+        let mut current = mitigation("2001:db8::1/128");
+        current.deferred_by = Some(DeferredUnban {
+            operation_id: Uuid::new_v4(),
+            event_id: Uuid::new_v4(),
+            source: "hold-test".into(),
+            actor_type: "operator".into(),
+            actor: "anonymous".into(),
+            reason: "Detector unban: hold-test".into(),
+            deferred_at,
+        });
+        // The same canonical rule under a second spelling.
+        let mut other = mitigation("2001:0DB8:0:0:0:0:0:1/128");
+        let now = Utc::now();
+        // Live at the injected clock, already expired by wall time: only the
+        // lifecycle clock protects the shared rule.
+        other.expires_at = now - chrono::Duration::minutes(30);
+        repo.insert_mitigation(&current).await.unwrap();
+        repo.insert_mitigation(&other).await.unwrap();
+        assert!(matches!(
+            request_deferred_withdrawal(&repo, &current, false, None, deferred_at).await,
+            Err(PrefixdError::Conflict(message))
+                if message == "FlowSpec rule has another active owner"
+        ));
+        assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
+        // Past that owner's deadline the same clock admits the deletion and
+        // preserves the deferral's operation identity.
+        let request = request_deferred_withdrawal(
+            &repo,
+            &current,
+            false,
+            None,
+            now + chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            request.operation_id,
+            current.deferred_by.as_ref().unwrap().operation_id
+        );
+        assert_eq!(request.actor_type, "operator");
+        assert_eq!(request.detector_source.as_deref(), Some("hold-test"));
     }
 
     /// A mute speaker: every attempt spends its own deadline and reports no
@@ -1279,7 +1550,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(speaker.announced_count().await, 1);
-        mitigation.extend_ttl(120, Uuid::new_v4());
+        mitigation.extend_ttl(120, Uuid::new_v4(), Utc::now(), 0);
         repo.update_mitigation(&mitigation).await.unwrap();
         assert!(repo.finish_withdrawal(&request).await.unwrap().is_none());
         assert!(

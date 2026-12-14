@@ -97,6 +97,9 @@ pub struct ReconciliationLoop {
     last_cache_sources: tokio::sync::Mutex<std::collections::HashSet<String>>,
     /// Rotate export reads so the fixed pass budget cannot always cut off the same rows.
     export_cursor: std::sync::atomic::AtomicUsize,
+    /// Lifecycle clock for expiry and hold decisions (ADR 036 §8). When shared
+    /// application state is wired, its clock wins.
+    clock: Arc<dyn crate::clock::Clock>,
 }
 
 impl ReconciliationLoop {
@@ -118,7 +121,21 @@ impl ReconciliationLoop {
             lease: None,
             last_cache_sources: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             export_cursor: std::sync::atomic::AtomicUsize::new(0),
+            clock: Arc::new(crate::clock::SystemClock),
         }
+    }
+
+    /// Install a clock for standalone fixtures. With application state, its
+    /// clock is always used instead.
+    pub fn with_clock(mut self, clock: Arc<dyn crate::clock::Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn clock(&self) -> Arc<dyn crate::clock::Clock> {
+        self.state
+            .as_ref()
+            .map_or_else(|| self.clock.clone(), |state| state.clock.clone())
     }
 
     /// Standalone fixtures; with application state, its lease is used.
@@ -145,12 +162,22 @@ impl ReconciliationLoop {
         let Some(lease) = self.lease() else {
             return Ok(());
         };
+        // Sample before the inventory read: a deferral committed while it is
+        // in flight invalidates this snapshot and publishes its lower bound.
+        let generation = lease.intent_generation();
         let rows = self
             .repo
             .active_mitigation_inventory(self.owning_pop())
             .await?;
-        // Publish only a complete read, including zero. An unreadable database
-        // must not erase evidence needed to alert on lost renewal.
+        // Publish only a complete, current read, including zero. An unreadable
+        // database must not erase evidence needed to alert on lost renewal,
+        // and a pre-deferral snapshot must not restore the old deadline.
+        if !lease.observe_intent_expiry_if(
+            generation,
+            crate::domain::leased_expiry(&rows, lease.owner()),
+        ) {
+            return Ok(());
+        }
         if let Some(pop) = self.owning_pop() {
             let count = rows
                 .iter()
@@ -160,7 +187,6 @@ impl ReconciliationLoop {
                 .with_label_values(&[pop])
                 .set(count as f64);
         }
-        lease.observe_intent_expiry(crate::domain::leased_expiry(&rows, lease.owner()));
         Ok(())
     }
 
@@ -394,6 +420,7 @@ impl ReconciliationLoop {
 
     async fn expire_mitigations(&self) -> anyhow::Result<()> {
         let binding = self.verified_speaker_binding()?;
+        let now = self.clock().now();
         let pop = self.owning_pop();
         let pending = self.repo.pending_withdrawals(pop).await?;
         let mut candidates: Vec<_> = pending
@@ -401,7 +428,7 @@ impl ReconciliationLoop {
             .map(|request| (request.mitigation_id, Some(request)))
             .collect();
         let mut failure = None;
-        match self.repo.expired_mitigation_inventory(pop).await {
+        match self.repo.expired_mitigation_inventory(pop, now).await {
             Ok(expired) => {
                 for mitigation in expired {
                     if pop.is_none_or(|pop| mitigation.pop == pop)
@@ -434,8 +461,28 @@ impl ReconciliationLoop {
             };
             let request = match request {
                 Some(request) => request,
-                None if current.expires_at > chrono::Utc::now() => continue,
-                None => match request_withdrawal(
+                None if current.expires_at > now => continue,
+                // A deferred unban owns the withdrawal: expiry completes it
+                // with the detector's identity instead of a TTL expiry
+                // (ADR 036 §2).
+                None if current.deferred_by.is_some() => {
+                    match crate::domain::request_deferred_withdrawal(
+                        self.repo.as_ref(),
+                        &current,
+                        !self.dry_run,
+                        binding,
+                        now,
+                    )
+                    .await
+                    {
+                        Ok(request) => request,
+                        Err(error) => {
+                            failure = Some(error.into());
+                            continue;
+                        }
+                    }
+                }
+                None => match crate::domain::request_withdrawal_at(
                     self.repo.as_ref(),
                     &current,
                     true,
@@ -444,6 +491,7 @@ impl ReconciliationLoop {
                     "TTL expired".into(),
                     !self.dry_run,
                     binding,
+                    now,
                 )
                 .await
                 {
@@ -454,13 +502,14 @@ impl ReconciliationLoop {
                     }
                 },
             };
-            let mitigation = match execute_withdrawal(
+            let mitigation = match crate::domain::finish_withdrawal_request(
                 self.repo.as_ref(),
-                self.announcer.as_ref(),
+                Some(self.announcer.as_ref()),
                 self.dry_run,
                 &request,
                 binding,
                 RetryPolicy::Durable,
+                self.clock().as_ref(),
             )
             .await
             {
@@ -967,6 +1016,8 @@ impl ReconciliationLoop {
                     action_params: mitigation.action_params.clone(),
                     ttl_seconds,
                     reason: mitigation.reason.clone(),
+
+                    unban_hold_seconds: 0,
                 };
                 let validation = if safelisted {
                     Err(crate::error::PrefixdError::InvalidRequest(
@@ -1967,6 +2018,8 @@ mod tests {
                 action_params: ActionParams::default(),
                 ttl_seconds: 30,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             ip.into(),
             AttackVector::UdpFlood,
@@ -4014,6 +4067,8 @@ mod tests {
                 },
                 ttl_seconds: 600,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             ip.into(),
             AttackVector::Unknown,

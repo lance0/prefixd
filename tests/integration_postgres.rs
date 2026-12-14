@@ -6,6 +6,7 @@ use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
 use common::TestContext;
+use prefixd::clock::Clock;
 use prefixd::domain::MitigationStatus;
 
 #[tokio::test]
@@ -738,6 +739,8 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "audit fixture".into(),
+
+                unban_hold_seconds: 0,
             },
             format!("203.0.113.{suffix}"),
             AttackVector::UdpFlood,
@@ -1595,6 +1598,8 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         acknowledged_at: None,
         acknowledged_by: None,
         signal_group_id: None,
+        unban_hold_until: None,
+        deferred_by: None,
         origin_mode: None,
     };
 
@@ -1703,6 +1708,8 @@ async fn test_ttl_expiry() {
         acknowledged_at: None,
         acknowledged_by: None,
         signal_group_id: None,
+        unban_hold_until: None,
+        deferred_by: None,
         origin_mode: None,
     };
 
@@ -2316,6 +2323,8 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
             action_params: ActionParams::default(),
             ttl_seconds: 600,
             reason: "test".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.10".into(),
         AttackVector::UdpFlood,
@@ -2721,6 +2730,8 @@ async fn test_legacy_canonical_owners_finish_ttl_cleanup_after_last_live_owner()
             action_params: ActionParams::default(),
             ttl_seconds: 60,
             reason: "legacy".into(),
+
+            unban_hold_seconds: 0,
         },
         "2001:db8::1".into(),
         AttackVector::UdpFlood,
@@ -2912,6 +2923,8 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
                 action_params: ActionParams::default(),
                 ttl_seconds: 60,
                 reason: name.into(),
+
+                unban_hold_seconds: 0,
             },
             "203.0.113.10".into(),
             AttackVector::UdpFlood,
@@ -3287,6 +3300,8 @@ fn inventory_mitigation(
             action_params: ActionParams::default(),
             ttl_seconds: 3600,
             reason: "inventory correctness fixture".into(),
+
+            unban_hold_seconds: 0,
         },
         prefix.split('/').next().unwrap().into(),
         AttackVector::UdpFlood,
@@ -3886,7 +3901,7 @@ async fn test_expiry_inventory_rejects_corrupt_owned_rows() {
     assert!(
         context
             .repo
-            .expired_mitigation_inventory(Some("test-pop"))
+            .expired_mitigation_inventory(Some("test-pop"), chrono::Utc::now())
             .await
             .is_err()
     );
@@ -3957,7 +3972,7 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
         }
         for (pop, expected) in [(Some("test-pop"), &expected), (None, &all_expected)] {
             let actual: BTreeSet<_> = repo
-                .expired_mitigation_inventory(pop)
+                .expired_mitigation_inventory(pop, chrono::Utc::now())
                 .await
                 .unwrap()
                 .into_iter()
@@ -3975,7 +3990,7 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
     assert_eq!(
         context
             .repo
-            .expired_mitigation_inventory(Some("test-pop"))
+            .expired_mitigation_inventory(Some("test-pop"), chrono::Utc::now())
             .await
             .unwrap()
             .len(),
@@ -3985,7 +4000,7 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
         assert!(
             context
                 .repo
-                .expired_mitigation_inventory(pop)
+                .expired_mitigation_inventory(pop, chrono::Utc::now())
                 .await
                 .is_err()
         );
@@ -4112,7 +4127,7 @@ async fn test_expiry_failure_keeps_pending_cleanup_and_peer_refresh() {
     assert!(
         context
             .repo
-            .expired_mitigation_inventory(None)
+            .expired_mitigation_inventory(None, chrono::Utc::now())
             .await
             .is_err()
     );
@@ -6154,6 +6169,8 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         action_params: prefixd::domain::ActionParams::default(),
         ttl_seconds: 600,
         reason: "manual blackhole".into(),
+
+        unban_hold_seconds: 0,
     };
     let admitted = prefixd::guardrails::admit_blackhole(
         context.repo.as_ref(),
@@ -6166,6 +6183,7 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         &speaker,
         None,
         None,
+        chrono::Utc::now(),
     )
     .await
     .unwrap();
@@ -6222,6 +6240,7 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         &speaker,
         None,
         None,
+        chrono::Utc::now(),
     )
     .await
     .unwrap();
@@ -9080,6 +9099,8 @@ async fn history_lookups_match_every_spelling_of_a_victim() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "history".into(),
+
+                unban_hold_seconds: 0,
             },
             victim.into(),
             AttackVector::UdpFlood,
@@ -9444,6 +9465,7 @@ async fn unban_replay_is_keyed_by_pop_postgres_mock_parity() {
                 external_event_id: Some("u-1".into()),
                 victim_ip: "203.0.113.90".into(),
                 target_ids: vec![a, b],
+                deferred_ids: vec![],
             })
         );
         let found_b = repo
@@ -10329,4 +10351,454 @@ async fn generic_withdrawal_holds_the_mitigation_lock_until_commit() {
             .unwrap()
             .is_some()
     );
+}
+
+// ADR 036 hold deferral through real PostgreSQL: the unban, its deferral
+// columns, the replay record and the operator extension all commit against the
+// same rows. Time is the injected manual clock; the operator path keeps the
+// database clock, as the ADR requires.
+struct HoldFixture {
+    context: TestContext,
+    app: axum::Router,
+    speaker: std::sync::Arc<CreationSpeaker>,
+    clock: std::sync::Arc<prefixd::clock::ManualClock>,
+    start: chrono::DateTime<chrono::Utc>,
+}
+
+fn hold_playbooks(ttl_seconds: u32) -> prefixd::config::Playbooks {
+    let mut playbooks = common::test_playbooks();
+    for playbook in &mut playbooks.playbooks {
+        if playbook.name == "udp_flood" {
+            playbook.steps[0].ttl_seconds = ttl_seconds;
+        }
+    }
+    playbooks
+}
+
+async fn hold_fixture(hold_seconds: u32, ttl_seconds: u32) -> HoldFixture {
+    let context = TestContext::new().await;
+    let mut settings = context.state.settings.clone();
+    settings.mode = prefixd::config::OperationMode::Enforced;
+    settings.bgp.mode = prefixd::config::BgpMode::Mock;
+    settings.timers.unban_hold_seconds = hold_seconds;
+    let start = chrono::Utc::now();
+    let clock = std::sync::Arc::new(prefixd::clock::ManualClock::new(start));
+    let speaker = std::sync::Arc::new(CreationSpeaker::new(context.repo.clone(), 0));
+    let state = prefixd::AppState::new(
+        settings,
+        common::test_inventory(),
+        hold_playbooks(ttl_seconds),
+        std::sync::Arc::new(prefixd::db::Repository::new(context.pool.clone())),
+        speaker.clone(),
+        ".".into(),
+    )
+    .unwrap()
+    .with_clock(clock.clone())
+    .unwrap();
+    let app = prefixd::api::create_test_router(state);
+    HoldFixture {
+        context,
+        app,
+        speaker,
+        clock,
+        start,
+    }
+}
+
+fn hold_event_request(
+    action: &str,
+    external_id: &str,
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> Request<Body> {
+    let payload = serde_json::json!({
+        "event_id": external_id,
+        "timestamp": timestamp,
+        "source": "hold-test",
+        "victim_ip": "203.0.113.10",
+        "vector": "udp_flood",
+        "pps": 50_000,
+        "top_dst_ports": [53],
+        "confidence": 0.9,
+        "action": action,
+    });
+    Request::builder()
+        .method("POST")
+        .uri("/v1/events")
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap()
+}
+
+async fn hold_send_at(
+    f: &HoldFixture,
+    action: &str,
+    external_id: &str,
+    timestamp: chrono::DateTime<chrono::Utc>,
+) -> serde_json::Value {
+    let response = f
+        .app
+        .clone()
+        .oneshot(hold_event_request(action, external_id, timestamp))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    creation_json(response).await
+}
+
+/// PostgreSQL timestamptz keeps microseconds; the injected clock has ns.
+fn db_time(time: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    chrono::SubsecRound::trunc_subsecs(time, 6)
+}
+
+async fn hold_row(f: &HoldFixture, id: uuid::Uuid) -> prefixd::domain::Mitigation {
+    f.context
+        .repo
+        .get_mitigation(id)
+        .await
+        .unwrap()
+        .expect("mitigation row")
+}
+
+#[tokio::test]
+async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_postgres() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let f = hold_fixture(300, 600).await;
+    let ban = hold_send_at(&f, "ban", "b1", f.start).await;
+    assert_eq!(ban["status"], "accepted", "{ban}");
+    let mitigation_id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
+    let hold_deadline = f.start + chrono::Duration::seconds(300);
+    let ttl_deadline = f.start + chrono::Duration::seconds(600);
+
+    let ban_row = hold_row(&f, mitigation_id).await;
+    assert_eq!(ban_row.unban_hold_until, Some(db_time(hold_deadline)));
+    assert_eq!(ban_row.expires_at, db_time(ttl_deadline));
+    assert!(ban_row.deferred_by.is_none());
+    assert_eq!(f.speaker.adds.load(SeqCst), 1);
+    assert_eq!(f.speaker.deletes.load(SeqCst), 0);
+
+    f.clock.advance(chrono::Duration::seconds(10));
+    let unban_at = f.clock.now();
+    let unban = hold_send_at(&f, "unban", "u1", unban_at).await;
+    assert_eq!(unban["status"], "unban_deferred", "{unban}");
+    assert_eq!(unban["mitigation_ids"], serde_json::json!([mitigation_id]));
+    let unban_event_id = uuid::Uuid::parse_str(unban["event_id"].as_str().unwrap()).unwrap();
+    assert_eq!(unban["external_event_id"], "u1");
+    // A deferred unban sends nothing to the speaker; expiry completes it.
+    assert_eq!(f.speaker.adds.load(SeqCst), 1);
+    assert_eq!(f.speaker.deletes.load(SeqCst), 0);
+
+    // The deferral commit lowered expiry and persisted the complete identity.
+    let row = hold_row(&f, mitigation_id).await;
+    assert_eq!(row.status, MitigationStatus::Active);
+    assert_eq!(row.expires_at, db_time(hold_deadline));
+    let deferred = row.deferred_by.clone().expect("deferral persisted");
+    assert_eq!(deferred.event_id, unban_event_id);
+    assert_eq!(deferred.source, "hold-test");
+    assert_eq!(deferred.actor_type, "operator");
+    assert_eq!(deferred.actor, "anonymous");
+    assert_eq!(deferred.deferred_at, db_time(unban_at));
+    assert_eq!(deferred.reason, "Detector unban: hold-test");
+
+    let stored: (uuid::Uuid, uuid::Uuid, String, String, String, String, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as(
+            "SELECT deferred_unban_operation_id, deferred_unban_event_id, deferred_unban_source, \
+             deferred_unban_actor_type, deferred_unban_actor, deferred_unban_reason, deferred_unban_at \
+             FROM mitigations WHERE mitigation_id = $1",
+        )
+        .bind(mitigation_id)
+        .fetch_one(&f.context.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.0, deferred.operation_id);
+    assert_eq!(stored.1, unban_event_id);
+    assert_eq!(stored.2, "hold-test");
+    assert_eq!(stored.3, "operator");
+    assert_eq!(stored.4, "anonymous");
+    assert_eq!(stored.5, "Detector unban: hold-test");
+    assert_eq!(stored.6, db_time(unban_at));
+
+    // The same transaction wrote the event's replay record and outcome.
+    let (external, targets, deferred_ids, outcome, action): (
+        Option<String>,
+        Vec<uuid::Uuid>,
+        Vec<uuid::Uuid>,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT external_event_id, unban_target_ids, COALESCE(unban_deferred_ids, '{}'), \
+         outcome, action FROM events WHERE event_id = $1",
+    )
+    .bind(unban_event_id)
+    .fetch_one(&f.context.pool)
+    .await
+    .unwrap();
+    assert_eq!(external.as_deref(), Some("u1"));
+    assert_eq!(targets, vec![mitigation_id]);
+    assert_eq!(deferred_ids, vec![mitigation_id]);
+    assert_eq!(outcome.as_deref(), Some("unban_deferred"));
+    assert_eq!(action, "unban");
+
+    let audit = f
+        .context
+        .repo
+        .list_audit(&prefixd::db::ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.action == "unban_deferred")
+        .expect("unban_deferred audit entry");
+    // Ignore-auth mode is the anonymous Admin, so the credential's kind is
+    // recorded as an operator even though the event came from a detector.
+    assert_eq!(
+        audit.actor_type,
+        prefixd::observability::ActorType::Operator
+    );
+    assert_eq!(
+        audit.details["operation_id"],
+        deferred.operation_id.to_string()
+    );
+    assert_eq!(audit.details["unban_event_id"], unban_event_id.to_string());
+    assert_eq!(
+        audit.details["hold_until"],
+        serde_json::to_value(db_time(hold_deadline)).unwrap()
+    );
+    assert_eq!(audit.details["source"], "hold-test");
+
+    // Replaying the same external ID reads only the stored decision: no fresh
+    // selection, no second event row, and the first operation ID is kept.
+    let replay = hold_send_at(&f, "unban", "u1", unban_at).await;
+    assert_eq!(replay["status"], "unban_deferred", "{replay}");
+    assert_eq!(replay["event_id"], unban["event_id"]);
+    assert_eq!(replay["external_event_id"], "u1");
+    let replayed_row = hold_row(&f, mitigation_id).await;
+    assert_eq!(replayed_row.expires_at, db_time(hold_deadline));
+    assert_eq!(
+        replayed_row.deferred_by.as_ref().map(|d| d.operation_id),
+        Some(deferred.operation_id)
+    );
+    assert_eq!(
+        replayed_row.deferred_by.as_ref().map(|d| d.deferred_at),
+        Some(db_time(unban_at))
+    );
+    let unban_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE action = 'unban' AND source = 'hold-test' \
+         AND external_event_id = 'u1'",
+    )
+    .fetch_one(&f.context.pool)
+    .await
+    .unwrap();
+    assert_eq!(unban_events, 1, "a replay inserts no second unban event");
+    assert_eq!(f.speaker.deletes.load(SeqCst), 0);
+
+    // A second unban with a different event ID is still inside the hold. It
+    // keeps the first deferral and stores its own deferred target set.
+    let second = hold_send_at(&f, "unban", "u2", unban_at).await;
+    assert_eq!(second["status"], "unban_deferred", "{second}");
+    let second_row = hold_row(&f, mitigation_id).await;
+    assert_eq!(
+        second_row.deferred_by.as_ref().map(|d| d.operation_id),
+        Some(deferred.operation_id)
+    );
+    let stored_replay = f
+        .context
+        .repo
+        .find_unban_replay("test-pop", "hold-test", "u2")
+        .await
+        .unwrap()
+        .expect("u2 replay record");
+    assert_eq!(stored_replay.target_ids, vec![mitigation_id]);
+    assert_eq!(stored_replay.deferred_ids, vec![mitigation_id]);
+    assert_eq!(f.speaker.deletes.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn operator_extend_clears_the_hold_deferral_postgres() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let f = hold_fixture(300, 600).await;
+    let ban = hold_send_at(&f, "ban", "b1", f.start).await;
+    assert_eq!(ban["status"], "accepted", "{ban}");
+    let mitigation_id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
+
+    f.clock.advance(chrono::Duration::seconds(10));
+    let unban = hold_send_at(&f, "unban", "u1", f.clock.now()).await;
+    assert_eq!(unban["status"], "unban_deferred", "{unban}");
+    let deferred_row = hold_row(&f, mitigation_id).await;
+    let hold_deadline = deferred_row.unban_hold_until.expect("hold deadline");
+    let deferred = deferred_row.deferred_by.clone().expect("deferral");
+    let unban_event_id = deferred.event_id;
+
+    // The operator path keeps the database clock; its TTL must beat the hold.
+    let response = f
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/mitigations/{mitigation_id}/extend"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "ttl_seconds": 1200,
+                        "reason": "hold fixture operator extension"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let extended = creation_json(response).await;
+    assert_eq!(extended["extended"], true, "{extended}");
+    assert_eq!(
+        extended["mitigation"]["deferred_by"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        extended["mitigation"]["unban_hold_until"],
+        hold_deadline.to_rfc3339(),
+        "an extension is not a ban and leaves the hold deadline alone"
+    );
+
+    let cleared = hold_row(&f, mitigation_id).await;
+    assert!(cleared.deferred_by.is_none());
+    assert_eq!(cleared.unban_hold_until, Some(hold_deadline));
+    assert!(
+        cleared.expires_at > hold_deadline,
+        "operator extension raised expiry above the deferral deadline"
+    );
+    let partial: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mitigations WHERE mitigation_id = $1 AND ( \
+         deferred_unban_operation_id IS NOT NULL OR deferred_unban_event_id IS NOT NULL OR \
+         deferred_unban_source IS NOT NULL OR deferred_unban_actor_type IS NOT NULL OR \
+         deferred_unban_actor IS NOT NULL OR deferred_unban_reason IS NOT NULL OR \
+         deferred_unban_at IS NOT NULL)",
+    )
+    .bind(mitigation_id)
+    .fetch_one(&f.context.pool)
+    .await
+    .unwrap();
+    assert_eq!(partial, 0, "the extension cleared every deferral column");
+
+    let audit = f
+        .context
+        .repo
+        .list_audit(&prefixd::db::ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cleared_audit = audit
+        .iter()
+        .find(|entry| entry.action == "unban_deferral_cleared")
+        .expect("unban_deferral_cleared audit entry");
+    assert_eq!(
+        cleared_audit.actor_type,
+        prefixd::observability::ActorType::Operator
+    );
+    assert_eq!(cleared_audit.actor_id.as_deref(), Some("anonymous"));
+    assert_eq!(
+        cleared_audit.details["operation_id"],
+        deferred.operation_id.to_string()
+    );
+    assert_eq!(
+        cleared_audit.details["unban_event_id"],
+        unban_event_id.to_string()
+    );
+    assert_eq!(cleared_audit.details["cleared_by"], "operator_extend");
+
+    let replay_record = f
+        .context
+        .repo
+        .find_unban_replay("test-pop", "hold-test", "u1")
+        .await
+        .unwrap();
+    assert!(
+        replay_record.is_some(),
+        "the first unban's replay record must survive the operator extension"
+    );
+    // Replaying the unban after the reclamation skips the target without a
+    // 409 or a speaker delete. The response keeps the stored target list, so
+    // its status is the ordinary non-deferred answer.
+    let replay = hold_send_at(&f, "unban", "u1", f.clock.now()).await;
+    assert_eq!(replay["status"], "withdrawn", "{replay}");
+    assert_eq!(replay["mitigation_ids"], serde_json::json!([mitigation_id]));
+    // Neither the extension nor the replay mutated the speaker.
+    assert_eq!(f.speaker.adds.load(SeqCst), 1);
+    assert_eq!(f.speaker.deletes.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn without_hold_ban_unban_ban_causes_three_speaker_mutations_postgres() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    // Negative control: with dampening off, the same sequence mutates the
+    // speaker for every step instead of deferring the unban.
+    let f = hold_fixture(0, 600).await;
+    let ban = hold_send_at(&f, "ban", "b1", f.start).await;
+    assert_eq!(ban["status"], "accepted", "{ban}");
+    let first = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
+    let first_row = hold_row(&f, first).await;
+    assert!(
+        first_row.unban_hold_until.is_none(),
+        "hold off stores no deadline"
+    );
+    assert_eq!(f.speaker.adds.load(SeqCst), 1);
+
+    f.clock.advance(chrono::Duration::seconds(10));
+    let unban = hold_send_at(&f, "unban", "u1", f.clock.now()).await;
+    assert_eq!(unban["status"], "withdrawn", "{unban}");
+    let withdrawn = hold_row(&f, first).await;
+    assert_eq!(withdrawn.status, MitigationStatus::Withdrawn);
+    assert!(withdrawn.deferred_by.is_none());
+    assert_eq!(f.speaker.deletes.load(SeqCst), 1);
+
+    f.clock.advance(chrono::Duration::seconds(5));
+    let second_ban = hold_send_at(&f, "ban", "b2", f.clock.now()).await;
+    assert_eq!(second_ban["status"], "accepted", "{second_ban}");
+    assert_ne!(second_ban["mitigation_id"], ban["mitigation_id"]);
+    assert_eq!(f.speaker.adds.load(SeqCst), 2);
+    assert_eq!(f.speaker.deletes.load(SeqCst), 1);
+    assert_eq!(
+        f.speaker.adds.load(SeqCst) + f.speaker.deletes.load(SeqCst),
+        3,
+        "without the hold the ban/unban/ban is three speaker mutations"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mitigations")
+        .fetch_one(&f.context.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 2, "the withdrawn row plus the fresh ban");
+}
+
+#[tokio::test]
+async fn unban_hold_is_capped_by_ttl_and_never_raises_expiry_postgres() {
+    // A global hold above the playbook step's TTL holds until expiry, never
+    // past it (ADR 036 §5).
+    let f = hold_fixture(900, 600).await;
+    let ban = hold_send_at(&f, "ban", "b1", f.start).await;
+    assert_eq!(ban["status"], "accepted", "{ban}");
+    let mitigation_id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
+    let ttl_deadline = db_time(f.start + chrono::Duration::seconds(600));
+    let ban_row = hold_row(&f, mitigation_id).await;
+    assert_eq!(ban_row.expires_at, ttl_deadline);
+    assert_eq!(
+        ban_row.unban_hold_until,
+        Some(ttl_deadline),
+        "the hold is capped at the ban's own expiry"
+    );
+
+    f.clock.advance(chrono::Duration::seconds(10));
+    let unban = hold_send_at(&f, "unban", "u1", f.clock.now()).await;
+    assert_eq!(unban["status"], "unban_deferred", "{unban}");
+    let row = hold_row(&f, mitigation_id).await;
+    assert_eq!(row.expires_at, ttl_deadline, "the hold never raises expiry");
+    assert_eq!(row.unban_hold_until, Some(ttl_deadline));
+    assert!(row.deferred_by.is_some());
 }

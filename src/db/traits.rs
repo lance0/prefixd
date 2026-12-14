@@ -22,7 +22,11 @@ pub struct UnbanReplay {
     pub event_id: Uuid,
     pub external_event_id: Option<String>,
     pub victim_ip: String,
+    /// Every target the unban selected, in selection order.
     pub target_ids: Vec<Uuid>,
+    /// The targets it deferred or found already deferred (ADR 036); empty for
+    /// unbans stored before that migration.
+    pub deferred_ids: Vec<Uuid>,
 }
 
 /// Return value for `delete_expired_corroborating_signals`.
@@ -237,6 +241,32 @@ pub trait RepositoryTrait: Send + Sync {
         pop: &str,
         targets: &[crate::domain::PreparedDetectorWithdrawal],
     ) -> Result<Vec<WithdrawalRequest>>;
+    /// Commit the unban's event, its immediate withdrawal intents and its
+    /// in-hold deferrals in one transaction at the injected clock (ADR 036).
+    /// `target_ids` is every committed target in selection order, so a replay
+    /// reads only this event's stored decision. A deferral target that already
+    /// has an immutable pending request is not deferred: the existing request
+    /// is returned in `requests` instead. `fence`, when the ingest path passes
+    /// it, is rechecked after the writes and immediately before commit; a
+    /// standby commits nothing.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Commit one prepared unban plan under the injected clock and fence"
+    )]
+    async fn begin_unban_plan(
+        &self,
+        _event: &AttackEvent,
+        _pop: &str,
+        _targets: &[crate::domain::PreparedDetectorWithdrawal],
+        _deferrals: &[crate::domain::PreparedDetectorDeferral],
+        _target_ids: &[Uuid],
+        _now: DateTime<Utc>,
+        _fence: Option<&crate::fence::ControllerFence>,
+    ) -> Result<crate::domain::UnbanCommit> {
+        Err(crate::error::PrefixdError::Internal(
+            "deferred detector unbans are unsupported by this repository".into(),
+        ))
+    }
     /// The first unban `source` sent on `pop` with this external ID that has
     /// a replay record: the targets a resend or replay of it reuses. Unbans
     /// stored without one are not returned.
@@ -295,6 +325,7 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         expected: &Mitigation,
         updated: &Mitigation,
+        actor: &crate::observability::CreationActor,
     ) -> Result<()>;
     /// Atomically extend an unchanged live FlowSpec row and its authenticated
     /// audit. Implementations must recheck time, binding and pending withdrawal
@@ -343,9 +374,14 @@ pub trait RepositoryTrait: Send + Sync {
     /// This reserves no capacity; `admit_mitigation` rechecks under its transaction lock.
     async fn check_new_mitigation_rate(&self, pop: &str, max: u32) -> Result<()>;
     async fn find_expired_mitigations(&self) -> Result<Vec<Mitigation>>;
-    /// Strict complete expiry inventory; `None` requests all POPs for standalone reconciliation.
-    /// Legacy enumeration cannot promise strict decoding or SQL-level POP isolation.
-    async fn expired_mitigation_inventory(&self, _pop: Option<&str>) -> Result<Vec<Mitigation>> {
+    /// Strict complete expiry inventory at the injected clock; `None` requests
+    /// all POPs for standalone reconciliation. Legacy enumeration cannot
+    /// promise strict decoding or SQL-level POP isolation.
+    async fn expired_mitigation_inventory(
+        &self,
+        _pop: Option<&str>,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<Mitigation>> {
         Err(crate::error::PrefixdError::Internal(
             "strict expiry inventory is unsupported by this repository".into(),
         ))

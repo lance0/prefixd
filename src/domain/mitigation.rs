@@ -8,6 +8,23 @@ use super::AttackVector;
 use crate::config::OperationMode;
 use crate::error::{PrefixdError, Result};
 
+/// A detector unban recorded while the ban's hold was still open (ADR 036).
+///
+/// It is a decision, not withdrawal intent: nothing has been sent to the
+/// speaker, so a later ban or operator extension may clear it. When the TTL
+/// expiry path ends the row, it builds the immutable withdrawal request from
+/// this identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredUnban {
+    pub operation_id: Uuid,
+    pub event_id: Uuid,
+    pub source: String,
+    pub actor_type: String,
+    pub actor: String,
+    pub reason: String,
+    pub deferred_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MitigationStatus {
@@ -432,6 +449,8 @@ pub struct MitigationIntent {
     pub action_type: ActionType,
     pub action_params: ActionParams,
     pub ttl_seconds: u32,
+    /// Effective detector-unban hold for this ban (ADR 036). Zero turns it off.
+    pub unban_hold_seconds: u32,
     pub reason: String,
 }
 
@@ -462,6 +481,14 @@ pub struct MitigationRow {
     pub acknowledged_by: Option<String>,
     pub signal_group_id: Option<Uuid>,
     pub origin_mode: Option<String>,
+    pub unban_hold_until: Option<DateTime<Utc>>,
+    pub deferred_unban_operation_id: Option<Uuid>,
+    pub deferred_unban_event_id: Option<Uuid>,
+    pub deferred_unban_source: Option<String>,
+    pub deferred_unban_actor_type: Option<String>,
+    pub deferred_unban_actor: Option<String>,
+    pub deferred_unban_reason: Option<String>,
+    pub deferred_unban_at: Option<DateTime<Utc>>,
 }
 
 /// Domain model for mitigation
@@ -495,6 +522,14 @@ pub struct Mitigation {
     /// the correlation engine's corroboration logic.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal_group_id: Option<Uuid>,
+    /// Deadline before which a detector unban is deferred (ADR 036). `None`
+    /// when the hold is off. Stored at ban time and never raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unban_hold_until: Option<DateTime<Utc>>,
+    /// The deferred unban, while one is set. It is cleared by a re-ban or an
+    /// operator extension, and kept on terminal rows as retention history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deferred_by: Option<DeferredUnban>,
     /// Operation mode that admitted this row; immutable after creation.
     /// None only for rows that predate the column and are not yet tagged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,9 +538,19 @@ pub struct Mitigation {
 
 impl Mitigation {
     pub fn from_intent(intent: MitigationIntent, victim_ip: String, vector: AttackVector) -> Self {
-        let now = Utc::now();
+        Self::from_intent_at(intent, victim_ip, vector, Utc::now())
+    }
+
+    /// [`Mitigation::from_intent`] against the injected lifecycle clock.
+    pub fn from_intent_at(
+        intent: MitigationIntent,
+        victim_ip: String,
+        vector: AttackVector,
+        now: DateTime<Utc>,
+    ) -> Self {
         let scope_hash = intent.match_criteria.scope_hash_for(intent.action_type);
         let expires_at = now + Duration::seconds(intent.ttl_seconds as i64);
+        let unban_hold_until = hold_deadline(now, intent.unban_hold_seconds, expires_at);
 
         Self {
             mitigation_id: Uuid::new_v4(),
@@ -531,6 +576,8 @@ impl Mitigation {
             acknowledged_at: None,
             acknowledged_by: None,
             signal_group_id: None,
+            unban_hold_until,
+            deferred_by: None,
             origin_mode: None,
         }
     }
@@ -609,6 +656,7 @@ impl Mitigation {
             None => None,
         };
 
+        let deferred_by = deferred_unban_from_row(&row)?;
         Ok(Self {
             mitigation_id: row.mitigation_id,
             scope_hash: row.scope_hash,
@@ -633,6 +681,8 @@ impl Mitigation {
             acknowledged_at: row.acknowledged_at,
             acknowledged_by: row.acknowledged_by,
             signal_group_id: row.signal_group_id,
+            unban_hold_until: row.unban_hold_until,
+            deferred_by,
             origin_mode,
         })
     }
@@ -646,12 +696,21 @@ impl Mitigation {
         self.origin_mode == Some(OperationMode::DryRun)
     }
 
-    pub fn extend_ttl(&mut self, ttl_seconds: u32, event_id: Uuid) {
-        let new_expires = Utc::now() + Duration::seconds(ttl_seconds as i64);
+    /// A detector ban extends the lifetime and refreshes the hold from this
+    /// ban (ADR 036). The hold never raises expiry.
+    pub fn extend_ttl(
+        &mut self,
+        ttl_seconds: u32,
+        event_id: Uuid,
+        now: DateTime<Utc>,
+        unban_hold_seconds: u32,
+    ) {
+        let new_expires = now + Duration::seconds(ttl_seconds as i64);
         if new_expires > self.expires_at {
             self.expires_at = new_expires;
         }
-        self.updated_at = Utc::now();
+        self.unban_hold_until = hold_deadline(now, unban_hold_seconds, self.expires_at);
+        self.updated_at = now;
         self.last_event_id = event_id;
     }
 
@@ -674,4 +733,58 @@ impl Mitigation {
         self.status = MitigationStatus::Active;
         self.updated_at = Utc::now();
     }
+}
+
+/// `min(ban time + hold, expires_at)`; `None` when the hold is off.
+fn hold_deadline(
+    now: DateTime<Utc>,
+    unban_hold_seconds: u32,
+    expires_at: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    (unban_hold_seconds > 0)
+        .then(|| (now + Duration::seconds(unban_hold_seconds as i64)).min(expires_at))
+}
+
+fn deferred_unban_from_row(row: &MitigationRow) -> Result<Option<DeferredUnban>> {
+    let Some(operation_id) = row.deferred_unban_operation_id else {
+        return Ok(None);
+    };
+    fn required<T>(value: Option<T>, id: Uuid, column: &str) -> Result<T> {
+        value.ok_or_else(|| {
+            PrefixdError::Internal(format!("mitigation {id} has a partial {column}"))
+        })
+    }
+    Ok(Some(DeferredUnban {
+        operation_id,
+        event_id: required(
+            row.deferred_unban_event_id,
+            row.mitigation_id,
+            "deferred_unban_event_id",
+        )?,
+        source: required(
+            row.deferred_unban_source.clone(),
+            row.mitigation_id,
+            "deferred_unban_source",
+        )?,
+        actor_type: required(
+            row.deferred_unban_actor_type.clone(),
+            row.mitigation_id,
+            "deferred_unban_actor_type",
+        )?,
+        actor: required(
+            row.deferred_unban_actor.clone(),
+            row.mitigation_id,
+            "deferred_unban_actor",
+        )?,
+        reason: required(
+            row.deferred_unban_reason.clone(),
+            row.mitigation_id,
+            "deferred_unban_reason",
+        )?,
+        deferred_at: required(
+            row.deferred_unban_at,
+            row.mitigation_id,
+            "deferred_unban_at",
+        )?,
+    }))
 }

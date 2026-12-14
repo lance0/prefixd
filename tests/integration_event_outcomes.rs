@@ -432,6 +432,7 @@ async fn prefix_rules_refusal_after_storage_is_a_guardrail_refusal_and_audited()
             scope: EventScope::Prefix,
         },
         correlation: None,
+        unban_hold_seconds: None,
         steps: vec![PlaybookStep {
             action: None,
             rate_bps: None,

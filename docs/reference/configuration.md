@@ -703,10 +703,27 @@ timers:
   
   # Reconciliation loop interval
   reconciliation_interval_seconds: 30
-  
-  # Quiet period after withdraw before re-announcing the same destination
-  quiet_period_after_withdraw_seconds: 120
+
+  # Default detector-unban hold (ADR 036), restart-only; 0 is off
+  unban_hold_seconds: 0
 ```
+
+`unban_hold_seconds` keeps a detector ban installed for at least that long
+after the latest ban. An unban inside the hold does not withdraw the rule; the
+controller lowers the mitigation's expiry to the hold deadline and the existing
+TTL expiry withdraws it with the detector's identity. The value is at or below
+the effective FlowSpec TTL cap, `guardrails.max_ttl_seconds` or
+`timers.max_ttl_seconds`. The hold is off by default: enable it only after a
+lab test shows that FlowSpec hides the attack from the detector's sampling.
+
+A playbook may override the global value with `unban_hold_seconds`, including
+`0` to turn the hold off for that playbook. The override must be at or below
+the first step's `ttl_seconds` and, for a blackhole step,
+`blackhole.max_ttl_seconds`. An inherited global value above a step TTL is
+accepted and warned about; the hold then lasts until expiry.
+
+`timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
+refused at load.
 
 ### Observability
 

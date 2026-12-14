@@ -87,6 +87,7 @@ export const EVENT_OUTCOME_LABELS: Record<EventOutcome, string> = {
   failed: "Failed",
   withdrawn: "Withdrawn",
   no_active_mitigation: "Nothing to withdraw",
+  unban_deferred: "Unban deferred",
   not_recorded: "Outcome not recorded",
 }
 
