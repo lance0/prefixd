@@ -31,7 +31,7 @@ that many overlapping API requests could cause without an account, in every
 release from 0.9.0 through 0.29.0, and log lines that clients could cause without
 limit. Upgrade soon. From 0.29.0 there is no migration; follow
 [0.29.0 → 0.29.1](docs/how-to/upgrading.md#v0290--0291). From 0.28.0, follow
-[0.28.0 → 0.29.0](docs/how-to/upgrading.md#v0280--0290) first: it has a one-way
+[0.28.0 → 0.29.1](docs/how-to/upgrading.md#v0280--0291) directly: it has a one-way
 migration and needs one maintenance window for every controller sharing the
 database. rustbgpd v0.83.0 or later is required (Compose pins v0.83.0); v0.87.0
 and later negotiate post-quantum key exchange.
