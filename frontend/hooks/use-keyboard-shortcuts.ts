@@ -33,6 +33,10 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
         return
       }
 
+      // The modal owns keyboard interaction, including when a child control
+      // moves focus into a portal. The palette must not stack a second form.
+      if (document.querySelector(':is([role="dialog"], [role="alertdialog"])[data-state="open"]')) return
+
       // Cmd/Ctrl + K for command palette
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
         e.preventDefault()
@@ -58,9 +62,6 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
 
       // n for Mitigate Now, for roles that can create a mitigation
       if (canMitigate && e.key === "n" && !e.metaKey && !e.ctrlKey) {
-        // A modal owns interaction while it is open; opening another would stack dialogs.
-        if (document.querySelector(':is([role="dialog"], [role="alertdialog"])[data-state="open"]')) return
-
         e.preventDefault()
         requestMitigateNow(pathname, router)
 

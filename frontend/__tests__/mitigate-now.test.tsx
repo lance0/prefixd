@@ -245,7 +245,7 @@ async function renderShortcutPage() {
 }
 
 describe("mitigate now dialog stacking and focus", () => {
-  it("ignores n while a dialog has focus", async () => {
+  it.each([{ key: "n" }, { key: "k", ctrlKey: true }, { key: "k", metaKey: true }])("keeps the rule dialog in control for %o", async (shortcut) => {
     await renderShortcutPage()
 
     fireEvent.click(screen.getByRole("button", { name: "Create FlowSpec rule" }))
@@ -253,9 +253,10 @@ describe("mitigate now dialog stacking and focus", () => {
     const cancel = within(dialog).getByRole("button", { name: "Cancel" })
 
     act(() => cancel.focus())
-    fireEvent.keyDown(cancel, { key: "n" })
+    fireEvent.keyDown(cancel, shortcut)
     await act(async () => {})
 
+    expect(screen.queryByRole("option", { name: /Mitigate now/ })).not.toBeInTheDocument()
     expect(screen.queryByRole("dialog", { name: "Mitigate now" })).not.toBeInTheDocument()
     expect(screen.getByRole("dialog", { name: "Create FlowSpec rule" })).toBeInTheDocument()
   })
