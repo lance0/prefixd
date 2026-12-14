@@ -443,7 +443,9 @@ class at once, then at most one line per class every 60 seconds.
   previous line that logged nothing. The other fields keep their names, but
   `client` is now only the client of the one request that caused the line.
 - `SSO sign-in failed` with `reason` `rate_limited` follows the same limit and
-  has the same field. Other sign-in failures still log one line each.
+  has the same field. Other sign-in failures still log one line each through
+  0.29.1; see [sign-in failure warnings](#sign-in-failure-warnings) for later
+  releases.
 - Do not count log lines to measure refusals, and do not use them to list or
   block client addresses. Alert on
   `rate(prefixd_http_rate_limited_total[5m])`, which counts every refusal by
@@ -452,6 +454,26 @@ class at once, then at most one line per class every 60 seconds.
 The log of an earlier release stays on disk until its container is recreated, or
 until a size limit on the container log or the journal removes it. See
 [log size](deployment.md#log-size) for limits that cover all services.
+
+## Sign-in failure warnings
+
+Through 0.29.1 only rate-limited SSO warnings were sampled. Now all failures
+before ID token validation share one warning every 60 seconds per controller,
+stage, reason and standard OAuth error. The warning about unusable signing
+keys has a separate window. ID token, role, grant and session failures still
+log individually. If saving a new SSO session fails after the callback,
+look for `stage=session`, `reason=session_store` instead of `request` and
+`http_status`. The success line now waits for that save.
+
+Invalid local credentials now produce `password sign-in failed` at most once
+a minute, even at the default log level. `client` is the TCP peer of the
+sampled request, often a proxy. Attempted usernames no longer appear at debug
+level.
+
+Check alerts that count log lines. `suppressed` counts skipped warnings since
+the previous line across all clients. Without another failure the last count
+never appears. Neither these warnings nor HTTP `4xx` totals give an exact
+count of invalid passwords. See [failed sign-ins](oidc.md#failed-sign-ins).
 
 ## Unknown configuration keys
 

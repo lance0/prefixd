@@ -14,7 +14,7 @@ use utoipa::OpenApi;
 use super::{
     handlers,
     openapi::ApiDoc,
-    ratelimit::{RateLimiter, RefusalLog, rate_limit_middleware},
+    ratelimit::{RateLimiter, rate_limit_middleware},
 };
 use crate::AppState;
 use crate::auth::{AuthBackend, AuthLayer, oidc};
@@ -241,9 +241,10 @@ fn common_layers(router: Router, state: &AppState) -> Router {
             rate_limit_middleware,
         ))
         // Outside the session and rate-limit layers, whose own failures would
-        // otherwise leave a browser on a blank page.
+        // otherwise leave a browser on a blank page. It shares the controller's
+        // per-reason windows with the sign-in handlers.
         .layer(axum::middleware::from_fn_with_state(
-            Arc::<std::sync::Mutex<RefusalLog>>::default(),
+            state.sign_in_failures.clone(),
             oidc::redirect_failures,
         ))
 }

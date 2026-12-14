@@ -194,7 +194,6 @@ impl AuthnBackend for AuthBackend {
                     let _ = Argon2::default()
                         .verify_password(creds.password.expose_secret().as_bytes(), &dummy_hash);
                 }
-                tracing::debug!(username = %creds.username, "operator not found");
                 return Ok(None);
             }
             Err(e) => {
@@ -228,7 +227,6 @@ impl AuthnBackend for AuthBackend {
             tracing::info!(username = %operator.username, "login successful");
             Ok(Some(operator.into()))
         } else {
-            tracing::debug!(username = %creds.username, "invalid password");
             Ok(None)
         }
     }

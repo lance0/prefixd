@@ -55,6 +55,9 @@ pub struct AppState {
     pub scrubber: crate::scrubber::ScrubberController,
     /// Set only when directory sign-in is configured.
     pub issuer: Option<crate::auth::oidc::IssuerAccess>,
+    /// Bounded, per-category warnings for sign-in failures a client can
+    /// repeat. Local to this controller; never keyed by client or input.
+    pub sign_in_failures: Arc<crate::auth::SignInFailures>,
     /// Bounded VPN family probes shared by health and admission pre-checks.
     pub vpn_probes: crate::bgp::VpnProbeCache,
     /// Directory containing config files (for hot-reload)
@@ -122,6 +125,7 @@ impl AppState {
             flowspec_export_evidence: Default::default(),
             scrubber,
             issuer,
+            sign_in_failures: Default::default(),
             db_pool,
             config_dir,
             vpn_probes: Default::default(),

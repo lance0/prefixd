@@ -1,8 +1,11 @@
 mod backend;
+mod failures;
 pub mod oidc;
 pub mod token;
 
 pub use backend::{AuthBackend, Credentials, SessionId, SessionUser};
+pub(crate) use failures::Repeatable;
+pub use failures::SignInFailures;
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, header::SET_COOKIE};

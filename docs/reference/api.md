@@ -2478,7 +2478,11 @@ Content-Type: application/json
 Sets a session cookie for subsequent requests. Every sign-in gets a new session
 ID, including when it replaces an existing session.
 
-**Response (401 Unauthorized):** Invalid credentials.
+**Response (401 Unauthorized):** Invalid credentials. A refusal logs
+`password sign-in failed` at most once every 60 seconds, with the transport peer
+and a `suppressed` count. It never logs the attempted username or password, and
+an unknown username looks the same as a wrong password. See
+[failed sign-ins](../how-to/oidc.md#failed-sign-ins).
 
 **Response (403 Forbidden):** `http.auth.mode: none` disables named login. The
 request is rejected before operator lookup or the username login throttle.
@@ -4370,7 +4374,8 @@ warning `rate limit exceeded`, and then that class logs at most one more every
 Only a later rejection can report `suppressed`. When a flood stops, the
 rejections after its last line stay out of the log until the class rejects
 another request, and are never logged if the controller stops first. Use the
-metric for totals and alerts.
+metric for totals and alerts. Failed sign-ins have their own per-reason windows;
+see [failed sign-ins](../how-to/oidc.md#failed-sign-ins).
 
 ## Manual scrubber diversion
 

@@ -286,10 +286,22 @@ backups.
 
 After a failed sign-in, the login page shows a fixed message. The controller logs
 `SSO sign-in failed` with a `stage` and a `reason`. It never logs the issuer's own
-text. Requests refused by the [rate limiter](../reference/api.md#rate-limiting)
-(`stage` `request`, `reason` `rate_limited`) share one line every 60 seconds.
-Its `suppressed` field counts the ones since the previous line that logged
-nothing.
+text.
+
+Before ID token validation, a browser can repeat failures without an account.
+The controller warns at most once every 60 seconds for each combination of
+`stage`, `reason` and standard `oauth_error`. That includes [rate-limited
+requests](../reference/api.md#rate-limiting), issuer discovery and token
+exchange. ID token, role, grant and session failures still log every time.
+`suppressed` counts failures that logged nothing since the previous warning,
+across all clients. Only a later failure reports them.
+
+A failed password sign-in at `POST /v1/auth/login` logs `password sign-in failed`
+with the same limit. It has `client`, the TCP peer of the request that caused the
+line (behind a reverse proxy, the proxy), and `suppressed`. It never includes the
+attempted username or password, including at debug, because people sometimes type
+a password in the username field. An unknown username and a wrong password
+produce the same line. Failed sign-ins are not written to the audit log.
 
 | `sso_error` in the URL | What to check |
 | --- | --- |
@@ -304,8 +316,9 @@ nothing.
 
 If the issuer publishes an RSA key that prefixd cannot use, the log also has
 `ignored unusable SSO issuer signing keys`. `rsa_key_too_small` and
-`rsa_key_invalid` count those keys. Sign-ins still work if the issuer signs with
-another key.
+`rsa_key_invalid` count those keys in the sampled response. This warning has
+its own 60-second window. Sign-ins still work if the issuer signs with another
+key.
 
 If nginx cannot reach the dashboard, the user sees an nginx error, because nothing
 can serve the login page.
