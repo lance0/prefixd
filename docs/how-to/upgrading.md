@@ -1,8 +1,12 @@
 # Upgrade Guide
 
-Upgrading from 0.28.0? Follow [v0.28.0 → 0.29.0](#v0280--0290). It gives the
-checks to run first, then the upgrade in order. Without SSO, its first four
-steps are the whole upgrade.
+Upgrading from 0.29.0? Follow [v0.29.0 → 0.29.1](#v0290--0291). It fixes a crash,
+so upgrade soon. There is no migration.
+
+Upgrading from 0.28.0? Follow [v0.28.0 → 0.29.0](#v0280--0290), then
+[v0.29.0 → 0.29.1](#v0290--0291). The first gives the checks to run first, then
+the upgrade in order. Without SSO, its first four steps are the whole upgrade to
+0.29.0.
 
 Upgrading from 0.27.0? Follow [v0.27.0 → 0.28.0](#v0270--0280) first.
 It orders the configuration, database and detector changes for one maintenance
@@ -371,8 +375,9 @@ warning for each unrequested PING reply, and the TLS library for each malformed
 handshake. With the shipped Compose stack, clients connect to nginx instead,
 which does not pass these on.
 
-Later releases hide these warnings by default, but **`RUST_LOG` replaces the
-default**. The earlier Compose file and systemd unit set it, so update your copy:
+From 0.29.1, the default filter hides these warnings, but **`RUST_LOG` replaces
+the default**. The earlier Compose file and systemd unit set it, so update your
+copy:
 
 - **Compose:** use the new `docker-compose.yml`, or change `RUST_LOG` in yours,
   then recreate the controller.
@@ -398,8 +403,9 @@ had withdrawn them. Comparing the speaker's rules before and after
 shows only what differs now, not a rule that was lost and sent again.
 [0.29.0 step 3](#3-check-after-the-upgrade) has both checks.
 
-Releases after 0.29.0 classify by what the speaker held when prefixd read it, so
-a rule lost across a controller restart now shows as a warning and a repair:
+From 0.29.1, prefixd classifies each one by what the speaker held when prefixd
+read it, so a rule lost across a controller restart shows as a warning and a
+repair:
 
 | Speaker held | Counter | Log |
 | --- | --- | --- |
@@ -423,8 +429,8 @@ succeeds, the pass also counts in
 Through 0.29.0, every request refused by the
 [rate limiter](../reference/api.md#rate-limiting) logged a `rate limit exceeded`
 warning. The limiter runs before authentication, so a client without credentials
-could fill the disk. Later releases log the first refusal in a request class at
-once, then at most one line per class every 60 seconds.
+could fill the disk. From 0.29.1, prefixd logs the first refusal in a request
+class at once, then at most one line per class every 60 seconds.
 
 - A `suppressed` field has the number of refusals in that class since its
   previous line that logged nothing. The other fields keep their names, but
@@ -1884,8 +1890,12 @@ deadlines until cleanup resumes. This is not a zero-downtime promise.
 ## Bare Metal Upgrade
 
 ```bash
+(
 # 1. Back up the database
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 
 # 2. Build new version
 git pull origin main
@@ -1904,6 +1914,7 @@ sudo systemctl start prefixd
 # 6. Verify
 prefixdctl status
 prefixdctl migrations
+)
 ```
 
 ---
@@ -2032,6 +2043,245 @@ prefixdctl migrations
 ---
 
 ## Version-Specific Notes
+
+### v0.29.0 → 0.29.1
+
+Upgrade soon. Through 0.29.0, many overlapping API requests could crash the
+controller, and the requests did not need an account. Until you upgrade, let only
+trusted networks reach the API, and do not raise `http.rate_limit`. The
+[0.29.1 changelog](../../CHANGELOG.md) says who can trigger the crash and what was
+tested.
+
+This patch replaces the controller and the dashboard:
+
+- **No migration.** The schema stays at version 27. Controllers that share a
+  database can be upgraded one at a time, standbys first, and
+  [going back to 0.29.0](#going-back-to-0290) needs no database restore.
+- **No configuration file change.** A 0.29.0 `prefixd.yaml` loads as it is. Only
+  `RUST_LOG`, in the Compose file and the systemd unit, changes.
+- **No speaker change.** rustbgpd 0.83.0 remains the minimum and the Compose pin,
+  and GoBGP is unchanged. The bundled alert rules and dashboards are unchanged
+  too. Keep the POP, `mode` and speaker target as they are.
+
+**From a release older than 0.29.0,** follow the sections for your release in
+order first, up to and including step 3 of [v0.28.0 → 0.29.0](#v0280--0290).
+Migration 027 in that section is one-way and needs every controller stopped. Then
+follow this section. Both fit in one maintenance window, with inputs paused.
+
+#### Before the 0.29.1 upgrade
+
+1. **Find every `RUST_LOG` you set yourself.** It replaces the default log filter,
+   so an old value keeps the [library warnings](#library-warnings-from-clients)
+   that clients can cause without limit. Look in your own Compose files, a systemd
+   drop-in and `/etc/default/prefixd`. A `log_level` with per-target directives
+   needs the same change.
+2. **Update alerts and log searches:**
+
+   | If you use | Change |
+   | --- | --- |
+   | `prefixd_reconciliation_repairs_total` | Remove any allowance for controller restarts, and add `prefixd_lease_readds_total{status="error"}` to an alert on errors. See [lease re-adds and repairs](#lease-re-adds-and-repairs) |
+   | Counts of `rate limit exceeded`, or of `SSO sign-in failed` with `reason` `rate_limited` | Use `prefixd_http_rate_limited_total`. See [rate-limit warnings](#rate-limit-warnings) |
+   | `failed to repair blackhole route` | Search for `failed to re-announce blackhole route` |
+
+3. **Plan the restart.** The speaker keeps running, and its BGP sessions stay up.
+   - **Leased rules**, as in the shipped rustbgpd configuration, stay announced
+     only until the old controller's lease runs out: as little as 40 seconds after
+     it exits, with the default 60-second lease. If the new controller starts
+     later, rustbgpd withdraws them until it adds them again. Pull or build first.
+   - **Unleased rules**, including every GoBGP rule, stay announced, and can
+     outlive their TTL until the new controller starts.
+   - **Scrubber diversions** end at this restart, as at every controller restart.
+
+   See [controller restart](#controller-restart).
+
+#### Install 0.29.1 with Compose
+
+Run these in the deployment's checkout, keeping your configuration and overrides.
+For GoBGP, set `PREFIXD_PROFILE=gobgp` and `PREFIXD_SERVICE=prefixd-gobgp`:
+
+```bash
+export PREFIXD_PROFILE=rustbgpd
+export PREFIXD_SERVICE=prefixd-rustbgpd
+export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.1
+export PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:0.29.1
+
+(
+set -e
+# 1. Back up the database
+mkdir -p .prefixd
+chmod 700 .prefixd
+backup=".prefixd/prefixd-pre-0.29.1-$(date -u +%Y%m%dT%H%M%SZ).sql"
+( umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd > "$backup" ) && test -s "$backup" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+
+# 2. Update the checkout, which brings the new RUST_LOG in docker-compose.yml
+git fetch --tags origin
+git checkout --detach v0.29.1
+
+# 3. Pull the images and check your configuration while 0.29.0 still runs
+docker compose --profile "$PREFIXD_PROFILE" pull "$PREFIXD_SERVICE" dashboard init
+docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check
+)
+```
+
+The block stops at the first step that fails, and 0.29.0 keeps running. Go on only
+if its last step printed `configuration OK:`. If you keep your own Compose file, copy
+the `RUST_LOG` line from the new one. Then replace the controller and dashboard:
+
+```bash
+docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build \
+  "$PREFIXD_SERVICE" dashboard
+```
+
+Record the new images in `.env`, or a plain `docker compose up -d` from another
+shell goes back to the version that `.env` names. Run the `.env` block at the end
+of [0.29.0 step 3](#3-check-after-the-upgrade) in this shell. Every line it prints
+must end in `:0.29.1`.
+
+#### Install 0.29.1 on bare metal
+
+For the backup, use your service's `DATABASE_URL`, or its
+`storage.connection_string`, **without the password**. Keep the host, port,
+database and any `?` options. `pg_dump` asks for the password, so it stays out of
+the process list and the shell history.
+
+The block stops at the first step that fails, and a failed or empty backup stops it
+before it changes anything. A failure before `systemctl stop` leaves 0.29.0 running.
+**A failure after `systemctl stop` leaves the service stopped,** and rustbgpd then
+withdraws leased rules when the lease runs out. Fix the error at once and run the
+`cp` and `systemctl start` lines again. If you cannot, run
+`sudo systemctl start prefixd` to start the binary that is installed, and check
+which one with `prefixd --version`.
+
+`install` replaces the whole unit. If you edited yours in place, skip that line
+and change only its `RUST_LOG`:
+
+```bash
+(
+set -e
+backup="prefixd-pre-0.29.1-$(date -u +%Y%m%dT%H%M%SZ).sql"
+( umask 077; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "$backup" ) && test -s "$backup" ||
+  { echo "FAIL: no backup, so nothing was changed" >&2; exit 1; }
+git fetch --tags origin
+git checkout --detach v0.29.1
+cargo build --release --locked
+sudo install -m 0644 dist/systemd/prefixd.service /etc/systemd/system/prefixd.service
+sudo systemctl daemon-reload
+sudo systemctl stop prefixd
+sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
+sudo systemctl start prefixd
+)
+```
+
+#### Check the 0.29.1 upgrade
+
+First wait until the controller answers. nginx can return `502` for about 10 seconds
+after the controller is replaced. On bare metal, use
+`http://127.0.0.1:8080/v1/ready`, the default listener:
+
+```bash
+(
+end=$((SECONDS + 120))
+while [ "$SECONDS" -lt "$end" ]; do
+  ready=$(curl -sS --max-time 5 http://localhost/v1/ready 2>&1)
+  case $ready in *'"status":"ready"'* | *'"status":"standby"'*) echo "$ready"; exit 0 ;; esac
+  sleep 2
+done
+echo "FAIL: the controller is not up after 2 minutes. Last answer: $ready" >&2; exit 1
+)
+```
+
+It must print `{"status":"ready"}` on the active controller, or
+`{"status":"standby"}` on a standby, which answers `503` by design. On `FAIL:`, read
+the controller's log before you go on.
+
+Then, on every controller, check the version, log filter and schema. With Compose:
+
+```bash
+curl -fsS http://localhost/v1/health
+docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" printenv RUST_LOG
+docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" prefixdctl migrations
+```
+
+On bare metal, read the version from the controller's own listener, here the default
+one, and the filter from the running process:
+
+```bash
+curl -fsS http://127.0.0.1:8080/v1/health
+sudo cat "/proc/$(systemctl show -p MainPID --value prefixd)/environ" |
+  tr '\0' '\n' | grep '^RUST_LOG='
+```
+
+There, `prefixdctl migrations` connects to the database itself. Use the same address
+as for the backup, again without the password. The block asks for it, which keeps it
+out of the process list and the shell history:
+
+```bash
+(
+printf 'Database password: ' >&2
+read -rs PGPASSWORD
+export PGPASSWORD
+DATABASE_URL='postgres://prefixd@localhost:5432/prefixd' prefixdctl migrations
+)
+```
+
+Both kinds of install must show `"version":"0.29.1"`, version 27 as the last migration, and a
+`RUST_LOG` with **all five** of these targets:
+
+- `h2::proto::ping_pong=error`
+- `h2::proto::streams=error`
+- `rustls::check=error`
+- `rustls::common_state=error`
+- `rustls::msgs::handshake=error`
+
+An unset or blank `RUST_LOG`, which prints nothing or an empty value, is also right
+if `log_level` is a plain `info` or `warn`: 0.29.1 then applies the same protection
+itself.
+
+Then read the reconciliation counters, which start at `0` with the process:
+
+```bash
+docker compose exec -T prometheus wget -qO- http://prefixd:8080/metrics |
+  grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
+```
+
+On bare metal, read them from the controller's own listener, here the default one:
+
+```bash
+curl -fsS http://127.0.0.1:8080/metrics |
+  grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
+```
+
+On the active controller:
+
+- `prefixd_reconciliation_runs_total{status="success"}` must be above `0`. The first
+  pass can take a moment, so if it is still `0`, read the counters again. Every
+  `status="error"` series must stay `0`.
+- `prefixd_lease_readds_total{status="success"}` rises by one for each leased rule
+  and leased blackhole that the speaker still held. It stays `0` on GoBGP, without
+  leases and in dry-run.
+- `prefixd_reconciliation_repairs_total{status="success"}` must be `0`. If it is
+  not, the speaker had lost or changed a rule, most often because the lease ran out
+  during the restart. The log names each one with a `repairing local` warning.
+
+Finally, run the authenticated health check from
+[0.29.0 step 3](#3-check-after-the-upgrade) on the active controller. Local speaker
+acceptance does not prove router enforcement.
+
+**A healthy standby** does not reconcile, so all of these counters stay `0`, and the
+authenticated health check reports `FAIL: status is standby`. That is expected. When
+you replace the active controller, an upgraded standby takes over: run the checks for
+the active controller on the one that now answers `ready`.
+
+#### Going back to 0.29.0
+
+0.29.0 runs on the same database, without a restore, but it brings the crash and
+the log floods back. Set both image variables to `0.29.0`, run the same
+`docker compose up` command, and record the images in `.env` again. On bare metal,
+install the 0.29.0 binaries. The new `RUST_LOG` also works with 0.29.0, but do not
+leave it blank: 0.29.0 then logs nothing. Put back your old alert on the repair
+counter: 0.29.0 raises it for every leased rule at each restart, and does not export
+`prefixd_lease_readds_total`.
 
 ### v0.28.0 → 0.29.0
 
@@ -2749,7 +2999,8 @@ directory accounts, and `prefixd --check` and startup print no OIDC warnings.
 Local accounts, API tokens and audit actors carry over, and a dashboard that
 was signed in stays signed in until its existing 7-day expiry. Keep the final
 backup and the 0.28.0 images until you no longer need to
-[roll back](#6-rollback-and-downgrade).
+[roll back](#6-rollback-and-downgrade). Then continue with
+[v0.29.0 → 0.29.1](#v0290--0291), which fixes a crash.
 
 #### 5. Optional: enable directory sign-in (SSO)
 
@@ -3946,12 +4197,17 @@ it, and wait for the running 0.26.0 controller to repair its rules as above.
 Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.27.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 `leased_flowspec` defaults to `false`, so `/etc/prefixd/prefixd.yaml` stays
@@ -4035,12 +4291,17 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.26.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the 0.26.0 upgrade
@@ -4152,12 +4413,17 @@ global floor), and wait for one reconciliation pass of the running 0.24.0
 controller. Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.25.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 Ensure `/etc/prefixd/correlation.yaml` exists if the deployment relies on
@@ -4332,12 +4598,17 @@ Upgrade rustbgpd to 0.81.0 as its release notes describe and wait for one
 reconciliation pass of the running 0.23.1 controller, as above. Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.24.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 Then copy `grafana/prometheus-alerts.yml` to your Prometheus and reload it.
@@ -4434,12 +4705,17 @@ recreated.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.23.1
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 Then copy `grafana/prometheus-alerts.yml` to your Prometheus and reload it.
@@ -4553,12 +4829,17 @@ Upgrade rustbgpd to 0.80.1 as its release notes describe and wait for one
 reconciliation pass of the running 0.22.1 controller, as above. Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.23.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the 0.23.0 upgrade
@@ -4634,12 +4915,17 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.22.1
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 Then copy `grafana/prometheus-alerts.yml` to your Prometheus and reload it.
@@ -4720,12 +5006,17 @@ For GoBGP, use profile `gobgp` and service `prefixd-gobgp`.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.22.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the 0.22.0 upgrade
@@ -4828,12 +5119,17 @@ Upgrade rustbgpd to 0.79.0 as its release notes describe and wait for one
 reconciliation pass of the running 0.20.0 controller, as above. Then:
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 git fetch --tags && git checkout v0.21.0
 cargo build --release --locked
 sudo systemctl stop prefixd
 sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 sudo systemctl start prefixd
+)
 ```
 
 #### Check the upgrade
@@ -5012,7 +5308,11 @@ GoBGP process starts with an empty RIB.
 #### Bare metal
 
 ```bash
-pg_dump -U prefixd prefixd > backup-$(date +%F).sql
+(
+# Your DATABASE_URL without the password; pg_dump asks for it
+( umask 077; set -C; pg_dump 'postgres://prefixd@localhost:5432/prefixd' > "backup-$(date +%F).sql" ) &&
+  test -s "backup-$(date +%F).sql" ||
+  { echo "FAIL: no new backup, so nothing was changed. Move any backup-$(date +%F).sql away before you retry" >&2; exit 1; }
 sudo cp -a /etc/prefixd /etc/prefixd.v0.19.1
 git fetch --tags && git checkout v0.20.0
 cargo build --release --locked
@@ -5022,6 +5322,7 @@ sudo cp target/release/prefixd target/release/prefixdctl /usr/local/bin/
 # as the service user and with the service's DATABASE_URL:
 prefixd --config /etc/prefixd --adopt-legacy-speaker
 sudo systemctl start prefixd
+)
 ```
 
 #### Verify
