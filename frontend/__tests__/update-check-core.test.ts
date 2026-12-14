@@ -295,6 +295,31 @@ describe("on-demand release check", () => {
     expect(calls).toHaveLength(2)
   })
 
+  it.each([RELEASE_API_URL, UPGRADE_GUIDE_RAW_URL])("aborts an unfinished malformed response from %s", async (target) => {
+    const caller = new AbortController()
+
+    const calls = stubFetch((url) => {
+      if (url !== target) return releaseResponse({ tag_name: "v0.29.1" })
+
+      return new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(Uint8Array.of(0xff))
+        },
+      }))
+    })
+
+    const result = await checkForUpdates("0.28.0", caller.signal)
+
+    if (target === RELEASE_API_URL) {
+      expect(result).toMatchObject({ state: "unavailable", message: expect.stringContaining("read its response") })
+    } else {
+      expect(result).toMatchObject({ state: "update_available", latest: "0.29.1", route: { manualReview: true } })
+    }
+
+    expect(calls.find((call) => call.url === target)?.init?.signal?.aborted).toBe(true)
+    expect(caller.signal.aborted).toBe(false)
+  })
+
   it("rejects a response larger than 1 MiB", async () => {
     const oversized = new Uint8Array(UPDATE_RESPONSE_MAX_BYTES + 1)
 

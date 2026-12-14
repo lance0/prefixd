@@ -252,7 +252,6 @@ async function fetchBoundedText(url: string, signal?: AbortSignal): Promise<stri
     })
 
     if (response.status !== 200) {
-      deadline.abort()
       throw new UpdateCheckError(response.status === 429
         ? "GitHub rate-limited the request. Try again later."
         : `GitHub returned HTTP ${response.status}.`)
@@ -267,6 +266,8 @@ async function fetchBoundedText(url: string, signal?: AbortSignal): Promise<stri
     throw new UpdateCheckError("Could not reach GitHub or read its response.")
   } finally {
     clearTimeout(timer)
+    // A failed decode can release the reader before the response ends.
+    deadline.abort()
   }
 }
 
@@ -287,7 +288,6 @@ async function readBoundedText(response: Response): Promise<string> {
       bytes += value.byteLength
 
       if (bytes > UPDATE_RESPONSE_MAX_BYTES) {
-        await reader.cancel()
         throw new UpdateCheckError("GitHub's response exceeded the 1 MiB limit.")
       }
 
