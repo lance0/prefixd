@@ -520,7 +520,7 @@ prefixd --check --config /etc/prefixd
 Each line names the file and the full key path:
 
 ```text
-/etc/prefixd/prefixd.yaml: unknown key `guardrails.max_port`; ignored in this release, refused in the next
+/etc/prefixd/prefixd.yaml: unknown key `guardrails.max_port`; ignored
 ```
 
 Startup and reload log the same keys as warnings. Only key paths are reported,
