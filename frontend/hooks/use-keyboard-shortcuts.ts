@@ -1,7 +1,8 @@
 "use client"
 
 import { useEffect, useCallback, useRef } from "react"
-import { useRouter } from "next/navigation"
+import { usePathname, useRouter } from "next/navigation"
+import { requestMitigateNow } from "@/lib/mitigate-now"
 
 interface KeyboardShortcutsOptions {
   onCommandPalette?: () => void
@@ -13,6 +14,7 @@ interface KeyboardShortcutsOptions {
 
 export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onToggleHelp, canMitigate = false }: KeyboardShortcutsOptions = {}) {
   const router = useRouter()
+  const pathname = usePathname()
   const gPressedRef = useRef(false)
   const gTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -30,6 +32,10 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
       ) {
         return
       }
+
+      // The modal owns keyboard interaction, including when a child control
+      // moves focus into a portal. The palette must not stack a second form.
+      if (document.querySelector(':is([role="dialog"], [role="alertdialog"])[data-state="open"]')) return
 
       // Cmd/Ctrl + K for command palette
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
@@ -57,7 +63,7 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
       // n for Mitigate Now, for roles that can create a mitigation
       if (canMitigate && e.key === "n" && !e.metaKey && !e.ctrlKey) {
         e.preventDefault()
-        router.push("/mitigations?mitigate=true")
+        requestMitigateNow(pathname, router)
 
         return
       }
@@ -122,7 +128,7 @@ export function useKeyboardShortcuts({ onCommandPalette, onToggleSidebar, onTogg
         }
       }
     },
-    [router, onCommandPalette, onToggleSidebar, onToggleHelp, canMitigate],
+    [router, pathname, onCommandPalette, onToggleSidebar, onToggleHelp, canMitigate],
   )
 
   useEffect(() => {

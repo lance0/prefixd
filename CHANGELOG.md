@@ -28,6 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On the Mitigations page, `n` and **Mitigate now** in the command palette
+  reopen the form without clearing filters. On phones, each audit entry gives
+  the actor a full line instead of squeezing the name between columns.
 - **Failed password sign-ins are visible at the default log level.** The
   controller warns at most once a minute, with the transport peer and a count
   of skipped warnings. It no longer logs attempted usernames at debug level.

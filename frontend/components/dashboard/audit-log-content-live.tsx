@@ -36,19 +36,22 @@ function AuditRow({ entry, isExpanded, onToggle }: {
     <Fragment>
       <TableRow
         data-state={isExpanded ? "selected" : undefined}
-        className={cn(isTruncated && "cursor-pointer")}
+        className={cn(
+          "max-md:grid max-md:grid-cols-[1fr_auto] max-md:items-center max-md:gap-2 max-md:p-3 max-md:[&>td]:p-0",
+          isTruncated && "cursor-pointer",
+        )}
         onClick={onToggle}
       >
         <TableCell className="whitespace-nowrap text-muted-foreground tabular-nums">
           <time dateTime={entry.timestamp}>{formatTime(entry.timestamp)}</time>
         </TableCell>
-        <TableCell>
+        <TableCell className="col-span-2 min-w-0 [overflow-wrap:anywhere]">
           <ActorBadge type={entry.actor_type} name={entry.actor_id || "system"} />
         </TableCell>
-        <TableCell>
-          {tone === "neutral" ? <Tag>{entry.action}</Tag> : <StatusPill tone={tone}>{entry.action}</StatusPill>}
+        <TableCell className="col-span-2 min-w-0">
+          {tone === "neutral" ? <Tag className="max-md:whitespace-normal max-md:wrap-anywhere">{entry.action}</Tag> : <StatusPill tone={tone}>{entry.action}</StatusPill>}
         </TableCell>
-        <TableCell className="font-mono">
+        <TableCell className="col-start-2 row-start-1 min-w-0 font-mono max-md:text-right max-md:[&>*]:max-w-32">
           {entry.target_id ? (
             entry.target_type === "mitigation" ? (
               <Link
@@ -67,9 +70,9 @@ function AuditRow({ entry, isExpanded, onToggle }: {
             <span className="text-muted-foreground">{MISSING}</span>
           )}
         </TableCell>
-        <TableCell className="max-w-[300px] text-muted-foreground">
+        <TableCell className="col-span-2 min-w-0 text-muted-foreground md:max-w-[300px]">
           <span className="flex items-center gap-1">
-            <span className="truncate font-mono text-xs">{detailsStr}</span>
+            <span className={cn("font-mono text-xs", isTruncated ? "truncate" : "wrap-anywhere md:truncate")}>{detailsStr}</span>
             {isTruncated ? (
               <button
                 type="button"
@@ -85,9 +88,9 @@ function AuditRow({ entry, isExpanded, onToggle }: {
         </TableCell>
       </TableRow>
       {isExpanded && (
-        <TableRow className="hover:bg-transparent">
-          <TableCell colSpan={5} className="py-3">
-            <pre className="max-h-[300px] overflow-auto whitespace-pre-wrap rounded-md bg-muted/50 p-3 font-mono text-xs">
+        <TableRow className="hover:bg-transparent max-md:block">
+          <TableCell colSpan={5} className="py-3 max-md:block">
+            <pre className="max-h-[300px] overflow-auto whitespace-pre-wrap wrap-anywhere rounded-md bg-muted/50 p-3 font-mono text-xs">
               {JSON.stringify(entry.details, null, 2)}
             </pre>
           </TableCell>
@@ -309,17 +312,17 @@ export function AuditLogContentLive() {
         )
       ) : (
         <>
-          <Table>
-            <TableHeader>
-              <TableRow className="hover:bg-transparent">
+          <Table className="max-md:block">
+            <TableHeader className="max-md:block">
+              <TableRow className="hover:bg-transparent max-md:flex max-md:flex-wrap max-md:items-center max-md:justify-between max-md:[&>th]:flex max-md:[&>th]:items-center max-md:[&>th]:px-2">
                 {sortHeader("timestamp", `Time (${timeZone})`)}
                 {sortHeader("actor", "Actor")}
                 {sortHeader("action", "Action")}
                 {sortHeader("target", "Target")}
-                <TableHead>Details</TableHead>
+                <TableHead className="max-md:sr-only">Details</TableHead>
               </TableRow>
             </TableHeader>
-            <TableBody>
+            <TableBody className="max-md:block">
               {paginatedLogs.map((entry) => (
                 <AuditRow
                   key={entry.audit_id}

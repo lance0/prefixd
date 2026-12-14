@@ -9,7 +9,6 @@ import { LoadingRows } from "@/components/dashboard/states"
 export default function MitigationsPage() {
   const searchParams = useSearchParams()
   const ipSearch = searchParams.get("ip")
-  const openMitigate = searchParams.get("mitigate") === "true"
 
   return (
     <div className="space-y-6">
@@ -18,7 +17,7 @@ export default function MitigationsPage() {
         description="FlowSpec intent for this POP. Withdrawal is recorded locally; router convergence is not verified here."
       />
       <Suspense fallback={<div className="rounded-md border bg-card"><LoadingRows label="Loading mitigations" rows={5} /></div>}>
-        <MitigationsContentLive initialSearch={ipSearch} initialMitigateOpen={openMitigate} />
+        <MitigationsContentLive initialSearch={ipSearch} />
       </Suspense>
     </div>
   )
