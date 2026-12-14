@@ -56,9 +56,14 @@ if args[:3] == ["buildx", "imagetools", "create"]:
         with open(os.environ["TEST_LOG"], "a") as log:
             log.write(" ".join(args[3:]) + "\n")
 elif args[:3] == ["buildx", "imagetools", "inspect"]:
-    print(json.dumps(images[args[3]]))
+    if "{{json .Image}}" in args:
+        print(json.dumps({f"linux/{a}": {"os": "linux", "architecture": a, "config": {"Labels": {
+            "org.opencontainers.image.version": "1.2.3", "org.opencontainers.image.revision": "c"*40
+        }}} for a in ("amd64", "arm64")}))
+    else:
+        print(json.dumps(images[args[3]]))
 elif args[:2] == ["image", "inspect"]:
-    print("1.2.3")
+    print("c" * 40 if ".revision" in args[-1] else "1.2.3")
 elif args[0] == "run":
     name = "prefixdctl" if "prefixdctl" in args else "prefixd"
     print({"--version": name + " 1.2.3", "-u": "999"}.get(args[-1], "container"))
@@ -67,7 +72,7 @@ elif args[0] == "port":
 else:
     assert args[0] in ("pull", "rm"), args
 """
-REPO = "ghcr.io/example/prefixd"
+REPO = "ghcr.io/lance0/prefixd"
 
 
 def index(digest, *architectures):
@@ -237,6 +242,7 @@ class FakeDockerTests(unittest.TestCase):
             env={
                 **os.environ,
                 "PATH": f"{self.bin}:{os.environ['PATH']}",
+                "GITHUB_REPOSITORY": "example/prefixd",
                 "TEST_IMAGES": json.dumps(self.images),
                 "TEST_LOG": str(self.root / "log"),
             },
@@ -314,11 +320,22 @@ class JoinImageTests(FakeDockerTests):
 
 class InstallContractTests(FakeDockerTests):
     DIGEST = f"sha256:{'d' * 64}"
+    COMMIT = "c" * 40
 
     def setUp(self):
         super().setUp()
         self.executable(self.bin / "uname", '#!/bin/sh\necho "$TEST_MACHINE"\n')
         self.executable(self.bin / "curl", "#!/bin/sh\nprintf 200\n")
+        self.executable(self.bin / "cosign", "#!/bin/sh\nexit 0\n")
+        self.executable(
+            self.bin / "gh",
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            'if sys.argv[1:2] == ["api"]:\n'
+            f'    print("{self.COMMIT}")\n'
+            "else:\n"
+            '    print("example/prefixd")\n',
+        )
         self.assets = self.root / "assets"
         self.assets.mkdir()
         for architecture, machine in (("amd64", "x86_64"), ("arm64", "aarch64")):
@@ -332,11 +349,53 @@ class InstallContractTests(FakeDockerTests):
                     )
                     tar.add(program, name)
         (self.assets / "prefixd-sbom.cdx.json").write_text('{"bomFormat": "CycloneDX"}')
-        self.checksum()
         repos = (REPO, f"{REPO}-dashboard")
         (self.assets / "image-digests.txt").write_text(
             "".join(f"{repo} {self.DIGEST}\n" for repo in repos)
         )
+        artifacts = {
+            name: "sha256:" + hashlib.sha256((self.assets / name).read_bytes()).hexdigest()
+            for name in (
+                "prefixd-linux-amd64.tar.gz",
+                "prefixd-linux-arm64.tar.gz",
+                "prefixd-sbom.cdx.json",
+            )
+        }
+        manifest = {
+            "schema": "prefixd.release-manifest/v1",
+            "release": {
+                "repository": "lance0/prefixd",
+                "version": "1.2.3",
+                "tag": "v1.2.3",
+                "commit": self.COMMIT,
+                "channel": "stable",
+            },
+            "signing": {
+                "kind": "sigstore-keyless",
+                "issuer": "https://token.actions.githubusercontent.com",
+                "repository": "lance0/prefixd",
+                "workflow": ".github/workflows/release.yml",
+            },
+            "images": {
+                "controller": {"repository": REPO, "index_digest": self.DIGEST},
+                "dashboard": {
+                    "repository": f"{REPO}-dashboard",
+                    "index_digest": self.DIGEST,
+                },
+            },
+            "platforms": ["linux/amd64", "linux/arm64"],
+            "artifacts": artifacts,
+            "speaker": {
+                "rustbgpd": {
+                    "minimum_version": "0.83.0",
+                    "qualified_versions": ["0.83.0"],
+                }
+            },
+            "upgrades": [],
+        }
+        (self.assets / "prefixd-release-manifest.json").write_text(json.dumps(manifest))
+        (self.assets / "prefixd-release-manifest.sigstore.json").write_text("{}\n")
+        self.checksum()
         self.images = {
             f"{repo}{reference}": index(self.DIGEST, "amd64", "arm64")
             for repo in repos
@@ -373,13 +432,18 @@ class InstallContractTests(FakeDockerTests):
         sums = self.assets / "SHA256SUMS"
         lines = sums.read_text().splitlines(keepends=True)
         sums.write_text("".join(line for line in lines if "arm64" not in line))
-        self.refused(self.contract("x86_64"), "prefixd-linux-arm64.tar.gz is not covered")
+        self.refused(self.contract("x86_64"), "SHA256SUMS does not record")
+
+    def test_missing_manifest_has_no_unsigned_fallback(self):
+        (self.assets / "prefixd-release-manifest.json").unlink()
+        self.checksum()
+        self.refused(self.contract("x86_64"), "unsigned releases are not accepted")
 
     def test_index_without_arm64_fails_on_both_architectures(self):
         self.images[f"{REPO}-dashboard@{self.DIGEST}"] = index(self.DIGEST, "amd64")
         for machine in ("x86_64", "aarch64"):
             with self.subTest(machine=machine):
-                self.refused(self.contract(machine), "holds 'linux/amd64'")
+                self.refused(self.contract(machine), "holds linux/amd64")
 
 
 if __name__ == "__main__":

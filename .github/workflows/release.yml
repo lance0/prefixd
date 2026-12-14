@@ -9,7 +9,7 @@ name: Release
 #   A tag pushed with GITHUB_TOKEN starts no workflow, so this same run builds
 #   and publishes the release.
 # - push of a vX.Y.Z tag: a manually tagged commit publishes the same way.
-# - workflow_dispatch: a dry run at the chosen ref. The tag name comes from
+# - workflow_dispatch: a dry run on main. The tag name comes from
 #   Cargo.toml, images are built and smoke-tested but never pushed, and no tag
 #   or release is created.
 #
@@ -22,9 +22,12 @@ name: Release
 # Before anything is tagged or pushed, scripts/release-check.sh requires the
 # tag to equal the Cargo.toml version, the commit to be on main, and the latest
 # ci.yml and interop.yml push runs to have passed on that exact commit.
+# After both image indexes exist, `manifest` builds the release manifest from
+# release/upgrades.json, verifies the tag commit, image digests and platforms,
+# signs it with this workflow's GitHub OIDC identity and verifies the signature.
 # github-actions[bot] publishes the GitHub Release with the CHANGELOG section
-# as its body; an existing release is never overwritten. See
-# docs/project/release-checklist.md.
+# as its body and the manifest as an asset; an existing release is never
+# overwritten. See docs/project/release-checklist.md.
 on:
   workflow_run:
     workflows: [CI]
@@ -122,6 +125,14 @@ jobs:
             exit 1
             ;;
           esac
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ] && [ "$GITHUB_SHA" != "$sha" ]; then
+            echo "::error::main advanced; cannot sign $sha with workflow revision $GITHUB_SHA"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::dispatch the dry run from main"
+            exit 1
+          fi
           scripts/release-check.sh "$tag" "$sha"
           if [ "$publish" = true ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::a GitHub Release for $tag already exists; fix forward with a new version"
@@ -136,6 +147,12 @@ jobs:
             echo "sha=$sha"
           } >>"$GITHUB_OUTPUT"
           echo "Release $tag at $sha (publish=$publish, create tag=$create)"
+
+      - name: Check release policy before tagging
+        if: steps.check.outputs.proceed == 'true' && steps.check.outputs.publish == 'true'
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: scripts/release-manifest.py qualify --version "$VERSION"
 
       - name: Previous release and latest marker
         id: info
@@ -455,9 +472,106 @@ jobs:
           path: digests/
           if-no-files-found: error
 
+  manifest:
+    name: Sign release manifest
+    needs: [verify, binaries, index]
+    if: needs.verify.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      id-token: write # Fulcio keyless certificate for the manifest signature
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      SHA: ${{ needs.verify.outputs.sha }}
+      PUBLISH: ${{ needs.verify.outputs.publish }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      # The hosted runner includes Buildx; inspection does not need a builder.
+      - name: Log in to GitHub Container Registry
+        if: needs.verify.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          pattern: binaries-*
+          path: release-assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Generate, verify and sign the release manifest
+        if: needs.verify.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || {
+            echo "::error::manifest checkout is not the verified release commit"
+            exit 1
+          }
+          tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)"
+          [ "$tagged" = "$SHA" ] || {
+            echo "::error::$TAG points at $tagged, not the verified commit $SHA"
+            exit 1
+          }
+          cat digests/* | sort > manifest-digests.txt
+          scripts/release-manifest.py generate \
+            --version "$VERSION" --tag "$TAG" --commit "$SHA" \
+            --digests manifest-digests.txt --policy release/upgrades.json \
+            --assets release-assets --out prefixd-release-manifest.json
+          scripts/release-manifest.py validate \
+            --manifest prefixd-release-manifest.json \
+            --expected-version "$VERSION" --expected-tag "$TAG" \
+            --expected-commit "$SHA" --signing-repository "$GH_REPO"
+          scripts/release-manifest.py check-registry \
+            --manifest prefixd-release-manifest.json --tag "$TAG"
+          scripts/release-manifest.py sign \
+            --manifest prefixd-release-manifest.json \
+            --bundle prefixd-release-manifest.sigstore.json
+          scripts/release-manifest.py verify-signature \
+            --manifest prefixd-release-manifest.json \
+            --bundle prefixd-release-manifest.sigstore.json \
+            --commit "$SHA"
+
+      - name: Dry-run manifest tooling without publishing
+        if: needs.verify.outputs.publish != 'true'
+        run: scripts/release-manifest-dry-run.sh "$SHA"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          name: release-manifest
+          path: |
+            prefixd-release-manifest.json
+            prefixd-release-manifest.sigstore.json
+          if-no-files-found: error
+
   release:
     name: Publish GitHub Release
-    needs: [verify, binaries, index]
+    needs: [verify, binaries, index, manifest]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -486,11 +600,20 @@ jobs:
           path: digests
           merge-multiple: true
 
+      - uses: actions/download-artifact@v8
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          name: release-manifest
+          path: release-assets
+
       - name: Join checksums
         run: |
           cd release-assets
           cat SHA256SUMS.amd64 SHA256SUMS.arm64 > SHA256SUMS
           rm SHA256SUMS.amd64 SHA256SUMS.arm64
+          if [ "$PUBLISH" = true ]; then
+            sha256sum prefixd-release-manifest.json prefixd-release-manifest.sigstore.json >> SHA256SUMS
+          fi
 
       - name: Assemble release body
         run: |
@@ -514,6 +637,12 @@ jobs:
             else
               echo "- dry run: no images pushed"
             fi
+            if [ "$PUBLISH" = true ]; then
+              echo
+              echo "Signed release manifest: \`prefixd-release-manifest.json\` and"
+              echo "\`prefixd-release-manifest.sigstore.json\`. Verify it with the"
+              echo "[release manifest reference]($GITHUB_SERVER_URL/$GH_REPO/blob/$TAG/docs/reference/release-manifest.md)."
+            fi
             echo
             echo "SHA256SUMS:"
             echo
@@ -534,7 +663,9 @@ jobs:
           set -euo pipefail
           cd release-assets
           expected=(SHA256SUMS prefixd-linux-{amd64,arm64}.tar.gz prefixd-sbom.cdx.json)
-          if [ "$PUBLISH" = true ]; then expected+=(image-digests.txt); fi
+          if [ "$PUBLISH" = true ]; then
+            expected+=(image-digests.txt prefixd-release-manifest.json prefixd-release-manifest.sigstore.json)
+          fi
           for f in *; do
             if [ ! -f "$f" ] || [ -L "$f" ]; then
               echo "::error::$f is not a regular file"
@@ -549,7 +680,11 @@ jobs:
             exit 1
           fi
           # --check alone accepts a valid subset, e.g. an empty arm64 manifest.
-          diff <(printf '%s\n' prefixd-linux-{amd64,arm64}.tar.gz prefixd-sbom.cdx.json | sort) \
+          hashed=(prefixd-linux-{amd64,arm64}.tar.gz prefixd-sbom.cdx.json)
+          if [ "$PUBLISH" = true ]; then
+            hashed+=(prefixd-release-manifest.json prefixd-release-manifest.sigstore.json)
+          fi
+          diff <(printf '%s\n' "${hashed[@]}" | sort) \
             <(awk '{print $2}' SHA256SUMS | sort)
           sha256sum --check --strict SHA256SUMS
 
@@ -566,10 +701,11 @@ jobs:
           else
             flags=(--latest=false) # a backported patch leaves releases/latest alone
           fi
+          assets=(release-assets/{SHA256SUMS,prefixd-linux-amd64.tar.gz,prefixd-linux-arm64.tar.gz,prefixd-sbom.cdx.json,image-digests.txt})
+          assets+=(release-assets/prefixd-release-manifest.json release-assets/prefixd-release-manifest.sigstore.json)
           # Fails if a release for this tag already exists; nothing is overwritten.
           gh release create "$TAG" --verify-tag "${flags[@]}" \
-            --title "$TAG" --notes-file release-body.md \
-            release-assets/{SHA256SUMS,prefixd-linux-amd64.tar.gz,prefixd-linux-arm64.tar.gz,prefixd-sbom.cdx.json,image-digests.txt}
+            --title "$TAG" --notes-file release-body.md "${assets[@]}"
 
   install-contract:
     name: Install contract
