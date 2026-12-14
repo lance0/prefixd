@@ -78,11 +78,8 @@ class Profiles(unittest.TestCase):
             compose_default("PREFIXD_DASHBOARD_IMAGE"),
             f"ghcr.io/lance0/prefixd-dashboard:{release}",
         )
-        clean = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("PREFIXD_IMAGE", "PREFIXD_DASHBOARD_IMAGE")
-        }
+        # Empty values select :- defaults without falling back to the checkout's .env.
+        clean = {**os.environ, "PREFIXD_IMAGE": "", "PREFIXD_DASHBOARD_IMAGE": ""}
         services = self.model("gobgp", env=clean)["services"]
         self.assertEqual(services["prefixd-gobgp"]["image"], compose_default("PREFIXD_IMAGE"))
         self.assertEqual(services["init"]["image"], compose_default("PREFIXD_IMAGE"))
