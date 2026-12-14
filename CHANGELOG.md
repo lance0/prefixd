@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Compose installs a release, not moving main builds.** The controller,
+  initializer and dashboard defaults in `docker-compose.yml` now name the
+  release tag, and `scripts/release-prepare.sh` moves them with each version.
+  A deployment that intentionally follows main must set `PREFIXD_IMAGE` and
+  `PREFIXD_DASHBOARD_IMAGE` to the `main` tags before pulling; otherwise it
+  moves to the release pinned in this checkout. See
+  [Compose release pins and healthchecks](docs/how-to/upgrading.md#compose-release-pins-and-healthchecks).
+  The nginx, PostgreSQL, Prometheus and Grafana services are now versioned
+  digest pins; use a Compose override file for another build. Both controller
+  profiles add a `/v1/ready` healthcheck.
 - **Check sign-in log alerts.** Repeated directory sign-in failures before
   token validation now share a warning per reason each minute. Use
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
@@ -30,6 +40,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs the all-features Rust tests and one Compose quickstart on the rustbgpd
   profile there; the speaker, browser and router interop suites still run on
   amd64 only.
+
+### Changed
+
+- **Compose defaults to the latest release.** `docker-compose.yml` names the
+  release tag for the controller, initializer and dashboard images, and
+  `scripts/release-prepare.sh` bumps those defaults with the version. `main`
+  and `latest` stay the development channel through
+  `PREFIXD_IMAGE`/`PREFIXD_DASHBOARD_IMAGE` overrides. The nginx, PostgreSQL,
+  Prometheus and Grafana dependencies are pinned by version and digest, and both
+  controller profiles probe `/v1/ready` with a Compose healthcheck.
 
 ### Fixed
 

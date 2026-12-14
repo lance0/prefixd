@@ -174,6 +174,6 @@ interop-fastnetmon:
     lab/interop/run-fastnetmon.sh
 
 # Merging the release PR tags and publishes the release once main CI passes.
-# Prepare a release PR: version bump, Cargo.lock and CHANGELOG roll; commits nothing.
+# Prepare a release PR: version and Compose image bump, Cargo.lock and CHANGELOG roll; commits nothing.
 release-prepare version:
     scripts/release-prepare.sh {{version}}
