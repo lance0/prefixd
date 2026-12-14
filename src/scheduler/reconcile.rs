@@ -664,6 +664,7 @@ impl ReconciliationLoop {
         readd: bool,
         readd_failed: &mut bool,
     ) -> anyhow::Result<()> {
+        use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
 
         self.verified_speaker_binding()?;
@@ -1120,20 +1121,21 @@ impl ReconciliationLoop {
                     continue;
                 }
             };
-            if forced
-                || announced_actions
-                    .get(&nlri_hash)
-                    .map(|(_, action, targets)| (action, targets))
-                    != Some((&action, &targets))
-            {
-                let reason = if forced {
-                    "lease re-add"
-                } else if announced_actions.contains_key(&nlri_hash) {
-                    "action_drift"
+            let observed = announced_actions
+                .get(&nlri_hash)
+                .map(|(_, action, targets)| (action, targets));
+            // A forced re-add of a rule this pass did not read back as wanted,
+            // as after a speaker restart, is still a repair.
+            let held = observed == Some((&action, &targets));
+            if forced || !held {
+                let (reason, attempts) = if held {
+                    ("lease re-add", &LEASE_READDS)
+                } else if observed.is_some() {
+                    ("action_drift", &RECONCILIATION_REPAIRS)
                 } else {
-                    "missing"
+                    ("missing", &RECONCILIATION_REPAIRS)
                 };
-                if forced {
+                if held {
                     tracing::info!(mitigation_id = %mitigation.mitigation_id,
                         nlri_hash = %rule.nlri_hash(), reason, "re-adding leased FlowSpec rule");
                 } else {
@@ -1157,9 +1159,7 @@ impl ReconciliationLoop {
                     };
                     if let Err(e) = announced {
                         forced_failure |= forced;
-                        crate::observability::metrics::RECONCILIATION_REPAIRS
-                            .with_label_values(&["error"])
-                            .inc();
+                        attempts.with_label_values(&["error"]).inc();
                         tracing::error!(
                             mitigation_id = %mitigation.mitigation_id,
                             error = %e,
@@ -1169,9 +1169,7 @@ impl ReconciliationLoop {
                     } else {
                         let backend =
                             crate::observability::metrics::backend_label(self.announcer.backend());
-                        crate::observability::metrics::RECONCILIATION_REPAIRS
-                            .with_label_values(&["success"])
-                            .inc();
+                        attempts.with_label_values(&["success"]).inc();
                         crate::observability::metrics::ANNOUNCEMENTS_TOTAL
                             .with_label_values(&[backend, "announced"])
                             .inc();
@@ -1227,6 +1225,7 @@ impl ReconciliationLoop {
         readd_failed: &mut bool,
         observe: &mut Option<Vec<(uuid::Uuid, ipnet::IpNet)>>,
     ) -> anyhow::Result<()> {
+        use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
 
         let binding = self.verified_speaker_binding()?;
@@ -1454,18 +1453,20 @@ impl ReconciliationLoop {
                 }
                 continue;
             }
-            let reason = if forced {
-                "lease re-add"
+            // As for FlowSpec: forced, but not read back as wanted, is a repair.
+            let held = inventory.routes.contains(&wanted);
+            let (reason, attempts) = if held {
+                ("lease re-add", &LEASE_READDS)
             } else if inventory
                 .routes
                 .iter()
                 .any(|route| route.prefix() == rule.prefix)
             {
-                "drift"
+                ("drift", &RECONCILIATION_REPAIRS)
             } else {
-                "missing"
+                ("missing", &RECONCILIATION_REPAIRS)
             };
-            if forced {
+            if held {
                 tracing::info!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
                     reason, "re-adding leased blackhole route");
             } else {
@@ -1486,9 +1487,7 @@ impl ReconciliationLoop {
             .await
             {
                 Ok(crate::domain::BlackholeAnnouncement::Announced(outcome)) => {
-                    crate::observability::metrics::RECONCILIATION_REPAIRS
-                        .with_label_values(&["success"])
-                        .inc();
+                    attempts.with_label_values(&["success"]).inc();
                     // As at admission (ADR 027 §5): an unleased replace overwrote
                     // a different local route at the prefix. Leased adds refuse
                     // another owner's route, so their replace is our own.
@@ -1504,11 +1503,9 @@ impl ReconciliationLoop {
                     self.notify_withdrawn(&withdrawn).await
                 }
                 Err(error) => {
-                    crate::observability::metrics::RECONCILIATION_REPAIRS
-                        .with_label_values(&["error"])
-                        .inc();
+                    attempts.with_label_values(&["error"]).inc();
                     tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
-                        "failed to repair blackhole route");
+                        "failed to re-announce blackhole route");
                     // An ownership refusal will not clear by re-adding everything
                     // again: report it each pass without re-triggering the re-add.
                     forced_failure |= forced
@@ -6281,6 +6278,131 @@ mod tests {
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.leased_flowspec_adds.load(SeqCst), 6);
         assert!(!lease.take_readd(), "a completed re-add is not retried");
+    }
+
+    /// A forced re-add counts by what the same pass read back: held unchanged is
+    /// a lease re-add; missing or different, as after a speaker restart, is a
+    /// repair. A failed one counts as an error there and stays pending.
+    #[tokio::test]
+    async fn forced_readds_count_as_repairs_unless_the_speaker_held_them_unchanged() {
+        use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        // A second live dispatcher keeps callsites first reached on another
+        // test's thread enabled here.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        // (lease re-adds, repairs), each (success, error).
+        let counts = || {
+            [&LEASE_READDS, &RECONCILIATION_REPAIRS].map(|counter| {
+                ["success", "error"].map(|status| counter.with_label_values(&[status]).get())
+            })
+        };
+        let rose = |before: [[f64; 2]; 2]| {
+            let after = counts();
+            [0, 1].map(|counter| {
+                [0, 1].map(|status| after[counter][status] - before[counter][status])
+            })
+        };
+        // `held`: the speaker's copy is identical, different or absent. A held
+        // copy's generation is known, so only a pending retry forces pass two.
+        for (name, leased, held, reasons) in [
+            ("leased present", true, Some(true), ["lease re-add"; 2]),
+            (
+                "leased different",
+                true,
+                Some(false),
+                ["action_drift", "drift"],
+            ),
+            ("leased missing", true, None, ["missing"; 2]),
+            ("unleased missing", false, None, ["missing"; 2]),
+        ] {
+            let repair = held != Some(true);
+            for (blackhole, fail) in [(false, false), (false, true), (true, false), (true, true)] {
+                let case = format!("{name}, blackhole={blackhole}, fail={fail}");
+                let repo = Arc::new(MockRepository::new());
+                let speaker = Arc::new(FaultyBlackholes::default());
+                let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+                let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
+                let row = match (blackhole, leased) {
+                    (false, true) => leased_rule_row("192.0.2.10/32"),
+                    (false, false) => action_mitigation("192.0.2.10/32", FlowSpecAction::discard()),
+                    (true, true) => leased_row("192.0.2.1"),
+                    (true, false) => blackhole_row("192.0.2.1"),
+                };
+                repo.insert_mitigation(&row).await.unwrap();
+                if let Some(identical) = held {
+                    let mut observed = row.clone();
+                    if blackhole {
+                        if !identical {
+                            let rule = observed.action_params.blackhole.as_mut().unwrap();
+                            rule.next_hop = "192.0.2.99".parse().unwrap();
+                        }
+                        let route = frozen(&observed);
+                        let inner = &speaker.inner;
+                        let added = inner.announce_leased_blackhole(&route, 60).await;
+                        lease.observe_add(added.unwrap().0);
+                    } else {
+                        if !identical {
+                            observed.action_type = ActionType::Police;
+                            observed.action_params.rate_bps = Some(7);
+                        }
+                        let rule = crate::domain::mitigation_rule(&observed).unwrap();
+                        let added = speaker.inner.announce_leased(&rule, 60).await;
+                        lease.observe_add(added.unwrap());
+                    }
+                }
+                let adds = || {
+                    speaker.adds.load(SeqCst)
+                        + speaker.leased_adds.load(SeqCst)
+                        + speaker.flowspec_adds.load(SeqCst)
+                        + speaker.leased_flowspec_adds.load(SeqCst)
+                };
+                let log = tempfile::NamedTempFile::new().unwrap();
+                let _subscriber = tracing::subscriber::set_default(
+                    tracing_subscriber::fmt()
+                        .with_ansi(false)
+                        .with_writer(Arc::new(log.reopen().unwrap()))
+                        .finish(),
+                );
+                // The startup pass re-adds every leased row.
+                let before = counts();
+                speaker.fail_adds.store(fail, SeqCst);
+                assert_eq!(reconciler.reconcile().await.is_err(), fail, "{case}");
+                assert_eq!(adds(), 1, "{case}");
+                let mut expected = [[0.0; 2]; 2];
+                expected[usize::from(repair)][usize::from(fail)] = 1.0;
+                assert_eq!(rose(before), expected, "{case}");
+                let output = std::fs::read_to_string(log.path()).unwrap();
+                let level = if repair { " WARN " } else { " INFO " };
+                let message = match (repair, blackhole) {
+                    (false, false) => "re-adding leased FlowSpec rule",
+                    (false, true) => "re-adding leased blackhole route",
+                    (true, false) => "repairing local announcement",
+                    (true, true) => "repairing local blackhole route",
+                };
+                let reason = format!("reason=\"{}\"", reasons[usize::from(blackhole)]);
+                let logged: Vec<_> = output
+                    .lines()
+                    .filter(|line| {
+                        line.contains("re-adding leased ") || line.contains("repairing local ")
+                    })
+                    .collect();
+                assert_eq!(logged.len(), 1, "{case}: {output}");
+                for part in [level, message, &reason] {
+                    assert!(logged[0].contains(part), "{case}: {output}");
+                }
+                // A failed leased re-add stays pending, a completed one does not.
+                let pending = lease.take_readd();
+                assert_eq!(pending, leased && fail, "{case}");
+                if pending {
+                    lease.retry_readd();
+                }
+                speaker.fail_adds.store(false, SeqCst);
+                reconciler.reconcile().await.unwrap();
+                assert_eq!(adds(), 1 + usize::from(fail), "{case}");
+                expected[usize::from(repair)][0] = 1.0;
+                assert_eq!(rose(before), expected, "{case}");
+            }
+        }
     }
 
     /// Another owner's rule at a desired key, and a desired leased rule held

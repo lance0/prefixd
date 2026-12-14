@@ -30,7 +30,8 @@ ReadWritePaths=/etc/prefixd
 PrivateTmp=yes
 
 # Environment
-Environment=RUST_LOG=sqlx::postgres::notice=warn,info
+# The default filter for log_level: info. RUST_LOG replaces log_level.
+Environment=RUST_LOG=info,sqlx::postgres::notice=warn,h2::proto::ping_pong=error,h2::proto::streams=error,rustls::check=error,rustls::common_state=error,rustls::msgs::handshake=error
 # Root-owned secrets, outside the writable /etc/prefixd; systemd reads it as root.
 EnvironmentFile=-/etc/default/prefixd
 

@@ -4050,6 +4050,12 @@ gauges count database state, not router enforcement. A refused
 | `NewMitigationRateExceeded` | `quotas.max_new_per_minute` is reached |
 | `BlackholeSourceNotAllowed` | A detector event matched a blackhole step, but its `source` is not in `blackhole.detector_sources` |
 
+`prefixd_reconciliation_repairs_total{status}` counts repairs of missing or
+different local announcements, and `prefixd_lease_readds_total{status}` counts
+leased ones sent again although the speaker held them unchanged, both by RPC
+outcome (`success` or `error`). See
+[what each one means after a restart](speaker-backends.md#released-controller-qualification).
+
 `prefixd_unknown_local_routes{kind}` counts local speaker routes prefixd does
 not own, by `kind` (`blackhole` or `flowspec`), from the last successful read.
 
@@ -4349,7 +4355,22 @@ instead. Other routes return:
 }
 ```
 
-Rejections increment `prefixd_http_rate_limited_total{class}`.
+Every rejection increments `prefixd_http_rate_limited_total{class}`. The log
+does not have a line for each one. The first rejection in a class logs the
+warning `rate limit exceeded`, and then that class logs at most one more every
+60 seconds, for all clients together:
+
+| Field | Meaning |
+| --- | --- |
+| `class` | The request class |
+| `client` | The address of the one request that caused this line; other clients may have been rejected too. An IPv6 client is shown as its /64 |
+| `retry_after_seconds` | The wait for that request |
+| `suppressed` | Rejections in this class since its previous line that logged nothing |
+
+Only a later rejection can report `suppressed`. When a flood stops, the
+rejections after its last line stay out of the log until the class rejects
+another request, and are never logged if the controller stops first. Use the
+metric for totals and alerts.
 
 ## Manual scrubber diversion
 

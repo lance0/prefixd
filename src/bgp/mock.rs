@@ -503,7 +503,8 @@ impl PeerObserver for MockAnnouncer {
     }
 }
 
-/// Test speaker with injectable blackhole faults; FlowSpec passes through.
+/// Test speaker with injectable faults: `fail_adds` covers blackhole and FlowSpec
+/// adds, and the other blackhole faults leave FlowSpec alone.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct FaultyBlackholes {
@@ -626,8 +627,11 @@ impl FlowSpecWriter for FaultyBlackholes {
     }
 
     async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.flowspec_adds
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        use std::sync::atomic::Ordering::SeqCst;
+        self.flowspec_adds.fetch_add(1, SeqCst);
+        if self.fail_adds.load(SeqCst) {
+            return Err(PrefixdError::BgpAnnouncementFailed("add failed".into()));
+        }
         self.inner.announce(rule).await
     }
     async fn announce_leased(

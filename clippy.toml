@@ -1,0 +1,3 @@
+# An entered span held across an await stays current on a thread that then runs
+# other tasks. Attach it with `.instrument(span)` instead.
+await-holding-invalid-types = ["tracing::span::Entered", "tracing::span::EnteredSpan"]

@@ -387,6 +387,15 @@ pub static RECONCILIATION_REPAIRS: Lazy<CounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
+pub static LEASE_READDS: Lazy<CounterVec> = Lazy::new(|| {
+    register_counter_vec!(
+        "prefixd_lease_readds_total",
+        "Leased local announcements sent again although the speaker already held them unchanged, by RPC outcome; not repairs",
+        &["status"]
+    )
+    .unwrap()
+});
+
 /// Serializes unit tests that assert on these process-global series.
 #[cfg(test)]
 pub(crate) static METRICS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -650,9 +659,11 @@ pub fn init_metrics(pop: &str) {
     Lazy::force(&FLOWSPEC_EXPORT_READ_ERRORS);
     Lazy::force(&RECONCILIATION_RUNS);
     Lazy::force(&RECONCILIATION_REPAIRS);
+    Lazy::force(&LEASE_READDS);
     for status in ["success", "error"] {
         RECONCILIATION_RUNS.with_label_values(&[status]);
         RECONCILIATION_REPAIRS.with_label_values(&[status]);
+        LEASE_READDS.with_label_values(&[status]);
     }
     Lazy::force(&RECONCILIATION_ACTIVE_COUNT);
     Lazy::force(&UNKNOWN_LOCAL_ROUTES);

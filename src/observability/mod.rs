@@ -7,7 +7,7 @@ pub use metrics::*;
 use tracing::Metadata;
 use tracing_subscriber::{
     EnvFilter,
-    filter::{FilterFn, filter_fn},
+    filter::{FilterFn, LevelFilter, filter_fn},
     fmt,
     layer::SubscriberExt,
     util::SubscriberInitExt,
@@ -50,18 +50,38 @@ fn filtered_registry(
         .with(drop_secret_events())
 }
 
-fn log_filter(level: &str, environment: Option<EnvFilter>) -> EnvFilter {
-    environment.unwrap_or_else(|| {
-        EnvFilter::new(if level == "info" {
-            "info,sqlx::postgres::notice=warn"
-        } else {
-            level
+/// Quiets every h2 and rustls module with a warning that a client of the native
+/// listener can trigger before it authenticates, some once per HTTP/2 frame or
+/// TLS connection, with no limit. Their errors stay enabled. Each one also
+/// reaches the caller as a connection error, or changes nothing, so outbound
+/// connections still report why they failed. The other h2 and rustls modules
+/// keep their warnings. Check this list when either crate is upgraded.
+const QUIET_CLIENT_WARNINGS: &str = "h2::proto::ping_pong=error,h2::proto::streams=error,\
+rustls::check=error,rustls::common_state=error,rustls::msgs::handshake=error";
+
+/// `RUST_LOG`, or else `log_level`. A plain `info` or `warn` gets the quiet
+/// defaults. Anything else is used as written: `debug` and `trace` ask for
+/// library output, `error` and `off` already hide it, and an operator's own
+/// directives win. An invalid `RUST_LOG` is ignored, and so is a blank one:
+/// `EnvFilter` would take it as `off` and hide even errors.
+fn log_filter(level: &str, environment: Option<&str>) -> EnvFilter {
+    environment
+        .filter(|value| !value.trim().is_empty())
+        .and_then(|value| EnvFilter::try_new(value).ok())
+        .unwrap_or_else(|| {
+            EnvFilter::new(match level.trim().parse() {
+                Ok(LevelFilter::INFO) => {
+                    format!("info,sqlx::postgres::notice=warn,{QUIET_CLIENT_WARNINGS}")
+                }
+                Ok(LevelFilter::WARN) => format!("warn,{QUIET_CLIENT_WARNINGS}"),
+                _ => level.to_owned(),
+            })
         })
-    })
 }
 
 pub fn init_tracing(format: LogFormat, level: &str) {
-    let registry = filtered_registry(log_filter(level, EnvFilter::try_from_default_env().ok()));
+    let environment = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let registry = filtered_registry(log_filter(level, environment.as_deref()));
 
     match format {
         LogFormat::Json => registry.with(fmt::layer().json()).init(),
@@ -221,13 +241,14 @@ mod tests {
             ("error", Some("info"), [true, true, true, true, true]),
             ("info", Some("error"), [false, false, true, false, true]),
             ("info", Some("off"), [false, false, false, false, false]),
+            ("info", Some(""), [false, true, true, true, true]),
+            ("info", Some(" \t"), [false, true, true, true, true]),
+            ("info", Some("["), [false, true, true, true, true]),
+            (" info ", None, [false, true, true, true, true]),
             ("", None, [false, false, true, false, true]),
             ("[", None, [false, false, true, false, true]),
         ] {
-            let filter = log_filter(
-                configured,
-                environment.map(|value| EnvFilter::try_new(value).unwrap()),
-            );
+            let filter = log_filter(configured, environment);
             let enabled = tracing::subscriber::with_default(
                 tracing_subscriber::registry().with(filter),
                 || {
@@ -268,6 +289,237 @@ mod tests {
                     }
                 },
             );
+        }
+    }
+
+    /// Whether each quiet target's warnings are enabled, then its errors, then
+    /// warnings from a client-only rustls module.
+    fn library_events(filter: EnvFilter) -> [bool; 3] {
+        macro_rules! enabled {
+            ($level:ident: $($target:literal)+) => {
+                [$(tracing::enabled!(target: $target, tracing::Level::$level)),+]
+            };
+        }
+        tracing::subscriber::with_default(filtered_registry(filter), || {
+            let [warnings, errors] = [
+                enabled!(WARN: "h2::proto::ping_pong" "h2::proto::streams::recv"
+                    "rustls::check" "rustls::common_state" "rustls::msgs::handshake"),
+                enabled!(ERROR: "h2::proto::ping_pong" "h2::proto::streams::recv"
+                    "rustls::check" "rustls::common_state" "rustls::msgs::handshake"),
+            ]
+            .map(|targets| {
+                assert_eq!(targets, [targets[0]; 5], "the targets differ");
+                targets[0]
+            });
+            [
+                warnings,
+                errors,
+                tracing::enabled!(target: "rustls::client::tls13", tracing::Level::WARN),
+            ]
+        })
+    }
+
+    #[test]
+    fn only_plain_info_and_warn_quiet_the_library_warnings() {
+        for (configured, environment, expected) in [
+            ("info", None, [false, true, true]),
+            ("INFO", None, [false, true, true]),
+            ("warn", None, [false, true, true]),
+            ("error", None, [false, true, false]),
+            ("off", None, [false, false, false]),
+            ("debug", None, [true, true, true]),
+            ("trace", None, [true, true, true]),
+            // An operator's own directives and RUST_LOG are used as written.
+            ("info,prefixd=debug", None, [true, true, true]),
+            ("info", Some("info"), [true, true, true]),
+            ("info", Some("off"), [false, false, false]),
+        ] {
+            let filter = log_filter(configured, environment);
+            assert_eq!(
+                library_events(filter),
+                expected,
+                "config={configured:?}, RUST_LOG={environment:?}"
+            );
+        }
+    }
+
+    /// Compose and the systemd unit set `RUST_LOG`, which replaces the default.
+    #[test]
+    fn the_shipped_rust_log_is_the_default_filter() {
+        let default = format!("info,sqlx::postgres::notice=warn,{QUIET_CLIENT_WARNINGS}\n");
+        assert_eq!(
+            log_filter("info", None).to_string(),
+            EnvFilter::new(default.trim()).to_string()
+        );
+        let compose = include_str!("../../docker-compose.yml");
+        assert!(compose.contains(&format!("    RUST_LOG: {default}")));
+        let unit = include_str!("../../dist/systemd/prefixd.service");
+        assert!(unit.contains(&format!("\nEnvironment=RUST_LOG={default}")));
+    }
+
+    /// Bytes a client without credentials sends, how the test knows the
+    /// listener has read them all, the library line they cause, and how many
+    /// of those lines one connection logs without the quiet defaults.
+    struct Flood {
+        tls: bool,
+        bytes: Vec<u8>,
+        /// What the listener then answers. `None`: it closes the connection.
+        reply: Option<Vec<u8>>,
+        line: &'static str,
+        lines: usize,
+    }
+
+    fn h2_frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0, 0, payload.len() as u8, kind, flags];
+        frame.extend(stream.to_be_bytes());
+        frame.extend(payload);
+        frame
+    }
+
+    fn floods() -> Vec<Flood> {
+        const PING: u8 = 6;
+        const ACK: u8 = 1;
+        let preface = [
+            &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+            &h2_frame(4, 0, 0, &[]),
+        ]
+        .concat();
+        let pings = h2_frame(PING, ACK, 0, b"unasked!").repeat(500);
+        // Opened and reset at once, more than h2 keeps before it gives up.
+        let resets = (0..100).flat_map(|i| {
+            let stream = 2 * i + 1;
+            // :method GET, :scheme http, :path /, :authority x
+            let mut frames = h2_frame(1, 5, stream, b"\x82\x86\x84\x41\x01x");
+            frames.extend(h2_frame(3, 0, stream, &[0, 0, 0, 8]));
+            frames
+        });
+        // A ClientHello whose server name is an IP address, and nothing else.
+        let name = b"127.0.0.1";
+        let entry = [&[0, 0, name.len() as u8], &name[..]].concat();
+        let list = [&[0, entry.len() as u8], &entry[..]].concat();
+        let extension = [&[0, 0, 0, list.len() as u8], &list[..]].concat();
+        let mut hello = vec![3, 3];
+        hello.extend([7; 32]);
+        hello.extend([0, 0, 2, 0x13, 1, 1, 0, 0, extension.len() as u8]);
+        hello.extend(extension);
+        let hello = [&[1, 0, 0, hello.len() as u8], &hello[..]].concat();
+        let hello = [&[22, 3, 1, 0, hello.len() as u8], &hello[..]].concat();
+        vec![
+            Flood {
+                tls: false,
+                bytes: [&preface[..], &pings, &h2_frame(PING, 0, 0, b"all read")].concat(),
+                reply: Some(h2_frame(PING, ACK, 0, b"all read")),
+                line: "recv PING ack that we never sent",
+                lines: 500,
+            },
+            Flood {
+                tls: false,
+                bytes: preface.iter().copied().chain(resets).collect(),
+                reply: None,
+                line: "remotely-reset pending-accept streams reached limit",
+                lines: 1,
+            },
+            Flood {
+                tls: true,
+                // Application data before any handshake.
+                bytes: b"\x17\x03\x03\x00\x05hello".to_vec(),
+                reply: None,
+                line: "message while expecting",
+                lines: 1,
+            },
+            Flood {
+                tls: true,
+                // rustls allows four warning alerts and refuses the fifth.
+                bytes: b"\x15\x03\x03\x00\x02\x01\x70".repeat(5),
+                reply: None,
+                line: "TLS alert warning received",
+                lines: 4,
+            },
+            Flood {
+                tls: true,
+                bytes: hello,
+                reply: None,
+                line: "Illegal SNI extension",
+                lines: 1,
+            },
+        ]
+    }
+
+    /// Sends `flood` on `connections` connections to the production listener
+    /// and returns every event that passed `filter`.
+    async fn flooded(filter: EnvFilter, flood: &Flood, connections: usize) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A second live dispatcher keeps callsites first reached on another
+        // test's thread enabled here.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let recorded = Recorded::default();
+        // As in `init_tracing`, this also forwards `log` records, which rustls uses.
+        let _subscriber = filtered_registry(filter)
+            .with(Record(recorded.clone()))
+            .set_default();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = crate::api::bounded_server(listener);
+        let app = axum::Router::new().into_make_service();
+        let server = if flood.tls {
+            let (_, certificate, key) = crate::fixture_tls::loopback_certificates();
+            let directory = tempfile::tempdir().unwrap();
+            let write = |name: &str, value: &str| {
+                let path = directory.path().join(name);
+                std::fs::write(&path, value).unwrap();
+                path.to_str().unwrap().to_owned()
+            };
+            let tls = crate::config::TlsConfig {
+                cert_path: write("server.pem", &certificate),
+                key_path: write("key.pem", &key),
+                ca_path: None,
+            };
+            let acceptor = crate::api::HttpsAcceptor::new(&tls, false).unwrap();
+            tokio::spawn(server.acceptor(acceptor).serve(app))
+        } else {
+            tokio::spawn(server.serve(app))
+        };
+        for _ in 0..connections {
+            let exchange = async {
+                let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+                socket.write_all(&flood.bytes).await.unwrap();
+                let mut received = Vec::new();
+                // A close with unread input resets the connection.
+                while let Ok(1..) = socket.read_buf(&mut received).await {
+                    if let Some(reply) = &flood.reply
+                        && received.windows(reply.len()).any(|part| part == reply)
+                    {
+                        return;
+                    }
+                }
+                assert!(flood.reply.is_none(), "closed early: {received:?}");
+            };
+            // A bound on a broken listener, not a wait.
+            tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
+                .await
+                .unwrap_or_else(|_| panic!("no answer to {:?}", flood.line));
+        }
+        server.abort();
+        std::mem::take(&mut *recorded.lock().unwrap())
+            .into_iter()
+            .map(|(_, fields)| fields)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn clients_cannot_flood_the_log_through_library_warnings() {
+        const CONNECTIONS: usize = 3;
+        for flood in floods() {
+            // Control: without the quiet defaults, every one of them logs.
+            let loud = flooded(EnvFilter::new("info"), &flood, CONNECTIONS).await;
+            let lines = loud.iter().filter(|line| line.contains(flood.line));
+            assert_eq!(lines.count(), flood.lines * CONNECTIONS, "{loud:?}");
+            for level in ["info", "warn"] {
+                let quiet = flooded(log_filter(level, None), &flood, CONNECTIONS).await;
+                assert_eq!(quiet, [""; 0], "{level}: {:?}", flood.line);
+            }
         }
     }
 }

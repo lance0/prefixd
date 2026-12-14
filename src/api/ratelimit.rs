@@ -8,7 +8,8 @@ use axum::{
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use crate::auth::oidc;
 use crate::config::RateLimitConfig;
@@ -79,6 +80,45 @@ fn client_key(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// At most one warning per class in this time, however many requests are refused.
+pub const REFUSAL_LOG_WINDOW: Duration = Duration::from_secs(60);
+
+/// Decides which refusals log a warning. Refusals come before authentication,
+/// so a client without credentials controls how many there are, and can use
+/// many addresses: this keeps no per-client state.
+#[derive(Debug, Default)]
+pub struct RefusalLog {
+    last_line: Option<Instant>,
+    suppressed: u64,
+}
+
+impl RefusalLog {
+    /// Count one refusal at `now`. `Some(n)` when its warning is due, with the
+    /// `n` refusals since the last warning that logged none. Only a later
+    /// refusal reports them: no timer does, so after the last refusal the rest
+    /// of the count shows only in [`HTTP_RATE_LIMITED`].
+    pub fn refused(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .last_line
+            .is_some_and(|last| now.duration_since(last) < REFUSAL_LOG_WINDOW)
+        {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last_line = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+/// A request over its bucket.
+#[derive(Debug)]
+pub struct Refusal {
+    /// Until the bucket holds a token again.
+    pub wait: Duration,
+    /// See [`RefusalLog::refused`].
+    pub log: Option<u64>,
+}
+
 /// Token buckets per (class, client). Each bucket holds `burst` tokens and
 /// refills at `events_per_second`. Requests without connection info (in-process
 /// tests) share a single client per class.
@@ -93,6 +133,8 @@ pub struct RateLimiter {
 struct Buckets {
     map: HashMap<(RateLimitClass, Option<IpAddr>), Bucket>,
     last_prune: Instant,
+    /// Indexed by class.
+    refusals: [RefusalLog; RateLimitClass::ALL.len()],
 }
 
 struct Bucket {
@@ -111,11 +153,12 @@ impl RateLimiter {
             state: Mutex::new(Buckets {
                 map: HashMap::new(),
                 last_prune: Instant::now(),
+                refusals: Default::default(),
             }),
         })
     }
 
-    pub fn check(&self, class: RateLimitClass, client: Option<IpAddr>) -> Result<(), Duration> {
+    pub fn check(&self, class: RateLimitClass, client: Option<IpAddr>) -> Result<(), Refusal> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
 
@@ -144,7 +187,11 @@ impl RateLimiter {
             bucket.tokens -= 1.0;
             Ok(())
         } else {
-            Err(Duration::from_secs_f64((1.0 - bucket.tokens) / self.rate))
+            let wait = Duration::from_secs_f64((1.0 - bucket.tokens) / self.rate);
+            Err(Refusal {
+                wait,
+                log: state.refusals[class as usize].refused(now),
+            })
         }
     }
 }
@@ -169,15 +216,18 @@ pub async fn rate_limit_middleware(
 
     match limiter.check(class, client) {
         Ok(()) => next.run(request).await,
-        Err(wait_time) => {
-            let retry_after = wait_time.as_secs_f64().ceil().max(1.0) as u32;
+        Err(refusal) => {
+            let retry_after = refusal.wait.as_secs_f64().ceil().max(1.0) as u32;
             HTTP_RATE_LIMITED.with_label_values(&[class.as_str()]).inc();
-            tracing::warn!(
-                class = class.as_str(),
-                client = ?client,
-                retry_after_seconds = retry_after,
-                "rate limit exceeded"
-            );
+            if let Some(suppressed) = refusal.log {
+                tracing::warn!(
+                    class = class.as_str(),
+                    client = ?client,
+                    retry_after_seconds = retry_after,
+                    suppressed,
+                    "rate limit exceeded"
+                );
+            }
 
             (
                 StatusCode::TOO_MANY_REQUESTS,
@@ -312,5 +362,149 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(5)).await;
         let _ = limiter.check(Read, None);
         assert_eq!(limiter.state.lock().unwrap().map.len(), 1);
+    }
+
+    #[test]
+    fn a_window_logs_one_refusal_and_the_next_reports_the_rest() {
+        let start = Instant::now();
+        let mut log = RefusalLog::default();
+        assert_eq!(log.refused(start), Some(0), "the first one logs at once");
+        for i in 0..1000 {
+            let now = start + REFUSAL_LOG_WINDOW * i / 1000;
+            assert_eq!(log.refused(now), None, "{i}");
+        }
+        // The window starts at the last line and not at the last refusal.
+        let next = start + REFUSAL_LOG_WINDOW;
+        assert_eq!(log.refused(next), Some(1000));
+        assert_eq!(log.refused(next), None);
+        // However long nothing was refused, the count is kept and reported once.
+        let later = next + REFUSAL_LOG_WINDOW * 100;
+        assert_eq!(log.refused(later), Some(1));
+        assert_eq!(log.refused(later + REFUSAL_LOG_WINDOW), Some(0));
+    }
+
+    /// Every line the whole router logs at the default level, on paused time.
+    #[tokio::test(start_paused = true)]
+    async fn refused_requests_log_per_class_and_window_not_per_request_or_client() {
+        use crate::config::{AuthMode, BgpMode, Inventory, Playbooks, Settings, parse_yaml};
+        use tower::ServiceExt;
+
+        const CLIENTS: u8 = 200;
+        const REFUSED_EACH: u64 = 5;
+        let per_window = u64::from(CLIENTS) * REFUSED_EACH;
+
+        // A second live dispatcher keeps callsites first reached on another
+        // test's thread enabled here.
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(Arc::new(log.reopen().unwrap()))
+                .finish(),
+        );
+        let mut settings: Settings =
+            parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings.http.auth.mode = AuthMode::Credentials;
+        settings.http.rate_limit = RateLimitConfig {
+            events_per_second: 1,
+            burst: 1,
+        };
+        let state = crate::AppState::new(
+            settings,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            Arc::new(crate::db::MockRepository::new()),
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+        let app = crate::api::create_test_router(state);
+        let send = async |method: Method, uri: &str, client: u8| {
+            let request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .extension(ConnectInfo(SocketAddr::from(([192, 0, 2, client], 4000))))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap().status()
+        };
+        // From every client, one admitted request and then refusals.
+        let flood = async |method: Method, uri: &str, refused: StatusCode| {
+            for client in 0..CLIENTS {
+                send(method.clone(), uri, client).await;
+                for _ in 0..REFUSED_EACH {
+                    assert_eq!(send(method.clone(), uri, client).await, refused, "{uri}");
+                }
+            }
+        };
+        // (message, class or reason, suppressed) of each line since the last call.
+        let mut seen = 0;
+        let mut lines = || {
+            let output = std::fs::read_to_string(log.path()).unwrap();
+            let new: Vec<_> = output
+                .lines()
+                .skip(seen)
+                .map(|line| {
+                    let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                    assert_eq!(line["level"], "WARN", "{line}");
+                    let fields = &line["fields"];
+                    let text = |name: &str| fields[name].as_str().map(str::to_owned);
+                    (
+                        text("message").unwrap(),
+                        text("class").or(text("reason")).unwrap(),
+                        fields["suppressed"].as_u64().unwrap_or_default(),
+                    )
+                })
+                .collect();
+            seen += new.len();
+            new
+        };
+        let line = |message: &str, kind: &str, suppressed: u64| {
+            (message.to_owned(), kind.to_owned(), suppressed)
+        };
+        const LIMITED: &str = "rate limit exceeded";
+        const TOO_MANY: StatusCode = StatusCode::TOO_MANY_REQUESTS;
+
+        let counted = || HTTP_RATE_LIMITED.with_label_values(&["ingest"]).get();
+        let before = counted();
+        flood(Method::POST, "/v1/events", TOO_MANY).await;
+        assert_eq!(lines(), [line(LIMITED, "ingest", 0)]);
+        // The metric is shared with parallel tests, which add a few.
+        assert!(counted() - before >= per_window as f64);
+
+        // Another class has its own line in the same window.
+        flood(Method::GET, "/v1/mitigations", TOO_MANY).await;
+        assert_eq!(lines(), [line(LIMITED, "read", 0)]);
+
+        tokio::time::advance(REFUSAL_LOG_WINDOW).await;
+        flood(Method::POST, "/v1/events", TOO_MANY).await;
+        assert_eq!(lines(), [line(LIMITED, "ingest", per_window - 1)]);
+
+        // A browser sign-in route redirects instead, and logs its own line.
+        // Directory sign-in is off here, so each admitted request logs one too.
+        flood(Method::GET, oidc::LOGIN_PATH, StatusCode::SEE_OTHER).await;
+        let (admitted, refused): (Vec<_>, Vec<_>) = lines()
+            .into_iter()
+            .partition(|(_, kind, _)| kind == "not_enabled");
+        assert_eq!(admitted.len(), usize::from(CLIENTS));
+        let sign_in = "SSO sign-in failed";
+        assert_eq!(
+            refused,
+            [line(LIMITED, "auth", 0), line(sign_in, "rate_limited", 0)]
+        );
+        tokio::time::advance(REFUSAL_LOG_WINDOW).await;
+        // Admitted, then refused.
+        send(Method::GET, oidc::LOGIN_PATH, 0).await;
+        send(Method::GET, oidc::LOGIN_PATH, 0).await;
+        assert_eq!(
+            lines()[1..],
+            [
+                line(LIMITED, "auth", per_window - 1),
+                line(sign_in, "rate_limited", per_window - 1)
+            ]
+        );
     }
 }
