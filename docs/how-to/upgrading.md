@@ -45,6 +45,11 @@ it only after a lab test shows FlowSpec hides the attack from the detector's
 sampling. A detector that already waits before unbanning is unaffected when the
 hold is at or below its wait.
 
+If you run a standby controller with leased rules, a database outage that starts
+within one reconciliation interval of a deferred unban can keep the rule
+installed up to its original TTL, plus the usual lease margin, instead of the
+hold deadline. See [ADR 036](../adr/036-unban-hold.md#5-bounds).
+
 ## Schema version 27
 
 Migration 027 runs at startup on every deployment, whether or not you

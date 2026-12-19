@@ -716,6 +716,14 @@ the effective FlowSpec TTL cap, `guardrails.max_ttl_seconds` or
 `timers.max_ttl_seconds`. The hold is off by default: enable it only after a
 lab test shows that FlowSpec hides the attack from the detector's sampling.
 
+With a standby controller and leased rules, a database outage can delay a
+deferred withdrawal. If the database goes down after an unban is deferred and
+before the standby's next read (`reconciliation_interval_seconds`), the standby
+renews the lease up to the rule's original TTL instead of the hold deadline. It
+never uses a later bound for that rule. The
+[usual lease margin](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)
+applies after it.
+
 A playbook may override the global value with `unban_hold_seconds`, including
 `0` to turn the hold off for that playbook. The override must be at or below
 the first step's `ttl_seconds` and, for a blackhole step,

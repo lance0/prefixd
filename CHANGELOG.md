@@ -14,7 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after the latest ban, for routers that run FlowSpec before sampling
   (ADR 036). Both default to off (`0`). A deferred unban answers
   `unban_deferred` and the existing TTL expiry withdraws the rule with the
-  detector's identity. Test in a lab before enabling.
+  detector's identity. Test in a lab before enabling. With a standby controller
+  and leased rules, a database outage right after a deferred unban can keep the
+  rule up to its original TTL
+  ([details](docs/how-to/upgrading.md#v0291--0300)).
 - **`timers.quiet_period_after_withdraw_seconds` is refused.** It was parsed
   but never read. Remove it from `prefixd.yaml`; the controller refuses to
   load while it is present.

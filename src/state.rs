@@ -43,7 +43,8 @@ pub struct AppState {
     pub db_pool: Option<PgPool>,
     /// Serializes lifecycle reads, speaker RPCs and commits within one controller.
     /// The interprocess guard is `fence`; this mutex does not cross processes.
-    pub mitigation_lock: tokio::sync::Mutex<()>,
+    /// Shared, so a detached commit can own the guard past its request.
+    pub mitigation_lock: Arc<tokio::sync::Mutex<()>>,
     /// Advisory-lock fence state (ADR 027). Standalone fixtures run unfenced (active).
     pub fence: Arc<crate::fence::ControllerFence>,
     /// The controller's injection lease when `blackhole.leased` is on (ADR 027).
@@ -121,7 +122,7 @@ impl AppState {
             start_time: Instant::now(),
             inventory_loaded_at: RwLock::new(Utc::now()),
             playbooks_loaded_at: RwLock::new(Utc::now()),
-            mitigation_lock: tokio::sync::Mutex::new(()),
+            mitigation_lock: Arc::new(tokio::sync::Mutex::new(())),
             fence: Arc::new(crate::fence::ControllerFence::new(true)),
             lease: None,
             export_evidence: Default::default(),

@@ -9983,7 +9983,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
         .unwrap()
         .unwrap()
         .target_id();
-    let app = prefixd::api::create_test_router(state);
+    let app = prefixd::api::create_test_router(state.clone());
     let event = |id: &str, action: &str| {
         Request::post("/v1/events")
             .header("content-type", "application/json")
@@ -10031,8 +10031,20 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
     assert_eq!(speaker.deletes.load(SeqCst), 0);
     unban.abort();
     assert!(unban.await.unwrap_err().is_cancelled());
+    // The detached commit keeps this process's lifecycle lock. A second state
+    // has its own lock, as after the commit's deadline releases the first, so
+    // only PostgreSQL's row lock orders the newer ban.
+    assert!(state.mitigation_lock.try_lock().is_err());
+    let (other, other_speaker) = quota_state_in(
+        &ctx,
+        "commit-race-pop",
+        common::test_settings().quotas,
+        prefixd::config::OperationMode::Enforced,
+    )
+    .await;
+    let other_app = prefixd::api::create_test_router(other);
 
-    let mut newer = tokio::spawn(app.clone().oneshot(event("newer-ban", "ban")));
+    let mut newer = tokio::spawn(other_app.oneshot(event("newer-ban", "ban")));
     tokio::select! {
         () = wait_for_unban_sql_wait(&ctx, "%mitigations%") => (),
         result = &mut newer => panic!("newer ban returned before the unban COMMIT: {result:?}"),
@@ -10051,6 +10063,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
     let status = response.status();
     let body = creation_json(response).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(other_speaker.adds.load(SeqCst), 0);
     let newer_event = ctx
         .repo
         .find_ban_event_by_external_id("commit-race", "newer-ban")
@@ -10359,6 +10372,7 @@ async fn generic_withdrawal_holds_the_mitigation_lock_until_commit() {
 // database clock, as the ADR requires.
 struct HoldFixture {
     context: TestContext,
+    state: std::sync::Arc<prefixd::AppState>,
     app: axum::Router,
     speaker: std::sync::Arc<CreationSpeaker>,
     clock: std::sync::Arc<prefixd::clock::ManualClock>,
@@ -10376,6 +10390,14 @@ fn hold_playbooks(ttl_seconds: u32) -> prefixd::config::Playbooks {
 }
 
 async fn hold_fixture(hold_seconds: u32, ttl_seconds: u32) -> HoldFixture {
+    hold_fixture_with(hold_seconds, ttl_seconds, None).await
+}
+
+async fn hold_fixture_with(
+    hold_seconds: u32,
+    ttl_seconds: u32,
+    lease: Option<std::sync::Arc<prefixd::domain::LeaseKeeper>>,
+) -> HoldFixture {
     let context = TestContext::new().await;
     let mut settings = context.state.settings.clone();
     settings.mode = prefixd::config::OperationMode::Enforced;
@@ -10395,9 +10417,14 @@ async fn hold_fixture(hold_seconds: u32, ttl_seconds: u32) -> HoldFixture {
     .unwrap()
     .with_clock(clock.clone())
     .unwrap();
-    let app = prefixd::api::create_test_router(state);
+    let state = match lease {
+        Some(lease) => state.with_lease(lease).unwrap(),
+        None => state,
+    };
+    let app = prefixd::api::create_test_router(state.clone());
     HoldFixture {
         context,
+        state,
         app,
         speaker,
         clock,
@@ -10613,6 +10640,60 @@ async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_post
     assert_eq!(stored_replay.target_ids, vec![mitigation_id]);
     assert_eq!(stored_replay.deferred_ids, vec![mitigation_id]);
     assert_eq!(f.speaker.deletes.load(SeqCst), 0);
+}
+
+/// A client that disconnects while PostgreSQL is inside the deferral's COMMIT
+/// cannot release the lifecycle lock or lose the lower renewal bound.
+#[tokio::test]
+async fn cancelled_deferral_commit_publishes_its_bound_under_the_lifecycle_lock_postgres() {
+    let owner = "prefixd.test-pop.0123456789abcdef";
+    let lease = std::sync::Arc::new(prefixd::domain::LeaseKeeper::new(owner.into(), 60));
+    let f = hold_fixture_with(300, 600, Some(lease.clone())).await;
+    let ban = hold_send_at(&f, "ban", "b1", f.start).await;
+    let id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
+    let mut row = hold_row(&f, id).await;
+    row.action_params.injection_owner = owner.into();
+    f.context.repo.update_mitigation(&row).await.unwrap();
+    lease.observe_leased_write(&row);
+    assert_eq!(lease.health().renew_until, Some(row.expires_at));
+
+    let mut blocker = f.context.pool.acquire().await.unwrap();
+    sqlx::query("SELECT pg_advisory_lock(1886545528, 337306)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION block_deferral_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_advisory_xact_lock(1886545528, 337306); RETURN NEW; END $$; CREATE CONSTRAINT TRIGGER block_deferral_commit AFTER INSERT ON events DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION block_deferral_commit();",
+    )
+    .execute(&f.context.pool)
+    .await
+    .unwrap();
+    let unban = tokio::spawn(f.app.clone().oneshot(hold_event_request(
+        "unban",
+        "u1",
+        f.clock.now(),
+    )));
+    wait_for_unban_sql_wait(&f.context, "COMMIT%").await;
+    unban.abort();
+    assert!(unban.await.unwrap_err().is_cancelled());
+    assert!(
+        f.state.mitigation_lock.try_lock().is_err(),
+        "the commit still owns the lifecycle lock"
+    );
+    sqlx::query("SELECT pg_advisory_unlock(1886545528, 337306)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let _next_writer = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        f.state.mitigation_lock.lock(),
+    )
+    .await
+    .expect("the lock is released after the bounded commit");
+    let deferred = hold_row(&f, id).await;
+    assert!(deferred.deferred_by.is_some());
+    assert_eq!(Some(deferred.expires_at), row.unban_hold_until);
+    assert_eq!(lease.health().renew_until, row.unban_hold_until);
 }
 
 #[tokio::test]

@@ -1124,7 +1124,7 @@ pub(crate) async fn handle_unban_with_selection(
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
-    let _mitigation_guard = state.mitigation_lock.lock().await;
+    let mitigation_guard = state.mitigation_lock.clone().lock_owned().await;
     state.fence.ensure_active().map_err(AppError)?;
     state.verified_speaker_binding().map_err(AppError)?;
     let pop = state.settings.pop.as_str();
@@ -1362,62 +1362,47 @@ pub(crate) async fn handle_unban_with_selection(
             .iter()
             .any(|d| !d.already_deferred && crate::domain::leased_by(&d.expected, lease.owner()))
     {
-        Some((
-            lease,
-            state
-                .repo
-                .active_mitigation_inventory(Some(pop))
-                .await
-                .map_err(unavailable)?,
-        ))
+        let deadline = tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT;
+        let read = state
+            .repo
+            .clone()
+            .for_bounded_reads(deadline)
+            .map_err(unavailable)?;
+        let rows = tokio::time::timeout_at(deadline, read.active_mitigation_inventory(Some(pop)))
+            .await
+            .unwrap_or_else(|_| {
+                Err(PrefixdError::Internal(
+                    "leased-intent read timed out".into(),
+                ))
+            })
+            .map_err(unavailable)?;
+        Some(rows)
     } else {
         None
     };
     state.fence.ensure_active().map_err(AppError)?;
-    let commit = state
-        .repo
-        .begin_unban_plan(
-            &unban_event,
-            pop,
-            &prepared,
-            &deferrals,
-            &targets,
-            now,
-            Some(&state.fence),
-        )
-        .await
-        .map_err(|error| {
+    // Everything above only reads and stays cancellable. From here the commit
+    // and the renewal bound it lowers belong to a task that also owns the
+    // lifecycle guard: a client that disconnects cannot release the lock or
+    // skip the bound after PostgreSQL commits. The guard comes back for the
+    // deletes below, or drops with the task's result if nobody is waiting.
+    let plan = {
+        let (event, targets) = (unban_event.clone(), targets.clone());
+        move |state: Arc<AppState>| async move {
+            let commit =
+                commit_unban_plan(&state, &event, &prepared, &deferrals, &targets, leased, now)
+                    .await?;
+            Ok((commit, mitigation_guard))
+        }
+    };
+    let (commit, _mitigation_guard) =
+        crate::api::detached(&state, plan).await.map_err(|error| {
             if error.status_code().is_client_error() {
                 AppError(error)
             } else {
                 unavailable(error)
             }
         })?;
-    if let Some((lease, mut inventory)) = leased
-        && !commit.updated.is_empty()
-    {
-        let shortened: std::collections::HashMap<_, _> = commit
-            .updated
-            .iter()
-            .map(|row| (row.mitigation_id, row.expires_at))
-            .collect();
-        for row in &mut inventory {
-            if let Some(expiry) = shortened.get(&row.mitigation_id) {
-                row.expires_at = *expiry;
-            }
-        }
-        lease.observe_deferred_expiry(crate::domain::leased_expiry(&inventory, lease.owner()));
-    }
-    for row in &commit.updated {
-        let _ = state
-            .ws_broadcast
-            .send(crate::ws::WsMessage::MitigationUpdated {
-                mitigation: MitigationResponse::from(row),
-            });
-        crate::observability::metrics::UNBANS_DEFERRED
-            .with_label_values(&[pop])
-            .inc();
-    }
     let any_deferred = !commit.deferred_ids.is_empty();
     let (ids, failure) = complete_unban_targets(
         &state,
@@ -1445,6 +1430,87 @@ pub(crate) async fn handle_unban_with_selection(
         ids,
         status,
     ))
+}
+
+/// Bounds the leased-intent read and, separately, the unban transaction with
+/// its COMMIT, so a stalled database cannot hold the lifecycle mutex or the
+/// request.
+const UNBAN_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Commit one unban plan, then publish the lease bound its deferrals lower.
+/// The caller runs this detached and holds the lifecycle mutex throughout.
+///
+/// `leased` is the owner's active intent read under that mutex, present when a
+/// deferral lowers a leased rule. A storage error or timeout can hide a COMMIT
+/// that PostgreSQL applied, or still applies after the mutex is released, where
+/// the row locks order it against later writers. After any error the keeper
+/// therefore assumes every deferral landed. The next successful inventory read
+/// replaces that bound, and the renewal margin outlasts the wait for it, so a
+/// rollback costs no renewal.
+async fn commit_unban_plan(
+    state: &AppState,
+    event: &AttackEvent,
+    prepared: &[crate::domain::PreparedDetectorWithdrawal],
+    deferrals: &[crate::domain::PreparedDetectorDeferral],
+    targets: &[Uuid],
+    leased: Option<Vec<Mitigation>>,
+    now: chrono::DateTime<Utc>,
+) -> crate::error::Result<crate::domain::UnbanCommit> {
+    let pop = state.settings.pop.as_str();
+    let result = tokio::time::timeout(
+        UNBAN_STORAGE_TIMEOUT,
+        state.repo.begin_unban_plan(
+            event,
+            pop,
+            prepared,
+            deferrals,
+            targets,
+            now,
+            Some(&state.fence),
+        ),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(PrefixdError::Internal(
+            "detector unban commit timed out; its outcome is unknown".into(),
+        ))
+    });
+    if let Some(mut inventory) = leased
+        && let Some(lease) = state.lease.as_deref()
+    {
+        let lowered: std::collections::HashMap<_, _> = match &result {
+            Ok(commit) => commit
+                .updated
+                .iter()
+                .map(|row| (row.mitigation_id, row.expires_at))
+                .collect(),
+            Err(_) => deferrals
+                .iter()
+                .filter(|deferral| !deferral.already_deferred)
+                .map(|d| (d.mitigation_id, d.expected.expires_at.min(d.hold_until)))
+                .collect(),
+        };
+        if !lowered.is_empty() {
+            for row in &mut inventory {
+                if let Some(expiry) = lowered.get(&row.mitigation_id) {
+                    row.expires_at = *expiry;
+                }
+            }
+            lease.observe_deferred_expiry(crate::domain::leased_expiry(&inventory, lease.owner()));
+        }
+    }
+    let commit = result?;
+    for row in &commit.updated {
+        let _ = state
+            .ws_broadcast
+            .send(crate::ws::WsMessage::MitigationUpdated {
+                mitigation: MitigationResponse::from(row),
+            });
+        crate::observability::metrics::UNBANS_DEFERRED
+            .with_label_values(&[pop])
+            .inc();
+    }
+    Ok(commit)
 }
 
 /// All intents and the replay record are committed. Stop after one failed
@@ -7157,6 +7223,8 @@ mod unban_hold_tests {
     use crate::clock::ManualClock;
     use crate::config::{BgpMode, Inventory, OperationMode, Playbooks, Settings};
     use crate::db::{ListParams, MitigationListParams, MockRepository, RepositoryTrait};
+    use crate::domain::LeaseKeeper;
+    use std::sync::atomic::Ordering::SeqCst;
 
     const SOURCE: &str = "hold-test";
     const VICTIM: &str = "203.0.113.10";
@@ -7483,5 +7551,151 @@ mod unban_hold_tests {
         );
         assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
         assert_eq!(only_row(&f).await.expires_at, row.expires_at);
+    }
+
+    const LEASE_OWNER: &str = "prefixd.hold-test.0123456789abcdef";
+
+    /// One leased rule held for 300 of its 1800 seconds, and the keeper that
+    /// renews it. `longer` adds another leased rule of the same owner.
+    async fn leased_fixture(longer: bool) -> (Fixture, Arc<LeaseKeeper>, Mitigation, Mitigation) {
+        let mut f = fixture(300, 1800);
+        let lease = Arc::new(LeaseKeeper::new(LEASE_OWNER.into(), 60).with_reconcile_interval(30));
+        f.state = f.state.with_lease(lease.clone()).unwrap();
+        ban(&f, "b1").await;
+        let mut row = only_row(&f).await;
+        row.action_params.injection_owner = LEASE_OWNER.into();
+        f.repo.update_mitigation(&row).await.unwrap();
+        lease.observe_leased_write(&row);
+        let mut other = row.clone();
+        other.mitigation_id = Uuid::new_v4();
+        other.triggering_event_id = Uuid::new_v4();
+        other.victim_ip = "203.0.113.11".into();
+        other.match_criteria.dst_prefix = "203.0.113.11/32".into();
+        other.scope_hash = other.match_criteria.compute_scope_hash();
+        other.expires_at = row.expires_at - chrono::Duration::seconds(600);
+        if longer {
+            f.repo.insert_mitigation(&other).await.unwrap();
+            lease.observe_leased_write(&other);
+        }
+        assert_eq!(lease.health().renew_until, Some(row.expires_at));
+        (f, lease, row, other)
+    }
+
+    fn spawn_unban(
+        f: &Fixture,
+        id: &str,
+    ) -> tokio::task::JoinHandle<Result<(StatusCode, Json<EventResponse>), AppError>> {
+        let (state, input) = (f.state.clone(), unban_input(id));
+        tokio::spawn(async move {
+            let grant = crate::api::auth::SourceGrant::for_test(SOURCE);
+            handle_unban(state, &grant, input).await
+        })
+    }
+
+    async fn stored(f: &Fixture, id: Uuid) -> Mitigation {
+        f.repo.get_mitigation(id).await.unwrap().unwrap()
+    }
+
+    /// The client disconnects after the commit and before its
+    /// acknowledgement. The detached task keeps the lifecycle lock until it has
+    /// published the lower bound, so a database outage that starts now cannot
+    /// renew the route to its original TTL.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_unban_still_publishes_the_committed_bound_under_the_lock() {
+        let (f, lease, row, _) = leased_fixture(false).await;
+        let pause = Arc::new(crate::db::MockPause::default());
+        *f.repo.after_unban_commit.lock().unwrap() = Some(pause.clone());
+        let mut updates = f.state.ws_broadcast.subscribe();
+        let request = spawn_unban(&f, "u1");
+        pause.entered.notified().await;
+        assert!(stored(&f, row.mitigation_id).await.deferred_by.is_some());
+        request.abort();
+        assert!(request.await.is_err_and(|error| error.is_cancelled()));
+        assert!(
+            f.state.mitigation_lock.try_lock().is_err(),
+            "the commit task still owns the lifecycle lock"
+        );
+        f.repo.fail_active_reads.store(true, SeqCst);
+        pause.release.notify_one();
+        let _next_writer = f.state.mitigation_lock.lock().await;
+        assert_eq!(lease.health().renew_until, row.unban_hold_until);
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(crate::ws::WsMessage::MitigationUpdated { .. })
+        ));
+    }
+
+    /// PostgreSQL commits but the acknowledgement is lost, then every read
+    /// fails. The keeper stops at the hold, or at the owner's other rule when
+    /// that one lives longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_commit_acknowledgement_keeps_the_conservative_bound() {
+        for longer in [false, true] {
+            let (f, lease, row, other) = leased_fixture(longer).await;
+            let hold = row.unban_hold_until.unwrap();
+            f.repo.lose_unban_ack.store(true, SeqCst);
+            let refused = spawn_unban(&f, "u1").await.unwrap();
+            assert!(matches!(
+                refused,
+                Err(AppError(PrefixdError::UnbanStorageUnavailable))
+            ));
+            assert_eq!(stored(&f, row.mitigation_id).await.expires_at, hold);
+            let bound = if longer { other.expires_at } else { hold };
+            assert_eq!(lease.health().renew_until, Some(bound));
+            f.repo.fail_active_reads.store(true, SeqCst);
+            assert!(reconciler(&f).reconcile().await.is_err());
+            assert_eq!(lease.health().renew_until, Some(bound));
+
+            // The resend finds the committed replay record.
+            f.repo.lose_unban_ack.store(false, SeqCst);
+            assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
+        }
+    }
+
+    /// Nothing committed. The keeper cannot tell, so it also takes the lower
+    /// bound; a failed read keeps it and the next good read restores the TTL.
+    /// Another leased rule of the owner never loses its own bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_rolled_back_deferral_restores_the_bound_on_the_next_good_read() {
+        for longer in [false, true] {
+            let (f, lease, row, other) = leased_fixture(longer).await;
+            f.repo.fail_unban_records.store(true, SeqCst);
+            assert!(spawn_unban(&f, "u1").await.unwrap().is_err());
+            assert_eq!(stored(&f, row.mitigation_id).await, row);
+            let bound = if longer {
+                other.expires_at
+            } else {
+                row.unban_hold_until.unwrap()
+            };
+            assert_eq!(lease.health().renew_until, Some(bound));
+            f.repo.fail_active_reads.store(true, SeqCst);
+            assert!(reconciler(&f).reconcile().await.is_err());
+            assert_eq!(lease.health().renew_until, Some(bound));
+            f.repo.fail_active_reads.store(false, SeqCst);
+            // Later stages may fail on this synthetic row; the read runs first.
+            let _ = reconciler(&f).reconcile().await;
+            assert_eq!(lease.health().renew_until, Some(row.expires_at));
+        }
+    }
+
+    /// A COMMIT that never answers cannot hold the request or the lifecycle
+    /// lock past the storage deadline, and its outcome counts as unknown.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_unban_commit_is_bounded_and_keeps_the_conservative_bound() {
+        let (f, lease, row, _) = leased_fixture(false).await;
+        let pause = Arc::new(crate::db::MockPause::default());
+        *f.repo.after_unban_commit.lock().unwrap() = Some(pause);
+        let started = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(UNBAN_STORAGE_TIMEOUT * 2, spawn_unban(&f, "u1"))
+            .await
+            .expect("the request is bounded")
+            .unwrap();
+        assert!(matches!(
+            answer,
+            Err(AppError(PrefixdError::UnbanStorageUnavailable))
+        ));
+        assert!(started.elapsed() < UNBAN_STORAGE_TIMEOUT * 2);
+        assert!(f.state.mitigation_lock.try_lock().is_ok());
+        assert_eq!(lease.health().renew_until, row.unban_hold_until);
     }
 }

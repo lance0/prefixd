@@ -10,6 +10,24 @@ pub mod ratelimit;
 mod request_id;
 mod routes;
 
+/// Run a mutation to completion even if the client disconnects, so an
+/// ambiguous database or speaker outcome is always recorded. Dropping the
+/// caller drops the task's handle, never its work.
+pub(crate) async fn detached<T, F>(
+    state: &std::sync::Arc<crate::AppState>,
+    work: impl FnOnce(std::sync::Arc<crate::AppState>) -> F,
+) -> crate::error::Result<T>
+where
+    T: Send + 'static,
+    F: Future<Output = crate::error::Result<T>> + Send + 'static,
+{
+    tokio::spawn(work(state.clone())).await.unwrap_or_else(|_| {
+        Err(crate::error::PrefixdError::Internal(
+            "detached mutation task failed".into(),
+        ))
+    })
+}
+
 pub use auth::require_auth;
 pub use https::HttpsAcceptor;
 pub use listener::{GRACEFUL_SHUTDOWN_TIMEOUT, bounded_server};

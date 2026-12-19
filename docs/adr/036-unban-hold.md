@@ -185,12 +185,32 @@ and a replay after a re-ban answers without a `409` loop.
 - **Lease.** Lowering `expires_at` can only lower the lease keeper's
   `renew_until` ([ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)).
   A rustbgpd `leased_flowspec` rule is still withdrawn within one lease after
-  prefixd stops.
+  prefixd stops. The commit and the lower bound belong to one detached task
+  that holds the lifecycle mutex, so a client that disconnects cannot separate
+  them. The task gives the transaction five seconds. After any storage error or
+  timeout the commit's outcome is unknown, so the keeper assumes that the
+  deferral landed. The next successful inventory read replaces that bound and
+  restores the original one if the transaction rolled back. The bound is
+  always the latest expiry among the owner's leased rules, so a deferral never
+  shortens renewal for another rule.
 - **Controller outage.** The ADR 003 caveat still applies. GoBGP rules and
   unleased rustbgpd rules need the running controller to expire. If
   prefixd stops during a hold, those rules stay installed until it returns or
   the speaker drops them, even though the detector has already unbanned.
   Without a hold the same unban would have withdrawn them at once.
+- **Standby during a database outage (limitation).** A standby renews the same
+  owner's lease up to the expiry it last read, and it reads once per
+  `timers.reconciliation_interval_seconds` (30 by default). If the active
+  controller commits a deferral and the database goes down before the standby's
+  next read, the standby keeps the rule's original expiry as its bound. The
+  same holds for the active controller if a commit it gave up on lands after a
+  later inventory read. The rule can then outlive the hold deadline, but the
+  bound is never later than the original TTL, as if the unban had not arrived.
+  The ADR 003 margin and one lease still follow that bound, with or without a
+  hold: with a 60-second lease and the default interval, rustbgpd removes the
+  rule at most 120 seconds after the original TTL. The ADR 003 owner-wide rule
+  also still applies, so another leased rule with a later expiry keeps the
+  lease alive longer. prefixd does not coordinate bounds between controllers.
 - **Detector and manual mitigations.** Manual creation sets no hold. A
   detector ban that extends a manual rule (owners are matched by rule) sets
   one, but detector unbans never select manual mitigations, so the hold has no

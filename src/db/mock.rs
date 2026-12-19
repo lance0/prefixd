@@ -41,6 +41,12 @@ pub struct MockRepository {
     pub fail_unban_records: std::sync::atomic::AtomicBool,
     /// Every event outcome write fails.
     pub fail_event_outcomes: std::sync::atomic::AtomicBool,
+    /// Runs after an unban plan committed and before its acknowledgement.
+    #[cfg(test)]
+    pub after_unban_commit: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// An unban plan commits, but its acknowledgement is lost.
+    #[cfg(test)]
+    pub lose_unban_ack: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub after_event_insert: Mutex<Option<std::sync::Arc<MockPause>>>,
     #[cfg(test)]
@@ -263,6 +269,10 @@ impl MockRepository {
             fail_quota_reads: Default::default(),
             #[cfg(test)]
             fail_creation_rate_reads: Default::default(),
+            #[cfg(test)]
+            after_unban_commit: Default::default(),
+            #[cfg(test)]
+            lose_unban_ack: Default::default(),
             #[cfg(test)]
             fail_active_reads: Default::default(),
             #[cfg(test)]
@@ -785,135 +795,151 @@ impl RepositoryTrait for MockRepository {
         {
             return Err(PrefixdError::Internal("seeded unban record failure".into()));
         }
-        let bindings = self.speaker_bindings.lock().unwrap();
-        let mut mitigations = self.mitigations.lock().unwrap();
-        let mut withdrawals = self.withdrawals.lock().unwrap();
-        let mut prepared = withdrawals.clone();
-        // Work on a copy so a lost fence or a later refusal commits nothing.
-        let owners = mitigations.clone();
-        let mut next_mitigations = owners.clone();
-        let mut staged_audit = Vec::new();
-        let mut requests = Vec::with_capacity(targets.len() + deferrals.len());
-        for target in targets {
-            let request = &target.request;
-            if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
-                return Err(PrefixdError::Internal("seeded intent write failure".into()));
-            }
-            if bindings.pops.get(pop).copied() != request.target_id {
-                return Err(crate::domain::binding_mismatch());
-            }
-            let current = next_mitigations
-                .iter()
-                .find(|m| m.mitigation_id == request.mitigation_id)
-                .ok_or(PrefixdError::MitigationNotFound(request.mitigation_id))?;
-            if current != &target.expected
-                || request.pop != pop
-                || request.detector_source.as_deref() != Some(event.source.as_str())
-            {
-                return Err(PrefixdError::Conflict(
-                    "detector withdrawal target changed".into(),
-                ));
-            }
-            crate::domain::validate_withdrawal_owner(request, current, &owners, now)?;
-            if let Some(existing) = prepared
-                .iter()
-                .find(|r| r.mitigation_id == request.mitigation_id)
-            {
-                if existing.completed_at.is_some()
-                    || existing.pop != pop
-                    || existing.target_id != request.target_id
+        // The block drops every guard before the test hooks below await.
+        let commit = {
+            let bindings = self.speaker_bindings.lock().unwrap();
+            let mut mitigations = self.mitigations.lock().unwrap();
+            let mut withdrawals = self.withdrawals.lock().unwrap();
+            let mut prepared = withdrawals.clone();
+            // Work on a copy so a lost fence or a later refusal commits nothing.
+            let owners = mitigations.clone();
+            let mut next_mitigations = owners.clone();
+            let mut staged_audit = Vec::new();
+            let mut requests = Vec::with_capacity(targets.len() + deferrals.len());
+            for target in targets {
+                let request = &target.request;
+                if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
+                    return Err(PrefixdError::Internal("seeded intent write failure".into()));
+                }
+                if bindings.pops.get(pop).copied() != request.target_id {
+                    return Err(crate::domain::binding_mismatch());
+                }
+                let current = next_mitigations
+                    .iter()
+                    .find(|m| m.mitigation_id == request.mitigation_id)
+                    .ok_or(PrefixdError::MitigationNotFound(request.mitigation_id))?;
+                if current != &target.expected
+                    || request.pop != pop
+                    || request.detector_source.as_deref() != Some(event.source.as_str())
                 {
                     return Err(PrefixdError::Conflict(
-                        "withdrawal already completed".into(),
+                        "detector withdrawal target changed".into(),
                     ));
                 }
-                requests.push(existing.clone());
-            } else {
-                prepared.push(request.clone());
-                requests.push(request.clone());
+                crate::domain::validate_withdrawal_owner(request, current, &owners, now)?;
+                if let Some(existing) = prepared
+                    .iter()
+                    .find(|r| r.mitigation_id == request.mitigation_id)
+                {
+                    if existing.completed_at.is_some()
+                        || existing.pop != pop
+                        || existing.target_id != request.target_id
+                    {
+                        return Err(PrefixdError::Conflict(
+                            "withdrawal already completed".into(),
+                        ));
+                    }
+                    requests.push(existing.clone());
+                } else {
+                    prepared.push(request.clone());
+                    requests.push(request.clone());
+                }
             }
-        }
-        let mut deferred_ids = Vec::with_capacity(deferrals.len());
-        let mut updated_rows = Vec::with_capacity(deferrals.len());
-        for deferral in deferrals {
-            let current = next_mitigations
-                .iter()
-                .find(|m| m.mitigation_id == deferral.mitigation_id)
-                .ok_or(PrefixdError::MitigationNotFound(deferral.mitigation_id))?;
-            if current != &deferral.expected || current.pop != pop {
-                return Err(PrefixdError::Conflict(
-                    "detector unban target changed".into(),
-                ));
-            }
-            if current.deferred_by.is_none() && deferral.deferred.source != event.source {
-                return Err(PrefixdError::Conflict(
-                    "detector unban target changed".into(),
-                ));
-            }
-            // Immutable withdrawal intent wins: only retry the request that
-            // already exists, and leave the row it was prepared from alone.
-            if let Some(existing) = prepared.iter().find(|r| {
-                r.mitigation_id == deferral.mitigation_id
-                    && r.pop == pop
-                    && r.completed_at.is_none()
-            }) {
-                requests.push(existing.clone());
-                continue;
-            }
-            if deferral.already_deferred {
+            let mut deferred_ids = Vec::with_capacity(deferrals.len());
+            let mut updated_rows = Vec::with_capacity(deferrals.len());
+            for deferral in deferrals {
+                let current = next_mitigations
+                    .iter()
+                    .find(|m| m.mitigation_id == deferral.mitigation_id)
+                    .ok_or(PrefixdError::MitigationNotFound(deferral.mitigation_id))?;
+                if current != &deferral.expected || current.pop != pop {
+                    return Err(PrefixdError::Conflict(
+                        "detector unban target changed".into(),
+                    ));
+                }
+                if current.deferred_by.is_none() && deferral.deferred.source != event.source {
+                    return Err(PrefixdError::Conflict(
+                        "detector unban target changed".into(),
+                    ));
+                }
+                // Immutable withdrawal intent wins: only retry the request that
+                // already exists, and leave the row it was prepared from alone.
+                if let Some(existing) = prepared.iter().find(|r| {
+                    r.mitigation_id == deferral.mitigation_id
+                        && r.pop == pop
+                        && r.completed_at.is_none()
+                }) {
+                    requests.push(existing.clone());
+                    continue;
+                }
+                if deferral.already_deferred {
+                    deferred_ids.push(deferral.mitigation_id);
+                    continue;
+                }
+                let probe = WithdrawalRequest::new(
+                    current,
+                    false,
+                    &deferral.deferred.actor_type,
+                    &deferral.deferred.actor,
+                    deferral.deferred.reason.clone(),
+                    false,
+                )?;
+                crate::domain::validate_withdrawal_owner(&probe, current, &owners, now)?;
+                let current = next_mitigations
+                    .iter_mut()
+                    .find(|m| m.mitigation_id == deferral.mitigation_id)
+                    .expect("deferral target just checked");
+                current.expires_at = current.expires_at.min(deferral.hold_until);
+                current.unban_hold_until = Some(deferral.hold_until);
+                current.updated_at = now;
+                current.deferred_by = Some(deferral.deferred.clone());
+                let mut entry = crate::observability::AuditEntry::unban_deferred(
+                    current,
+                    &deferral.deferred,
+                    deferral.hold_until,
+                );
+                entry.timestamp = now;
+                staged_audit.push(entry);
                 deferred_ids.push(deferral.mitigation_id);
-                continue;
+                updated_rows.push(current.clone());
             }
-            let probe = WithdrawalRequest::new(
-                current,
-                false,
-                &deferral.deferred.actor_type,
-                &deferral.deferred.actor,
-                deferral.deferred.reason.clone(),
-                false,
-            )?;
-            crate::domain::validate_withdrawal_owner(&probe, current, &owners, now)?;
-            let current = next_mitigations
-                .iter_mut()
-                .find(|m| m.mitigation_id == deferral.mitigation_id)
-                .expect("deferral target just checked");
-            current.expires_at = current.expires_at.min(deferral.hold_until);
-            current.unban_hold_until = Some(deferral.hold_until);
-            current.updated_at = now;
-            current.deferred_by = Some(deferral.deferred.clone());
-            let mut entry = crate::observability::AuditEntry::unban_deferred(
-                current,
-                &deferral.deferred,
-                deferral.hold_until,
+            // A controller that lost the fence while building this commit must not
+            // persist intent, an audit entry or a replay record.
+            if let Some(fence) = fence {
+                fence.ensure_active()?;
+            }
+            let mut events = self.events.lock().unwrap();
+            self.unban_replays.lock().unwrap().insert(
+                event.event_id,
+                StoredUnban {
+                    pop: pop.into(),
+                    targets: target_ids.to_vec(),
+                    deferred: deferred_ids.clone(),
+                },
             );
-            entry.timestamp = now;
-            staged_audit.push(entry);
-            deferred_ids.push(deferral.mitigation_id);
-            updated_rows.push(current.clone());
+            events.push(event.clone());
+            *mitigations = next_mitigations;
+            *withdrawals = prepared;
+            self.audit.lock().unwrap().extend(staged_audit);
+            crate::domain::UnbanCommit {
+                updated: updated_rows,
+                requests,
+                deferred_ids,
+            }
+        };
+        #[cfg(test)]
+        {
+            pause_once(&self.after_unban_commit).await;
+            if self
+                .lose_unban_ack
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(PrefixdError::Internal(
+                    "seeded lost commit acknowledgement".into(),
+                ));
+            }
         }
-        // A controller that lost the fence while building this commit must not
-        // persist intent, an audit entry or a replay record.
-        if let Some(fence) = fence {
-            fence.ensure_active()?;
-        }
-        let mut events = self.events.lock().unwrap();
-        self.unban_replays.lock().unwrap().insert(
-            event.event_id,
-            StoredUnban {
-                pop: pop.into(),
-                targets: target_ids.to_vec(),
-                deferred: deferred_ids.clone(),
-            },
-        );
-        events.push(event.clone());
-        *mitigations = next_mitigations;
-        *withdrawals = prepared;
-        self.audit.lock().unwrap().extend(staged_audit);
-        Ok(crate::domain::UnbanCommit {
-            updated: updated_rows,
-            requests,
-            deferred_ids,
-        })
+        Ok(commit)
     }
 
     async fn find_unban_replay(
@@ -1571,7 +1597,19 @@ impl RepositoryTrait for MockRepository {
             let mut updated = current.clone();
             updated.expires_at = proposed;
             updated.updated_at = now;
+            let cleared = updated.deferred_by.take();
             audit.push(request.audit(&updated));
+            // Like PostgreSQL, the extension that raises expiry clears a
+            // deferral and leaves `unban_hold_until` alone (ADR 036 §3).
+            if let Some(deferred) = &cleared {
+                audit.push(AuditEntry::unban_deferral_cleared(
+                    &updated,
+                    deferred,
+                    crate::observability::ActorType::Operator,
+                    &request.actor,
+                    "operator_extend",
+                ));
+            }
             *current = updated;
         }
         Ok(LifetimeExtensionOutcome {

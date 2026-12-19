@@ -5950,6 +5950,92 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// ADR 036: the active controller lowers a row's expiry, and the database
+    /// goes away. A standby that read since then stops at the hold. One that
+    /// did not keeps the expiry it last read, so the original TTL and its
+    /// margin still bound its renewal, and nothing later does.
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_that_missed_a_deferral_is_bounded_by_the_original_ttl() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for read_before_outage in [false, true] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let fence = Arc::new(crate::fence::ControllerFence::new(false));
+            let state = action_state(repo.clone(), speaker.clone())
+                .with_fence(fence.clone())
+                .unwrap();
+            let lease = Arc::new(
+                crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60)
+                    .with_reconcile_interval(30)
+                    .with_fence(fence),
+            );
+            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
+                .with_app_state(state)
+                .with_lease(lease.clone());
+            let start = chrono::Utc::now();
+            let mut row = leased_rule_row("192.0.2.10/32");
+            let original = start + chrono::Duration::seconds(600);
+            row.expires_at = original;
+            // The active controller added the rule; the standby adopted its lease.
+            let rule = crate::domain::mitigation_rule(&row).unwrap();
+            lease.take_readd();
+            lease.observe_add(speaker.announce_leased(&rule, 60).await.unwrap());
+            repo.insert_mitigation(&row).await.unwrap();
+            let (shutdown, rx) = broadcast::channel(1);
+            let task = tokio::spawn(async move { reconciler.run(rx).await });
+            let settle = || async {
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            settle().await;
+            assert_eq!(lease.health().renew_until, Some(original));
+
+            // The active controller commits the deferral one second before the
+            // standby's next read.
+            tokio::time::advance(Duration::from_secs(29)).await;
+            settle().await;
+            let hold = start + chrono::Duration::seconds(300);
+            row.expires_at = hold;
+            repo.update_mitigation(&row).await.unwrap();
+            if read_before_outage {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                settle().await;
+                repo.fail_active_reads.store(true, SeqCst);
+            } else {
+                repo.fail_active_reads.store(true, SeqCst);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                settle().await;
+            }
+            // The paused clock leaves the wall clock at the start, so a bound
+            // read 30 s in falls due 30 s later on the test clock.
+            let (bound, seconds) = if read_before_outage {
+                (hold, 330)
+            } else {
+                (original, 600)
+            };
+            let mut last_renewed = 30;
+            for elapsed in (40..=900).step_by(10) {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                settle().await;
+                assert_eq!(lease.health().renew_until, Some(bound));
+                let before = speaker.renewals.load(SeqCst);
+                lease.renew_once(speaker.as_ref()).await;
+                if speaker.renewals.load(SeqCst) > before {
+                    last_renewed = elapsed;
+                }
+            }
+            // Margin 60 s; a renewal starts only if its 20 s deadline fits.
+            assert!(
+                (seconds + 30..=seconds + 40).contains(&last_renewed),
+                "read before outage: {read_before_outage}, last renewal: {last_renewed}"
+            );
+            assert_eq!(lease.health().renewal_stopped, Some("ttl_bound"));
+            shutdown.send(()).unwrap();
+            task.await.unwrap();
+        }
+    }
+
     /// As at admission, only an unleased repair add that replaced a different
     /// local route counts, once, on the configured POP.
     #[tokio::test]

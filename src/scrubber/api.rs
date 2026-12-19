@@ -1,8 +1,7 @@
 use super::*;
-use crate::api::handlers::ErrorResponse;
 use crate::{
     AppState,
-    api::auth::AuthPrincipal,
+    api::{auth::AuthPrincipal, detached, handlers::ErrorResponse},
     domain::OperatorRole,
     error::{PrefixdError, Result},
 };
@@ -111,17 +110,6 @@ fn admin(principal: &AuthPrincipal) -> std::result::Result<String, StatusCode> {
 }
 fn reader(principal: &AuthPrincipal) -> std::result::Result<(), StatusCode> {
     crate::api::require_auth(principal)
-}
-/// Run a mutation to completion even if the client disconnects, so an
-/// ambiguous speaker outcome is always recorded and latched.
-async fn detached<T, F>(state: &Arc<AppState>, work: impl FnOnce(Arc<AppState>) -> F) -> Result<T>
-where
-    T: Send + 'static,
-    F: Future<Output = Result<T>> + Send + 'static,
-{
-    tokio::spawn(work(state.clone()))
-        .await
-        .unwrap_or_else(|_| Err(PrefixdError::Internal("scrubber task failed".into())))
 }
 fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
     match result {
