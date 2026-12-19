@@ -91,12 +91,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
   the release and auxiliary images, `scripts/release-prepare.sh` moves the
   release pins, and both controller profiles check `/v1/ready`.
-- **Dependency updates.** Dashboard: @radix-ui/react-dialog 1.3.1 → 1.3.4,
-  @radix-ui/react-select 2.4.1 → 2.4.4, @radix-ui/react-alert-dialog 1.2.1 →
-  1.2.4, @radix-ui/react-dropdown-menu 2.2.1 → 2.2.4 and
-  @radix-ui/react-tooltip 1.4.1 → 1.4.4. Development only: oxlint and
-  @oxlint/plugins 1.97.0 → 1.98.0, @vitejs/plugin-react 6.3.0 → 6.3.1 and
-  vitest 5.1.0 → 5.1.2.
+- **Dependency updates.** Dashboard: @radix-ui/react-alert-dialog 1.2.1 →
+  1.2.5, @radix-ui/react-checkbox 1.4.1 → 1.4.5, @radix-ui/react-dialog 1.3.1 →
+  1.3.5, @radix-ui/react-dropdown-menu 2.2.1 → 2.3.0, @radix-ui/react-label
+  2.1.17 → 2.1.20, @radix-ui/react-select 2.4.1 → 2.5.0, @radix-ui/react-slot
+  1.5.0 → 1.5.3, @radix-ui/react-tabs 1.2.1 → 1.2.5 and @radix-ui/react-tooltip
+  1.4.1 → 1.5.0. The event details panel now reads the reduced-motion setting
+  before it first renders, so it still opens in place with these versions.
+  Development only: oxlint and @oxlint/plugins 1.97.0 → 1.98.0,
+  @vitejs/plugin-react 6.3.0 → 6.3.1 and vitest 5.1.0 → 5.1.2.
 
 ### Fixed
 
