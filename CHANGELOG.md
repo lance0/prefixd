@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Unknown configuration keys.** Startup and reload now log `unknown
+  configuration key ignored`. The warning and `prefixd --check` no longer
+  promise rejection in the next release. [Validation rules](docs/reference/configuration.md#unknown-keys)
+  are unchanged.
+
 - **Check sign-in log alerts.** Repeated directory sign-in failures before
   token validation now share a warning per reason each minute. Use
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see

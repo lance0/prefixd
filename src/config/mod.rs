@@ -323,7 +323,7 @@ impl std::fmt::Display for UnknownKey {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "{}: unknown key `{}`; ignored in this release, refused in the next",
+            "{}: unknown key `{}`; ignored",
             self.file, self.key
         )
     }
@@ -393,8 +393,7 @@ pub struct AppConfig {
     pub playbooks: Playbooks,
     /// The file alerting came from: `alerting.yaml` or `prefixd.yaml`.
     pub alerting_source: &'static str,
-    /// Keys the loaded files contain but this release ignores. Startup warns
-    /// about each; the next release refuses them.
+    /// Keys the loader ignores and reports at startup.
     pub unknown_keys: Vec<UnknownKey>,
 }
 
@@ -788,8 +787,7 @@ mod tests {
     }
 
     /// `bgp`, `observability`, `blackhole`, `amplification` and `shutdown`
-    /// already refuse unknown keys; the following release extends that refusal
-    /// to every section.
+    /// refuse unknown keys rather than warning.
     #[test]
     fn strict_sections_still_refuse_unknown_keys_by_path() {
         let cases = [
@@ -984,11 +982,11 @@ mod tests {
             keys,
             vec![
                 format!(
-                    "{}: unknown key `guardrailsx`; ignored in this release, refused in the next",
+                    "{}: unknown key `guardrailsx`; ignored",
                     directory.path().join("prefixd.yaml").display()
                 ),
                 format!(
-                    "{}: unknown key `close_after`; ignored in this release, refused in the next",
+                    "{}: unknown key `close_after`; ignored",
                     directory.path().join("correlation.yaml").display()
                 ),
             ]
@@ -1033,7 +1031,7 @@ mod tests {
                 .map(|key| key.to_string())
                 .collect::<Vec<_>>(),
             vec![format!(
-                "{}: unknown key `destinations[0].chanel`; ignored in this release, refused in the next",
+                "{}: unknown key `destinations[0].chanel`; ignored",
                 directory.path().join("alerting.yaml").display()
             )]
         );
