@@ -336,3 +336,56 @@ pub async fn withdraw(
     .await;
     Ok(response(result, StatusCode::ACCEPTED))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AuthMode, BgpMode, Inventory, Playbooks, Settings, parse_yaml};
+    use crate::db::MockRepository;
+    use tracing::Instrument;
+
+    /// A scrubber mutation runs in a spawned task. Its log lines keep the
+    /// request's ID without entering the span on this thread.
+    #[tokio::test]
+    async fn detached_work_keeps_the_request_span() {
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(Arc::new(log.reopen().unwrap()))
+                .finish(),
+        );
+        let mut settings: Settings =
+            parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings.http.auth.mode = AuthMode::None;
+        let state = crate::AppState::new(
+            settings,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            Arc::new(MockRepository::new()),
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+
+        let span = tracing::info_span!("request", request_id = "seed-scrubber-change");
+        let result = detached(&state, |_state| async move {
+            tracing::warn!("scrubber change recorded");
+            Ok::<(), PrefixdError>(())
+        })
+        .instrument(span)
+        .await;
+        assert!(result.is_ok());
+
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        let line = output
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|line| line["fields"]["message"] == "scrubber change recorded")
+            .unwrap_or_else(|| panic!("no scrubber line in {output}"));
+        assert_eq!(line["span"]["request_id"], "seed-scrubber-change", "{line}");
+    }
+}

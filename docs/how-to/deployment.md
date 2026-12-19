@@ -1370,8 +1370,13 @@ rsyslog writes its own copy, which needs its own rotation.
 Every request is assigned an `x-request-id` header (UUID). If the client sends one, it is preserved; otherwise prefixd generates it. The ID is:
 
 - Added to the tracing span (visible in structured logs)
-- Echoed back in the response `x-request-id` header
+- Echoed back in the response `x-request-id` header, including a rate-limit
+  `429`, an early `413` for an oversized body, and a directory sign-in failure
 - Forwarded by nginx when using the included config
+
+Work that a request starts, such as a scrubber change, alert delivery or an
+API-token use stamp, keeps the same ID in its log lines. A WebSocket connection
+runs after the request's `101` response, so it does not extend the request span.
 
 Use it to correlate a user's action through nginx → prefixd → database:
 

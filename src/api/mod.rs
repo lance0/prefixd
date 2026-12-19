@@ -21,11 +21,18 @@ where
     T: Send + 'static,
     F: Future<Output = crate::error::Result<T>> + Send + 'static,
 {
-    tokio::spawn(work(state.clone())).await.unwrap_or_else(|_| {
-        Err(crate::error::PrefixdError::Internal(
-            "detached mutation task failed".into(),
-        ))
-    })
+    use tracing::Instrument;
+
+    // Keep the mutation's log lines on the request that asked for it. The
+    // span is attached to the spawned future, never entered on this thread.
+    let span = tracing::Span::current();
+    tokio::spawn(work(state.clone()).instrument(span))
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::error::PrefixdError::Internal(
+                "detached mutation task failed".into(),
+            ))
+        })
 }
 
 pub use auth::require_auth;

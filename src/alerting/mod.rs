@@ -18,6 +18,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tracing::Instrument;
 
 pub static ALERTS_SENT: Lazy<CounterVec> = Lazy::new(|| {
     prometheus::register_counter_vec!(
@@ -1394,10 +1395,16 @@ impl AlertingService {
                 }
             };
             let this = Arc::clone(self);
-            tokio::spawn(async move {
-                let _permit = permit;
-                this.dispatch(&alert).await;
-            });
+            // A request that starts the alert keeps its ID on the delivery's
+            // log lines. The span covers only the spawned future.
+            let span = tracing::Span::current();
+            tokio::spawn(
+                async move {
+                    let _permit = permit;
+                    this.dispatch(&alert).await;
+                }
+                .instrument(span),
+            );
         }
     }
 
