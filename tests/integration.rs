@@ -16476,7 +16476,7 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
 }
 
 /// Against the real router, whose 401 carries a JSON error: `prefixdctl` without
-/// a credential exits 1 with the token hint, and an unknown token is reported as
+/// a credential exits 4 with the token hint, and an unknown token is reported as
 /// rejected without printing it.
 #[tokio::test]
 async fn prefixdctl_names_the_token_variables_on_an_unauthenticated_401() {
@@ -16527,7 +16527,7 @@ async fn prefixdctl_names_the_token_variables_on_an_unauthenticated_401() {
     };
 
     let (code, stdout, stderr) = run(None).await;
-    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(code, Some(4), "{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     assert!(
         stderr.contains("401 Unauthorized: unauthorized: authentication required"),
@@ -16541,7 +16541,7 @@ async fn prefixdctl_names_the_token_variables_on_an_unauthenticated_401() {
     );
 
     let (code, _, stderr) = run(Some(TOKEN)).await;
-    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(code, Some(4), "{stderr}");
     assert!(stderr.contains("401 Unauthorized"), "{stderr}");
     assert!(stderr.contains("the API token was rejected"), "{stderr}");
     assert!(!stderr.contains("PREFIXD_TOKEN_FILE"), "{stderr}");

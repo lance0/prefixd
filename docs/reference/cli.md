@@ -88,7 +88,7 @@ consumes the stdin of `tokens verify` nor blocks them when unreadable.
 If no CA certificates load, the database commands still work, and so does every
 command with an `http://` API, such as the one inside the controller container.
 With an `https://` API, or a redirect to one, a command fails with an error and
-exit code 1. Certificate checks are never skipped.
+exit code 3. Certificate checks are never skipped.
 
 Help output names these variables but never prints their values. prefixdctl
 never sends both credentials: a token and a session cookie together, from flags
@@ -656,24 +656,41 @@ prefixdctl -f json mitigations list
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
-| 1 | Any command failure, including connection, authentication, not-found, validation and safety refusals; stderr carries the error |
+| 1 | Any other failure, including a response this table does not name, a local validation or safety refusal, an invalid URL or request before sending, a parse error, a database error, or any `update check` failure; stderr carries the error |
 | 2 | Invalid command-line usage, such as an unknown command, a missing argument, or a token and a session cookie together |
+| 3 | Could not send the request or get the response headers, or a successful response's body that the command needs could not be read; includes a connection failure, timeout, redirect failure or TLS certificate failure |
+| 4 | The controller answered `401 Unauthorized` or `403 Forbidden` |
+| 5 | The controller answered `404 Not Found` |
+| 6 | The controller answered `400 Bad Request` or `422 Unprocessable Entity` |
+
+These codes come from the command's own failure, the HTTP response status, or the
+transport error, not from the error text. Any failure sending a request or
+waiting for response headers, including a server closing before headers or a
+redirect that loops or is refused, uses code 3. A builder error before anything
+is sent, such as an invalid URL, uses code 1. Once a response status arrives, it
+decides the exit code: 401 and 403 use 4, 404 uses 5, 400 and 422 use 6, other
+error statuses use 1, and a successful response whose body the command does not
+use uses 0, even if the error or unused body is cut off. Code 3 remains for a
+successful response whose body the command needs and cannot read; invalid JSON
+in a body that did arrive uses code 1. A command that makes more than one
+request uses the exit code of the request that failed. `status` is the
+exception: its `GET /v1/config/settings` read only supplies the mode, so a
+failure or timeout there warns and leaves the exit code to the health request.
 
 `update check` exits 0 for a completed comparison, including `update_available`,
 `same_version` and `ahead`. It exits 1 only when it cannot read a valid
-controller version or the published release, so a timer or script can
-distinguish "checked and found a newer release" from "could not check". See
+controller version or the published release, including a connection failure or
+an HTTP error, so a timer or script can distinguish "checked and found a newer
+release" from "could not check". It does not use codes 3 through 6. See
 [Check for Updates](#check-for-updates).
 
-Scripts that need the failure kind should read the stderr message, which
-includes the HTTP status for API errors and the controller's error message.
-When a 403 response carries no message, stderr names it as a permission denial.
-Every 401 says what to do next, whether or not the response carries a message.
-Sent without a token or session cookie, where a blank one counts as none, it
-ends with the hint `set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API token, or
---session-cookie`. Sent with one, it
-says `the API token was rejected` or `the session cookie was rejected`, without
-printing the credential.
+Stderr still carries the HTTP status for API errors and the controller's error
+message. When a 403 response carries no message, stderr names it as a permission
+denial. Every 401 says what to do next, whether or not the response carries a
+message. Sent without a token or session cookie, where a blank one counts as
+none, it ends with the hint `set PREFIXD_TOKEN or PREFIXD_TOKEN_FILE to an API
+token, or --session-cookie`. Sent with one, it says `the API token was rejected`
+or `the session cookie was rejected`, without printing the credential.
 
 ---
 

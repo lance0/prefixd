@@ -1,5 +1,5 @@
 //! Advisory release checks. No authenticated controller client or installation path.
-use super::OutputFormat;
+use super::{CliError, OutputFormat};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{cmp::Ordering, collections::BTreeSet, time::Duration};
@@ -126,7 +126,7 @@ struct Step {
     more_steps: bool,
 }
 
-async fn get(http: &Client, url: &str) -> Result<Vec<u8>, String> {
+async fn get(http: &Client, url: &str) -> Result<Vec<u8>, CliError> {
     let mut response = http.get(url).send().await.map_err(|e| {
         if e.is_timeout() {
             "request timed out"
@@ -135,7 +135,7 @@ async fn get(http: &Client, url: &str) -> Result<Vec<u8>, String> {
         }
     })?;
     if response.status() != reqwest::StatusCode::OK {
-        return Err(format!("unexpected HTTP {}", response.status()));
+        return Err(format!("unexpected HTTP {}", response.status()).into());
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "incomplete response")? {
@@ -147,7 +147,7 @@ async fn get(http: &Client, url: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-async fn compare(api: &str, release: &str, guide: &str) -> Result<Report, String> {
+async fn compare(api: &str, release: &str, guide: &str) -> Result<Report, CliError> {
     let http = Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -220,7 +220,7 @@ async fn compare(api: &str, release: &str, guide: &str) -> Result<Report, String
     Ok(report)
 }
 
-pub(super) async fn check(api: &str, format: OutputFormat) -> Result<(), String> {
+pub(super) async fn check(api: &str, format: OutputFormat) -> Result<(), CliError> {
     let report = compare(api, RELEASE, MARKDOWN).await?;
     if matches!(format, OutputFormat::Json) {
         println!(
@@ -328,18 +328,17 @@ mod tests {
             "tag/v4294967296.0.0",
             "tag/v1.0.+1",
         ] {
-            assert!(
-                compare(&base, &format!("{base}/{path}"), &guide)
-                    .await
-                    .is_err(),
-                "{path}"
-            );
-        }
-        assert!(
-            compare(&format!("{base}/bad"), &latest, &guide)
+            let error = compare(&base, &format!("{base}/{path}"), &guide)
                 .await
-                .is_err()
-        );
+                .err()
+                .unwrap_or_else(|| panic!("{path} did not fail"));
+            assert_eq!(error.code(), 1, "{path}: {error}");
+        }
+        let error = compare(&format!("{base}/bad"), &latest, &guide)
+            .await
+            .err()
+            .expect("invalid controller version did not fail");
+        assert_eq!(error.code(), 1, "{error}");
         for (tag, status) in [("v0.9.0", "ahead"), ("v0.28.0", "same_version")] {
             let result = compare(&base, &format!("{base}/tag/{tag}"), &guide)
                 .await
