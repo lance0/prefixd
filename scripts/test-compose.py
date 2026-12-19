@@ -6,10 +6,12 @@ PREFIXD_TEST_QUICKSTART=1 also starts the rustbgpd stack in a disposable project
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 import unittest
 import urllib.error
 import urllib.request
@@ -18,9 +20,22 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTROLLER_IMAGE = os.environ.get("PREFIXD_IMAGE") or "ghcr.io/lance0/prefixd:main"
-DASHBOARD_IMAGE = (
-    os.environ.get("PREFIXD_DASHBOARD_IMAGE") or "ghcr.io/lance0/prefixd-dashboard:main"
+
+
+def compose_default(variable):
+    """Resolve the single ${VARIABLE:-default} value in docker-compose.yml."""
+    text = (ROOT / "docker-compose.yml").read_text()
+    values = re.findall(r"\$\{" + re.escape(variable) + r":-([^}]+)\}", text)
+    if not values or len(set(values)) != 1:
+        raise RuntimeError(f"docker-compose.yml has no single {variable} default")
+    return values[0]
+
+
+# An explicit override selects a development or local build; otherwise use the
+# release pins the Compose file ships, the same defaults docker compose uses.
+CONTROLLER_IMAGE = os.environ.get("PREFIXD_IMAGE") or compose_default("PREFIXD_IMAGE")
+DASHBOARD_IMAGE = os.environ.get("PREFIXD_DASHBOARD_IMAGE") or compose_default(
+    "PREFIXD_DASHBOARD_IMAGE"
 )
 RUSTBGPD_IMAGE = os.environ.get("PREFIXD_RUSTBGPD_IMAGE")
 # Compose refuses to start without a database password; these tests supply one.
@@ -38,13 +53,68 @@ def docker(*args, check=True, env=None):
 
 
 class Profiles(unittest.TestCase):
-    def model(self, profile, *, host_inventory=False):
+    def model(self, profile, *, host_inventory=False, env=None):
         files = ["-f", "docker-compose.yml"]
         if host_inventory:
             files += ["-f", "docker-compose.inventory.yml"]
+        run_env = None if env is None else {**env, "POSTGRES_PASSWORD": DB_PASSWORD}
         return json.loads(
-            docker("compose", *files, "--profile", profile, "config", "--format", "json").stdout
+            docker(
+                "compose",
+                *files,
+                "--profile",
+                profile,
+                "config",
+                "--format",
+                "json",
+                env=run_env,
+            ).stdout
         )
+
+    def test_release_image_defaults_and_development_overrides(self):
+        release = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+        self.assertEqual(compose_default("PREFIXD_IMAGE"), f"ghcr.io/lance0/prefixd:{release}")
+        self.assertEqual(
+            compose_default("PREFIXD_DASHBOARD_IMAGE"),
+            f"ghcr.io/lance0/prefixd-dashboard:{release}",
+        )
+        # Empty values select :- defaults without falling back to the checkout's .env.
+        clean = {**os.environ, "PREFIXD_IMAGE": "", "PREFIXD_DASHBOARD_IMAGE": ""}
+        services = self.model("gobgp", env=clean)["services"]
+        self.assertEqual(services["prefixd-gobgp"]["image"], compose_default("PREFIXD_IMAGE"))
+        self.assertEqual(services["init"]["image"], compose_default("PREFIXD_IMAGE"))
+        self.assertEqual(services["dashboard"]["image"], compose_default("PREFIXD_DASHBOARD_IMAGE"))
+        development = {
+            **clean,
+            "PREFIXD_IMAGE": "prefixd:dev",
+            "PREFIXD_DASHBOARD_IMAGE": "prefixd-dashboard:dev",
+        }
+        services = self.model("rustbgpd", env=development)["services"]
+        self.assertEqual(services["prefixd-rustbgpd"]["image"], "prefixd:dev")
+        self.assertEqual(services["init"]["image"], "prefixd:dev")
+        self.assertEqual(services["dashboard"]["image"], "prefixd-dashboard:dev")
+
+    def test_auxiliary_images_are_version_and_digest_pinned(self):
+        services = self.model("rustbgpd")["services"]
+        for name in ("nginx", "postgres", "prometheus", "grafana"):
+            with self.subTest(image=name):
+                image = services[name]["image"]
+                self.assertRegex(image, r"^[^@]+:[^:@]+@sha256:[0-9a-f]{64}$")
+                tag = image.split("@")[0].rsplit(":", 1)[1]
+                self.assertRegex(tag, r"\d", f"{name} tag must name a version")
+                self.assertNotEqual(tag, "latest")
+
+    def test_controller_healthcheck_probes_readiness(self):
+        for profile in ("rustbgpd", "gobgp"):
+            with self.subTest(profile=profile):
+                health = self.model(profile)["services"][f"prefixd-{profile}"]["healthcheck"]
+                command = " ".join(health["test"])
+                self.assertIn("/v1/ready", command)
+                self.assertNotIn("/v1/health", command)
+                self.assertNotIn("PREFIXD_TOKEN", command)
+                self.assertEqual(health["interval"], "10s")
+                self.assertEqual(health["timeout"], "3s")
+                self.assertEqual(health["retries"], 3)
 
     def test_profiles_isolate_backends_and_management(self):
         releases = json.loads((ROOT / "tests/fixtures/rustbgpd/releases.json").read_text())
@@ -459,6 +529,19 @@ class Quickstart(unittest.TestCase):
             compose("up", "-d", "--no-build")
             self.url = "http://" + compose("port", "nginx", "80").strip()
             self.wait("/v1/ready")
+
+            def health():
+                container = compose("ps", "-q", "prefixd-rustbgpd").strip()
+                self.assertTrue(container)
+                return docker(
+                    "inspect", "--format", "{{.State.Health.Status}}", container
+                ).stdout.strip()
+
+            deadline = time.monotonic() + 60
+            while health() != "healthy":
+                if time.monotonic() > deadline:
+                    self.fail(f"controller healthcheck did not pass: {health()}")
+                time.sleep(2)
             self.assertIn("<html", self.wait("/login"))
             # The bootstrap would ask for this password on a terminal.
             compose(

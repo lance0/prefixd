@@ -563,6 +563,46 @@ lease while it is down.
 To retire `prefixd_secret`, change it in the database with `ALTER ROLE prefixd
 PASSWORD ...`, then in `.env`, then recreate the controller.
 
+## Compose release pins and healthchecks
+
+`docker-compose.yml` now defaults the controller, initializer and dashboard
+images to the release tag, and `scripts/release-prepare.sh` moves those
+defaults with each version. A fresh checkout therefore runs the release, not a
+main build.
+
+A deployment that intentionally follows main must keep
+`PREFIXD_IMAGE=ghcr.io/lance0/prefixd:main` and
+`PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:main` set before any
+`pull` or `up`. Without them, the next pull switches to the release pinned in
+the checkout. If the running controller already applied a newer schema from a
+main build, the release refuses to start because the database is newer than the
+binary. Revert the override only after moving to a release that includes that
+schema.
+
+Both controller profiles define a `/v1/ready` healthcheck. A standby or
+draining controller answers `503`, so `docker compose ps` reports it unhealthy;
+Docker does not restart it from that check. Load balancers and detector routing
+should use the same endpoint, while `/v1/health` remains liveness.
+
+The healthcheck sends plain HTTP to `127.0.0.1:8080` inside the container. If
+you enable `http.tls` (with or without mTLS), or change `http.listen` to another
+port or to an address that does not accept loopback connections, the check
+always fails and Docker marks a working controller unhealthy. Override the
+controller service's `healthcheck` in a Compose override file with a probe that
+matches your listener, or turn it off with `healthcheck: {disable: true}`.
+
+No service in `docker-compose.yml` waits for the controller to be healthy, so an
+unhealthy controller does not hold back the others. `docker compose up --wait`
+does wait for it: on a standby, or with a healthcheck that does not match the
+listener, it exits with status 1 after about 80 seconds and leaves the
+containers running. Use `up -d` without `--wait` to start a standby.
+
+The nginx, PostgreSQL, Prometheus and Grafana services are pinned by version and
+digest. Override them in a Compose override file when a deployment needs another
+build.
+Use matching version tags or digests for the controller and dashboard in a
+controlled deployment.
+
 ## Source-bound ingest tokens
 
 The shared bearer token is removed. Named, hashed, revocable API tokens replace

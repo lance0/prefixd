@@ -2,12 +2,15 @@
 # Prepare the release PR's changes for X.Y.Z in the current checkout:
 #   - set the Cargo.toml [package] version and refresh both Cargo.lock files,
 #     which must then change only the prefixd entry;
+#   - point the Compose application image defaults at X.Y.Z, so a fresh install
+#     runs the release rather than main;
 #   - roll CHANGELOG.md's [Unreleased] entries into `## [X.Y.Z] - <UTC date>`
 #     under a fresh empty [Unreleased], and move the compare links at the end;
 #   - preview the release body with scripts/release-notes.py;
 #   - print the checks that stay manual.
 # Refuses when tracked files have changes, X.Y.Z is not greater than the
-# current version, or [Unreleased] is empty. It commits and pushes nothing.
+# current version, the Compose defaults do not name the current version, or
+# [Unreleased] is empty. It commits and pushes nothing.
 #
 # Usage: scripts/release-prepare.sh X.Y.Z
 #        scripts/release-prepare.sh --selftest   (runs against a temp copy of HEAD)
@@ -23,6 +26,55 @@ fail() {
 
 package_version() {
     python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])'
+}
+
+# Both prefixd image references (controller and initializer) and the dashboard
+# use the version default, so a fresh Compose install never trails or leads the
+# release. A checkout without these pins is not a release base.
+check_compose_pins() {
+    local version=$1
+    if ! python3 - "$version" <<'PY'
+import sys
+
+version = sys.argv[1]
+text = open("docker-compose.yml", encoding="utf-8").read()
+for variable, repo, expected in (
+    ("PREFIXD_IMAGE", "prefixd", 2),
+    ("PREFIXD_DASHBOARD_IMAGE", "prefixd-dashboard", 1),
+):
+    pin = f"${{{variable}:-ghcr.io/lance0/{repo}:{version}}}"
+    found = text.count(pin)
+    if found != expected:
+        sys.exit(
+            f"docker-compose.yml has {found} occurrences of {pin}, expected {expected}"
+        )
+PY
+    then
+        fail "docker-compose.yml does not pin both application images to $version"
+    fi
+}
+
+bump_compose_pins() {
+    local cur=$1 new=$2
+    if ! python3 - "$cur" "$new" <<'PY'
+import sys
+
+cur, new = sys.argv[1:]
+path = "docker-compose.yml"
+text = open(path, encoding="utf-8").read()
+for variable, repo, expected in (
+    ("PREFIXD_IMAGE", "prefixd", 2),
+    ("PREFIXD_DASHBOARD_IMAGE", "prefixd-dashboard", 1),
+):
+    old = f"${{{variable}:-ghcr.io/lance0/{repo}:{cur}}}"
+    if text.count(old) != expected:
+        sys.exit(f"docker-compose.yml has {text.count(old)} occurrences of {old}, expected {expected}")
+    text = text.replace(old, f"${{{variable}:-ghcr.io/lance0/{repo}:{new}}}")
+open(path, "w", encoding="utf-8").write(text)
+PY
+    then
+        fail "could not update docker-compose.yml application image defaults"
+    fi
 }
 
 selftest() {
@@ -75,12 +127,40 @@ EOF
     echo >>README.md
     refuse "uncommitted" "$next"
     git checkout --quiet README.md
+    python3 - "$cur" <<'PY'
+import sys
+
+version = sys.argv[1]
+path = "docker-compose.yml"
+text = open(path, encoding="utf-8").read()
+old = f"${{PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:{version}}}"
+assert text.count(old) == 2, text.count(old)
+open(path, "w", encoding="utf-8").write(
+    text.replace(old, "${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:main}")
+)
+PY
+    commit compose-main
+    refuse "docker-compose.yml" "$next"
+    git reset --hard --quiet HEAD^
 
     "$self" "$next" >"$tmp/out" || {
         cat "$tmp/out"
         fail "selftest: prepare $next failed"
     }
     [ "$(package_version)" = "$next" ] || fail "selftest: Cargo.toml version is not $next"
+    python3 - "$next" <<'PY' || fail "selftest: docker-compose.yml release pins"
+import sys
+
+version = sys.argv[1]
+text = open("docker-compose.yml", encoding="utf-8").read()
+for variable, repo, expected in (
+    ("PREFIXD_IMAGE", "prefixd", 2),
+    ("PREFIXD_DASHBOARD_IMAGE", "prefixd-dashboard", 1),
+):
+    pin = f"${{{variable}:-ghcr.io/lance0/{repo}:{version}}}"
+    assert text.count(pin) == expected, (pin, text.count(pin))
+assert ":main}" not in text, "an application image default still follows main"
+PY
     for lock in Cargo.lock fuzz/Cargo.lock; do
         [ "$(git diff --numstat -- "$lock")" = "$(printf '1\t1\t%s' "$lock")" ] || fail "selftest: $lock diff"
     done
@@ -127,6 +207,7 @@ cd "$(git rev-parse --show-toplevel)"
     fail "tracked files have uncommitted changes; start from a clean checkout"
 
 cur="$(package_version)"
+check_compose_pins "$cur"
 python3 - "$cur" "$new" <<'EOF' || fail "$new is not greater than the current version $cur"
 import re, sys
 
@@ -177,6 +258,8 @@ if len(re.findall(pattern, text)) != 1:
 path.write_text(re.sub(pattern, f'version = "{new}"', text, count=1))
 PY
 [ "$(package_version)" = "$new" ] || fail "could not set the Cargo.toml [package] version to $new"
+bump_compose_pins "$cur" "$new"
+check_compose_pins "$new"
 
 cargo update --workspace --quiet
 cargo update --workspace --quiet --manifest-path fuzz/Cargo.toml
@@ -193,6 +276,7 @@ echo "--- release body preview (scripts/release-notes.py $new) ---"
 cat <<EOF
 --- prepared $cur -> $new; nothing is committed ---
 Still check by hand before opening "chore(release): prepare v$new":
+  - docker-compose.yml now defaults both application images to $new; keep it.
   - README.md Status line names v$new and is accurate.
   - docs/how-to/upgrading.md has a section for ${previous:-the previous release} -> $new.
   - /openapi.json reports info.version $new (it comes from CARGO_PKG_VERSION).
