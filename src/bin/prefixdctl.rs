@@ -3169,6 +3169,8 @@ mod tests {
     }
 
     async fn body_response_server(
+        status: u16,
+        reason: &'static str,
         body: &'static [u8],
         content_length: usize,
         stall: bool,
@@ -3178,10 +3180,36 @@ mod tests {
         let server = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = [0u8; 1024];
-            let _ = socket.read(&mut request).await;
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            let header_end = loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "client closed before sending request headers");
+                request.extend_from_slice(&buffer[..read]);
+                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+                {
+                    break position + 4;
+                }
+            };
+            let request_headers = String::from_utf8_lossy(&request[..header_end]);
+            let request_content_length = request_headers
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + request_content_length {
+                let read = socket.read(&mut buffer).await.unwrap();
+                assert!(read > 0, "client closed before sending request body");
+                request.extend_from_slice(&buffer[..read]);
+            }
             let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\n\r\n"
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\n\r\n"
             );
             socket.write_all(headers.as_bytes()).await.unwrap();
             socket.write_all(body).await.unwrap();
@@ -3205,7 +3233,8 @@ mod tests {
     #[tokio::test]
     async fn body_stall_uses_exit_code_three() {
         for method in ["get", "post"] {
-            let (base, server) = body_response_server(b"{\"incomplete\"", 100, true).await;
+            let (base, server) =
+                body_response_server(200, "OK", b"{\"incomplete\"", 100, true).await;
             let client = short_timeout_client(base);
             let body = serde_json::json!({});
             let error = match method {
@@ -3228,7 +3257,8 @@ mod tests {
     #[tokio::test]
     async fn body_close_uses_exit_code_three_and_complete_invalid_json_uses_one() {
         for method in ["get", "post"] {
-            let (base, server) = body_response_server(b"{\"incomplete\"", 100, false).await;
+            let (base, server) =
+                body_response_server(200, "OK", b"{\"incomplete\"", 100, false).await;
             let client = Client::new(base, None).unwrap();
             let body = serde_json::json!({});
             let error = match method {
@@ -3246,13 +3276,51 @@ mod tests {
             server.abort();
             let _ = server.await;
         }
-        let (base, server) = body_response_server(b"not json", 8, false).await;
+        let (base, server) = body_response_server(200, "OK", b"not json", 8, false).await;
         let client = Client::new(base, None).unwrap();
         let error = client.get::<serde_json::Value>("/body").await.unwrap_err();
         assert_eq!(error.code(), 1, "{error}");
         assert!(error.to_string().contains("parse error"), "{error}");
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn arrived_status_decides_exit_code_when_body_is_cut_off() {
+        for (status, reason, expected) in
+            [(401, "Unauthorized", 4), (500, "Internal Server Error", 1)]
+        {
+            let (base, server) =
+                body_response_server(status, reason, b"{\"error\":\"cut", 100, false).await;
+            let client = Client::new(base, None).unwrap();
+            let error = client.get::<serde_json::Value>("/body").await.unwrap_err();
+            assert_eq!(error.code(), expected, "{status}: {error}");
+            server.abort();
+            let _ = server.await;
+        }
+
+        let (base, server) = body_response_server(200, "OK", b"{\"incomplete\"", 100, false).await;
+        let client = Client::new(base, None).unwrap();
+        let error = client.get::<serde_json::Value>("/body").await.unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+        server.abort();
+        let _ = server.await;
+
+        let (base, server) = body_response_server(201, "Created", b"{", 100, false).await;
+        let client = Client::new(base, None).unwrap();
+        let result = cmd_safelist(
+            &client,
+            SafelistCommands::Add {
+                prefix: "203.0.113.10/32".into(),
+                reason: Some("test".into()),
+                operator: None,
+            },
+            OutputFormat::Table,
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        assert!(result.is_ok(), "{result:?}");
     }
 
     #[tokio::test]

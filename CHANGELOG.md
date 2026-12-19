@@ -37,9 +37,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`prefixdctl` exit codes now distinguish failure kinds.** 0 is success,
   1 any other failure, 2 invalid usage, 3 a failure sending a request or
-  reading its response (including a connection failure, timeout or redirect
-  failure), 4 a 401 or 403 response, 5 a 404 response, and 6 a 400 or 422
-  response. `update check` still exits 1 for every failure. Scripts that tested
+  waiting for response headers, or reading a successful response body the
+  command needs (including a connection failure, timeout or redirect failure),
+  4 a 401 or 403 response, 5 a 404 response, and 6 a 400 or 422 response. Once
+  a response status arrives, it decides the exit code even if an error body is
+  cut off; a successful response whose body the command does not use still
+  exits 0. `update check` still exits 1 for every failure. Scripts that tested
   for exactly 1 on a transport failure or a 400, 401, 403, 404 or 422 response
   must use the new code. See
   [exit codes](docs/reference/cli.md#exit-codes).
