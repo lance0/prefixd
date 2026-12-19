@@ -29,6 +29,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
   how many failures went unreported between warnings.
 
+### Security
+
+- **vite** — Updated 8.3.6 → 8.3.7, which fixes remote code execution through
+  a dev server exposed to the network (GHSA-p4f5-76q4-ffq7, critical). The
+  dashboard image is not affected: it contains no Vite. Vite is used only to run
+  the dashboard tests; `bun run dev` and the production build use Next.js.
+- **semver** — Updated 7.8.5 → 7.8.6, which fixes slow parsing of crafted
+  version ranges (GHSA-rfgr-cjwv-66j6, moderate). The dashboard image includes
+  semver as a dependency of sharp, which Next.js installs. In the image only
+  sharp loads it, and sharp parses ranges from its own package metadata, not
+  from requests.
+
 ### Added
 
 - **Check for a stable release** from Administration → Status or with
@@ -51,9 +63,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
   the release and auxiliary images, `scripts/release-prepare.sh` moves the
   release pins, and both controller profiles check `/v1/ready`.
+- **Dependency updates.** Dashboard: @radix-ui/react-dialog 1.3.1 → 1.3.4,
+  @radix-ui/react-select 2.4.1 → 2.4.4, @radix-ui/react-alert-dialog 1.2.1 →
+  1.2.4, @radix-ui/react-dropdown-menu 2.2.1 → 2.2.4 and
+  @radix-ui/react-tooltip 1.4.1 → 1.4.4. Development only: oxlint and
+  @oxlint/plugins 1.97.0 → 1.98.0, @vitejs/plugin-react 6.3.0 → 6.3.1 and
+  vitest 5.1.0 → 5.1.2.
 
 ### Fixed
 
+- **Request IDs now cover every response and the work it starts.** A `429`
+  from the rate limiter, an early `413` for an oversized body, and a directory
+  callback refused before its session is saved now echo `x-request-id` and log
+  under it. The rate-limit warning, scrubber changes, alert delivery and the
+  API-token use stamp keep the ID of the request that caused them. A WebSocket
+  connection starts after the request ends and never holds the request span.
 - On the Mitigations page, `n` and **Mitigate now** in the command palette
   reopen the form without clearing filters. On phones, each audit entry gives
   the actor a full line instead of squeezing the name between columns.

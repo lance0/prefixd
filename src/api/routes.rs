@@ -217,7 +217,6 @@ fn common_layers(router: Router, state: &AppState) -> Router {
         .layer(axum::middleware::from_fn(
             super::body_deadline::body_deadline,
         ))
-        .layer(axum::middleware::from_fn(super::request_id::request_id))
         .layer(axum::middleware::from_fn(super::metrics::http_metrics))
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -249,12 +248,17 @@ fn common_layers(router: Router, state: &AppState) -> Router {
         ))
 }
 
-/// Outside every other layer, because any of them can respond before the body
-/// is read.
+/// The layers that must see every request and response: the request ID (so a
+/// rate-limit, body-limit or session refusal is correlated and echoed), and
+/// connection close (outside every layer that can respond before the body is
+/// read). The WebSocket upgrade callback is spawned by axum after the response,
+/// so it never holds the request span.
 fn outermost_layer(router: Router) -> Router {
-    router.layer(axum::middleware::from_fn(
-        super::connection_close::connection_close,
-    ))
+    router
+        .layer(axum::middleware::from_fn(super::request_id::request_id))
+        .layer(axum::middleware::from_fn(
+            super::connection_close::connection_close,
+        ))
 }
 
 /// The session layers of every route that reads the session, from the inside
