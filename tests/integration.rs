@@ -13392,6 +13392,246 @@ mod anonymous_auth {
         }
     }
 
+    #[tokio::test]
+    async fn account_actions_audit_and_fail_without_change() {
+        use prefixd::db::RepositoryTrait;
+
+        let repo = Arc::new(MockRepository::new());
+        let admin = operator(&repo, "audit-admin").await;
+        let app = router(AuthMode::Credentials, repo.clone(), MemoryStore::default());
+        let admin_cookie = login(&app, &admin.username).await;
+        let admin_session = admin_cookie.split_once('=').unwrap().1.to_owned();
+        let me = request(&app, "GET", "/v1/auth/me", Some(&admin_cookie), None).await;
+        let body = axum::body::to_bytes(me.into_body(), 16_384).await.unwrap();
+        let actor = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["username"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let create_password = "create-password-canary-mock";
+        let username = format!("audit-target-{}", uuid::Uuid::new_v4().simple());
+        let response = request(
+            &app,
+            "POST",
+            "/v1/operators",
+            Some(&admin_cookie),
+            Some(serde_json::json!({
+                "username": username,
+                "password": create_password,
+                "role": "viewer"
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), 16_384)
+            .await
+            .unwrap();
+        let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let target_id = created["operator_id"].as_str().unwrap().to_owned();
+        let target_uuid = uuid::Uuid::parse_str(&target_id).unwrap();
+        let created_hash = repo
+            .get_operator_by_id(target_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose_secret()
+            .to_owned();
+
+        let self_password = "self-change-canary-mock";
+        let login = request(
+            &app,
+            "POST",
+            "/v1/auth/login",
+            None,
+            Some(serde_json::json!({"username": username, "password": create_password})),
+        )
+        .await;
+        assert_eq!(login.status(), StatusCode::OK);
+        let target_cookie = login.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let target_session = target_cookie.split_once('=').unwrap().1.to_owned();
+        let response = request(
+            &app,
+            "PUT",
+            &format!("/v1/operators/{target_id}/password"),
+            Some(&target_cookie),
+            Some(serde_json::json!({
+                "current_password": create_password,
+                "new_password": self_password
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let changed_hash = repo
+            .get_operator_by_id(target_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose_secret()
+            .to_owned();
+
+        let reset_username = format!("audit-reset-{}", uuid::Uuid::new_v4().simple());
+        let reset_old = "reset-old-canary-mock";
+        let reset_new = "reset-new-canary-mock";
+        let response = request(
+            &app,
+            "POST",
+            "/v1/operators",
+            Some(&admin_cookie),
+            Some(serde_json::json!({
+                "username": reset_username,
+                "password": reset_old,
+                "role": "operator"
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(response.into_body(), 16_384)
+            .await
+            .unwrap();
+        let reset: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let reset_id = reset["operator_id"].as_str().unwrap().to_owned();
+        let reset_uuid = uuid::Uuid::parse_str(&reset_id).unwrap();
+        let reset_old_hash = repo
+            .get_operator_by_id(reset_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose_secret()
+            .to_owned();
+        let response = request(
+            &app,
+            "PUT",
+            &format!("/v1/operators/{reset_id}/password"),
+            Some(&admin_cookie),
+            Some(serde_json::json!({"new_password": reset_new})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let reset_hash = repo
+            .get_operator_by_id(reset_uuid)
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose_secret()
+            .to_owned();
+        let response = request(
+            &app,
+            "DELETE",
+            &format!("/v1/operators/{reset_id}"),
+            Some(&admin_cookie),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+
+        let response = request(&app, "GET", "/v1/audit", Some(&admin_cookie), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 1_048_576)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let entries = json["entries"].as_array().unwrap();
+        let find = |action: &str, target: &str| {
+            let matches: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry["action"] == action && entry["target_id"] == target)
+                .collect();
+            assert_eq!(matches.len(), 1, "{action} {target}: {entries:?}");
+            matches[0]
+        };
+        let create = find("operator.create", &target_id);
+        assert_eq!(create["actor_type"], "operator");
+        assert_eq!(create["actor_id"], actor);
+        assert_eq!(create["target_type"], "operator");
+        assert_eq!(create["details"]["username"], username);
+        assert_eq!(create["details"]["role"], "viewer");
+        let self_change = find("operator.password_change", &target_id);
+        assert_eq!(self_change["actor_id"], username);
+        assert_eq!(self_change["details"]["username"], username);
+        assert_eq!(self_change["details"]["self"], true);
+        let reset_change = find("operator.password_change", &reset_id);
+        assert_eq!(reset_change["actor_id"], actor);
+        assert_eq!(reset_change["details"]["username"], reset_username);
+        assert_eq!(reset_change["details"]["self"], false);
+        let deleted = find("operator.delete", &reset_id);
+        assert_eq!(deleted["actor_id"], actor);
+        assert_eq!(deleted["details"]["username"], reset_username);
+        assert_eq!(deleted["details"]["role"], "operator");
+        for secret in [
+            create_password,
+            self_password,
+            reset_old,
+            reset_new,
+            created_hash.as_str(),
+            changed_hash.as_str(),
+            reset_old_hash.as_str(),
+            reset_hash.as_str(),
+            admin_session.as_str(),
+            target_session.as_str(),
+            "$argon2",
+        ] {
+            assert!(!text.contains(secret), "audit leaked {secret}");
+        }
+
+        repo.fail_account_audit
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = repo
+            .create_operator(
+                "audit-fail-create",
+                "hash",
+                OperatorRole::Viewer,
+                None,
+                &prefixd::domain::AccessWriter::LocalCli,
+            )
+            .await;
+        assert!(error.is_err());
+        assert!(
+            repo.get_operator_by_username("audit-fail-create")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let live = repo.get_operator_by_id(target_uuid).await.unwrap().unwrap();
+        let session = prefixd::domain::ActingSession::Local {
+            operator_id: live.operator_id,
+            password_hash: live.password_hash.clone(),
+        };
+        let error = repo
+            .update_operator_password(live.operator_id, "advance", &session)
+            .await;
+        assert!(error.is_err());
+        assert_eq!(
+            repo.get_operator_by_id(target_uuid)
+                .await
+                .unwrap()
+                .unwrap()
+                .password_hash
+                .expose_secret(),
+            changed_hash
+        );
+        let error = repo.delete_operator(target_uuid, "admin").await;
+        assert!(error.is_err());
+        assert!(
+            repo.get_operator_by_id(target_uuid)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        repo.fail_account_audit
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The throttle is per username and per process, and these tests share a
     /// process.
     fn unique(prefix: &str) -> String {
@@ -16534,7 +16774,7 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
 }
 
 /// Against the real router, whose 401 carries a JSON error: `prefixdctl` without
-/// a credential exits 1 with the token hint, and an unknown token is reported as
+/// a credential exits 4 with the token hint, and an unknown token is reported as
 /// rejected without printing it.
 #[tokio::test]
 async fn prefixdctl_names_the_token_variables_on_an_unauthenticated_401() {
@@ -16585,7 +16825,7 @@ async fn prefixdctl_names_the_token_variables_on_an_unauthenticated_401() {
     };
 
     let (code, stdout, stderr) = run(None).await;
-    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(code, Some(4), "{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
     assert!(
         stderr.contains("401 Unauthorized: unauthorized: authentication required"),
@@ -16599,7 +16839,7 @@ async fn prefixdctl_names_the_token_variables_on_an_unauthenticated_401() {
     );
 
     let (code, _, stderr) = run(Some(TOKEN)).await;
-    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(code, Some(4), "{stderr}");
     assert!(stderr.contains("401 Unauthorized"), "{stderr}");
     assert!(stderr.contains("the API token was rejected"), "{stderr}");
     assert!(!stderr.contains("PREFIXD_TOKEN_FILE"), "{stderr}");

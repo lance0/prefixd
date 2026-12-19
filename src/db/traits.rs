@@ -461,7 +461,8 @@ pub trait RepositoryTrait: Send + Sync {
     // create access that outlasts a session (ADR 035 §12). Each checks the
     // acting session again in the write's transaction. If it has ended, the
     // result is `Unauthorized` and nothing is written.
-    /// A username already in use is a `Conflict`.
+    /// Creates a local operator and its `operator.create` audit row in one
+    /// transaction. A username already in use is a `Conflict`.
     async fn create_operator(
         &self,
         username: &str,
@@ -472,16 +473,19 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<Operator>;
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()>;
     /// An account may change its own password; any other needs an Admin.
-    /// Returns the operator's username, or `None` when it does not exist.
+    /// Writes `operator.password_change` (never a password or hash) in the
+    /// same transaction. Returns the operator's username, or `None` when it
+    /// does not exist.
     async fn update_operator_password(
         &self,
         id: Uuid,
         password_hash: &str,
         session: &ActingSession,
     ) -> Result<Option<String>>;
-    /// Delete a local operator and its notification preferences. Deleting the
+    /// Delete a local operator and its notification preferences, writing
+    /// `operator.delete` with `actor` in the same transaction. Deleting the
     /// last local Admin is a `Conflict`, even when two deletes run at once.
-    async fn delete_operator(&self, id: Uuid) -> Result<bool>;
+    async fn delete_operator(&self, id: Uuid, actor: &str) -> Result<bool>;
     async fn list_operators(&self) -> Result<Vec<Operator>>;
 
     // Directory sign-in (ADR 035). Directory accounts are never `operators`
@@ -511,10 +515,12 @@ pub trait RepositoryTrait: Send + Sync {
     /// Every directory account, deleted ones included.
     async fn list_sso_accounts(&self) -> Result<Vec<SsoAccount>>;
     /// Mark the account deleted and remove all its grants, under any
-    /// configuration, and its notification preferences. No sign-in that has
-    /// already started can use the account again. `false` when it is unknown or
-    /// already deleted.
-    async fn delete_sso_account(&self, identity_id: Uuid) -> Result<bool>;
+    /// configuration, and its notification preferences, writing
+    /// `sso_account.delete` with `actor` in the same transaction. The row
+    /// targets `oidc:<account_id>` and carries no issuer or subject. No sign-in
+    /// that has already started can use the account again. `false` when it is
+    /// unknown or already deleted.
+    async fn delete_sso_account(&self, identity_id: Uuid, actor: &str) -> Result<bool>;
     /// Remove expired pending sign-ins and grants. Expiry never depends on it.
     async fn delete_expired_oidc(&self) -> Result<()>;
 

@@ -128,7 +128,7 @@ async fn the_released_schema_upgrades_and_keeps_accounts_preferences_and_session
     );
     let prefs = browser.get(&app, "/v1/preferences").await.json();
     assert_eq!(prefs["muted_events"], json!(["mitigation.created"]));
-    assert!(repo.delete_operator(bob).await.unwrap());
+    assert!(repo.delete_operator(bob, "admin").await.unwrap());
     assert!(
         rows(&setup, "SELECT 1 FROM notification_preferences")
             .await

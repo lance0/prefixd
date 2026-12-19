@@ -1202,6 +1202,7 @@ async fn the_blackhole_allowlist_admits_a_bound_token_and_an_admin_only() {
     let operator_token = f
         .repo
         .mint_token_for_test("automation", TokenScope::Operator, None);
+    let before = written(&f.repo).await;
     // Both spoofs are tried before asserting, so a regression shows each
     // route's outcome: through the event body and through the adapter route.
     let mut outcomes = Vec::new();
@@ -1227,7 +1228,7 @@ async fn the_blackhole_allowlist_admits_a_bound_token_and_an_admin_only() {
             ("/v1/signals/fastnetmon", StatusCode::FORBIDDEN, Value::Null),
         ]
     );
-    assert_eq!(written(&f.repo).await, (0, 0, 0));
+    assert_eq!(written(&f.repo).await, before);
 
     let fnm = f
         .repo

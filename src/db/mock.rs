@@ -76,6 +76,9 @@ pub struct MockRepository {
     /// Recording withdrawal intent for this mitigation fails, as a storage
     /// error does.
     pub fail_withdrawal_begin: Mutex<Option<Uuid>>,
+    /// Every account change fails before it changes anything, as a failed
+    /// audit write does.
+    pub fail_account_audit: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     mitigation_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
@@ -307,6 +310,7 @@ impl MockRepository {
             fail_ban_reads: Default::default(),
             fail_unban_reads: Default::default(),
             fail_withdrawal_begin: Mutex::new(None),
+            fail_account_audit: Default::default(),
             #[cfg(test)]
             mitigation_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -402,6 +406,26 @@ impl MockRepository {
 
 /// The repository's acting session check, without its locks. This mock holds no
 /// directory accounts, so a directory session has always ended.
+fn session_actor(operators: &[Operator], session: &ActingSession) -> String {
+    match session {
+        ActingSession::Local { operator_id, .. } => operators
+            .iter()
+            .find(|op| op.operator_id == *operator_id)
+            .map(|op| op.username.clone())
+            .unwrap_or_default(),
+        ActingSession::Directory { identity_id, .. } => {
+            crate::domain::directory_actor(*identity_id)
+        }
+    }
+}
+
+fn writer_actor(operators: &[Operator], writer: &AccessWriter) -> String {
+    match writer {
+        AccessWriter::LocalCli => "prefixdctl".to_string(),
+        AccessWriter::Session(session) => session_actor(operators, session),
+    }
+}
+
 fn check_access_writer(
     operators: &[Operator],
     writer: &AccessWriter,
@@ -2230,6 +2254,13 @@ impl RepositoryTrait for MockRepository {
         if operators.iter().any(|op| op.username == username) {
             return Err(PrefixdError::Conflict("username already exists".into()));
         }
+        if self
+            .fail_account_audit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::Internal("account audit unavailable".into()));
+        }
+        let actor = writer_actor(&operators, writer);
         let op = Operator {
             operator_id: Uuid::new_v4(),
             username: username.to_string(),
@@ -2239,7 +2270,14 @@ impl RepositoryTrait for MockRepository {
             created_by: created_by.map(String::from),
             last_login_at: None,
         };
+        let audit = AuditEntry::operator_created(
+            &actor,
+            op.operator_id,
+            &op.username,
+            &op.role.to_string(),
+        );
         operators.push(op.clone());
+        self.audit.lock().unwrap().push(audit);
         Ok(op)
     }
 
@@ -2266,14 +2304,24 @@ impl RepositoryTrait for MockRepository {
         };
         let writer = AccessWriter::Session(session.clone());
         check_access_writer(&operators, &writer, &required)?;
-        let target = operators.iter_mut().find(|o| o.operator_id == id);
-        Ok(target.map(|op| {
-            op.password_hash = password_hash.into();
-            op.username.clone()
-        }))
+        let actor = session_actor(&operators, session);
+        let Some(op) = operators.iter_mut().find(|o| o.operator_id == id) else {
+            return Ok(None);
+        };
+        if self
+            .fail_account_audit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::Internal("account audit unavailable".into()));
+        }
+        op.password_hash = password_hash.into();
+        let username = op.username.clone();
+        let audit = AuditEntry::operator_password_changed(&actor, id, &username, own);
+        self.audit.lock().unwrap().push(audit);
+        Ok(Some(username))
     }
 
-    async fn delete_operator(&self, id: Uuid) -> Result<bool> {
+    async fn delete_operator(&self, id: Uuid, actor: &str) -> Result<bool> {
         let mut operators = self.operators.lock().unwrap();
         let mut admins = operators.iter().filter(|o| o.role == OperatorRole::Admin);
         if admins.next().is_some_and(|o| o.operator_id == id) && admins.next().is_none() {
@@ -2281,10 +2329,21 @@ impl RepositoryTrait for MockRepository {
                 "the last local admin cannot be deleted".into(),
             ));
         }
-        let len_before = operators.len();
+        let Some(target) = operators.iter().find(|o| o.operator_id == id).cloned() else {
+            return Ok(false);
+        };
+        if self
+            .fail_account_audit
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::Internal("account audit unavailable".into()));
+        }
         operators.retain(|o| o.operator_id != id);
         self.notification_prefs.lock().unwrap().remove(&id);
-        Ok(operators.len() < len_before)
+        let audit =
+            AuditEntry::operator_deleted(actor, id, &target.username, &target.role.to_string());
+        self.audit.lock().unwrap().push(audit);
+        Ok(true)
     }
 
     async fn list_operators(&self) -> Result<Vec<Operator>> {
@@ -2347,7 +2406,7 @@ impl RepositoryTrait for MockRepository {
         Ok(Vec::new())
     }
 
-    async fn delete_sso_account(&self, _identity_id: Uuid) -> Result<bool> {
+    async fn delete_sso_account(&self, _identity_id: Uuid, _actor: &str) -> Result<bool> {
         Ok(false)
     }
 

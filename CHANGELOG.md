@@ -55,6 +55,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
   how many failures went unreported between warnings.
 
+- **`prefixdctl` exit codes now distinguish failure kinds.** 0 is success,
+  1 any other failure, 2 invalid usage, 3 a failure sending a request or
+  waiting for response headers, or reading a successful response body the
+  command needs (including a connection failure, timeout or redirect failure),
+  4 a 401 or 403 response, 5 a 404 response, and 6 a 400 or 422 response. Once
+  a response status arrives, it decides the exit code even if an error body is
+  cut off; a successful response whose body the command does not use still
+  exits 0. `update check` still exits 1 for every failure. Scripts that tested
+  for exactly 1 on a transport failure or a 400, 401, 403, 404 or 422 response
+  must use the new code. See
+  [exit codes](docs/reference/cli.md#exit-codes).
+
 ### Security
 
 - **vite** — Updated 8.3.6 → 8.3.7, which fixes remote code execution through
@@ -77,6 +89,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prefixd_unbans_deferred_total{pop}` counter, and
   `unban_hold_until`/`deferred_by` in mitigation responses make the decision
   visible. Off by default.
+- **Account security actions are audited.** Creating or deleting a local
+  operator, changing or resetting a local password, and deleting a directory
+  account now write an audit row in the same database transaction. The actions
+  are `operator.create`, `operator.delete`, `operator.password_change` and
+  `sso_account.delete`; each records the actor, target and timestamp, and none
+  records a password, hash, session ID, directory issuer or directory subject.
+  See [account actions](docs/reference/api.md#account-actions).
 - **Signed release manifest.** Each release publishes a versioned manifest
   binding its version, tag and source commit to the controller and dashboard
   image index digests, linux/amd64 and linux/arm64, the tarball and SBOM
@@ -107,12 +126,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
   the release and auxiliary images, `scripts/release-prepare.sh` moves the
   release pins, and both controller profiles check `/v1/ready`.
-- **Dependency updates.** Dashboard: @radix-ui/react-dialog 1.3.1 → 1.3.4,
-  @radix-ui/react-select 2.4.1 → 2.4.4, @radix-ui/react-alert-dialog 1.2.1 →
-  1.2.4, @radix-ui/react-dropdown-menu 2.2.1 → 2.2.4 and
-  @radix-ui/react-tooltip 1.4.1 → 1.4.4. Development only: oxlint and
-  @oxlint/plugins 1.97.0 → 1.98.0, @vitejs/plugin-react 6.3.0 → 6.3.1 and
-  vitest 5.1.0 → 5.1.2.
+- **Dependency updates.** Dashboard: @radix-ui/react-alert-dialog 1.2.1 →
+  1.2.5, @radix-ui/react-checkbox 1.4.1 → 1.4.5, @radix-ui/react-dialog 1.3.1 →
+  1.3.5, @radix-ui/react-dropdown-menu 2.2.1 → 2.3.0, @radix-ui/react-label
+  2.1.17 → 2.1.20, @radix-ui/react-select 2.4.1 → 2.5.0, @radix-ui/react-slot
+  1.5.0 → 1.5.3, @radix-ui/react-tabs 1.2.1 → 1.2.5 and @radix-ui/react-tooltip
+  1.4.1 → 1.5.0. The event details panel now reads the reduced-motion setting
+  before it first renders, so it still opens in place with these versions.
+  Development only: oxlint and @oxlint/plugins 1.97.0 → 1.98.0,
+  @vitejs/plugin-react 6.3.0 → 6.3.1 and vitest 5.1.0 → 5.1.2.
 
 ### Fixed
 

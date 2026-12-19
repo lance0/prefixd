@@ -138,7 +138,7 @@ async fn https_is_refused_without_ca_certificates() {
     for api in [&secure, &redirect] {
         let list = ["--api", api, "safelist", "list"];
         let ran = prefixdctl(&empty, database, &list).await;
-        assert_eq!(ran.code, Some(1), "{api}: {}", ran.stdout);
+        assert_eq!(ran.code, Some(3), "{api}: {}", ran.stdout);
         assert!(
             ran.stderr.starts_with("error: request failed:"),
             "{}",

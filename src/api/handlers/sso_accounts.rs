@@ -76,7 +76,12 @@ pub(crate) async fn delete_sso_account(
             "you cannot delete your own account".into(),
         )));
     }
-    if !state.repo.delete_sso_account(id).await.map_err(AppError)? {
+    if !state
+        .repo
+        .delete_sso_account(id, &admin.username)
+        .await
+        .map_err(AppError)?
+    {
         return Err(AppError(PrefixdError::NotFound("SSO account".into())));
     }
     tracing::info!(target: "prefixd::api::handlers", account_id = %id, deleted_by = %admin.username, "SSO account deleted");

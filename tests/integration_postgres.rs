@@ -9054,6 +9054,132 @@ mod api_tokens {
                 assert!(stderr.contains("username must be"), "{stderr}");
             }
         }
+        for (label, username, role, expected) in [
+            (
+                "wrong role",
+                "wrong-role",
+                "root",
+                "role must be 'admin', 'operator', or 'viewer'",
+            ),
+            (
+                "duplicate username",
+                "ops_admin-1",
+                "admin",
+                "operator 'ops_admin-1' already exists",
+            ),
+        ] {
+            let output = cli(
+                &ctx,
+                &[
+                    "operators",
+                    "create",
+                    "--username",
+                    username,
+                    "--password",
+                    "pw-123456",
+                    "--role",
+                    role,
+                ],
+            )
+            .await;
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{label}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(stderr.trim_end(), format!("error: {expected}"), "{label}");
+        }
+
+        sqlx::raw_sql(
+            "CREATE FUNCTION fail_operator_create() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN RAISE EXCEPTION 'seeded operator create failure'; END $$",
+        )
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER fail_operator_create BEFORE INSERT ON operators \
+             FOR EACH ROW EXECUTE FUNCTION fail_operator_create()",
+        )
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+        let output = cli(
+            &ctx,
+            &[
+                "operators",
+                "create",
+                "--username",
+                "db-error-user",
+                "--password",
+                "pw-123456",
+                "--role",
+                "admin",
+            ],
+        )
+        .await;
+        sqlx::query("DROP TRIGGER fail_operator_create ON operators")
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        sqlx::raw_sql("DROP FUNCTION fail_operator_create()")
+            .execute(&ctx.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.starts_with("error: failed to create operator: database error:"),
+            "{stderr}"
+        );
+
+        let operator = ctx
+            .repo
+            .get_operator_by_username("ops_admin-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let operator_id = operator.operator_id.to_string();
+        type AuditRow = (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        );
+        let rows: Vec<AuditRow> = sqlx::query_as(
+            "SELECT actor_type, actor_id, action, target_type, target_id, details_json \
+             FROM audit_log WHERE action = 'operator.create' AND target_id = $1",
+        )
+        .bind(&operator_id)
+        .fetch_all(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = rows.into_iter().next().unwrap();
+        assert_eq!(row.0, "operator");
+        assert_eq!(row.1.as_deref(), Some("prefixdctl"));
+        assert_eq!(row.2, "operator.create");
+        assert_eq!(row.3.as_deref(), Some("operator"));
+        assert_eq!(row.4.as_deref(), Some(operator_id.as_str()));
+        let details: serde_json::Value = serde_json::from_str(&row.5).unwrap();
+        assert_eq!(details["username"], "ops_admin-1");
+        assert_eq!(details["role"], "admin");
+        for secret in [
+            "pw-123456",
+            "$argon2",
+            operator.password_hash.expose_secret(),
+        ] {
+            assert!(!row.5.contains(secret), "audit leaked {secret}");
+        }
     }
 }
 

@@ -818,6 +818,11 @@ mod tests {
             .await
             .unwrap();
         }
+        let baseline: Vec<uuid::Uuid> = audits(&repo)
+            .await
+            .into_iter()
+            .map(|entry| entry.audit_id)
+            .collect();
         let state = state(repo.clone(), Arc::new(MockAnnouncer::new()), |s| {
             s.http.auth.mode = AuthMode::Credentials
         });
@@ -925,8 +930,16 @@ mod tests {
             }
         }
         let audit = audits(&repo).await;
-        assert_eq!(audit.len(), 1);
-        assert_eq!(audit[0].actor_id.as_deref(), Some("alice"));
+        let new: Vec<_> = audit
+            .iter()
+            .filter(|entry| !baseline.contains(&entry.audit_id))
+            .collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        assert_eq!(new[0].action, "extend");
+        assert_eq!(new[0].actor_id.as_deref(), Some("alice"));
+        assert_eq!(new[0].target_type.as_deref(), Some("mitigation"));
+        let target = m.mitigation_id.to_string();
+        assert_eq!(new[0].target_id.as_deref(), Some(target.as_str()));
     }
 
     #[tokio::test]

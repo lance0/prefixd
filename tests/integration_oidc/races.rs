@@ -118,7 +118,7 @@ async fn deletion_waits_for_a_sign_in_and_removes_its_grant() {
     let signing_in = tokio::spawn(async move { sign_in(repo.as_ref()).await });
     blocked(&ctx.pool, 1).await;
     let repo = ctx.repo.clone();
-    let deleting = tokio::spawn(async move { repo.delete_sso_account(account).await });
+    let deleting = tokio::spawn(async move { repo.delete_sso_account(account, "admin").await });
     blocked(&ctx.pool, 2).await;
     gate.rollback().await.unwrap();
 
@@ -142,7 +142,8 @@ async fn sign_ins_that_wait_for_a_deletion_are_ordered_by_their_start() {
     // The deletion holds the account's lock, has taken its number and has not
     // removed the grant.
     let repo = ctx.repo.clone();
-    let deleting = tokio::spawn(async move { repo.delete_sso_account(old.identity_id).await });
+    let deleting =
+        tokio::spawn(async move { repo.delete_sso_account(old.identity_id, "admin").await });
     blocked(&ctx.pool, 1).await;
     let repo = ctx.repo.clone();
     let earlier = tokio::spawn(async move { finish(repo.as_ref(), before).await });
@@ -180,7 +181,8 @@ async fn a_sign_in_that_starts_after_the_deletions_number_counts_as_later() {
     let old = sign_in(ctx.repo.as_ref()).await;
     let gate = pause(&ctx.pool, "DELETE", "oidc_grants").await;
     let repo = ctx.repo.clone();
-    let deleting = tokio::spawn(async move { repo.delete_sso_account(old.identity_id).await });
+    let deleting =
+        tokio::spawn(async move { repo.delete_sso_account(old.identity_id, "admin").await });
     blocked(&ctx.pool, 1).await;
     // The deletion has its number but has not committed.
     let between = start(&ctx.pool).await;
@@ -211,7 +213,7 @@ async fn a_sign_in_that_starts_while_a_deletion_waits_is_refused() {
         .await
         .unwrap();
     let repo = ctx.repo.clone();
-    let deleting = tokio::spawn(async move { repo.delete_sso_account(account).await });
+    let deleting = tokio::spawn(async move { repo.delete_sso_account(account, "admin").await });
     blocked(&ctx.pool, 1).await;
     let during = start(&ctx.pool).await;
     gate.rollback().await.unwrap();
@@ -240,7 +242,7 @@ async fn nothing_lowers_the_cutoff() {
         start(&ctx.pool).await;
     }
     let old = start(&ctx.pool).await;
-    assert!(ctx.repo.delete_sso_account(account).await.unwrap());
+    assert!(ctx.repo.delete_sso_account(account, "admin").await.unwrap());
     let first = cutoff(&ctx.pool).await;
     assert!(first > old);
     sign_in(ctx.repo.as_ref()).await;
@@ -254,7 +256,7 @@ async fn nothing_lowers_the_cutoff() {
         .execute(&ctx.pool)
         .await
         .unwrap();
-    assert!(ctx.repo.delete_sso_account(account).await.unwrap());
+    assert!(ctx.repo.delete_sso_account(account, "admin").await.unwrap());
     assert_eq!(
         cutoff(&ctx.pool).await,
         first,
@@ -355,7 +357,9 @@ async fn simultaneous_deletes_leave_one_local_admin() {
     let mut tasks = Vec::new();
     for id in ids {
         let repo = ctx.repo.clone();
-        tasks.push(tokio::spawn(async move { repo.delete_operator(id).await }));
+        tasks.push(tokio::spawn(async move {
+            repo.delete_operator(id, "admin").await
+        }));
     }
     blocked(&ctx.pool, 2).await;
     gate.rollback().await.unwrap();
@@ -384,10 +388,23 @@ async fn simultaneous_deletes_leave_one_local_admin() {
         )
         .await
         .unwrap();
-    let last = ctx.repo.delete_operator(remaining[0].operator_id).await;
+    let last = ctx
+        .repo
+        .delete_operator(remaining[0].operator_id, "admin")
+        .await;
     assert!(matches!(last, Err(PrefixdError::Conflict(_))), "{last:?}");
-    assert!(ctx.repo.delete_operator(viewer.operator_id).await.unwrap());
-    assert!(!ctx.repo.delete_operator(viewer.operator_id).await.unwrap());
+    assert!(
+        ctx.repo
+            .delete_operator(viewer.operator_id, "admin")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !ctx.repo
+            .delete_operator(viewer.operator_id, "admin")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]

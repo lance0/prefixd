@@ -484,6 +484,17 @@ async fn the_longest_token_name_passes_every_operator_mutation() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let baseline: Vec<uuid::Uuid> = fixture
+        .repo
+        .list_audit(&ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|entry| entry.audit_id)
+        .collect();
     let auth = [("authorization", token.as_str())];
     let actor = format!("token:{name}");
     assert_eq!(actor.len(), 64);
@@ -578,7 +589,7 @@ async fn the_longest_token_name_passes_every_operator_mutation() {
         .unwrap();
     let mutations: Vec<_> = audit
         .iter()
-        .filter(|entry| entry.action != "api_token.create")
+        .filter(|entry| !baseline.contains(&entry.audit_id))
         .collect();
     // Create three, extend, withdraw, and bulk withdraw two.
     assert_eq!(mutations.len(), 7, "{mutations:?}");
