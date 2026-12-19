@@ -66,10 +66,14 @@ release. If a tag can't release, fix forward with the next patch version.
    CI checks the policy's schema, image repositories and rustbgpd minimum on
    every code change. When a PR changes the Cargo.toml version, it also
    qualifies the new version. It refuses a missing entry, a missing or
-   superseded guide heading, a migration that disagrees with the source tag,
-   and a list that leaves out the previous release: the newest older final tag,
-   even if that release never finished. An empty list states that the release
-   qualifies no upgrade at all. Run the same check locally with:
+   superseded guide heading, a migration that disagrees with the source tag or
+   is not a regular `NNN_name.sql` file with mode 100644, and a list that leaves
+   out the previous release, which is the newest older final tag. An empty list
+   states that the release qualifies no upgrade at all. If that older tag never
+   published anything, see
+   [A version that never published](#a-version-that-never-published).
+
+   Commit first, then run the same check locally with:
 
    ```bash
    scripts/release-manifest.py qualify --version X.Y.Z
@@ -102,24 +106,32 @@ release. If a tag can't release, fix forward with the next patch version.
    - `index` joins each image's two digests into one index of exactly
      linux/amd64 and linux/arm64 under a `staging-<commit>` tag, because Buildx
      can't push an index without a tag, and records the index digest. The
-     staging tag stays in the registry. It is not a release.
+     staging tag stays in the registry. It is not a release. It needs only the
+     images, so it can finish while `binaries` is still running or has failed.
    - `manifest` builds `prefixd-release-manifest.json` from
      `release/upgrades.json`, the digest records and the binary artifacts. It
      checks both staged digests for the exact platforms and the version and
      revision labels, signs the manifest keylessly as this repository's release
      workflow at that commit, and verifies the signature before uploading it.
      For a pushed tag, it first checks that the tag still names that commit.
+     Before signing, it also runs the `image-tags` checks without moving a tag.
    - `tag` creates the annotated `vX.Y.Z` tag on the merge commit and checks
      that it names the signed commit.
-   - `image-tags` points `X.Y.Z` and `X.Y` at the digests in the signed
-     manifest and checks that each tag resolves to its signed digest. `latest`
-     stays with ci.yml's `main` images.
+   - `image-tags` checks both repositories before it moves any tag. `X.Y.Z` must
+     be absent or already name the signed digest, and a published GitHub Release
+     must have this run's manifest. A failed lookup stops the job; it never
+     counts as absent. The job then points `X.Y.Z` at the signed digests, and
+     `X.Y` too unless it already names a newer patch. A prerelease moves only
+     `X.Y.Z`. `latest` stays with ci.yml's `main` images.
    - `release` publishes the GitHub Release. Its title is the tag, and its body
      is the CHANGELOG section, the digests, the manifest pointer and
      `SHA256SUMS`, then a compare link to the previous final release. A final
-     release is marked latest unless a newer final release exists; an
+     release is marked latest unless a newer final release is published; an
      `X.Y.Z-rc.N` version is marked as a prerelease.
    - `install-contract` checks the published release; see step 4.
+
+   `image-tags` and `release` take one lock shared by every version, and decide
+   about `X.Y` and latest while they hold it.
 
    On this automatic path, a failure before `tag` leaves no Git tag, version
    image tag or release. It can leave untagged image digests and
@@ -227,13 +239,30 @@ and that its own latest CI and Interop push runs passed. `qualify` runs first
 because a pushed tag can't be taken back. The pushed tag then follows
 [Releases from a pushed tag](#releases-from-a-pushed-tag).
 
+### The tag job failed
+
+Creating the tag can fail before or after the tag exists. Ask for the commit it
+names:
+
+```bash
+git ls-remote origin "refs/tags/vX.Y.Z^{}"
+```
+
+- **No output:** the tag doesn't exist. Follow
+  [Automatic release failed before tagging](#automatic-release-failed-before-tagging).
+- **The release commit:** the tag was created. Follow
+  [Automatic release failed after tagging](#automatic-release-failed-after-tagging).
+- **Another commit:** stop. Don't rerun, move or delete the tag. Release the
+  next patch version.
+
 ### Automatic release failed before tagging
 
 This covers a failure in `verify`, `binaries`, `images`, `index` or `manifest`,
-including signing, on a run that CI started. There is no Git tag, no version
-image tag and no GitHub Release, so the version is not spent. Resolve it
-promptly: `docker-compose.yml` on `main` already defaults to the `X.Y.Z` images,
-which don't exist until the release publishes them.
+including signing, and in `tag` before it created the tag, on a run that CI
+started. There is no Git tag, no version image tag and no GitHub Release, so the
+version is not spent. Resolve it promptly: `docker-compose.yml` on `main`
+already defaults to the `X.Y.Z` images, which don't exist until the release
+publishes them.
 
 - **Transient** (registry, runner, Sigstore, network): rerun the failed jobs
   with `gh run rerun <run-id> --failed`. A failed `images` leg rebuilds only its
@@ -252,14 +281,22 @@ which don't exist until the release publishes them.
 
 This covers a failure in `tag` after it created the Git tag, `image-tags`,
 `release` or `install-contract`. The version is spent. The manifest is signed,
-so every step can finish from it.
+so every step can finish from it. `image-tags` can leave only one of the two
+repositories updated, and `release` can leave a draft.
 
 - **Transient:** rerun the failed jobs with `gh run rerun <run-id> --failed`.
   Nothing is rebuilt or signed again. `tag` accepts the tag it already created
   if it names the signed commit, `image-tags` points the tags at the same signed
   digests, and `release` accepts a published release only with identical assets.
-  If `release` left a draft, delete the draft first. Don't use "Re-run all
+  If `release` reports a draft, delete the draft first. Don't use "Re-run all
   jobs": `verify` sees the existing tag and stops without finishing the release.
+- **`image-tags` or `release` says the version already has other images, another
+  manifest or other assets:** another run of the same commit got there first,
+  for example after CI was rerun. Nothing was overwritten. Finish that other run
+  and leave this one failed.
+- **A newer version published in the meantime:** a rerun is still safe. It
+  publishes only `X.Y.Z`; `X.Y` and the latest release stay with the newer one.
+  Don't rerun a version that a later release lists as unpublished.
 - **A rerun can't fix it:** leave the tag, and release the next patch version
   through a new release PR.
 
@@ -272,9 +309,32 @@ also move only after signing. The differences:
   signing leaves the Git tag, but no version image tag or GitHub Release.
 - Rerun only failed jobs, with `gh run rerun <run-id> --failed`, at any point.
   Never use "Re-run all jobs": `verify` doesn't stop at the existing tag on this
-  path, so until the GitHub Release exists it would rebuild the release and
-  could move the version image tags to new digests.
+  path, so until the GitHub Release exists it rebuilds the release. If the first
+  attempt already moved an image tag, the rebuilt digests are refused and that
+  version can no longer finish.
+- `image-tags` can leave only one repository updated and `release` can leave a
+  draft here too. Rerun as [above](#automatic-release-failed-after-tagging).
 - If a rerun can't fix it, leave the tag and release the next patch version.
+
+### A version that never published
+
+A spent tag counts as the previous release, so the next release must qualify an
+upgrade from it. If the tag published nothing, nobody can run that version. Add
+it to `release/upgrades.json` in the next release PR, with the reason, and list
+the last release that shipped as the upgrade source:
+
+```json
+"unpublished": {
+  "0.30.0": "The arm64 image failed its smoke test; the tag published nothing."
+}
+```
+
+The check skips that version only after it confirms that GitHub has no published
+release for it and that neither image repository has its `X.Y.Z` tag. A failed
+lookup refuses the release. A version that published even one image can have
+users, so it can't be listed: qualify the upgrade from it, or use an empty list.
+The reviewer confirms the reason. After the entry merges, don't rerun that
+version's release.
 
 ## Dry run
 
@@ -286,12 +346,13 @@ gh workflow run release.yml --ref main
 
 The dry run builds and smoke-tests the current version on both architectures.
 It checks the release assets and assembles the body without tagging or
-publishing a release. The manifest job signs synthetic assets with a
-manual-dispatch certificate and records the test signature in Sigstore's
-transparency log. It verifies the signature, then checks that a changed
-workflow, repository or payload fails verification and that the production
-verifier refuses the dispatch certificate. Each refusal must give its own
-policy reason; a tool or network error fails the dry run.
+publishing a release. It runs the `image-tags` checks for a version that doesn't
+exist, so it shows that GHCR and GitHub report absence as expected. The manifest
+job signs synthetic assets with a manual-dispatch certificate and records the
+test signature in Sigstore's transparency log. It verifies the signature, then
+checks that a changed workflow, repository or payload fails verification and
+that the production verifier refuses the dispatch certificate. Each refusal must
+give its own policy reason; a tool or network error fails the dry run.
 No production release uses a manual-dispatch signature. Only a real release
 exercises verification against published image indexes and downloaded assets.
 The main commit needs passing CI and Interop push runs.
@@ -359,7 +420,8 @@ Check these on the release candidate before opening the release PR:
       the correct guide anchor, migration kind and source schema version.
       An omitted older source is not qualified and does not block the release.
       An unlisted target, a nonempty list without the previous release or a
-      stale guide/migration fact does.
+      stale guide/migration fact does. Skip a previous tag only as
+      [A version that never published](#a-version-that-never-published) says.
 
 ## CHANGELOG section
 
