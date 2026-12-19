@@ -8184,8 +8184,11 @@ mod unban_hold_tests {
         let request = spawn_unban(&f, "u1");
         pause.entered.notified().await;
         assert!(f.state.mitigation_lock.try_lock().is_err());
+        let answer = tokio::time::timeout(UNBAN_STORAGE_TIMEOUT * 2, request)
+            .await
+            .expect("the reads are bounded");
         assert!(matches!(
-            request.await.unwrap(),
+            answer.unwrap(),
             Err(AppError(PrefixdError::UnbanStorageUnavailable))
         ));
         assert_eq!(started.elapsed(), UNBAN_STORAGE_TIMEOUT);
@@ -8232,6 +8235,10 @@ mod unban_hold_tests {
     /// an ordinary TTL expiry.
     #[tokio::test]
     async fn a_refused_reban_keeps_the_deferral_and_a_short_one_clears_it() {
+        // Another test counts this refusal exactly.
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         for cap in [Some(600), None] {
             let f = fixture_with(300, 600, |settings| {
                 settings.guardrails.max_lifetime_seconds = cap;
