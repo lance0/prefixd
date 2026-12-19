@@ -622,7 +622,8 @@ pub fn gather_metrics() -> String {
 /// replacement.
 pub fn init_metrics(pop: &str) {
     // Touch all lazy statics to initialize them
-    Lazy::force(&crate::alerting::ALERTS_SENT);
+    std::sync::LazyLock::force(&crate::alerting::ALERTS_SENT);
+    std::sync::LazyLock::force(&crate::alerting::ALERTS_DROPPED);
     Lazy::force(&EVENTS_INGESTED);
     Lazy::force(&EVENTS_REJECTED);
     Lazy::force(&MITIGATIONS_ACTIVE);

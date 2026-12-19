@@ -8,19 +8,19 @@ mod telegram;
 
 use crate::domain::Mitigation;
 use anyhow::Result;
-use once_cell::sync::Lazy;
+use futures_util::future::join_all;
 use prometheus::CounterVec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 
-pub static ALERTS_SENT: Lazy<CounterVec> = Lazy::new(|| {
+pub static ALERTS_SENT: LazyLock<CounterVec> = LazyLock::new(|| {
     prometheus::register_counter_vec!(
         "prefixd_alerts_sent_total",
         "Total webhook alerts sent",
@@ -29,7 +29,31 @@ pub static ALERTS_SENT: Lazy<CounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-const MAX_IN_FLIGHT_ALERT_TASKS: usize = 64;
+pub static ALERTS_DROPPED: LazyLock<CounterVec> = LazyLock::new(|| {
+    prometheus::register_counter_vec!(
+        "prefixd_alerts_dropped_total",
+        "Total webhook alert deliveries dropped because a destination queue was full",
+        &["destination"]
+    )
+    .unwrap()
+});
+
+/// Maximum in-flight alert deliveries across all destinations. Each configured
+/// destination gets its own semaphore with `max(1, 64 / destinations)` permits,
+/// so an overloaded destination cannot take another destination's capacity.
+/// A delivery makes at most three attempts with a 10-second HTTP timeout and
+/// 2 s then 4 s backoff, bounding one delivery at about 36 seconds; provider
+/// confirmation actions add their own bounded time.
+const MAX_IN_FLIGHT_ALERT_DELIVERIES: usize = 64;
+
+const DELIVERY_DROPPED: &str = "alert destination queue is full; delivery dropped";
+
+fn destination_limits(destination_count: usize) -> Vec<Arc<Semaphore>> {
+    let permits = (MAX_IN_FLIGHT_ALERT_DELIVERIES / destination_count.max(1)).max(1);
+    (0..destination_count)
+        .map(|_| Arc::new(Semaphore::new(permits)))
+        .collect()
+}
 
 /// Alert event types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1354,7 +1378,8 @@ pub struct AlertingService {
     /// `None` when it could not be built, for example with no readable CA. Every
     /// delivery then fails, but the controller keeps running.
     http_client: Option<reqwest::Client>,
-    in_flight: Arc<Semaphore>,
+    /// One semaphore per configured destination, in configuration order.
+    destination_in_flight: Vec<Arc<Semaphore>>,
 }
 
 impl AlertingService {
@@ -1363,6 +1388,7 @@ impl AlertingService {
             .timeout(Duration::from_secs(10))
             .build()
             .ok();
+        let destination_in_flight = destination_limits(config.destinations.len());
         if http_client.is_none() && !config.destinations.is_empty() {
             tracing::error!(
                 reason = "http_client",
@@ -1373,7 +1399,7 @@ impl AlertingService {
         Arc::new(Self {
             config,
             http_client,
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
+            destination_in_flight,
         })
     }
 
@@ -1381,31 +1407,69 @@ impl AlertingService {
         &self.config
     }
 
-    /// Fire an alert to all destinations (non-blocking, spawns background tasks)
+    /// Fire an alert to all destinations (non-blocking, spawns one task per
+    /// destination that has capacity). A full destination drops only its own
+    /// delivery, never another destination's.
     pub fn notify(self: &Arc<Self>, alert: Alert) {
-        if !self.config.destinations.is_empty() && self.has_any_recipient(&alert.event_type) {
-            let permit = match Arc::clone(&self.in_flight).try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
-                    tracing::warn!(
-                        event_type = %alert.event_type,
-                        "dropping alert because alert worker queue is saturated"
-                    );
-                    return;
-                }
+        if self.config.destinations.is_empty() || !self.has_any_recipient(&alert.event_type) {
+            return;
+        }
+        let alert = Arc::new(alert);
+        // A request that starts the alert keeps its ID on each delivery's log
+        // lines. The span covers only the spawned future.
+        let span = tracing::Span::current();
+        for (index, dest) in self.config.destinations.iter().enumerate() {
+            if !self.should_send(dest, &alert.event_type) {
+                continue;
+            }
+            let Some(permit) = self.reserve_delivery(index, &alert.event_type) else {
+                continue;
             };
             let this = Arc::clone(self);
-            // A request that starts the alert keeps its ID on the delivery's
-            // log lines. The span covers only the spawned future.
-            let span = tracing::Span::current();
+            let alert = Arc::clone(&alert);
+            let span = span.clone();
             tokio::spawn(
                 async move {
                     let _permit = permit;
-                    this.dispatch(&alert).await;
+                    let _ = this.send_destination(index, &alert).await;
                 }
                 .instrument(span),
             );
         }
+    }
+
+    /// Reserve one delivery slot without waiting. A full destination drops only
+    /// that delivery and is counted and logged without naming its URL or secret.
+    fn reserve_delivery(
+        &self,
+        index: usize,
+        event_type: &AlertEventType,
+    ) -> Option<OwnedSemaphorePermit> {
+        match Arc::clone(&self.destination_in_flight[index]).try_acquire_owned() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                let dest_type = self.config.destinations[index].destination_type();
+                ALERTS_DROPPED.with_label_values(&[dest_type]).inc();
+                tracing::warn!(
+                    event_type = %event_type,
+                    destination = %dest_type,
+                    "dropping alert delivery because destination queue is saturated"
+                );
+                None
+            }
+        }
+    }
+
+    async fn send_destination(&self, index: usize, alert: &Alert) -> Result<(), String> {
+        let dest = &self.config.destinations[index];
+        let dest_type = dest.destination_type();
+        let result = self.send_with_retry(dest, alert).await;
+        let status = if result.is_ok() { "success" } else { "error" };
+        ALERTS_SENT.with_label_values(&[dest_type, status]).inc();
+        if let Err(e) = &result {
+            tracing::warn!(destination = %dest_type, error = %e, "alert delivery failed");
+        }
+        result
     }
 
     fn should_send(&self, dest: &DestinationConfig, event_type: &AlertEventType) -> bool {
@@ -1428,28 +1492,33 @@ impl AlertingService {
             .any(|d| self.should_send(d, event_type))
     }
 
-    /// Send to all destinations, collecting each result with the destination's
-    /// position in the running configuration, which identifies its card in the
-    /// editor. The position travels with the result because filters can skip
-    /// destinations, so a result's array index does not name a destination.
+    /// Send to all destinations concurrently, collecting each result with the
+    /// destination's position in the running configuration, which identifies
+    /// its card in the editor. The position travels with the result because
+    /// filters can skip destinations, so a result's array index does not name a
+    /// destination. A full destination reports an error for that destination
+    /// without waiting or blocking the others.
     pub async fn dispatch(&self, alert: &Alert) -> Vec<(usize, String, Result<(), String>)> {
-        let mut results = Vec::new();
-        for (index, dest) in self.config.destinations.iter().enumerate() {
-            if !self.should_send(dest, &alert.event_type) {
-                continue;
-            }
-            let dest_type = dest.destination_type().to_string();
-            let result = self.send_with_retry(dest, alert).await;
-            let status = if result.is_ok() { "success" } else { "error" };
-            ALERTS_SENT
-                .with_label_values(&[dest_type.as_str(), status])
-                .inc();
-            if let Err(e) = &result {
-                tracing::warn!(destination = %dest_type, error = %e, "alert delivery failed");
-            }
-            results.push((index, dest_type, result));
-        }
-        results
+        let deliveries = self
+            .config
+            .destinations
+            .iter()
+            .enumerate()
+            .filter(|(_, dest)| self.should_send(dest, &alert.event_type))
+            .map(|(index, dest)| {
+                let dest_type = dest.destination_type().to_string();
+                async move {
+                    let result = match self.reserve_delivery(index, &alert.event_type) {
+                        Some(permit) => {
+                            let _permit = permit;
+                            self.send_destination(index, alert).await
+                        }
+                        None => Err(DELIVERY_DROPPED.to_string()),
+                    };
+                    (index, dest_type, result)
+                }
+            });
+        join_all(deliveries).await
     }
 
     async fn send_with_retry(&self, dest: &DestinationConfig, alert: &Alert) -> Result<(), String> {
@@ -1564,7 +1633,7 @@ impl Default for AlertingService {
         Self {
             config: AlertingConfig::default(),
             http_client: reqwest::Client::builder().build().ok(),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
+            destination_in_flight: destination_limits(0),
         }
     }
 }
@@ -1777,7 +1846,7 @@ mod tests {
         let svc = AlertingService {
             config,
             http_client: Some(reqwest::Client::new()),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
+            destination_in_flight: destination_limits(0),
         };
         let dest = test_dest();
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
@@ -1796,7 +1865,7 @@ mod tests {
         let svc = AlertingService {
             config,
             http_client: Some(reqwest::Client::new()),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
+            destination_in_flight: destination_limits(0),
         };
         // Dest overrides global: only escalated
         let dest = DestinationConfig::Slack {
@@ -1819,7 +1888,7 @@ mod tests {
         let svc = AlertingService {
             config,
             http_client: Some(reqwest::Client::new()),
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
+            destination_in_flight: destination_limits(0),
         };
         let dest = test_dest(); // events: vec![] -> inherits global
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
@@ -1841,7 +1910,7 @@ mod tests {
             "opsgenie",
             "generic",
         ];
-        let destinations = serde_json::from_value(serde_json::json!([
+        let destinations: Vec<DestinationConfig> = serde_json::from_value(serde_json::json!([
             {"type": "slack", "webhook_url": url},
             {"type": "discord", "webhook_url": url},
             {"type": "teams", "webhook_url": url},
@@ -1851,13 +1920,15 @@ mod tests {
             {"type": "generic", "url": url, "secret": "seed-alert-secret"},
         ]))
         .unwrap();
+        let destination_count = destinations.len();
+        let per_destination = MAX_IN_FLIGHT_ALERT_DELIVERIES / destination_count;
         let svc = Arc::new(AlertingService {
             config: AlertingConfig {
                 destinations,
                 events: vec![],
             },
             http_client: None,
-            in_flight: Arc::new(Semaphore::new(MAX_IN_FLIGHT_ALERT_TASKS)),
+            destination_in_flight: destination_limits(destination_count),
         });
         let failed = || kinds.map(|kind| ALERTS_SENT.with_label_values(&[kind, "error"]).get());
         let before = failed();
@@ -1880,10 +1951,13 @@ mod tests {
         for _ in 0..3 {
             svc.notify(Alert::test_alert());
         }
-        let in_use = MAX_IN_FLIGHT_ALERT_TASKS - svc.in_flight.available_permits();
-        assert_eq!(in_use, 3);
-        while svc.in_flight.available_permits() < MAX_IN_FLIGHT_ALERT_TASKS {
-            tokio::task::yield_now().await;
+        for semaphore in &svc.destination_in_flight {
+            assert_eq!(per_destination - semaphore.available_permits(), 3);
+        }
+        for semaphore in &svc.destination_in_flight {
+            while semaphore.available_permits() < per_destination {
+                tokio::task::yield_now().await;
+            }
         }
         assert!(start.elapsed().is_zero(), "a slot was held for a retry");
     }
@@ -3033,6 +3107,259 @@ mod tests {
         (format!("http://{address}"), recorded)
     }
 
+    async fn hanging_server() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let _ = accepted_tx.send(());
+                held.push(socket);
+            }
+        });
+        (format!("http://{address}"), accepted_rx, task)
+    }
+
+    async fn healthy_server() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (delivered_tx, delivered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = axum::Router::new().fallback(move |_body: String| {
+            let delivered_tx = delivered_tx.clone();
+            async move {
+                let _ = delivered_tx.send(());
+                axum::http::StatusCode::OK
+            }
+        });
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), delivered_rx, task)
+    }
+
+    async fn wait_for_permits(semaphore: &Semaphore, permits: usize) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while semaphore.available_permits() < permits {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("alert delivery did not release its permit");
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct CapturedWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+        type Writer = CapturedWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CapturedWriter(Arc::clone(&self.0))
+        }
+    }
+
+    impl CapturedLogs {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_destination_does_not_delay_another_destinations_delivery() {
+        let (slow_url, mut slow_accepted, slow_task) = hanging_server().await;
+        let (healthy_url, mut healthy_delivered, healthy_task) = healthy_server().await;
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![
+                generic_dest(slow_url, vec![]),
+                generic_dest(healthy_url, vec![]),
+            ],
+            events: vec![],
+        });
+        service.notify(Alert::test_alert());
+        tokio::time::timeout(Duration::from_secs(2), slow_accepted.recv())
+            .await
+            .expect("slow destination was not attempted")
+            .expect("slow destination channel closed");
+        tokio::time::timeout(Duration::from_secs(2), healthy_delivered.recv())
+            .await
+            .expect("healthy destination was delayed behind the slow destination")
+            .expect("healthy destination channel closed");
+        assert_eq!(service.destination_in_flight[0].available_permits(), 31);
+        slow_task.abort();
+        let _ = slow_task.await;
+        healthy_task.abort();
+        let _ = healthy_task.await;
+    }
+
+    #[tokio::test]
+    async fn full_destination_drops_only_its_deliveries_and_reports_them() {
+        let (slow_url, _slow_accepted, slow_task) = hanging_server().await;
+        let (healthy_url, mut healthy_delivered, healthy_task) = healthy_server().await;
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![
+                generic_dest(slow_url, vec![]),
+                generic_dest(healthy_url, vec![]),
+            ],
+            events: vec![],
+        });
+        let slow_limit = service.destination_in_flight[0].available_permits();
+        let healthy_limit = service.destination_in_flight[1].available_permits();
+        assert_eq!(slow_limit, 32);
+        assert_eq!(healthy_limit, 32);
+
+        let dropped_before = ALERTS_DROPPED.with_label_values(&["generic"]).get();
+        for _ in 0..slow_limit {
+            service.notify(Alert::test_alert());
+        }
+        for _ in 0..slow_limit {
+            tokio::time::timeout(Duration::from_secs(2), healthy_delivered.recv())
+                .await
+                .expect("healthy destination delayed")
+                .expect("healthy destination channel closed");
+        }
+        wait_for_permits(&service.destination_in_flight[1], healthy_limit).await;
+        assert_eq!(service.destination_in_flight[0].available_permits(), 0);
+
+        service.notify(Alert::test_alert());
+        tokio::time::timeout(Duration::from_secs(2), healthy_delivered.recv())
+            .await
+            .expect("healthy destination dropped with the slow destination")
+            .expect("healthy destination channel closed");
+        wait_for_permits(&service.destination_in_flight[1], healthy_limit).await;
+        let dropped_after_notify = ALERTS_DROPPED.with_label_values(&["generic"]).get();
+        assert_eq!(dropped_after_notify - dropped_before, 1.0);
+
+        let results = service.dispatch(&Alert::test_alert()).await;
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].0, 0);
+        let slow_error = results[0].2.as_ref().unwrap_err();
+        assert!(slow_error.contains("queue is full"), "{slow_error}");
+        assert_eq!(results[1].0, 1);
+        assert!(results[1].2.is_ok(), "{:?}", results[1].2);
+        assert!(
+            healthy_delivered.try_recv().is_ok(),
+            "the healthy destination did not receive the test alert"
+        );
+        let dropped_after_dispatch = ALERTS_DROPPED.with_label_values(&["generic"]).get();
+        assert_eq!(dropped_after_dispatch - dropped_before, 2.0);
+
+        slow_task.abort();
+        let _ = slow_task.await;
+        healthy_task.abort();
+        let _ = healthy_task.await;
+    }
+
+    #[tokio::test]
+    async fn drop_records_name_no_destination_url_token_or_configured_name() {
+        const URL_SECRET: &str = "seed-alert-url-secret";
+        const TOKEN_SECRET: &str = "seed-alert-token-secret";
+        const CHANNEL_NAME: &str = "seed-alert-channel-name";
+        let (healthy_url, _healthy_delivered, healthy_task) = healthy_server().await;
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![
+                DestinationConfig::Slack {
+                    webhook_url: format!("http://127.0.0.1:9/{URL_SECRET}"),
+                    webhook_url_env: None,
+                    channel: Some(CHANNEL_NAME.into()),
+                    events: vec![],
+                },
+                DestinationConfig::Generic {
+                    url: healthy_url,
+                    url_env: None,
+                    secret: Some(TOKEN_SECRET.into()),
+                    secret_env: None,
+                    headers: HashMap::new(),
+                    events: vec![],
+                },
+            ],
+            events: vec![],
+        });
+        let limit = service.destination_in_flight[0].available_permits();
+        let mut held = Vec::new();
+        for _ in 0..limit {
+            held.push(
+                service.destination_in_flight[0]
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap(),
+            );
+        }
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let before = ALERTS_DROPPED.with_label_values(&["slack"]).get();
+        service.notify(Alert::test_alert());
+        let results = service.dispatch(&Alert::test_alert()).await;
+        drop(guard);
+        let after = ALERTS_DROPPED.with_label_values(&["slack"]).get();
+        assert_eq!(after - before, 2.0);
+        let slow_error = results[0].2.as_ref().unwrap_err();
+        assert!(results[1].2.is_ok(), "{:?}", results[1].2);
+        let logs = logs.text();
+        assert!(
+            logs.contains("dropping alert delivery because destination queue is saturated"),
+            "{logs}"
+        );
+        for secret in [URL_SECRET, TOKEN_SECRET, CHANNEL_NAME] {
+            assert!(!logs.contains(secret), "drop log leaked {secret}: {logs}");
+            assert!(
+                !slow_error.contains(secret),
+                "drop error leaked {secret}: {slow_error}"
+            );
+        }
+        let mut found_slack = false;
+        let metric = prometheus::gather()
+            .into_iter()
+            .find(|family| family.name() == "prefixd_alerts_dropped_total")
+            .expect("dropped metric was not registered");
+        for sample in &metric.metric {
+            for label in &sample.label {
+                assert_eq!(label.name(), "destination");
+                for secret in [URL_SECRET, TOKEN_SECRET, CHANNEL_NAME] {
+                    assert!(!label.value().contains(secret));
+                }
+                if label.value() == "slack" {
+                    found_slack = true;
+                    let value = sample
+                        .counter
+                        .as_ref()
+                        .map_or(0.0, |counter| counter.value());
+                    assert!(value >= 2.0);
+                }
+            }
+        }
+        assert!(found_slack, "slack drop was not counted");
+        held.clear();
+        healthy_task.abort();
+        let _ = healthy_task.await;
+    }
+
     fn generic_dest(url: String, events: Vec<AlertEventType>) -> DestinationConfig {
         DestinationConfig::Generic {
             url,
@@ -3108,12 +3435,22 @@ mod tests {
         assert_eq!(results[1].0, 1);
         let recorded = recorded.lock().await;
         assert_eq!(recorded.len(), 3);
-        assert_eq!(recorded[0].path, "/pagerduty");
-        assert_eq!(recorded[0].body["event_action"], "trigger");
-        assert_eq!(recorded[1].path, "/pagerduty");
-        assert_eq!(recorded[1].body["event_action"], "resolve");
-        assert_eq!(recorded[1].body["dedup_key"], recorded[0].body["dedup_key"]);
-        assert_eq!(recorded[2].path, "/generic");
-        assert_eq!(recorded[2].body["event_type"], "test");
+        let pagerduty: Vec<_> = recorded
+            .iter()
+            .filter(|recorded| recorded.path == "/pagerduty")
+            .collect();
+        assert_eq!(pagerduty.len(), 2);
+        assert_eq!(pagerduty[0].body["event_action"], "trigger");
+        assert_eq!(pagerduty[1].body["event_action"], "resolve");
+        assert_eq!(
+            pagerduty[1].body["dedup_key"],
+            pagerduty[0].body["dedup_key"]
+        );
+        let generic: Vec<_> = recorded
+            .iter()
+            .filter(|recorded| recorded.path == "/generic")
+            .collect();
+        assert_eq!(generic.len(), 1);
+        assert_eq!(generic[0].body["event_type"], "test");
     }
 }
