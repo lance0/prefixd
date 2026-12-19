@@ -151,6 +151,16 @@ def parse_version(value: object, where: str) -> str:
     return text
 
 
+def final_release_version(tag: str) -> str | None:
+    """Return X.Y.Z for a final-release tag, or None for any other tag."""
+    if not isinstance(tag, str) or not tag.startswith("v"):
+        return None
+    version = tag[1:]
+    if "-" in version or VERSION_RE.fullmatch(version) is None:
+        return None
+    return version
+
+
 def version_key(value: str) -> tuple:
     match = VERSION_RE.fullmatch(value)
     if match is None:
@@ -455,6 +465,11 @@ def build_upgrades(policy: dict, target: str, migrations: list[str], source_root
     return upgrades
 
 
+def verify_unpublished(policy: dict):
+    for version in policy.get("unpublished", {}):
+        require_unpublished(version)
+
+
 def qualify(args):
     version = parse_version(args.version, "--version")
     source_root = Path(args.source_root)
@@ -465,26 +480,24 @@ def qualify(args):
             f"release policy has no entry for {version}; qualify its upgrade paths "
             "in release/upgrades.json before signing"
         )
+    verify_unpublished(policy)
 
     # An empty list states that no upgrade is qualified. Any other list must
     # cover the newest older final release, skipping a tag that the policy lists
     # as unpublished only when nothing was published for it.
     sources = {upgrade["from"] for upgrade in target["upgrades"]}
-    tags = run(["git", "-C", str(source_root), "tag", "--list", "v*"], "list release tags")
-    older = [
-        tag[1:]
-        for tag in tags.split()
-        if VERSION_RE.fullmatch(tag[1:])
-        and "-" not in tag
-        and version_key(tag[1:]) < version_key(version)
-    ]
+    tags = run(["git", "-C", str(source_root), "tag", "--list"], "list release tags")
+    older = []
+    for tag in tags.split():
+        tag_version = final_release_version(tag)
+        if tag_version is not None and version_key(tag_version) < version_key(version):
+            older.append(tag_version)
     for previous in sorted(older, key=version_key, reverse=True) if sources else []:
         if previous in policy.get("unpublished", {}):
-            require_unpublished(previous)
-        elif previous in sources:
+            continue
+        if previous in sources:
             break
-        else:
-            fail(f"release policy for {version} leaves out the previous release {previous}")
+        fail(f"release policy for {version} leaves out the previous release {previous}")
 
     migrations = migration_entries(source_root, "HEAD")
     upgrades = build_upgrades(policy, version, migrations, source_root)
@@ -498,10 +511,11 @@ def qualify(args):
 def check_policy(args):
     """Check the policy in a pull request; qualify it when the PR sets a new version."""
     source_root = Path(args.source_root)
-    load_policy(Path(args.policy), source_root)
+    policy = load_policy(Path(args.policy), source_root)
     cargo = (source_root / "Cargo.toml").read_text(encoding="utf-8")
     version = tomllib.loads(cargo)["package"]["version"]
     if version == version_at(source_root, args.base):
+        verify_unpublished(policy)
         print(f"release policy ok; version {version} is unchanged from {args.base}")
         return
     args.version = version
@@ -967,11 +981,14 @@ def publish_release(args: argparse.Namespace):
             fail(f"{tag} is already published with other assets; nothing was overwritten")
         print(f"{tag} is already published with these assets")
         return
-    newer = any(
-        version_key(r["tag"][1:]) > version_key(version)
-        for r in releases
-        if not r["draft"] and not r["prerelease"] and VERSION_RE.fullmatch(r["tag"][1:])
-    )
+    newer = False
+    for release in releases:
+        if release["draft"] or release["prerelease"]:
+            continue
+        other = final_release_version(release["tag"])
+        if other is not None and version_key(other) > version_key(version):
+            newer = True
+            break
     command = ["gh", "release", "create", tag, "--repo", DEFAULT_REPOSITORY, "--verify-tag"]
     command += ["--title", tag, "--notes-file", args.notes]
     command += ["--prerelease"] if "-" in version else []
