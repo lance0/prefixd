@@ -823,6 +823,19 @@ fn format_http_error(
     CliError::new(http_error_category(status), message)
 }
 
+/// Read the body before parsing: a timeout, dropped connection or decode
+/// failure while reading is a transport failure (exit 3); invalid JSON from a
+/// body that arrived is a parse error (exit 1).
+async fn response_json<T: for<'de> Deserialize<'de>>(
+    resp: reqwest::Response,
+) -> Result<T, CliError> {
+    let body = resp.bytes().await.map_err(|error| {
+        CliError::new(ExitCategory::Connection, format!("request failed: {error}"))
+    })?;
+    serde_json::from_slice(&body)
+        .map_err(|error| CliError::failure(format!("parse error: {error}")))
+}
+
 /// The most specific cause. reqwest's own message leaves it out.
 fn cause(error: &dyn std::error::Error) -> String {
     std::iter::successors(Some(error), |error| error.source())
@@ -916,9 +929,7 @@ impl Client {
             return Err(response_error(resp, self.credential()).await);
         }
 
-        resp.json()
-            .await
-            .map_err(|e| CliError::failure(format!("parse error: {e}")))
+        response_json(resp).await
     }
 
     async fn post<T: for<'de> Deserialize<'de>>(
@@ -937,9 +948,7 @@ impl Client {
             return Err(response_error(resp, self.credential()).await);
         }
 
-        resp.json()
-            .await
-            .map_err(|e| CliError::failure(format!("parse error: {e}")))
+        response_json(resp).await
     }
 
     async fn post_empty(&self, path: &str, body: &impl Serialize) -> Result<(), CliError> {
@@ -3131,6 +3140,93 @@ mod tests {
         server.abort();
         let _ = server.await;
         assert_eq!(CliError::failure("local validation refusal").code(), 1);
+    }
+
+    async fn body_response_server(
+        body: &'static [u8],
+        content_length: usize,
+        stall: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).await;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\n\r\n"
+            );
+            socket.write_all(headers.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+            socket.flush().await.unwrap();
+            if stall {
+                std::future::pending::<()>().await;
+            }
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    fn short_timeout_client(base: String) -> Client {
+        let mut client = Client::new(base, None).unwrap();
+        client.http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(150))
+            .build()
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn body_stall_uses_exit_code_three() {
+        for method in ["get", "post"] {
+            let (base, server) = body_response_server(b"{\"incomplete\"", 100, true).await;
+            let client = short_timeout_client(base);
+            let body = serde_json::json!({});
+            let error = match method {
+                "get" => client.get::<serde_json::Value>("/body").await.unwrap_err(),
+                _ => client
+                    .post::<serde_json::Value>("/body", &body)
+                    .await
+                    .unwrap_err(),
+            };
+            assert_eq!(error.code(), 3, "{method}: {error}");
+            assert!(
+                error.to_string().contains("request failed"),
+                "{method}: {error}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn body_close_uses_exit_code_three_and_complete_invalid_json_uses_one() {
+        for method in ["get", "post"] {
+            let (base, server) = body_response_server(b"{\"incomplete\"", 100, false).await;
+            let client = Client::new(base, None).unwrap();
+            let body = serde_json::json!({});
+            let error = match method {
+                "get" => client.get::<serde_json::Value>("/body").await.unwrap_err(),
+                _ => client
+                    .post::<serde_json::Value>("/body", &body)
+                    .await
+                    .unwrap_err(),
+            };
+            assert_eq!(error.code(), 3, "{method}: {error}");
+            assert!(
+                error.to_string().contains("request failed"),
+                "{method}: {error}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+        let (base, server) = body_response_server(b"not json", 8, false).await;
+        let client = Client::new(base, None).unwrap();
+        let error = client.get::<serde_json::Value>("/body").await.unwrap_err();
+        assert_eq!(error.code(), 1, "{error}");
+        assert!(error.to_string().contains("parse error"), "{error}");
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
