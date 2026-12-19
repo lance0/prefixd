@@ -7698,6 +7698,26 @@ mod unban_hold_tests {
         assert_eq!(only_row(&f).await.expires_at, row.expires_at);
     }
 
+    /// The hold ends at its deadline: an unban one second before it is deferred,
+    /// and one at it withdraws at once, although the rule has TTL left.
+    #[tokio::test]
+    async fn an_unban_after_the_hold_withdraws_before_the_ttl() {
+        for (elapsed, status, deletes) in [(299, "unban_deferred", 0), (300, "withdrawn", 1)] {
+            let f = fixture(300, 600);
+            ban(&f, "b1").await;
+            let row = only_row(&f).await;
+            f.clock.advance(chrono::Duration::seconds(elapsed));
+            assert_eq!(unban(&f, "u1").await.status, status);
+            let after = stored(&f, row.mitigation_id).await;
+            assert_eq!(after.is_active(), deletes == 0);
+            assert_eq!(after.deferred_by.is_some(), deletes == 0);
+            assert_eq!(
+                f.speaker.flowspec_delete_owners.lock().unwrap().len(),
+                deletes
+            );
+        }
+    }
+
     const LEASE_OWNER: &str = "prefixd.hold-test.0123456789abcdef";
 
     /// One leased rule held for 300 of its 1800 seconds, and the keeper that
