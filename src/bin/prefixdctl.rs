@@ -887,10 +887,16 @@ impl Client {
             ),
             _ => format!("request failed: {error}"),
         };
-        let category = if error.is_timeout() || error.is_connect() || tls_error {
-            ExitCategory::Connection
-        } else {
+        // Every non-builder error happens after the request was built: while
+        // sending it, waiting for the response, following a redirect, or
+        // reading the body. Redirect errors mean a server answered with a
+        // redirect and the client refused or looped it, so they are transport
+        // failures too. Only a builder error, such as an invalid URL or locally
+        // invalid request, is an exit-1 failure before anything was sent.
+        let category = if error.is_builder() {
             ExitCategory::Failure
+        } else {
+            ExitCategory::Connection
         };
         CliError::new(category, message)
     }
@@ -2573,7 +2579,9 @@ mod tests {
         });
         let result = submit_diversion(&client, body, preview["confirmation"].as_str()).await;
         let request = server.await.unwrap();
-        assert!(result.unwrap_err().to_string().contains("request failed"));
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+        assert!(error.to_string().contains("request failed"));
         assert!(request.starts_with("POST /v1/vpn/diversions/preview "));
     }
 
@@ -3121,11 +3129,15 @@ mod tests {
                     std::future::pending::<()>().await;
                 }),
             )
-            .route("/invalid", axum::routing::get(|| async { "not json" }));
+            .route("/invalid", axum::routing::get(|| async { "not json" }))
+            .route(
+                "/loop",
+                axum::routing::get(|| async { axum::response::Redirect::to("/loop") }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut client = Client::new(base, None).unwrap();
+        let mut client = Client::new(base.clone(), None).unwrap();
         client.http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_millis(100))
             .build()
@@ -3137,6 +3149,20 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), 1, "{error}");
+        let redirect = Client::new(base, None).unwrap();
+        let error = redirect
+            .get::<serde_json::Value>("/loop")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+        assert!(error.to_string().contains("redirect"), "{error}");
+        let invalid = Client::new("not a url".into(), None).unwrap();
+        let error = invalid
+            .get::<serde_json::Value>("/v1/health")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), 1, "{error}");
+        assert!(error.to_string().contains("builder error"), "{error}");
         server.abort();
         let _ = server.await;
         assert_eq!(CliError::failure("local validation refusal").code(), 1);

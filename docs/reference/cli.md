@@ -656,18 +656,21 @@ prefixdctl -f json mitigations list
 | Code | Meaning |
 |------|---------|
 | 0 | Success |
-| 1 | Any other failure, including a response this table does not name, a local validation or safety refusal, a parse error, a database error, or any `update check` failure; stderr carries the error |
+| 1 | Any other failure, including a response this table does not name, a local validation or safety refusal, an invalid URL or request before sending, a parse error, a database error, or any `update check` failure; stderr carries the error |
 | 2 | Invalid command-line usage, such as an unknown command, a missing argument, or a token and a session cookie together |
-| 3 | Could not connect to the controller or read its response, including a timeout or TLS certificate failure |
+| 3 | Could not complete a request with the controller, including a connection failure, timeout, redirect failure or TLS certificate failure |
 | 4 | The controller answered `401 Unauthorized` or `403 Forbidden` |
 | 5 | The controller answered `404 Not Found` |
 | 6 | The controller answered `400 Bad Request` or `422 Unprocessable Entity` |
 
 These codes come from the command's own failure, the HTTP response status, or the
-transport error, not from the error text. A command that makes more than one
-request uses the exit code of the request that failed. `status` is the exception:
-its `GET /v1/config/settings` read only supplies the mode, so a failure or
-timeout there warns and leaves the exit code to the health request.
+transport error, not from the error text. Any failure after a request is built
+and sent, including a server closing before headers or a redirect that loops or
+is refused, uses code 3. A builder error before anything is sent, such as an
+invalid URL, uses code 1. A command that makes more than one request uses the
+exit code of the request that failed. `status` is the exception: its
+`GET /v1/config/settings` read only supplies the mode, so a failure or timeout
+there warns and leaves the exit code to the health request.
 
 `update check` exits 0 for a completed comparison, including `update_available`,
 `same_version` and `ahead`. It exits 1 only when it cannot read a valid

@@ -30,10 +30,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   how many failures went unreported between warnings.
 
 - **`prefixdctl` exit codes now distinguish failure kinds.** 0 is success,
-  1 any other failure, 2 invalid usage, 3 a connection failure or timeout,
-  4 a 401 or 403 response, 5 a 404 response, and 6 a 400 or 422 response.
-  `update check` still exits 1 for every failure. Scripts that tested for
-  exactly 1 on a connection failure or a 400, 401, 403, 404 or 422 response
+  1 any other failure, 2 invalid usage, 3 a failure sending a request or
+  reading its response (including a connection failure, timeout or redirect
+  failure), 4 a 401 or 403 response, 5 a 404 response, and 6 a 400 or 422
+  response. `update check` still exits 1 for every failure. Scripts that tested
+  for exactly 1 on a transport failure or a 400, 401, 403, 404 or 422 response
   must use the new code. See
   [exit codes](docs/reference/cli.md#exit-codes).
 
