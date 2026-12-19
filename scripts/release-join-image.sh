@@ -30,7 +30,7 @@ check_index() {
         fail "$repo would hold '$platforms', expected 'linux/amd64 linux/arm64'; no tag moved"
 }
 
-# Check both images before either tag job starts, including the Git release tag.
+# Check both images without moving a tag.
 if [ "${1:-}" = --check-pair ]; then
     [ "$#" -eq 3 ] || fail "usage: scripts/release-join-image.sh --check-pair REGISTRY/OWNER DIGEST_DIRECTORY"
     for image in prefixd prefixd-dashboard; do
