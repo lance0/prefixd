@@ -64,8 +64,12 @@ release. If a tag can't release, fix forward with the next patch version.
    omitted source is not qualified.
 
    CI checks the policy's schema, image repositories and rustbgpd minimum on
-   every code change. When a PR changes the Cargo.toml version, it also
-   qualifies the new version. It refuses a missing entry, a missing or
+   every code change. It verifies every declared `unpublished` entry on every
+   run, including when the upgrades list is empty or the Cargo.toml version is
+   unchanged; a lookup failure refuses the check. An unchanged-version PR with
+   no `unpublished` entries makes no network calls. When a PR changes the
+   Cargo.toml version, it also qualifies the new version. It refuses a missing
+   entry, a missing or
    superseded guide heading, a migration that disagrees with the source tag or
    is not a regular `NNN_name.sql` file with mode 100644, and a list that leaves
    out the previous release, which is the newest older final tag. An empty list
@@ -126,8 +130,12 @@ release. If a tag can't release, fix forward with the next patch version.
    - `release` publishes the GitHub Release. Its title is the tag, and its body
      is the CHANGELOG section, the digests, the manifest pointer and
      `SHA256SUMS`, then a compare link to the previous final release. A final
-     release is marked latest unless a newer final release is published; an
-     `X.Y.Z-rc.N` version is marked as a prerelease.
+     release is marked latest unless a newer published final release exists.
+     A newer final release must be non-draft, have its prerelease flag clear,
+     and have a `vX.Y.Z` tag with no prerelease suffix; tags without the leading
+     `v` and tags with a prerelease suffix do not block latest even if the
+     release's prerelease flag is clear. An `X.Y.Z-rc.N` version is marked as a
+     prerelease.
    - `install-contract` checks the published release; see step 4.
 
    `image-tags` and `release` take one lock shared by every version, and decide
@@ -329,12 +337,15 @@ the last release that shipped as the upgrade source:
 }
 ```
 
-The check skips that version only after it confirms that GitHub has no published
+Every policy check and qualification verifies every declared `unpublished`
+entry, even when the upgrade list is empty or the Cargo.toml version is
+unchanged; the unchanged-version PR check makes no network calls when the list
+is empty. It skips a version only after confirming that GitHub has no published
 release for it and that neither image repository has its `X.Y.Z` tag. A failed
-lookup refuses the release. A version that published even one image can have
-users, so it can't be listed: qualify the upgrade from it, or use an empty list.
-The reviewer confirms the reason. After the entry merges, don't rerun that
-version's release.
+lookup refuses the check and never counts as unpublished. A version that
+published even one image can have users, so it can't be listed: qualify the
+upgrade from it, or use an empty list. The reviewer confirms the reason. After
+the entry merges, don't rerun that version's release.
 
 ## Dry run
 
