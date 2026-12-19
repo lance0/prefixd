@@ -28,44 +28,32 @@ fail() {
   exit 1
 }
 
-# Print each non-comment path given to an nginx directive, once.
-directive_paths() {
-  local directive=$1
-  awk -v directive="$directive" '
-    /^[[:space:]]*#/ { next }
-    NF < 2 { next }
-    $1 == directive {
-      path = $0
-      sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, "", path)
-      sub(/[[:space:]]*;.*$/, "", path)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", path)
-      gsub(/^"|"$/, "", path)
-      if (path != "") print path
-    }' "$config" | sort -u
+# Print each nginx statement on its own line, without comments or separators.
+statements() {
+  awk '
+    { sub(/#.*/, ""); text = text " " $0 }
+    END { gsub(/[[:space:]]+/, " ", text); gsub(/[;{}]/, "\n", text); print text }' "$config"
 }
 
-cert_paths=()
-while IFS= read -r path; do
-  [[ -n $path ]] && cert_paths+=("$path")
-done < <(directive_paths ssl_certificate)
-key_paths=()
-while IFS= read -r path; do
-  [[ -n $path ]] && key_paths+=("$path")
-done < <(directive_paths ssl_certificate_key)
+# Print each path given to an nginx directive, once, without its quotes.
+directive_paths() {
+  local directive=$1 field arg
+  while read -r field arg _; do
+    [[ $field == "$directive" && -n $arg ]] || continue
+    arg=${arg//[\"\']/}
+    [[ -n $arg ]] && printf '%s\n' "$arg"
+  done < <(statements) | sort -u
+}
+
+cert_paths=(); key_paths=()
+while IFS= read -r path; do cert_paths+=("$path"); done < <(directive_paths ssl_certificate)
+while IFS= read -r path; do key_paths+=("$path"); done < <(directive_paths ssl_certificate_key)
 
 https=
-if awk '
-  /^[[:space:]]*#/ { next }
-  /^[[:space:]]*listen[[:space:]]/ {
-    line = $0
-    sub(/;.*/, "", line)
-    if (line ~ /(^|[^0-9])443([^0-9]|$)/ &&
-        line ~ /(^|[^[:alnum:]_])ssl([^[:alnum:]_]|$)/) found = 1
-  }
-  END { exit(found ? 0 : 1) }
-' "$config"; then
-  https=1
-fi
+while read -r directive args; do
+  [[ $directive == listen && $args =~ (^|[^0-9])443([^0-9]|$) && $args =~ (^|[^[:alnum:]_])ssl([^[:alnum:]_]|$) ]] &&
+    { https=1; break; }
+done < <(statements)
 
 if (( ${#cert_paths[@]} || ${#key_paths[@]} )); then
   command -v openssl >/dev/null 2>&1 ||
