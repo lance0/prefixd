@@ -39,3 +39,10 @@ updates:
         patterns:
           - "tailwindcss"
           - "@tailwindcss/*"
+      radix:
+        patterns:
+          - "@radix-ui/*"
+      oxlint:
+        patterns:
+          - "oxlint"
+          - "@oxlint/plugins"

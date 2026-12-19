@@ -837,7 +837,7 @@ pub async fn callback(
     // this one started. Once claimed, a leftover cookie matches nothing.
     match finish(&state, claimed, &auth, &session).await {
         Ok((actor, role)) => {
-            pending.get_or_init(|| (actor, role, tracing::Span::current()));
+            pending.get_or_init(|| (actor, role));
             Redirect::to("/").into_response()
         }
         Err(failure) => failure.into_response(&state.sign_in_failures),
@@ -884,7 +884,9 @@ async fn claim<'a>(
 
 // The session layer can replace a successful callback response with a 500
 // while saving. Carry only the log fields across that layer, not the session.
-type PendingSession = Arc<std::sync::OnceLock<(String, OperatorRole, tracing::Span)>>;
+// The request-ID layer is outside both, so the completion log below already
+// has the callback's span.
+type PendingSession = Arc<std::sync::OnceLock<(String, OperatorRole)>>;
 
 /// Nothing here touches the browser's session until the grant is committed.
 async fn finish(
@@ -987,11 +989,8 @@ pub async fn redirect_failures(
     };
     let response = next.run(request).await;
     let actor = pending.as_ref().and_then(|pending| pending.get());
-    // The inner request-ID middleware has exited. Re-enter only for the
-    // synchronous completion log, never across an await.
-    let _callback = actor.map(|(_, _, span)| span.enter());
     if response.status().is_redirection() {
-        if let Some((actor, role, _)) = actor {
+        if let Some((actor, role)) = actor {
             tracing::info!(%actor, %role, "SSO sign-in succeeded");
         }
         return response;

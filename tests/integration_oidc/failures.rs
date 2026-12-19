@@ -26,6 +26,16 @@ issuer_test!(
             w.logs.clear();
             failures[0].clone()
         };
+        let correlated = |reply: &crate::fixture::Reply, message: &str| {
+            let id = reply.headers["x-request-id"].to_str().unwrap();
+            assert!(
+                w.logs
+                    .text()
+                    .lines()
+                    .any(|line| { line.contains(message) && line.contains(id) }),
+                "missing request ID {id} on {message}"
+            );
+        };
         // Each stage's own table is missing.
         w.execute("ALTER TABLE oidc_logins RENAME TO hidden").await;
         w.logs.clear();
@@ -48,6 +58,19 @@ issuer_test!(
         );
         w.execute("ALTER TABLE hidden RENAME TO oidc_logins").await;
 
+        // A callback that matches no pending sign-in never reaches the
+        // session store, but its handler failure still carries the ID.
+        w.logs.clear();
+        let reply = Browser::default()
+            .get(
+                &app,
+                "/v1/auth/oidc/callback?state=seed-state&code=seed-code",
+            )
+            .await;
+        assert_eq!(reply.sso_error(), "login_expired");
+        correlated(&reply, "SSO sign-in failed");
+        w.logs.clear();
+
         w.execute("ALTER TABLE oidc_grants RENAME TO hidden").await;
         w.logs.clear();
         let reply = Browser::default().attempt(&app, &w.issuer).await;
@@ -68,6 +91,7 @@ issuer_test!(
         browser.cookies.insert("id".into(), id);
         w.logs.clear();
         let reply = browser.get(&app, &callback).await;
+        correlated(&reply, "SSO sign-in failed");
         assert_eq!(check(&reply, "request", "http_status")["http_status"], 500);
         assert_eq!(
             reply.headers["x-frame-options"], "DENY",
@@ -87,16 +111,6 @@ issuer_test!(
         w.execute("ALTER TABLE tower_sessions.hidden RENAME TO session")
             .await;
 
-        let correlated = |reply: &crate::fixture::Reply, message: &str| {
-            let id = reply.headers["x-request-id"].to_str().unwrap();
-            assert!(
-                w.logs
-                    .text()
-                    .lines()
-                    .any(|line| { line.contains(message) && line.contains(id) }),
-                "missing request ID {id} on {message}"
-            );
-        };
         // Allow session rotation, but fail the middleware's final write of the
         // signed-in session. The earlier pre-handler 500 must not mask either one.
         w.execute(
@@ -161,6 +175,73 @@ issuer_test!(a_rate_limited_sign_in_returns_to_the_login_page, |env| {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0]["stage"], "request");
     assert_eq!(failures[0]["reason"], "rate_limited");
+});
+
+issuer_test!(a_websocket_does_not_hold_the_request_span, |env| {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let w = World::new(&env).await;
+    w.local("ws-user", OperatorRole::Admin).await;
+    let app = w.app().await;
+    let mut browser = Browser::default();
+    assert_eq!(
+        browser.password(&app, "ws-user").await.status,
+        StatusCode::OK
+    );
+    let cookie = browser.session().unwrap();
+    w.logs.clear();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let served = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+    let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /v1/ws/feed HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 X-Request-Id: seed-ws-lifetime\r\nCookie: id={cookie}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    assert!(
+        head.starts_with(b"HTTP/1.1 101"),
+        "{}",
+        String::from_utf8_lossy(&head)
+    );
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !w.logs.text().contains("WebSocket connection closed") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the WebSocket connection never closed");
+    server.abort();
+    let _ = server.await;
+
+    let text = w.logs.text();
+    let line = |message: &str| {
+        text.lines()
+            .find(|line| line.contains(message))
+            .unwrap_or_else(|| panic!("no {message}: {text}"))
+            .to_owned()
+    };
+    assert!(
+        line("WebSocket connection established").contains("seed-ws-lifetime"),
+        "the handshake is outside the request span"
+    );
+    assert!(
+        !line("WebSocket connection closed").contains("seed-ws-lifetime"),
+        "the connection kept the request span"
+    );
 });
 
 issuer_test!(no_seeded_secret_reaches_logs_or_responses, |env| {

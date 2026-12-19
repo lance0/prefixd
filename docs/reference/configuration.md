@@ -2092,19 +2092,18 @@ Errors name the file and the key they refuse, for example:
 ### Unknown keys
 
 A key the loader does not recognize, such as `guardrails.max_port` or a key
-from another release, is reported with its full path and ignored by this
-release. `--check` prints one line per key:
+from another release, is ignored outside the strict sections listed below.
+`--check` prints one line per ignored key:
 
 ```text
-/etc/prefixd/prefixd.yaml: unknown key `guardrails.max_port`; ignored in this release, refused in the next
+/etc/prefixd/prefixd.yaml: unknown key `guardrails.max_port`; ignored
 ```
 
 Startup and [reload](#hot-reload) log a warning for each, `unknown
-configuration key ignored; the next release refuses it`, with the file's full
+configuration key ignored`, with the file's full
 path in the `file` field and the key path in the `key` field.
 
-The next release refuses these keys instead. Remove every key a check reports
-before upgrading. Alert destination keys are reported under
+Correct or remove each ignored key. Alert destination keys are reported under
 `alerting.destinations[N]`, from `alerting.yaml` or the inline `alerting`
 section, so a `chanel:` typo cannot be mistaken for configuration. Webhook
 adapter `auth` and `transforms` keys are reported the same way, such as

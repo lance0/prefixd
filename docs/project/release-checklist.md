@@ -35,13 +35,15 @@ release. If a tag can't release, fix forward with the next patch version.
    ```
 
    [`scripts/release-prepare.sh`](../../scripts/release-prepare.sh) sets the
-   Cargo.toml version, runs `cargo update --workspace` for the controller and
-   fuzz manifests, and checks that both Cargo.lock files changed only the
+   Cargo.toml version, points both Compose application image defaults at
+   `X.Y.Z`, runs `cargo update --workspace` for the controller and fuzz
+   manifests, and checks that both Cargo.lock files changed only the
    `prefixd` entry. It rolls `## [Unreleased]` into
    `## [X.Y.Z] - <today, UTC>` under a fresh empty `## [Unreleased]`, moves the
    compare links at the end of the CHANGELOG and previews the release body. It
-   refuses a dirty tree, a version that isn't greater than the current one, and
-   an empty `[Unreleased]` section. It commits and pushes nothing. Then finish
+   refuses a dirty tree, a version that isn't greater than the current one,
+   Compose defaults that do not name the current version, and an empty
+   `[Unreleased]` section. It commits and pushes nothing. Then finish
    the manual items it prints; see [Version bump points](#version-bump-points).
 
 2. **Release PR.** Open a PR titled `chore(release): prepare vX.Y.Z`. Its body
@@ -384,12 +386,13 @@ is missing, undated or empty.
 
 ## Version bump points
 
-`just release-prepare` covers the first two; the rest stay manual.
+`just release-prepare` covers the first three; the rest stay manual.
 
 - [ ] `Cargo.toml` `[package] version` is `X.Y.Z`.
 - [ ] `git diff -- Cargo.lock fuzz/Cargo.lock` changes only the `prefixd`
       package version in each lockfile. The locked scheduled fuzz smoke must
       still resolve after the bump.
+- [ ] `docker-compose.yml` defaults both application images to `X.Y.Z`.
 - [ ] The README **Status** line names the new release and is accurate.
 - [ ] The [upgrade guide](../how-to/upgrading.md) has a section for the
       previous release → `X.Y.Z`.

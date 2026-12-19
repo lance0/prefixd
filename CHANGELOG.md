@@ -15,10 +15,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image digest and a platform mismatch; there is no unsigned fallback. Releases
   through 0.29.1 have no manifest, so follow the instructions that shipped with
   them. See [Verify a signed release](docs/how-to/upgrading.md#verify-a-signed-release).
+- **Compose installs a release, not moving main builds.** The controller,
+  initializer and dashboard defaults in `docker-compose.yml` now name the
+  release tag, and `scripts/release-prepare.sh` moves them with each version.
+  A deployment that intentionally follows main must set `PREFIXD_IMAGE` and
+  `PREFIXD_DASHBOARD_IMAGE` to the `main` tags before pulling; otherwise it
+  moves to the release pinned in this checkout. See
+  [Compose release pins and healthchecks](docs/how-to/upgrading.md#compose-release-pins-and-healthchecks).
+  The nginx, PostgreSQL, Prometheus and Grafana services are now versioned
+  digest pins; use a Compose override file for another build. Both controller
+  profiles add a `/v1/ready` healthcheck; override it if you enable `http.tls`
+  or change `http.listen`.
+- **Unknown configuration keys.** Startup and reload now log `unknown
+  configuration key ignored`. The warning and `prefixd --check` no longer
+  promise rejection in the next release. [Validation rules](docs/reference/configuration.md#unknown-keys)
+  are unchanged.
 - **Check sign-in log alerts.** Repeated directory sign-in failures before
   token validation now share a warning per reason each minute. Use
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
   how many failures went unreported between warnings.
+
+### Security
+
+- **vite** — Updated 8.3.6 → 8.3.7, which fixes remote code execution through
+  a dev server exposed to the network (GHSA-p4f5-76q4-ffq7, critical). The
+  dashboard image is not affected: it contains no Vite. Vite is used only to run
+  the dashboard tests; `bun run dev` and the production build use Next.js.
+- **semver** — Updated 7.8.5 → 7.8.6, which fixes slow parsing of crafted
+  version ranges (GHSA-rfgr-cjwv-66j6, moderate). The dashboard image includes
+  semver as a dependency of sharp, which Next.js installs. In the image only
+  sharp loads it, and sharp parses ranges from its own package metadata, not
+  from requests.
 
 ### Added
 
@@ -29,7 +56,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator guide and one-way-migration facts. The release workflow signs it
   keylessly as this repository's reviewed release workflow at that commit,
   before it moves an image version tag, and the install contract verifies the
-  signature and image digests on both architectures. Install by digest from the verified manifest, not by tag. See
+  signature and image digests on both architectures. Install by digest from the
+  verified manifest, not by tag. See
   [Release manifest](docs/reference/release-manifest.md).
 - **Check for a stable release** from Administration → Status or with
   `prefixdctl update check`. Both compare the running controller with the
@@ -46,8 +74,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   profile there; the speaker, browser and router interop suites still run on
   amd64 only.
 
+### Changed
+
+- **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
+  the release and auxiliary images, `scripts/release-prepare.sh` moves the
+  release pins, and both controller profiles check `/v1/ready`.
+- **Dependency updates.** Dashboard: @radix-ui/react-dialog 1.3.1 → 1.3.4,
+  @radix-ui/react-select 2.4.1 → 2.4.4, @radix-ui/react-alert-dialog 1.2.1 →
+  1.2.4, @radix-ui/react-dropdown-menu 2.2.1 → 2.2.4 and
+  @radix-ui/react-tooltip 1.4.1 → 1.4.4. Development only: oxlint and
+  @oxlint/plugins 1.97.0 → 1.98.0, @vitejs/plugin-react 6.3.0 → 6.3.1 and
+  vitest 5.1.0 → 5.1.2.
+
 ### Fixed
 
+- **Request IDs now cover every response and the work it starts.** A `429`
+  from the rate limiter, an early `413` for an oversized body, and a directory
+  callback refused before its session is saved now echo `x-request-id` and log
+  under it. The rate-limit warning, scrubber changes, alert delivery and the
+  API-token use stamp keep the ID of the request that caused them. A WebSocket
+  connection starts after the request ends and never holds the request span.
 - On the Mitigations page, `n` and **Mitigate now** in the command palette
   reopen the form without clearing filters. On phones, each audit entry gives
   the actor a full line instead of squeezing the name between columns.
