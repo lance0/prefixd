@@ -1023,8 +1023,13 @@ An HTTP-to-HTTPS redirect server also logs the URLs it receives. Register only t
 `https://` callback with your issuer, so the code never goes to that server.
 
 To check the shipped file, run `scripts/test-nginx-logs.sh`. To check another
-file, pass its path. The test needs Docker, port 80 in the container, and the
-`dashboard:3000` and `prefixd:8080` upstream names.
+file, pass its path. The test needs Docker, the `dashboard:3000` and
+`prefixd:8080` upstream names, and `openssl` for an HTTPS file. It uses port 80
+for an HTTP file and port 443 for an HTTPS file. For an HTTPS file, the script
+generates a throwaway self-signed certificate and mounts it at the paths named by
+`ssl_certificate` and `ssl_certificate_key`, then sends requests over HTTPS
+without verifying the certificate. If nginx fails to start, the script prints
+its exit status and logs.
 
 ### Add a private CA with Compose
 
