@@ -2743,6 +2743,13 @@ Content-Type: application/json
 | 403 | Not an Admin session (every token, mTLS client and `none` mode is refused) |
 | 409 | Username already exists |
 
+The insert and its `operator.create` audit row are written in one transaction; a
+failed audit write rolls back the account. The target type is `operator`, the
+target ID is the new operator's ID, details hold `username` and `role`, and the
+actor is the signed-in Admin's username. `prefixdctl operators create` writes
+the same row with actor `prefixdctl`. The row never records the password or its
+hash.
+
 ### Delete Operator
 
 ```http
@@ -2763,6 +2770,10 @@ account's connection has no end time, so see
 | 403 | Not an Admin session (every token, mTLS client and `none` mode is refused) |
 | 404 | Operator not found |
 | 409 | The last local Admin cannot be deleted; directory accounts do not count |
+
+Deleting an operator writes an `operator.delete` audit row in the same
+transaction, targeting type `operator` and the deleted operator's ID, with
+`username` and `role` in details and the signed-in Admin's username as actor.
 
 ### Change Password
 
@@ -2799,6 +2810,12 @@ Admins can reset another operator's password without supplying the current passw
 | 401 | Not authenticated, or the session ended before the password was saved |
 | 403 | Not a session (every token, mTLS client and `none` mode is refused), or a non-admin session changing another operator's password |
 | 404 | Operator not found |
+
+A password change or Admin reset writes an `operator.password_change` audit row
+in the same transaction, targeting type `operator` and the operator's ID, with
+`username` and `self` (`true` for a self-change, `false` for an Admin reset) in
+details. The actor is the signed-in account for a self-change or the Admin for
+a reset. The row never records a password, password hash or session ID.
 
 ## Directory Accounts (Admin Session Only)
 
@@ -2868,6 +2885,11 @@ first](../how-to/oidc.md#remove-access).
 | 403 | Not an Admin session |
 | 404 | Unknown or already deleted account |
 | 503 | Controller is in standby |
+
+Deleting a directory account writes an `sso_account.delete` audit row in the
+same transaction, targeting type `sso_account` and the account's permanent audit
+ID `oidc:<account_id>`, with `issuer` and `subject` in details and the signed-in
+Admin's username as actor.
 
 ---
 
@@ -3914,6 +3936,23 @@ against its previous local route at the key: `created`, `replaced`, or
 speaker still held, changed nothing and is logged without an entry. It is
 local acceptance only, not export or router enforcement. A failed add writes
 no entry, and a failed audit write is logged without failing the add.
+
+#### Account actions
+
+Identity management writes these rows in the same transaction as the change:
+
+| Action | Target type | Target ID | Details | Actor |
+|--------|-------------|-----------|---------|-------|
+| `operator.create` | `operator` | new operator ID | `username`, `role` | signed-in Admin username, or `prefixdctl` |
+| `operator.delete` | `operator` | deleted operator ID | `username`, `role` | signed-in Admin username |
+| `operator.password_change` | `operator` | operator ID | `username`, `self` | account username for a self-change, Admin username for a reset |
+| `sso_account.delete` | `sso_account` | `oidc:<account_id>` | `issuer`, `subject` | signed-in Admin username |
+
+Creating and revoking API tokens write `api_token.create` and
+`api_token.revoke` as described under
+[API token management](#api-token-management). No account audit row records a
+password, password hash, token secret or session ID. A failed audit write rolls
+back the account change.
 
 `prefixd_event_rule_quota_rejections_total{quota_type,rule_kind,action_type}`
 counts each event rule refused by an active quota. `rule_kind` is

@@ -112,7 +112,7 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
 
     let name = |name: &str| {
         w.issuer.behavior().claims =
-            json!({"sub": "ann", "preferred_username": name, "groups": ["admins"]});
+            json!({"sub": "ann-subject", "preferred_username": name, "groups": ["admins"]});
     };
     name("ann");
     let (mut laptop, mut phone, mut remote) =
@@ -145,7 +145,9 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     assert_eq!(created.json()["created_by"], actor);
     let body = json!({"username": "made", "password": "a-long-password", "role": "viewer"});
     let reply = laptop.call(&app, "POST", "/v1/operators", body).await;
-    assert_eq!(reply.json()["created_by"], actor);
+    let made = reply.json();
+    assert_eq!(made["created_by"], actor);
+    let made_id = made["operator_id"].as_str().unwrap().to_owned();
     let body = json!({"prefix": "198.51.100.0/24", "reason": "test"});
     let reply = laptop.call(&app, "POST", "/v1/safelist", body).await;
     assert!(reply.status.is_success(), "{reply:?}");
@@ -180,7 +182,7 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     assert_eq!(account["account_id"], id);
     assert_eq!(account["actor"], actor);
     assert_eq!(account["issuer"], w.issuer.url);
-    assert_eq!(account["subject"], "ann");
+    assert_eq!(account["subject"], "ann-subject");
     assert_eq!(account["display_name"], "ann");
     assert!(account["deleted_at"].is_string());
     let first_login = account["first_login_at"].clone();
@@ -191,6 +193,26 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     let audit = root.get(&app, "/v1/audit").await.json();
     let entries = audit["entries"].as_array().or(audit.as_array()).unwrap();
     assert!(entries.iter().any(|entry| entry["actor_id"] == actor));
+    let created = entries
+        .iter()
+        .find(|entry| entry["action"] == "operator.create" && entry["target_id"] == made_id)
+        .expect("operator creation audit");
+    assert_eq!(created["actor_type"], "operator");
+    assert_eq!(created["actor_id"], actor);
+    assert_eq!(created["target_type"], "operator");
+    assert_eq!(created["details"]["username"], "made");
+    assert_eq!(created["details"]["role"], "viewer");
+    let deleted = entries
+        .iter()
+        .find(|entry| {
+            entry["action"] == "sso_account.delete" && entry["target_id"] == format!("oidc:{id}")
+        })
+        .expect("directory deletion audit");
+    assert_eq!(deleted["actor_type"], "operator");
+    assert_eq!(deleted["actor_id"], "root");
+    assert_eq!(deleted["target_type"], "sso_account");
+    assert_eq!(deleted["details"]["issuer"], w.issuer.url);
+    assert_eq!(deleted["details"]["subject"], "ann-subject");
 
     // Deletion is not a ban. The same person gets the same actor back, with
     // the new name and none of the old preferences.
@@ -208,6 +230,7 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     assert_eq!(prefs["muted_events"], json!([]));
     let audit = root.get(&app, "/v1/audit").await.body;
     assert!(!audit.contains("ann.renamed") && !audit.contains("\"ann\""));
+    assert!(!audit.contains("a-long-password") && !audit.contains("$argon2"));
     // Another issuer or subject is another account.
     w.user("bob", &["viewers"]);
     let bob = phone.sign_in(&app, &w.issuer).await;
@@ -437,4 +460,353 @@ issuer_test!(a_password_change_logs_its_target_and_actor, |env| {
         "changed_by": "log-admin",
     });
     assert_eq!(logged, [expected]);
+});
+
+issuer_test!(
+    local_account_changes_write_audit_rows_without_secrets,
+    |env| {
+        const CREATE_PASSWORD: &str = "create-password-canary-local";
+        const NEW_PASSWORD: &str = "changed-password-canary-local";
+        const RESET_OLD: &str = "reset-old-password-canary-local";
+        const RESET_NEW: &str = "reset-new-password-canary-local";
+
+        let w = World::new(&env).await;
+        let app = w.app().await;
+        w.local("root", OperatorRole::Admin).await;
+        let mut root = Browser::default();
+        assert_eq!(root.password(&app, "root").await.status, StatusCode::OK);
+        let root_session = root.session().unwrap();
+
+        let reply = root
+            .call(
+                &app,
+                "POST",
+                "/v1/operators",
+                json!({"username": "audited", "password": CREATE_PASSWORD, "role": "operator"}),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{reply:?}");
+        let audited_id = reply.json()["operator_id"].as_str().unwrap().to_owned();
+        let created_hash = w
+            .ctx
+            .repo
+            .get_operator_by_id(uuid::Uuid::parse_str(&audited_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose_secret()
+            .to_owned();
+
+        let mut target = Browser::default();
+        let login = target
+            .call(
+                &app,
+                "POST",
+                "/v1/auth/login",
+                json!({"username": "audited", "password": CREATE_PASSWORD}),
+            )
+            .await;
+        assert_eq!(login.status, StatusCode::OK, "{login:?}");
+        let target_session = target.session().unwrap();
+        let reply = target
+            .call(
+                &app,
+                "PUT",
+                &format!("/v1/operators/{audited_id}/password"),
+                json!({"current_password": CREATE_PASSWORD, "new_password": NEW_PASSWORD}),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{reply:?}");
+        let changed_hash = w
+            .ctx
+            .repo
+            .get_operator_by_id(uuid::Uuid::parse_str(&audited_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose_secret()
+            .to_owned();
+
+        let reply = root
+            .call(
+                &app,
+                "POST",
+                "/v1/operators",
+                json!({"username": "resetme", "password": RESET_OLD, "role": "viewer"}),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{reply:?}");
+        let reset_id = reply.json()["operator_id"].as_str().unwrap().to_owned();
+        let reset_old_hash = w
+            .ctx
+            .repo
+            .get_operator_by_id(uuid::Uuid::parse_str(&reset_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose_secret()
+            .to_owned();
+        let reply = root
+            .call(
+                &app,
+                "PUT",
+                &format!("/v1/operators/{reset_id}/password"),
+                json!({"new_password": RESET_NEW}),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{reply:?}");
+        let reset_hash = w
+            .ctx
+            .repo
+            .get_operator_by_id(uuid::Uuid::parse_str(&reset_id).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .password_hash
+            .expose_secret()
+            .to_owned();
+        let reply = root
+            .call(
+                &app,
+                "DELETE",
+                &format!("/v1/operators/{reset_id}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{reply:?}");
+
+        let entries = w
+            .ctx
+            .repo
+            .list_audit(&prefixd::db::ListParams {
+                limit: 100,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let find = |action: &str, target: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.action == action && entry.target_id.as_deref() == Some(target))
+                .unwrap_or_else(|| panic!("missing {action} {target}: {entries:?}"))
+        };
+
+        let created = find("operator.create", &audited_id);
+        assert_eq!(
+            created.actor_type,
+            prefixd::observability::ActorType::Operator
+        );
+        assert_eq!(created.actor_id.as_deref(), Some("root"));
+        assert_eq!(created.target_type.as_deref(), Some("operator"));
+        assert_eq!(created.details["username"], "audited");
+        assert_eq!(created.details["role"], "operator");
+
+        let self_change = find("operator.password_change", &audited_id);
+        assert_eq!(self_change.actor_id.as_deref(), Some("audited"));
+        assert_eq!(self_change.target_type.as_deref(), Some("operator"));
+        assert_eq!(self_change.details["username"], "audited");
+        assert_eq!(self_change.details["self"], true);
+
+        let reset_change = find("operator.password_change", &reset_id);
+        assert_eq!(reset_change.actor_id.as_deref(), Some("root"));
+        assert_eq!(reset_change.target_type.as_deref(), Some("operator"));
+        assert_eq!(reset_change.details["username"], "resetme");
+        assert_eq!(reset_change.details["self"], false);
+
+        let deleted = find("operator.delete", &reset_id);
+        assert_eq!(deleted.actor_id.as_deref(), Some("root"));
+        assert_eq!(deleted.target_type.as_deref(), Some("operator"));
+        assert_eq!(deleted.details["username"], "resetme");
+        assert_eq!(deleted.details["role"], "viewer");
+
+        let serialized = serde_json::to_string(&entries).unwrap();
+        let api_audit = root.get(&app, "/v1/audit").await.body;
+        for secret in [
+            CREATE_PASSWORD,
+            NEW_PASSWORD,
+            RESET_OLD,
+            RESET_NEW,
+            created_hash.as_str(),
+            changed_hash.as_str(),
+            reset_old_hash.as_str(),
+            reset_hash.as_str(),
+            root_session.as_str(),
+            target_session.as_str(),
+            "$argon2",
+        ] {
+            assert!(!serialized.contains(secret), "audit leaked {secret}");
+            assert!(!api_audit.contains(secret), "audit API leaked {secret}");
+        }
+    }
+);
+
+issuer_test!(rejected_account_audit_rolls_back_every_change, |env| {
+    const TARGET_PASSWORD: &str = "rollback-target-password";
+
+    let w = World::new(&env).await;
+    let app = w.app().await;
+    w.local("root", OperatorRole::Admin).await;
+    let mut root = Browser::default();
+    assert_eq!(root.password(&app, "root").await.status, StatusCode::OK);
+    let reply = root
+        .call(
+            &app,
+            "POST",
+            "/v1/operators",
+            json!({"username": "rollback-target", "password": TARGET_PASSWORD, "role": "viewer"}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{reply:?}");
+    let target_id = reply.json()["operator_id"].as_str().unwrap().to_owned();
+    let target_hash = w
+        .ctx
+        .repo
+        .get_operator_by_id(uuid::Uuid::parse_str(&target_id).unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .password_hash
+        .expose_secret()
+        .to_owned();
+    w.user("rollback-sso", &["viewers"]);
+    let mut sso = Browser::default();
+    let sso_me = sso.sign_in(&app, &w.issuer).await;
+    let sso_id = sso_me["operator_id"].as_str().unwrap().to_owned();
+    let before: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action IN \
+         ('operator.create', 'operator.delete', 'operator.password_change', 'sso_account.delete')",
+    )
+    .fetch_one(&w.ctx.pool)
+    .await
+    .unwrap();
+
+    w.execute(
+        "CREATE FUNCTION reject_account_audit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.action IN ('operator.create', 'operator.delete', \
+           'operator.password_change', 'sso_account.delete') THEN \
+           RAISE EXCEPTION 'injected account audit failure'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER reject_account_audit BEFORE INSERT ON audit_log \
+           FOR EACH ROW EXECUTE FUNCTION reject_account_audit();",
+    )
+    .await;
+
+    let reply = root
+        .call(
+            &app,
+            "POST",
+            "/v1/operators",
+            json!({"username": "rollback-created", "password": "rollback-password", "role": "viewer"}),
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{reply:?}");
+    assert!(
+        w.ctx
+            .repo
+            .get_operator_by_username("rollback-created")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let error = w
+        .ctx
+        .repo
+        .create_operator(
+            "rollback-cli",
+            "hash",
+            OperatorRole::Viewer,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
+        .await;
+    assert!(error.is_err(), "local CLI create succeeded without audit");
+    assert!(
+        w.ctx
+            .repo
+            .get_operator_by_username("rollback-cli")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let mut target = Browser::default();
+    let login = target
+        .call(
+            &app,
+            "POST",
+            "/v1/auth/login",
+            json!({"username": "rollback-target", "password": TARGET_PASSWORD}),
+        )
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{login:?}");
+    for (path, body) in [
+        (
+            format!("/v1/operators/{target_id}/password"),
+            json!({"current_password": TARGET_PASSWORD, "new_password": "rollback-new-password"}),
+        ),
+        (
+            format!("/v1/operators/{target_id}/password"),
+            json!({"new_password": "rollback-reset-password"}),
+        ),
+    ] {
+        let reply = if body.get("current_password").is_some() {
+            target.call(&app, "PUT", &path, body).await
+        } else {
+            root.call(&app, "PUT", &path, body).await
+        };
+        assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{reply:?}");
+        assert_eq!(
+            w.ctx
+                .repo
+                .get_operator_by_id(uuid::Uuid::parse_str(&target_id).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .password_hash
+                .expose_secret(),
+            target_hash
+        );
+    }
+
+    let reply = root
+        .call(
+            &app,
+            "DELETE",
+            &format!("/v1/operators/{target_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{reply:?}");
+    assert!(
+        w.ctx
+            .repo
+            .get_operator_by_id(uuid::Uuid::parse_str(&target_id).unwrap())
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let reply = root
+        .call(
+            &app,
+            "DELETE",
+            &format!("/v1/sso-accounts/{sso_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(reply.status, StatusCode::INTERNAL_SERVER_ERROR, "{reply:?}");
+    assert!(sso.me(&app).await.is_some());
+    assert_eq!(w.count("oidc_grants").await, 1);
+
+    let after: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action IN \
+         ('operator.create', 'operator.delete', 'operator.password_change', 'sso_account.delete')",
+    )
+    .fetch_one(&w.ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
 });

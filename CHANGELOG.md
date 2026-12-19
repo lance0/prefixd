@@ -43,6 +43,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Account security actions are audited.** Creating or deleting a local
+  operator, changing or resetting a local password, and deleting a directory
+  account now write an audit row in the same database transaction. The actions
+  are `operator.create`, `operator.delete`, `operator.password_change` and
+  `sso_account.delete`; each records the actor, target and timestamp, and none
+  records a password, hash or session ID. See
+  [account actions](docs/reference/api.md#account-actions).
 - **Check for a stable release** from Administration → Status or with
   `prefixdctl update check`. Both compare the running controller with the
   latest stable GitHub release and link to its notes and the

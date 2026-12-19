@@ -9035,6 +9035,43 @@ mod api_tokens {
                 assert!(stderr.contains("username must be"), "{stderr}");
             }
         }
+        let operator = ctx
+            .repo
+            .get_operator_by_username("ops_admin-1")
+            .await
+            .unwrap()
+            .unwrap();
+        let operator_id = operator.operator_id.to_string();
+        let row: (
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT actor_type, actor_id, action, target_type, target_id, details_json \
+                 FROM audit_log WHERE action = 'operator.create' AND target_id = $1",
+        )
+        .bind(&operator_id)
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "operator");
+        assert_eq!(row.1.as_deref(), Some("prefixdctl"));
+        assert_eq!(row.2, "operator.create");
+        assert_eq!(row.3.as_deref(), Some("operator"));
+        assert_eq!(row.4.as_deref(), Some(operator_id.as_str()));
+        let details: serde_json::Value = serde_json::from_str(&row.5).unwrap();
+        assert_eq!(details["username"], "ops_admin-1");
+        assert_eq!(details["role"], "admin");
+        for secret in [
+            "pw-123456",
+            "$argon2",
+            operator.password_hash.expose_secret(),
+        ] {
+            assert!(!row.5.contains(secret), "audit leaked {secret}");
+        }
     }
 }
 

@@ -433,6 +433,11 @@ Usernames must match `^[A-Za-z0-9_-]{1,64}$` and must not be `prefixdctl`,
 table enforce, so a username cannot look like a `token:` actor or the actor
 prefixd records for the CLI, `none` mode or an mTLS client.
 
+Creating an operator writes an `operator.create` audit row in the same
+transaction, with actor `prefixdctl`, target type `operator`, the new operator's
+ID, and its username and role in details. The row never records the password or
+hash.
+
 ### List Operators
 
 ```bash

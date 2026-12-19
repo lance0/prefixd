@@ -193,6 +193,78 @@ impl AuditEntry {
         )
     }
 
+    /// Entry for a local operator created by an Admin session or `prefixdctl`.
+    pub fn operator_created(actor: &str, operator_id: Uuid, username: &str, role: &str) -> Self {
+        Self::new(
+            ActorType::Operator,
+            Some(actor.to_string()),
+            "operator.create",
+            Some("operator"),
+            Some(operator_id.to_string()),
+            serde_json::json!({
+                "username": username,
+                "role": role
+            }),
+        )
+    }
+
+    /// Entry for a local operator deleted by an Admin session.
+    pub fn operator_deleted(actor: &str, operator_id: Uuid, username: &str, role: &str) -> Self {
+        Self::new(
+            ActorType::Operator,
+            Some(actor.to_string()),
+            "operator.delete",
+            Some("operator"),
+            Some(operator_id.to_string()),
+            serde_json::json!({
+                "username": username,
+                "role": role
+            }),
+        )
+    }
+
+    /// Entry for a local password changed by its account or reset by an Admin.
+    /// `own` is true for a self-change. Neither password nor hash is recorded.
+    pub fn operator_password_changed(
+        actor: &str,
+        operator_id: Uuid,
+        username: &str,
+        own: bool,
+    ) -> Self {
+        Self::new(
+            ActorType::Operator,
+            Some(actor.to_string()),
+            "operator.password_change",
+            Some("operator"),
+            Some(operator_id.to_string()),
+            serde_json::json!({
+                "username": username,
+                "self": own
+            }),
+        )
+    }
+
+    /// Entry for a directory account deleted by an Admin session. The target
+    /// is the account's permanent audit ID, `oidc:<account_id>`.
+    pub fn sso_account_deleted(
+        actor: &str,
+        identity_id: Uuid,
+        issuer: &str,
+        subject: &str,
+    ) -> Self {
+        Self::new(
+            ActorType::Operator,
+            Some(actor.to_string()),
+            "sso_account.delete",
+            Some("sso_account"),
+            Some(crate::domain::directory_actor(identity_id)),
+            serde_json::json!({
+                "issuer": issuer,
+                "subject": subject
+            }),
+        )
+    }
+
     /// Entry for a refused detector event. `stored` is false when the refusal
     /// came before the event was stored: `target_id` then names no event row.
     pub fn guardrail_rejected(

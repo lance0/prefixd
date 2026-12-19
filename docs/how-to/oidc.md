@@ -277,6 +277,10 @@ The display name is `preferred_username`, or `name` if that is empty. It is neve
 used for authorization. Some issuers let users choose it, so identify people by
 the audit ID, issuer and subject.
 
+Deleting a directory account writes an `sso_account.delete` audit entry with the
+Admin's actor, the account's `oidc:<account_id>` target, and its issuer and
+subject. See [account actions](../reference/api.md#account-actions).
+
 **Personal data.** prefixd keeps each account's issuer, subject and display name
 after deletion, so old audit entries can still be matched to a person. There is
 no setting that removes them. Cover this in your retention policy and database
