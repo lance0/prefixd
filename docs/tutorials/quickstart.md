@@ -2,9 +2,11 @@
 
 This walkthrough starts a local controller and dashboard with rustbgpd as the
 speaker. Docker Engine and Docker Compose with profiles are required. The default
-uses prebuilt controller/dashboard images from the published `main` build, for
-linux/amd64 and linux/arm64; no Rust or JavaScript toolchain is needed. Run
-commands from the repository root.
+uses the controller and dashboard release pinned in `docker-compose.yml`; no Rust
+or JavaScript toolchain is needed. See
+[image publication](../how-to/deployment.md#image-publication-and-selection)
+for the architectures each release publishes. Run commands from the repository
+root.
 
 ## Start and log in
 
@@ -16,6 +18,25 @@ If either port is in use on this host, change it before the `up` command; see
 git clone https://github.com/lance0/prefixd.git
 cd prefixd
 scripts/compose-bootstrap.sh env rustbgpd
+```
+
+**Native arm64 only, with a checkout pinned to 0.29.1:** that release has
+no arm64 images. For a fresh lab, you can use the following matched
+development builds from `8c703d1` instead. They are not a stable release.
+Append these lines once, before first start. Skip this step on amd64 or
+when the pinned release includes arm64. Remove both overrides when switching
+to a compatible stable release using the [upgrade guide](../how-to/upgrading.md).
+
+```bash
+cat >> .env <<'EOF'
+PREFIXD_IMAGE=ghcr.io/lance0/prefixd:8c703d1
+PREFIXD_DASHBOARD_IMAGE=ghcr.io/lance0/prefixd-dashboard:8c703d1
+EOF
+```
+
+Start the stack:
+
+```bash
 docker compose --profile rustbgpd up -d --pull always --no-build
 docker compose --profile rustbgpd ps
 curl http://localhost/v1/health
@@ -192,10 +213,13 @@ The image overrides apply equally to the initializer and either controller
 profile. Use the same values for later Compose commands. To return to published
 images, unset both variables and repeat the prebuilt startup command.
 
-Compose defaults to `ghcr.io/lance0/prefixd:main` and
-`ghcr.io/lance0/prefixd-dashboard:main`, published by CI after successful main
-builds. These tags move. For a controlled deployment, override both with the
-specific published commit tags or release references you have qualified; see
+Compose defaults both application images to the release tag in
+`docker-compose.yml`, which `scripts/release-prepare.sh` bumps with the version.
+`PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` override them; use matching
+references. The `main` and `latest` tags follow the main development branch and
+move; they are development channels, not stable aliases. For a controlled
+deployment, override both with the published commit tags or release references
+you have qualified; see
 [image publication](../how-to/deployment.md#image-publication-and-selection).
 
 ## Configure the edge
