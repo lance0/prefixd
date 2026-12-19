@@ -658,7 +658,7 @@ prefixdctl -f json mitigations list
 | 0 | Success |
 | 1 | Any other failure, including a response this table does not name, a local validation or safety refusal, a parse error, a database error, or any `update check` failure; stderr carries the error |
 | 2 | Invalid command-line usage, such as an unknown command, a missing argument, or a token and a session cookie together |
-| 3 | Could not connect to the controller or timed out, including a TLS certificate failure |
+| 3 | Could not connect to the controller or read its response, including a timeout or TLS certificate failure |
 | 4 | The controller answered `401 Unauthorized` or `403 Forbidden` |
 | 5 | The controller answered `404 Not Found` |
 | 6 | The controller answered `400 Bad Request` or `422 Unprocessable Entity` |
