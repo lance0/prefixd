@@ -494,6 +494,18 @@ fn default_opsgenie_region() -> String {
     "us".into()
 }
 
+/// Every configured destination type tag, in the same order as
+/// `destination_type`.
+pub const DESTINATION_TYPES: &[&str] = &[
+    "slack",
+    "discord",
+    "teams",
+    "telegram",
+    "pagerduty",
+    "opsgenie",
+    "generic",
+];
+
 impl DestinationConfig {
     pub fn destination_type(&self) -> &'static str {
         match self {
@@ -1765,8 +1777,11 @@ mod tests {
         sampled.sort_unstable();
         let mut tabled: Vec<&str> = DESTINATION_KEYS.iter().map(|(name, _)| *name).collect();
         tabled.sort_unstable();
+        let mut types: Vec<&str> = DESTINATION_TYPES.to_vec();
+        types.sort_unstable();
         assert_eq!(sampled, variants);
         assert_eq!(tabled, variants);
+        assert_eq!(types, variants);
         for destination in destinations {
             assert_eq!(tag(&destination), destination.destination_type());
             let value = serde_json::to_value(&destination).unwrap();
@@ -1901,15 +1916,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_missing_http_client_fails_only_the_delivery() {
         let url = "https://alerts.example.org/seed-alert-secret";
-        let kinds = [
-            "slack",
-            "discord",
-            "teams",
-            "telegram",
-            "pagerduty",
-            "opsgenie",
-            "generic",
-        ];
+        let kinds = DESTINATION_TYPES;
         let destinations: Vec<DestinationConfig> = serde_json::from_value(serde_json::json!([
             {"type": "slack", "webhook_url": url},
             {"type": "discord", "webhook_url": url},
@@ -1930,7 +1937,12 @@ mod tests {
             http_client: None,
             destination_in_flight: destination_limits(destination_count),
         });
-        let failed = || kinds.map(|kind| ALERTS_SENT.with_label_values(&[kind, "error"]).get());
+        let failed = || {
+            kinds
+                .iter()
+                .map(|kind| ALERTS_SENT.with_label_values(&[*kind, "error"]).get())
+                .collect::<Vec<_>>()
+        };
         let before = failed();
         let start = tokio::time::Instant::now();
         let results = svc.dispatch(&Alert::test_alert()).await;
