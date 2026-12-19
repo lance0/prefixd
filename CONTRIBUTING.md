@@ -385,9 +385,9 @@ We document significant design decisions in [docs/adr/](docs/adr/). When making 
 
 Follow the [release checklist](docs/project/release-checklist.md). In short:
 
-1. Run `just release-prepare X.Y.Z` on a branch. It bumps the version,
-   refreshes Cargo.lock and rolls the CHANGELOG; finish the manual items it
-   prints.
+1. Run `just release-prepare X.Y.Z` on a branch. It bumps the version, points
+   the Compose image defaults at the release, refreshes Cargo.lock and rolls
+   the CHANGELOG; finish the manual items it prints.
 2. Open `chore(release): prepare vX.Y.Z`. It must pass `just gate`, every
    rustbgpd fixture pin in CI and the upgrade proof, as recorded in its body.
 3. Merge it. `ci.yml` starts the release workflow, which requires the latest CI

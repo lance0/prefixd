@@ -94,11 +94,23 @@ Both architectures are built natively. CI runs the all-features Rust tests and
 one Compose quickstart on the rustbgpd profile on arm64; the speaker, browser
 and router interop suites run on amd64 only.
 
-Compose uses the prebuilt `main` tags by default. `PREFIXD_IMAGE` overrides both
-the controller and its initializer; `PREFIXD_DASHBOARD_IMAGE` overrides the
-frontend. `PREFIXD_RUSTBGPD_IMAGE` overrides the pinned speaker image; leave it
-unset to use the tested rustbgpd 0.83.0 digest. Supply already-published matching
-references when pinning a deployment.
+Compose defaults both application images to the release tag in
+`docker-compose.yml`; `scripts/release-prepare.sh` moves that default with the
+version, so a fresh install runs the release rather than a main build.
+`PREFIXD_IMAGE` overrides both the controller and its initializer;
+`PREFIXD_DASHBOARD_IMAGE` overrides the frontend. `PREFIXD_RUSTBGPD_IMAGE`
+overrides the pinned speaker image; leave it unset to use the tested rustbgpd
+0.83.0 digest. Supply already-published matching references when pinning a
+deployment.
+
+`main` and `latest` are the development channel: CI publishes them from main
+pushes and they move. They are not stable aliases; the release workflow keeps
+`latest` with the main images, and the GitHub Releases `latest` marker is
+separate from the container tag. Use a version tag or digest for a deployment.
+The nginx, PostgreSQL, Prometheus and Grafana services are pinned by version and
+digest in `docker-compose.yml`; override them in a Compose override file when a
+deployment needs another build.
+
 No new release tag or immutable controller digest is implied by this guide.
 The quickstart uses `--pull always --no-build`; the explicit
 [local build option](../tutorials/quickstart.md#build-from-source) uses local tags
@@ -633,7 +645,9 @@ or while draining after a shutdown signal. Set the readiness check interval
 shorter than `shutdown.drain_timeout_seconds` so traffic moves off a draining
 controller before it exits. `GET /v1/health` is liveness and stays `200` on a
 standby or draining controller, so routing by it can deliver detector events to
-a controller that refuses them with `503`.
+a controller that refuses them with `503`. Both Compose controller services
+probe `/v1/ready`, so `docker compose ps` reports a standby or draining
+controller as unhealthy; Docker does not restart it from that check.
 
 ---
 

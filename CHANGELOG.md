@@ -9,11 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Compose installs a release, not moving main builds.** The controller,
+  initializer and dashboard defaults in `docker-compose.yml` now name the
+  release tag, and `scripts/release-prepare.sh` moves them with each version.
+  A deployment that intentionally follows main must set `PREFIXD_IMAGE` and
+  `PREFIXD_DASHBOARD_IMAGE` to the `main` tags before pulling; otherwise it
+  moves to the release pinned in this checkout. See
+  [Compose release pins and healthchecks](docs/how-to/upgrading.md#compose-release-pins-and-healthchecks).
+  The nginx, PostgreSQL, Prometheus and Grafana services are now versioned
+  digest pins; use a Compose override file for another build. Both controller
+  profiles add a `/v1/ready` healthcheck; override it if you enable `http.tls`
+  or change `http.listen`.
 - **Unknown configuration keys.** Startup and reload now log `unknown
   configuration key ignored`. The warning and `prefixd --check` no longer
   promise rejection in the next release. [Validation rules](docs/reference/configuration.md#unknown-keys)
   are unchanged.
-
 - **Check sign-in log alerts.** Repeated directory sign-in failures before
   token validation now share a warning per reason each minute. Use
   [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
@@ -50,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
+  the release and auxiliary images, `scripts/release-prepare.sh` moves the
+  release pins, and both controller profiles check `/v1/ready`.
 - **Dependency updates.** Dashboard: @radix-ui/react-dialog 1.3.1 → 1.3.4,
   @radix-ui/react-select 2.4.1 → 2.4.4, @radix-ui/react-alert-dialog 1.2.1 →
   1.2.4, @radix-ui/react-dropdown-menu 2.2.1 → 2.2.4 and
