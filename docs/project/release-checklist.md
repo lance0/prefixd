@@ -231,7 +231,9 @@ because a pushed tag can't be taken back. The pushed tag then follows
 
 This covers a failure in `verify`, `binaries`, `images`, `index` or `manifest`,
 including signing, on a run that CI started. There is no Git tag, no version
-image tag and no GitHub Release, so the version is not spent.
+image tag and no GitHub Release, so the version is not spent. Resolve it
+promptly: `docker-compose.yml` on `main` already defaults to the `X.Y.Z` images,
+which don't exist until the release publishes them.
 
 - **Transient** (registry, runner, Sigstore, network): rerun the failed jobs
   with `gh run rerun <run-id> --failed`. A failed `images` leg rebuilds only its
