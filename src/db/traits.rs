@@ -471,9 +471,10 @@ pub trait RepositoryTrait: Send + Sync {
     async fn list_sso_accounts(&self) -> Result<Vec<SsoAccount>>;
     /// Mark the account deleted and remove all its grants, under any
     /// configuration, and its notification preferences, writing
-    /// `sso_account.delete` with `actor`, issuer and subject in the same
-    /// transaction. No sign-in that has already started can use the account
-    /// again. `false` when it is unknown or already deleted.
+    /// `sso_account.delete` with `actor` in the same transaction. The row
+    /// targets `oidc:<account_id>` and carries no issuer or subject. No sign-in
+    /// that has already started can use the account again. `false` when it is
+    /// unknown or already deleted.
     async fn delete_sso_account(&self, identity_id: Uuid, actor: &str) -> Result<bool>;
     /// Remove expired pending sign-ins and grants. Expiry never depends on it.
     async fn delete_expired_oidc(&self) -> Result<()>;

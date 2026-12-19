@@ -2235,16 +2235,15 @@ impl RepositoryTrait for Repository {
         let mut tx = self.pool.begin().await?;
         // Lock the account before deleting grants: a sign-in that holds the
         // lock commits first, and a later statement then sees its grant.
-        let locked: Option<(String, String)> = sqlx::query_as(
-            "SELECT issuer, subject FROM oidc_identities \
-             WHERE identity_id = $1 AND deleted_at IS NULL FOR UPDATE",
+        let locked = sqlx::query(
+            "SELECT 1 FROM oidc_identities WHERE identity_id = $1 AND deleted_at IS NULL FOR UPDATE",
         )
         .bind(identity_id)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((issuer, subject)) = locked else {
+        if locked.is_none() {
             return Ok(false);
-        };
+        }
         // Its own statement, after the lock. An UPDATE can call nextval before
         // it waits for the row, and a sign-in that started during the wait
         // would then be above the cutoff.
@@ -2267,7 +2266,7 @@ impl RepositoryTrait for Repository {
             .bind(identity_id)
             .execute(&mut *tx)
             .await?;
-        let audit = AuditEntry::sso_account_deleted(actor, identity_id, &issuer, &subject);
+        let audit = AuditEntry::sso_account_deleted(actor, identity_id);
         Self::insert_audit_on(&mut tx, &audit).await?;
         tx.commit().await?;
         Ok(true)

@@ -640,6 +640,7 @@ mod tests {
         speaker: Arc<NoRpcSpeaker>,
         seeded_safelist: AtomicUsize,
         seeded_operators: AtomicUsize,
+        audit_baseline: std::sync::Mutex<Vec<uuid::Uuid>>,
     }
 
     impl Fixture {
@@ -686,6 +687,7 @@ mod tests {
                 speaker,
                 seeded_safelist: AtomicUsize::new(0),
                 seeded_operators: AtomicUsize::new(0),
+                audit_baseline: std::sync::Mutex::new(Vec::new()),
             }
         }
         async fn post(&self, path: &str, body: &Value) -> (StatusCode, Value) {
@@ -722,6 +724,17 @@ mod tests {
                 .unwrap();
             self.seeded_safelist.fetch_add(1, SeqCst);
         }
+        async fn record_audit_baseline(&self) {
+            let audit: Vec<uuid::Uuid> = self
+                .repo
+                .list_audit(&all())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.audit_id)
+                .collect();
+            *self.audit_baseline.lock().unwrap() = audit;
+        }
         async fn assert_no_mutations(&self) {
             let mitigations = self
                 .repo
@@ -738,7 +751,19 @@ mod tests {
                 .await
                 .unwrap();
             assert!(mitigations.is_empty(), "mitigations: {}", mitigations.len());
-            assert!(self.repo.list_audit(&all()).await.unwrap().is_empty());
+            let audit: Vec<uuid::Uuid> = self
+                .repo
+                .list_audit(&all())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.audit_id)
+                .collect();
+            assert_eq!(
+                audit,
+                *self.audit_baseline.lock().unwrap(),
+                "audit log changed"
+            );
             assert!(self.repo.list_events(&all()).await.unwrap().is_empty());
             assert!(
                 self.repo
@@ -1284,6 +1309,7 @@ mod tests {
             .await
             .unwrap();
         fixture.seeded_operators.fetch_add(1, SeqCst);
+        fixture.record_audit_baseline().await;
         let app = crate::api::create_test_router(fixture.state.clone());
         let login = app
             .clone()

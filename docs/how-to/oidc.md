@@ -278,8 +278,9 @@ used for authorization. Some issuers let users choose it, so identify people by
 the audit ID, issuer and subject.
 
 Deleting a directory account writes an `sso_account.delete` audit entry with the
-Admin's actor, the account's `oidc:<account_id>` target, and its issuer and
-subject. See [account actions](../reference/api.md#account-actions).
+Admin's actor, the account's `oidc:<account_id>` target, and empty details. The
+issuer and subject stay in the Admin-only directory account list. See
+[account actions](../reference/api.md#account-actions).
 
 **Personal data.** prefixd keeps each account's issuer, subject and display name
 after deletion, so old audit entries can still be matched to a person. There is

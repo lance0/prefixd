@@ -2888,8 +2888,8 @@ first](../how-to/oidc.md#remove-access).
 
 Deleting a directory account writes an `sso_account.delete` audit row in the
 same transaction, targeting type `sso_account` and the account's permanent audit
-ID `oidc:<account_id>`, with `issuer` and `subject` in details and the signed-in
-Admin's username as actor.
+ID `oidc:<account_id>`, with empty details and the signed-in Admin's username as
+actor. The issuer and subject stay in the Admin-only directory account list.
 
 ---
 
@@ -3915,6 +3915,11 @@ by an active quota write `reject_rule` entries targeting their event, with
 `reason`. These also cover refusals within a partially admitted event.
 Audit write failures are logged; admitted rules remain visible in the response.
 
+`prefixd_event_rule_quota_rejections_total{quota_type,rule_kind,action_type}`
+counts each event rule refused by an active quota. `rule_kind` is
+`source_ports`, `fragment` or `other`; exact scopes are in responses and audit
+entries, avoiding per-victim metric labels.
+
 #### Event refusal audit
 
 A detector event refused by a guardrail or a conflict writes a `reject` entry
@@ -3946,18 +3951,14 @@ Identity management writes these rows in the same transaction as the change:
 | `operator.create` | `operator` | new operator ID | `username`, `role` | signed-in Admin username, or `prefixdctl` |
 | `operator.delete` | `operator` | deleted operator ID | `username`, `role` | signed-in Admin username |
 | `operator.password_change` | `operator` | operator ID | `username`, `self` | account username for a self-change, Admin username for a reset |
-| `sso_account.delete` | `sso_account` | `oidc:<account_id>` | `issuer`, `subject` | signed-in Admin username |
+| `sso_account.delete` | `sso_account` | `oidc:<account_id>` | empty (`{}`) | signed-in Admin username |
 
-Creating and revoking API tokens write `api_token.create` and
-`api_token.revoke` as described under
+A directory Admin's username in the Actor column is its permanent
+`oidc:<account_id>` identity, not an IdP login name. Creating and revoking API
+tokens write `api_token.create` and `api_token.revoke` as described under
 [API token management](#api-token-management). No account audit row records a
-password, password hash, token secret or session ID. A failed audit write rolls
-back the account change.
-
-`prefixd_event_rule_quota_rejections_total{quota_type,rule_kind,action_type}`
-counts each event rule refused by an active quota. `rule_kind` is
-`source_ports`, `fragment` or `other`; exact scopes are in responses and audit
-entries, avoiding per-victim metric labels.
+password, password hash, token secret, session ID or directory issuer or
+subject. A failed audit write rolls back the account change.
 
 ---
 

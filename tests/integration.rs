@@ -13496,10 +13496,12 @@ mod anonymous_auth {
         let json: serde_json::Value = serde_json::from_str(&text).unwrap();
         let entries = json["entries"].as_array().unwrap();
         let find = |action: &str, target: &str| {
-            entries
+            let matches: Vec<_> = entries
                 .iter()
-                .find(|entry| entry["action"] == action && entry["target_id"] == target)
-                .unwrap_or_else(|| panic!("missing {action} {target}: {entries:?}"))
+                .filter(|entry| entry["action"] == action && entry["target_id"] == target)
+                .collect();
+            assert_eq!(matches.len(), 1, "{action} {target}: {entries:?}");
+            matches[0]
         };
         let create = find("operator.create", &target_id);
         assert_eq!(create["actor_type"], "operator");

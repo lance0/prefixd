@@ -9042,21 +9042,24 @@ mod api_tokens {
             .unwrap()
             .unwrap();
         let operator_id = operator.operator_id.to_string();
-        let row: (
+        type AuditRow = (
             String,
             Option<String>,
             String,
             Option<String>,
             Option<String>,
             String,
-        ) = sqlx::query_as(
+        );
+        let rows: Vec<AuditRow> = sqlx::query_as(
             "SELECT actor_type, actor_id, action, target_type, target_id, details_json \
-                 FROM audit_log WHERE action = 'operator.create' AND target_id = $1",
+             FROM audit_log WHERE action = 'operator.create' AND target_id = $1",
         )
         .bind(&operator_id)
-        .fetch_one(&ctx.pool)
+        .fetch_all(&ctx.pool)
         .await
         .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let row = rows.into_iter().next().unwrap();
         assert_eq!(row.0, "operator");
         assert_eq!(row.1.as_deref(), Some("prefixdctl"));
         assert_eq!(row.2, "operator.create");

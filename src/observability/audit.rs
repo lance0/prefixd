@@ -245,23 +245,16 @@ impl AuditEntry {
     }
 
     /// Entry for a directory account deleted by an Admin session. The target
-    /// is the account's permanent audit ID, `oidc:<account_id>`.
-    pub fn sso_account_deleted(
-        actor: &str,
-        identity_id: Uuid,
-        issuer: &str,
-        subject: &str,
-    ) -> Self {
+    /// is the account's permanent audit ID, `oidc:<account_id>`. Details are
+    /// empty: issuer and subject stay in the Admin-only directory account list.
+    pub fn sso_account_deleted(actor: &str, identity_id: Uuid) -> Self {
         Self::new(
             ActorType::Operator,
             Some(actor.to_string()),
             "sso_account.delete",
             Some("sso_account"),
             Some(crate::domain::directory_actor(identity_id)),
-            serde_json::json!({
-                "issuer": issuer,
-                "subject": subject
-            }),
+            serde_json::json!({}),
         )
     }
 

@@ -193,26 +193,57 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     let audit = root.get(&app, "/v1/audit").await.json();
     let entries = audit["entries"].as_array().or(audit.as_array()).unwrap();
     assert!(entries.iter().any(|entry| entry["actor_id"] == actor));
-    let created = entries
-        .iter()
-        .find(|entry| entry["action"] == "operator.create" && entry["target_id"] == made_id)
-        .expect("operator creation audit");
+    let exactly = |action: &str, target: &str| {
+        let matches: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry["action"] == action && entry["target_id"] == target)
+            .collect();
+        assert_eq!(matches.len(), 1, "{action} {target}: {entries:?}");
+        matches[0]
+    };
+    let created = exactly("operator.create", &made_id);
     assert_eq!(created["actor_type"], "operator");
     assert_eq!(created["actor_id"], actor);
     assert_eq!(created["target_type"], "operator");
     assert_eq!(created["details"]["username"], "made");
     assert_eq!(created["details"]["role"], "viewer");
-    let deleted = entries
-        .iter()
-        .find(|entry| {
-            entry["action"] == "sso_account.delete" && entry["target_id"] == format!("oidc:{id}")
-        })
-        .expect("directory deletion audit");
+    let deleted_target = format!("oidc:{id}");
+    let deleted = exactly("sso_account.delete", &deleted_target);
     assert_eq!(deleted["actor_type"], "operator");
     assert_eq!(deleted["actor_id"], "root");
     assert_eq!(deleted["target_type"], "sso_account");
-    assert_eq!(deleted["details"]["issuer"], w.issuer.url);
-    assert_eq!(deleted["details"]["subject"], "ann-subject");
+    assert_eq!(deleted["details"], json!({}));
+
+    // An Operator can read the deletion and its opaque target, but neither the
+    // issuer nor the subject; both stay in the Admin-only account list.
+    w.local("audit-reader", OperatorRole::Operator).await;
+    let mut reader = Browser::default();
+    assert_eq!(
+        reader.password(&app, "audit-reader").await.status,
+        StatusCode::OK
+    );
+    let operator_audit = reader.get(&app, "/v1/audit").await;
+    assert_eq!(operator_audit.status, StatusCode::OK, "{operator_audit:?}");
+    let operator_entries = operator_audit.json()["entries"].as_array().unwrap().clone();
+    let operator_deleted: Vec<_> = operator_entries
+        .iter()
+        .filter(|entry| {
+            entry["action"] == "sso_account.delete" && entry["target_id"] == deleted_target.as_str()
+        })
+        .collect();
+    assert_eq!(operator_deleted.len(), 1, "{operator_entries:?}");
+    assert_eq!(operator_deleted[0]["details"], json!({}));
+    assert_eq!(operator_deleted[0]["actor_id"], "root");
+    assert!(
+        !operator_audit.body.contains(&w.issuer.url),
+        "issuer leaked to Operator: {}",
+        operator_audit.body
+    );
+    assert!(
+        !operator_audit.body.contains("ann-subject"),
+        "subject leaked to Operator: {}",
+        operator_audit.body
+    );
 
     // Deletion is not a ban. The same person gets the same actor back, with
     // the new name and none of the old preferences.
@@ -588,10 +619,14 @@ issuer_test!(
             .await
             .unwrap();
         let find = |action: &str, target: &str| {
-            entries
+            let matches: Vec<_> = entries
                 .iter()
-                .find(|entry| entry.action == action && entry.target_id.as_deref() == Some(target))
-                .unwrap_or_else(|| panic!("missing {action} {target}: {entries:?}"))
+                .filter(|entry| {
+                    entry.action == action && entry.target_id.as_deref() == Some(target)
+                })
+                .collect();
+            assert_eq!(matches.len(), 1, "{action} {target}: {entries:?}");
+            matches[0]
         };
 
         let created = find("operator.create", &audited_id);
@@ -623,7 +658,23 @@ issuer_test!(
         assert_eq!(deleted.details["role"], "viewer");
 
         let serialized = serde_json::to_string(&entries).unwrap();
-        let api_audit = root.get(&app, "/v1/audit").await.body;
+        let reply = root.get(&app, "/v1/audit").await;
+        assert_eq!(reply.status, StatusCode::OK, "{reply:?}");
+        let api: serde_json::Value = serde_json::from_str(&reply.body).unwrap();
+        let api_entries = api["entries"].as_array().unwrap();
+        for (action, target) in [
+            ("operator.create", audited_id.as_str()),
+            ("operator.password_change", audited_id.as_str()),
+            ("operator.password_change", reset_id.as_str()),
+            ("operator.delete", reset_id.as_str()),
+        ] {
+            let matches: Vec<_> = api_entries
+                .iter()
+                .filter(|entry| entry["action"] == action && entry["target_id"] == target)
+                .collect();
+            assert_eq!(matches.len(), 1, "{action} {target}: {api_entries:?}");
+        }
+        let api_audit = reply.body;
         for secret in [
             CREATE_PASSWORD,
             NEW_PASSWORD,
