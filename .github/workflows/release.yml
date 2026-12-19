@@ -9,22 +9,29 @@ name: Release
 #   A tag pushed with GITHUB_TOKEN starts no workflow, so this same run builds
 #   and publishes the release.
 # - push of a vX.Y.Z tag: a manually tagged commit publishes the same way.
-# - workflow_dispatch: a dry run at the chosen ref. The tag name comes from
+# - workflow_dispatch: a dry run on main. The tag name comes from
 #   Cargo.toml, images are built and smoke-tested but never pushed, and no tag
 #   or release is created.
 #
-# linux/amd64 and linux/arm64 each build on a native runner. Both
-# architectures' binaries and images must build and pass their smoke tests
-# before the Git tag is created. By then a real release has pushed each image by
-# digest, with no image tag; `index` joins those digests under the version tags
-# after the Git tag exists.
-#
-# Before anything is tagged or pushed, scripts/release-check.sh requires the
+# Before anything is pushed or tagged, scripts/release-check.sh requires the
 # tag to equal the Cargo.toml version, the commit to be on main, and the latest
 # ci.yml and interop.yml push runs to have passed on that exact commit.
-# github-actions[bot] publishes the GitHub Release with the CHANGELOG section
-# as its body; an existing release is never overwritten. See
-# docs/project/release-checklist.md.
+#
+# Signing comes before anything public names the version:
+#
+#   verify -> binaries, images -> index -> manifest -> tag -> image-tags ->
+#   release -> install-contract
+#
+# linux/amd64 and linux/arm64 each build on a native runner, and a real release
+# pushes each smoke-tested image by digest with no image tag. `index` joins the
+# digests under a staging-<commit> tag, because Buildx can't push an index
+# without one. `manifest` builds the release manifest from release/upgrades.json,
+# checks the staged image digests, platforms and labels, signs it with this
+# workflow's GitHub OIDC identity and verifies the signature. Only then does
+# `tag` create the Git tag, `image-tags` point X.Y.Z and X.Y at the signed
+# digests, and `release` publish the GitHub Release as github-actions[bot] with
+# the CHANGELOG section as its body and the manifest as an asset. An existing
+# release is never overwritten. See docs/project/release-checklist.md.
 on:
   workflow_run:
     workflows: [CI]
@@ -65,7 +72,6 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       sha: ${{ steps.check.outputs.sha }}
       previous: ${{ steps.info.outputs.previous }}
-      latest: ${{ steps.info.outputs.latest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -122,10 +128,22 @@ jobs:
             exit 1
             ;;
           esac
-          scripts/release-check.sh "$tag" "$sha"
-          if [ "$publish" = true ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::a GitHub Release for $tag already exists; fix forward with a new version"
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ] && [ "$GITHUB_SHA" != "$sha" ]; then
+            echo "::error::main advanced; cannot sign $sha with workflow revision $GITHUB_SHA"
             exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::dispatch the dry run from main"
+            exit 1
+          fi
+          scripts/release-check.sh "$tag" "$sha"
+          if [ "$publish" = true ]; then
+            # A failed listing stops here; it doesn't mean there is no release.
+            releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+            if grep -Fxq -- "$tag" <<<"$releases"; then
+              echo "::error::a GitHub Release for $tag already exists; fix forward with a new version"
+              exit 1
+            fi
           fi
           {
             echo "proceed=true"
@@ -137,7 +155,14 @@ jobs:
           } >>"$GITHUB_OUTPUT"
           echo "Release $tag at $sha (publish=$publish, create tag=$create)"
 
-      - name: Previous release and latest marker
+      - name: Check release policy before tagging
+        if: steps.check.outputs.proceed == 'true' && steps.check.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.check.outputs.version }}
+        run: scripts/release-manifest.py qualify --version "$VERSION"
+
+      - name: Previous release
         id: info
         if: steps.check.outputs.proceed == 'true'
         env:
@@ -162,6 +187,7 @@ jobs:
           name: release-notes
           path: release-notes.md
           if-no-files-found: error
+          overwrite: true # a rerun may repeat the upload
 
   binaries:
     name: Linux binaries (${{ matrix.arch }})
@@ -235,11 +261,11 @@ jobs:
           # directory in the artifact and break the asset upload.
           path: release-assets/
           if-no-files-found: error
+          overwrite: true # a rerun may repeat the upload
 
   images:
     name: Image (${{ matrix.image }}, ${{ matrix.arch }})
-    # A real release pushes by digest only, after the smoke test; `index` adds
-    # the version tags.
+    # A real release pushes by digest only, after the smoke test.
     needs: verify
     if: needs.verify.outputs.proceed == 'true'
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
@@ -329,65 +355,13 @@ jobs:
           name: arch-digest-${{ matrix.image }}-${{ matrix.arch }}
           path: arch-digests/
           if-no-files-found: error
-
-  tag:
-    name: Tag release commit
-    # Runs after the checks pass and every binary and image is built and
-    # smoke-tested on both architectures, and before any image tag moves. Only
-    # the workflow_run path creates a tag; the others pass through.
-    needs: [verify, binaries, images]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write # create the annotated tag
-      packages: read
-    steps:
-      - uses: actions/checkout@v7
-        if: needs.verify.outputs.publish == 'true'
-        with:
-          ref: ${{ needs.verify.outputs.sha }}
-          persist-credentials: false
-      - uses: docker/setup-buildx-action@v4
-        if: needs.verify.outputs.publish == 'true'
-      - uses: docker/login-action@v4
-        if: needs.verify.outputs.publish == 'true'
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/download-artifact@v8
-        if: needs.verify.outputs.publish == 'true'
-        with:
-          pattern: arch-digest-*
-          path: arch-digests
-          merge-multiple: true
-      - name: Require both complete image indexes before tagging
-        if: needs.verify.outputs.publish == 'true'
-        env:
-          REGISTRY: ghcr.io/${{ github.repository_owner }}
-        run: scripts/release-join-image.sh --check-pair "$REGISTRY" arch-digests
-
-      - name: Create annotated tag
-        if: needs.verify.outputs.create == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.verify.outputs.tag }}
-          SHA: ${{ needs.verify.outputs.sha }}
-        run: |
-          set -euo pipefail
-          object="$(gh api "repos/$GH_REPO/git/tags" -f tag="$TAG" -f message="$TAG" \
-            -f object="$SHA" -f type=commit \
-            -f 'tagger[name]=github-actions[bot]' \
-            -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' --jq .sha)"
-          # Fails if the tag already exists, so two runs can't both tag a version.
-          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" --silent
-          echo "Tagged $SHA as $TAG"
+          overwrite: true # a rerun may repeat the upload
 
   index:
-    name: Tag image index (${{ matrix.image }})
-    # The only job that moves a version tag. A dry run only computes the tags.
-    needs: [verify, images, tag]
+    name: Stage image index (${{ matrix.image }})
+    # The staging tag names the commit, not a version. A rerun joins the same
+    # digests into the same index.
+    needs: [verify, images]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -407,18 +381,6 @@ jobs:
 
       - uses: docker/setup-buildx-action@v4
 
-      - name: Image tags
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.REPOSITORY }}
-          # X.Y.Z and X.Y (prereleases get X.Y.Z only). `latest` stays with
-          # ci.yml's main-branch images.
-          flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}},value=${{ needs.verify.outputs.tag }}
-            type=semver,pattern={{major}}.{{minor}},value=${{ needs.verify.outputs.tag }}
-
       - name: Log in to GitHub Container Registry
         if: needs.verify.outputs.publish == 'true'
         uses: docker/login-action@v4
@@ -434,17 +396,16 @@ jobs:
           path: arch-digests
           merge-multiple: true
 
-      - name: Join both architectures under the version tags
+      - name: Join both architectures under the staging tag
         if: needs.verify.outputs.publish == 'true'
         env:
-          TAGS: ${{ steps.meta.outputs.tags }}
+          SHA: ${{ needs.verify.outputs.sha }}
         run: |
           set -euo pipefail
-          mapfile -t tags <<<"$TAGS"
           mkdir digests
           scripts/release-join-image.sh "$REPOSITORY" \
             "$(cat "arch-digests/${{ matrix.image }}-amd64")" \
-            "$(cat "arch-digests/${{ matrix.image }}-arm64")" "${tags[@]}" |
+            "$(cat "arch-digests/${{ matrix.image }}-arm64")" "$REPOSITORY:staging-$SHA" |
             tee "digests/${{ matrix.image }}"
 
       - name: Upload digest
@@ -454,21 +415,216 @@ jobs:
           name: digest-${{ matrix.image }}
           path: digests/
           if-no-files-found: error
+          overwrite: true # a rerun may repeat the upload
+
+  manifest:
+    name: Sign release manifest
+    needs: [verify, binaries, index]
+    if: needs.verify.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+      id-token: write # Fulcio keyless certificate for the manifest signature
+    env:
+      TAG: ${{ needs.verify.outputs.tag }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      SHA: ${{ needs.verify.outputs.sha }}
+      PUBLISH: ${{ needs.verify.outputs.publish }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      # The hosted runner includes Buildx; inspection does not need a builder.
+      - name: Log in to GitHub Container Registry
+        if: needs.verify.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          pattern: binaries-*
+          path: release-assets
+          merge-multiple: true
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+
+      - name: Generate, verify and sign the release manifest
+        if: needs.verify.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SHA" ] || {
+            echo "::error::manifest checkout is not the verified release commit"
+            exit 1
+          }
+          # Only a pushed tag exists before signing.
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)"
+            [ "$tagged" = "$SHA" ] || {
+              echo "::error::$TAG points at $tagged, not the verified commit $SHA"
+              exit 1
+            }
+          fi
+          cat digests/* | sort > manifest-digests.txt
+          scripts/release-manifest.py generate \
+            --version "$VERSION" --tag "$TAG" --commit "$SHA" \
+            --digests manifest-digests.txt --policy release/upgrades.json \
+            --assets release-assets --out prefixd-release-manifest.json
+          scripts/release-manifest.py validate \
+            --manifest prefixd-release-manifest.json \
+            --expected-version "$VERSION" --expected-tag "$TAG" \
+            --expected-commit "$SHA" --signing-repository "$GH_REPO"
+          scripts/release-manifest.py check-registry \
+            --manifest prefixd-release-manifest.json --tag "$TAG"
+          # Stop here, with nothing named after the version, if another run
+          # already published it. `image-tags` repeats this before it writes.
+          scripts/release-manifest.py publish-images --check \
+            --manifest prefixd-release-manifest.json
+          scripts/release-manifest.py sign \
+            --manifest prefixd-release-manifest.json \
+            --bundle prefixd-release-manifest.sigstore.json
+          scripts/release-manifest.py verify-signature \
+            --manifest prefixd-release-manifest.json \
+            --bundle prefixd-release-manifest.sigstore.json \
+            --tag "$TAG" --commit "$SHA"
+
+      - name: Dry-run manifest tooling without publishing
+        if: needs.verify.outputs.publish != 'true'
+        run: scripts/release-manifest-dry-run.sh "$SHA"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          name: release-manifest
+          path: |
+            prefixd-release-manifest.json
+            prefixd-release-manifest.sigstore.json
+          if-no-files-found: error
+          overwrite: true # a rerun may repeat the upload
+
+  tag:
+    name: Tag release commit
+    # Nothing is tagged, in Git or the registry, until the manifest is signed
+    # and verified. Only the workflow_run path creates a Git tag; a pushed tag
+    # only has to still name the signed commit.
+    needs: [verify, manifest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the annotated tag
+    steps:
+      - name: Create annotated tag and check the commit it names
+        if: needs.verify.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CREATE: ${{ needs.verify.outputs.create }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$CREATE" = true ]; then
+            object="$(gh api "repos/$GH_REPO/git/tags" -f tag="$TAG" -f message="$TAG" \
+              -f object="$SHA" -f type=commit \
+              -f 'tagger[name]=github-actions[bot]' \
+              -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' --jq .sha)"
+            # Never moves an existing tag. A rerun can find the tag it already
+            # created; the check below refuses one that names another commit.
+            gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" --silent ||
+              echo "$TAG was not created; checking for an existing tag"
+          fi
+          tagged="$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)"
+          [ "$tagged" = "$SHA" ] || {
+            echo "::error::$TAG points at $tagged, not the signed commit $SHA"
+            exit 1
+          }
+          echo "$TAG names $SHA"
+
+  image-tags:
+    name: Point version tags at the signed images
+    # The only job that moves X.Y.Z and X.Y, and only to the index digests in
+    # the signed manifest. It writes nothing if either repository already has
+    # other images under X.Y.Z.
+    needs: [verify, manifest, tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One publisher at a time across versions, so neither X.Y nor the latest
+    # release can move backward between a check and its write.
+    concurrency:
+      group: release-publish
+      queue: max
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
+      - name: Log in to GitHub Container Registry
+        if: needs.verify.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          name: release-manifest
+
+      - name: Move the version tags and check the digests they resolve to
+        if: needs.verify.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-manifest.py publish-images --manifest prefixd-release-manifest.json
 
   release:
     name: Publish GitHub Release
-    needs: [verify, binaries, index]
+    needs: [verify, image-tags]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One publisher at a time across versions, so neither X.Y nor the latest
+    # release can move backward between a check and its write.
+    concurrency:
+      group: release-publish
+      queue: max
     permissions:
       contents: write # create the release
     env:
       TAG: ${{ needs.verify.outputs.tag }}
       PREVIOUS: ${{ needs.verify.outputs.previous }}
-      LATEST: ${{ needs.verify.outputs.latest }}
       PUBLISH: ${{ needs.verify.outputs.publish }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v8
         with:
           name: release-notes
@@ -486,11 +642,20 @@ jobs:
           path: digests
           merge-multiple: true
 
+      - uses: actions/download-artifact@v8
+        if: needs.verify.outputs.publish == 'true'
+        with:
+          name: release-manifest
+          path: release-assets
+
       - name: Join checksums
         run: |
           cd release-assets
           cat SHA256SUMS.amd64 SHA256SUMS.arm64 > SHA256SUMS
           rm SHA256SUMS.amd64 SHA256SUMS.arm64
+          if [ "$PUBLISH" = true ]; then
+            sha256sum prefixd-release-manifest.json prefixd-release-manifest.sigstore.json >> SHA256SUMS
+          fi
 
       - name: Assemble release body
         run: |
@@ -499,20 +664,23 @@ jobs:
             cat digests/* | sort > release-assets/image-digests.txt
             test "$(wc -l < release-assets/image-digests.txt)" -eq 2
           fi
-          version="${TAG#v}"
-          image_tags="\`$version\`"
-          [[ "$version" == *-* ]] || image_tags="$image_tags and \`${version%.*}\`"
           {
             cat release-notes.md
             echo
             echo "## Artifacts"
             echo
-            echo "Container images, tagged $image_tags:"
+            echo "Container images, tagged \`${TAG#v}\`:"
             echo
             if [ -s release-assets/image-digests.txt ]; then
               while read -r repo digest; do echo "- \`$repo@$digest\`"; done < release-assets/image-digests.txt
             else
               echo "- dry run: no images pushed"
+            fi
+            if [ "$PUBLISH" = true ]; then
+              echo
+              echo "Signed release manifest: \`prefixd-release-manifest.json\` and"
+              echo "\`prefixd-release-manifest.sigstore.json\`. Verify it with the"
+              echo "[release manifest reference]($GITHUB_SERVER_URL/$GH_REPO/blob/$TAG/docs/reference/release-manifest.md)."
             fi
             echo
             echo "SHA256SUMS:"
@@ -534,7 +702,9 @@ jobs:
           set -euo pipefail
           cd release-assets
           expected=(SHA256SUMS prefixd-linux-{amd64,arm64}.tar.gz prefixd-sbom.cdx.json)
-          if [ "$PUBLISH" = true ]; then expected+=(image-digests.txt); fi
+          if [ "$PUBLISH" = true ]; then
+            expected+=(image-digests.txt prefixd-release-manifest.json prefixd-release-manifest.sigstore.json)
+          fi
           for f in *; do
             if [ ! -f "$f" ] || [ -L "$f" ]; then
               echo "::error::$f is not a regular file"
@@ -549,7 +719,11 @@ jobs:
             exit 1
           fi
           # --check alone accepts a valid subset, e.g. an empty arm64 manifest.
-          diff <(printf '%s\n' prefixd-linux-{amd64,arm64}.tar.gz prefixd-sbom.cdx.json | sort) \
+          hashed=(prefixd-linux-{amd64,arm64}.tar.gz prefixd-sbom.cdx.json)
+          if [ "$PUBLISH" = true ]; then
+            hashed+=(prefixd-release-manifest.json prefixd-release-manifest.sigstore.json)
+          fi
+          diff <(printf '%s\n' "${hashed[@]}" | sort) \
             <(awk '{print $2}' SHA256SUMS | sort)
           sha256sum --check --strict SHA256SUMS
 
@@ -558,18 +732,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if [[ "$TAG" == *-* ]]; then
-            flags=(--prerelease --latest=false)
-          elif [ "$LATEST" = true ]; then
-            flags=(--latest)
-          else
-            flags=(--latest=false) # a backported patch leaves releases/latest alone
-          fi
-          # Fails if a release for this tag already exists; nothing is overwritten.
-          gh release create "$TAG" --verify-tag "${flags[@]}" \
-            --title "$TAG" --notes-file release-body.md \
-            release-assets/{SHA256SUMS,prefixd-linux-amd64.tar.gz,prefixd-linux-arm64.tar.gz,prefixd-sbom.cdx.json,image-digests.txt}
+          scripts/release-manifest.py publish-release \
+            --manifest release-assets/prefixd-release-manifest.json \
+            --assets release-assets --notes release-body.md
 
   install-contract:
     name: Install contract

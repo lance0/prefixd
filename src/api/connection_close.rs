@@ -87,12 +87,15 @@ mod tests {
     use crate::db::MockRepository;
     use crate::domain::TokenScope;
     use axum::Router;
-    use axum::extract::ConnectInfo;
+    use axum::http::Request as HttpRequest;
+    use axum_server::accept::Accept;
     use std::net::SocketAddr;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tower::Service;
 
     /// Only stops a test that would otherwise hang.
     const HUNG: Duration = Duration::from_secs(60);
@@ -382,22 +385,80 @@ mod tests {
         }
     }
 
+    /// One accepted connection, numbered at accept time. A client address is
+    /// not a connection identity: the next connection can reuse the port.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ConnectionId(u64);
+
+    #[derive(Clone)]
+    struct ConnectionIdAcceptor {
+        next: Arc<AtomicU64>,
+    }
+
+    impl ConnectionIdAcceptor {
+        fn new() -> Self {
+            Self {
+                next: Arc::new(AtomicU64::new(0)),
+            }
+        }
+    }
+
+    /// Adds the accepted connection's ID to every request on it.
+    #[derive(Clone)]
+    struct ConnectionIdService<S> {
+        inner: S,
+        id: ConnectionId,
+    }
+
+    impl<S, B> Service<HttpRequest<B>> for ConnectionIdService<S>
+    where
+        S: Service<HttpRequest<B>>,
+    {
+        type Response = S::Response;
+        type Error = S::Error;
+        type Future = S::Future;
+
+        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            self.inner.poll_ready(cx)
+        }
+
+        fn call(&mut self, mut request: HttpRequest<B>) -> Self::Future {
+            request.extensions_mut().insert(self.id);
+            self.inner.call(request)
+        }
+    }
+
+    impl<S> Accept<TcpStream, S> for ConnectionIdAcceptor {
+        type Stream = TcpStream;
+        type Service = ConnectionIdService<S>;
+        type Future = std::future::Ready<std::io::Result<(TcpStream, ConnectionIdService<S>)>>;
+
+        fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+            let id = ConnectionId(self.next.fetch_add(1, Ordering::Relaxed));
+            std::future::ready(Ok((stream, ConnectionIdService { inner: service, id })))
+        }
+    }
+
     /// HTTP/2 ends only the refused request. The next one uses the same
-    /// connection.
+    /// connection, identified by the ID assigned when the server accepted it.
     #[tokio::test]
     async fn http2_keeps_the_connection() {
         for f in fixtures(AuthMode::Credentials, None).await {
-            let peers = Arc::new(Mutex::new(Vec::new()));
-            let seen = peers.clone();
+            let connections = Arc::new(Mutex::new(Vec::new()));
+            let seen = connections.clone();
             let app = f.app.layer(axum::middleware::from_fn(
-                move |ConnectInfo(peer): ConnectInfo<SocketAddr>, request: Request, next: Next| {
-                    seen.lock().unwrap().push(peer);
+                move |request: Request, next: Next| {
+                    let connection = *request
+                        .extensions()
+                        .get::<ConnectionId>()
+                        .expect("the server did not insert a connection id");
+                    seen.lock().unwrap().push(connection);
                     next.run(request)
                 },
             ));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let server = crate::api::bounded_server(listener);
+            let server = crate::api::bounded_server(listener).acceptor(ConnectionIdAcceptor::new());
             let service = app.into_make_service_with_connect_info::<SocketAddr>();
             tokio::spawn(async move { server.serve(service).await });
             let client = reqwest::Client::builder()
@@ -417,9 +478,9 @@ mod tests {
                 assert_eq!(response.version(), axum::http::Version::HTTP_2);
                 assert!(!response.headers().contains_key("connection"));
             }
-            let peers = peers.lock().unwrap();
-            assert_eq!(peers.len(), 2, "{}", f.case);
-            assert_eq!(peers[0], peers[1], "{}", f.case);
+            let connections = connections.lock().unwrap();
+            assert_eq!(connections.len(), 2, "{}", f.case);
+            assert_eq!(connections[0], connections[1], "{}", f.case);
         }
     }
 }

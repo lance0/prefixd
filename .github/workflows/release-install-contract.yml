@@ -1,12 +1,13 @@
 name: Release install contract
 
-# Check a published release's artifacts install and start: SHA256SUMS verifies
-# the assets, and on a native runner of each architecture the tarball binaries
-# run, and both images resolve to the digests recorded in the release, hold both
-# architectures and pass the same smoke test as the release build.
+# Check a published release's artifacts install and start: the signed release
+# manifest verifies against the tag commit, SHA256SUMS verifies the assets, and
+# on a native runner of each architecture the tarball binaries run, the images
+# resolve to the signed index digests, hold both architectures and pass the same
+# smoke test as the release build. There is no unsigned path.
 # The Release workflow calls this after it publishes, whether a tag push or the
-# automatic tag after main CI started it. Dispatch it again before another patch
-# moves the minor alias. For archives and amd64-only releases through v0.29.1,
+# automatic tag after main CI started it. It never installs from the moving
+# minor alias. For archives and amd64-only releases through v0.29.1,
 # see docs/project/release-checklist.md.
 on:
   workflow_call:
@@ -43,6 +44,11 @@ jobs:
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@v4
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4

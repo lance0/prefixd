@@ -279,6 +279,7 @@ Still check by hand before opening "chore(release): prepare v$new":
   - docker-compose.yml now defaults both application images to $new; keep it.
   - README.md Status line names v$new and is accurate.
   - docs/how-to/upgrading.md has a section for ${previous:-the previous release} -> $new.
+  - release/upgrades.json qualifies $new: scripts/release-manifest.py qualify --version $new
   - /openapi.json reports info.version $new (it comes from CARGO_PKG_VERSION).
   - Review the CHANGELOG section against: git log ${previous:-<previous tag>}..HEAD --oneline
   - Move current examples that pin the previous version; leave history alone.
