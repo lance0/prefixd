@@ -580,6 +580,19 @@ draining controller answers `503`, so `docker compose ps` reports it unhealthy;
 Docker does not restart it from that check. Load balancers and detector routing
 should use the same endpoint, while `/v1/health` remains liveness.
 
+The healthcheck sends plain HTTP to `127.0.0.1:8080` inside the container. If
+you enable `http.tls` (with or without mTLS), or change `http.listen` to another
+port or to an address that does not accept loopback connections, the check
+always fails and Docker marks a working controller unhealthy. Override the
+controller service's `healthcheck` in a Compose override file with a probe that
+matches your listener, or turn it off with `healthcheck: {disable: true}`.
+
+No service in `docker-compose.yml` waits for the controller to be healthy, so an
+unhealthy controller does not hold back the others. `docker compose up --wait`
+does wait for it: on a standby, or with a healthcheck that does not match the
+listener, it exits with status 1 after about 80 seconds and leaves the
+containers running. Use `up -d` without `--wait` to start a standby.
+
 The nginx, PostgreSQL, Prometheus and Grafana services are pinned by version and
 digest. Override them in a Compose override file when a deployment needs another
 build.

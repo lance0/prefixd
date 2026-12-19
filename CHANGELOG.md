@@ -18,7 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Compose release pins and healthchecks](docs/how-to/upgrading.md#compose-release-pins-and-healthchecks).
   The nginx, PostgreSQL, Prometheus and Grafana services are now versioned
   digest pins; use a Compose override file for another build. Both controller
-  profiles add a `/v1/ready` healthcheck.
+  profiles add a `/v1/ready` healthcheck; override it if you enable `http.tls`
+  or change `http.listen`.
 - **Unknown configuration keys.** Startup and reload now log `unknown
   configuration key ignored`. The warning and `prefixd --check` no longer
   promise rejection in the next release. [Validation rules](docs/reference/configuration.md#unknown-keys)
@@ -47,13 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Compose defaults to the latest release.** `docker-compose.yml` names the
-  release tag for the controller, initializer and dashboard images, and
-  `scripts/release-prepare.sh` bumps those defaults with the version. `main`
-  and `latest` stay the development channel through
-  `PREFIXD_IMAGE`/`PREFIXD_DASHBOARD_IMAGE` overrides. The nginx, PostgreSQL,
-  Prometheus and Grafana dependencies are pinned by version and digest, and both
-  controller profiles probe `/v1/ready` with a Compose healthcheck.
+- **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
+  the release and auxiliary images, `scripts/release-prepare.sh` moves the
+  release pins, and both controller profiles check `/v1/ready`.
 
 ### Fixed
 
