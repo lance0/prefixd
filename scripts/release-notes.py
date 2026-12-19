@@ -10,10 +10,9 @@ Fails unless CHANGELOG.md has a dated, nonempty `## [X.Y.Z] - YYYY-MM-DD`
 section. The heading line is dropped because the release page shows the
 version; a summary paragraph before the first `###` group is kept.
 
---tag-info reads the local tag list and prints two GITHUB_OUTPUT lines:
+--tag-info reads the local tag list and prints a GITHUB_OUTPUT line,
 `previous=` the newest final release tag older than vX.Y.Z (empty when there
-is none), and `latest=true` when vX.Y.Z is a final release with no newer final
-tag, so a backported patch never takes over releases/latest.
+is none).
 
 CHANGELOG.md is hard-wrapped, but GitHub renders every newline in a release
 body as a line break. Each paragraph and list item is joined onto one line;
@@ -138,8 +137,8 @@ def notes(changelog: str, version: str, repo: str = DEFAULT_REPO) -> str:
     return reflow(absolutize(extract(changelog, version), repo, f"v{version}"))
 
 
-def tag_info(tag: str, tags: list[str]) -> tuple[str, bool]:
-    """Return (newest final tag older than tag, whether tag becomes latest)."""
+def tag_info(tag: str, tags: list[str]) -> str:
+    """Return the newest final tag older than tag."""
     m = TAG.fullmatch(tag)
     if not m:
         raise NotesError(f"tag {tag!r} is not vX.Y.Z")
@@ -150,9 +149,7 @@ def tag_info(tag: str, tags: list[str]) -> tuple[str, bool]:
         if f and f.group(4) is None
     )
     older = [f for f in finals if f < base]
-    previous = "v{}.{}.{}".format(*older[-1]) if older else ""
-    latest = m.group(4) is None and all(f <= base for f in finals)
-    return previous, latest
+    return "v{}.{}.{}".format(*older[-1]) if older else ""
 
 
 def selftest() -> None:
@@ -266,13 +263,13 @@ keep
     else:
         raise AssertionError("prefix match selected a prerelease section")
     tags = ["v0.9.9", "v0.19.0", "v0.19.1", "v0.20.0-rc.1", "v0.20.0", "v0.21.0-rc.1", "x1"]
-    assert tag_info("v0.20.0", tags) == ("v0.19.1", True)
-    assert tag_info("v0.20.1", tags) == ("v0.20.0", True)
-    assert tag_info("v0.21.0-rc.2", tags) == ("v0.20.0", False)
-    assert tag_info("v0.21.0", tags) == ("v0.20.0", True)
-    assert tag_info("v0.19.2", tags) == ("v0.19.1", False)  # backport
-    assert tag_info("v0.10.0", tags) == ("v0.9.9", False)  # numeric, not lexical
-    assert tag_info("v0.1.0", []) == ("", True)
+    assert tag_info("v0.20.0", tags) == "v0.19.1"
+    assert tag_info("v0.20.1", tags) == "v0.20.0"
+    assert tag_info("v0.21.0-rc.2", tags) == "v0.20.0"
+    assert tag_info("v0.21.0", tags) == "v0.20.0"
+    assert tag_info("v0.19.2", tags) == "v0.19.1"  # backport
+    assert tag_info("v0.10.0", tags) == "v0.9.9"  # numeric, not lexical
+    assert tag_info("v0.1.0", []) == ""
     try:
         tag_info("0.20.0", tags)
     except NotesError:
@@ -291,11 +288,11 @@ def main(argv: list[str]) -> int:
             ["git", "tag", "--list", "v*"], check=True, capture_output=True, text=True
         )
         try:
-            previous, latest = tag_info(argv[1], tags.stdout.split())
+            previous = tag_info(argv[1], tags.stdout.split())
         except NotesError as e:
             print(f"::error::{e}", file=sys.stderr)
             return 1
-        print(f"previous={previous}\nlatest={str(latest).lower()}")
+        print(f"previous={previous}")
         return 0
     if len(argv) not in (1, 2):
         print(__doc__, file=sys.stderr)

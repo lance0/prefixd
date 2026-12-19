@@ -200,6 +200,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the release policy check reads the base and release tags
 
       - name: Install just
         uses: extractions/setup-just@v4
@@ -239,6 +241,13 @@ jobs:
 
       - name: Lint and format-check Python
         run: just python
+
+      # HEAD^1 is the base branch for a pull request's merge commit, and the
+      # previous commit on main. A release PR must qualify its new version.
+      - name: Check release policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-manifest.py check-policy --base HEAD^1
 
       - name: Lint GoBGP fallback
         run: just clippy-gobgp

@@ -47,6 +47,10 @@ def docs_only(base, head):
 def self_test():
     from pathlib import Path
 
+    # Git hooks export repository paths; the fixture must never inherit them.
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        del os.environ[name]
+
     for name, expected in [
         (b"README.md", True),
         (b"docs/adr/new.md", True),

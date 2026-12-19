@@ -391,8 +391,9 @@ Follow the [release checklist](docs/project/release-checklist.md). In short:
 2. Open `chore(release): prepare vX.Y.Z`. It must pass `just gate`, every
    rustbgpd fixture pin in CI and the upgrade proof, as recorded in its body.
 3. Merge it. `ci.yml` starts the release workflow, which requires the latest CI
-   and Interop push runs to pass on that merge commit before tagging `vX.Y.Z`
-   and publishing the images and the GitHub Release.
+   and Interop push runs to pass on that merge commit. It signs the release
+   manifest before tagging `vX.Y.Z`, moving the image tags and publishing the
+   GitHub Release.
 4. Verify the image digests and the install contract.
 
 Never re-tag, move a tag or overwrite a release; fix forward with a patch
