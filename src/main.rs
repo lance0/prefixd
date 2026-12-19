@@ -97,13 +97,12 @@ async fn main() -> anyhow::Result<()> {
         "starting prefixd"
     );
     tracing::info!(alerting_source = config.alerting_source, "loaded alerting");
-    // This release ignores unknown keys after naming them; the next refuses
-    // them, so a typo such as `guardrails.max_port` is not silent meanwhile.
+
     for unknown in &config.unknown_keys {
         tracing::warn!(
             file = %unknown.file,
             key = %unknown.key,
-            "unknown configuration key ignored; the next release refuses it"
+            "unknown configuration key ignored"
         );
     }
     prefixd::config::warn_removed_token_env();

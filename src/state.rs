@@ -292,11 +292,10 @@ impl AppState {
                 }
             })
             .transpose()?;
-        // Reload ignores unknown keys as startup does, and warns about each the
-        // same way; the next release refuses them.
+        // Match the startup warning for each ignored key.
         let warn_unknown = |path: &std::path::Path, keys: Vec<String>| {
             for key in keys {
-                tracing::warn!(file = %path.display(), key = %key, "unknown configuration key ignored; the next release refuses it");
+                tracing::warn!(file = %path.display(), key = %key, "unknown configuration key ignored");
             }
         };
         let settings = present("prefixd.yaml")

@@ -539,12 +539,12 @@ the controller; see
 ### Unknown keys
 
 A key prefixd does not recognize, such as `chanel:` for `channel:` or `event:`
-for `events:`, is ignored in this release, so the destination behaves as if the
+for `events:`, is ignored, so the destination behaves as if the
 key were absent. Startup and reload log a warning naming the file and the key
 path, such as `destinations[0].chanel` in `alerting.yaml` or
 `alerting.destinations[0].chanel` inline in `prefixd.yaml`, and `prefixd --check`
-prints the same key. The next release refuses unknown keys, so fix each one the
-warning names before upgrading. The warning never includes the value.
+prints the same key. Correct the spelling and reload the configuration.
+The warning never includes the value.
 
 ## Troubleshooting
 

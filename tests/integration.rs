@@ -7535,10 +7535,7 @@ async fn reload_warns_about_unknown_keys() {
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .filter(|event| {
-                event["fields"]["message"]
-                    == "unknown configuration key ignored; the next release refuses it"
-            })
+            .filter(|event| event["fields"]["message"] == "unknown configuration key ignored")
             .map(|event| {
                 (
                     event["fields"]["file"].as_str().unwrap().to_string(),
