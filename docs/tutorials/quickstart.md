@@ -101,7 +101,7 @@ Compose sets `PREFIXD_API=http://127.0.0.1:8080` in the controller, so
 `PREFIXD_TOKEN_FILE=/dev/stdin` reads the token from the redirected file, so it
 never enters the container's environment, a command line or the Docker API.
 `status` shows the running mode, `enforced` or `dry-run`. Without a token,
-`prefixdctl` exits 1 with `401 Unauthorized` and a hint to set
+`prefixdctl` exits 4 with `401 Unauthorized` and a hint to set
 `PREFIXD_TOKEN` or `PREFIXD_TOKEN_FILE`. A missing or wrong client token never stops or restarts the
 controller, and it never affects the rules the controller holds.
 
