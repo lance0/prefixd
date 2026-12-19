@@ -61,6 +61,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Account security actions are audited.** Creating or deleting a local
+  operator, changing or resetting a local password, and deleting a directory
+  account now write an audit row in the same database transaction. The actions
+  are `operator.create`, `operator.delete`, `operator.password_change` and
+  `sso_account.delete`; each records the actor, target and timestamp, and none
+  records a password, hash, session ID, directory issuer or directory subject.
+  See [account actions](docs/reference/api.md#account-actions).
 - **Signed release manifest.** Each release publishes a versioned manifest
   binding its version, tag and source commit to the controller and dashboard
   image index digests, linux/amd64 and linux/arm64, the tarball and SBOM
