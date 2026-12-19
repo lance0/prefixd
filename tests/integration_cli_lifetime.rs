@@ -3,7 +3,7 @@
 use axum::{
     Json, Router,
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
 };
 
 #[tokio::test]
@@ -11,20 +11,27 @@ async fn cli_extends_with_authenticated_request_and_reports_saved_noop_and_refus
     let id = "7f72a903-63d1-4a4a-a5db-0517e0a7df1d";
     let previous = "2026-10-24T12:05:00Z";
     let extended_expiry = "2026-10-24T12:10:00Z";
-    for (status, extended, error) in [
-        (StatusCode::OK, true, None),
-        (StatusCode::OK, false, None),
-        (StatusCode::FORBIDDEN, false, Some("Operator role required")),
-        (StatusCode::CONFLICT, false, Some("withdrawal pending")),
+    for (status, extended, error, code) in [
+        (StatusCode::OK, true, None, 0),
+        (StatusCode::OK, false, None, 0),
+        (
+            StatusCode::FORBIDDEN,
+            false,
+            Some("Operator role required"),
+            4,
+        ),
+        (StatusCode::CONFLICT, false, Some("withdrawal pending"), 1),
         (
             StatusCode::UNPROCESSABLE_ENTITY,
             false,
             Some("current TTL policy refuses longer exposure"),
+            6,
         ),
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             false,
             Some("refresh mitigation and audit before retrying"),
+            1,
         ),
     ] {
         let saved = if extended { extended_expiry } else { previous };
@@ -93,7 +100,7 @@ async fn cli_extends_with_authenticated_request_and_reports_saved_noop_and_refus
             );
             let stdout = String::from_utf8(output.stdout).unwrap();
             let stderr = String::from_utf8(output.stderr).unwrap();
-            assert_eq!(output.status.success(), status.is_success(), "{stderr}");
+            assert_eq!(output.status.code(), Some(code), "{stderr}");
             if let Some(error) = error {
                 assert!(stdout.is_empty(), "{stdout}");
                 assert!(stderr.contains(&status.as_u16().to_string()), "{stderr}");
@@ -289,7 +296,7 @@ fn cli_refuses_two_credentials_and_warns_about_the_old_variable() {
     assert!(stderr.contains("at most 36525d"), "{stderr}");
     // Control: one credential reaches the request.
     let (code, stderr) = run(&["status"], &[("PREFIXD_TOKEN", TOKEN)]);
-    assert_eq!(code, Some(1), "{stderr}");
+    assert_eq!(code, Some(3), "{stderr}");
     assert!(stderr.contains("request failed"), "{stderr}");
     assert!(!stderr.contains("no longer read"), "{stderr}");
 
@@ -560,7 +567,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "empty PREFIXD_TOKEN",
             &[],
             &[("PREFIXD_TOKEN", "")],
-            1,
+            4,
             HINT,
             Some((None, None)),
         ),
@@ -568,7 +575,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "whitespace PREFIXD_TOKEN",
             &[],
             &[("PREFIXD_TOKEN", " \t ")],
-            1,
+            4,
             HINT,
             Some((None, None)),
         ),
@@ -576,7 +583,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "empty --token",
             &["--token", ""],
             &[],
-            1,
+            4,
             HINT,
             Some((None, None)),
         ),
@@ -584,7 +591,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "whitespace --token",
             &["--token", "  "],
             &[],
-            1,
+            4,
             HINT,
             Some((None, None)),
         ),
@@ -592,7 +599,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "empty PREFIXD_SESSION_COOKIE",
             &[],
             &[("PREFIXD_SESSION_COOKIE", "")],
-            1,
+            4,
             HINT,
             Some((None, None)),
         ),
@@ -600,7 +607,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "whitespace --session-cookie",
             &["--session-cookie", " "],
             &[],
-            1,
+            4,
             HINT,
             Some((None, None)),
         ),
@@ -608,7 +615,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "blank token and blank cookie",
             &[],
             &[("PREFIXD_TOKEN", " "), ("PREFIXD_SESSION_COOKIE", "")],
-            1,
+            4,
             HINT,
             Some((None, None)),
         ),
@@ -616,7 +623,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "token file alone",
             &[],
             &[("PREFIXD_TOKEN_FILE", &file)],
-            1,
+            4,
             "the API token was rejected",
             Some((bearer.clone(), None)),
         ),
@@ -624,7 +631,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "empty PREFIXD_TOKEN beside a token file",
             &[],
             &[("PREFIXD_TOKEN", ""), ("PREFIXD_TOKEN_FILE", &file)],
-            1,
+            4,
             "the API token was rejected",
             Some((bearer, None)),
         ),
@@ -632,7 +639,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
             "whitespace PREFIXD_TOKEN beside a session cookie",
             &[],
             &[("PREFIXD_TOKEN", " "), ("PREFIXD_SESSION_COOKIE", COOKIE)],
-            1,
+            4,
             "the session cookie was rejected",
             Some((None, cookie)),
         ),
@@ -681,17 +688,24 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
 
 /// An unreadable mode never hides the health that loaded: `status` prints
 /// `Mode: unavailable`, leaves `mode` out of the JSON, warns on stderr and
-/// keeps its exit code. A failed health read still exits 1.
+/// keeps the health request's exit code. A failed health read uses its own
+/// exit code, and a failed settings read never changes it.
 #[tokio::test]
 async fn cli_status_survives_an_unreadable_mode() {
     let health = serde_json::json!({
         "status": "healthy", "bgp_sessions": {}, "active_mitigations": 0,
         "database": "connected", "gobgp": { "status": "connected" }
     });
-    for (health_status, settings_status) in [
-        (StatusCode::OK, StatusCode::FORBIDDEN),
-        (StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR),
-        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK),
+    for (health_status, settings_status, expected) in [
+        (StatusCode::OK, StatusCode::FORBIDDEN, 0),
+        (StatusCode::OK, StatusCode::UNAUTHORIZED, 0),
+        (StatusCode::OK, StatusCode::INTERNAL_SERVER_ERROR, 0),
+        (StatusCode::UNAUTHORIZED, StatusCode::OK, 4),
+        (StatusCode::FORBIDDEN, StatusCode::OK, 4),
+        (StatusCode::NOT_FOUND, StatusCode::OK, 5),
+        (StatusCode::BAD_REQUEST, StatusCode::OK, 6),
+        (StatusCode::UNPROCESSABLE_ENTITY, StatusCode::OK, 6),
+        (StatusCode::INTERNAL_SERVER_ERROR, StatusCode::OK, 1),
     ] {
         let health = health.clone();
         let app = Router::new()
@@ -732,11 +746,10 @@ async fn cli_status_survives_an_unreadable_mode() {
             let stdout = String::from_utf8(output.stdout).unwrap();
             let stderr = String::from_utf8(output.stderr).unwrap();
             let case = format!("{health_status}/{settings_status} {format}");
+            assert_eq!(output.status.code(), Some(expected), "{case}: {stderr}");
             if !health_status.is_success() {
-                assert_eq!(output.status.code(), Some(1), "{case}: {stderr}");
                 continue;
             }
-            assert_eq!(output.status.code(), Some(0), "{case}: {stderr}");
             assert!(
                 stderr.contains("warning: cannot read the operation mode"),
                 "{case}: {stderr}"
@@ -810,5 +823,174 @@ async fn cli_status_bounds_a_stalled_mode_read() {
         assert!(stdout.contains("Mode: unavailable"), "{stall}: {stdout}");
         assert!(stderr.contains("no answer within 3 s"), "{stall}: {stderr}");
         server.abort();
+    }
+}
+
+/// `prefixdctl` maps the response status or transport failure to its exit code.
+/// The response text never chooses the code; `update check` keeps exit 1 for
+/// every failure; `status` and preview/create commands use the request that
+/// failed.
+#[tokio::test]
+async fn cli_exit_codes_follow_response_status_and_transport_failures() {
+    async fn run_cli(api: &str, args: &[&str]) -> (Option<i32>, String, String) {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+                .args(["--api", api])
+                .args(args)
+                .env_remove("PREFIXD_TOKEN")
+                .env_remove("PREFIXD_TOKEN_FILE")
+                .env_remove("PREFIXD_SESSION_COOKIE")
+                .env_remove("PREFIXD_API_TOKEN")
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("prefixdctl finishes")
+        .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    async fn run_against(app: Router, args: &[&str]) -> (Option<i32>, String, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = run_cli(&api, args).await;
+        server.abort();
+        let _ = server.await;
+        result
+    }
+
+    let app = Router::new().route(
+        "/v1/safelist",
+        get(|| async { Json(serde_json::json!([])) }),
+    );
+    let (code, _, stderr) = run_against(app, &["safelist", "list"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+
+    let (code, _, stderr) = run_against(
+        Router::new(),
+        &["--token", "t", "--session-cookie", "c", "status"],
+    )
+    .await;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("not both"), "{stderr}");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let (code, _, stderr) = run_cli(&format!("http://{addr}"), &["safelist", "list"]).await;
+    assert_eq!(code, Some(3), "{stderr}");
+    assert!(stderr.contains("request failed"), "{stderr}");
+
+    for (status, message, expected) in [
+        (StatusCode::UNAUTHORIZED, "not found", 4),
+        (StatusCode::FORBIDDEN, "not found", 4),
+        (StatusCode::NOT_FOUND, "authentication failed", 5),
+        (StatusCode::BAD_REQUEST, "not found", 6),
+        (StatusCode::UNPROCESSABLE_ENTITY, "connection refused", 6),
+        (StatusCode::CONFLICT, "not found", 1),
+        (StatusCode::INTERNAL_SERVER_ERROR, "401 Unauthorized", 1),
+    ] {
+        let app = Router::new().route(
+            "/v1/safelist",
+            get(move || async move { (status, Json(serde_json::json!({"error": message}))) }),
+        );
+        let (code, _, stderr) = run_against(app, &["safelist", "list"]).await;
+        assert_eq!(code, Some(expected), "{status}: {stderr}");
+        assert!(
+            stderr.contains(&status.as_u16().to_string()),
+            "{status}: {stderr}"
+        );
+    }
+
+    let app = Router::new().route(
+        "/v1/health",
+        get(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "authentication failed"})),
+            )
+        }),
+    );
+    let (code, _, stderr) = run_against(app, &["update", "check"]).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("controller health unavailable") && stderr.contains("404"),
+        "{stderr}"
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let (code, _, stderr) = run_cli(&format!("http://{addr}"), &["update", "check"]).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("connection failed"), "{stderr}");
+
+    for (preview_status, create_status, expected, calls_expected) in [
+        (StatusCode::FORBIDDEN, StatusCode::OK, 4, vec!["preview"]),
+        (
+            StatusCode::OK,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            6,
+            vec!["preview", "create"],
+        ),
+    ] {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let preview_calls = calls.clone();
+        let create_calls = calls.clone();
+        let app = Router::new()
+            .route(
+                "/v1/mitigations/preview",
+                post(move || {
+                    let calls = preview_calls.clone();
+                    async move {
+                        calls.lock().unwrap().push("preview");
+                        if preview_status == StatusCode::OK {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "outcome": "admissible", "candidate": {}
+                                })),
+                            )
+                        } else {
+                            (preview_status, Json(serde_json::json!({"error": "denied"})))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/mitigations",
+                post(move || {
+                    let calls = create_calls.clone();
+                    async move {
+                        calls.lock().unwrap().push("create");
+                        (create_status, Json(serde_json::json!({"error": "refused"})))
+                    }
+                }),
+            );
+        let (code, _, stderr) = run_against(
+            app,
+            &[
+                "mitigations",
+                "create",
+                "203.0.113.10",
+                "--ttl-seconds",
+                "30",
+                "--reason",
+                "test",
+            ],
+        )
+        .await;
+        assert_eq!(
+            code,
+            Some(expected),
+            "{preview_status}/{create_status}: {stderr}"
+        );
+        assert_eq!(*calls.lock().unwrap(), calls_expected);
     }
 }

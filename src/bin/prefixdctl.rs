@@ -706,10 +706,84 @@ struct ErrorResponse {
     error: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitCategory {
+    Failure,
+    Connection,
+    Auth,
+    NotFound,
+    BadRequest,
+}
+
+impl ExitCategory {
+    fn code(self) -> u8 {
+        match self {
+            Self::Failure => 1,
+            Self::Connection => 3,
+            Self::Auth => 4,
+            Self::NotFound => 5,
+            Self::BadRequest => 6,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct CliError {
+    category: ExitCategory,
+    message: String,
+}
+
+impl CliError {
+    fn new(category: ExitCategory, message: impl Into<String>) -> Self {
+        Self {
+            category,
+            message: message.into(),
+        }
+    }
+
+    fn failure(message: impl Into<String>) -> Self {
+        Self::new(ExitCategory::Failure, message)
+    }
+
+    fn code(&self) -> u8 {
+        self.category.code()
+    }
+
+    fn exit_code(&self) -> ExitCode {
+        ExitCode::from(self.code())
+    }
+}
+
+/// Local failures with no HTTP response or transport error. Response handlers
+/// map the status or error directly instead of going through this conversion.
+impl From<String> for CliError {
+    fn from(message: String) -> Self {
+        Self::failure(message)
+    }
+}
+
+impl From<&str> for CliError {
+    fn from(message: &str) -> Self {
+        Self::failure(message)
+    }
+}
+
+fn http_error_category(status: reqwest::StatusCode) -> ExitCategory {
+    match status {
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => ExitCategory::Auth,
+        reqwest::StatusCode::NOT_FOUND => ExitCategory::NotFound,
+        reqwest::StatusCode::BAD_REQUEST | reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+            ExitCategory::BadRequest
+        }
+        _ => ExitCategory::Failure,
+    }
+}
+
 /// Formats a failed response, naming authentication and permission failures
 /// whose body carries no `{"error": ...}` message. `credential` names what the
 /// request sent, if anything.
-async fn response_error(resp: reqwest::Response, credential: Option<&str>) -> String {
+async fn response_error(resp: reqwest::Response, credential: Option<&str>) -> CliError {
     let status = resp.status();
     let message = resp.json::<ErrorResponse>().await.ok().map(|e| e.error);
     format_http_error(status, message, credential)
@@ -721,7 +795,7 @@ fn format_http_error(
     status: reqwest::StatusCode,
     message: Option<String>,
     credential: Option<&str>,
-) -> String {
+) -> CliError {
     let message = message.unwrap_or_else(|| {
         match status {
             reqwest::StatusCode::UNAUTHORIZED => "authentication failed",
@@ -732,19 +806,21 @@ fn format_http_error(
         }
         .to_string()
     });
-    if status != reqwest::StatusCode::UNAUTHORIZED {
-        return format!("{status}: {message}");
-    }
-    match credential {
-        None => format!(
-            "{status}: {message} (no API token or session cookie was sent; set PREFIXD_TOKEN \
-             or PREFIXD_TOKEN_FILE to an API token, or --session-cookie)"
-        ),
-        Some(credential) => format!(
-            "{status}: {message} (the {credential} was rejected: it may be invalid, revoked \
-             or expired)"
-        ),
-    }
+    let message = if status != reqwest::StatusCode::UNAUTHORIZED {
+        format!("{status}: {message}")
+    } else {
+        match credential {
+            None => format!(
+                "{status}: {message} (no API token or session cookie was sent; set PREFIXD_TOKEN \
+                 or PREFIXD_TOKEN_FILE to an API token, or --session-cookie)"
+            ),
+            Some(credential) => format!(
+                "{status}: {message} (the {credential} was rejected: it may be invalid, revoked \
+                 or expired)"
+            ),
+        }
+    };
+    CliError::new(http_error_category(status), message)
 }
 
 /// The most specific cause. reqwest's own message leaves it out.
@@ -790,13 +866,20 @@ impl Client {
     }
 
     /// Not based on the URL: after a redirect, the error keeps the first one.
-    fn request_failed(&self, error: reqwest::Error) -> String {
-        match &self.no_https {
-            Some(cause) if prefixd::auth::oidc::tls_error(&error).is_some() => format!(
+    fn request_failed(&self, error: reqwest::Error) -> CliError {
+        let tls_error = prefixd::auth::oidc::tls_error(&error).is_some();
+        let message = match &self.no_https {
+            Some(cause) if tls_error => format!(
                 "request failed: {error}: HTTPS is not available ({cause}); check the CA certificates"
             ),
             _ => format!("request failed: {error}"),
-        }
+        };
+        let category = if error.is_timeout() || error.is_connect() || tls_error {
+            ExitCategory::Connection
+        } else {
+            ExitCategory::Failure
+        };
+        CliError::new(category, message)
     }
 
     /// The credential each request sends, named for error messages.
@@ -822,7 +905,7 @@ impl Client {
         req
     }
 
-    async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+    async fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, CliError> {
         let resp = self
             .request(reqwest::Method::GET, path)
             .send()
@@ -833,14 +916,16 @@ impl Client {
             return Err(response_error(resp, self.credential()).await);
         }
 
-        resp.json().await.map_err(|e| format!("parse error: {}", e))
+        resp.json()
+            .await
+            .map_err(|e| CliError::failure(format!("parse error: {e}")))
     }
 
     async fn post<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
         body: &impl Serialize,
-    ) -> Result<T, String> {
+    ) -> Result<T, CliError> {
         let resp = self
             .request(reqwest::Method::POST, path)
             .json(body)
@@ -852,10 +937,12 @@ impl Client {
             return Err(response_error(resp, self.credential()).await);
         }
 
-        resp.json().await.map_err(|e| format!("parse error: {}", e))
+        resp.json()
+            .await
+            .map_err(|e| CliError::failure(format!("parse error: {e}")))
     }
 
-    async fn post_empty(&self, path: &str, body: &impl Serialize) -> Result<(), String> {
+    async fn post_empty(&self, path: &str, body: &impl Serialize) -> Result<(), CliError> {
         let resp = self
             .request(reqwest::Method::POST, path)
             .json(body)
@@ -870,7 +957,7 @@ impl Client {
         Ok(())
     }
 
-    async fn delete(&self, path: &str) -> Result<(), String> {
+    async fn delete(&self, path: &str) -> Result<(), CliError> {
         let resp = self
             .request(reqwest::Method::DELETE, path)
             .send()
@@ -1036,12 +1123,12 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {}", e);
-            ExitCode::FAILURE
+            e.exit_code()
         }
     }
 }
 
-async fn cmd_scrubbers(client: &Client, command: ScrubberCommands) -> Result<(), String> {
+async fn cmd_scrubbers(client: &Client, command: ScrubberCommands) -> Result<(), CliError> {
     let value: serde_json::Value = match command {
         ScrubberCommands::List => client.get("/v1/scrubbers").await?,
         ScrubberCommands::Arm { profile, revision } => {
@@ -1156,7 +1243,7 @@ async fn submit_diversion(
     client: &Client,
     mut body: serde_json::Value,
     confirmation: Option<&str>,
-) -> Result<serde_json::Value, String> {
+) -> Result<serde_json::Value, CliError> {
     if let Some(request) = vpn_diversion_request(&body)? {
         let preview: serde_json::Value = client.post("/v1/vpn/diversions/preview", &body).await?;
         let acknowledged = require_vpn_diversion_preview(&request, &preview)?;
@@ -1180,7 +1267,7 @@ async fn submit_diversion(
     }
 }
 
-async fn cmd_diversions(client: &Client, command: DiversionCommands) -> Result<(), String> {
+async fn cmd_diversions(client: &Client, command: DiversionCommands) -> Result<(), CliError> {
     let value: serde_json::Value = match command {
         DiversionCommands::List => client.get("/v1/diversions").await?,
         DiversionCommands::Get { id } => client.get(&format!("/v1/diversions/{id}")).await?,
@@ -1209,7 +1296,7 @@ async fn cmd_diversions(client: &Client, command: DiversionCommands) -> Result<(
 /// How long `status` waits for the operation mode, response body included.
 const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
-async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), String> {
+async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliError> {
     let mut health: HealthResponse = client.get("/v1/health/detail").await?;
     // The mode is extra context: an unreadable one never hides the health
     // that did load, nor changes the exit code.
@@ -1221,10 +1308,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), String>
     )
     .await
     .unwrap_or_else(|_| {
-        Err(format!(
+        Err(CliError::failure(format!(
             "no answer within {} s",
             SETTINGS_READ_TIMEOUT.as_secs()
-        ))
+        )))
     });
     health.mode = match settings {
         Ok(settings) => settings["settings"]["mode"].as_str().map(str::to_owned),
@@ -1389,7 +1476,7 @@ async fn cmd_manual_mitigation(
     rule: ManualMitigationArgs,
     create: bool,
     confirmed: bool,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     if create && rule.source_only && !confirmed {
         return Err("source-only creation requires --confirm-destination-any".into());
     }
@@ -1412,7 +1499,7 @@ async fn cmd_mitigations(
     client: &Client,
     cmd: MitigationCommands,
     format: OutputFormat,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     match cmd {
         MitigationCommands::Preview { rule } => {
             cmd_manual_mitigation(client, rule, false, false).await?;
@@ -1580,7 +1667,7 @@ async fn cmd_safelist(
     client: &Client,
     cmd: SafelistCommands,
     format: OutputFormat,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     match cmd {
         SafelistCommands::List => {
             let entries: Vec<SafelistEntry> = client.get("/v1/safelist").await?;
@@ -1635,7 +1722,7 @@ async fn cmd_safelist(
     Ok(())
 }
 
-async fn cmd_peers(client: &Client, format: OutputFormat) -> Result<(), String> {
+async fn cmd_peers(client: &Client, format: OutputFormat) -> Result<(), CliError> {
     let health: HealthResponse = client.get("/v1/health/detail").await?;
     health.require_peer_observation()?;
 
@@ -1664,7 +1751,7 @@ async fn cmd_peers(client: &Client, format: OutputFormat) -> Result<(), String> 
     Ok(())
 }
 
-async fn cmd_speaker_routes(client: &Client, format: OutputFormat) -> Result<(), String> {
+async fn cmd_speaker_routes(client: &Client, format: OutputFormat) -> Result<(), CliError> {
     use prefixd::api::handlers::{FlowSpecObservationScope, SpeakerRoutesResponse};
 
     let inventory: SpeakerRoutesResponse = client.get("/v1/speaker/routes").await?;
@@ -1744,7 +1831,7 @@ struct ReloadResponse {
     timestamp: String,
 }
 
-async fn cmd_reload(client: &Client, format: OutputFormat) -> Result<(), String> {
+async fn cmd_reload(client: &Client, format: OutputFormat) -> Result<(), CliError> {
     let resp: ReloadResponse = client
         .post("/v1/config/reload", &serde_json::json!({}))
         .await?;
@@ -1786,11 +1873,10 @@ async fn cmd_send_corroborator(
     interface: Option<String>,
     confidence: Option<f32>,
     format: OutputFormat,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     if customer_id.is_none() && pop.is_none() && service_id.is_none() && interface.is_none() {
         return Err(
-            "at least one of --customer-id, --pop, --service-id, --interface is required"
-                .to_string(),
+            "at least one of --customer-id, --pop, --service-id, --interface is required".into(),
         );
     }
 
@@ -1839,7 +1925,7 @@ async fn cmd_send_corroborator(
     Ok(())
 }
 
-async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<(), String> {
+async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<(), CliError> {
     let database_url =
         std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL environment variable not set")?;
 
@@ -1857,13 +1943,13 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                 return Err(
                     "username must be 1 to 64 characters of A-Z, a-z, 0-9, _ or -, \
                      and not prefixdctl, anonymous or mtls-client"
-                        .to_string(),
+                        .into(),
                 );
             }
             // Validate role
             let role_lower = role.to_lowercase();
             if role_lower != "admin" && role_lower != "operator" && role_lower != "viewer" {
-                return Err("role must be 'admin', 'operator', or 'viewer'".to_string());
+                return Err("role must be 'admin', 'operator', or 'viewer'".into());
             }
 
             // Get password (prompt if not provided)
@@ -1877,7 +1963,7 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
             };
 
             if password.is_empty() {
-                return Err("password cannot be empty".to_string());
+                return Err("password cannot be empty".into());
             }
 
             // Hash password with argon2
@@ -1896,7 +1982,7 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                     .map_err(|e| format!("database error: {}", e))?;
 
             if exists {
-                return Err(format!("operator '{}' already exists", username));
+                return Err(format!("operator '{}' already exists", username).into());
             }
 
             // Insert operator
@@ -1986,7 +2072,7 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
     Ok(())
 }
 
-async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), String> {
+async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliError> {
     use prefixd::db::RepositoryTrait;
 
     let database_url =
@@ -2151,14 +2237,14 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), Stri
                 }
             }
             if status != "active" {
-                return Err(format!("token '{}' is {status}", token.name));
+                return Err(format!("token '{}' is {status}", token.name).into());
             }
         }
     }
     Ok(())
 }
 
-async fn cmd_migrations(format: OutputFormat) -> Result<(), String> {
+async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
     let database_url =
         std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL environment variable not set")?;
 
@@ -2478,7 +2564,7 @@ mod tests {
         });
         let result = submit_diversion(&client, body, preview["confirmation"].as_str()).await;
         let request = server.await.unwrap();
-        assert!(result.unwrap_err().contains("request failed"));
+        assert!(result.unwrap_err().to_string().contains("request failed"));
         assert!(request.starts_with("POST /v1/vpn/diversions/preview "));
     }
 
@@ -2704,7 +2790,12 @@ mod tests {
         let result = cmd_manual_mitigation(&client, rule, true, false).await;
         server.abort();
         let _ = server.await;
-        assert!(result.unwrap_err().contains("did not acknowledge"));
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("did not acknowledge")
+        );
         assert_eq!(*paths.lock().unwrap(), ["/v1/vpn/mitigations/preview"]);
     }
 
@@ -2820,7 +2911,8 @@ mod tests {
                     Commands::Safelist(cmd) => cmd_safelist(&client, cmd, cli.format).await,
                     _ => unreachable!(),
                 }
-                .unwrap_err();
+                .unwrap_err()
+                .to_string();
                 let expected = if status == axum::http::StatusCode::FORBIDDEN {
                     "403 Forbidden: permission denied"
                 } else {
@@ -2844,11 +2936,12 @@ mod tests {
                 reqwest::StatusCode::FORBIDDEN,
                 Some("operator role required".into()),
                 Some("API token")
-            ),
+            )
+            .to_string(),
             "403 Forbidden: operator role required"
         );
         assert_eq!(
-            format_http_error(reqwest::StatusCode::BAD_GATEWAY, None, None),
+            format_http_error(reqwest::StatusCode::BAD_GATEWAY, None, None).to_string(),
             "502 Bad Gateway: unknown error"
         );
     }
@@ -2861,13 +2954,22 @@ mod tests {
         async fn every_method(client: &Client, path: &str) -> [String; 4] {
             let body = serde_json::json!({});
             [
-                client.get::<serde_json::Value>(path).await.unwrap_err(),
+                client
+                    .get::<serde_json::Value>(path)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
                 client
                     .post::<serde_json::Value>(path, &body)
                     .await
-                    .unwrap_err(),
-                client.post_empty(path, &body).await.unwrap_err(),
-                client.delete(path).await.unwrap_err(),
+                    .unwrap_err()
+                    .to_string(),
+                client
+                    .post_empty(path, &body)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                client.delete(path).await.unwrap_err().to_string(),
             ]
         }
         const TOKEN: &str = "prefixd_hintcanarytokenAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -2924,8 +3026,187 @@ mod tests {
         server.abort();
         let _ = server.await;
         for message in [Some("unauthorized: authentication required".into()), None] {
-            let err = format_http_error(reqwest::StatusCode::UNAUTHORIZED, message, None);
+            let err =
+                format_http_error(reqwest::StatusCode::UNAUTHORIZED, message, None).to_string();
             assert!(err.contains(HINT), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_statuses_choose_exit_codes_without_reading_message_text() {
+        let app = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            let code: u16 = uri.path().trim_start_matches('/').parse().unwrap();
+            (
+                axum::http::StatusCode::from_u16(code).unwrap(),
+                axum::Json(serde_json::json!({
+                    "error": "connection refused; not found; authentication failed"
+                })),
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::new(base, None).unwrap();
+        let body = serde_json::json!({});
+        for (status, code) in [
+            (reqwest::StatusCode::BAD_REQUEST, 6),
+            (reqwest::StatusCode::UNPROCESSABLE_ENTITY, 6),
+            (reqwest::StatusCode::UNAUTHORIZED, 4),
+            (reqwest::StatusCode::FORBIDDEN, 4),
+            (reqwest::StatusCode::NOT_FOUND, 5),
+            (reqwest::StatusCode::CONFLICT, 1),
+            (reqwest::StatusCode::INTERNAL_SERVER_ERROR, 1),
+        ] {
+            let path = format!("/{}", status.as_u16());
+            let errors = [
+                client.get::<serde_json::Value>(&path).await.unwrap_err(),
+                client
+                    .post::<serde_json::Value>(&path, &body)
+                    .await
+                    .unwrap_err(),
+                client.post_empty(&path, &body).await.unwrap_err(),
+                client.delete(&path).await.unwrap_err(),
+            ];
+            for error in errors {
+                assert_eq!(error.code(), code, "{status}: {error}");
+            }
+        }
+        assert_eq!(
+            format_http_error(
+                reqwest::StatusCode::NOT_FOUND,
+                Some("401 Unauthorized: could not connect".into()),
+                None,
+            )
+            .code(),
+            5
+        );
+        assert_eq!(
+            format_http_error(
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                Some("not found".into()),
+                None,
+            )
+            .code(),
+            1
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn transport_failures_use_exit_code_three_and_other_failures_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let client = Client::new(format!("http://{addr}"), None).unwrap();
+        let error = client
+            .get::<serde_json::Value>("/v1/health")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+
+        let app = axum::Router::new()
+            .route(
+                "/slow",
+                axum::routing::get(|| async {
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .route("/invalid", axum::routing::get(|| async { "not json" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut client = Client::new(base, None).unwrap();
+        client.http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .unwrap();
+        let error = client.get::<serde_json::Value>("/slow").await.unwrap_err();
+        assert_eq!(error.code(), 3, "{error}");
+        let error = client
+            .get::<serde_json::Value>("/invalid")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), 1, "{error}");
+        server.abort();
+        let _ = server.await;
+        assert_eq!(CliError::failure("local validation refusal").code(), 1);
+    }
+
+    #[tokio::test]
+    async fn diversion_preview_and_create_statuses_map_to_exit_codes() {
+        for (preview_status, create_status, expected, paths) in [
+            (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::http::StatusCode::OK,
+                4,
+                &["/v1/vpn/diversions/preview"][..],
+            ),
+            (
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                axum::http::StatusCode::OK,
+                6,
+                &["/v1/vpn/diversions/preview"][..],
+            ),
+            (
+                axum::http::StatusCode::OK,
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                6,
+                &["/v1/vpn/diversions/preview", "/v1/vpn/diversions"][..],
+            ),
+            (
+                axum::http::StatusCode::OK,
+                axum::http::StatusCode::NOT_FOUND,
+                5,
+                &["/v1/vpn/diversions/preview", "/v1/vpn/diversions"][..],
+            ),
+        ] {
+            let (body, preview) = diversion_cli_fixture("ipv4");
+            let confirmation = preview["confirmation"].as_str().unwrap().to_string();
+            let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let preview_requests = received.clone();
+            let create_requests = received.clone();
+            let preview_body = preview.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/v1/vpn/diversions/preview",
+                    axum::routing::post(move || {
+                        let requests = preview_requests.clone();
+                        let preview = preview_body.clone();
+                        async move {
+                            requests.lock().unwrap().push("/v1/vpn/diversions/preview");
+                            (preview_status, axum::Json(preview))
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/vpn/diversions",
+                    axum::routing::post(move || {
+                        let requests = create_requests.clone();
+                        async move {
+                            requests.lock().unwrap().push("/v1/vpn/diversions");
+                            (
+                                create_status,
+                                axum::Json(serde_json::json!({"created": true})),
+                            )
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client =
+                Client::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let error = submit_diversion(&client, body, Some(&confirmation))
+                .await
+                .unwrap_err();
+            server.abort();
+            let _ = server.await;
+            assert_eq!(
+                error.code(),
+                expected,
+                "{preview_status}/{create_status}: {error}"
+            );
+            assert_eq!(*received.lock().unwrap(), paths);
         }
     }
 
