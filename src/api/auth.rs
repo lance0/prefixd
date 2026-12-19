@@ -15,6 +15,7 @@ use axum::http::{
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
+use tracing::Instrument;
 
 use super::handlers::AppError;
 use crate::AppState;
@@ -182,11 +183,18 @@ impl AuthPrincipal {
                             token.token_id,
                             token.name.clone(),
                         );
-                        tokio::spawn(async move {
-                            if fence.is_active() {
-                                crate::auth::token::record_use(repo.as_ref(), id, &name, now).await;
+                        // The stamp is best-effort and runs after the request,
+                        // so give its failure line this request's ID.
+                        let span = tracing::Span::current();
+                        tokio::spawn(
+                            async move {
+                                if fence.is_active() {
+                                    crate::auth::token::record_use(repo.as_ref(), id, &name, now)
+                                        .await;
+                                }
                             }
-                        });
+                            .instrument(span),
+                        );
                     }
                     Some(token_principal(token)?)
                 }

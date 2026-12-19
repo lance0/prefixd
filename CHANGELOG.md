@@ -38,6 +38,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Request IDs now cover every response and the work it starts.** A `429`
+  from the rate limiter, an early `413` for an oversized body, and a directory
+  callback refused before its session is saved now echo `x-request-id` and log
+  under it. The rate-limit warning, scrubber changes, alert delivery and the
+  API-token use stamp keep the ID of the request that caused them. A WebSocket
+  connection starts after the request ends and never holds the request span.
 - On the Mitigations page, `n` and **Mitigate now** in the command palette
   reopen the form without clearing filters. On phones, each audit entry gives
   the actor a full line instead of squeezing the name between columns.
