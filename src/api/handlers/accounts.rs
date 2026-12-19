@@ -431,10 +431,14 @@ pub async fn delete_operator(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let deleted = state.repo.delete_operator(id).await.map_err(|e| {
-        tracing::error!(target: "prefixd::api::handlers", error = %e, "delete_operator failed");
-        e.status_code()
-    })?;
+    let deleted = state
+        .repo
+        .delete_operator(id, &admin.username)
+        .await
+        .map_err(|e| {
+            tracing::error!(target: "prefixd::api::handlers", error = %e, "delete_operator failed");
+            e.status_code()
+        })?;
 
     if deleted {
         tracing::info!(target: "prefixd::api::handlers", operator_id = %id, deleted_by = %admin.username, "operator deleted");

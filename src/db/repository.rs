@@ -424,11 +424,12 @@ impl Repository {
         writer: &AccessWriter,
         required: &OperatorRole,
         target: Option<Uuid>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, String)> {
         let permitted = |role: &str| {
             role.parse::<OperatorRole>()
                 .is_ok_and(|role| role.has_permission(required))
         };
+        let mut actor_name = None;
         if let AccessWriter::Session(ActingSession::Directory {
             identity_id,
             grant_id,
@@ -455,6 +456,7 @@ impl Repository {
             if !role.is_some_and(|role| permitted(&role)) {
                 return Err(session_ended());
             }
+            actor_name = Some(crate::domain::directory_actor(*identity_id));
         }
         let actor = match writer {
             AccessWriter::Session(ActingSession::Local {
@@ -464,11 +466,11 @@ impl Repository {
             _ => None,
         };
         let ids: Vec<Uuid> = actor.iter().map(|(id, _)| *id).chain(target).collect();
-        let locked: Vec<(Uuid, String, String)> = if ids.is_empty() {
+        let locked: Vec<(Uuid, String, String, String)> = if ids.is_empty() {
             Vec::new()
         } else {
             sqlx::query_as(
-                "SELECT operator_id, password_hash, role FROM operators \
+                "SELECT operator_id, username, password_hash, role FROM operators \
                  WHERE operator_id = ANY($1) ORDER BY operator_id FOR UPDATE",
             )
             .bind(&ids)
@@ -478,15 +480,20 @@ impl Repository {
         if let Some((actor, signed_in_with)) = actor {
             // Compared here, so the hash is not a query parameter, which
             // PostgreSQL can log.
-            let current = locked.iter().any(|(id, hash, role)| {
+            let current = locked.iter().find(|(id, _, hash, role)| {
                 *id == actor && hash == signed_in_with.expose_secret() && permitted(role)
             });
-            if !current {
+            let Some((_, username, _, _)) = current else {
                 return Err(session_ended());
-            }
+            };
+            actor_name = Some(username.clone());
         }
         Self::check_access_writer(tx, writer).await?;
-        Ok(target.is_none_or(|target| locked.iter().any(|(id, ..)| *id == target)))
+        let actor_name = actor_name.unwrap_or_else(|| "prefixdctl".to_string());
+        Ok((
+            target.is_none_or(|target| locked.iter().any(|(id, ..)| *id == target)),
+            actor_name,
+        ))
     }
 
     /// Check the acting session's expiry after the latest lock wait. A write
@@ -1970,7 +1977,8 @@ impl RepositoryTrait for Repository {
         writer: &AccessWriter,
     ) -> Result<Operator> {
         let mut tx = self.pool.begin().await?;
-        Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
+        let (_, actor) =
+            Self::lock_access_writer(&mut tx, writer, &OperatorRole::Admin, None).await?;
         // Keeps the transaction usable, so an ended session is reported first.
         let row = sqlx::query_as::<_, OperatorRow>(
             r#"
@@ -1986,11 +1994,16 @@ impl RepositoryTrait for Repository {
         .bind(created_by)
         .fetch_optional(&mut *tx)
         .await?;
-        Self::check_access_writer(&mut tx, writer).await?;
         let Some(row) = row else {
+            Self::check_access_writer(&mut tx, writer).await?;
             return Err(PrefixdError::Conflict("username already exists".into()));
         };
-        let operator = row.try_into()?;
+        let operator: Operator = row.try_into()?;
+        let role = operator.role.to_string();
+        let audit =
+            AuditEntry::operator_created(&actor, operator.operator_id, &operator.username, &role);
+        Self::insert_audit_on(&mut tx, &audit).await?;
+        Self::check_access_writer(&mut tx, writer).await?;
         tx.commit().await?;
         Ok(operator)
     }
@@ -2017,38 +2030,43 @@ impl RepositoryTrait for Repository {
         };
         let writer = AccessWriter::Session(session.clone());
         let mut tx = self.pool.begin().await?;
-        if !Self::lock_access_writer(&mut tx, &writer, &required, Some(id)).await? {
+        let (exists, actor) =
+            Self::lock_access_writer(&mut tx, &writer, &required, Some(id)).await?;
+        if !exists {
             return Ok(None);
         }
-        let username = sqlx::query_scalar(
+        let username: String = sqlx::query_scalar(
             "UPDATE operators SET password_hash = $1 WHERE operator_id = $2 RETURNING username",
         )
         .bind(password_hash)
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
+        let audit = AuditEntry::operator_password_changed(&actor, id, &username, own);
+        Self::insert_audit_on(&mut tx, &audit).await?;
         Self::check_access_writer(&mut tx, &writer).await?;
         tx.commit().await?;
         Ok(Some(username))
     }
 
-    async fn delete_operator(&self, id: Uuid) -> Result<bool> {
+    async fn delete_operator(&self, id: Uuid, actor: &str) -> Result<bool> {
         // READ COMMITTED, so a row another delete removed while this statement
         // waited for its lock drops out of the result. The target may not be an
         // Admin. Locking it here too keeps every operator lock in ID order, so
         // two of these transactions cannot deadlock.
         let mut tx = self.pool.begin().await?;
-        let locked: Vec<(Uuid, String)> = sqlx::query_as(
-            "SELECT operator_id, role FROM operators WHERE role = 'admin' OR operator_id = $1 \
-             ORDER BY operator_id FOR UPDATE",
+        let locked: Vec<(Uuid, String, String)> = sqlx::query_as(
+            "SELECT operator_id, username, role FROM operators \
+             WHERE role = 'admin' OR operator_id = $1 ORDER BY operator_id FOR UPDATE",
         )
         .bind(id)
         .fetch_all(&mut *tx)
         .await?;
-        if !locked.iter().any(|(operator, _)| *operator == id) {
+        let Some((_, username, role)) = locked.iter().find(|(operator, _, _)| *operator == id)
+        else {
             return Ok(false);
-        }
-        if locked == [(id, OperatorRole::Admin.to_string())] {
+        };
+        if locked.len() == 1 && locked[0].0 == id && locked[0].2.as_str() == "admin" {
             return Err(PrefixdError::Conflict(
                 "the last local admin cannot be deleted".into(),
             ));
@@ -2061,6 +2079,8 @@ impl RepositoryTrait for Repository {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        let audit = AuditEntry::operator_deleted(actor, id, username, role);
+        Self::insert_audit_on(&mut tx, &audit).await?;
         tx.commit().await?;
         Ok(true)
     }
@@ -2211,7 +2231,7 @@ impl RepositoryTrait for Repository {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn delete_sso_account(&self, identity_id: Uuid) -> Result<bool> {
+    async fn delete_sso_account(&self, identity_id: Uuid, actor: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         // Lock the account before deleting grants: a sign-in that holds the
         // lock commits first, and a later statement then sees its grant.
@@ -2246,6 +2266,8 @@ impl RepositoryTrait for Repository {
             .bind(identity_id)
             .execute(&mut *tx)
             .await?;
+        let audit = AuditEntry::sso_account_deleted(actor, identity_id);
+        Self::insert_audit_on(&mut tx, &audit).await?;
         tx.commit().await?;
         Ok(true)
     }

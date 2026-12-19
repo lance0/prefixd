@@ -485,7 +485,7 @@ async fn a_write_and_an_ending_session_commit_in_either_order() {
                 if logout {
                     repo.delete_oidc_grant(grant).await.unwrap();
                 } else {
-                    assert!(repo.delete_sso_account(account).await.unwrap());
+                    assert!(repo.delete_sso_account(account, "admin").await.unwrap());
                 }
                 repo.get_operator_by_username("new").await.unwrap()
             })
@@ -512,7 +512,7 @@ async fn a_write_and_an_ending_session_commit_in_either_order() {
                 if logout {
                     repo.delete_oidc_grant(grant).await.unwrap();
                 } else {
-                    assert!(repo.delete_sso_account(account).await.unwrap());
+                    assert!(repo.delete_sso_account(account, "admin").await.unwrap());
                 }
             })
         };
@@ -663,7 +663,7 @@ async fn password_resets_and_deletions_do_not_deadlock() {
         .unwrap();
     let gate = pause(&ctx.pool, "DELETE", "notification_preferences").await;
     let repo = ctx.repo.clone();
-    let deleting = tokio::spawn(async move { repo.delete_operator(target).await });
+    let deleting = tokio::spawn(async move { repo.delete_operator(target, "admin").await });
     blocked(&ctx.pool, 1).await;
     let resetting = Write::Password(target).spawn(&ctx, &admin);
     blocked(&ctx.pool, 2).await;
@@ -688,7 +688,7 @@ async fn password_resets_and_deletions_do_not_deadlock() {
     let resetting = Write::Password(target).spawn(&ctx, &admin);
     blocked(&ctx.pool, 1).await;
     let repo = ctx.repo.clone();
-    let deleting = tokio::spawn(async move { repo.delete_operator(target).await });
+    let deleting = tokio::spawn(async move { repo.delete_operator(target, "admin").await });
     blocked(&ctx.pool, 2).await;
     gate.rollback().await.unwrap();
     assert!(resetting.await.unwrap().unwrap());
@@ -708,7 +708,7 @@ async fn a_local_session_and_its_end_commit_in_either_order() {
                 let (repo, root) = (ctx.repo.clone(), root.clone());
                 tokio::spawn(async move {
                     let ended = if delete {
-                        repo.delete_operator(actor).await
+                        repo.delete_operator(actor, "admin").await
                     } else {
                         let username = repo.update_operator_password(actor, "ended", &root);
                         username.await.map(|username| username.is_some())
@@ -808,7 +808,7 @@ async fn a_deletion_that_waits_for_its_target_holds_no_other_row() {
     let resetting = Write::Password(target).spawn(&ctx, &admin);
     blocked(&ctx.pool, 1).await;
     let repo = ctx.repo.clone();
-    let deleting = tokio::spawn(async move { repo.delete_operator(target).await });
+    let deleting = tokio::spawn(async move { repo.delete_operator(target, "admin").await });
     blocked(&ctx.pool, 2).await;
     gate.rollback().await.unwrap();
     let (reset, deleted) = (resetting.await.unwrap(), deleting.await.unwrap());

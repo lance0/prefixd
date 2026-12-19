@@ -1962,10 +1962,9 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                 );
             }
             // Validate role
-            let role_lower = role.to_lowercase();
-            if role_lower != "admin" && role_lower != "operator" && role_lower != "viewer" {
-                return Err("role must be 'admin', 'operator', or 'viewer'".into());
-            }
+            let role: prefixd::domain::OperatorRole = role
+                .parse()
+                .map_err(|_| "role must be 'admin', 'operator', or 'viewer'".to_string())?;
 
             // Get password (prompt if not provided)
             let password = match password {
@@ -1988,48 +1987,41 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                 .map_err(|e| format!("failed to hash password: {}", e))?
                 .to_string();
 
-            // Check if username exists
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM operators WHERE username = $1)")
-                    .bind(&username)
-                    .fetch_one(&pool)
-                    .await
-                    .map_err(|e| format!("database error: {}", e))?;
+            use prefixd::db::RepositoryTrait;
 
-            if exists {
-                return Err(format!("operator '{}' already exists", username).into());
-            }
+            let repo = prefixd::db::Repository::new(pool.clone());
+            let operator = repo
+                .create_operator(
+                    &username,
+                    &password_hash,
+                    role,
+                    None,
+                    &prefixd::domain::AccessWriter::LocalCli,
+                )
+                .await
+                .map_err(|e| match e {
+                    prefixd::error::PrefixdError::Conflict(_) => {
+                        format!("operator '{}' already exists", username)
+                    }
+                    e => format!("failed to create operator: {}", e),
+                })?;
 
-            // Insert operator
-            let id: uuid::Uuid = sqlx::query_scalar(
-                r#"
-                INSERT INTO operators (username, password_hash, role)
-                VALUES ($1, $2, $3)
-                RETURNING operator_id
-                "#,
-            )
-            .bind(&username)
-            .bind(&password_hash)
-            .bind(&role_lower)
-            .fetch_one(&pool)
-            .await
-            .map_err(|e| format!("failed to create operator: {}", e))?;
-
+            let role = operator.role.to_string();
             match format {
                 OutputFormat::Json => {
                     println!(
                         "{}",
                         serde_json::json!({
-                            "id": id.to_string(),
-                            "username": username,
-                            "role": role_lower
+                            "id": operator.operator_id.to_string(),
+                            "username": operator.username,
+                            "role": role
                         })
                     );
                 }
                 OutputFormat::Table => {
                     println!(
                         "Created operator '{}' (id: {}, role: {})",
-                        username, id, role_lower
+                        operator.username, operator.operator_id, role
                     );
                 }
             }
