@@ -288,10 +288,12 @@ pub trait RepositoryTrait: Send + Sync {
     async fn list_events_filtered(&self, params: &EventListParams) -> Result<Vec<AttackEvent>>;
     /// Record what ingestion did with a stored event, preserving committed
     /// mitigation IDs. Final outcomes are write-once; a failed ban may recover.
+    /// `fence` is checked right before COMMIT, as for `begin_withdrawal`.
     async fn record_event_outcome(
         &self,
         event_id: Uuid,
         record: &crate::domain::EventOutcomeRecord,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
 
     // Audit Log

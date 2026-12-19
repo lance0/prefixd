@@ -1228,8 +1228,9 @@ pub(crate) async fn handle_unban_with_selection(
     .await
     .map_err(AppError)?;
     if let Some(error) = failure {
-        state.fence.ensure_epoch(fence_epoch).map_err(AppError)?;
         audit_refusal(&state, grant, &event, &error, None, true).await;
+        // The audit write can wait too.
+        state.fence.ensure_epoch(fence_epoch).map_err(AppError)?;
         return Err(AppError(error));
     }
     Ok(unban_answer(
@@ -1671,7 +1672,11 @@ async fn complete_unban_targets(
     };
     // Write-once: a resend fills an outcome the first attempt never wrote.
     state.fence.ensure_epoch(fence_epoch)?;
-    record_event_outcome(state, event_id, &record).await;
+    let held = Some((state.fence.as_ref(), fence_epoch));
+    record_event_outcome(state, event_id, &record, held).await;
+    // Whatever that write did, a controller that lost the fence meanwhile
+    // neither answers nor audits a refusal.
+    state.fence.ensure_epoch(fence_epoch)?;
     Ok((ids, failure))
 }
 
@@ -1730,7 +1735,7 @@ pub(crate) async fn handle_ban(
             (None, None) => None,
         };
         if let Some(record) = record {
-            record_event_outcome(&state, event.event_id, &record).await;
+            record_event_outcome(&state, event.event_id, &record, None).await;
         }
     }
     drop(mitigation_guard);
@@ -1787,10 +1792,17 @@ async fn audit_refusal(
     }
 }
 
-async fn record_event_outcome(state: &AppState, event_id: Uuid, record: &EventOutcomeRecord) {
+/// Best effort: a failure is logged. `fence` stops the write of a controller
+/// that lost it; that caller checks the epoch itself before it answers.
+async fn record_event_outcome(
+    state: &AppState,
+    event_id: Uuid,
+    record: &EventOutcomeRecord,
+    fence: Option<crate::fence::HeldEpoch<'_>>,
+) {
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        state.repo.record_event_outcome(event_id, record),
+        state.repo.record_event_outcome(event_id, record, fence),
     )
     .await
     {
@@ -8029,6 +8041,19 @@ mod unban_hold_tests {
         )
     }
 
+    /// Another controller commits the decision for `u1` and stops there.
+    async fn commit_elsewhere(f: &Fixture) {
+        let committed = Arc::new(crate::db::MockPause::default());
+        *f.repo.after_unban_commit.lock().unwrap() = Some(committed.clone());
+        let other = peer(f);
+        let stopped = tokio::spawn(async move {
+            let grant = crate::api::auth::SourceGrant::for_test(SOURCE);
+            handle_unban(other, &grant, unban_input("u1")).await
+        });
+        committed.entered.notified().await;
+        stopped.abort();
+    }
+
     /// After losing the fence, a controller answers no unban, completes no
     /// withdrawal and records no outcome or refusal, even if it has the fence
     /// back. The saved intent waits for whoever holds the fence.
@@ -8063,7 +8088,6 @@ mod unban_hold_tests {
                         *f.repo.after_unban_lookup.lock().unwrap() = Some(lookup.clone());
                         spawn_unban(&f, "u1")
                     };
-                    // Another controller commits the decision and stops there.
                     let record = async {
                         if target == "legacy" {
                             let event = AttackEvent::from_input(unban_input("u1"));
@@ -8074,14 +8098,7 @@ mod unban_hold_tests {
                                 .unwrap();
                             return;
                         }
-                        *f.repo.after_unban_commit.lock().unwrap() = Some(committed.clone());
-                        let other = peer(&f);
-                        let stopped = tokio::spawn(async move {
-                            let grant = crate::api::auth::SourceGrant::for_test(SOURCE);
-                            handle_unban(other, &grant, unban_input("u1")).await
-                        });
-                        committed.entered.notified().await;
-                        stopped.abort();
+                        commit_elsewhere(&f).await;
                     };
                     let (stale, pause) = match path {
                         Path::Replay => {
@@ -8138,28 +8155,97 @@ mod unban_hold_tests {
         }
     }
 
-    /// The refusal's audit entry has its own check after the event outcome.
+    /// Losing the fence while a replay's outcome is written stores no outcome
+    /// and answers `503`, whether that write succeeds, fails or times out.
     #[tokio::test]
-    async fn a_fence_lost_after_the_outcome_audits_no_refusal() {
-        for regained in [false, true] {
-            let f = fixture(0, 600);
-            ban(&f, "b1").await;
-            let mut owner = only_row(&f).await;
-            owner.mitigation_id = Uuid::new_v4();
-            owner.triggering_event_id = Uuid::new_v4();
-            f.repo.insert_mitigation(&owner).await.unwrap();
-            let pause = Arc::new(crate::db::MockPause::default());
-            *f.repo.before_event_outcome.lock().unwrap() = Some(pause.clone());
-            let request = spawn_unban(&f, "u1");
-            pause.entered.notified().await;
-            f.state.fence.set(false);
-            f.state.fence.set(regained);
-            pause.release.notify_one();
-            assert!(matches!(
-                request.await.unwrap(),
-                Err(AppError(PrefixdError::Standby))
-            ));
-            assert!(audit(&f).await.iter().all(|entry| entry.action != "reject"));
+    async fn a_fence_lost_during_the_outcome_write_answers_no_replay() {
+        for write in ["succeeds", "fails", "times out"] {
+            for (hold, status) in [(0, "no_active_mitigation"), (300, "unban_deferred")] {
+                for regained in [false, true] {
+                    let case = format!("the write {write}, {status}, regained {regained}");
+                    let f = fixture(hold, 600);
+                    if hold > 0 {
+                        ban(&f, "b1").await;
+                    }
+                    commit_elsewhere(&f).await;
+                    let before = ledger(&f).await;
+                    let pause = Arc::new(crate::db::MockPause::default());
+                    *f.repo.before_event_outcome.lock().unwrap() = Some(pause.clone());
+                    let replay = spawn_unban(&f, "u1");
+                    pause.entered.notified().await;
+                    f.state.fence.set(false);
+                    f.state.fence.set(regained);
+                    f.repo.fail_event_outcomes.store(write == "fails", SeqCst);
+                    let timeout = write == "times out";
+                    if timeout {
+                        // Nothing releases the write, so time moves to its deadline.
+                        tokio::time::pause();
+                    } else {
+                        pause.release.notify_one();
+                    }
+                    let answer = replay.await.unwrap();
+                    if timeout {
+                        tokio::time::resume();
+                    }
+                    assert!(
+                        matches!(answer, Err(AppError(PrefixdError::Standby))),
+                        "{case}: {:?}",
+                        answer.map(|(status, _)| status).map_err(|AppError(e)| e)
+                    );
+                    assert_eq!(ledger(&f).await, before, "{case}");
+
+                    f.state.fence.set(true);
+                    f.repo.fail_event_outcomes.store(false, SeqCst);
+                    assert_eq!(unban(&f, "u1").await.status, status, "{case}");
+                    let params = ListParams {
+                        limit: 100,
+                        ..Default::default()
+                    };
+                    let events = f.repo.list_events(&params).await.unwrap();
+                    let stored = events.iter().find(|event| event.action == "unban").unwrap();
+                    assert_eq!(stored.outcome.outcome.as_str(), status, "{case}");
+                }
+            }
+        }
+    }
+
+    /// A refusal answers `503` if the fence is lost while its outcome or its
+    /// audit entry is written. Only the first stops the audit entry.
+    #[tokio::test]
+    async fn a_fence_lost_while_recording_a_refusal_answers_standby() {
+        for during_audit in [false, true] {
+            for regained in [false, true] {
+                let f = fixture(0, 600);
+                ban(&f, "b1").await;
+                let mut owner = only_row(&f).await;
+                owner.mitigation_id = Uuid::new_v4();
+                owner.triggering_event_id = Uuid::new_v4();
+                f.repo.insert_mitigation(&owner).await.unwrap();
+                let fence = f.state.fence.clone();
+                let flip = move || {
+                    fence.set(false);
+                    fence.set(regained);
+                };
+                let request = if during_audit {
+                    *f.repo.on_audit.lock().unwrap() = Some(Box::new(flip));
+                    spawn_unban(&f, "u1")
+                } else {
+                    let pause = Arc::new(crate::db::MockPause::default());
+                    *f.repo.before_event_outcome.lock().unwrap() = Some(pause.clone());
+                    let request = spawn_unban(&f, "u1");
+                    pause.entered.notified().await;
+                    flip();
+                    pause.release.notify_one();
+                    request
+                };
+                let answer = request.await.unwrap();
+                assert!(
+                    matches!(answer, Err(AppError(PrefixdError::Standby))),
+                    "during audit {during_audit}, regained {regained}"
+                );
+                let audited = audit(&f).await.iter().any(|entry| entry.action == "reject");
+                assert_eq!(audited, during_audit);
+            }
         }
     }
 

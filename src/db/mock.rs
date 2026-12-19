@@ -53,6 +53,9 @@ pub struct MockRepository {
     /// Runs after a withdrawal's checks, before its last fence check.
     #[cfg(test)]
     pub before_withdrawal_commit: MockHook,
+    /// Runs inside the next direct audit write.
+    #[cfg(test)]
+    pub on_audit: MockHook,
     /// COMMIT was sent, rolled back, and the caller saw only an error.
     #[cfg(test)]
     pub fail_unban_commit: std::sync::atomic::AtomicBool,
@@ -335,6 +338,8 @@ impl MockRepository {
             before_unban_commit: Default::default(),
             #[cfg(test)]
             before_withdrawal_commit: Default::default(),
+            #[cfg(test)]
+            on_audit: Default::default(),
             #[cfg(test)]
             fail_unban_commit: Default::default(),
             #[cfg(test)]
@@ -1095,6 +1100,7 @@ impl RepositoryTrait for MockRepository {
         &self,
         event_id: Uuid,
         record: &crate::domain::EventOutcomeRecord,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         #[cfg(test)]
         pause_once(&self.before_event_outcome).await;
@@ -1103,6 +1109,9 @@ impl RepositoryTrait for MockRepository {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(PrefixdError::Internal("seeded outcome failure".into()));
+        }
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
         }
         let mut events = self.events.lock().unwrap();
         if let Some(event) = events.iter_mut().find(|e| e.event_id == event_id)
@@ -1200,6 +1209,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
+        #[cfg(test)]
+        run_once(&self.on_audit);
         self.audit.lock().unwrap().push(entry.clone());
         Ok(())
     }

@@ -1251,6 +1251,7 @@ impl RepositoryTrait for Repository {
         &self,
         event_id: Uuid,
         record: &crate::domain::EventOutcomeRecord,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         // As for bounded reads, finish BEGIN even if the caller's deadline
         // drops this future; the detached result then rolls back normally.
@@ -1278,6 +1279,9 @@ impl RepositoryTrait for Repository {
         .bind(&record.outcome_mitigation_ids)
         .execute(&mut *tx)
         .await?;
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -4184,6 +4188,50 @@ mod unban_plan_under_lock {
             assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
         }
 
+        // Nor does it write the event's outcome after waiting for the row.
+        let record = crate::domain::EventOutcomeRecord::new(
+            crate::domain::EventOutcome::Withdrawn,
+            None,
+            vec![target.mitigation_id],
+        );
+        let recorded = async || {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT outcome FROM events WHERE event_id = $1",
+            )
+            .bind(replay.event_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        for regained in [false, true] {
+            let fence = ControllerFence::new(true);
+            let held = Some((&fence, fence.epoch().unwrap()));
+            let mut barrier = pool.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM events WHERE event_id = $1 FOR UPDATE")
+                .bind(replay.event_id)
+                .execute(&mut *barrier)
+                .await
+                .unwrap();
+            let outcome = while_waiting(
+                &pool,
+                "UPDATE events SET outcome%",
+                repo.record_event_outcome(replay.event_id, &record, held),
+                async {
+                    fence.set(false);
+                    fence.set(regained);
+                    barrier.rollback().await.unwrap();
+                },
+            )
+            .await;
+            assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+            assert_eq!(recorded().await, None);
+        }
+        let fence = ControllerFence::new(true);
+        repo.record_event_outcome(replay.event_id, &record, Some((&fence, 0)))
+            .await
+            .unwrap();
+        assert_eq!(recorded().await.as_deref(), Some("withdrawn"));
+
         // The ban lookup locks its row under the caller's read deadline: with
         // too little time left for a statement, it sends none.
         std::sync::Arc::new(Repository::new(pool.clone()))
@@ -4262,6 +4310,34 @@ mod unban_plan_under_lock {
                     .any(|request| request.mitigation_id == target.mitigation_id)
             };
             assert!(!pending().await, "{victim}");
+
+            // Losing it during the owner read refuses before the row lock,
+            // which the barrier still holds: only its table lock is released.
+            fence.set(true);
+            let epoch = fence.epoch().unwrap();
+            let mut barrier = pool.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
+                .bind(target.mitigation_id)
+                .execute(&mut *barrier)
+                .await
+                .unwrap();
+            sqlx::raw_sql("SAVEPOINT reads; LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+                .execute(&mut *barrier)
+                .await
+                .unwrap();
+            let outcome = while_waiting(&pool, "%FROM mitigations%", persist(epoch), async {
+                fence.set(false);
+                fence.set(regained);
+                sqlx::raw_sql("ROLLBACK TO SAVEPOINT reads")
+                    .execute(&mut *barrier)
+                    .await
+                    .unwrap();
+            })
+            .await;
+            // Waiting for the row would end in a lock timeout instead.
+            assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+            barrier.rollback().await.unwrap();
+
             fence.set(true);
             persist(fence.epoch().unwrap()).await.unwrap();
             assert!(pending().await, "{victim}");

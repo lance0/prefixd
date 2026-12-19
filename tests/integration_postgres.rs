@@ -8198,7 +8198,7 @@ async fn test_event_outcomes_replay_filter_and_write_once_postgres_mock_parity()
         repo.insert_event(&mitigated).await.unwrap();
         repo.insert_event(&refused).await.unwrap();
         let record = EventOutcomeRecord::new(EventOutcome::Mitigated, None, vec![mitigation_id]);
-        repo.record_event_outcome(mitigated.event_id, &record)
+        repo.record_event_outcome(mitigated.event_id, &record, None)
             .await
             .unwrap();
         let refusal = EventOutcomeRecord::new(
@@ -8206,11 +8206,11 @@ async fn test_event_outcomes_replay_filter_and_write_once_postgres_mock_parity()
             Some("guardrail violation: no allowed ports for service".into()),
             Vec::new(),
         );
-        repo.record_event_outcome(refused.event_id, &refusal)
+        repo.record_event_outcome(refused.event_id, &refusal, None)
             .await
             .unwrap();
         // Written once.
-        repo.record_event_outcome(refused.event_id, &record)
+        repo.record_event_outcome(refused.event_id, &record, None)
             .await
             .unwrap();
 

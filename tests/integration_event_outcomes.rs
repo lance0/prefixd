@@ -218,6 +218,7 @@ async fn each_handled_outcome_is_recorded_once() {
     repo.record_event_outcome(
         id,
         &prefixd::domain::EventOutcomeRecord::new(EventOutcome::Mitigated, None, Vec::new()),
+        None,
     )
     .await
     .unwrap();

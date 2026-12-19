@@ -247,6 +247,7 @@ async fn postgres_failed_final_outcome_never_erases_committed_admission() {
                 Some("503 Service Unavailable; see controller logs".into()),
                 Vec::new(),
             ),
+            None,
         )
         .await
         .unwrap();
@@ -667,6 +668,7 @@ async fn postgres_outcome_write_is_bounded_while_event_row_stays_locked() {
                 Some("attempt interrupted".into()),
                 Vec::new(),
             ),
+            None,
         )
         .await
     });

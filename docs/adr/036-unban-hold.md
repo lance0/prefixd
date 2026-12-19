@@ -205,8 +205,9 @@ and a replay after a re-ban answers without a `409` loop.
   shortens renewal for another rule.
 - **Fence epoch.** An unban records the controller fence's loss epoch when it
   takes the lifecycle mutex, and checks it again immediately before `COMMIT`,
-  before it answers from a stored decision, before it completes each withdrawal
-  and before it records an outcome or a refusal. An expiry or repair pass
+  before it answers from a stored decision, before it completes each withdrawal,
+  immediately before it commits an outcome, before it audits a refusal and
+  before it answers. An expiry or repair pass
   records the epoch before it reads its inventory, and checks it after it takes
   the mutex and, when it persists a withdrawal, immediately before `COMMIT`.
   Losing the fence in between stops the work, even if the same process has taken

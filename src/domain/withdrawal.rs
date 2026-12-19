@@ -624,6 +624,11 @@ async fn persist_withdrawal_at(
         binding.validate_request(&request.pop, request.target_id)?;
     }
     check_withdrawal_owner_at(repo, &request, now).await?;
+    // A pass that is already stale waits for no row lock. The repository
+    // checks again after that wait.
+    if let Some((fence, epoch)) = fence {
+        fence.ensure_epoch(epoch)?;
+    }
     repo.begin_withdrawal(&request, fence).await
 }
 
