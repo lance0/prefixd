@@ -168,17 +168,7 @@ impl Repository {
         })
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        let limit = match self.read_deadline {
-            Some(deadline) => Self::statement_budget(deadline)?.min(5000),
-            None => 5000,
-        };
-        for setting in ["lock_timeout", "statement_timeout"] {
-            sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
-                .bind(setting)
-                .bind(limit.to_string())
-                .execute(&mut *tx)
-                .await?;
-        }
+        self.limit_transaction(&mut tx, 5000, 5000).await?;
         Ok(tx)
     }
 
@@ -390,6 +380,28 @@ impl Repository {
             pool,
             read_deadline: None,
         }
+    }
+
+    /// Set the transaction's lock and statement limits in milliseconds, or less
+    /// where the bounded read deadline is nearer.
+    async fn limit_transaction(
+        &self,
+        connection: &mut PgConnection,
+        lock: i32,
+        statement: i32,
+    ) -> Result<()> {
+        let budget = match self.read_deadline {
+            Some(deadline) => Self::statement_budget(deadline)?,
+            None => i32::MAX,
+        };
+        for (setting, limit) in [("lock_timeout", lock), ("statement_timeout", statement)] {
+            sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+                .bind(setting)
+                .bind(limit.min(budget).to_string())
+                .execute(&mut *connection)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Milliseconds a statement may run before `deadline`. The server limit ends
@@ -946,6 +958,10 @@ impl RepositoryTrait for Repository {
             && let Some(original) =
                 Self::unban_replay_on(&mut tx, pop, &event.source, external_id).await?
         {
+            // A controller that lost the fence leaves the answer to its successor.
+            if let Some(guard) = guard {
+                guard.ensure_held()?;
+            }
             return Ok(crate::domain::UnbanPlanOutcome::AlreadyRecorded(original));
         }
         // One lock order for every target, whatever its disposition.
@@ -1156,12 +1172,7 @@ impl RepositoryTrait for Repository {
             })
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)??;
-            sqlx::query("SET LOCAL lock_timeout = '3s'")
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("SET LOCAL statement_timeout = '4s'")
-                .execute(&mut *tx)
-                .await?;
+            self.limit_transaction(&mut tx, 3000, 4000).await?;
             let event = sqlx::query_as::<_, AttackEvent>(
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
@@ -1313,7 +1324,11 @@ impl RepositoryTrait for Repository {
         rows.into_iter().map(Mitigation::from_row).collect()
     }
 
-    async fn begin_withdrawal(&self, request: &WithdrawalRequest) -> Result<WithdrawalRequest> {
+    async fn begin_withdrawal(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<WithdrawalRequest> {
         let mut tx = self.withdrawal_transaction().await?;
         // Operator and scheduler withdrawals obey the same lock protocol as
         // detector unbans and extensions, including when COMMIT outlives a caller.
@@ -1322,6 +1337,9 @@ impl RepositoryTrait for Repository {
             .execute(&mut *tx)
             .await?;
         let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         tx.commit().await?;
         Ok(stored)
     }
@@ -3941,6 +3959,40 @@ mod unban_plan_under_lock {
         }
     }
 
+    /// Runs `meanwhile` once a statement like `query` waits for a lock, then
+    /// returns the writer's result. The wait is shorter than the writer's
+    /// five-second lock timeout; a writer that never waits fails at once.
+    async fn while_waiting<T: std::fmt::Debug>(
+        pool: &PgPool,
+        query: &str,
+        writer: impl Future<Output = T>,
+        meanwhile: impl Future<Output = ()>,
+    ) -> T {
+        tokio::pin!(writer);
+        let waiting = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid())",
+            )
+            .bind(query)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut writer => panic!("the writer never waited for the lock: {result:?}"),
+            seen = tokio::time::timeout(Duration::from_secs(3), waiting) => {
+                seen.expect("the writer waits for the lock");
+            }
+        }
+        meanwhile.await;
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("the writer finishes")
+    }
+
     #[tokio::test]
     async fn pending_immutable_intent_wins_and_only_new_deferrals_write() {
         let container = Postgres::default()
@@ -4032,7 +4084,7 @@ mod unban_plan_under_lock {
             false,
         )
         .unwrap();
-        let stored = repo.begin_withdrawal(&operator).await.unwrap();
+        let stored = repo.begin_withdrawal(&operator, None).await.unwrap();
         assert_eq!(stored.operation_id, operator.operation_id);
         let event = unban("detector-b", victim);
         let item = deferral(&target, &event, now);
@@ -4098,6 +4150,100 @@ mod unban_plan_under_lock {
             UnbanPlanOutcome::AlreadyRecorded(original) => assert_eq!(original, replay),
             outcome => panic!("the event committed twice: {outcome:?}"),
         }
+        // A controller that lost the fence does not get that decision either.
+        for regained in [false, true] {
+            let fence = ControllerFence::new(true);
+            let guard = UnbanCommitGuard::new(&fence, fence.epoch().unwrap());
+            fence.set(false);
+            fence.set(regained);
+            let outcome = repo
+                .begin_unban_plan(&event, POP, &[], &[], &[], now, Some(&guard))
+                .await;
+            assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+        }
+
+        // The ban lookup locks its row under the caller's read deadline: with
+        // too little time left for a statement, it sends none.
+        std::sync::Arc::new(Repository::new(pool.clone()))
+            .for_bounded_reads(tokio::time::Instant::now() + Duration::from_millis(400))
+            .unwrap()
+            .find_ban_event_by_external_id("detector-a", "none")
+            .await
+            .expect_err("the lookup ignored the read deadline");
+        assert!(
+            repo.find_ban_event_by_external_id("detector-a", "none")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A withdrawal that loses the fence while it waits for the row lock
+        // stores no intent, and its next attempt does.
+        for (victim, safelisted, regained) in [
+            ("203.0.113.20", false, false),
+            ("203.0.113.21", false, true),
+            ("203.0.113.22", true, false),
+            ("203.0.113.23", true, true),
+        ] {
+            let target = mitigation(now, victim);
+            repo.insert_mitigation(&target).await.unwrap();
+            let fence = ControllerFence::new(true);
+            let epoch = fence.epoch().unwrap();
+            let persist = |epoch| {
+                let (repo, target, fence) = (&repo, &target, &fence);
+                async move {
+                    let held = Some((fence, epoch));
+                    if safelisted {
+                        crate::domain::request_safelisted_withdrawal(
+                            repo, false, target, None, held,
+                        )
+                        .await
+                    } else {
+                        crate::domain::request_withdrawal_at(
+                            repo,
+                            target,
+                            true,
+                            "system",
+                            "reconciliation",
+                            "TTL expired".into(),
+                            true,
+                            None,
+                            now,
+                            held,
+                        )
+                        .await
+                    }
+                }
+            };
+            let mut barrier = pool.begin().await.unwrap();
+            sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
+                .bind(target.mitigation_id)
+                .execute(&mut *barrier)
+                .await
+                .unwrap();
+            let outcome = while_waiting(
+                &pool,
+                "SELECT mitigation_id FROM mitigations%FOR UPDATE%",
+                persist(epoch),
+                async {
+                    fence.set(false);
+                    fence.set(regained);
+                    barrier.rollback().await.unwrap();
+                },
+            )
+            .await;
+            assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+            let pending = async || {
+                let pending = repo.pending_withdrawals(Some(POP)).await.unwrap();
+                pending
+                    .iter()
+                    .any(|request| request.mitigation_id == target.mitigation_id)
+            };
+            assert!(!pending().await, "{victim}");
+            fence.set(true);
+            persist(fence.epoch().unwrap()).await.unwrap();
+            assert!(pending().await, "{victim}");
+        }
 
         // A controller that lost the fence after its first write, and took it
         // back before COMMIT, commits nothing.
@@ -4115,7 +4261,9 @@ mod unban_plan_under_lock {
             .await
             .unwrap();
         let ids = [target.mitigation_id];
-        let (outcome, ()) = tokio::join!(
+        let outcome = while_waiting(
+            &pool,
+            "%INSERT INTO audit_log%",
             repo.begin_unban_plan(
                 &event,
                 POP,
@@ -4126,24 +4274,13 @@ mod unban_plan_under_lock {
                 Some(&guard),
             ),
             async {
-                loop {
-                    let waiting: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO audit_log%' AND pid <> pg_backend_pid())",
-                    )
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-                    if waiting {
-                        break;
-                    }
-                    tokio::task::yield_now().await;
-                }
                 fence.set(false);
                 fence.set(true);
                 barrier.rollback().await.unwrap();
-            }
-        );
-        assert!(matches!(outcome, Err(PrefixdError::Standby)));
+            },
+        )
+        .await;
+        assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
         assert!(!guard.commit_sent());
         let row = repo
             .get_mitigation(target.mitigation_id)
@@ -4173,7 +4310,7 @@ mod unban_plan_under_lock {
             false,
         )
         .unwrap();
-        repo.begin_withdrawal(&pending).await.unwrap();
+        repo.begin_withdrawal(&pending, None).await.unwrap();
         sqlx::raw_sql(AssertSqlSafe(format!(
             "INSERT INTO speaker_targets (target_id, backend, endpoint, routing_namespace) VALUES ('{0}', 'mock', 'other', 'GLOBAL');
              INSERT INTO speaker_pop_bindings (pop, target_id) VALUES ('{POP}', '{0}')",

@@ -159,8 +159,10 @@ found already deferred. A resend of the unban event ID makes no fresh
 selection. It is looked up before planning and again inside the commit
 transaction, under the replay key's advisory lock and before any write. If the
 second lookup finds a stored decision, the new plan is discarded and the stored
-decision answers. A resend checks each stored target in order and applies the
-first rule that matches:
+decision answers, unless this controller has lost its fence since it took the
+lifecycle mutex: it then answers `503`, and the controller that holds the fence
+answers the resend (section 5). A resend checks each stored target in order and
+applies the first rule that matches:
 
 | Target state | Replay result |
 | --- | --- |
@@ -174,8 +176,9 @@ The replay rule reads only stored target sets. It does not use timestamps,
 which come from two clocks (section 8), or the event outcome, which is per
 event and can be missing after a crash.
 
-The response status is `unban_deferred` when any target is deferred, and
-`withdrawn` otherwise. A failed immediate delete still returns `503` with its
+The response status is `unban_deferred` when any target is deferred,
+`no_active_mitigation` when the unban selected nothing, and `withdrawn`
+otherwise. A failed immediate delete still returns `503` with its
 intent pending. A mixed unban therefore keeps retrying its immediate targets,
 and a replay after a re-ban answers without a `409` loop.
 
@@ -201,11 +204,15 @@ and a replay after a re-ban answers without a `409` loop.
   always the latest expiry among the owner's leased rules, so a deferral never
   shortens renewal for another rule.
 - **Fence epoch.** An unban records the controller fence's loss epoch when it
-  takes the lifecycle mutex, and checks it again immediately before `COMMIT`.
-  An expiry or repair pass records the epoch before it reads its inventory, and
-  checks it after it takes the mutex and before it persists a withdrawal. Losing
-  the fence in between stops the work, even if the same process has taken it
-  back.
+  takes the lifecycle mutex, and checks it again immediately before `COMMIT`,
+  before it answers from a stored decision, before it completes each withdrawal
+  and before it records an outcome or a refusal. An expiry or repair pass
+  records the epoch before it reads its inventory, and checks it after it takes
+  the mutex and, when it persists a withdrawal, immediately before `COMMIT`.
+  Losing the fence in between stops the work, even if the same process has taken
+  it back. The unban answers `503` and records no outcome. Intent it had already
+  committed stays pending for the controller that holds the fence. The epoch is
+  not checked again during a speaker call, its probes or its retry delays.
 - **One read deadline.** An unban's replay lookup, target selection and
   ownership reads share one five-second deadline while it holds the lifecycle
   mutex. No speaker change runs under that deadline.
@@ -269,8 +276,10 @@ The hold is off by default. Whether a router samples before or after FlowSpec
 is a platform fact prefixd cannot observe, and on a platform that samples
 first a hold only delays the withdrawal of a false positive. The FastNetMon and
 detector guides tell operators to enable the hold after a lab test shows
-blinding, as M3AAWG recommends. Because it is off by default, it needs no
-upgrade action.
+blinding, as M3AAWG recommends. Leaving the hold off needs no configuration
+change. The upgrade itself does need operator action, with or without a hold:
+migration 028 is one-way and every controller on the database stops for it. See
+the [upgrade guide](../how-to/upgrading.md#v0291--0300).
 
 `timers.quiet_period_after_withdraw_seconds` moves to the removed-keys table.
 A configuration that sets it fails to load with a message naming the key. This

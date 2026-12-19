@@ -112,6 +112,7 @@ async fn withdraw_covered_mitigations(
                 state.is_dry_run(),
                 &mitigation,
                 binding,
+                None,
             )
             .await;
             if let Err(error) = recorded {
@@ -128,6 +129,7 @@ async fn withdraw_covered_mitigations(
             &mitigation,
             binding,
             crate::bgp::RetryPolicy::Bounded,
+            None,
         )
         .await
         {

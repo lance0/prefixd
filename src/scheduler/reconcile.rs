@@ -155,7 +155,7 @@ impl ReconciliationLoop {
     }
 
     /// The same check for a withdrawal request, run as it is persisted.
-    fn stage_fence(&self, epoch: Option<u64>) -> Option<(&crate::fence::ControllerFence, u64)> {
+    fn stage_fence(&self, epoch: Option<u64>) -> Option<crate::fence::HeldEpoch<'_>> {
         Some((self.state.as_ref()?.fence.as_ref(), epoch?))
     }
 
@@ -1160,6 +1160,7 @@ impl ReconciliationLoop {
                             &mitigation,
                             binding,
                             RetryPolicy::Durable,
+                            self.stage_fence(epoch),
                         )
                         .await
                     } else {
@@ -1538,6 +1539,7 @@ impl ReconciliationLoop {
                     &mitigation,
                     binding,
                     RetryPolicy::Durable,
+                    self.stage_fence(epoch),
                 )
                 .await
                 {
@@ -1581,6 +1583,7 @@ impl ReconciliationLoop {
                 lease,
                 RetryPolicy::Durable,
                 self.clock().as_ref(),
+                self.stage_fence(epoch),
             )
             .await
             {
@@ -3727,7 +3730,7 @@ mod tests {
             if malformed {
                 pending.rule_json = "{".into();
             }
-            repo.begin_withdrawal(&pending).await.unwrap();
+            repo.begin_withdrawal(&pending, None).await.unwrap();
             let mut observed = crate::domain::mitigation_rule(&owner).unwrap();
             observed.actions = vec![FlowSpecAction::police(7)];
             speaker.inner.announce(&observed).await.unwrap();
@@ -4067,7 +4070,7 @@ mod tests {
         )
         .unwrap();
         request.rule_kind = "blackhole".into();
-        repo.begin_withdrawal(&request).await.unwrap();
+        repo.begin_withdrawal(&request, None).await.unwrap();
         speaker.inner.withdraw(&announced[0]).await.unwrap();
         assert!(reconciler.reconcile().await.is_err());
         assert_eq!(speaker.announcements.load(SeqCst), 1);
@@ -7150,6 +7153,103 @@ mod tests {
             assert_eq!(sent(), 0, "{stage}");
             reconciler.reconcile().await.unwrap();
             assert_eq!(sent(), 1, "{stage}: the next pass repairs it");
+        }
+    }
+
+    /// Every repair that withdraws instead of adding stores its intent only if
+    /// the pass still holds the fence epoch it read in, checked last.
+    #[tokio::test]
+    async fn a_stale_repair_stores_no_withdrawal() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for repair in [
+            "source safety",
+            "ownership",
+            "safelisted FlowSpec",
+            "safelisted blackhole, installed",
+            "safelisted blackhole, missing",
+        ] {
+            for regained in [false, true] {
+                let case = format!("{repair}, regained {regained}");
+                let repo = Arc::new(MockRepository::new());
+                let speaker = Arc::new(FaultyBlackholes::default());
+                let blackhole = repair.contains("blackhole");
+                let prefix = "203.0.112.0/22";
+                let (reconciler, row, protected) = if blackhole {
+                    (
+                        blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false),
+                        blackhole_row("192.0.2.1"),
+                        "192.0.2.1/32",
+                    )
+                } else {
+                    let (state, row, protected) = if repair == "source safety" {
+                        let family = crate::domain::VpnFlowSpecFamily::Ipv4;
+                        let state = source_only_state(repo.clone(), speaker.clone(), family);
+                        let row = source_only_mitigation(&state, "A", "198.51.100.0/24");
+                        (state, row, "198.51.100.10/32")
+                    } else {
+                        let owned = match repair {
+                            "ownership" => "203.0.116.0/22",
+                            _ => prefix,
+                        };
+                        (
+                            destination_prefix_state(repo.clone(), speaker.clone(), &[owned]).await,
+                            destination_prefix_mitigation(prefix),
+                            "203.0.113.10/32",
+                        )
+                    };
+                    (
+                        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
+                            .with_app_state(state),
+                        row,
+                        protected,
+                    )
+                };
+                repo.insert_mitigation(&row).await.unwrap();
+                if repair != "ownership" {
+                    repo.insert_safelist(protected, "test", None).await.unwrap();
+                }
+                // A missing route is read again and withdrawn inside the add.
+                if repair == "safelisted blackhole, installed" {
+                    speaker
+                        .inner
+                        .announce_blackhole(&frozen(&row))
+                        .await
+                        .unwrap();
+                }
+                let fence = reconciler.state.as_ref().unwrap().fence.clone();
+                let lost = fence.clone();
+                *repo.before_withdrawal_commit.lock().unwrap() = Some(Box::new(move || {
+                    lost.set(false);
+                    lost.set(regained);
+                }));
+                assert!(reconciler.reconcile().await.is_err(), "{case}");
+                assert!(
+                    repo.before_withdrawal_commit.lock().unwrap().is_none(),
+                    "{case}: the repair reached its commit"
+                );
+                assert!(
+                    repo.pending_withdrawals(None).await.unwrap().is_empty(),
+                    "{case}"
+                );
+                assert_eq!(status(&repo, &row).await, MitigationStatus::Active);
+                assert_eq!(
+                    speaker.adds.load(SeqCst)
+                        + speaker.flowspec_adds.load(SeqCst)
+                        + speaker.deletes.load(SeqCst)
+                        + speaker.flowspec_delete_owners.lock().unwrap().len(),
+                    0,
+                    "{case}"
+                );
+                fence.set(true);
+                // This speaker cannot encode a source-only delete, so that intent
+                // stays pending; the others complete.
+                let result = reconciler.reconcile().await;
+                assert!(
+                    status(&repo, &row).await == MitigationStatus::Withdrawn
+                        || !repo.pending_withdrawals(None).await.unwrap().is_empty(),
+                    "{case}: the next pass stores it: {result:?}"
+                );
+            }
         }
     }
 }

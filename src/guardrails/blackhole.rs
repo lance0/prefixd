@@ -517,6 +517,7 @@ pub async fn admit_blackhole(
             lease,
             RetryPolicy::Bounded,
             clock,
+            None,
         )
         .await
         {
@@ -1544,6 +1545,7 @@ mod tests {
             None,
             RetryPolicy::Durable,
             &crate::clock::SystemClock,
+            None,
         )
         .await
         .unwrap_err()
@@ -1713,6 +1715,7 @@ mod tests {
                 None,
                 RetryPolicy::Durable,
                 &crate::clock::SystemClock,
+                None,
             )
             .await;
             assert!(matches!(
@@ -1735,6 +1738,7 @@ mod tests {
                 Some(&lease),
                 RetryPolicy::Durable,
                 &crate::clock::SystemClock,
+                None,
             )
             .await;
             assert!(matches!(
@@ -1768,7 +1772,8 @@ mod tests {
                 None,
                 None,
                 RetryPolicy::Durable,
-                &crate::clock::SystemClock
+                &crate::clock::SystemClock,
+                None,
             )
             .await
             .is_err()
@@ -2115,7 +2120,7 @@ mod tests {
         )
         .unwrap();
         request.rule_json = "{not json".into();
-        repo.begin_withdrawal(&request).await.unwrap();
+        repo.begin_withdrawal(&request, None).await.unwrap();
         let settings = enforced();
         for leased_flowspec in [false, true] {
             let mut settings = settings.clone();

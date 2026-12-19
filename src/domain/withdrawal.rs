@@ -341,7 +341,7 @@ pub async fn request_withdrawal_at(
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: DateTime<Utc>,
-    fence: Option<(&crate::fence::ControllerFence, u64)>,
+    fence: Option<crate::fence::HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     let request = WithdrawalRequest::new(
         mitigation,
@@ -364,7 +364,7 @@ pub async fn request_deferred_withdrawal(
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: DateTime<Utc>,
-    fence: Option<(&crate::fence::ControllerFence, u64)>,
+    fence: Option<crate::fence::HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     let deferred = mitigation
         .deferred_by
@@ -448,9 +448,14 @@ impl<'a> UnbanCommitGuard<'a> {
         }
     }
 
+    /// Before answering from another event record instead of committing.
+    pub(crate) fn ensure_held(&self) -> Result<()> {
+        self.fence.ensure_epoch(self.epoch)
+    }
+
     /// The repository's last step before COMMIT.
     pub(crate) fn enter_commit(&self) -> Result<()> {
-        self.fence.ensure_epoch(self.epoch)?;
+        self.ensure_held()?;
         self.commit_sent
             .store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
@@ -612,17 +617,14 @@ async fn persist_withdrawal_at(
     mut request: WithdrawalRequest,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: DateTime<Utc>,
-    fence: Option<(&crate::fence::ControllerFence, u64)>,
+    fence: Option<crate::fence::HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     request.target_id = binding.map(super::VerifiedSpeakerBinding::target_id);
     if let Some(binding) = binding {
         binding.validate_request(&request.pop, request.target_id)?;
     }
     check_withdrawal_owner_at(repo, &request, now).await?;
-    if let Some((fence, epoch)) = fence {
-        fence.ensure_epoch(epoch)?;
-    }
-    repo.begin_withdrawal(&request).await
+    repo.begin_withdrawal(&request, fence).await
 }
 
 pub(crate) fn ownership_key(rule: &FlowSpecRule) -> String {
@@ -2234,7 +2236,7 @@ mod tests {
             WithdrawalRequest::new(&flowspec, false, "operator", "alice", "test".into(), true)
                 .unwrap();
         request.rule_kind = "blackhole".into();
-        let request = repo.begin_withdrawal(&request).await.unwrap();
+        let request = repo.begin_withdrawal(&request, None).await.unwrap();
         assert!(
             execute_withdrawal(&repo, &speaker, false, &request, None, RetryPolicy::Durable)
                 .await

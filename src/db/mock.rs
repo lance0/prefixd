@@ -50,6 +50,9 @@ pub struct MockRepository {
     /// Runs after an unban plan's writes, before its last fence check.
     #[cfg(test)]
     pub before_unban_commit: MockHook,
+    /// Runs after a withdrawal's checks, before its last fence check.
+    #[cfg(test)]
+    pub before_withdrawal_commit: MockHook,
     /// COMMIT was sent, rolled back, and the caller saw only an error.
     #[cfg(test)]
     pub fail_unban_commit: std::sync::atomic::AtomicBool,
@@ -326,6 +329,8 @@ impl MockRepository {
             after_unban_lookup: Default::default(),
             #[cfg(test)]
             before_unban_commit: Default::default(),
+            #[cfg(test)]
+            before_withdrawal_commit: Default::default(),
             #[cfg(test)]
             fail_unban_commit: Default::default(),
             #[cfg(test)]
@@ -867,6 +872,9 @@ impl RepositoryTrait for MockRepository {
             .filter(|id| !id.is_empty())
             && let Some(original) = self.stored_unban(pop, &event.source, external_id)
         {
+            if let Some(guard) = guard {
+                guard.ensure_held()?;
+            }
             return Ok(crate::domain::UnbanPlanOutcome::AlreadyRecorded(original));
         }
         // The block drops every guard before the test hooks below await.
@@ -1233,7 +1241,11 @@ impl RepositoryTrait for MockRepository {
             .collect())
     }
 
-    async fn begin_withdrawal(&self, request: &WithdrawalRequest) -> Result<WithdrawalRequest> {
+    async fn begin_withdrawal(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<WithdrawalRequest> {
         if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
             return Err(PrefixdError::Internal("seeded intent write failure".into()));
         }
@@ -1243,6 +1255,12 @@ impl RepositoryTrait for MockRepository {
         }
         let mitigations = self.mitigations.lock().unwrap();
         let mut withdrawals = self.withdrawals.lock().unwrap();
+        // PostgreSQL checks the fence last, after its lock waits.
+        let commit = || {
+            #[cfg(test)]
+            run_once(&self.before_withdrawal_commit);
+            fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch))
+        };
         if let Some(existing) = withdrawals
             .iter()
             .find(|r| r.mitigation_id == request.mitigation_id)
@@ -1251,6 +1269,7 @@ impl RepositoryTrait for MockRepository {
                 && existing.pop == request.pop
                 && existing.target_id == request.target_id
             {
+                commit()?;
                 Ok(existing.clone())
             } else {
                 Err(crate::error::PrefixdError::Conflict(
@@ -1268,6 +1287,7 @@ impl RepositoryTrait for MockRepository {
                 "mitigation changed before withdrawal was persisted".into(),
             ));
         }
+        commit()?;
         withdrawals.push(request.clone());
         Ok(request.clone())
     }
@@ -2910,7 +2930,7 @@ mod unban_plan_tests {
             false,
         )
         .unwrap();
-        let stored = repo.begin_withdrawal(&operator).await.unwrap();
+        let stored = repo.begin_withdrawal(&operator, None).await.unwrap();
 
         let event = unban();
         let item = deferral(&target, &event, now);
@@ -2960,6 +2980,30 @@ mod unban_plan_tests {
         assert!(replay.deferred_ids.is_empty());
     }
 
+    /// As the PostgreSQL transaction does: a controller that lost the fence
+    /// gets no stored decision, even after taking the fence back.
+    #[tokio::test]
+    async fn a_stale_guard_gets_no_recorded_decision() {
+        let repo = MockRepository::new();
+        let event = unban();
+        for (regained, recorded) in [(true, false), (false, true), (true, true)] {
+            let fence = crate::fence::ControllerFence::new(true);
+            let guard = crate::domain::UnbanCommitGuard::new(&fence, fence.epoch().unwrap());
+            if recorded {
+                fence.set(false);
+                fence.set(regained);
+            }
+            let outcome = repo
+                .begin_unban_plan(&event, POP, &[], &[], &[], event.ingested_at, Some(&guard))
+                .await;
+            if recorded {
+                assert!(matches!(outcome, Err(PrefixdError::Standby)));
+            } else {
+                outcome.unwrap().committed();
+            }
+        }
+    }
+
     /// As the PostgreSQL transaction does: pending intent of another speaker
     /// target is never reused, and an ownership conflict is found before it.
     #[tokio::test]
@@ -2977,7 +3021,7 @@ mod unban_plan_tests {
             false,
         )
         .unwrap();
-        repo.begin_withdrawal(&pending).await.unwrap();
+        repo.begin_withdrawal(&pending, None).await.unwrap();
         repo.speaker_bindings
             .lock()
             .unwrap()

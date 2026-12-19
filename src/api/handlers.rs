@@ -1134,6 +1134,11 @@ pub(crate) async fn handle_unban_with_selection(
     // taking it back before the commit refuses the plan.
     let fence_epoch = state.fence.epoch().map_err(AppError)?;
     let binding = state.verified_speaker_binding().map_err(AppError)?;
+    // A controller that lost the fence decides nothing, not even a refusal.
+    let failed = |error| {
+        let error = state.fence.ensure_epoch(fence_epoch).err().unwrap_or(error);
+        unban_storage_error(grant, error)
+    };
     // One deadline for every read. Only reads run under it, so cancelling the
     // plan leaves nothing half done; no speaker change ever does.
     let deadline = tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT;
@@ -1153,7 +1158,7 @@ pub(crate) async fn handle_unban_with_selection(
         }
     })
     .await
-    .map_err(|error| unban_storage_error(grant, error))?;
+    .map_err(failed)?;
     let UnbanPlan {
         event,
         prepared,
@@ -1163,7 +1168,9 @@ pub(crate) async fn handle_unban_with_selection(
         refusal,
         now,
     } = match plan {
-        UnbanDecision::Replay(replay) => return answer_unban_replay(&state, replay).await,
+        UnbanDecision::Replay(replay) => {
+            return answer_unban_replay(&state, replay, fence_epoch).await;
+        }
         UnbanDecision::Plan(plan) => *plan,
     };
     // Everything above only reads and stays cancellable. From here the commit
@@ -1188,9 +1195,8 @@ pub(crate) async fn handle_unban_with_selection(
             Ok((outcome, mitigation_guard))
         }
     };
-    let (outcome, _mitigation_guard) = crate::api::detached(&state, commit)
-        .await
-        .map_err(|error| unban_storage_error(grant, error))?;
+    let (outcome, _mitigation_guard) =
+        crate::api::detached(&state, commit).await.map_err(failed)?;
     let commit = match outcome {
         crate::domain::UnbanPlanOutcome::Committed(commit) => commit,
         // Another controller recorded the same event after this plan's lookup.
@@ -1205,8 +1211,8 @@ pub(crate) async fn handle_unban_with_selection(
                     }
                 })
                 .await
-                .map_err(|error| unban_storage_error(grant, error))?;
-            return answer_unban_replay(&state, replay).await;
+                .map_err(failed)?;
+            return answer_unban_replay(&state, replay, fence_epoch).await;
         }
     };
     let any_deferred = !commit.deferred_ids.is_empty();
@@ -1217,9 +1223,12 @@ pub(crate) async fn handle_unban_with_selection(
         &commit.requests,
         refusal,
         any_deferred,
+        fence_epoch,
     )
-    .await;
+    .await
+    .map_err(AppError)?;
     if let Some(error) = failure {
+        state.fence.ensure_epoch(fence_epoch).map_err(AppError)?;
         audit_refusal(&state, grant, &event, &error, None, true).await;
         return Err(AppError(error));
     }
@@ -1360,6 +1369,7 @@ async fn read_unban_replay(
 async fn answer_unban_replay(
     state: &AppState,
     replay: UnbanReplayPlan,
+    fence_epoch: u64,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     let UnbanReplayPlan {
         original,
@@ -1373,8 +1383,10 @@ async fn answer_unban_replay(
         &requests,
         None,
         any_deferred,
+        fence_epoch,
     )
-    .await;
+    .await
+    .map_err(AppError)?;
     if let Some(error) = failure {
         return Err(AppError(error));
     }
@@ -1616,6 +1628,9 @@ async fn commit_unban_plan(
 
 /// All intents and the replay record are committed. Stop after one failed
 /// bounded delete; reconciliation and resends use the same persisted requests.
+///
+/// `Standby` when the fence was lost since `fence_epoch`: what is left, and the
+/// event's write-once outcome, belong to the controller that holds it now.
 async fn complete_unban_targets(
     state: &AppState,
     event_id: Uuid,
@@ -1623,10 +1638,12 @@ async fn complete_unban_targets(
     requests: &[crate::domain::WithdrawalRequest],
     refusal: Option<PrefixdError>,
     deferred: bool,
-) -> (Vec<Uuid>, Option<PrefixdError>) {
+    fence_epoch: u64,
+) -> crate::error::Result<(Vec<Uuid>, Option<PrefixdError>)> {
     let ids = stored.to_vec();
     let mut failure = None;
     for (completed, request) in requests.iter().enumerate() {
+        state.fence.ensure_epoch(fence_epoch)?;
         match complete_withdrawal(state, request).await {
             Ok(mitigation) => {
                 tracing::info!(mitigation_id = %mitigation.mitigation_id,
@@ -1653,8 +1670,9 @@ async fn complete_unban_targets(
         None => EventOutcomeRecord::new(EventOutcome::Withdrawn, None, ids.clone()),
     };
     // Write-once: a resend fills an outcome the first attempt never wrote.
+    state.fence.ensure_epoch(fence_epoch)?;
     record_event_outcome(state, event_id, &record).await;
-    (ids, failure)
+    Ok((ids, failure))
 }
 
 /// A `mode: corroborating` source must never create a mitigation by itself (ADR 021).
@@ -5229,7 +5247,7 @@ mod tests {
                 true,
             )
             .unwrap();
-            repo.begin_withdrawal(&pending).await.unwrap();
+            repo.begin_withdrawal(&pending, None).await.unwrap();
             let intent = crate::domain::MitigationIntent {
                 event_id: uuid::Uuid::new_v4(),
                 customer_id: original.customer_id.clone(),
@@ -6050,7 +6068,7 @@ playbooks:
                     false,
                 )
                 .unwrap();
-                Some(f.repo.begin_withdrawal(&request).await.unwrap())
+                Some(f.repo.begin_withdrawal(&request, None).await.unwrap())
             } else {
                 // The later rule has no owner; its admission fails reading quota state.
                 f.repo.fail_quota_reads.store(true, SeqCst);
@@ -7991,6 +8009,158 @@ mod unban_hold_tests {
         }
     }
 
+    /// Everything an unban can write, as one comparable value.
+    async fn ledger(f: &Fixture) -> String {
+        let params = ListParams {
+            limit: 100,
+            ..Default::default()
+        };
+        format!(
+            "{:?}",
+            (
+                f.repo.list_mitigations_by_ip(VICTIM, 100).await.unwrap(),
+                f.repo.pending_withdrawals(None).await.unwrap(),
+                f.repo.list_events(&params).await.unwrap(),
+                audit(f).await,
+                f.speaker.flowspec_delete_owners.lock().unwrap().clone(),
+            )
+        )
+    }
+
+    /// After losing the fence, a controller answers no unban, completes no
+    /// withdrawal and records no outcome or refusal, even if it has the fence
+    /// back. The saved intent waits for whoever holds the fence.
+    #[tokio::test]
+    async fn a_stale_controller_answers_and_writes_nothing_for_an_unban() {
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Path {
+            Replay,
+            AlreadyRecorded,
+            AfterCommit,
+        }
+        for path in [Path::Replay, Path::AlreadyRecorded, Path::AfterCommit] {
+            for target in ["pending", "deferred", "empty", "refused", "legacy"] {
+                if target == "legacy" && path == Path::AfterCommit {
+                    continue;
+                }
+                for regained in [false, true] {
+                    let case = format!("{path:?}, {target}, regained {regained}");
+                    let f = fixture(if target == "deferred" { 300 } else { 0 }, 600);
+                    if target != "empty" {
+                        ban(&f, "b1").await;
+                    }
+                    if target == "refused" {
+                        let mut owner = only_row(&f).await;
+                        owner.mitigation_id = Uuid::new_v4();
+                        owner.triggering_event_id = Uuid::new_v4();
+                        f.repo.insert_mitigation(&owner).await.unwrap();
+                    }
+                    let lookup = Arc::new(crate::db::MockPause::default());
+                    let committed = Arc::new(crate::db::MockPause::default());
+                    let park = || {
+                        *f.repo.after_unban_lookup.lock().unwrap() = Some(lookup.clone());
+                        spawn_unban(&f, "u1")
+                    };
+                    // Another controller commits the decision and stops there.
+                    let record = async {
+                        if target == "legacy" {
+                            let event = AttackEvent::from_input(unban_input("u1"));
+                            let ids = [only_row(&f).await.mitigation_id];
+                            f.repo
+                                .insert_legacy_unban_for_test(&event, &f.state.settings.pop, &ids)
+                                .await
+                                .unwrap();
+                            return;
+                        }
+                        *f.repo.after_unban_commit.lock().unwrap() = Some(committed.clone());
+                        let other = peer(&f);
+                        let stopped = tokio::spawn(async move {
+                            let grant = crate::api::auth::SourceGrant::for_test(SOURCE);
+                            handle_unban(other, &grant, unban_input("u1")).await
+                        });
+                        committed.entered.notified().await;
+                        stopped.abort();
+                    };
+                    let (stale, pause) = match path {
+                        Path::Replay => {
+                            record.await;
+                            let stale = park();
+                            lookup.entered.notified().await;
+                            (stale, &lookup)
+                        }
+                        Path::AlreadyRecorded => {
+                            let stale = park();
+                            lookup.entered.notified().await;
+                            record.await;
+                            (stale, &lookup)
+                        }
+                        Path::AfterCommit => {
+                            *f.repo.after_unban_commit.lock().unwrap() = Some(committed.clone());
+                            let stale = spawn_unban(&f, "u1");
+                            committed.entered.notified().await;
+                            (stale, &committed)
+                        }
+                    };
+                    let before = ledger(&f).await;
+                    f.state.fence.set(false);
+                    f.state.fence.set(regained);
+                    pause.release.notify_one();
+                    let answer = stale.await.unwrap();
+                    assert!(
+                        matches!(answer, Err(AppError(PrefixdError::Standby))),
+                        "{case}: {:?}",
+                        answer.map(|(status, _)| status).map_err(|AppError(e)| e)
+                    );
+                    assert_eq!(ledger(&f).await, before, "{case}");
+                    let pending = f.repo.pending_withdrawals(None).await.unwrap().len();
+                    assert_eq!(pending, usize::from(target == "pending"), "{case}");
+
+                    f.state.fence.set(true);
+                    let resend = spawn_unban(&f, "u1").await.unwrap();
+                    let status = match &resend {
+                        Ok((_, body)) => body.status.as_str(),
+                        Err(AppError(error)) => {
+                            assert_eq!(error.status_code(), StatusCode::CONFLICT, "{case}");
+                            "conflict"
+                        }
+                    };
+                    let expected = match target {
+                        "pending" => "withdrawn",
+                        "deferred" => "unban_deferred",
+                        "legacy" => "conflict",
+                        _ => "no_active_mitigation",
+                    };
+                    assert_eq!(status, expected, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The refusal's audit entry has its own check after the event outcome.
+    #[tokio::test]
+    async fn a_fence_lost_after_the_outcome_audits_no_refusal() {
+        for regained in [false, true] {
+            let f = fixture(0, 600);
+            ban(&f, "b1").await;
+            let mut owner = only_row(&f).await;
+            owner.mitigation_id = Uuid::new_v4();
+            owner.triggering_event_id = Uuid::new_v4();
+            f.repo.insert_mitigation(&owner).await.unwrap();
+            let pause = Arc::new(crate::db::MockPause::default());
+            *f.repo.before_event_outcome.lock().unwrap() = Some(pause.clone());
+            let request = spawn_unban(&f, "u1");
+            pause.entered.notified().await;
+            f.state.fence.set(false);
+            f.state.fence.set(regained);
+            pause.release.notify_one();
+            assert!(matches!(
+                request.await.unwrap(),
+                Err(AppError(PrefixdError::Standby))
+            ));
+            assert!(audit(&f).await.iter().all(|entry| entry.action != "reject"));
+        }
+    }
+
     /// A replay answers only from its own stored decision. Here the stored
     /// unban withdrew the target at once, or predates the deferral set, and
     /// left no intent. A later unban's deferral does not answer for it.
@@ -8085,10 +8255,15 @@ mod unban_hold_tests {
         enum Loss {
             WaitingForTheLock,
             BeforePersisting,
+            BeforeCommit,
         }
         for deferred in [false, true] {
             for regained in [false, true] {
-                for loss in [Loss::WaitingForTheLock, Loss::BeforePersisting] {
+                for loss in [
+                    Loss::WaitingForTheLock,
+                    Loss::BeforePersisting,
+                    Loss::BeforeCommit,
+                ] {
                     let case = format!("deferred {deferred}, regained {regained}, {loss:?}");
                     let f = fixture(300, 600);
                     ban(&f, "b1").await;
@@ -8118,7 +8293,11 @@ mod unban_hold_tests {
                         drop(guard);
                         pass.await
                     } else {
-                        *f.repo.on_owner_read.lock().unwrap() = Some(Box::new(flip));
+                        let hook = match loss {
+                            Loss::BeforeCommit => &f.repo.before_withdrawal_commit,
+                            _ => &f.repo.on_owner_read,
+                        };
+                        *hook.lock().unwrap() = Some(Box::new(flip));
                         reconciler.reconcile().await
                     };
                     assert!(result.is_err(), "{case}");

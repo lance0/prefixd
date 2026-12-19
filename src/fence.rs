@@ -47,6 +47,10 @@ pub fn fence_lock_key(owner: &str) -> i64 {
     i64::from_be_bytes(key)
 }
 
+/// The fence and the epoch some work read its inputs in, for a check right
+/// before that work is committed.
+pub type HeldEpoch<'a> = (&'a ControllerFence, u64);
+
 /// Whether this process holds the fence, shared by the API, scheduler and speaker writer.
 #[derive(Debug)]
 pub struct ControllerFence {

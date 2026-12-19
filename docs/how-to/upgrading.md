@@ -2236,8 +2236,10 @@ withdraws at once. These changes apply anyway:
   commit.
 - An unban is refused with `503` if the controller lost its
   [fence](#controller-fence-and-rolling-deploys) while preparing it, even if it
-  has taken the fence back since. An expiry or repair pass stops in the same
-  case, and the next pass starts over.
+  has taken the fence back since. If the fence is lost after the commit, the
+  answer is also `503`, the saved withdrawals stay pending for the active
+  controller, and a resend gets the stored decision. An expiry or repair pass
+  stops in the same case, and the next pass starts over.
 - A resend that arrives while the first copy is being stored answers from the
   stored decision.
 - A detector ban's TTL runs from when its mitigation row is created. A rule

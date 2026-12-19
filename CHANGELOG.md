@@ -121,7 +121,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now answers from that decision instead of making a second one, which could
   have withdrawn a newer ban.
 - **Losing the controller fence stops unbans, expiry and repair passes already in
-  progress,** even if the same controller has taken the fence back.
+  progress,** even if the same controller has taken the fence back. They save no
+  new withdrawal, and a stale unban answers `503` without completing a
+  withdrawal or recording an event outcome.
 - **A rule is never announced at or after its deadline.** New rules and repairs,
   for FlowSpec and blackholes, check the expiry again after the last read before
   the add.

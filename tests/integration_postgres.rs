@@ -10344,7 +10344,7 @@ async fn generic_withdrawal_holds_the_mitigation_lock_until_commit() {
     ).execute(&ctx.pool).await.unwrap();
     let write = {
         let repo = ctx.repo.clone();
-        tokio::spawn(async move { repo.begin_withdrawal(&request).await })
+        tokio::spawn(async move { repo.begin_withdrawal(&request, None).await })
     };
     // Before INSERT, the foreign key has not taken its own key-share lock.
     // Blocking here proves the explicit mitigation lock, not the FK side effect.

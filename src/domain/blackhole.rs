@@ -15,7 +15,7 @@ use crate::error::{PrefixdError, Result};
 
 use super::{
     ActionType, LeaseKeeper, Mitigation, VerifiedSpeakerBinding, execute_withdrawal,
-    request_withdrawal,
+    request_withdrawal_at,
 };
 
 /// Reason recorded on the system withdrawal that replaces an add.
@@ -156,6 +156,11 @@ pub enum BlackholeAnnouncement {
 /// deadline passed during that last read adds nothing. The recorded
 /// owner picks the add: `AddLeasedPath` under the controller's lease for an
 /// owned route, `AddPath` for an unleased one. A failure never switches between them.
+/// `fence` guards the safelist withdrawal's intent only, not the add.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Announce one route with its verified target, lease, clock and fence epoch"
+)]
 pub async fn announce_blackhole(
     repo: &dyn RepositoryTrait,
     announcer: &dyn FlowSpecAnnouncer,
@@ -164,6 +169,7 @@ pub async fn announce_blackhole(
     lease: Option<&LeaseKeeper>,
     policy: RetryPolicy,
     clock: &dyn crate::clock::Clock,
+    fence: Option<crate::fence::HeldEpoch<'_>>,
 ) -> Result<BlackholeAnnouncement> {
     let rule = blackhole_rule(mitigation)?;
     let route = rule.route()?;
@@ -175,7 +181,7 @@ pub async fn announce_blackhole(
         .await?
     {
         let withdrawn =
-            withdraw_safelisted(repo, announcer, false, mitigation, binding, policy).await?;
+            withdraw_safelisted(repo, announcer, false, mitigation, binding, policy, fence).await?;
         return Ok(BlackholeAnnouncement::Withdrawn(Box::new(withdrawn)));
     }
     // No await may separate this check from the add.
@@ -270,8 +276,9 @@ pub async fn withdraw_safelisted(
     mitigation: &Mitigation,
     binding: Option<&VerifiedSpeakerBinding>,
     policy: RetryPolicy,
+    fence: Option<crate::fence::HeldEpoch<'_>>,
 ) -> Result<Mitigation> {
-    let request = request_safelisted_withdrawal(repo, dry_run, mitigation, binding).await?;
+    let request = request_safelisted_withdrawal(repo, dry_run, mitigation, binding, fence).await?;
     tracing::warn!(mitigation_id = %mitigation.mitigation_id, operation_id = %request.operation_id,
         "mitigation destination safelisted after admission; withdrawing");
     let withdrawn = execute_withdrawal(repo, announcer, dry_run, &request, binding, policy).await?;
@@ -288,8 +295,9 @@ pub async fn request_safelisted_withdrawal(
     dry_run: bool,
     mitigation: &Mitigation,
     binding: Option<&VerifiedSpeakerBinding>,
+    fence: Option<crate::fence::HeldEpoch<'_>>,
 ) -> Result<super::WithdrawalRequest> {
-    request_withdrawal(
+    request_withdrawal_at(
         repo,
         mitigation,
         false,
@@ -298,6 +306,8 @@ pub async fn request_safelisted_withdrawal(
         SAFELISTED_AFTER_ADMISSION.into(),
         !dry_run,
         binding,
+        chrono::Utc::now(),
+        fence,
     )
     .await
 }

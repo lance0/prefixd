@@ -402,7 +402,14 @@ pub trait RepositoryTrait: Send + Sync {
         }
     }
 
-    async fn begin_withdrawal(&self, request: &WithdrawalRequest) -> Result<WithdrawalRequest>;
+    /// Persist one immutable withdrawal, or return the pending one. `fence` is
+    /// checked last, after every lock wait and right before COMMIT: a controller
+    /// that lost it since the caller's reads stores nothing.
+    async fn begin_withdrawal(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<WithdrawalRequest>;
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>>;
     /// One pending withdrawal by operation ID within `pop`, so completing a
     /// request reads that row instead of every pending request.
