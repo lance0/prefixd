@@ -94,6 +94,13 @@ Both architectures are built natively. CI runs the all-features Rust tests and
 one Compose quickstart on the rustbgpd profile on arm64; the speaker, browser
 and router interop suites run on amd64 only.
 
+Releases that publish a signed
+[release manifest](../reference/release-manifest.md) bind the version and
+source commit to both image index digests and both platforms. Verify it before
+installing, then pull `repository@index_digest` from the verified manifest.
+`latest`, `main`, a short commit tag, a `staging-` tag and the moving `X.Y`
+alias are not installation sources.
+
 Compose defaults both application images to the release tag in
 `docker-compose.yml`; `scripts/release-prepare.sh` moves that default with the
 version, so a fresh install runs the release rather than a main build.
