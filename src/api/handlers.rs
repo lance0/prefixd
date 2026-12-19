@@ -7369,6 +7369,8 @@ mod unban_hold_tests {
         settings.mode = OperationMode::Enforced;
         settings.correlation.enabled = false;
         settings.timers.unban_hold_seconds = hold;
+        // Its own POP label: other tests compare exact creation counts.
+        settings.pop = "unban-hold".into();
         adjust(&mut settings);
         let playbooks: Playbooks = crate::config::parse_yaml(&format!(
             "playbooks:\n  - name: drop\n    match: {{vector: udp_flood}}\n    steps:\n      - {{action: discard, ttl_seconds: {ttl}}}\n"
