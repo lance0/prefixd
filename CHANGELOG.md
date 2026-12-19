@@ -27,9 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   image index digests, linux/amd64 and linux/arm64, the tarball and SBOM
   digests, the rustbgpd minimum and every qualified upgrade path with its
   operator guide and one-way-migration facts. The release workflow signs it
-  keylessly as this repository's reviewed release workflow at that commit, and
-  the install contract verifies the signature and image digests on both
-  architectures. Install by digest from the verified manifest, not by tag. See
+  keylessly as this repository's reviewed release workflow at that commit,
+  before it moves an image version tag, and the install contract verifies the
+  signature and image digests on both architectures. Install by digest from the verified manifest, not by tag. See
   [Release manifest](docs/reference/release-manifest.md).
 - **Check for a stable release** from Administration → Status or with
   `prefixdctl update check`. Both compare the running controller with the

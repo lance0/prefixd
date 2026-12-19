@@ -8,6 +8,8 @@ path with its operator guide and migration information. An omitted path is not
 safe: consumers must refuse a source version the manifest does not list.
 
 Usage:
+  scripts/release-manifest.py check-policy --base REF
+  scripts/release-manifest.py qualify --version X.Y.Z
   scripts/release-manifest.py generate --version X.Y.Z --tag vX.Y.Z \\
       --commit SHA --digests FILE --policy release/upgrades.json \\
       --source-root . --assets DIR --out prefixd-release-manifest.json
@@ -15,7 +17,7 @@ Usage:
       [--expected-version X.Y.Z] [--expected-tag vX.Y.Z] [--expected-commit SHA]
   scripts/release-manifest.py sign --manifest FILE --bundle FILE
   scripts/release-manifest.py verify-signature --manifest FILE --bundle FILE \\
-      --commit SHA
+      --tag vX.Y.Z --commit SHA
   scripts/release-manifest.py check-registry --manifest FILE \\
       [--tag vX.Y.Z] [--docker docker]
   scripts/release-manifest.py verify-release --manifest FILE --bundle FILE \\
@@ -45,6 +47,10 @@ DEFAULT_WORKFLOW = ".github/workflows/release.yml"
 DEFAULT_WORKFLOW_NAME = "Release"
 DEFAULT_OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 DEFAULT_PLATFORMS = ("linux/amd64", "linux/arm64")
+IMAGE_REPOSITORIES = {
+    "controller": f"ghcr.io/{DEFAULT_REPOSITORY}",
+    "dashboard": f"ghcr.io/{DEFAULT_REPOSITORY}-dashboard",
+}
 REQUIRED_ARTIFACTS = (
     "prefixd-linux-amd64.tar.gz",
     "prefixd-linux-arm64.tar.gz",
@@ -58,6 +64,7 @@ IMAGE_REPOSITORY_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PLATFORM_RE = re.compile(r"^linux/[a-z0-9]+$")
 GUIDE_RE = re.compile(r"^(docs/[A-Za-z0-9._/-]+)#([A-Za-z0-9_-]+)$")
+MIGRATION_RE = re.compile(r"^(\d{3})_\w+\.sql$", re.ASCII)
 HEADING_RE = re.compile(r"^#{3,6}\s+(.+?)\s*$")
 RUSTBGPD_MINIMUM_RE = re.compile(
     r"const\s+MINIMUM_DAEMON_VERSION:\s*\[u64;\s*3\]\s*=\s*"
@@ -182,6 +189,13 @@ def require_image_repository(value: object, where: str) -> str:
     return text
 
 
+def require_images(repositories: dict, where: str):
+    """Both the policy and the manifest must give each role its published repository."""
+    for role, expected in IMAGE_REPOSITORIES.items():
+        if repositories[role] != expected:
+            fail(f"{where}.{role} must name {expected}, not {repositories[role]!r}")
+
+
 def require_platforms(value: object, where: str) -> list[str]:
     if not isinstance(value, list) or not value:
         fail(f"{where} must be a nonempty list")
@@ -243,12 +257,15 @@ def check_guide_target(heading: str, source: str, target: str, where: str):
         fail(f"{where} heading '{heading}' does not name v{source} -> {target}")
 
 
+def migration_number(name: str) -> int:
+    match = MIGRATION_RE.fullmatch(name)
+    if match is None:
+        fail(f"migrations/{name} is not NNN_name.sql")
+    return int(match[1])
+
+
 def latest_migration(source_root: Path) -> int:
-    versions = []
-    for path in (source_root / "migrations").glob("*.sql"):
-        match = re.match(r"^(\d+)_", path.name)
-        if match is not None:
-            versions.append(int(match.group(1)))
+    versions = [migration_number(path.name) for path in (source_root / "migrations").glob("*")]
     if not versions:
         fail(f"{source_root}/migrations has no numbered migration")
     latest = max(versions)
@@ -269,7 +286,12 @@ def minimum_rustbgpd(source_root: Path) -> str:
     return ".".join(match.groups())
 
 
-def load_policy(path: Path) -> dict:
+def version_at(source_root: Path, ref: str) -> str:
+    cargo = run(["git", "-C", str(source_root), "show", f"{ref}:Cargo.toml"], f"read {ref} version")
+    return tomllib.loads(cargo)["package"]["version"]
+
+
+def load_policy(path: Path, source_root: Path) -> dict:
     policy = load_json(path, "release policy")
     require_keys(
         policy,
@@ -278,13 +300,13 @@ def load_policy(path: Path) -> dict:
     )
     if policy["schema"] != POLICY_SCHEMA:
         fail(f"unsupported release policy schema '{policy['schema']}'")
-    require_repository(policy["repository"], "policy.repository")
+    if policy["repository"] != DEFAULT_REPOSITORY:
+        fail(f"release policy must identify {DEFAULT_REPOSITORY}")
     require_platforms(policy["platforms"], "policy.platforms")
 
     images = require_object(policy["images"], "policy.images")
     require_keys(images, {"controller", "dashboard"}, "policy.images")
-    for key in ("controller", "dashboard"):
-        require_image_repository(images[key], f"policy.images.{key}")
+    require_images(images, "policy.images")
 
     speaker = require_object(policy["rustbgpd"], "policy.rustbgpd")
     require_keys(speaker, {"minimum", "qualified"}, "policy.rustbgpd")
@@ -304,6 +326,9 @@ def load_policy(path: Path) -> dict:
         fail("policy.rustbgpd.qualified must include the minimum")
     if any(version_key(item) < version_key(minimum) for item in versions):
         fail("policy.rustbgpd.qualified has a version below the minimum")
+    source_minimum = minimum_rustbgpd(source_root)
+    if minimum != source_minimum:
+        fail(f"policy minimum rustbgpd {minimum} does not match source minimum {source_minimum}")
 
     releases = require_object(policy["releases"], "policy.releases")
     for target, entry in releases.items():
@@ -406,13 +431,7 @@ def build_upgrades(policy: dict, target: str, latest_schema: int, source_root: P
             },
         }
         source_tag = f"refs/tags/v{source}"
-        package = tomllib.loads(
-            run(
-                ["git", "-C", str(source_root), "show", f"{source_tag}:Cargo.toml"],
-                f"read {source_tag} version",
-            )
-        )
-        if package.get("package", {}).get("version") != source:
+        if version_at(source_root, source_tag) != source:
             fail(f"{source_tag} does not contain version {source}")
         entries = run(
             ["git", "-C", str(source_root), "ls-tree", source_tag, "migrations/"],
@@ -424,9 +443,8 @@ def build_upgrades(policy: dict, target: str, latest_schema: int, source_root: P
             )
         for number, entry in enumerate(entries, 1):
             meta, name = entry.split("\t")
-            match = re.fullmatch(r"migrations/(\d+)_\w+\.sql", name)
             file = source_root / name
-            if not match or int(match[1]) != number or not file.is_file():
+            if migration_number(Path(name).name) != number or not file.is_file():
                 fail(f"{where} migration history diverges at {name}")
             data = file.read_bytes()
             # Compare with the immutable source tag's Git blob ID.
@@ -442,10 +460,7 @@ def build_upgrades(policy: dict, target: str, latest_schema: int, source_root: P
 def qualify(args):
     version = parse_version(args.version, "--version")
     source_root = Path(args.source_root)
-    policy = load_policy(Path(args.policy))
-    if policy["repository"] != DEFAULT_REPOSITORY:
-        fail(f"release policy must identify {DEFAULT_REPOSITORY}")
-
+    policy = load_policy(Path(args.policy), source_root)
     target = policy["releases"].get(version)
     if target is None:
         fail(
@@ -453,20 +468,43 @@ def qualify(args):
             "in release/upgrades.json before signing"
         )
 
-    latest_schema = latest_migration(source_root)
-    minimum = minimum_rustbgpd(source_root)
-    if minimum != policy["rustbgpd"]["minimum"]:
-        fail(
-            f"policy minimum rustbgpd {policy['rustbgpd']['minimum']} does not match "
-            f"source minimum {minimum}"
-        )
+    # An empty list states that no upgrade is qualified. Any other list must
+    # cover the newest older final release.
+    sources = {upgrade["from"] for upgrade in target["upgrades"]}
+    tags = run(["git", "-C", str(source_root), "tag", "--list", "v*"], "list release tags")
+    older = [
+        tag[1:]
+        for tag in tags.split()
+        if VERSION_RE.fullmatch(tag[1:])
+        and "-" not in tag
+        and version_key(tag[1:]) < version_key(version)
+    ]
+    previous = max(older, key=version_key, default=None)
+    if sources and previous is not None and previous not in sources:
+        fail(f"release policy for {version} leaves out the previous release {previous}")
 
+    latest_schema = latest_migration(source_root)
     upgrades = build_upgrades(policy, version, latest_schema, source_root)
     validate_upgrades(
         {"upgrades": upgrades, "release": {"repository": DEFAULT_REPOSITORY, "tag": f"v{version}"}},
         version,
     )
     return policy, latest_schema, upgrades
+
+
+def check_policy(args):
+    """Check the policy in a pull request; qualify it when the PR sets a new version."""
+    source_root = Path(args.source_root)
+    load_policy(Path(args.policy), source_root)
+    cargo = (source_root / "Cargo.toml").read_text(encoding="utf-8")
+    version = tomllib.loads(cargo)["package"]["version"]
+    if version == version_at(source_root, args.base):
+        print(f"release policy ok; version {version} is unchanged from {args.base}")
+        return
+    args.version = version
+    _, _, upgrades = qualify(args)
+    sources = ", ".join(upgrade["from"] for upgrade in upgrades) or "no source version"
+    print(f"release policy ok; {version} qualifies upgrades from {sources}")
 
 
 def generate(args: argparse.Namespace):
@@ -620,16 +658,11 @@ def validate_manifest(
 
     images = require_object(manifest["images"], "manifest.images")
     require_keys(images, {"controller", "dashboard"}, "manifest.images")
-    repositories = []
     for key in ("controller", "dashboard"):
         image = require_object(images[key], f"manifest.images.{key}")
         require_keys(image, {"repository", "index_digest"}, f"manifest.images.{key}")
-        repositories.append(require_image_repository(image["repository"], f"manifest.images.{key}"))
         require_digest(image["index_digest"], f"manifest.images.{key}.index_digest")
-    if len(set(repositories)) != len(repositories):
-        fail("manifest.images repeats a repository")
-    if repositories != [f"ghcr.io/{DEFAULT_REPOSITORY}", f"ghcr.io/{DEFAULT_REPOSITORY}-dashboard"]:
-        fail("manifest.images must name the published controller and dashboard repositories")
+    require_images({key: image["repository"] for key, image in images.items()}, "manifest.images")
 
     require_platforms(manifest["platforms"], "manifest.platforms")
 
@@ -684,14 +717,6 @@ def validate_manifest(
         fail(f"manifest commit {commit} is not {expected_commit}")
 
 
-def identity_regexp(repository: str, tag: str) -> str:
-    return (
-        rf"^https://github\.com/{re.escape(repository)}/"
-        rf"{re.escape(DEFAULT_WORKFLOW)}@refs/"
-        rf"(heads/main|tags/{re.escape(tag)})$"
-    )
-
-
 def run(command: list[str], what: str) -> str:
     try:
         result = subprocess.run(command, text=True, capture_output=True, check=False)
@@ -729,14 +754,17 @@ def verify_signature(args: argparse.Namespace, value=None):
     commit = require_commit(args.commit, "--commit")
     if value is None:
         value = load_json(manifest, "manifest")
-        validate_manifest(value, expected_repository=DEFAULT_REPOSITORY, expected_commit=commit)
+        validate_manifest(
+            value,
+            expected_repository=DEFAULT_REPOSITORY,
+            expected_tag=args.tag,
+            expected_commit=commit,
+        )
     command = [
         args.cosign,
         "verify-blob",
         "--bundle",
         str(bundle),
-        "--certificate-identity-regexp",
-        identity_regexp(DEFAULT_REPOSITORY, value["release"]["tag"]),
         "--certificate-oidc-issuer",
         DEFAULT_OIDC_ISSUER,
         "--certificate-github-workflow-repository",
@@ -747,16 +775,18 @@ def verify_signature(args: argparse.Namespace, value=None):
         DEFAULT_WORKFLOW_NAME,
     ]
     # A manual dispatch exercises signing but must not issue release credentials.
-    # Constrain both the event and the ref (not just their independent allowlists).
+    # Constrain the event, ref and identity together, not as independent allowlists.
     failures = []
     for event, ref in (
         ("workflow_run", "refs/heads/main"),
-        ("push", f"refs/tags/{value['release']['tag']}"),
+        ("push", f"refs/tags/{args.tag}"),
     ):
         try:
             run(
                 [
                     *command,
+                    "--certificate-identity",
+                    f"https://github.com/{DEFAULT_REPOSITORY}/{DEFAULT_WORKFLOW}@{ref}",
                     "--certificate-github-workflow-trigger",
                     event,
                     "--certificate-github-workflow-ref",
@@ -784,19 +814,20 @@ def inspect_image(docker: str, reference: str, template: str | None = None) -> d
     return require_object(value, f"inspect {reference}")
 
 
-def check_registry(manifest: dict, docker: str):
+def check_registry(manifest: dict, docker: str, version_tag: bool):
     version = manifest["release"]["version"]
     platforms = manifest["platforms"]
     for key in ("controller", "dashboard"):
         image = manifest["images"][key]
         repository = image["repository"]
         digest = image["index_digest"]
-        tagged = inspect_image(docker, f"{repository}:{version}", "{{json .Manifest}}")
-        if tagged.get("digest") != digest:
-            fail(
-                f"{repository}:{version} resolves to {tagged.get('digest')}, "
-                f"manifest records {digest}"
-            )
+        if version_tag:
+            tagged = inspect_image(docker, f"{repository}:{version}", "{{json .Manifest}}")
+            if tagged.get("digest") != digest:
+                fail(
+                    f"{repository}:{version} resolves to {tagged.get('digest')}, "
+                    f"manifest records {digest}"
+                )
         ref = f"{repository}@{digest}"
         index = inspect_image(docker, ref)
         manifests = index.get("manifests")
@@ -830,7 +861,8 @@ def check_registry(manifest: dict, docker: str):
                 expected = version if field == "version" else manifest["release"]["commit"]
                 if labels.get(f"org.opencontainers.image.{field}") != expected:
                     fail(f"{ref} {platform} {field} label does not match the release")
-        print(f"registry ok: {repository}:{version} -> {digest} ({', '.join(platforms)})")
+        name = f"{repository}:{version} -> {digest}" if version_tag else ref
+        print(f"registry ok: {name} ({', '.join(platforms)})")
 
 
 def read_sums(path: Path) -> dict:
@@ -855,7 +887,7 @@ def read_sums(path: Path) -> dict:
 def check_registry_command(args: argparse.Namespace):
     manifest = load_json(Path(args.manifest), "manifest")
     validate_manifest(manifest, expected_tag=args.tag)
-    check_registry(manifest, args.docker)
+    check_registry(manifest, args.docker, version_tag=False)
 
 
 def verify_release(args: argparse.Namespace):
@@ -909,7 +941,7 @@ def verify_release(args: argparse.Namespace):
     if digest_lines != expected_images:
         fail("image-digests.txt does not match the signed manifest")
     if args.check_registry:
-        check_registry(manifest, args.docker)
+        check_registry(manifest, args.docker, version_tag=True)
     print(f"release manifest verified for {args.tag} at {args.commit}")
 
 
@@ -924,6 +956,14 @@ def parser() -> argparse.ArgumentParser:
     qualification.add_argument("--policy", default="release/upgrades.json")
     qualification.add_argument("--source-root", default=".")
     qualification.set_defaults(func=qualify)
+
+    policy_parser = sub.add_parser(
+        "check-policy", help="check the policy, and qualify a version that differs from --base"
+    )
+    policy_parser.add_argument("--base", required=True, help="Git ref to compare the version with")
+    policy_parser.add_argument("--policy", default="release/upgrades.json")
+    policy_parser.add_argument("--source-root", default=".")
+    policy_parser.set_defaults(func=check_policy)
 
     generate_parser = sub.add_parser(
         "generate", help="build a manifest from source, assets and image digests"
@@ -963,11 +1003,14 @@ def parser() -> argparse.ArgumentParser:
     verify_parser = sub.add_parser("verify-signature", help="verify only the Sigstore signature")
     verify_parser.add_argument("--manifest", required=True)
     verify_parser.add_argument("--bundle", required=True)
+    verify_parser.add_argument("--tag", required=True)
     verify_parser.add_argument("--commit", required=True)
     verify_parser.add_argument("--cosign", default="cosign")
     verify_parser.set_defaults(func=verify_signature)
 
-    registry_parser = sub.add_parser("check-registry", help="check tag digests and platforms")
+    registry_parser = sub.add_parser(
+        "check-registry", help="check image digests before any version tag points at them"
+    )
     registry_parser.add_argument("--manifest", required=True)
     registry_parser.add_argument("--tag")
     registry_parser.add_argument("--docker", default="docker")

@@ -353,7 +353,8 @@ The check refuses a missing manifest, a signature from another repository or
 workflow, a tag that resolves to another commit, a changed image digest, a
 platform mismatch and a missing migration fact. Install from the manifest's
 image digests, not from a version tag. Do not install
-from `latest`, `main`, a short commit tag or the moving `X.Y` alias. See
+from `latest`, `main`, a short commit tag, a `staging-` tag or the moving `X.Y`
+alias. See
 [Release manifest](../reference/release-manifest.md) for the schema, trust
 root and rotation.
 

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise release admission, the image join and the install contract against
-disposable Git history, recorded workflow runs and a fake docker."""
+"""Exercise release admission, the release job order, the image join and the
+install contract against disposable Git history, recorded workflow runs and a
+fake docker."""
 
 import hashlib
 import json
 import os
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -73,6 +75,7 @@ else:
     assert args[0] in ("pull", "rm"), args
 """
 REPO = "ghcr.io/lance0/prefixd"
+PUBLISHING = ("tag", "image-tags", "release", "install-contract")
 
 
 def index(digest, *architectures):
@@ -222,6 +225,39 @@ class ReleaseCheckTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.sha)
 
 
+class ReleaseOrderTests(unittest.TestCase):
+    """No job may name the version in public before the manifest is signed."""
+
+    def setUp(self):
+        workflow = SCRIPT.parent.parent / ".github/workflows/release.yml"
+        _, _, text = workflow.read_text().partition("\njobs:\n")
+        parts = re.split(r"(?m)^  ([a-z][a-z-]*):\n", text)
+        self.jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+
+    def ancestors(self, job):
+        needs = re.search(r"(?m)^    needs: \[?([a-z, -]+)\]?$", self.jobs[job])
+        direct = set(needs[1].split(", ")) if needs else set()
+        return direct.union(*(self.ancestors(name) for name in direct))
+
+    def test_publication_waits_for_the_signed_manifest(self):
+        before = {"verify", "binaries", "images", "index"}
+        self.assertEqual(self.ancestors("manifest"), before)
+        self.assertEqual(self.jobs.keys() - before, {"manifest", *PUBLISHING})
+        for position, job in enumerate(PUBLISHING):
+            self.assertEqual(
+                self.ancestors(job), {*before, "manifest", *PUBLISHING[:position]}, job
+            )
+
+    def test_write_permissions_stay_with_the_jobs_that_need_them(self):
+        for permission, jobs in (
+            ("id-token", {"manifest"}),
+            ("contents", {"tag", "release"}),
+            ("packages", {"images", "index", "image-tags"}),
+        ):
+            holders = {job for job, body in self.jobs.items() if f"{permission}: write" in body}
+            self.assertEqual(holders, jobs, permission)
+
+
 class FakeDockerTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -283,6 +319,22 @@ class JoinImageTests(FakeDockerTests):
             (self.root / "log").read_text(),
             f"--tag {self.TAGS[0]} --tag {self.TAGS[1]} {REPO}@{self.AMD64} {REPO}@{self.ARM64}\n",
         )
+
+    def test_retag_points_every_tag_at_the_signed_index(self):
+        def retag(digest, *tags):
+            return self.run_script("release-join-image.sh", "--retag", REPO, digest, *tags)
+
+        self.refused(retag("", *self.TAGS), "bad digest ''")
+        self.refused(retag(self.JOINED, "ghcr.io/example/other:1.2.3"), "is not in")
+        self.assert_no_tag_moved()
+        result = retag(self.JOINED, *self.TAGS)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.root / "log").read_text(),
+            f"--tag {self.TAGS[0]} --tag {self.TAGS[1]} {REPO}@{self.JOINED}\n",
+        )
+        # Both tags agree, but not on the signed digest.
+        self.refused(retag(self.AMD64, *self.TAGS), f"expected {self.AMD64}")
 
     def test_preflight_checks_both_images_without_tagging(self):
         owner = REPO.rsplit("/", 1)[0]

@@ -8,7 +8,9 @@ Signed releases publish these files next to the binaries and image digests:
 The manifest is the release identity. It binds the version, tag and source
 commit to both image index digests, the supported platforms, the tarball and
 SBOM digests, the rustbgpd minimum and every upgrade path qualified for that
-release. The Sigstore signature is the authenticity check; `SHA256SUMS` is an
+release. The release workflow signs the manifest before it points a version tag
+at the images, and before it creates the Git tag unless that tag was pushed by
+hand. The Sigstore signature is the authenticity check; `SHA256SUMS` is an
 offline convenience, not the trust root.
 
 Releases through v0.29.1 predate the manifest. They are not treated as signed,
@@ -24,12 +26,11 @@ There is no long-lived signing key to distribute or rotate.
 Verification pins all of these:
 
 - the OIDC issuer `https://token.actions.githubusercontent.com`;
-- the workflow identity
-  `https://github.com/lance0/prefixd/.github/workflows/release.yml` at
-  `refs/heads/main` or `refs/tags/vX.Y.Z`;
-- the GitHub workflow repository `lance0/prefixd`;
-- the workflow name `Release`, with event `workflow_run` on `main` or `push`
-  on the requested tag (manual-dispatch signatures cannot authorize releases);
+- the GitHub workflow repository `lance0/prefixd` and workflow name `Release`;
+- the exact workflow identity, event and ref together. The identity is
+  `https://github.com/lance0/prefixd/.github/workflows/release.yml@<ref>`, with
+  event `workflow_run` on `refs/heads/main` or event `push` on the requested
+  `refs/tags/vX.Y.Z`. Manual-dispatch signatures cannot authorize releases;
 - the workflow commit claim, which must equal the release source commit and the
   commit the tag resolves to.
 
@@ -148,13 +149,15 @@ For an upgrade, add `--from-version "$installed"` to `verify-release`, where
 unlisted source, a downgrade or a replay of the installed release. A valid
 signature alone says nothing about whether the release is newer than yours.
 
-To check just the signature and expected revision, without checking artifacts
-or registry state:
+To check just the signature, expected tag and expected revision, without
+checking artifacts or registry state. An older release's manifest is refused
+even though its signature is valid:
 
 ```bash
 scripts/release-manifest.py verify-signature \
   --manifest "$work/prefixd-release-manifest.json" \
-  --bundle "$work/prefixd-release-manifest.sigstore.json" --commit "$commit"
+  --bundle "$work/prefixd-release-manifest.sigstore.json" \
+  --tag "$tag" --commit "$commit"
 ```
 
 The [install contract](https://github.com/lance0/prefixd/blob/main/.github/workflows/release-install-contract.yml)

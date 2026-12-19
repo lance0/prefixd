@@ -5,8 +5,10 @@
 #
 # Builds a throwaway manifest under a synthetic prerelease version, signs it
 # keylessly with this workflow's GitHub OIDC identity, and verifies the same
-# identity and workflow commit the real install contract pins. It creates no
-# tag or release. Sigstore records the test signature in its transparency log.
+# identity and workflow commit the real install contract pins. Each negative
+# control must fail for its own policy reason, in the words of the pinned
+# cosign; any other failure fails the dry run. It creates no tag or release.
+# Sigstore records the test signature in its transparency log.
 set -euo pipefail
 
 commit="${1:?usage: scripts/release-manifest-dry-run.sh COMMIT}"
@@ -52,18 +54,25 @@ verify() {
         --certificate-github-workflow-ref refs/heads/main \
         --certificate-github-workflow-trigger workflow_dispatch "$2"
 }
+refused() { # REASON COMMAND...
+    local reason="$1" output
+    shift
+    if output="$("$@" 2>&1)"; then
+        echo "accepted, expected refusal '$reason': $*" >&2
+        exit 1
+    fi
+    if [[ "$output" != *"$reason"* ]]; then
+        printf "failed without the refusal '%s':\n%s\n" "$reason" "$output" >&2
+        exit 1
+    fi
+}
 verify "$identity" "$manifest"
-if "$scripts/release-manifest.py" verify-signature --manifest "$manifest" --bundle "$bundle" --commit "$commit"; then
-    echo "release verifier accepted a dispatch signature" >&2; exit 1
-fi
-if verify "${identity/release.yml/ci.yml}" "$manifest"; then
-    echo "wrong workflow accepted" >&2; exit 1
-fi
-if verify "${identity/lance0/other}" "$manifest"; then
-    echo "wrong repository accepted" >&2; exit 1
-fi
+refused 'expected GithubWorkflowTrigger to be "workflow_run", got "workflow_dispatch"' \
+    "$scripts/release-manifest.py" verify-signature \
+    --manifest "$manifest" --bundle "$bundle" --tag "$tag" --commit "$commit"
+for other in "${identity/release.yml/ci.yml}" "${identity/lance0/other}"; do
+    refused "expected SAN value \"$other\"" verify "$other" "$manifest"
+done
 echo >>"$manifest"
-if verify "$identity" "$manifest"; then
-    echo "tampered bytes accepted" >&2; exit 1
-fi
+refused "failed to verify signature" verify "$identity" "$manifest"
 echo "dry run: verified the dispatch signature and refused all negative controls; no release published"

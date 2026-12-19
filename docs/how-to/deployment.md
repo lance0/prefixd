@@ -98,8 +98,8 @@ Releases that publish a signed
 [release manifest](../reference/release-manifest.md) bind the version and
 source commit to both image index digests and both platforms. Verify it before
 installing, then pull `repository@index_digest` from the verified manifest.
-`latest`, `main`, a short commit tag and the moving `X.Y` alias are not
-installation sources.
+`latest`, `main`, a short commit tag, a `staging-` tag and the moving `X.Y`
+alias are not installation sources.
 
 Compose uses the prebuilt `main` tags by default. `PREFIXD_IMAGE` overrides both
 the controller and its initializer; `PREFIXD_DASHBOARD_IMAGE` overrides the
