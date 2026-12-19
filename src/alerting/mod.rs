@@ -3215,6 +3215,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dispatch_delivers_to_a_healthy_destination_while_a_slow_destination_is_pending() {
+        let (slow_url, mut slow_accepted, slow_task) = hanging_server().await;
+        let (healthy_url, mut healthy_delivered, healthy_task) = healthy_server().await;
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![
+                generic_dest(slow_url, vec![]),
+                generic_dest(healthy_url, vec![]),
+            ],
+            events: vec![],
+        });
+        let dispatch_service = Arc::clone(&service);
+        let dispatch_task =
+            tokio::spawn(async move { dispatch_service.dispatch(&Alert::test_alert()).await });
+        tokio::time::timeout(Duration::from_secs(2), slow_accepted.recv())
+            .await
+            .expect("slow destination was not attempted")
+            .expect("slow destination channel closed");
+        tokio::time::timeout(Duration::from_secs(2), healthy_delivered.recv())
+            .await
+            .expect("healthy destination was delayed behind the slow destination")
+            .expect("healthy destination channel closed");
+        assert!(
+            !dispatch_task.is_finished(),
+            "dispatch returned before the slow destination finished"
+        );
+        dispatch_task.abort();
+        let _ = dispatch_task.await;
+        slow_task.abort();
+        let _ = slow_task.await;
+        healthy_task.abort();
+        let _ = healthy_task.await;
+    }
+
+    #[tokio::test]
     async fn full_destination_drops_only_its_deliveries_and_reports_them() {
         let (slow_url, _slow_accepted, slow_task) = hanging_server().await;
         let (healthy_url, mut healthy_delivered, healthy_task) = healthy_server().await;
