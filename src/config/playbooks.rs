@@ -1839,6 +1839,19 @@ mod unban_hold_config_tests {
     }
 
     #[test]
+    fn a_blackhole_override_must_also_fit_the_blackhole_ttl_cap() {
+        let mut settings = settings();
+        settings.blackhole.max_ttl_seconds = 200;
+        let mut playbooks = playbooks(Some(200), 300);
+        playbooks.playbooks[0].steps[0].action = Some(PlaybookAction::Blackhole);
+        assert!(playbooks.unban_hold_errors(&settings).is_empty());
+        playbooks.playbooks[0].unban_hold_seconds = Some(201);
+        let errors = playbooks.unban_hold_errors(&settings);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("exceeds blackhole.max_ttl_seconds 200"));
+    }
+
+    #[test]
     fn an_inherited_global_above_the_step_warns_without_refusing() {
         let mut settings = settings();
         settings.timers.unban_hold_seconds = 301;

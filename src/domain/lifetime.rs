@@ -47,13 +47,7 @@ impl LifetimeExtension {
     }
 
     pub(crate) fn ensure_fence(&self, fence: &crate::fence::ControllerFence) -> Result<()> {
-        fence.with_observation_epoch(|epoch| {
-            if epoch == Some(self.fence_epoch) {
-                Ok(())
-            } else {
-                Err(PrefixdError::Standby)
-            }
-        })
+        fence.ensure_epoch(self.fence_epoch)
     }
 
     pub(crate) fn audit(&self, updated: &Mitigation) -> AuditEntry {
@@ -114,10 +108,7 @@ pub async fn extend_flowspec_lifetime(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let (_guard, request) = tokio::time::timeout_at(deadline, async {
         let guard = state.mitigation_lock.lock().await;
-        let fence_epoch = state
-            .fence
-            .with_observation_epoch(|epoch| epoch)
-            .ok_or(PrefixdError::Standby)?;
+        let fence_epoch = state.fence.epoch()?;
         if state.settings.mode != OperationMode::Enforced {
             return Err(PrefixdError::Conflict(
                 "lifetime extension requires enforced mode; simulations cannot be extended".into(),

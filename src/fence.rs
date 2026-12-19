@@ -89,6 +89,25 @@ impl ControllerFence {
         result
     }
 
+    /// The epoch this ownership belongs to, for work that checks it again later.
+    pub fn epoch(&self) -> Result<u64> {
+        self.with_observation_epoch(|epoch| epoch)
+            .ok_or(PrefixdError::Standby)
+    }
+
+    /// Refuses work from an earlier epoch. A controller that lost the fence and
+    /// took it back passes [`Self::ensure_active`], but another controller may
+    /// have changed what the work read.
+    pub fn ensure_epoch(&self, epoch: u64) -> Result<()> {
+        self.with_observation_epoch(|current| {
+            if current == Some(epoch) {
+                Ok(())
+            } else {
+                Err(PrefixdError::Standby)
+            }
+        })
+    }
+
     pub(crate) fn set(&self, active: bool) {
         crate::observability::metrics::CONTROLLER_FENCE_ACTIVE.set(f64::from(u8::from(active)));
         // Notify only on a transition, so the steady-state checks wake no one.

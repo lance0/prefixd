@@ -13,7 +13,8 @@ use crate::db::RepositoryTrait;
 use crate::domain::{
     ActionType, AttackVector, BlackholeAnnouncement, BlackholeRule, LeaseKeeper, Mitigation,
     MitigationIntent, MitigationRoute, VerifiedSpeakerBinding, announce_blackhole,
-    complete_local_withdrawal, find_mitigation_owner, refuse_untracked_route, request_withdrawal,
+    complete_local_withdrawal, find_mitigation_owner, refuse_untracked_route,
+    request_withdrawal_at,
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
 use crate::observability::CreationActor;
@@ -431,7 +432,7 @@ pub async fn admit_blackhole(
     announcer: &dyn FlowSpecAnnouncer,
     binding: Option<&VerifiedSpeakerBinding>,
     lease: Option<&LeaseKeeper>,
-    now: chrono::DateTime<chrono::Utc>,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<BlackholeAdmission> {
     let config = &settings.blackhole;
     if !config.enabled {
@@ -491,7 +492,8 @@ pub async fn admit_blackhole(
         }
     }
     intent.action_params.blackhole = Some(rule);
-    let mut mitigation = Mitigation::from_intent_at(intent, victim, vector, now);
+    // Sampled after the reads above, so a slow one does not shorten the TTL.
+    let mut mitigation = Mitigation::from_intent_at(intent, victim, vector, clock.now());
     mitigation.signal_group_id = signal_group_id;
     mitigation.activate();
     mitigation.origin_mode = Some(settings.mode);
@@ -514,6 +516,7 @@ pub async fn admit_blackhole(
             binding,
             lease,
             RetryPolicy::Bounded,
+            clock,
         )
         .await
         {
@@ -541,12 +544,16 @@ pub async fn admit_blackhole(
                 mitigation: *mitigation,
                 unconfirmed: true,
             },
+            Ok(BlackholeAnnouncement::Expired) => BlackholeAdmission {
+                mitigation,
+                unconfirmed: true,
+            },
             // Another owner, or none, holds the key: nothing was added. Retire the
             // row locally with an audit entry and no delete; never retry unleased.
             Err(PrefixdError::InjectionOwnerMismatch { reason, .. }) => {
                 tracing::warn!(mitigation_id = %mitigation.mitigation_id, reason = reason.as_str(),
                     "untracked local route at the blackhole prefix; retiring the new row");
-                let request = request_withdrawal(
+                let request = request_withdrawal_at(
                     repo,
                     &mitigation,
                     false,
@@ -555,6 +562,8 @@ pub async fn admit_blackhole(
                     format!("{UNTRACKED_AT_ADMISSION} ({reason})"),
                     false,
                     binding,
+                    clock.now(),
+                    None,
                 )
                 .await?;
                 complete_local_withdrawal(repo, &request, binding).await?;
@@ -676,7 +685,7 @@ mod tests {
             &speaker,
             None,
             None,
-            chrono::Utc::now(),
+            &crate::clock::SystemClock,
         )
         .await
         .map(|admission| admission.mitigation)
@@ -774,7 +783,7 @@ mod tests {
             speaker,
             None,
             None,
-            chrono::Utc::now(),
+            &crate::clock::SystemClock,
         )
         .await
     }
@@ -880,7 +889,7 @@ mod tests {
                 &speaker,
                 None,
                 leased.then_some(&lease),
-                chrono::Utc::now(),
+                &crate::clock::SystemClock,
             )
             .await
             .unwrap();
@@ -1534,6 +1543,7 @@ mod tests {
             None,
             None,
             RetryPolicy::Durable,
+            &crate::clock::SystemClock,
         )
         .await
         .unwrap_err()
@@ -1564,7 +1574,7 @@ mod tests {
             speaker,
             None,
             lease,
-            chrono::Utc::now(),
+            &crate::clock::SystemClock,
         )
         .await
     }
@@ -1695,9 +1705,16 @@ mod tests {
             .unwrap()
             .mitigation;
         for _ in 0..3 {
-            let readd =
-                announce_blackhole(&repo, &speaker, &unleased, None, None, RetryPolicy::Durable)
-                    .await;
+            let readd = announce_blackhole(
+                &repo,
+                &speaker,
+                &unleased,
+                None,
+                None,
+                RetryPolicy::Durable,
+                &crate::clock::SystemClock,
+            )
+            .await;
             assert!(matches!(
                 readd,
                 Ok(BlackholeAnnouncement::Announced(AddOutcome::Unchanged))
@@ -1717,6 +1734,7 @@ mod tests {
                 None,
                 Some(&lease),
                 RetryPolicy::Durable,
+                &crate::clock::SystemClock,
             )
             .await;
             assert!(matches!(
@@ -1743,9 +1761,17 @@ mod tests {
         // A failed add audits nothing.
         speaker.fail_adds.store(true, SeqCst);
         assert!(
-            announce_blackhole(&repo, &speaker, &unleased, None, None, RetryPolicy::Durable)
-                .await
-                .is_err()
+            announce_blackhole(
+                &repo,
+                &speaker,
+                &unleased,
+                None,
+                None,
+                RetryPolicy::Durable,
+                &crate::clock::SystemClock
+            )
+            .await
+            .is_err()
         );
         assert_eq!(announce_outcomes(&repo, &unleased).await.len(), 1);
     }
@@ -2111,5 +2137,61 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!error.contains("unreadable"), "{error}");
+    }
+
+    /// The TTL runs from the moment the row is created, after the admission's
+    /// reads. A row that expired during the last read before the add is kept
+    /// for expiry and never sent.
+    #[tokio::test]
+    async fn admission_times_the_row_at_creation_and_never_adds_an_expired_route() {
+        use crate::clock::ManualClock;
+        use chrono::{Duration, Utc};
+        use std::sync::Arc;
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        for (last_read, adds) in [(599, 1), (600, 0)] {
+            let start = Utc::now();
+            let repo = Arc::new(MockRepository::new());
+            let speaker = FaultyBlackholes::default();
+            let clock = Arc::new(ManualClock::new(start));
+            // The first lookup takes 30 s, and the one before the add `last_read`.
+            let (hooks, time) = (repo.clone(), clock.clone());
+            *repo.on_safelist_read.lock().unwrap() = Some(Box::new(move || {
+                time.advance(Duration::seconds(30));
+                *hooks.on_safelist_read.lock().unwrap() =
+                    Some(Box::new(move || time.advance(Duration::seconds(last_read))));
+            }));
+            let admission = admit_blackhole(
+                repo.as_ref(),
+                &enforced(),
+                &inventory(&["203.0.113.0/24"]),
+                intent("203.0.113.10/32"),
+                AttackVector::Unknown,
+                None,
+                &actor(),
+                &speaker,
+                None,
+                None,
+                clock.as_ref(),
+            )
+            .await
+            .unwrap();
+            let created = start + Duration::seconds(30);
+            assert_eq!(admission.mitigation.created_at, created);
+            assert_eq!(
+                admission.mitigation.expires_at,
+                created + Duration::seconds(600)
+            );
+            assert_eq!(admission.unconfirmed, adds == 0);
+            assert_eq!(speaker.adds.load(SeqCst), adds);
+            assert_eq!(
+                repo.active_mitigations_for_pop("pop-a")
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
     }
 }

@@ -17,7 +17,7 @@ use super::{GlobalStats, PopInfo, SafelistEntry, TimeseriesBucket};
 
 /// What a stored detector unban withdraws, for a resend or replay of its
 /// event ID on the same POP.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct UnbanReplay {
     pub event_id: Uuid,
     pub external_event_id: Option<String>,
@@ -160,8 +160,8 @@ pub trait RepositoryTrait: Send + Sync {
         ))
     }
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
-    /// pending-withdrawal, safelist and FlowSpec quota/rate reads by an absolute
-    /// deadline. The implementation must bound server work and must not hand
+    /// live victim/source selection, unban replay lookup, pending-withdrawal,
+    /// safelist and FlowSpec quota/rate reads by an absolute deadline. The implementation must bound server work and must not hand
     /// cancelled work, open transactions or changed session settings to later pool
     /// users; it should reuse pooled connections. Other reads and all mutations are outside
     /// this contract; persistence must use the original repository. Unsupported
@@ -246,12 +246,14 @@ pub trait RepositoryTrait: Send + Sync {
     /// `target_ids` is every committed target in selection order, so a replay
     /// reads only this event's stored decision. A deferral target that already
     /// has an immutable pending request is not deferred: the existing request
-    /// is returned in `requests` instead. `fence`, when the ingest path passes
-    /// it, is rechecked after the writes and immediately before commit; a
-    /// standby commits nothing.
+    /// is returned in `requests` instead. The replay key is checked again under
+    /// the transaction's advisory lock and before any write: a plan whose event
+    /// committed in between returns `AlreadyRecorded`. `guard`, when the ingest
+    /// path passes it, is entered after the writes and immediately before
+    /// COMMIT; a controller that lost the fence since preparation commits nothing.
     #[allow(
         clippy::too_many_arguments,
-        reason = "Commit one prepared unban plan under the injected clock and fence"
+        reason = "Commit one prepared unban plan under the injected clock and fence epoch"
     )]
     async fn begin_unban_plan(
         &self,
@@ -261,8 +263,8 @@ pub trait RepositoryTrait: Send + Sync {
         _deferrals: &[crate::domain::PreparedDetectorDeferral],
         _target_ids: &[Uuid],
         _now: DateTime<Utc>,
-        _fence: Option<&crate::fence::ControllerFence>,
-    ) -> Result<crate::domain::UnbanCommit> {
+        _guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
+    ) -> Result<crate::domain::UnbanPlanOutcome> {
         Err(crate::error::PrefixdError::Internal(
             "deferred detector unbans are unsupported by this repository".into(),
         ))

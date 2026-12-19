@@ -479,10 +479,20 @@ When a detector-unban hold is configured (ADR 036), an unban inside it is
 `expires_at` drops to the hold deadline, and the existing TTL expiry withdraws
 the rule with the detector's operation ID, actor, reason and `source`. A
 second unban inside the hold keeps the first deferral and records its own
-replay decision. A re-ban or an operator extension clears the deferral and
-keeps the rule installed; a later withdrawal names the cleared operation as
+replay decision. A ban that extends the mitigation, or an operator extension
+that raises its expiry, clears the deferral, keeps the rule installed and
+writes an `unban_deferral_cleared` audit entry with the deferred operation ID.
+An extension that changes nothing leaves the deferral in place. If another
+withdrawal, such as an operator's, ends the rule while the deferral still
+stands, its `withdraw` audit entry names the deferred operation in
 `superseded_deferral`. The hold is off by default, so an unconfigured
 deployment sees `withdrawn` as before.
+
+A resend of a deferred unban answers `unban_deferred` while any of its targets
+is still deferred, and `withdrawn` once none is. That includes a target that a
+later ban or an operator extension has reclaimed, so `withdrawn` on a resend
+can name a mitigation that is active. The mitigation's own status is
+authoritative.
 
 The unban is stored as its own event with `"action": "unban"`, even when
 nothing matched, so a resend finds its empty set; the response's `event_id` is

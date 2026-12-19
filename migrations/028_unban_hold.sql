@@ -8,7 +8,9 @@
 -- All `deferred_unban_*` columns are set together or all stay NULL. They stay
 -- on terminal rows as retention history; the API exposes them only while the
 -- row is active. Adding nullable columns rewrites no row. Adding the CHECK
--- scans mitigations while holding the migration lock, within its lock_timeout.
+-- scans mitigations under ACCESS EXCLUSIVE, which blocks every other use of the
+-- table until this commits. lock_timeout bounds the wait for that lock, not the
+-- scan.
 ALTER TABLE mitigations ADD COLUMN IF NOT EXISTS unban_hold_until TIMESTAMPTZ;
 ALTER TABLE mitigations ADD COLUMN IF NOT EXISTS deferred_unban_operation_id UUID;
 ALTER TABLE mitigations ADD COLUMN IF NOT EXISTS deferred_unban_event_id UUID;

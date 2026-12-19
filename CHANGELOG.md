@@ -21,9 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`timers.quiet_period_after_withdraw_seconds` is refused.** It was parsed
   but never read. Remove it from `prefixd.yaml`; the controller refuses to
   load while it is present.
-- **Migration 028** adds nullable `mitigations` columns and their `CHECK`, and
-  `events.unban_deferred_ids`. Adding the `CHECK` scans `mitigations` while
-  holding the migration lock, within its lock timeout. No row is rewritten.
+- **Migration 028 is one-way, with or without holds.** Stop every controller
+  that shares the database, back it up, then start the new release. 0.29.1
+  refuses the migrated database, so a downgrade means restoring that backup. No
+  row is rewritten, but validating a `CHECK` scans `mitigations` and blocks all
+  use of the table until it finishes; `lock_timeout` bounds only the wait for
+  the lock. Keep the stop inside the remaining lease. Follow
+  [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300), which also lists
+  what changes with holds off.
 - **Unknown configuration keys.** Startup and reload now log `unknown
   configuration key ignored`. The warning and `prefixd --check` no longer
   promise rejection in the next release. [Validation rules](docs/reference/configuration.md#unknown-keys)
@@ -60,6 +65,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An unban event ID is decided once.** The stored decision is checked again
+  inside the commit transaction. A resend that overlaps a commit still landing
+  now answers from that decision instead of making a second one, which could
+  have withdrawn a newer ban.
+- **Losing the controller fence stops unbans, expiry and repair passes already in
+  progress,** even if the same controller has taken the fence back.
+- **A rule is never announced at or after its deadline.** New rules and repairs,
+  for FlowSpec and blackholes, check the expiry again after the last read before
+  the add.
+- **A stalled database can no longer hold up mitigation behind an unban for
+  long.** All of an unban's reads share one five-second deadline.
 - **Request IDs now cover every response and the work it starts.** A `429`
   from the rate limiter, an early `413` for an oversized body, and a directory
   callback refused before its session is saved now echo `x-request-id` and log

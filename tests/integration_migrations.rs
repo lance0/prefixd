@@ -694,9 +694,9 @@ fn guide_queries(heading: &str) -> Vec<String> {
 
 /// Build the historical schema from the embedded SQL so later migrations
 /// cannot leave columns, constraints or data in this upgrade fixture.
-async fn initialize_at_021(pool: &PgPool) {
-    let history = &MIGRATIONS[..21];
-    assert_eq!(history.last().unwrap().0, 21);
+async fn initialize_at(pool: &PgPool, latest: i32) {
+    let history = &MIGRATIONS[..usize::try_from(latest).unwrap()];
+    assert_eq!(history.last().unwrap().0, latest);
     for (_, _, sql) in history {
         sqlx::raw_sql(*sql).execute(pool).await.unwrap();
     }
@@ -708,6 +708,10 @@ async fn initialize_at_021(pool: &PgPool) {
             .await
             .unwrap();
     }
+}
+
+async fn initialize_at_021(pool: &PgPool) {
+    initialize_at(pool, 21).await;
     assert_eq!(token_schema(pool).await, (false, false));
 }
 
@@ -1284,4 +1288,86 @@ async fn the_guides_concurrent_index_build_matches_migration_023() {
         .await
         .expect("apply migration 023 after the guide's build");
     assert_eq!(oid().await, before, "023 kept the prebuilt index");
+}
+
+/// Live rules, an ended one and stored unbans keep their values and behavior
+/// across the hold migration. None of them has a hold or a deferral afterward.
+#[tokio::test]
+async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
+    use prefixd::db::RepositoryTrait;
+
+    let fixture = start_postgres().await;
+    let setup = connect(&fixture).await;
+    initialize_at(&setup, 27).await;
+    sqlx::raw_sql(
+        r#"INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at, victim_ip, vector, action, unban_pop, unban_target_ids)
+         VALUES ('00000000-0000-4000-8000-000000000001', 'b1', 'fastnetmon', now(), now(), '203.0.113.10', 'udp_flood', 'ban', NULL, NULL),
+                ('00000000-0000-4000-8000-000000000002', 'u1', 'fastnetmon', now(), now(), '203.0.113.11', 'udp_flood', 'unban', 'pop-a', ARRAY['00000000-0000-4000-8000-000000000012'::uuid]);
+         INSERT INTO mitigations (mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type, action_params_json, status, created_at, updated_at, expires_at, triggering_event_id, last_event_id, reason)
+         SELECT id::uuid, 'scope-' || victim, 'pop-a', victim, 'udp_flood',
+                '{"dst_prefix":"' || victim || '/32","protocol":17,"dst_ports":[53]}', 'discard', '{}', status,
+                now(), now(), now() + interval '10 minutes',
+                '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000001', 'ban'
+         FROM (VALUES ('00000000-0000-4000-8000-000000000010', '203.0.113.10', 'active'),
+                      ('00000000-0000-4000-8000-000000000011', '203.0.113.12', 'escalated'),
+                      ('00000000-0000-4000-8000-000000000012', '203.0.113.11', 'withdrawn')) AS rows(id, victim, status);"#,
+    )
+    .execute(&setup)
+    .await
+    .expect("seed live rules and unbans at 027");
+    let snapshot =
+        "SELECT (SELECT jsonb_agg(to_jsonb(m) ORDER BY mitigation_id) FROM mitigations m),
+                           (SELECT jsonb_agg(to_jsonb(e) ORDER BY event_id) FROM events e)";
+    let before: (serde_json::Value, serde_json::Value) =
+        sqlx::query_as(snapshot).fetch_one(&setup).await.unwrap();
+
+    let pool = prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate a database at 027");
+    let after: (serde_json::Value, serde_json::Value) =
+        sqlx::query_as(snapshot).fetch_one(&setup).await.unwrap();
+    for (old, new, added) in [
+        (
+            before.0,
+            after.0,
+            &["unban_hold_until", "deferred_unban_"][..],
+        ),
+        (before.1, after.1, &["unban_deferred_ids"][..]),
+    ] {
+        for (old, new) in old
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(new.as_array().unwrap().iter())
+        {
+            for (key, value) in new.as_object().unwrap() {
+                match old.get(key) {
+                    Some(old) => assert_eq!(old, value, "{key}"),
+                    None => {
+                        assert!(added.iter().any(|prefix| key.starts_with(prefix)), "{key}");
+                        assert!(value.is_null(), "{key}: {value}");
+                    }
+                }
+            }
+        }
+    }
+
+    let repo = prefixd::db::Repository::new(pool);
+    let live = repo.active_mitigations_for_pop("pop-a").await.unwrap();
+    assert_eq!(live.len(), 2);
+    assert!(
+        live.iter()
+            .all(|row| row.unban_hold_until.is_none() && row.deferred_by.is_none())
+    );
+    let replay = repo
+        .find_unban_replay("pop-a", "fastnetmon", "u1")
+        .await
+        .unwrap()
+        .expect("a stored unban still replays");
+    assert_eq!(replay.target_ids.len(), 1);
+    assert!(replay.deferred_ids.is_empty());
+    let partial = sqlx::query("UPDATE mitigations SET deferred_unban_source = 'fastnetmon'")
+        .execute(&setup)
+        .await;
+    assert!(partial.is_err(), "a deferral is stored whole or not at all");
 }

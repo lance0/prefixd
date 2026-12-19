@@ -1275,7 +1275,7 @@ async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() 
             speaker.as_ref(),
             Some(&binding),
             None,
-            chrono::Utc::now(),
+            &prefixd::clock::SystemClock,
         )
         .await
         .unwrap();
@@ -1550,7 +1550,7 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
             harness.speaker.as_ref(),
             Some(&harness.binding),
             Some(&keeper),
-            chrono::Utc::now(),
+            &prefixd::clock::SystemClock,
         )
         .await
         .unwrap();

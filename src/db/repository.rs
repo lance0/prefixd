@@ -168,12 +168,17 @@ impl Repository {
         })
         .await
         .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        sqlx::query("SET LOCAL lock_timeout = '5s'")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL statement_timeout = '5s'")
-            .execute(&mut *tx)
-            .await?;
+        let limit = match self.read_deadline {
+            Some(deadline) => Self::statement_budget(deadline)?.min(5000),
+            None => 5000,
+        };
+        for setting in ["lock_timeout", "statement_timeout"] {
+            sqlx::query("SELECT pg_catalog.set_config($1, $2, true)")
+                .bind(setting)
+                .bind(limit.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         Ok(tx)
     }
 
@@ -191,6 +196,31 @@ impl Repository {
                 .await?;
         }
         Ok(())
+    }
+
+    /// The caller holds `lock_unban_replay`, which waits for an unresolved COMMIT.
+    async fn unban_replay_on(
+        connection: &mut PgConnection,
+        pop: &str,
+        source: &str,
+        external_id: &str,
+    ) -> Result<Option<UnbanReplay>> {
+        Ok(sqlx::query_as(
+            r#"
+            SELECT event_id, external_event_id, victim_ip, unban_target_ids AS target_ids,
+                   COALESCE(unban_deferred_ids, '{}') AS deferred_ids
+            FROM events
+            WHERE source = $2 AND external_event_id = $3 AND action = 'unban'
+              AND unban_pop = $1 AND unban_target_ids IS NOT NULL
+            ORDER BY ingested_at, event_id
+            LIMIT 1
+            "#,
+        )
+        .bind(pop)
+        .bind(source)
+        .bind(external_id)
+        .fetch_optional(connection)
+        .await?)
     }
 
     /// One insert, so an unban's replay record exists exactly when its event does.
@@ -362,6 +392,21 @@ impl Repository {
         }
     }
 
+    /// Milliseconds a statement may run before `deadline`. The server limit ends
+    /// before the request deadline, so a cancelled statement has finished by the
+    /// time the pool's release ping waits on it.
+    fn statement_budget(deadline: tokio::time::Instant) -> Result<i32> {
+        let remaining = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .checked_sub(Duration::from_millis(500))
+            .ok_or(sqlx::Error::PoolTimedOut)?;
+        let milliseconds = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        if milliseconds == 0 {
+            return Err(sqlx::Error::PoolTimedOut.into());
+        }
+        Ok(milliseconds)
+    }
+
     /// A bounded-read view runs each read in its own `BEGIN READ ONLY`
     /// transaction with a transaction-local `statement_timeout`. Dropping it
     /// rolls back, ending the setting, and returns the connection to the pool.
@@ -378,16 +423,7 @@ impl Repository {
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)?
             .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        // The server deadline ends before the request deadline, so a cancelled
-        // statement has finished by the time the pool's release ping waits on it.
-        let remaining = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .checked_sub(Duration::from_millis(500))
-            .ok_or(sqlx::Error::PoolTimedOut)?;
-        let milliseconds = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
-        if milliseconds == 0 {
-            return Err(sqlx::Error::PoolTimedOut.into());
-        }
+        let milliseconds = Self::statement_budget(deadline)?;
         // pg_settings stores this GUC in milliseconds. Preserve a stricter
         // server limit; zero means disabled and must never be our new limit.
         let _: String = sqlx::query_scalar(
@@ -867,25 +903,21 @@ impl RepositoryTrait for Repository {
             .iter()
             .map(|target| target.request.mitigation_id)
             .collect();
-        Ok(self
-            .begin_unban_plan(
-                event,
-                pop,
-                targets,
-                &[],
-                &ids,
-                Utc::now(),
-                // Unfenced fixtures use this helper; the ingest path passes
-                // the process fence.
-                None,
-            )
+        // Unfenced fixtures use this helper; the ingest path passes its guard.
+        match self
+            .begin_unban_plan(event, pop, targets, &[], &ids, Utc::now(), None)
             .await?
-            .requests)
+        {
+            crate::domain::UnbanPlanOutcome::Committed(commit) => Ok(commit.requests),
+            crate::domain::UnbanPlanOutcome::AlreadyRecorded(_) => Err(PrefixdError::Conflict(
+                "detector unban was already recorded".into(),
+            )),
+        }
     }
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "Commit one prepared unban plan under the injected clock and fence"
+        reason = "Commit one prepared unban plan under the injected clock and fence epoch"
     )]
     async fn begin_unban_plan(
         &self,
@@ -895,8 +927,8 @@ impl RepositoryTrait for Repository {
         deferrals: &[crate::domain::PreparedDetectorDeferral],
         target_ids: &[Uuid],
         now: DateTime<Utc>,
-        fence: Option<&crate::fence::ControllerFence>,
-    ) -> Result<crate::domain::UnbanCommit> {
+        guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
+    ) -> Result<crate::domain::UnbanPlanOutcome> {
         let mut tx = self.withdrawal_transaction().await?;
         Self::lock_unban_replay(
             &mut tx,
@@ -905,6 +937,17 @@ impl RepositoryTrait for Repository {
             event.external_event_id.as_deref(),
         )
         .await?;
+        // Another controller can have recorded this event after the caller's
+        // lookup. The advisory lock makes this read decisive.
+        if let Some(external_id) = event
+            .external_event_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            && let Some(original) =
+                Self::unban_replay_on(&mut tx, pop, &event.source, external_id).await?
+        {
+            return Ok(crate::domain::UnbanPlanOutcome::AlreadyRecorded(original));
+        }
         // One lock order for every target, whatever its disposition.
         let mut ordered: Vec<Uuid> = targets
             .iter()
@@ -924,12 +967,12 @@ impl RepositoryTrait for Repository {
             .ok_or(PrefixdError::MitigationNotFound(*id))?;
             locked.insert(*id, Mitigation::from_row(row)?);
         }
+        let binding: Option<Uuid> =
+            sqlx::query_scalar("SELECT target_id FROM speaker_pop_bindings WHERE pop = $1")
+                .bind(pop)
+                .fetch_optional(&mut *tx)
+                .await?;
         if !targets.is_empty() || !deferrals.is_empty() {
-            let binding: Option<Uuid> =
-                sqlx::query_scalar("SELECT target_id FROM speaker_pop_bindings WHERE pop = $1")
-                    .bind(pop)
-                    .fetch_optional(&mut *tx)
-                    .await?;
             let rows = sqlx::query_as::<_, MitigationRow>(
                 "SELECT * FROM mitigations WHERE pop = $1 AND status IN ('active', 'escalated')",
             )
@@ -1000,6 +1043,9 @@ impl RepositoryTrait for Repository {
             .fetch_all(&mut *tx)
             .await?;
             for row in rows {
+                if row.target_id != binding {
+                    return Err(crate::domain::binding_mismatch());
+                }
                 pending.insert(row.mitigation_id, row);
             }
         }
@@ -1065,17 +1111,19 @@ impl RepositoryTrait for Repository {
             updated_rows.push(updated);
         }
         Self::insert_event_on(&mut tx, event, Some((pop, target_ids, &deferred_ids))).await?;
-        // A controller that lost the fence while the transaction ran must not
-        // persist intent, an audit entry or a replay record.
-        if let Some(fence) = fence {
-            fence.ensure_active()?;
+        // A controller that lost the fence since preparation must not persist
+        // intent, an audit entry or a replay record.
+        if let Some(guard) = guard {
+            guard.enter_commit()?;
         }
         tx.commit().await?;
-        Ok(crate::domain::UnbanCommit {
-            requests,
-            deferred_ids,
-            updated: updated_rows,
-        })
+        Ok(crate::domain::UnbanPlanOutcome::Committed(
+            crate::domain::UnbanCommit {
+                requests,
+                deferred_ids,
+                updated: updated_rows,
+            },
+        ))
     }
 
     async fn find_unban_replay(
@@ -1088,32 +1136,9 @@ impl RepositoryTrait for Repository {
         // deciding that its replay record is absent.
         let mut tx = self.withdrawal_transaction().await?;
         Self::lock_unban_replay(&mut tx, pop, source, Some(external_id)).await?;
-        let row: Option<(Uuid, Option<String>, String, Vec<Uuid>, Vec<Uuid>)> = sqlx::query_as(
-            r#"
-            SELECT event_id, external_event_id, victim_ip, unban_target_ids,
-                   COALESCE(unban_deferred_ids, '{}')
-            FROM events
-            WHERE source = $2 AND external_event_id = $3 AND action = 'unban'
-              AND unban_pop = $1 AND unban_target_ids IS NOT NULL
-            ORDER BY ingested_at, event_id
-            LIMIT 1
-            "#,
-        )
-        .bind(pop)
-        .bind(source)
-        .bind(external_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let replay = Self::unban_replay_on(&mut tx, pop, source, external_id).await?;
         tx.commit().await?;
-        Ok(row.map(
-            |(event_id, external_event_id, victim_ip, target_ids, deferred_ids)| UnbanReplay {
-                event_id,
-                external_event_id,
-                victim_ip,
-                target_ids,
-                deferred_ids,
-            },
-        ))
+        Ok(replay)
     }
 
     async fn find_ban_event_by_external_id(
@@ -1734,6 +1759,7 @@ impl RepositoryTrait for Repository {
         pop: &str,
         source: &str,
     ) -> Result<Vec<Mitigation>> {
+        let mut connection = self.bounded_read_connection().await?;
         let rows = sqlx::query_as::<_, MitigationRow>(
             r#"
             SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id,
@@ -1757,7 +1783,7 @@ impl RepositoryTrait for Repository {
         .bind(pop)
         .bind(source)
         .bind(crate::domain::victim_lookup_keys(victim_ip))
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *connection)
         .await?;
         rows.into_iter().map(Mitigation::from_row).collect()
     }
@@ -3717,9 +3743,14 @@ mod checked_timestamp_rows {
         );
         check_row!(
             MitigationRow,
-            "gen_random_uuid() AS mitigation_id, 'scope'::text AS scope_hash, 'test'::text AS pop, NULL::text AS customer_id, NULL::text AS service_id, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, '{}'::text AS match_json, 'discard'::text AS action_type, NULL::text AS action_params_json, 'active'::text AS status, gen_random_uuid() AS triggering_event_id, gen_random_uuid() AS last_event_id, NULL::uuid AS escalated_from_id, NULL::text AS reason, NULL::text AS rejection_reason, NULL::text AS acknowledged_by, NULL::uuid AS signal_group_id, NULL::text AS origin_mode, NULL::timestamptz AS unban_hold_until, NULL::uuid AS deferred_unban_operation_id, NULL::uuid AS deferred_unban_event_id, NULL::text AS deferred_unban_source, NULL::text AS deferred_unban_actor_type, NULL::text AS deferred_unban_actor, NULL::text AS deferred_unban_reason, NULL::timestamptz AS deferred_unban_at",
+            "gen_random_uuid() AS mitigation_id, 'scope'::text AS scope_hash, 'test'::text AS pop, NULL::text AS customer_id, NULL::text AS service_id, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, '{}'::text AS match_json, 'discard'::text AS action_type, NULL::text AS action_params_json, 'active'::text AS status, gen_random_uuid() AS triggering_event_id, gen_random_uuid() AS last_event_id, NULL::uuid AS escalated_from_id, NULL::text AS reason, NULL::text AS rejection_reason, NULL::text AS acknowledged_by, NULL::uuid AS signal_group_id, NULL::text AS origin_mode, NULL::uuid AS deferred_unban_operation_id, NULL::uuid AS deferred_unban_event_id, NULL::text AS deferred_unban_source, NULL::text AS deferred_unban_actor_type, NULL::text AS deferred_unban_actor, NULL::text AS deferred_unban_reason",
             [created_at, updated_at, expires_at],
-            [withdrawn_at, acknowledged_at]
+            [
+                withdrawn_at,
+                acknowledged_at,
+                unban_hold_until,
+                deferred_unban_at
+            ]
         );
         check_row!(
             WithdrawalRequest,
@@ -3829,9 +3860,10 @@ mod unban_plan_under_lock {
     use super::*;
     use crate::domain::{
         ActionParams, AttackEventInput, AttackVector, DeferredUnban, MatchCriteria,
-        MitigationIntent, PreparedDetectorDeferral,
+        MitigationIntent, PreparedDetectorDeferral, UnbanCommitGuard, UnbanPlanOutcome,
     };
     use crate::fence::ControllerFence;
+    use sqlx::AssertSqlSafe;
     use testcontainers::{ImageExt, runners::AsyncRunner};
     use testcontainers_modules::postgres::Postgres;
 
@@ -3951,10 +3983,11 @@ mod unban_plan_under_lock {
                 std::slice::from_ref(&item),
                 &[target.mitigation_id],
                 now,
-                Some(&ControllerFence::new(true)),
+                Some(&UnbanCommitGuard::new(&ControllerFence::new(true), 0)),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .committed();
         assert!(commit.requests.is_empty());
         assert_eq!(commit.deferred_ids, vec![target.mitigation_id]);
         assert_eq!(commit.updated.len(), 1);
@@ -4011,10 +4044,11 @@ mod unban_plan_under_lock {
                 std::slice::from_ref(&item),
                 &[target.mitigation_id],
                 now,
-                Some(&ControllerFence::new(true)),
+                Some(&UnbanCommitGuard::new(&ControllerFence::new(true), 0)),
             )
             .await
-            .unwrap();
+            .unwrap()
+            .committed();
         assert_eq!(commit.requests.len(), 1);
         assert_eq!(commit.requests[0].operation_id, operator.operation_id);
         assert!(commit.deferred_ids.is_empty());
@@ -4047,13 +4081,8 @@ mod unban_plan_under_lock {
         assert_eq!(replay.target_ids, vec![target.mitigation_id]);
         assert!(replay.deferred_ids.is_empty());
 
-        // A controller that lost the fence after the writes commits nothing.
-        let victim = "203.0.113.12";
-        let target = mitigation(now, victim);
-        repo.insert_mitigation(&target).await.unwrap();
-        let event = unban("detector-c", victim);
-        let item = deferral(&target, &event, now);
-        let error = match repo
+        // The same plan again finds its own event under the advisory lock.
+        match repo
             .begin_unban_plan(
                 &event,
                 POP,
@@ -4061,14 +4090,61 @@ mod unban_plan_under_lock {
                 std::slice::from_ref(&item),
                 &[target.mitigation_id],
                 now,
-                Some(&ControllerFence::new(false)),
+                None,
             )
             .await
+            .unwrap()
         {
-            Ok(_) => panic!("standby committed an unban plan"),
-            Err(error) => error,
-        };
-        assert!(matches!(error, PrefixdError::Standby));
+            UnbanPlanOutcome::AlreadyRecorded(original) => assert_eq!(original, replay),
+            outcome => panic!("the event committed twice: {outcome:?}"),
+        }
+
+        // A controller that lost the fence after its first write, and took it
+        // back before COMMIT, commits nothing.
+        let victim = "203.0.113.12";
+        let target = mitigation(now, victim);
+        repo.insert_mitigation(&target).await.unwrap();
+        let event = unban("detector-c", victim);
+        let item = deferral(&target, &event, now);
+        let fence = ControllerFence::new(true);
+        let guard = UnbanCommitGuard::new(&fence, fence.epoch().unwrap());
+        // The plan updates the row, then waits for this lock to write its audit.
+        let mut barrier = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *barrier)
+            .await
+            .unwrap();
+        let ids = [target.mitigation_id];
+        let (outcome, ()) = tokio::join!(
+            repo.begin_unban_plan(
+                &event,
+                POP,
+                &[],
+                std::slice::from_ref(&item),
+                &ids,
+                now,
+                Some(&guard),
+            ),
+            async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO audit_log%' AND pid <> pg_backend_pid())",
+                    )
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    if waiting {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                fence.set(false);
+                fence.set(true);
+                barrier.rollback().await.unwrap();
+            }
+        );
+        assert!(matches!(outcome, Err(PrefixdError::Standby)));
+        assert!(!guard.commit_sent());
         let row = repo
             .get_mitigation(target.mitigation_id)
             .await
@@ -4085,6 +4161,42 @@ mod unban_plan_under_lock {
             .await
             .unwrap()
             .is_none()
+        );
+
+        // Pending intent recorded for another speaker target is not reused.
+        let pending = WithdrawalRequest::new(
+            &target,
+            false,
+            "operator",
+            "alice",
+            "operator review".into(),
+            false,
+        )
+        .unwrap();
+        repo.begin_withdrawal(&pending).await.unwrap();
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "INSERT INTO speaker_targets (target_id, backend, endpoint, routing_namespace) VALUES ('{0}', 'mock', 'other', 'GLOBAL');
+             INSERT INTO speaker_pop_bindings (pop, target_id) VALUES ('{POP}', '{0}')",
+            Uuid::new_v4()
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = repo
+            .begin_unban_plan(
+                &event,
+                POP,
+                &[],
+                std::slice::from_ref(&item),
+                &ids,
+                now,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            crate::domain::binding_mismatch().to_string()
         );
 
         pool.close().await;

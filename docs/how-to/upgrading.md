@@ -1,7 +1,8 @@
 # Upgrade Guide
 
-Upgrading from 0.29.1? Read [v0.29.1 → 0.30.0](#v0291--0300). It adds
-migration 028 and refuses `timers.quiet_period_after_withdraw_seconds`.
+Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). Migration 028
+is one-way and needs every controller on the database stopped, and the
+controller refuses `timers.quiet_period_after_withdraw_seconds`.
 
 Upgrading from 0.29.0? Follow [v0.29.0 → 0.29.1](#v0290--0291). It fixes a crash,
 so upgrade soon. There is no migration.
@@ -26,29 +27,6 @@ From v0.23.0, follow [v0.23.0 → 0.23.1](#v0230--0231) first; from v0.22.1,
 [v0.21.0 → 0.22.0](#v0210--0220) before that; from v0.20.0,
 [v0.20.0 → 0.21.0](#v0200--0210) before that; and from v0.19.1,
 [v0.19.1 → 0.20.0](#v0191--0200) before that.
-
-## v0.29.1 → 0.30.0
-
-Migration 028 adds nullable detector-unban-hold columns to `mitigations`,
-their all-or-none `CHECK`, and `events.unban_deferred_ids`. It rewrites no row,
-but adding the `CHECK` scans `mitigations` while holding the migration lock,
-within the usual bounded `lock_timeout`. A large table can lengthen startup;
-plan a maintenance window if the scan cannot fit the timeout.
-
-The controller refuses `timers.quiet_period_after_withdraw_seconds` at startup,
-reload and `prefixd --check`; it was parsed but never read. Remove it before
-upgrading.
-
-Detector unban holds are off by default, so no behavior changes until
-`timers.unban_hold_seconds` or a playbook `unban_hold_seconds` is set. Enable
-it only after a lab test shows FlowSpec hides the attack from the detector's
-sampling. A detector that already waits before unbanning is unaffected when the
-hold is at or below its wait.
-
-If you run a standby controller with leased rules, a database outage that starts
-within one reconciliation interval of a deferred unban can keep the rule
-installed up to its original TTL, plus the usual lease margin, instead of the
-hold deadline. See [ADR 036](../adr/036-unban-hold.md#5-bounds).
 
 ## Schema version 27
 
@@ -2129,6 +2107,75 @@ prefixdctl migrations
 ---
 
 ## Version-Specific Notes
+
+### v0.29.1 → 0.30.0
+
+Migration 028 runs at startup on every deployment, whether or not you use
+detector unban holds.
+
+**Stop every controller that shares the database before starting a new one.**
+A rolling upgrade is not safe. An older controller ignores a deferred unban: it
+would withdraw the rule as an ordinary TTL expiry, without the detector's
+identity.
+
+1. Remove `timers.quiet_period_after_withdraw_seconds` from `prefixd.yaml` if
+   it is there. It was parsed but never read, and 0.30.0 refuses it at startup,
+   reload and `prefixd --check`. Then run the new binary's
+   [`--check`](../reference/configuration.md#validation).
+2. Stop every controller that shares the database. Leave the speaker running.
+3. Back up the database. This is your only way back.
+4. Start the new controller and wait for it to be ready before you start any
+   standby.
+
+**The migration blocks the `mitigations` table.** It adds nullable columns to
+`mitigations` and `events`, which rewrites no row. It also adds a `CHECK` on the
+new `mitigations` columns, and PostgreSQL scans the whole table to validate it
+under an `ACCESS EXCLUSIVE` lock. Nothing else can read or write `mitigations`
+until that migration commits. The 2-second `lock_timeout` bounds only the wait
+for the lock, not the scan, so a large table takes as long as it takes.
+
+**Plan for the lease.** Count the whole stop, including the backup and the
+scan, against the remaining lease. If it takes longer, rustbgpd withdraws the
+leased rules until a controller adds them again. Unleased rules, including every
+GoBGP rule, can outlive their TTL during the stop. See
+[Controller restart](#controller-restart).
+
+**Downgrade only by restore.** 0.29.1 refuses to start on schema version 28.
+Follow [database schema version and downgrade](#database-schema-version-and-downgrade)
+with the backup from step 3. Do not edit `schema_migrations`.
+
+**What changes with holds off.** Holds are off by default, and an unban still
+withdraws at once. These changes apply anyway:
+
+- Mitigation responses gain `unban_hold_until` and `deferred_by`, both `null`.
+  `GET /v1/config/settings` no longer returns
+  `quiet_period_after_withdraw_seconds`.
+- Every mitigation read and write uses the new columns, so the migration is
+  required.
+- An unban's database reads share one five-second deadline, and so does its
+  commit. If either is exceeded the answer is `503`, and the detector should
+  resend the same event ID. A client that disconnects no longer cancels the
+  commit.
+- An unban is refused with `503` if the controller lost its
+  [fence](#controller-fence-and-rolling-deploys) while preparing it, even if it
+  has taken the fence back since. An expiry or repair pass stops in the same
+  case, and the next pass starts over.
+- A resend that arrives while the first copy is being stored answers from the
+  stored decision.
+- A detector ban's TTL runs from when its mitigation row is created. A rule
+  that reaches its deadline while it is being prepared is never announced.
+
+**Before you enable a hold,** confirm in a lab that FlowSpec hides the attack
+from the detector's sampling. A detector that already waits before its unban is
+unaffected while the hold is at or below that wait. Set
+`timers.unban_hold_seconds` (restart required) or a playbook's
+`unban_hold_seconds` (reload). It applies to later bans only. Any client that
+parses an unban's `status` must accept `unban_deferred`.
+
+If you run a standby controller with leased rules, a database outage that starts
+within one reconciliation interval of a deferred unban can keep the rule
+installed up to its original TTL, plus the usual lease margin, instead of the
+hold deadline. See [ADR 036](../adr/036-unban-hold.md#5-bounds).
 
 ### v0.29.0 → 0.29.1
 

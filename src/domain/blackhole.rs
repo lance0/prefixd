@@ -145,12 +145,15 @@ pub enum BlackholeAnnouncement {
     Announced(AddOutcome),
     /// The victim is safelisted now: nothing was added and the row was withdrawn.
     Withdrawn(Box<Mitigation>),
+    /// The row expired before the add: nothing was sent, and expiry withdraws it.
+    Expired,
 }
 
 /// Caller holds the lifecycle mutex, runs in enforced mode and has re-read
 /// `mitigation`. Rechecks the safelist immediately before the add: a failed
 /// lookup sends nothing, and a now-safelisted victim gets an audited system
-/// withdrawal through the immutable withdrawal path instead. The recorded
+/// withdrawal through the immutable withdrawal path instead. A row whose
+/// deadline passed during that last read adds nothing. The recorded
 /// owner picks the add: `AddLeasedPath` under the controller's lease for an
 /// owned route, `AddPath` for an unleased one. A failure never switches between them.
 pub async fn announce_blackhole(
@@ -160,6 +163,7 @@ pub async fn announce_blackhole(
     binding: Option<&VerifiedSpeakerBinding>,
     lease: Option<&LeaseKeeper>,
     policy: RetryPolicy,
+    clock: &dyn crate::clock::Clock,
 ) -> Result<BlackholeAnnouncement> {
     let rule = blackhole_rule(mitigation)?;
     let route = rule.route()?;
@@ -173,6 +177,12 @@ pub async fn announce_blackhole(
         let withdrawn =
             withdraw_safelisted(repo, announcer, false, mitigation, binding, policy).await?;
         return Ok(BlackholeAnnouncement::Withdrawn(Box::new(withdrawn)));
+    }
+    // No await may separate this check from the add.
+    if mitigation.expires_at <= clock.now() {
+        tracing::warn!(mitigation_id = %mitigation.mitigation_id,
+            "blackhole expired before its announcement; add skipped");
+        return Ok(BlackholeAnnouncement::Expired);
     }
     let start = std::time::Instant::now();
     let outcome = if rule.owner.is_empty() {

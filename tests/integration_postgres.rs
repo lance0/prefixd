@@ -6183,7 +6183,7 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         &speaker,
         None,
         None,
-        chrono::Utc::now(),
+        &prefixd::clock::SystemClock,
     )
     .await
     .unwrap();
@@ -6240,7 +6240,7 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         &speaker,
         None,
         None,
-        chrono::Utc::now(),
+        &prefixd::clock::SystemClock,
     )
     .await
     .unwrap();
@@ -10043,6 +10043,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
     )
     .await;
     let other_app = prefixd::api::create_test_router(other);
+    let waiting = tokio::spawn(app.clone().oneshot(event("waiting-ban", "ban")));
 
     let mut newer = tokio::spawn(other_app.oneshot(event("newer-ban", "ban")));
     tokio::select! {
@@ -10051,6 +10052,16 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
     }
     assert_eq!(speaker.adds.load(SeqCst), 1);
     assert_eq!(speaker.deletes.load(SeqCst), 0);
+    // A ban on the first state never reached the database: it waits for the
+    // lifecycle lock that the commit task still holds.
+    assert!(!waiting.is_finished());
+    assert!(
+        ctx.repo
+            .find_ban_event_by_external_id("commit-race", "waiting-ban")
+            .await
+            .unwrap()
+            .is_none()
+    );
     sqlx::query("SELECT pg_advisory_unlock(1886545528, 337305)")
         .execute(&mut *blocker)
         .await
@@ -10064,6 +10075,14 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
     let body = creation_json(response).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(other_speaker.adds.load(SeqCst), 0);
+    assert_eq!(other_speaker.deletes.load(SeqCst), 0);
+    // It then finds the committed intent, so it cannot re-add or replace it.
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("the waiting ban finishes after the unban COMMIT")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let newer_event = ctx
         .repo
         .find_ban_event_by_external_id("commit-race", "newer-ban")
@@ -10640,6 +10659,84 @@ async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_post
     assert_eq!(stored_replay.target_ids, vec![mitigation_id]);
     assert_eq!(stored_replay.deferred_ids, vec![mitigation_id]);
     assert_eq!(f.speaker.deletes.load(SeqCst), 0);
+}
+
+/// An unban stored before migration 028 has no deferral set, and one that
+/// withdrew at once has an empty set. A later unban's deferral answers neither.
+#[tokio::test]
+async fn a_replay_without_its_own_deferral_is_a_conflict_postgres() {
+    let f = hold_fixture(300, 600).await;
+    let ban = hold_send_at(&f, "ban", "b1", f.start).await;
+    let id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
+    for external_id in ["legacy", "immediate"] {
+        let event = prefixd::domain::AttackEvent::from_input(
+            serde_json::from_value(serde_json::json!({
+                "event_id": external_id, "timestamp": f.start, "source": "hold-test",
+                "victim_ip": "203.0.113.10", "vector": "udp_flood", "action": "unban",
+            }))
+            .unwrap(),
+        );
+        f.context
+            .repo
+            .insert_legacy_unban_for_test(&event, &f.state.settings.pop, &[id])
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE events SET unban_deferred_ids = NULL WHERE external_event_id = 'legacy'")
+        .execute(&f.context.pool)
+        .await
+        .unwrap();
+    let deferred = hold_send_at(&f, "unban", "u1", f.start).await;
+    assert_eq!(deferred["status"], "unban_deferred", "{deferred}");
+    let row = hold_row(&f, id).await;
+    for external_id in ["legacy", "immediate"] {
+        let response = f
+            .app
+            .clone()
+            .oneshot(hold_event_request("unban", external_id, f.start))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{external_id}");
+    }
+    assert_eq!(hold_row(&f, id).await, row);
+}
+
+/// A table lock stalls the unban's selection read. The shared read deadline
+/// answers 503, frees the lifecycle lock and leaves no statement waiting.
+#[tokio::test]
+async fn a_blocked_unban_selection_is_bounded_postgres() {
+    let f = hold_fixture(300, 600).await;
+    let ban = hold_send_at(&f, "ban", "b1", f.start).await;
+    let id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
+    let row = hold_row(&f, id).await;
+    let mut barrier = f.context.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    let request = tokio::spawn(
+        f.app
+            .clone()
+            .oneshot(hold_event_request("unban", "u1", f.start)),
+    );
+    wait_for_unban_sql_wait(&f.context, "%JOIN events e%").await;
+    assert!(f.state.mitigation_lock.try_lock().is_err());
+    let response = tokio::time::timeout(std::time::Duration::from_secs(6), request)
+        .await
+        .expect("the reads share one five-second deadline")
+        .unwrap()
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(f.state.mitigation_lock.try_lock().is_ok());
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'",
+    )
+    .fetch_one(&f.context.pool)
+    .await
+    .unwrap();
+    assert_eq!(waiting, 0);
+    barrier.rollback().await.unwrap();
+    assert_eq!(hold_row(&f, id).await, row);
 }
 
 /// A client that disconnects while PostgreSQL is inside the deferral's COMMIT

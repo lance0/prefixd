@@ -426,8 +426,12 @@ async fn validate_manual_flowspec_on(
     repo.check_new_mitigation_rate(&intent.pop, state.settings.quotas.max_new_per_minute)
         .await
         .map_err(AdmissionFailure::at(CreationRate))?;
-    let mut mitigation =
-        Mitigation::from_intent(prepared.intent, prepared.target, AttackVector::Unknown);
+    let mut mitigation = Mitigation::from_intent_at(
+        prepared.intent,
+        prepared.target,
+        AttackVector::Unknown,
+        state.clock.now(),
+    );
     if let Some(cap) = prepared.expires_at_cap {
         mitigation.expires_at = mitigation.expires_at.min(cap);
         guardrails

@@ -3398,3 +3398,98 @@ async fn pending_ban_direct_recovers() {
 async fn pending_ban_batch_recovers() {
     pending_ban_route_recovers("batch").await;
 }
+
+/// Every host ingest path reaches the same hold (ADR 036): the ban's rule stays
+/// up with the deferral recorded, a resend answers the same, and once the hold
+/// is off the same path withdraws at once.
+#[tokio::test]
+async fn every_unban_route_defers_inside_the_hold() {
+    for hold in [60, 0] {
+        for route in ["direct", "batch", "alertmanager", "fastnetmon", "webhook"] {
+            let mut settings = settings(AuthMode::Credentials, "test-pop", 1);
+            settings.timers.unban_hold_seconds = hold;
+            let f = fixture_with(settings, Arc::new(MockRepository::new())).await;
+            let source = match route {
+                "alertmanager" => "alertmanager",
+                "webhook" => "radware",
+                _ => "fastnetmon",
+            };
+            let token = bearer(&f.repo.mint_token_for_test(
+                "hold",
+                TokenScope::Ingest,
+                Some(source),
+            ));
+            let auth = Some(("authorization", token.as_str()));
+            let victim = "203.0.113.90";
+            let (path, ban, unban) = match route {
+                "direct" => (
+                    "/v1/events",
+                    with_vector(event(source, victim, "b"), "syn_flood"),
+                    with_vector(unban(source, victim, "u"), "syn_flood"),
+                ),
+                "batch" => (
+                    "/v1/events/batch",
+                    json!({"events": [with_vector(event(source, victim, "b"), "syn_flood")]}),
+                    json!({"events": [with_vector(unban(source, victim, "u"), "syn_flood")]}),
+                ),
+                "alertmanager" => {
+                    let mut firing = alertmanager(victim, "hold");
+                    firing["alerts"][0]["labels"]["vector"] = "syn_flood".into();
+                    let mut resolved = firing.clone();
+                    resolved["alerts"][0]["status"] = "resolved".into();
+                    ("/v1/signals/alertmanager", firing, resolved)
+                }
+                "fastnetmon" => {
+                    let alert = |action: &str| {
+                        json!({
+                            "action": action, "ip": victim, "alert_scope": "host",
+                            "attack_details": {
+                                "attack_uuid": "hold", "incoming_tcp_pps": 5000,
+                                "incoming_syn_tcp_pps": 5000, "total_incoming_pps": 5000,
+                            }
+                        })
+                    };
+                    ("/v1/signals/fastnetmon", alert("ban"), alert("unban"))
+                }
+                _ => {
+                    let alert = |action: &str| {
+                        json!({"id": action, "ip": victim, "vector": "syn_flood",
+                            "score": 0.9, "action": action})
+                    };
+                    ("/v1/signals/webhook/radware", alert("ban"), alert("unban"))
+                }
+            };
+            let result = |body: Value| match body.get("results") {
+                Some(results) => results[0].clone(),
+                None => body,
+            };
+            let (_, body) = send(&f.app, path, auth, &ban).await;
+            let banned = result(body);
+            let id: uuid::Uuid = banned["mitigation_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{route}: {banned}"))
+                .parse()
+                .unwrap();
+            let expected = if hold > 0 {
+                "unban_deferred"
+            } else {
+                "withdrawn"
+            };
+            let mut first = None;
+            for _ in 0..2 {
+                let (status, body) = send(&f.app, path, auth, &unban).await;
+                assert!(status.is_success(), "{route}: {status} {body}");
+                let answer = result(body);
+                assert_eq!(answer["status"], expected, "{route}: {answer}");
+                assert_eq!(answer["mitigation_id"], id.to_string(), "{route}: {answer}");
+                let row = f.repo.get_mitigation(id).await.unwrap().unwrap();
+                assert_eq!(row.is_active(), hold > 0, "{route}");
+                assert_eq!(row.deferred_by.is_some(), hold > 0, "{route}");
+                if hold > 0 {
+                    assert_eq!(Some(row.expires_at), row.unban_hold_until, "{route}");
+                }
+                assert_eq!(*first.get_or_insert(row.clone()), row, "{route}");
+            }
+        }
+    }
+}

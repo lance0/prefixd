@@ -336,6 +336,29 @@ async fn a_total_hostgroup_ban_and_unban_create_and_withdraw_one_prefix_rule() {
     );
 }
 
+/// Inside the hold a hostgroup unban, which names no destination, defers the
+/// prefix rule its attack ID created.
+#[tokio::test]
+async fn a_hostgroup_unban_inside_the_hold_defers_its_prefix_rule() {
+    let mut settings = settings();
+    settings.timers.unban_hold_seconds = 60;
+    let f = fixture_with(settings, udp_police());
+    let auth = token(&f, SOURCE);
+    let (_, body) = send(&f.app, Some(&auth), &ban(NETWORK, "held")).await;
+    let id: uuid::Uuid = body["mitigation_id"].as_str().unwrap().parse().unwrap();
+    for _ in 0..2 {
+        let (status, body) = send(&f.app, Some(&auth), &unban("held")).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "unban_deferred", "{body}");
+        assert_eq!(body["mitigation_ids"], json!([id]), "{body}");
+    }
+    let row = f.repo.get_mitigation(id).await.unwrap().unwrap();
+    assert!(row.is_active());
+    assert!(row.deferred_by.is_some());
+    assert_eq!(Some(row.expires_at), row.unban_hold_until);
+    assert!(f.speaker.deleted.lock().unwrap().is_empty());
+}
+
 /// An unban for an attack this source never banned has nothing to withdraw:
 /// it answers `no_active_mitigation` and, with no destination, is not stored.
 #[tokio::test]
