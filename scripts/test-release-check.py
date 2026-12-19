@@ -248,6 +248,11 @@ class ReleaseOrderTests(unittest.TestCase):
                 self.ancestors(job), {*before, "manifest", *PUBLISHING[:position]}, job
             )
 
+    def test_publishing_jobs_share_one_lock_across_versions(self):
+        lock = "    concurrency:\n      group: release-publish\n      queue: max\n"
+        holders = {job for job, body in self.jobs.items() if lock in body}
+        self.assertEqual(holders, {"image-tags", "release"})
+
     def test_write_permissions_stay_with_the_jobs_that_need_them(self):
         for permission, jobs in (
             ("id-token", {"manifest"}),
@@ -319,22 +324,6 @@ class JoinImageTests(FakeDockerTests):
             (self.root / "log").read_text(),
             f"--tag {self.TAGS[0]} --tag {self.TAGS[1]} {REPO}@{self.AMD64} {REPO}@{self.ARM64}\n",
         )
-
-    def test_retag_points_every_tag_at_the_signed_index(self):
-        def retag(digest, *tags):
-            return self.run_script("release-join-image.sh", "--retag", REPO, digest, *tags)
-
-        self.refused(retag("", *self.TAGS), "bad digest ''")
-        self.refused(retag(self.JOINED, "ghcr.io/example/other:1.2.3"), "is not in")
-        self.assert_no_tag_moved()
-        result = retag(self.JOINED, *self.TAGS)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(
-            (self.root / "log").read_text(),
-            f"--tag {self.TAGS[0]} --tag {self.TAGS[1]} {REPO}@{self.JOINED}\n",
-        )
-        # Both tags agree, but not on the signed digest.
-        self.refused(retag(self.AMD64, *self.TAGS), f"expected {self.AMD64}")
 
     def test_preflight_checks_both_images_without_tagging(self):
         owner = REPO.rsplit("/", 1)[0]

@@ -245,6 +245,8 @@ jobs:
       # HEAD^1 is the base branch for a pull request's merge commit, and the
       # previous commit on main. A release PR must qualify its new version.
       - name: Check release policy
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: scripts/release-manifest.py check-policy --base HEAD^1
 
       - name: Lint GoBGP fallback

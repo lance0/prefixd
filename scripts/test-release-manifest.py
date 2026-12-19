@@ -21,6 +21,13 @@ CONTROLLER = "ghcr.io/lance0/prefixd"
 DASHBOARD = "ghcr.io/lance0/prefixd-dashboard"
 AMD64_DIGEST = "sha256:" + "1" * 64
 ARM64_DIGEST = "sha256:" + "2" * 64
+# Where a finished 1.2.0 release leaves the version tags.
+SIGNED = {
+    f"{CONTROLLER}:1.2.0": AMD64_DIGEST,
+    f"{CONTROLLER}:1.2": AMD64_DIGEST,
+    f"{DASHBOARD}:1.2.0": ARM64_DIGEST,
+    f"{DASHBOARD}:1.2": ARM64_DIGEST,
+}
 FAKE_COSIGN = r"""#!/usr/bin/env python3
 import hashlib
 import json
@@ -79,6 +86,75 @@ else:
     print(json.dumps({"digest": value["digest"], "manifests": value["manifests"]}))
 """
 
+# A registry and a GitHub Releases service that keep their state in files, so a
+# test can interleave release runs. Refs or tags in "broken" fail their lookup.
+FAKE_REGISTRY = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+path = Path(os.environ["TEST_STATE"])
+state = json.loads(path.read_text())
+images = state["images"]
+args = sys.argv[1:]
+assert args[:2] == ["buildx", "imagetools"], args
+if args[2] == "inspect":
+    ref, template = args[3], args[5]
+    if ref in state["broken"]:
+        sys.exit(f"ERROR: unexpected status from HEAD request to {ref}: 503 Service Unavailable")
+    if ref not in images:
+        sys.exit(f"ERROR: {ref}: not found")
+    image = {"config": {"Labels": {"org.opencontainers.image.version": images[ref]["version"]}}}
+    if not images[ref].get("single"):
+        image = {"linux/amd64": image, "linux/arm64": image}
+    print(json.dumps({"digest": images[ref]["digest"]} if "Manifest" in template else image))
+else:
+    assert args[2] == "create", args
+    source = args[-1]
+    for flag, tag in zip(args[3:-1:2], args[4:-1:2], strict=True):
+        assert flag == "--tag", args
+        state["writes"].append(tag)
+        images[tag] = images[source]
+    path.write_text(json.dumps(state))
+"""
+FAKE_GITHUB = r"""#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+path = Path(os.environ["TEST_STATE"])
+state = json.loads(path.read_text())
+releases = state["releases"]
+args = sys.argv[1:]
+value = lambda flag: args[args.index(flag) + 1]
+if args[0] == "api":
+    assert "--paginate" in args and "/releases?" in args[2], args
+    if "releases" in state["broken"]:
+        sys.exit("gh: Service Unavailable (HTTP 503)")
+    for tag, release in releases.items():
+        print(json.dumps({"tag": tag, "draft": release["draft"], "prerelease": "-" in tag}))
+elif args[:2] == ["release", "download"]:
+    assets = releases[args[2]]["assets"]
+    if "--output" in args:
+        sys.stdout.write(assets[value("--pattern")])
+    else:
+        for name, text in assets.items():
+            (Path(value("--dir")) / name).write_text(text)
+else:
+    assert args[:2] == ["release", "create"] and args[2] not in releases, args
+    assert "--verify-tag" in args, args
+    assets = args[args.index("--latest" if "--latest" in args else "--latest=false") + 1 :]
+    releases[args[2]] = {
+        "draft": False, "assets": {Path(name).name: Path(name).read_text() for name in assets}
+    }
+    if "--latest" in args:
+        state["latest"] = args[2]
+    state["writes"].append(args[2])
+    path.write_text(json.dumps(state))
+"""
+
 
 def platform(os_name, architecture):
     return {"platform": {"os": os_name, "architecture": architecture}}
@@ -109,7 +185,9 @@ class ManifestFixture(unittest.TestCase):
                 check=True,
             ).stdout.strip()
 
+        self.git = git
         git("init", "-q")
+        self.commit_migrations()
         entries = ""
         for tag, migration in zip(
             ("1.0.0", "1.1.0"), sorted((self.source / "migrations").iterdir()), strict=True
@@ -164,6 +242,28 @@ class ManifestFixture(unittest.TestCase):
         self.docker.chmod(0o755)
         self.cosign_log = self.root / "cosign.log"
 
+        services = self.root / "services"
+        services.mkdir()
+        for name, program in (("docker", FAKE_REGISTRY), ("gh", FAKE_GITHUB)):
+            (services / name).write_text(program)
+            (services / name).chmod(0o755)
+        self.path = f"{services}:{self.bin}:{os.environ['PATH']}"
+        self.state_path = self.root / "state.json"
+        self.state = {"images": {}, "releases": {}, "latest": None, "broken": [], "writes": []}
+        self.save()
+
+    def commit_migrations(self):
+        self.git("add", "migrations")
+        identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test")
+        self.git(*identity, "-c", "commit.gpgsign=false", "commit", "-qm", "migrations")
+
+    def save(self):
+        self.state_path.write_text(json.dumps(self.state))
+
+    def load(self):
+        self.state = json.loads(self.state_path.read_text())
+        return self.state
+
     def policy(self):
         return {
             "schema": "prefixd.release-policy/v1",
@@ -198,7 +298,9 @@ class ManifestFixture(unittest.TestCase):
     def env(self, **extra):
         return {
             **os.environ,
+            "PATH": self.path,
             "TEST_COSIGN_LOG": str(self.cosign_log),
+            "TEST_STATE": str(self.state_path),
             **extra,
         }
 
@@ -530,13 +632,60 @@ class QualifyTests(ManifestFixture):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_source_migrations_follow_the_rule_the_next_release_checks(self):
-        # Each name would otherwise pass now and fail when 1.2.0 is a source.
-        for name in ("003_foo-bar.sql", "3_next.sql", "README.md", ".003_next.sql"):
+        # Each entry would otherwise pass now and fail when 1.2.0 is a source.
+        names = ("003_foo-bar.sql", "3_next.sql", "README.md", ".003_next.sql", "004_gap.sql")
+        for name in names:
             path = self.source / "migrations" / name
             path.write_text("-- next\n")
+            self.commit_migrations()
             with self.subTest(name=name):
-                self.assert_refused(self.qualify(), f"migrations/{name} is not NNN_name.sql")
+                self.assert_refused(self.qualify(), f"HEAD migrations/{name} is not migrations/00")
             path.unlink()
+            self.commit_migrations()
+        self.assertEqual(self.qualify().returncode, 0)
+        self.git("update-index", "--chmod=+x", "migrations/002_next.sql")
+        identity = ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.test")
+        self.git(*identity, "-c", "commit.gpgsign=false", "commit", "-qm", "mode only")
+        self.assert_refused(self.qualify(), "002_next.sql is not migrations/002_name.sql with mode")
+
+    def unpublished_policy(self):
+        """1.0.0 shipped, 1.1.0 spent its tag without publishing, 1.2.0 is next."""
+        policy = self.policy()
+        policy["releases"]["1.2.0"]["upgrades"].pop(0)
+        policy["unpublished"] = {"1.1.0": "The arm64 image failed its smoke test."}
+        return policy
+
+    def test_unpublished_version_is_skipped_for_the_last_shipped_one(self):
+        policy = self.unpublished_policy()
+        result = self.qualify(policy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        policy["releases"]["1.2.0"]["upgrades"][0]["from"] = "0.9.0"
+        self.assert_refused(self.qualify(policy), "leaves out the previous release 1.0.0")
+        policy = self.unpublished_policy()
+        policy["unpublished"]["1.1.0"] = ""
+        self.assert_refused(self.qualify(policy), "unpublished.1.1.0 reason must be a nonempty")
+        policy = self.policy()
+        policy["unpublished"] = {"1.1.0": "Contradicts the upgrade list."}
+        self.assert_refused(self.qualify(policy), "from 1.1.0 is listed as unpublished")
+
+    def test_published_version_cannot_be_listed_as_unpublished(self):
+        self.qualify(self.unpublished_policy())
+        published = {"digest": AMD64_DIGEST, "version": "1.1.0"}
+        for key, name, value, message in (
+            ("releases", "v1.1.0", {"draft": False, "assets": {}}, "its GitHub Release is"),
+            ("images", f"{CONTROLLER}:1.1.0", published, f"{CONTROLLER}:1.1.0 is published"),
+            ("images", f"{DASHBOARD}:1.1.0", published, f"{DASHBOARD}:1.1.0 is published"),
+        ):
+            with self.subTest(name=name):
+                self.state[key][name] = value
+                self.save()
+                self.assert_refused(self.qualify(), message)
+                del self.state[key][name]
+        for name in ("releases", f"{DASHBOARD}:1.1.0"):
+            with self.subTest(broken=name):
+                self.state["broken"] = [name]
+                self.save()
+                self.assert_refused(self.qualify(), "503" if ":" in name else "HTTP 503")
 
 
 class CheckPolicyTests(ManifestFixture):
@@ -835,7 +984,7 @@ class DryRunTests(ManifestFixture):
             capture_output=True,
             check=False,
             timeout=60,
-            env=self.env(PATH=f"{self.bin}:{os.environ['PATH']}", **extra_env),
+            env=self.env(**extra_env),
         )
 
     def test_requires_each_specific_refusal(self):
@@ -850,6 +999,149 @@ class DryRunTests(ManifestFixture):
                     ),
                     "failed without the refusal",
                 )
+
+
+class PublishTests(ManifestFixture):
+    """Interleave release runs against a registry and GitHub that keep their state."""
+
+    OTHER = ("sha256:" + "3" * 64, "sha256:" + "4" * 64)
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.generate().returncode, 0)
+        self.notes = self.root / "notes.md"
+        self.notes.write_text("Notes\n")
+        for repository, digest in ((CONTROLLER, AMD64_DIGEST), (DASHBOARD, ARM64_DIGEST)):
+            self.image(f"{repository}@{digest}", digest, "1.2.0")
+
+    def image(self, reference, digest, version, **fields):
+        self.state["images"][reference] = {"digest": digest, "version": version, **fields}
+        self.save()
+
+    def images(self, *args):
+        return self.run_tool("publish-images", "--manifest", str(self.manifest), *args)
+
+    def release(self):
+        assets = self.root / "upload"
+        shutil.rmtree(assets, ignore_errors=True)
+        shutil.copytree(self.assets, assets)
+        shutil.copy2(self.manifest, assets)
+        return self.run_tool(
+            "publish-release",
+            "--manifest",
+            str(self.manifest),
+            "--assets",
+            str(assets),
+            "--notes",
+            str(self.notes),
+        )
+
+    def accepted(self, result):
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def refused_without_writing(self, result, message):
+        before = self.state
+        self.assert_refused(result, message)
+        self.assertEqual(self.load(), before)
+
+    def tags(self):
+        return {
+            name: image["digest"]
+            for name, image in self.load()["images"].items()
+            if "@" not in name
+        }
+
+    def test_publishes_once_and_a_rerun_accepts_its_own_work(self):
+        self.accepted(self.images("--check"))
+        self.assertEqual(self.load()["writes"], [])
+        for _ in range(2):
+            self.accepted(self.images())
+            self.assertEqual(self.tags(), SIGNED)
+            self.accepted(self.release())
+            self.assertEqual(self.load()["latest"], "v1.2.0")
+        self.assertEqual(self.load()["writes"].count("v1.2.0"), 1)
+
+    def test_resumed_run_cannot_replace_another_runs_release(self):
+        # Run A signs these digests and fails. Run B rebuilds the same commit,
+        # signs other digests and publishes. Then A's failed jobs resume.
+        run_a = self.manifest.read_text()
+        for repository, digest in zip((CONTROLLER, DASHBOARD), self.OTHER, strict=True):
+            self.image(f"{repository}@{digest}", digest, "1.2.0")
+        self.digests.write_text(f"{CONTROLLER} {self.OTHER[0]}\n{DASHBOARD} {self.OTHER[1]}\n")
+        self.accepted(self.generate())
+        self.accepted(self.images())
+        published = self.load()["images"]
+        self.manifest.write_text(run_a)
+        self.refused_without_writing(self.images(), f"{CONTROLLER}:1.2.0 is {self.OTHER[0]}")
+        self.refused_without_writing(self.images("--check"), "no image tag moved")
+        # B stopped after only its second repository.
+        for name in (f"{CONTROLLER}:1.2.0", f"{CONTROLLER}:1.2"):
+            del self.state["images"][name]
+        self.save()
+        self.refused_without_writing(self.images(), f"{DASHBOARD}:1.2.0 is {self.OTHER[1]}")
+        # B's release alone also stops A, before any image lookup could pass.
+        self.state["images"] = {k: v for k, v in published.items() if "@" in k}
+        self.state["releases"]["v1.2.0"] = {
+            "draft": False,
+            "assets": {self.manifest.name: run_a.replace("1" * 64, "3" * 64)},
+        }
+        self.save()
+        self.refused_without_writing(self.images(), "already published with another manifest")
+        self.refused_without_writing(self.release(), "already published with other assets")
+
+    def test_one_repository_already_moved_finishes(self):
+        self.image(f"{CONTROLLER}:1.2.0", AMD64_DIGEST, "1.2.0")
+        self.accepted(self.images())
+        self.assertEqual(self.tags(), SIGNED)
+
+    def test_failed_lookup_is_not_absence(self):
+        for name in ("releases", *SIGNED):
+            with self.subTest(name=name):
+                self.state["broken"] = [name]
+                self.save()
+                self.refused_without_writing(self.images(), "503")
+        self.state["broken"] = ["releases"]
+        self.save()
+        self.refused_without_writing(self.release(), "HTTP 503")
+
+    def test_older_release_never_moves_a_pointer_backward(self):
+        # 1.2.1 published while 1.2.0 was stuck.
+        for repository, digest in zip((CONTROLLER, DASHBOARD), self.OTHER, strict=True):
+            self.image(f"{repository}:1.2.1", digest, "1.2.1")
+            self.image(f"{repository}:1.2", digest, "1.2.1")
+        self.state["releases"]["v1.2.1"] = {"draft": False, "assets": {}}
+        self.state["latest"] = "v1.2.1"
+        self.save()
+        self.accepted(self.images())
+        self.assertEqual(self.load()["writes"], [f"{CONTROLLER}:1.2.0", f"{DASHBOARD}:1.2.0"])
+        self.accepted(self.release())
+        self.assertEqual(self.load()["latest"], "v1.2.1")
+        self.assertIn("v1.2.0", self.state["releases"])
+
+    def test_newer_release_moves_both_pointers(self):
+        # The images of releases through 0.29.1 hold a single platform.
+        for repository, digest in zip((CONTROLLER, DASHBOARD), self.OTHER, strict=True):
+            self.image(f"{repository}:1.2", digest, "1.2.0-rc.9", single=True)
+        self.state["releases"] = {
+            "v1.1.9": {"draft": False, "assets": {}},
+            "v1.3.0-rc.1": {"draft": False, "assets": {}},
+            "v1.4.0": {"draft": True, "assets": {}},
+        }
+        self.state["latest"] = "v1.1.9"
+        self.save()
+        self.accepted(self.images())
+        self.assertEqual(self.tags(), SIGNED)
+        self.accepted(self.release())
+        self.assertEqual(self.load()["latest"], "v1.2.0")
+
+    def test_unknown_minor_tag_is_refused(self):
+        self.image(f"{DASHBOARD}:1.2", self.OTHER[1], "main")
+        self.refused_without_writing(self.images(), f"{DASHBOARD}:1.2 version 'main'")
+
+    def test_draft_release_must_be_deleted_first(self):
+        self.state["releases"]["v1.2.0"] = {"draft": True, "assets": {}}
+        self.save()
+        self.refused_without_writing(self.release(), "delete the draft")
 
 
 class ReleaseTests(ManifestFixture):
@@ -911,6 +1203,7 @@ class ReleaseTests(ManifestFixture):
 
     def test_rewriting_previous_migration_cannot_be_signed(self):
         (self.source / "migrations/001_initial.sql").write_text("-- rewritten\n")
+        self.commit_migrations()
         self.assert_refused(self.generate(), "migration changed since")
 
     def test_staged_registry_check_needs_no_version_tag(self):

@@ -20,6 +20,9 @@ Usage:
       --tag vX.Y.Z --commit SHA
   scripts/release-manifest.py check-registry --manifest FILE \\
       [--tag vX.Y.Z] [--docker docker]
+  scripts/release-manifest.py publish-images --manifest FILE [--check]
+  scripts/release-manifest.py publish-release --manifest FILE --assets DIR \\
+      --notes FILE
   scripts/release-manifest.py verify-release --manifest FILE --bundle FILE \\
       --tag vX.Y.Z --version X.Y.Z --commit SHA --assets DIR [--check-registry]
 
@@ -37,6 +40,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -64,7 +68,7 @@ IMAGE_REPOSITORY_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*$")
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PLATFORM_RE = re.compile(r"^linux/[a-z0-9]+$")
 GUIDE_RE = re.compile(r"^(docs/[A-Za-z0-9._/-]+)#([A-Za-z0-9_-]+)$")
-MIGRATION_RE = re.compile(r"^(\d{3})_\w+\.sql$", re.ASCII)
+MIGRATION_RE = re.compile(r"^migrations/(\d{3})_\w+\.sql$", re.ASCII)
 HEADING_RE = re.compile(r"^#{3,6}\s+(.+?)\s*$")
 RUSTBGPD_MINIMUM_RE = re.compile(
     r"const\s+MINIMUM_DAEMON_VERSION:\s*\[u64;\s*3\]\s*=\s*"
@@ -257,21 +261,19 @@ def check_guide_target(heading: str, source: str, target: str, where: str):
         fail(f"{where} heading '{heading}' does not name v{source} -> {target}")
 
 
-def migration_number(name: str) -> int:
-    match = MIGRATION_RE.fullmatch(name)
-    if match is None:
-        fail(f"migrations/{name} is not NNN_name.sql")
-    return int(match[1])
-
-
-def latest_migration(source_root: Path) -> int:
-    versions = [migration_number(path.name) for path in (source_root / "migrations").glob("*")]
-    if not versions:
-        fail(f"{source_root}/migrations has no numbered migration")
-    latest = max(versions)
-    if sorted(versions) != list(range(1, latest + 1)):
-        fail(f"{source_root}/migrations numbering has a gap")
-    return latest
+def migration_entries(source_root: Path, ref: str) -> list[str]:
+    """List the migrations committed at ref: regular files numbered without a gap."""
+    entries = run(
+        ["git", "-C", str(source_root), "ls-tree", ref, "migrations/"], f"read {ref} migrations"
+    ).splitlines()
+    if not entries:
+        fail(f"{ref} has no migrations")
+    for number, entry in enumerate(entries, 1):
+        meta, name = entry.split("\t")
+        match = MIGRATION_RE.fullmatch(name)
+        if not meta.startswith("100644 blob ") or match is None or int(match[1]) != number:
+            fail(f"{ref} {name} is not migrations/{number:03}_name.sql with mode 100644")
+    return entries
 
 
 def minimum_rustbgpd(source_root: Path) -> str:
@@ -297,6 +299,7 @@ def load_policy(path: Path, source_root: Path) -> dict:
         policy,
         {"schema", "repository", "images", "platforms", "rustbgpd", "releases"},
         "release policy",
+        optional={"unpublished"},
     )
     if policy["schema"] != POLICY_SCHEMA:
         fail(f"unsupported release policy schema '{policy['schema']}'")
@@ -330,6 +333,11 @@ def load_policy(path: Path, source_root: Path) -> dict:
     if minimum != source_minimum:
         fail(f"policy minimum rustbgpd {minimum} does not match source minimum {source_minimum}")
 
+    unpublished = require_object(policy.get("unpublished", {}), "policy.unpublished")
+    for version, reason in unpublished.items():
+        parse_version(version, "policy.unpublished key")
+        require_string(reason, f"policy.unpublished.{version} reason")
+
     releases = require_object(policy["releases"], "policy.releases")
     for target, entry in releases.items():
         if not VERSION_RE.fullmatch(target):
@@ -349,6 +357,8 @@ def load_policy(path: Path, source_root: Path) -> dict:
                 fail(f"{where}.from must differ from the target release")
             if source in sources:
                 fail(f"{where}.from {source} is listed twice")
+            if source in unpublished:
+                fail(f"{where}.from {source} is listed as unpublished")
             sources.add(source)
             parse_guide(upgrade["guide"], f"{where}.guide")
             migration = require_object(upgrade["migration"], f"{where}.migration")
@@ -400,7 +410,8 @@ def artifacts_from_dir(directory: Path) -> dict:
     return artifacts
 
 
-def build_upgrades(policy: dict, target: str, latest_schema: int, source_root: Path) -> list:
+def build_upgrades(policy: dict, target: str, migrations: list[str], source_root: Path) -> list:
+    latest_schema = len(migrations)
     upgrades = []
     for index, raw in enumerate(policy["releases"][target]["upgrades"]):
         where = f"release/upgrades.json upgrades[{index}]"
@@ -433,26 +444,13 @@ def build_upgrades(policy: dict, target: str, latest_schema: int, source_root: P
         source_tag = f"refs/tags/v{source}"
         if version_at(source_root, source_tag) != source:
             fail(f"{source_tag} does not contain version {source}")
-        entries = run(
-            ["git", "-C", str(source_root), "ls-tree", source_tag, "migrations/"],
-            f"read {source_tag} migrations",
-        ).splitlines()
-        if not entries or len(entries) != schema_before:
+        entries = migration_entries(source_root, source_tag)
+        if len(entries) != schema_before:
             fail(
                 f"{where} schema_before {schema_before} disagrees with {source_tag} ({len(entries)} migrations)"
             )
-        for number, entry in enumerate(entries, 1):
-            meta, name = entry.split("\t")
-            file = source_root / name
-            if migration_number(Path(name).name) != number or not file.is_file():
-                fail(f"{where} migration history diverges at {name}")
-            data = file.read_bytes()
-            # Compare with the immutable source tag's Git blob ID.
-            blob = hashlib.sha1(
-                f"blob {len(data)}\0".encode() + data, usedforsecurity=False
-            ).hexdigest()
-            if meta != f"100644 blob {blob}":
-                fail(f"{where} migration changed since {source_tag}: {name}")
+        if migrations[:schema_before] != entries:
+            fail(f"{where} migration changed since {source_tag}")
         upgrades.append(item)
     return upgrades
 
@@ -469,7 +467,8 @@ def qualify(args):
         )
 
     # An empty list states that no upgrade is qualified. Any other list must
-    # cover the newest older final release.
+    # cover the newest older final release, skipping a tag that the policy lists
+    # as unpublished only when nothing was published for it.
     sources = {upgrade["from"] for upgrade in target["upgrades"]}
     tags = run(["git", "-C", str(source_root), "tag", "--list", "v*"], "list release tags")
     older = [
@@ -479,17 +478,21 @@ def qualify(args):
         and "-" not in tag
         and version_key(tag[1:]) < version_key(version)
     ]
-    previous = max(older, key=version_key, default=None)
-    if sources and previous is not None and previous not in sources:
-        fail(f"release policy for {version} leaves out the previous release {previous}")
+    for previous in sorted(older, key=version_key, reverse=True) if sources else []:
+        if previous in policy.get("unpublished", {}):
+            require_unpublished(previous)
+        elif previous in sources:
+            break
+        else:
+            fail(f"release policy for {version} leaves out the previous release {previous}")
 
-    latest_schema = latest_migration(source_root)
-    upgrades = build_upgrades(policy, version, latest_schema, source_root)
+    migrations = migration_entries(source_root, "HEAD")
+    upgrades = build_upgrades(policy, version, migrations, source_root)
     validate_upgrades(
         {"upgrades": upgrades, "release": {"repository": DEFAULT_REPOSITORY, "tag": f"v{version}"}},
         version,
     )
-    return policy, latest_schema, upgrades
+    return policy, len(migrations), upgrades
 
 
 def check_policy(args):
@@ -865,6 +868,117 @@ def check_registry(manifest: dict, docker: str, version_tag: bool):
         print(f"registry ok: {name} ({', '.join(platforms)})")
 
 
+def tag_digest(reference: str) -> str | None:
+    """Return the digest a tag names, or None only when the registry says it is absent."""
+    try:
+        tagged = inspect_image("docker", reference, "{{json .Manifest}}")
+    except ManifestError as error:
+        # Buildx's whole answer to a 404. Any other failure is not absence.
+        if str(error) == f"inspect {reference} failed: ERROR: {reference}: not found":
+            return None
+        raise
+    return require_digest(tagged.get("digest"), f"{reference} digest")
+
+
+def image_version(reference: str) -> str:
+    """Read the version label of an index, or of a single-platform image."""
+    image = inspect_image("docker", reference, "{{json .Image}}")
+    if "config" not in image:
+        image = require_object(next(iter(image.values()), None), f"{reference} image")
+    config = require_object(image.get("config"), f"{reference} config")
+    labels = require_object(config.get("Labels"), f"{reference} labels")
+    return parse_version(labels.get("org.opencontainers.image.version"), f"{reference} version")
+
+
+def github_releases() -> list[dict]:
+    """List every release, so a missing one is absent and not a failed lookup."""
+    command = ["gh", "api", "--paginate", f"repos/{DEFAULT_REPOSITORY}/releases?per_page=100"]
+    command += ["--jq", ".[] | {tag: .tag_name, draft, prerelease}"]
+    return [json.loads(line) for line in run(command, "list GitHub releases").splitlines()]
+
+
+def require_unpublished(version: str):
+    if any(r["tag"] == f"v{version}" and not r["draft"] for r in github_releases()):
+        fail(f"policy.unpublished lists {version}, but its GitHub Release is published")
+    for repository in IMAGE_REPOSITORIES.values():
+        if tag_digest(f"{repository}:{version}") is not None:
+            fail(f"policy.unpublished lists {version}, but {repository}:{version} is published")
+
+
+def publish_images(args: argparse.Namespace):
+    """Point the version tags at the signed digests, after checking every one of them."""
+    path = Path(args.manifest)
+    manifest = load_json(path, "manifest")
+    validate_manifest(manifest, expected_repository=DEFAULT_REPOSITORY)
+    version, tag = manifest["release"]["version"], manifest["release"]["tag"]
+    # Another run can have published this version since this one signed.
+    if any(r["tag"] == tag and not r["draft"] for r in github_releases()):
+        command = ["gh", "release", "download", tag, "--repo", DEFAULT_REPOSITORY]
+        command += ["--pattern", "prefixd-release-manifest.json", "--output", "-"]
+        if run(command, f"read the published {tag} manifest") != path.read_text(encoding="utf-8"):
+            fail(f"{tag} is already published with another manifest; no image tag moved")
+    moves = []
+    for image in manifest["images"].values():
+        repository, digest = image["repository"], image["index_digest"]
+        tags = [f"{repository}:{version}"]
+        current = tag_digest(tags[0])
+        if current not in (None, digest):
+            fail(f"{tags[0]} is {current}, not this run's signed {digest}; no image tag moved")
+        # A prerelease gets X.Y.Z only. `latest` stays with ci.yml's main images.
+        if "-" not in version:
+            minor = f"{repository}:{version.rpartition('.')[0]}"
+            holds = None if tag_digest(minor) is None else image_version(minor)
+            if holds is None or version_key(holds) <= version_key(version):
+                tags.append(minor)
+            else:
+                print(f"{minor} stays at {holds}")
+        moves.append((repository, digest, tags))
+    if args.check:
+        print(f"{tag} images can be published")
+        return
+    for repository, digest, tags in moves:
+        # Buildx copies a single index source byte for byte.
+        command = ["docker", "buildx", "imagetools", "create"]
+        command += [arg for name in tags for arg in ("--tag", name)]
+        run([*command, f"{repository}@{digest}"], f"tag {repository}@{digest}")
+        for name in tags:
+            current = tag_digest(name)
+            if current != digest:
+                fail(f"{name} is {current}, expected the signed {digest}")
+            print(f"{name} -> {digest}")
+
+
+def publish_release(args: argparse.Namespace):
+    """Create the GitHub Release, or accept the one an earlier attempt published."""
+    manifest = load_json(Path(args.manifest), "manifest")
+    validate_manifest(manifest, expected_repository=DEFAULT_REPOSITORY)
+    version, tag = manifest["release"]["version"], manifest["release"]["tag"]
+    assets = sorted(Path(args.assets).iterdir())
+    releases = github_releases()
+    existing = [r for r in releases if r["tag"] == tag]
+    if any(r["draft"] for r in existing):
+        fail(f"{tag} has a draft release from an earlier attempt; delete the draft, then rerun")
+    if existing:
+        with tempfile.TemporaryDirectory() as directory:
+            command = ["gh", "release", "download", tag, "--repo", DEFAULT_REPOSITORY]
+            run([*command, "--dir", directory], f"read the published {tag}")
+            published = {path.name: path.read_bytes() for path in Path(directory).iterdir()}
+        if published != {path.name: path.read_bytes() for path in assets}:
+            fail(f"{tag} is already published with other assets; nothing was overwritten")
+        print(f"{tag} is already published with these assets")
+        return
+    newer = any(
+        version_key(r["tag"][1:]) > version_key(version)
+        for r in releases
+        if not r["draft"] and not r["prerelease"] and VERSION_RE.fullmatch(r["tag"][1:])
+    )
+    command = ["gh", "release", "create", tag, "--repo", DEFAULT_REPOSITORY, "--verify-tag"]
+    command += ["--title", tag, "--notes-file", args.notes]
+    command += ["--prerelease"] if "-" in version else []
+    command += ["--latest=false" if newer or "-" in version else "--latest"]
+    print(run([*command, *map(str, assets)], f"publish {tag}").strip())
+
+
 def read_sums(path: Path) -> dict:
     sums = {}
     try:
@@ -1015,6 +1129,19 @@ def parser() -> argparse.ArgumentParser:
     registry_parser.add_argument("--tag")
     registry_parser.add_argument("--docker", default="docker")
     registry_parser.set_defaults(func=check_registry_command)
+
+    images_parser = sub.add_parser(
+        "publish-images", help="point version tags at the signed images, never backward"
+    )
+    images_parser.add_argument("--manifest", required=True)
+    images_parser.add_argument("--check", action="store_true", help="check only; move no tag")
+    images_parser.set_defaults(func=publish_images)
+
+    publish_parser = sub.add_parser("publish-release", help="create the GitHub Release once")
+    publish_parser.add_argument("--manifest", required=True)
+    publish_parser.add_argument("--assets", required=True)
+    publish_parser.add_argument("--notes", required=True)
+    publish_parser.set_defaults(func=publish_release)
 
     release_parser = sub.add_parser("verify-release", help="verify a downloaded signed release")
     release_parser.add_argument("--manifest", required=True)

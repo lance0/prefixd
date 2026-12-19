@@ -72,7 +72,6 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       sha: ${{ steps.check.outputs.sha }}
       previous: ${{ steps.info.outputs.previous }}
-      latest: ${{ steps.info.outputs.latest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -138,9 +137,13 @@ jobs:
             exit 1
           fi
           scripts/release-check.sh "$tag" "$sha"
-          if [ "$publish" = true ] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::a GitHub Release for $tag already exists; fix forward with a new version"
-            exit 1
+          if [ "$publish" = true ]; then
+            # A failed listing stops here; it doesn't mean there is no release.
+            releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+            if grep -Fxq -- "$tag" <<<"$releases"; then
+              echo "::error::a GitHub Release for $tag already exists; fix forward with a new version"
+              exit 1
+            fi
           fi
           {
             echo "proceed=true"
@@ -155,10 +158,11 @@ jobs:
       - name: Check release policy before tagging
         if: steps.check.outputs.proceed == 'true' && steps.check.outputs.publish == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.check.outputs.version }}
         run: scripts/release-manifest.py qualify --version "$VERSION"
 
-      - name: Previous release and latest marker
+      - name: Previous release
         id: info
         if: steps.check.outputs.proceed == 'true'
         env:
@@ -492,6 +496,10 @@ jobs:
             --expected-commit "$SHA" --signing-repository "$GH_REPO"
           scripts/release-manifest.py check-registry \
             --manifest prefixd-release-manifest.json --tag "$TAG"
+          # Stop here, with nothing named after the version, if another run
+          # already published it. `image-tags` repeats this before it writes.
+          scripts/release-manifest.py publish-images --check \
+            --manifest prefixd-release-manifest.json
           scripts/release-manifest.py sign \
             --manifest prefixd-release-manifest.json \
             --bundle prefixd-release-manifest.sigstore.json
@@ -555,10 +563,16 @@ jobs:
   image-tags:
     name: Point version tags at the signed images
     # The only job that moves X.Y.Z and X.Y, and only to the index digests in
-    # the signed manifest.
+    # the signed manifest. It writes nothing if either repository already has
+    # other images under X.Y.Z.
     needs: [verify, manifest, tag]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One publisher at a time across versions, so neither X.Y nor the latest
+    # release can move backward between a check and its write.
+    concurrency:
+      group: release-publish
+      queue: max
     permissions:
       contents: read
       packages: write
@@ -585,33 +599,32 @@ jobs:
       - name: Move the version tags and check the digests they resolve to
         if: needs.verify.outputs.publish == 'true'
         env:
-          VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          set -euo pipefail
-          for role in controller dashboard; do
-            repository="$(jq -er ".images.$role.repository" prefixd-release-manifest.json)"
-            digest="$(jq -er ".images.$role.index_digest" prefixd-release-manifest.json)"
-            tags=("$repository:$VERSION")
-            # A prerelease gets X.Y.Z only. `latest` stays with ci.yml's
-            # main-branch images.
-            [[ "$VERSION" == *-* ]] || tags+=("$repository:${VERSION%.*}")
-            scripts/release-join-image.sh --retag "$repository" "$digest" "${tags[@]}"
-          done
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-manifest.py publish-images --manifest prefixd-release-manifest.json
 
   release:
     name: Publish GitHub Release
     needs: [verify, image-tags]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # One publisher at a time across versions, so neither X.Y nor the latest
+    # release can move backward between a check and its write.
+    concurrency:
+      group: release-publish
+      queue: max
     permissions:
       contents: write # create the release
     env:
       TAG: ${{ needs.verify.outputs.tag }}
       PREVIOUS: ${{ needs.verify.outputs.previous }}
-      LATEST: ${{ needs.verify.outputs.latest }}
       PUBLISH: ${{ needs.verify.outputs.publish }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+
       - uses: actions/download-artifact@v8
         with:
           name: release-notes
@@ -651,15 +664,12 @@ jobs:
             cat digests/* | sort > release-assets/image-digests.txt
             test "$(wc -l < release-assets/image-digests.txt)" -eq 2
           fi
-          version="${TAG#v}"
-          image_tags="\`$version\`"
-          [[ "$version" == *-* ]] || image_tags="$image_tags and \`${version%.*}\`"
           {
             cat release-notes.md
             echo
             echo "## Artifacts"
             echo
-            echo "Container images, tagged $image_tags:"
+            echo "Container images, tagged \`${TAG#v}\`:"
             echo
             if [ -s release-assets/image-digests.txt ]; then
               while read -r repo digest; do echo "- \`$repo@$digest\`"; done < release-assets/image-digests.txt
@@ -722,25 +732,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          if [[ "$TAG" == *-* ]]; then
-            flags=(--prerelease --latest=false)
-          elif [ "$LATEST" = true ]; then
-            flags=(--latest)
-          else
-            flags=(--latest=false) # a backported patch leaves releases/latest alone
-          fi
-          assets=(release-assets/{SHA256SUMS,prefixd-linux-amd64.tar.gz,prefixd-linux-arm64.tar.gz,prefixd-sbom.cdx.json,image-digests.txt})
-          assets+=(release-assets/prefixd-release-manifest.json release-assets/prefixd-release-manifest.sigstore.json)
-          # Never overwrites a release. A rerun can find the release it already
-          # published; accept only that release, with exactly these assets.
-          gh release create "$TAG" --verify-tag "${flags[@]}" \
-            --title "$TAG" --notes-file release-body.md "${assets[@]}" || {
-            echo "$TAG was not published; checking for an existing release"
-            [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = false ]
-            gh release download "$TAG" --dir published
-            diff -r published release-assets
-          }
+          scripts/release-manifest.py publish-release \
+            --manifest release-assets/prefixd-release-manifest.json \
+            --assets release-assets --notes release-body.md
 
   install-contract:
     name: Install contract

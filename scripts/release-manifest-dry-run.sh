@@ -39,6 +39,9 @@ printf '%s %s\n%s %s\n' \
     --manifest "$work/prefixd-release-manifest.json" \
     --expected-version "$version" --expected-tag "$tag" \
     --expected-commit "$commit"
+# Asks the real registry and GitHub about a version that neither has.
+"$scripts/release-manifest.py" publish-images --check \
+    --manifest "$work/prefixd-release-manifest.json"
 "$scripts/release-manifest.py" sign \
     --manifest "$work/prefixd-release-manifest.json" \
     --bundle "$work/prefixd-release-manifest.sigstore.json"
