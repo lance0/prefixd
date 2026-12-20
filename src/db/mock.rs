@@ -66,6 +66,9 @@ pub struct MockRepository {
     /// Runs as the next read of one pending withdrawal starts.
     #[cfg(test)]
     pub on_pending_read: MockHook,
+    /// Runs as the next due-expiry read for the on-time tick starts.
+    #[cfg(test)]
+    pub on_expiry_read: MockHook,
     /// Runs as the next admission starts, before its checks.
     #[cfg(test)]
     pub before_admission: MockHook,
@@ -123,6 +126,9 @@ pub struct MockRepository {
     /// Recording withdrawal intent for this mitigation fails, as a storage
     /// error does.
     pub fail_withdrawal_begin: Mutex<Option<Uuid>>,
+    /// Reading this mitigation row fails, as a storage error does.
+    #[cfg(test)]
+    pub fail_mitigation_read: Mutex<Option<Uuid>>,
     /// Every account change fails before it changes anything, as a failed
     /// audit write does.
     pub fail_account_audit: std::sync::atomic::AtomicBool,
@@ -130,6 +136,15 @@ pub struct MockRepository {
     mitigation_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pending_reads: std::sync::atomic::AtomicUsize,
+    /// Due-expiry reads made by the on-time tick, for controlled tests.
+    #[cfg(test)]
+    pub expiry_reads: std::sync::atomic::AtomicUsize,
+    /// Withdrawal intent write attempts, including seeded failures.
+    #[cfg(test)]
+    pub withdrawal_begin_attempts: std::sync::atomic::AtomicUsize,
+    /// Every bounded expiry-window read fails, as an unavailable database does.
+    #[cfg(test)]
+    pub fail_expiry_reads: std::sync::atomic::AtomicBool,
     /// How many times expired sign-ins were cleaned up, and how many of the
     /// first of those fail.
     #[cfg(test)]
@@ -388,11 +403,19 @@ impl MockRepository {
             fail_ban_reads: Default::default(),
             fail_unban_reads: Default::default(),
             fail_withdrawal_begin: Mutex::new(None),
+            #[cfg(test)]
+            fail_mitigation_read: Mutex::new(None),
             fail_account_audit: Default::default(),
             #[cfg(test)]
             mitigation_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             pending_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            expiry_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            withdrawal_begin_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_expiry_reads: Default::default(),
             #[cfg(test)]
             oidc_cleanups: Default::default(),
             #[cfg(test)]
@@ -427,6 +450,8 @@ impl MockRepository {
             on_quota_read: Default::default(),
             #[cfg(test)]
             on_pending_read: Default::default(),
+            #[cfg(test)]
+            on_expiry_read: Default::default(),
             #[cfg(test)]
             before_admission: Default::default(),
             #[cfg(test)]
@@ -1445,6 +1470,9 @@ impl RepositoryTrait for MockRepository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest> {
+        #[cfg(test)]
+        self.withdrawal_begin_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
             return Err(PrefixdError::Internal("seeded intent write failure".into()));
         }
@@ -2105,6 +2133,10 @@ impl RepositoryTrait for MockRepository {
 
     async fn get_mitigation(&self, id: Uuid) -> Result<Option<Mitigation>> {
         #[cfg(test)]
+        if *self.fail_mitigation_read.lock().unwrap() == Some(id) {
+            return Err(PrefixdError::Internal("seeded row read failure".into()));
+        }
+        #[cfg(test)]
         self.mitigation_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mitigations = self.mitigations.lock().unwrap();
@@ -2408,6 +2440,41 @@ impl RepositoryTrait for MockRepository {
         Ok(mitigations
             .iter()
             .filter(|m| m.is_active() && m.expires_at <= now && pop.is_none_or(|pop| m.pop == pop))
+            .cloned()
+            .collect())
+    }
+
+    async fn due_mitigations(
+        &self,
+        pop: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<Mitigation>> {
+        #[cfg(test)]
+        run_once(&self.on_expiry_read);
+        #[cfg(test)]
+        self.expiry_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if self
+            .fail_expiry_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::Internal(
+                "due-expiry read unavailable".into(),
+            ));
+        }
+        let mitigations = self.mitigations.lock().unwrap();
+        let withdrawals = self.withdrawals.lock().unwrap();
+        Ok(mitigations
+            .iter()
+            .filter(|m| {
+                m.is_active()
+                    && m.expires_at <= now
+                    && pop.is_none_or(|pop| m.pop == pop)
+                    && !withdrawals
+                        .iter()
+                        .any(|r| r.mitigation_id == m.mitigation_id && r.completed_at.is_none())
+            })
             .cloned()
             .collect())
     }

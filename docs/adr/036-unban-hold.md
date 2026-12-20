@@ -9,6 +9,9 @@ the immutable withdrawal intent of
 [ADR 027](027-blackhole-mitigations.md) and the reconciliation model of
 [ADR 011](011-reconciliation-loop.md).
 
+Amended 2026-12-20: expiry can also be completed by the one-second expiry
+check, through the same withdrawal path.
+
 ## Context
 
 On many routers a FlowSpec action runs before NetFlow, IPFIX or sFlow samples
