@@ -1146,6 +1146,10 @@ impl Settings {
     /// Every cross-check startup runs before it connects, in startup order.
     /// Each message names the key it refuses and never a value.
     pub fn validate_errors(&self) -> Vec<String> {
+        self.validate_for_load(true)
+    }
+
+    pub(crate) fn validate_for_load(&self, inline_alerting: bool) -> Vec<String> {
         let mut errors = Vec::new();
         // Alerting reports in the alerting editor's form, under its section.
         match serde_json::to_value(self) {
@@ -1157,12 +1161,14 @@ impl Settings {
             }
             Err(error) => errors.push(error.to_string()),
         }
-        errors.extend(
-            self.alerting
-                .load_errors()
-                .into_iter()
-                .map(|error| format!("alerting: {error}")),
-        );
+        if inline_alerting {
+            errors.extend(
+                self.alerting
+                    .load_errors()
+                    .into_iter()
+                    .map(|error| format!("alerting: {error}")),
+            );
+        }
         if let Err(error) = self.bgp.validate_vpn_scopes() {
             errors.push(error.to_string());
         }

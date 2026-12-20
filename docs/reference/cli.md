@@ -584,7 +584,7 @@ prefixdctl reload
 # Timestamp: 2026-11-14T12:00:00.000000+00:00
 ```
 
-When a file is invalid, nothing is published and the command exits nonzero:
+When a file is unreadable or invalid, nothing is published and the command exits nonzero:
 
 ```text
 error: 422 Unprocessable Entity: reload failed: playbooks.yaml is invalid: <loader error>; running configuration unchanged

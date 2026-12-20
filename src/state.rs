@@ -255,12 +255,11 @@ impl AppState {
     /// the lifecycle lock is taken first, then the editors' write guards, the
     /// same order the handlers use. Inventory has no editor, so it is parsed before the locks are taken.
     pub async fn reload_config(&self) -> std::result::Result<ReloadReport, ReloadError> {
-        let present = |name: &str| {
-            let path = self.config_dir.join(name);
-            path.exists().then_some(path)
+        let read = |name: &'static str| {
+            crate::config::read_optional(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
         };
-        let inventory = present("inventory.yaml")
-            .map(|path| Inventory::load(&path).map_err(|e| invalid("inventory.yaml", e)))
+        let inventory = read("inventory.yaml")?
+            .map(|content| Inventory::from_yaml(&content).map_err(|e| invalid("inventory.yaml", e)))
             .transpose()?;
 
         let _mitigation_guard = self.mitigation_lock.lock().await;
@@ -268,9 +267,10 @@ impl AppState {
         let mut alerting_guard = self.alerting.write().await;
         let mut correlation_guard = self.correlation_config.write().await;
 
-        let playbooks = present("playbooks.yaml")
-            .map(|path| {
-                let playbooks = Playbooks::load(&path).map_err(|e| invalid("playbooks.yaml", e))?;
+        let playbooks = read("playbooks.yaml")?
+            .map(|content| {
+                let playbooks =
+                    Playbooks::from_yaml(&content).map_err(|e| invalid("playbooks.yaml", e))?;
                 let errors =
                     playbooks.check_settings(&self.settings, self.announcer.capabilities());
                 if errors.is_empty() {
@@ -281,33 +281,41 @@ impl AppState {
             })
             .transpose()?;
         // Match the startup warning for each ignored key.
-        let warn_unknown = |path: &std::path::Path, keys: Vec<String>| {
+        let warn_unknown = |name: &str, keys: Vec<String>| {
             for key in keys {
-                tracing::warn!(file = %path.display(), key = %key, "unknown configuration key ignored");
+                tracing::warn!(file = %self.config_dir.join(name).display(), key = %key, "unknown configuration key ignored");
             }
         };
-        let settings = present("prefixd.yaml")
-            .map(|path| {
-                let (settings, keys) = Settings::load_with_unknown_keys(&path)
-                    .map_err(|e| invalid("prefixd.yaml", e))?;
-                warn_unknown(&path, keys);
+        let alerting_file = read("alerting.yaml")?;
+        let settings = read("prefixd.yaml")?
+            .map(|content| {
+                let (settings, keys) =
+                    Settings::from_yaml(&content).map_err(|e| invalid("prefixd.yaml", e))?;
+                let errors = settings.validate_for_load(alerting_file.is_none());
+                if !errors.is_empty() {
+                    return Err(invalid("prefixd.yaml", errors.join("; ")));
+                }
+                warn_unknown("prefixd.yaml", keys);
                 Ok::<_, ReloadError>(settings)
             })
             .transpose()?;
-        let correlation_file = present("correlation.yaml")
-            .map(|path| {
-                let (correlation, keys) = CorrelationConfig::load_with_unknown_keys(&path)
+        let correlation_file = read("correlation.yaml")?
+            .map(|content| {
+                let (correlation, keys) = CorrelationConfig::from_yaml(&content)
                     .map_err(|e| invalid("correlation.yaml", e))?;
-                warn_unknown(&path, keys);
+                warn_unknown("correlation.yaml", keys);
                 Ok::<_, ReloadError>(correlation)
             })
             .transpose()?;
-        let alerting = present("alerting.yaml")
-            .map(|path| {
-                let (alerting, keys) =
-                    crate::alerting::AlertingConfig::load_with_unknown_keys(&path)
-                        .map_err(|e| invalid("alerting.yaml", e))?;
-                warn_unknown(&path, keys);
+        let alerting = alerting_file
+            .map(|content| {
+                let (alerting, keys) = crate::alerting::AlertingConfig::from_yaml(&content)
+                    .map_err(|e| invalid("alerting.yaml", e))?;
+                let errors = alerting.load_errors();
+                if !errors.is_empty() {
+                    return Err(invalid("alerting.yaml", errors.join("; ")));
+                }
+                warn_unknown("alerting.yaml", keys);
                 let errors = alerting.validate();
                 if errors.is_empty() {
                     Ok(alerting)

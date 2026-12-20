@@ -11,6 +11,36 @@ pub use vpn_scope::*;
 use anyhow::Result;
 use std::path::Path;
 
+/// Read once, following configured symlinks. An inaccessible target is not absent.
+pub(crate) fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Editors must not follow a symlink, including a dangling link at the backup.
+pub(crate) fn backup_config(path: &Path) -> Result<()> {
+    fn present(path: &Path) -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_symlink() => {
+                anyhow::bail!("refusing to write {} through symlink", path.display())
+            }
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => anyhow::bail!("cannot inspect {}: {error}", path.display()),
+        }
+    }
+
+    if present(path)? {
+        let backup = path.with_extension("yaml.bak");
+        present(&backup)?;
+        std::fs::copy(path, &backup)?;
+    }
+    Ok(())
+}
+
 /// Fixed parsing policy for operator-owned configuration. No includes or interpolation.
 fn yaml_options() -> serde_saphyr::Options {
     serde_saphyr::options! {
@@ -530,13 +560,15 @@ impl AppConfig {
                 }
             };
 
+        // Only absence selects the inline destinations, never a failed read or parse.
+        let alerting_file = read_optional(&path("alerting.yaml"));
         let mut settings = None;
         if let Some(content) = read(&mut check, "prefixd.yaml", false) {
             match Settings::from_yaml(&content) {
                 Ok((loaded, keys)) => {
                     check.validated.push("prefixd.yaml");
                     check.unknown(&path("prefixd.yaml"), keys);
-                    for error in loaded.validate_errors() {
+                    for error in loaded.validate_for_load(matches!(alerting_file, Ok(None))) {
                         check.fail(&path("prefixd.yaml"), error);
                     }
                     settings = Some(loaded);
@@ -573,8 +605,16 @@ impl AppConfig {
         // A present alerting.yaml replaces inline alerting. Either one gets the
         // destination checks reload and the alerting editor apply.
         let mut alerting_source = "prefixd.yaml";
-        if let Some(content) = read(&mut check, "alerting.yaml", true) {
-            match crate::alerting::AlertingConfig::from_yaml(&content) {
+        match alerting_file {
+            Err(error) => check.fail(&path("alerting.yaml"), error),
+            Ok(None) => {
+                if let Some(settings) = &settings {
+                    for error in settings.alerting.validate() {
+                        check.fail(&path("prefixd.yaml"), format!("alerting: {error}"));
+                    }
+                }
+            }
+            Ok(Some(content)) => match crate::alerting::AlertingConfig::from_yaml(&content) {
                 Ok((alerting, keys)) => {
                     check.validated.push("alerting.yaml");
                     alerting_source = "alerting.yaml";
@@ -582,23 +622,15 @@ impl AppConfig {
                     for error in alerting.load_errors() {
                         check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
                     }
+                    for error in alerting.validate() {
+                        check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
+                    }
                     if let Some(settings) = settings.as_mut() {
                         settings.alerting = alerting;
-                    } else {
-                        for error in alerting.validate() {
-                            check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
-                        }
                     }
                 }
                 Err(error) => check.fail(&path("alerting.yaml"), format!("{error:#}")),
-            }
-        }
-        // The effective destinations; `fail` drops the placeholder errors the
-        // load checks above already reported.
-        if let Some(settings) = &settings {
-            for error in settings.alerting.validate() {
-                check.fail(&path(alerting_source), format!("alerting: {error}"));
-            }
+            },
         }
 
         let inventory =

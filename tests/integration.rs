@@ -17748,6 +17748,105 @@ mod manual_destination_cidr {
         assert_eq!(repo.count_active_global().await.unwrap(), 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reload_refuses_unreadable_files_and_symlink_targets() {
+        use std::os::unix::{
+            fs::{MetadataExt, PermissionsExt, symlink},
+            process::CommandExt,
+        };
+        use std::{fs, io::ErrorKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        if dir.path().metadata().unwrap().uid() == 0 {
+            // Mode bits do not reliably deny root. Run this case as an
+            // unprivileged child, even when the checkout is private to root.
+            let exe = dir.path().join("reload-test");
+            fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o711)).unwrap();
+            let output = std::process::Command::new(exe)
+                .uid(65534)
+                .gid(65534)
+                .current_dir("/tmp")
+                .env("TMPDIR", "/tmp")
+                .args([
+                    "--exact",
+                    "manual_destination_cidr::reload_refuses_unreadable_files_and_symlink_targets",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
+        Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        let inventory = dir.path().join("inventory.yaml");
+        fs::write(&inventory, "customers: []\n").unwrap();
+        let private = dir.path().join("private");
+        fs::create_dir(&private).unwrap();
+        let target = private.join("secret");
+        fs::write(&target, "private-reload-canary").unwrap();
+        let link = dir.path().join("alerting.yaml");
+        symlink(&target, &link).unwrap();
+        for (blocked, expected) in [
+            (dir.path(), "inventory.yaml"),
+            (private.as_path(), "alerting.yaml"),
+            (target.as_path(), "alerting.yaml"),
+        ] {
+            let original = blocked.metadata().unwrap().permissions();
+            fs::set_permissions(blocked, fs::Permissions::from_mode(0o000)).unwrap();
+            let error = fs::read(dir.path().join(expected)).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            let result = state.reload_config().await;
+            fs::set_permissions(blocked, original).unwrap();
+            let error = result.unwrap_err();
+            assert!(error.public_message().contains(expected), "{error}");
+            assert!(!error.to_string().contains("private-reload-canary"));
+            assert!(!state.inventory.read().await.customers.is_empty());
+        }
+        fs::remove_file(link).unwrap();
+        state.reload_config().await.unwrap();
+        assert!(state.inventory.read().await.customers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_checks_only_the_effective_alerting_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
+        Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        let mut document = serde_json::to_value(&state.settings).unwrap();
+        document["alerting"] = json!({"destinations": [{
+            "type": "pagerduty", "routing_key_env": "PREFIXD_TEST_UNSET_ALERT_SECRET"
+        }]});
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&document).unwrap(),
+        )
+        .unwrap();
+        let path = dir.path().join("alerting.yaml");
+        std::fs::write(
+            &path,
+            "destinations:\n  - type: generic\n    url: https://example.com/hook\n",
+        )
+        .unwrap();
+        let report = state.reload_config().await.unwrap();
+        assert_eq!(report.reloaded, ["correlation", "alerting"]);
+        assert!(report.restart_required.is_empty());
+        let running = state.alerting.read().await.clone();
+        assert_eq!(running.config().destinations.len(), 1);
+        std::fs::remove_file(path).unwrap();
+        let error = state.reload_config().await.unwrap_err();
+        assert!(error.to_string().contains("prefixd.yaml: alerting:"));
+        assert!(error.to_string().contains("routing_key_env"));
+        assert!(Arc::ptr_eq(&running, &*state.alerting.read().await));
+    }
+
     #[tokio::test]
     async fn invalid_inventory_reload_keeps_previous_inventory() {
         let dir = tempfile::tempdir().unwrap();

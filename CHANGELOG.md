@@ -72,6 +72,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   outcome remain unconfirmed. A missing page version or inconsistent row
   count fails the entire blackhole inventory read.
 
+### Fixed
+
+- **Reload refuses unreadable files** instead of silently skipping them.
+  The running configuration stays unchanged. When `alerting.yaml` replaces
+  inline alerting, startup, reload and `prefixd --check` no longer require
+  the unused inline destinations' environment variables.
+
 ## [0.30.0] - 2026-12-20
 
 prefixd 0.30.0 adds opt-in detector unban holds and a rollback command for

@@ -1978,9 +1978,12 @@ bgp:
     bearer_token_env: "PREFIXD_RUSTBGPD_TOKEN"
 ```
 
-Startup and reload refuse any `prefixd.yaml` or `alerting.yaml` string value
-written entirely as `${...}`, naming its key, because it would otherwise be used
-literally. A value that only contains `${`, such as `pa${ss`, loads as written.
+Startup, reload and `prefixd --check` reject a string written entirely as
+`${...}` in `prefixd.yaml` or `alerting.yaml`, naming its key. A value that
+only contains `${`, such as `pa${ss`, loads as written. When `alerting.yaml`
+replaces inline alerting, only the replacement gets destination, placeholder
+and environment-variable checks. The whole `prefixd.yaml` must still parse
+and must not contain removed keys or events.
 
 ---
 
@@ -1994,8 +1997,9 @@ literally. A value that only contains `${`, such as `pa${ss`, loads as written.
   section of `prefixd.yaml`
 - alerting, from `alerting.yaml` only
 
-Every present file, including `prefixd.yaml`, is loaded and validated before any
-section is published. A failed reload leaves all of them unchanged. Every other
+Only a file not found is skipped. If a file or directory cannot be read,
+including through a symlink, reload names the file and leaves every running
+section unchanged. Every other
 `prefixd.yaml` key, including `alerting` when there is no `alerting.yaml`, is
 read only at startup; the response's `restart_required` lists the ones that
 differ from the running settings. Reload still refuses inline `alerting` that
