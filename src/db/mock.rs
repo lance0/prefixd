@@ -79,10 +79,15 @@ pub struct MockRepository {
     /// its audit action. An error fails that save, as a lost database does.
     #[cfg(test)]
     pub before_diversion_commit: MockSaveHook,
+    /// Runs once the next diversion save with its audit action committed, before
+    /// it returns.
+    #[cfg(test)]
+    pub after_diversion_commit: MockSaveHook,
     /// Runs inside the next read of one diversion or of all, before the rows are read.
     #[cfg(test)]
     pub on_diversion_read: MockHook,
-    /// Runs once the next admission committed, before it returns.
+    /// Runs once the next admission, of a mitigation or a diversion, committed,
+    /// before it returns.
     #[cfg(test)]
     pub after_admission: MockHook,
     /// Runs inside the next read of one address's mitigations.
@@ -185,9 +190,18 @@ pub struct MockPause {
 #[cfg(test)]
 pub type MockHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
-/// A diversion save's audit action and what happens right before its commit.
+/// A diversion save's audit action and what happens around its commit.
 #[cfg(test)]
 pub type MockSaveHook = Mutex<Option<(&'static str, Box<dyn FnOnce() -> Result<()> + Send>)>>;
+
+#[cfg(test)]
+fn run_save_hook(hook: &MockSaveHook, action: &str) -> Result<()> {
+    let due = hook
+        .lock()
+        .unwrap()
+        .take_if(|(expected, _)| *expected == action);
+    due.map_or(Ok(()), |(_, hook)| hook())
+}
 
 /// Takes the hook out first, so it may call back into the repository.
 #[cfg(test)]
@@ -402,6 +416,8 @@ impl MockRepository {
             before_extension_commit: Default::default(),
             #[cfg(test)]
             before_diversion_commit: Default::default(),
+            #[cfg(test)]
+            after_diversion_commit: Default::default(),
             #[cfg(test)]
             on_diversion_read: Default::default(),
             #[cfg(test)]
@@ -738,6 +754,8 @@ impl RepositoryTrait for MockRepository {
         }
         audit.push(intent.audit("scrubber_admit"));
         diversions.push(intent.clone());
+        #[cfg(test)]
+        run_once(&self.after_admission);
         Ok(intent)
     }
     async fn save_diversion(
@@ -773,19 +791,14 @@ impl RepositoryTrait for MockRepository {
         }
         let mut audit = self.audit.lock().unwrap();
         #[cfg(test)]
-        {
-            let mut hook = self.before_diversion_commit.lock().unwrap();
-            let due = hook.take_if(|(expected, _)| *expected == action);
-            drop(hook);
-            if let Some((_, hook)) = due {
-                hook()?;
-            }
-        }
+        run_save_hook(&self.before_diversion_commit, action)?;
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
         *row = intent.clone();
         audit.push(intent.audit(action));
+        #[cfg(test)]
+        run_save_hook(&self.after_diversion_commit, action)?;
         Ok(())
     }
     fn for_bounded_reads(

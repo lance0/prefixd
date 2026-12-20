@@ -16,10 +16,15 @@ fn end(state: &AppState, regained: bool) -> impl FnOnce() + Send + use<> {
     }
 }
 
-/// Diversion updates sent since the last call.
+/// Diversion and profile updates sent since the last call.
 fn told(feed: &mut Receiver<WsMessage>) -> usize {
     std::iter::from_fn(|| feed.try_recv().ok())
-        .filter(|message| matches!(message, WsMessage::DiversionUpdated { .. }))
+        .filter(|message| {
+            matches!(
+                message,
+                WsMessage::DiversionUpdated { .. } | WsMessage::ScrubberUpdated { .. }
+            )
+        })
         .count()
 }
 
@@ -205,6 +210,89 @@ async fn a_prepared_row_belongs_to_the_turn_that_selected_it() {
     assert_ne!(row.controller_epoch, state.fence.epoch().unwrap());
 }
 
+#[tokio::test]
+async fn a_preview_belongs_to_the_current_turn() {
+    use tower::ServiceExt;
+    let (state, _repo, _fake) = fixture(OperationMode::Enforced).await;
+    end(&state, true)();
+    let request = request("a", 20);
+    let body = serde_json::json!({
+        "profile": "a", "scope": request.scope,
+        "ttl_seconds": request.ttl_seconds, "reason": request.reason,
+    });
+    let response = crate::api::create_test_router(state.clone())
+        .oneshot(
+            axum::http::Request::post("/v1/diversions/preview")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    let preview: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+    let epoch = state.fence.epoch().unwrap();
+    assert_eq!(preview["candidate"]["controller_epoch"], epoch);
+}
+
+/// The turn ends after the admission's last check, before COMMIT returns. The
+/// row is stored, but the request stops: it sends and publishes nothing, also
+/// in dry-run, and answers `Standby`.
+#[tokio::test]
+async fn an_admission_stored_as_its_turn_ended_goes_no_further() {
+    for mode in [OperationMode::DryRun, OperationMode::Enforced] {
+        for regained in [false, true] {
+            let case = format!("{mode:?}, regained {regained}");
+            let (state, repo, fake) = fixture(mode).await;
+            let request = confirmed(&state, "a", 20).await;
+            ready(&state).await;
+            let mut feed = state.ws_broadcast.subscribe();
+            *repo.after_admission.lock().unwrap() = Some(Box::new(end(&state, regained)));
+            let outcome = state.scrubber.create(&state, &request, "admin").await;
+            assert!(
+                matches!(outcome, Err(PrefixdError::Standby)),
+                "{case}: {outcome:?}"
+            );
+            assert_eq!(audits(&repo).await, 1, "{case}: the row is stored");
+            assert_eq!(fake.writes.load(SeqCst), 0, "{case}");
+            assert_eq!(told(&mut feed), 0, "{case}");
+
+            // A stored simulation is neither listed nor in the way of a retry.
+            let listed = repo.list_diversions(POP).await.unwrap().len();
+            assert_eq!(listed, usize::from(mode == OperationMode::Enforced));
+            state.fence.set(true);
+            ready(&state).await;
+            let retried = state.scrubber.create(&state, &request, "admin").await;
+            assert_eq!(retried.is_ok(), mode == OperationMode::DryRun, "{case}");
+        }
+    }
+}
+
+/// The turn ends while the first readiness change is written. The pass writes no
+/// second one.
+#[tokio::test]
+async fn a_pass_that_lost_its_turn_in_an_audit_writes_no_other() {
+    for lost in [false, true] {
+        let (state, repo, _fake) = fixture(OperationMode::Enforced).await;
+        ready(&state).await;
+        if lost {
+            *repo.on_audit.lock().unwrap() = Some(Box::new(end(&state, true)));
+        }
+        let ids = ["a".to_string(), "b".to_string()];
+        let unknown = || Err(PrefixdError::Internal("no report".into()));
+        let probes = ids.iter().map(|id| (id, unknown())).collect();
+        let deadline = Instant::now() + EXPORT_BUDGET;
+        let outcome = state.scrubber.pass(&state, probes, deadline).await;
+        assert_eq!(
+            matches!(outcome, Err(PrefixdError::Standby)),
+            lost,
+            "{outcome:?}"
+        );
+        assert_eq!(audits(&repo).await, if lost { 1 } else { 2 });
+    }
+}
+
 /// An admission refused before COMMIT stored nothing, so its outcome is known.
 #[tokio::test]
 async fn an_admission_that_outlived_its_turn_stores_and_sends_nothing() {
@@ -264,8 +352,8 @@ async fn a_pass_records_its_turn_and_latches_when_it_changed() {
     assert_eq!(fake.writes.load(SeqCst), 0);
 }
 
-/// The turn ends while the pass waits for the lifecycle lock. It then writes no
-/// readiness change; the control writes one.
+/// The turn ends while the pass waits for the lifecycle lock. It then reads no
+/// row and writes no readiness change; the control does both.
 #[tokio::test]
 async fn a_pass_that_waited_out_its_turn_writes_nothing() {
     for lost in [false, true] {
@@ -273,6 +361,7 @@ async fn a_pass_that_waited_out_its_turn_writes_nothing() {
         ready(&state).await;
         let id = "a".to_string();
         let unknown = PrefixdError::Internal("no report".into());
+        *repo.on_diversion_read.lock().unwrap() = Some(Box::new(|| {}));
         let guard = state.mitigation_lock.lock().await;
         let running = state.scrubber.pass(
             &state,
@@ -291,6 +380,7 @@ async fn a_pass_that_waited_out_its_turn_writes_nothing() {
             lost,
             "{outcome:?}"
         );
+        assert_eq!(repo.on_diversion_read.lock().unwrap().is_some(), lost);
         assert_eq!(audits(&repo).await, usize::from(!lost));
     }
 }
@@ -536,19 +626,21 @@ async fn two_rows((state, repo, _): &Setup, action: &str) {
     }
 }
 
-/// When a row's save fails and the turn has ended, the pass stops: it neither
+/// When the turn has ended as a row's save returns, the pass stops: it neither
 /// calls the speaker, writes nor broadcasts for any row. That holds for a save
-/// refused before COMMIT and for a storage error, whose row may be stored. In a
-/// live turn a storage error concerns its own row alone.
+/// refused before COMMIT, for a storage error, whose row may be stored, and for
+/// a COMMIT that succeeded. In a live turn a storage error concerns its own row
+/// alone.
 #[tokio::test]
-async fn a_failed_save_in_an_ended_turn_stops_the_pass_for_every_row() {
+async fn a_save_that_outlived_its_turn_stops_the_pass_for_every_row() {
     for (action, skipped) in SAVES {
-        for storage in [false, true] {
+        for save in ["refused", "storage error", "stored"] {
             for ended in [None, Some(false), Some(true)] {
+                let storage = save == "storage error";
                 if ended.is_none() && !storage {
                     continue;
                 }
-                let case = format!("{action} {skipped}, storage {storage}, ended {ended:?}");
+                let case = format!("{action} {skipped}, {save}, ended {ended:?}");
                 let setup = fixture(OperationMode::Enforced).await;
                 let (state, repo, fake) = &setup;
                 ready(state).await;
@@ -566,24 +658,32 @@ async fn a_failed_save_in_an_ended_turn_stops_the_pass_for_every_row() {
                     }
                     Ok(())
                 });
-                *repo.before_diversion_commit.lock().unwrap() = Some((
-                    action,
-                    if skipped == 0 {
-                        fail
-                    } else {
-                        let repo = repo.clone();
+                let at = move |repo: &MockRepository, hook| {
+                    let commit = match save {
+                        "stored" => &repo.after_diversion_commit,
+                        _ => &repo.before_diversion_commit,
+                    };
+                    *commit.lock().unwrap() = Some((action, hook));
+                };
+                if skipped == 0 {
+                    at(repo, fail);
+                } else {
+                    let later = repo.clone();
+                    at(
+                        repo,
                         Box::new(move || {
-                            *repo.before_diversion_commit.lock().unwrap() = Some((action, fail));
+                            at(&later, fail);
                             Ok(())
-                        })
-                    },
-                ));
+                        }),
+                    );
+                }
                 let windows = if action == "scrubber_observed_local" {
                     2
                 } else {
                     0
                 };
-                let written = audits(repo).await + windows + skipped;
+                let stored = usize::from(save == "stored");
+                let written = audits(repo).await + windows + skipped + stored;
                 let mut feed = state.ws_broadcast.subscribe();
                 let outcome = pass(state).await;
                 assert_ne!(calls.load(SeqCst), usize::MAX, "{case}: no such save");
@@ -623,13 +723,14 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
         ("final withdrawal", 2),
         ("pass", 4),
         ("renewing pass", 5),
-        // Its only call is its last step: nothing is left to refuse after it.
-        ("draining pass", 0),
+        ("draining pass", 1),
+        ("withdrawing pass", 1),
+        ("empty pass", 0),
     ] {
         // `None` is the read of the rows, before any speaker call.
         for call in std::iter::once(None).chain((0..calls).map(Some)) {
             for fails in [false, true] {
-                if call.is_none() && (!op.ends_with("pass") || fails) {
+                if call.is_none() && op.ends_with("withdrawal") {
                     continue;
                 }
                 let case = format!("{op}, call {call:?}, fails {fails}");
@@ -637,7 +738,7 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                 ready(&state).await;
                 let request = confirmed(&state, "a", 20).await;
                 let mut id = Uuid::nil();
-                if op != "create" {
+                if !matches!(op, "create" | "empty pass") {
                     let row = state.scrubber.create(&state, &request, "admin").await;
                     id = row.unwrap().id;
                 }
@@ -655,6 +756,10 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                     _ => {}
                 }
                 drop(runtime);
+                if op == "withdrawing pass" {
+                    let victim = "203.0.113.20/32";
+                    repo.insert_safelist(victim, "op", None).await.unwrap();
+                }
                 let mut feed = state.ws_broadcast.subscribe();
                 let seen = Arc::new(StdMutex::new(None));
                 let (end, record) = (end(&state, true), seen.clone());
@@ -663,7 +768,7 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                     end();
                     let audits = audits(&saved).now_or_never().unwrap();
                     *record.lock().unwrap() = Some((speaker.writes.load(SeqCst), audits));
-                    if fails {
+                    if fails && call.is_some() {
                         return Err(PrefixdError::Internal("unknown outcome".into()));
                     }
                     Ok(())
@@ -673,6 +778,7 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                     None => {
                         let hook = Box::new(move || hook().unwrap());
                         *repo.on_diversion_read.lock().unwrap() = Some(hook);
+                        repo.fail_diversion_reads.store(fails, SeqCst);
                     }
                 }
                 let outcome = match op {
@@ -680,7 +786,7 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                         let created = state.scrubber.create(&state, &request, "admin").await;
                         created.map(|_| ())
                     }
-                    "pass" | "renewing pass" | "draining pass" => pass(&state).await,
+                    pass_kind if pass_kind.ends_with("pass") => pass(&state).await,
                     _ => withdraw().await.map(|_| ()),
                 };
                 let seen = seen.lock().unwrap().take();
@@ -703,10 +809,11 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
     }
 }
 
-/// A profile is armed only by the turn that proved it: one that ended in the
-/// inventory read opens no window, and one that ended after that arms nothing.
+/// A profile is armed only by the turn that proved it. Nothing that a read or a
+/// call returned in an ended turn refuses the request, fails it or is followed
+/// by another step. The controls give the same results in a live turn.
 #[tokio::test]
-async fn an_ended_turn_arms_no_profile() {
+async fn an_ended_turn_neither_arms_nor_refuses_a_profile() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -720,31 +827,91 @@ async fn an_ended_turn_arms_no_profile() {
     });
     let router = axum::Router::new().route("/readiness", report);
     let server = tokio::spawn(axum::serve(listener, router).into_future());
-    for (ends_in, windows) in [(Some(0), 0), (Some(1), 1), (None, 1)] {
-        let (mut state, _repo, fake) = fixture(OperationMode::Enforced).await;
-        let inner = Arc::get_mut(&mut state).unwrap();
-        inner.scrubber.client = Some(reqwest::Client::new());
-        inner.settings.scrubber.profiles[0].readiness_url = format!("http://{address}/readiness");
-        ready(&state).await;
-        let mut runtime = state.scrubber.runtime.lock().await;
-        runtime.profiles.get_mut("a").unwrap().latch("fixture");
-        drop(runtime);
-        if let Some(call) = ends_in {
+    // Where the turn ends, what that step returns, and the windows opened.
+    for (step, result, windows) in [
+        ("rows", "clean", 0),
+        ("rows", "outstanding", 0),
+        ("rows", "error", 0),
+        ("inventory", "clean", 0),
+        ("inventory", "held", 0),
+        ("inventory", "error", 0),
+        ("window", "clean", 1),
+        ("window", "error", 1),
+        ("audit", "clean", 1),
+    ] {
+        for lost in [false, true] {
+            let case = format!("{step}, {result}, lost {lost}");
+            let (mut state, repo, fake) = fixture(OperationMode::Enforced).await;
+            let inner = Arc::get_mut(&mut state).unwrap();
+            inner.scrubber.client = Some(reqwest::Client::new());
+            inner.settings.scrubber.profiles[0].readiness_url =
+                format!("http://{address}/readiness");
+            ready(&state).await;
+            if matches!(result, "outstanding" | "held") {
+                let request = confirmed(&state, "a", 20).await;
+                let row = state.scrubber.create(&state, &request, "admin").await;
+                let mut row = row.unwrap();
+                if result == "held" {
+                    for status in [DiversionStatus::Withdrawing, DiversionStatus::Withdrawn] {
+                        row.status = status;
+                        repo.save_diversion(&row, "fixture", None).await.unwrap();
+                    }
+                }
+            }
+            let mut runtime = state.scrubber.runtime.lock().await;
+            runtime.profiles.get_mut("a").unwrap().armed = false;
+            drop(runtime);
+            let before = (fake.writes.load(SeqCst), audits(&repo).await);
+            let mut feed = state.ws_broadcast.subscribe();
             let end = end(&state, true);
-            let hook = Box::new(move || {
-                end();
-                Ok(())
-            });
-            *fake.on_call.lock().unwrap() = Some((call, hook));
+            let hook = move || {
+                if lost {
+                    end();
+                }
+            };
+            let call = match step {
+                "inventory" => Some(0),
+                "window" => Some(1),
+                _ => None,
+            };
+            if let Some(call) = call {
+                let hook = Box::new(move || {
+                    hook();
+                    if result == "error" {
+                        return Err(PrefixdError::Internal("unknown outcome".into()));
+                    }
+                    Ok(())
+                });
+                *fake.on_call.lock().unwrap() = Some((call, hook));
+            } else if step == "rows" {
+                *repo.on_diversion_read.lock().unwrap() = Some(Box::new(hook));
+                repo.fail_diversion_reads.store(result == "error", SeqCst);
+            } else {
+                *repo.on_audit.lock().unwrap() = Some(Box::new(hook));
+            }
+            let outcome = state.scrubber.arm(&state, "a", "fixture-v1", "admin").await;
+            assert!(
+                match &outcome {
+                    Err(PrefixdError::Standby) => lost,
+                    Err(PrefixdError::Conflict(_)) =>
+                        !lost && matches!(result, "outstanding" | "held"),
+                    Err(PrefixdError::Internal(_)) => !lost && result == "error",
+                    Ok(()) => !lost && result == "clean",
+                    _ => false,
+                },
+                "{case}: {outcome:?}"
+            );
+            let armed = outcome.is_ok();
+            assert_eq!(told(&mut feed), usize::from(armed), "{case}");
+            let opened = fake.writes.load(SeqCst) - before.0;
+            assert_eq!(opened, if armed { 1 } else { windows }, "{case}");
+            let audited = audits(&repo).await - before.1;
+            assert_eq!(audited, usize::from(armed || step == "audit"), "{case}");
+            assert_eq!(state.scrubber.profiles().await["a"].armed, armed, "{case}");
+            let reason = latched(&state).await;
+            let expected = lost.then_some("controller ownership changed");
+            assert_eq!(reason.as_deref(), expected, "{case}");
         }
-        let outcome = state.scrubber.arm(&state, "a", "fixture-v1", "admin").await;
-        match ends_in {
-            Some(_) => assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}"),
-            None => outcome.unwrap(),
-        }
-        assert_eq!(fake.writes.load(SeqCst), windows, "{ends_in:?}");
-        let armed = state.scrubber.profiles().await["a"].armed;
-        assert_eq!(armed, ends_in.is_none(), "{ends_in:?}");
     }
     server.abort();
 }

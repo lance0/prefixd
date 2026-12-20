@@ -563,11 +563,12 @@ impl ScrubberController {
         Self::ensure_epoch(runtime, turn)
     }
 
-    /// Save one row in `turn`. `Err` means that the turn ended: the caller
-    /// returns at once, without another speaker call, write or broadcast for any
-    /// row. A save refused before COMMIT stored nothing; after a storage error
-    /// the row may be stored, and the next owner reads it again. In a live turn
-    /// a failure concerns this row alone and is returned as `Some`.
+    /// Save one row in `turn`. `Err` means that the turn ended, also when the
+    /// save succeeded: the caller returns at once, without another speaker call,
+    /// write or broadcast for any row. A save refused before COMMIT stored
+    /// nothing. Otherwise the row may be stored, and the next owner reads it
+    /// again. In a live turn a failure concerns this row alone and is returned
+    /// as `Some`.
     async fn save(
         state: &AppState,
         runtime: &mut Runtime,
@@ -579,9 +580,8 @@ impl ScrubberController {
             .repo
             .save_diversion(row, action, Some(turn.held()))
             .await;
-        let Err(error) = saved else { return Ok(None) };
         Self::ensure_request(state, runtime, turn)?;
-        Ok(Some(error))
+        Ok(saved.err())
     }
 
     pub async fn profiles(&self) -> HashMap<String, ProfileState> {
@@ -602,21 +602,24 @@ impl ScrubberController {
         let _guard = state.mitigation_lock.lock().await;
         let turn = state.fence.begin_turn()?;
         state.verified_speaker_binding()?;
+        let refused = || {
+            PrefixdError::Conflict(
+                "re-arm requires fresh readiness and completed local withdrawal".into(),
+            )
+        };
         if !runtime.initialized
             || !fresh.ready
             || !fresh
                 .valid_until
                 .is_some_and(|until| Instant::now() < until)
-            || state
-                .repo
-                .list_diversions(&state.settings.pop)
-                .await?
-                .iter()
-                .any(|row| row.profile.id == id)
         {
-            return Err(PrefixdError::Conflict(
-                "re-arm requires fresh readiness and completed local withdrawal".into(),
-            ));
+            return Err(refused());
+        }
+        // Nothing read or done in an ended turn decides anything here.
+        let rows = state.repo.list_diversions(&state.settings.pop).await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
+        if rows?.iter().any(|row| row.profile.id == id) {
+            return Err(refused());
         }
         if runtime
             .profiles
@@ -631,19 +634,17 @@ impl ScrubberController {
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?;
         let owner = Self::owner(state, id)?;
-        if speaker
-            .guarded_inventory()
-            .await?
-            .iter()
-            .any(|entry| entry.rule.owner == owner)
-        {
+        let inventory = speaker.guarded_inventory().await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
+        if inventory?.iter().any(|entry| entry.rule.owner == owner) {
             return Err(PrefixdError::Conflict(
                 "profile owner still holds guarded intent; re-arm is refused".into(),
             ));
         }
+        let issued = speaker.issue_window(&owner, WINDOW_SECONDS).await;
         Self::ensure_epoch(&mut runtime, &turn)?;
-        speaker.issue_window(&owner, WINDOW_SECONDS).await?;
-        state
+        issued?;
+        let audited = state
             .repo
             .insert_audit(&crate::observability::AuditEntry::new(
                 crate::observability::ActorType::Operator,
@@ -653,8 +654,9 @@ impl ScrubberController {
                 Some(id.into()),
                 serde_json::json!({"revision":revision}),
             ))
-            .await?;
+            .await;
         Self::ensure_epoch(&mut runtime, &turn)?;
+        audited?;
         if !fresh
             .valid_until
             .is_some_and(|until| Instant::now() < until)
@@ -919,6 +921,9 @@ impl ScrubberController {
                 return Err(error);
             }
         };
+        // COMMIT can outlast the turn. The stored row is the next owner's to
+        // drain; a dry-run row is only a record.
+        Self::ensure_request(state, &mut runtime, &turn)?;
         if !row.dry_run {
             if let Err(error) = self.drive(state, &mut runtime, &turn, &mut row).await {
                 if let Some(scope) = &row.rule.nlri.scope {
@@ -938,7 +943,6 @@ impl ScrubberController {
                     return Err(error);
                 }
             }
-            Self::ensure_epoch(&mut runtime, &turn)?;
         }
         let _ = state
             .ws_broadcast
@@ -1081,7 +1085,8 @@ impl ScrubberController {
     /// Returns each row's failure for the caller to latch. Authorization loss
     /// and a slow or failed export read are not failures: the first withdraws
     /// the row and the second degrades its evidence. `Err` applies to every row;
-    /// `Standby` means that `turn` ended, and nothing more may be done in it.
+    /// `Standby` means that `turn` ended, and nothing more may be done in it. The
+    /// caller checks `turn` right before this, and again before it uses the result.
     async fn reconcile(
         &self,
         state: &AppState,
@@ -1094,7 +1099,6 @@ impl ScrubberController {
         use DiversionStatus::{Active, Pending, Withdrawing, Withdrawn};
         let conflict = |reason: &str| Some(PrefixdError::Conflict(reason.into()));
         Self::expire_readiness(runtime);
-        Self::ensure_epoch(runtime, turn)?;
         state.verified_speaker_binding()?;
         let speaker = state
             .announcer
@@ -1505,7 +1509,6 @@ impl ScrubberController {
         runtime.export_cursor = runtime.export_cursor.wrapping_add(read);
 
         // Persist only real transitions; a steady renewal writes nothing.
-        Self::ensure_epoch(runtime, turn)?;
         for index in confirmed {
             if failures[index].is_some() {
                 continue;
@@ -1593,7 +1596,9 @@ impl ScrubberController {
         let _guard = state.mitigation_lock.lock().await;
         Self::ensure_epoch(&mut runtime, &turn)?;
         state.verified_speaker_binding()?;
-        let mut rows = match state.repo.list_diversions(&state.settings.pop).await {
+        let listed = state.repo.list_diversions(&state.settings.pop).await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
+        let mut rows = match listed {
             Ok(rows) => rows,
             Err(error) => {
                 Self::latch_all(&mut runtime, "durable intent unavailable");
@@ -1632,7 +1637,9 @@ impl ScrubberController {
                     Some(id.clone()),
                     serde_json::json!({"revision":Self::profile(state,id)?.revision,"state":current}),
                 );
-                if let Err(error) = state.repo.insert_audit(&audit).await {
+                let audited = state.repo.insert_audit(&audit).await;
+                Self::ensure_epoch(&mut runtime, &turn)?;
+                if let Err(error) = audited {
                     Self::latch_all(&mut runtime, "readiness audit unavailable");
                     return Err(error);
                 }
@@ -1678,9 +1685,11 @@ impl ScrubberController {
                     .collect()
             }
         };
+        // The last read or speaker call may have outlasted the turn, also with no
+        // row left to blame. From here on only `save` waits, and it checks again.
+        Self::ensure_epoch(&mut runtime, &turn)?;
         for ((mut row, failure), before) in rows.into_iter().zip(failures).zip(before) {
             if let Some(error) = failure {
-                Self::ensure_epoch(&mut runtime, &turn)?;
                 tracing::warn!(code = %error.status_code(), "scrubber lifecycle latched");
                 let unchanged = lifecycle(&row);
                 Self::failed(
