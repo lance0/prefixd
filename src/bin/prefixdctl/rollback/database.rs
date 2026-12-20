@@ -102,11 +102,21 @@ async fn lock(db: &mut PgConnection) -> Result<()> {
     .await?;
     // Before projecting owner keys, exclude replacement views, inherited rows,
     // custom types and filtered inventories. Full checks follow under all locks.
-    if !sqlx::query_scalar::<_,bool>("SELECT count(*) = 2 FROM pg_class c JOIN pg_attribute a ON c.oid=a.attrelid
-        WHERE c.oid='public.speaker_pop_bindings'::regclass AND c.relkind='r'
-        AND NOT c.relrowsecurity AND NOT c.relhassubclass AND NOT a.attisdropped
-        AND (a.attname,a.atttypid) IN (('pop','text'::regtype::oid),('target_id','uuid'::regtype::oid))")
-        .fetch_one(&mut *db).await? {
+    let (visible, ordinary): (bool, bool) = sqlx::query_as(
+        "SELECT NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+                AND NOT EXISTS (SELECT FROM pg_policy WHERE polrelid=c.oid),
+                c.relkind='r' AND NOT c.relhassubclass AND
+                (SELECT count(*)=2 FROM pg_attribute a WHERE a.attrelid=c.oid
+                 AND NOT a.attisdropped AND (a.attname,a.atttypid) IN
+                 (('pop','text'::regtype::oid),('target_id','uuid'::regtype::oid)))
+         FROM pg_class c WHERE c.oid='public.speaker_pop_bindings'::regclass",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !visible {
+        return Err(PERMISSIONS);
+    }
+    if !ordinary {
         return Err(Error("rollback schema layout differs"));
     }
     let owners = sqlx::query_as::<_, (String, Uuid)>(
@@ -124,13 +134,15 @@ async fn lock(db: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-async fn freeze(db: &mut PgConnection, source: bool) -> Result<()> {
-    sqlx::query("LOCK TABLE ONLY public.api_tokens, ONLY public.audit_log, ONLY public.events,
+async fn freeze(db: &mut PgConnection) -> Result<()> {
+    sqlx::query("LOCK TABLE ONLY public.api_tokens, ONLY public.audit_log, ONLY public.config_snapshots,
+        ONLY public.corroborating_signals, ONLY public.events, ONLY public.flowspec_announcements,
         ONLY public.mitigations, ONLY public.notification_preferences, ONLY public.oidc_grants,
         ONLY public.oidc_identities, ONLY public.oidc_logins, ONLY public.operators, ONLY public.safelist,
-        ONLY public.schema_migrations, ONLY public.scrubber_diversions, ONLY public.withdrawal_requests,
-        ONLY tower_sessions.session IN SHARE MODE").execute(&mut *db).await?;
-    schema::validate(db, source).await
+        ONLY public.schema_migrations, ONLY public.scrubber_diversions, ONLY public.signal_group_events,
+        ONLY public.signal_groups, ONLY public.withdrawal_requests, ONLY tower_sessions.session
+        IN SHARE MODE").execute(db).await?;
+    Ok(())
 }
 
 pub(super) async fn preview(out: &mut Report) -> Result<()> {
@@ -147,8 +159,9 @@ pub(super) async fn preview(out: &mut Report) -> Result<()> {
     let result = async {
         lock(&mut s).await?;
         lock(&mut t).await?;
-        freeze(&mut s, true).await?;
-        freeze(&mut t, false).await?;
+        freeze(&mut s).await?;
+        freeze(&mut t).await?;
+        schema::validate(&mut s, &mut t).await?;
         super::compare(&mut s, &mut t, out).await
     }
     .await;

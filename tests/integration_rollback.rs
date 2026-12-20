@@ -923,15 +923,17 @@ async fn rollback_schema_migration_binding_and_safelist_refusals() {
             sqlx::query("INSERT INTO public.speaker_targets(target_id,backend,endpoint,routing_namespace) VALUES(gen_random_uuid(),'rustbgpd','192.0.2.3:50053','GLOBAL')").execute(db).await.unwrap();
             f.blocked("speaker bindings differ").await;
             f.reset().await;
-            sqlx::query("ALTER TABLE public.operators ENABLE ROW LEVEL SECURITY")
-                .execute(db)
-                .await
-                .unwrap();
-            f.blocked(
-                "rollback requires complete database visibility and target sequence ownership",
-            )
-            .await;
-            f.reset().await;
+            for sql in [
+                "ALTER TABLE public.operators ENABLE ROW LEVEL SECURITY",
+                "ALTER TABLE public.speaker_pop_bindings ENABLE ROW LEVEL SECURITY",
+            ] {
+                sqlx::query(sql).execute(db).await.unwrap();
+                f.blocked(
+                    "rollback requires complete database visibility and target sequence ownership",
+                )
+                .await;
+                f.reset().await;
+            }
             sqlx::query("DELETE FROM public.speaker_pop_bindings WHERE pop='west'")
                 .execute(db)
                 .await
@@ -1174,6 +1176,61 @@ async fn rollback_access_module_cases() {
     tokio::time::timeout(Duration::from_secs(240), case)
         .await
         .expect("rollback fixture deadline");
+}
+
+#[tokio::test]
+async fn rollback_requires_complete_application_schema() {
+    let case = async {
+        let f = Fixture::start().await;
+        let layout = "rollback schema layout differs";
+        for (pool, sql) in [
+            (
+                &f.s,
+                "ALTER TABLE public.signal_groups DROP COLUMN source_count",
+            ),
+            (
+                &f.t,
+                "ALTER TABLE public.signal_group_events ALTER COLUMN source_weight DROP DEFAULT",
+            ),
+            (&f.t, "DROP INDEX public.idx_corr_signals_dims"),
+            (&f.s, "DROP TABLE public.flowspec_announcements"),
+            (&f.t, "DROP TABLE public.config_snapshots"),
+        ] {
+            sqlx::query(sql).execute(pool).await.unwrap();
+            f.blocked(layout).await;
+            f.reset().await;
+        }
+        for db in [&f.s, &f.t] {
+            sqlx::query("DROP TABLE public.corroborating_signals")
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        f.blocked(layout).await;
+    };
+    tokio::time::timeout(Duration::from_secs(240), case)
+        .await
+        .expect("rollback fixture deadline");
+}
+
+#[tokio::test]
+async fn rollback_diversion_snapshots() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let f = Fixture::start().await;
+        routes::diversion_snapshots(&f).await;
+    })
+    .await
+    .expect("rollback fixture deadline");
+}
+
+#[tokio::test]
+async fn rollback_finished_history() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let f = Fixture::start().await;
+        routes::finished_history(&f).await;
+    })
+    .await
+    .expect("rollback fixture deadline");
 }
 
 #[tokio::test]

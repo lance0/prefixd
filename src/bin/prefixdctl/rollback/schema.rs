@@ -319,7 +319,17 @@ const HOLD: &[&str] = &[
 ];
 const HOLD_CHECK: &str = "mitigations_deferred_unban_all_or_none:CHECK ((((deferred_unban_operation_id IS NULL) AND (deferred_unban_event_id IS NULL) AND (deferred_unban_source IS NULL) AND (deferred_unban_actor_type IS NULL) AND (deferred_unban_actor IS NULL) AND (deferred_unban_reason IS NULL) AND (deferred_unban_at IS NULL)) OR ((deferred_unban_operation_id IS NOT NULL) AND (deferred_unban_event_id IS NOT NULL) AND (deferred_unban_source IS NOT NULL) AND (deferred_unban_actor_type IS NOT NULL) AND (deferred_unban_actor IS NOT NULL) AND (deferred_unban_reason IS NOT NULL) AND (deferred_unban_at IS NOT NULL))))";
 
-#[derive(sqlx::FromRow)]
+// 028 leaves these tables untouched. Require them by name even when both
+// restores are incomplete, then compare their definitions, not their data.
+const UNCHANGED: &[&str] = &[
+    "public.config_snapshots",
+    "public.corroborating_signals",
+    "public.flowspec_announcements",
+    "public.signal_group_events",
+    "public.signal_groups",
+];
+
+#[derive(sqlx::FromRow, PartialEq, Eq)]
 struct Layout {
     name: String,
     ordinary: bool,
@@ -365,9 +375,10 @@ SELECT names.name,
        ARRAY(SELECT t.tgname::text || ':' || t.tgfoid::regproc::text || ':' || t.tgtype::text || ':' || t.tgenabled::text || ':' || t.tgattr::text
              FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal) AS triggers,
        ARRAY(SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i
-             WHERE i.indrelid=c.oid AND i.indisunique AND NOT EXISTS (
+             WHERE i.indrelid=c.oid AND (i.indisunique OR names.position > $2) AND NOT EXISTS (
                 SELECT FROM pg_constraint k WHERE k.conindid=i.indexrelid
-                AND k.conrelid=i.indrelid AND k.contype IN ('p','u'))) AS indexes
+                AND k.conrelid=i.indrelid AND k.contype IN ('p','u'))
+             ORDER BY pg_get_indexdef(i.indexrelid) COLLATE "C") AS indexes
 FROM unnest($1::text[]) WITH ORDINALITY AS names(name,position)
 JOIN pg_class c ON c.oid=to_regclass(names.name) ORDER BY names.position
 "#;
@@ -418,16 +429,22 @@ impl Table {
     }
 }
 
-pub(super) async fn validate(db: &mut PgConnection, source: bool) -> Result<()> {
-    let names: Vec<_> = TABLES.iter().map(|table| table.name).collect();
-    let layouts: Vec<Layout> = sqlx::query_as(CATALOG).bind(&names).fetch_all(db).await?;
-    if layouts.len() != TABLES.len() {
+async fn inspect(db: &mut PgConnection, names: &[&str], source: bool) -> Result<Vec<Layout>> {
+    let mut layouts: Vec<Layout> = sqlx::query_as(CATALOG)
+        .bind(names)
+        .bind(TABLES.len() as i64)
+        .fetch_all(db)
+        .await?;
+    if layouts.len() != names.len() {
         return Err(LAYOUT);
     }
-    for (spec, actual) in TABLES.iter().zip(layouts) {
-        if !actual.visible || (!source && !actual.writable) {
-            return Err(VISIBILITY);
-        }
+    if layouts
+        .iter()
+        .any(|a| !a.visible || (!source && !a.writable))
+    {
+        return Err(VISIBILITY);
+    }
+    for (spec, actual) in TABLES.iter().zip(layouts.drain(..TABLES.len())) {
         if !spec.matches(&actual, source) {
             if spec.name == "public.events" && spec.matches(&actual, !source) {
                 return Err(Error(
@@ -436,6 +453,24 @@ pub(super) async fn validate(db: &mut PgConnection, source: bool) -> Result<()> 
             }
             return Err(LAYOUT);
         }
+    }
+    if layouts
+        .iter()
+        .any(|a| !a.ordinary || !a.triggers.is_empty())
+    {
+        return Err(LAYOUT);
+    }
+    Ok(layouts)
+}
+
+pub(super) async fn validate(s: &mut PgConnection, t: &mut PgConnection) -> Result<()> {
+    let names: Vec<_> = TABLES
+        .iter()
+        .map(|table| table.name)
+        .chain(UNCHANGED.iter().copied())
+        .collect();
+    if inspect(s, &names, true).await? != inspect(t, &names, false).await? {
+        return Err(LAYOUT);
     }
     Ok(())
 }

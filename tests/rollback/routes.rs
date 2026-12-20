@@ -8,7 +8,7 @@ use prefixd::{
         MatchCriteria, Mitigation, MitigationIntent, MitigationStatus, VpnFlowSpecFamily,
         VpnFlowSpecIdentity, VpnScopeSnapshot, WithdrawalRequest,
     },
-    scrubber::{Diversion, DiversionStatus, ProfileSnapshot},
+    scrubber::{Diversion, DiversionStatus, ProfileSnapshot, ReturnLeg, derive_return},
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -573,6 +573,134 @@ async fn terminal_and_absent(f: &Fixture) {
     assert_clear(&value);
 }
 
+pub(super) async fn finished_history(f: &Fixture) {
+    let at = now();
+    let future = at + Duration::hours(1);
+    // Retired POP with no target, moved POP with its original target,
+    // and old rule encodings no longer accepted for new actions.
+    for (n, pop, target, legacy) in [
+        (210, "retired", None, false),
+        (211, "edge", Some(WEST_TARGET), false),
+        (212, "edge", Some(EDGE_TARGET), true),
+        (213, "edge", None, false),
+        (214, "edge", Some(EDGE_TARGET), false),
+    ] {
+        f.reset().await;
+        let mut row = live(id(n), pop, "203.0.113.23/32", at, future);
+        let mut w = withdrawal(&row, EDGE_TARGET, false, true);
+        w.target_id = target;
+        w.completed_at = Some(at);
+        row.status = MitigationStatus::Withdrawn;
+        row.withdrawn_at = Some(at);
+        if n == 214 {
+            w.rule_json = "legacy rule".into();
+        }
+        for pool in [&f.s, &f.t] {
+            insert_target(pool, &row).await;
+            insert_withdrawal(pool, &w).await;
+            if legacy {
+                sqlx::query("UPDATE public.mitigations SET match_json='legacy match'")
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_clear(&f.preview(0).await);
+
+        sqlx::query("UPDATE public.mitigations SET acknowledged_by='changed'")
+            .execute(&f.t)
+            .await
+            .unwrap();
+        blocked_for(f, HISTORY, id(n)).await;
+        sqlx::query("UPDATE public.mitigations SET acknowledged_by=NULL")
+            .execute(&f.t)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE public.withdrawal_requests SET reason='changed'")
+            .execute(&f.s)
+            .await
+            .unwrap();
+        blocked_for(f, HISTORY, id(n)).await;
+
+        sqlx::query("DELETE FROM public.withdrawal_requests")
+            .execute(&f.t)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM public.mitigations")
+            .execute(&f.t)
+            .await
+            .unwrap();
+        let report = f.preview(0).await;
+        assert_counts(&report, 0, 0, 0, 0, 1);
+        assert_eq!(report["counts"]["withdrawals_absent_on_restore"], 1);
+
+        // The same source completion now retires restored live intent.
+        if legacy {
+            sqlx::query("UPDATE public.mitigations SET status='active'")
+                .execute(&f.s)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM public.withdrawal_requests")
+                .execute(&f.s)
+                .await
+                .unwrap();
+        }
+        row.status = MitigationStatus::Active;
+        row.withdrawn_at = None;
+        insert_target(&f.t, &row).await;
+        if legacy {
+            sqlx::query("UPDATE public.mitigations SET match_json='legacy match'")
+                .execute(&f.t)
+                .await
+                .unwrap();
+        }
+        f.blocked(INVALID_DATA).await;
+    }
+
+    f.reset().await;
+    let d = diversion(id(215), "edge", 42, DiversionStatus::Withdrawn, at, 42);
+    for pool in [&f.s, &f.t] {
+        insert_diversion(pool, &d, 42).await;
+        sqlx::query("UPDATE public.scrubber_diversions SET snapshot_json='legacy snapshot'")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    assert_clear(&f.preview(0).await);
+    sqlx::query("UPDATE public.scrubber_diversions SET profile_revision='changed'")
+        .execute(&f.t)
+        .await
+        .unwrap();
+    blocked_for(f, DIVERSION_ID, d.id).await;
+    sqlx::query("UPDATE public.scrubber_diversions SET status='active', profile_revision=$1")
+        .bind(&d.profile.revision)
+        .execute(&f.t)
+        .await
+        .unwrap();
+    blocked_for(f, INVALID_DATA, d.id).await;
+    sqlx::query("DELETE FROM public.scrubber_diversions")
+        .execute(&f.t)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.preview(0).await["counts"]["diversions_absent_on_restore"],
+        1
+    );
+
+    // A pending request is never finished history even on a terminal row.
+    f.reset().await;
+    let mut row = live(id(216), "edge", "203.0.113.24/32", at, future);
+    let mut pending = withdrawal(&row, EDGE_TARGET, false, true);
+    pending.target_id = None;
+    row.status = MitigationStatus::Expired;
+    for pool in [&f.s, &f.t] {
+        insert_target(pool, &row).await;
+        insert_withdrawal(pool, &pending).await;
+    }
+    let report = blocked_for(f, INVALID_DATA, pending.operation_id).await;
+    assert!(!blockers_matching(&report, SOURCE_PENDING).is_empty());
+}
+
 async fn positive_partition(f: &Fixture) {
     let now = now();
     let future = now + Duration::minutes(30);
@@ -982,6 +1110,65 @@ async fn pending_target_shapes(f: &Fixture) {
     request.target_id = Some(WEST_TARGET);
     insert_withdrawal(&f.t, &request).await;
     let _ = blocked_for(f, HISTORY, pending_id).await;
+}
+
+pub(super) async fn diversion_snapshots(f: &Fixture) {
+    let at = now();
+    let mut paired = diversion(id(920), "edge", 20, DiversionStatus::Active, at, 97);
+    paired.profile.return_leg = Some(ReturnLeg {
+        router_peers: vec!["192.0.2.3".into()],
+        policy_binding: "return".into(),
+        export_community: "64500:100".into(),
+        tcp_flags: None,
+    });
+    paired.return_rule = derive_return(&paired.rule, paired.profile.return_leg.as_ref()).unwrap();
+    let mut vpn = diversion(id(921), "edge", 21, DiversionStatus::Active, at, 98);
+    vpn.rule.nlri.scope =
+        Some(VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv4, "64500:1").unwrap());
+    vpn.rule.route_targets = vec!["64500:100".into()];
+    vpn.rule.target = None;
+    vpn.rule.redirect_route_target = Some("64500:200".into());
+    vpn.profile.scope = "vpn-a".into();
+    vpn.profile.redirect_route_target = vpn.rule.redirect_route_target.clone();
+
+    for old in [paired, vpn] {
+        f.reset().await;
+        let revision = old.rule.revision as i64;
+        let mut drained = old.clone();
+        drained.status = DiversionStatus::Withdrawn;
+        insert_diversion(&f.t, &old, revision).await;
+        insert_diversion(&f.s, &drained, revision).await;
+        assert_clear(&f.preview(0).await);
+
+        for field in ["actor", "reason", "action"] {
+            let mut changed = drained.clone();
+            match field {
+                "actor" => changed.actor = "CANARY-private-actor".into(),
+                "reason" => changed.reason = "CANARY-private-reason".into(),
+                _ => {
+                    if let Some(leg) = &mut changed.profile.return_leg {
+                        leg.export_community = "64500:101".into();
+                        changed.return_rule = derive_return(&changed.rule, Some(leg)).unwrap();
+                    } else {
+                        changed.rule.redirect_route_target = Some("64500:201".into());
+                        changed.profile.redirect_route_target =
+                            changed.rule.redirect_route_target.clone();
+                    }
+                }
+            }
+            changed.validate().unwrap();
+            sqlx::query("UPDATE public.scrubber_diversions SET snapshot_json=$1")
+                .bind(serde_json::to_string(&changed).unwrap())
+                .execute(&f.s)
+                .await
+                .unwrap();
+            let report = blocked_for(f, DIVERSION_ID, old.id).await;
+            assert!(!report.to_string().contains("CANARY"));
+            let (code, table, errors) = f.preview_table().await;
+            assert_eq!(code, 1);
+            assert!(!table.contains("CANARY") && !errors.contains("CANARY"));
+        }
+    }
 }
 
 async fn diversions(f: &Fixture) {

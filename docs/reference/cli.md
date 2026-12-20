@@ -632,6 +632,10 @@ usage. Keep both databases stopped for writes while investigating any refusal.
   session and sign-in purges, and the next values proposed for both counters.
   New operators and tokens on the source would not transfer. Confirm that
   a surviving local Admin can sign in on the source before shutting it down.
+- The preview compares finished mitigations, withdrawals and diversions by
+  their stored fields, even if a POP has moved or retired. It counts finished
+  records found only on the source. If either side still has live intent or
+  pending work, the preview also checks the rules and speaker bindings.
 - **May be withdrawn early** lists surviving rules whose last detector event
   changed after the backup, except when the restored event came from the
   FastNetMon host adapter. A missing event also raises the warning. An old

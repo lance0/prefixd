@@ -37,6 +37,19 @@ impl Details {
     fn validate(&self) -> Result<()> {
         let forced = *self.counts.get("forced").ok_or(INVALID)?;
         let shortened = *self.counts.get("shortened").ok_or(INVALID)?;
+        // Only forced deadlines precede comparison. A shortened survivor
+        // must still be live at comparison time, even if it expires later.
+        let mut latest = None;
+        let mut forced_count = 0;
+        for &deadline in self.deadlines.values() {
+            if deadline == self.comparison_time {
+                return Err(INVALID);
+            }
+            if deadline < self.comparison_time {
+                forced_count += 1;
+                latest = latest.max(Some(deadline));
+            }
+        }
         if (self.version, self.source_version, self.target_version) != (1, 28, 27)
             || ![
                 &self.source_fingerprint,
@@ -55,10 +68,8 @@ impl Details {
                 .pending_operations
                 .keys()
                 .any(|id| !self.deadlines.contains_key(id))
-            || (forced > 0) != self.latest_forced_deadline.is_some()
-            || self.latest_forced_deadline.is_some_and(|d| {
-                d >= self.comparison_time || !self.deadlines.values().any(|v| *v == d)
-            })
+            || forced_count != forced
+            || latest != self.latest_forced_deadline
         {
             return Err(INVALID);
         }
@@ -122,6 +133,36 @@ mod tests {
             })
             .to_string(),
         }
+    }
+
+    #[test]
+    fn latest_forced_deadline_excludes_shortened_survivors() {
+        let mut details: Details = serde_json::from_str(&row("unused").details_json).unwrap();
+        let earlier = details.comparison_time - chrono::Duration::hours(2);
+        details.deadlines.insert(Uuid::from_u128(3), earlier);
+        details.deadlines.insert(
+            Uuid::from_u128(4),
+            details.comparison_time + chrono::Duration::minutes(1),
+        );
+        details.counts.insert("forced".into(), 2);
+        details.counts.insert("shortened".into(), 1);
+        assert_eq!(details.validate(), Ok(()));
+        details.latest_forced_deadline = Some(earlier);
+        assert_eq!(details.validate(), Err(INVALID));
+        details.latest_forced_deadline = details.deadlines.values().copied().max();
+        assert_eq!(details.validate(), Err(INVALID));
+        details.latest_forced_deadline = Some(details.deadlines[&Uuid::from_u128(2)]);
+        details
+            .deadlines
+            .insert(Uuid::from_u128(4), details.comparison_time);
+        assert_eq!(details.validate(), Err(INVALID));
+        details.deadlines.insert(
+            Uuid::from_u128(4),
+            details.comparison_time + chrono::Duration::minutes(1),
+        );
+        details.counts.insert("forced".into(), 1);
+        details.counts.insert("shortened".into(), 2);
+        assert_eq!(details.validate(), Err(INVALID));
     }
 
     #[test]
