@@ -2695,7 +2695,8 @@ PREFIXD_SERVICE=prefixd-rustbgpd
    `git status --short`. If `git stash pop` reports a merge conflict (for
    example in `configs/nginx.conf`, which adds the 600 s `/api/prefixd/` route
    in 0.30.0), resolve the conflict before going on; `0.29.1` is still running
-   untouched.
+   untouched. Do not run `docker compose up` until step 3; to cancel here, run
+   `git checkout --detach v0.29.1`.
 
 2. **Pin the verified `v0.30.0` image digests in `.env`, pull the new images,
    and run `prefixd --check` while `0.29.1` still runs.** Version pins live in
@@ -2708,12 +2709,25 @@ PREFIXD_SERVICE=prefixd-rustbgpd
    `configs/prefixd.yaml` (or `configs/prefixd-gobgp.yaml`) if present; 0.30.0
    refuses it at startup, reload and `--check`.
 
+   > **Warning:** From here until step 3 finishes, **do not run
+   > `docker compose up`**. Once the checkout and `.env` point at `0.30.0`,
+   > `docker compose up` recreates `$PREFIXD_SERVICE` as `0.30.0` and runs
+   > one-way migration 028 without a backup.
+
+   The block below saves a private `0600` copy of your current `.env` at
+   `.prefixd/env.pre-0.30.0` (the first time only, so reruns do not overwrite
+   it) before writing the `0.30.0` digests:
+
    ```bash
    (
      set -eu
      : "${NEW_PREFIXD_IMAGE:?verify v0.30.0 first}" "${NEW_DASHBOARD_IMAGE:?verify v0.30.0 first}"
      mkdir -p .prefixd
      chmod 700 .prefixd
+     if [ ! -e .prefixd/env.pre-0.30.0 ]; then
+       ( umask 077; cp .env .prefixd/env.pre-0.30.0 )
+       chmod 600 .prefixd/env.pre-0.30.0
+     fi
      tmp=$(mktemp .prefixd/env.XXXXXX)
      trap 'rm -f "$tmp"' EXIT
      awk '/^[ \t]*(export[ \t]+)?PREFIXD_(DASHBOARD_|RUSTBGPD_)?IMAGE[ \t]*[=:]/ { next } { print }' .env > "$tmp"
@@ -2742,7 +2756,15 @@ PREFIXD_SERVICE=prefixd-rustbgpd
 
    Expect `configuration OK: ... validated`. If `--check` exits nonzero, fix
    what it names and rerun this block before stopping any controller; `0.29.1`
-   is still running.
+   is still running. If you decide to cancel the upgrade before step 3, restore
+   the saved `.env` and `v0.29.1` checkout (stash local edits first if you had
+   any in step 1, and do not run `docker compose up` until both are restored;
+   on `rustbgpd`, v0.88.0 stays compatible with `0.29.1`):
+
+   ```bash
+   cp -p .prefixd/env.pre-0.30.0 .env
+   git checkout --detach v0.29.1
+   ```
 
 3. **Stop every controller, take and verify the final backup, and start the
    new `0.30.0` controller.** Stop any standby controllers on other hosts first.
@@ -2779,8 +2801,22 @@ PREFIXD_SERVICE=prefixd-rustbgpd
    followed by `$PREFIXD_SERVICE` starting. If it prints `FAIL: backup missing
    or incomplete`, `0.30.0` was **not** started and the database is still at
    schema 27 — check disk space and `docker compose logs postgres`, fix the
-   cause, and rerun this block (or start `0.29.1` again before any lease
-   lapses). Keep the verified backup; it is your only way back.
+   cause, and rerun this block. To resume the existing stopped `0.29.1`
+   container first (before any lease lapses, or if canceling the upgrade), use
+   `start` — **never `up`**, because `up` reads `.env`, recreates the container
+   as `0.30.0`, and runs migration 028 without a backup:
+
+   ```bash
+   docker compose --profile "$PREFIXD_PROFILE" start "$PREFIXD_SERVICE"
+   curl -fsS http://localhost/v1/health
+   curl -fsS http://localhost/v1/ready
+   ```
+
+   Confirm `/v1/health` still answers `"version":"0.29.1"` and `/v1/ready`
+   answers `{"status":"ready"}`. If you are canceling the upgrade rather than
+   retrying, then restore `.prefixd/env.pre-0.30.0` to `.env` and check out
+   `v0.29.1` as shown at the end of step 2. Keep the verified backup once step 3
+   succeeds; it is your only way back.
 
 4. **Wait for `/v1/ready` and verify version, schema 28, digest, and health**
    before replacing the dashboard or nginx, and before starting any standby:
