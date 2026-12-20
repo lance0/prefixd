@@ -719,6 +719,9 @@ mod tests {
 
     #[tokio::test]
     async fn failed_delete_keeps_immutable_intent_and_is_never_reannounced() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         let fx = fixture(OperationMode::Enforced);
         let victim = blackhole("203.0.113.10", "test", OperationMode::Enforced);
         fx.live(&victim).await;
@@ -779,6 +782,9 @@ mod tests {
     /// reconciliation completes every one with its original operation.
     #[tokio::test]
     async fn after_one_failed_delete_the_rest_are_left_to_reconciliation() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         let fx = fixture(OperationMode::Enforced);
         let victims = [
             blackhole("203.0.113.1", "test", OperationMode::Enforced),

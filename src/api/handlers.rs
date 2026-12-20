@@ -7673,6 +7673,9 @@ mod unban_hold_tests {
 
     #[tokio::test]
     async fn ban_unban_ban_defers_clears_and_keeps_one_speaker_add() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         // The hold is shorter than the TTL, so the deferral lowers the deadline.
         let f = fixture_with(300, 600, |settings| settings.pop = "hold-flap".into());
         let metric = crate::observability::metrics::UNBANS_DEFERRED.with_label_values(&[f
@@ -7737,6 +7740,9 @@ mod unban_hold_tests {
 
     #[tokio::test]
     async fn expiry_at_the_hold_withdraws_with_detector_attribution() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         let f = fixture_with(300, 600, |settings| settings.pop = "hold-expiry".into());
         let metrics = || {
             use crate::observability::metrics::{MITIGATIONS_EXPIRED, MITIGATIONS_WITHDRAWN};
@@ -7845,6 +7851,9 @@ mod unban_hold_tests {
 
     #[tokio::test]
     async fn operator_withdrawal_inside_the_hold_supersedes_the_deferral() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         let f = fixture(300, 600);
         assert_eq!(ban(&f, "b1").await.status, "accepted");
         f.clock.advance(chrono::Duration::seconds(10));
@@ -7988,6 +7997,9 @@ mod unban_hold_tests {
     /// that one lives longer.
     #[tokio::test(start_paused = true)]
     async fn a_lost_commit_acknowledgement_keeps_the_conservative_bound() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         for longer in [false, true] {
             let (f, lease, row, other) = leased_fixture(longer).await;
             let hold = row.unban_hold_until.unwrap();
@@ -8016,6 +8028,9 @@ mod unban_hold_tests {
     /// until a read proves the rollback, and a long outage ends renewal early.
     #[tokio::test(start_paused = true)]
     async fn only_an_uncertain_commit_lowers_the_bound() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         for sent in [false, true] {
             for longer in [false, true] {
                 let (f, lease, row, other) = leased_fixture(longer).await;
@@ -8505,6 +8520,9 @@ mod unban_hold_tests {
     /// controller has the fence back. The next pass completes the expiry.
     #[tokio::test]
     async fn a_stale_expiry_pass_records_no_withdrawal() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         #[derive(Debug, Clone, Copy, PartialEq)]
         enum Loss {
             WaitingForTheLock,
@@ -8574,6 +8592,9 @@ mod unban_hold_tests {
     /// The clock runs an hour behind the host's, so wall time cannot pass.
     #[tokio::test]
     async fn repair_never_adds_a_rule_at_its_deadline() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
         let f = fixture(300, 600);
         f.clock.set(f.start - chrono::Duration::hours(1));
         ban(&f, "b1").await;
