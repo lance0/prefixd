@@ -1636,7 +1636,7 @@ async fn ingest_corroborator_inner(
 
     let matching_groups = state
         .repo
-        .find_open_groups_by_dimensions(&signal.vector, &probe, now)
+        .find_open_groups_by_dimensions(&signal.vector, &probe)
         .await
         .map_err(AppError)?
         .into_iter()

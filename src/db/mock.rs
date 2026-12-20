@@ -2726,14 +2726,22 @@ impl RepositoryTrait for MockRepository {
 
     async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup> {
         let mut groups = self.signal_groups.lock().unwrap();
-        // Check for existing open group (simulates ON CONFLICT behavior)
-        if let Some(existing) = groups.iter().find(|g| {
+        let existing = groups.iter().position(|g| {
             g.victim_ip == group.victim_ip
                 && g.vector == group.vector
                 && g.status == SignalGroupStatus::Open
-                && g.window_expires_at > Utc::now()
-        }) {
-            return Ok(existing.clone());
+        });
+        if let Some(index) = existing
+            && groups[index].window_expires_at > Utc::now()
+        {
+            return Ok(groups[index].clone());
+        }
+        if groups.iter().any(|g| g.group_id == group.group_id) {
+            return Err(PrefixdError::Conflict("duplicate signal group ID".into()));
+        }
+        if let Some(index) = existing {
+            groups[index].status = SignalGroupStatus::Expired;
+            super::record_group_timeout(&groups[index]);
         }
         groups.push(group.clone());
         Ok(group.clone())
@@ -2742,7 +2750,11 @@ impl RepositoryTrait for MockRepository {
     async fn update_signal_group(&self, group: &SignalGroup) -> Result<()> {
         let mut groups = self.signal_groups.lock().unwrap();
         if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) {
-            *existing = group.clone();
+            if group.status == SignalGroupStatus::Resolved {
+                existing.status = SignalGroupStatus::Resolved;
+            } else if existing.status == SignalGroupStatus::Open {
+                *existing = group.clone();
+            }
         }
         Ok(())
     }
@@ -2840,14 +2852,16 @@ impl RepositoryTrait for MockRepository {
             .count() as u32)
     }
 
-    async fn find_expired_signal_groups(&self) -> Result<Vec<SignalGroup>> {
+    async fn expire_signal_groups(&self) -> Result<()> {
+        let mut groups = self.signal_groups.lock().unwrap();
         let now = Utc::now();
-        let groups = self.signal_groups.lock().unwrap();
-        Ok(groups
-            .iter()
-            .filter(|g| g.status == SignalGroupStatus::Open && g.window_expires_at <= now)
-            .cloned()
-            .collect())
+        for group in groups.iter_mut() {
+            if group.status == SignalGroupStatus::Open && group.window_expires_at <= now {
+                group.status = SignalGroupStatus::Expired;
+                super::record_group_timeout(group);
+            }
+        }
+        Ok(())
     }
 
     async fn list_open_signal_groups(&self) -> Result<Vec<SignalGroup>> {
@@ -2863,9 +2877,9 @@ impl RepositoryTrait for MockRepository {
         &self,
         vector: &Option<String>,
         dims: &EventDimensions,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<SignalGroup>> {
         let groups = self.signal_groups.lock().unwrap();
+        let now = Utc::now();
         Ok(groups
             .iter()
             .filter(|g| g.status == SignalGroupStatus::Open && g.window_expires_at > now)
