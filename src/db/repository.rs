@@ -1538,32 +1538,6 @@ impl RepositoryTrait for Repository {
         }).await
     }
 
-    async fn pending_withdrawal_for_mitigation(
-        &self,
-        mitigation_id: Uuid,
-    ) -> Result<Option<PendingWithdrawal>> {
-        self.read_phase("pending_withdrawal_for_mitigation", async |db| {
-            let mut connection = db.bounded_read_connection().await?;
-            let row: Option<(DateTime<Utc>, Uuid, String, String)> = sqlx::query_as(
-                "SELECT requested_at, operation_id, actor, reason
-                 FROM withdrawal_requests
-                 WHERE mitigation_id = $1 AND completed_at IS NULL",
-            )
-            .bind(mitigation_id)
-            .fetch_optional(&mut *connection)
-            .await?;
-            Ok(row.map(
-                |(requested_at, operation_id, actor, reason)| PendingWithdrawal {
-                    requested_at,
-                    operation_id,
-                    actor,
-                    reason,
-                },
-            ))
-        })
-        .await
-    }
-
     async fn withdrawal_backlog(
         &self,
         pop: &str,

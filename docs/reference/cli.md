@@ -344,6 +344,7 @@ prefixdctl mitigations get <id>
 # Scope:          global
 # Rate (bps):     10000000
 # Customer:       acme
+# Reason:         confirmed attack
 # Created:        2026-01-18T10:30:00Z
 # Expires:        2026-01-18T10:32:00Z
 # Scope Hash:     a1b2c3d4e5f67890

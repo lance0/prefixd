@@ -1503,20 +1503,6 @@ impl RepositoryTrait for MockRepository {
             .cloned())
     }
 
-    async fn pending_withdrawal_for_mitigation(
-        &self,
-        mitigation_id: Uuid,
-    ) -> Result<Option<PendingWithdrawal>> {
-        self.pending_ledger_available()?;
-        Ok(self
-            .withdrawals
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|r| r.mitigation_id == mitigation_id && r.completed_at.is_none())
-            .map(PendingWithdrawal::from))
-    }
-
     async fn withdrawal_backlog(
         &self,
         pop: &str,

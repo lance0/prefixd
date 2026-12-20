@@ -51,22 +51,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   During shutdown, a separate alert reports a stalled drain. Slow failed
   passes still count toward repeated failures. Export evidence errors alone
   no longer count as failed passes.
-- **See pending withdrawals on mitigations.** Mitigation list and detail
-  responses include `withdrawal_pending` with the recorded request time and
-  operation ID; `actor` and `reason` require the Operator role and are omitted
-  below it. It is `null` when the ledger was read and nothing is pending, and
-  absent from responses that did not read the ledger (create, extend, withdraw,
-  WebSocket messages, IP history and dashboard CSV); failed-attempt text is not
-  persisted. The request is saved before the first speaker attempt; dry run,
-  standby and rows of another POP are not retried by this controller. The list
-  accepts `status=withdrawing` as a union with stored statuses, and
-  `/v1/health/detail` reports the current POP's pending count and oldest age
-  through the backlog query. A failed ledger read is an API error and health
-  `unknown`, never zero or null; `unknown` does not by itself degrade overall
-  health. The dashboard list, detail, sibling rules and overview show
-  "Withdrawal pending since" (or "Withdrawal state unknown" when the field is
-  absent); `prefixdctl mitigations list`/`get` and `status` show the same state,
-  with missing backlog counts reported as unknown and long oldest ages readable.
+- **See pending withdrawals on mitigations.** List and detail include
+  `withdrawal_pending` (absent unread, `null` none, object pending);
+  `actor`/`reason` require Operator. `status=withdrawing` is a union with
+  stored statuses. `/v1/health/detail` reports the POP's pending count and
+  oldest age (`unknown` on a failed read, not degraded). The dashboard, overview,
+  sibling rules and `prefixdctl` show "Withdrawal pending since" or unknown.
 
 ### Changed
 

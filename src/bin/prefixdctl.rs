@@ -494,6 +494,19 @@ fn parse_reason(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+/// Escape control characters for terminal output while keeping normal Unicode.
+fn human_text(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
 // API Response types
 #[derive(Debug, Deserialize, Serialize)]
 struct HealthResponse {
@@ -592,6 +605,9 @@ struct MitigationResponse {
     dst_prefix: Option<String>,
     vector: String,
     action_type: String,
+    /// Stored reason; omitted from JSON to preserve the existing subset.
+    #[serde(default, skip_serializing)]
+    reason: String,
     rate_bps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dscp: Option<u8>,
@@ -661,7 +677,10 @@ impl WithdrawalPending {
             (Some(actor), Some(reason)) => format!(" ({actor}): {reason}"),
             _ => String::new(),
         };
-        format!("withdrawal pending since {}{detail}", self.requested_at)
+        human_text(&format!(
+            "withdrawal pending since {}{detail}",
+            self.requested_at
+        ))
     }
 }
 
@@ -1779,8 +1798,9 @@ async fn cmd_mitigations(
                     }
                     println!(
                         "Customer:       {}",
-                        m.customer_id.as_deref().unwrap_or("N/A")
+                        human_text(m.customer_id.as_deref().unwrap_or("N/A"))
                     );
+                    println!("Reason:         {}", human_text(&m.reason));
                     println!("Created:        {}", m.created_at);
                     println!("Expires:        {}", m.expires_at);
                     match &m.withdrawal_pending {
@@ -1790,8 +1810,8 @@ async fn cmd_mitigations(
                             println!("Withdrawal:     pending since {}", pending.requested_at);
                             match (&pending.actor, &pending.reason) {
                                 (Some(actor), Some(reason)) => {
-                                    println!("Requested by:   {actor}");
-                                    println!("Reason:         {reason}");
+                                    println!("Requested by:   {}", human_text(actor));
+                                    println!("Reason:         {}", human_text(reason));
                                 }
                                 _ => println!("Requested by:   requires operator role"),
                             }
@@ -1872,10 +1892,10 @@ async fn cmd_safelist(
                         let added = &e.added_at[..19];
                         println!(
                             "{:<20}  {:<15}  {:<20}  {}",
-                            e.prefix,
-                            e.added_by,
+                            human_text(&e.prefix),
+                            human_text(&e.added_by),
                             added,
-                            e.reason.as_deref().unwrap_or("")
+                            human_text(e.reason.as_deref().unwrap_or(""))
                         );
                     }
                 }
@@ -1889,13 +1909,13 @@ async fn cmd_safelist(
             });
 
             client.post_empty("/v1/safelist", &body).await?;
-            println!("Added {} to safelist", prefix);
+            println!("Added {} to safelist", human_text(&prefix));
         }
 
         SafelistCommands::Remove { prefix } => {
             let path = format!("/v1/safelist/{}", urlencoding::encode(&prefix));
             client.delete(&path).await?;
-            println!("Removed {} from safelist", prefix);
+            println!("Removed {} from safelist", human_text(&prefix));
         }
     }
 
@@ -2478,6 +2498,17 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_output_escapes_controls_and_keeps_unicode() {
+        let escaped = human_text("café\u{1b}[31m\nnext \"quoted\"");
+        assert!(!escaped.contains('\u{1b}'));
+        assert!(!escaped.contains('\n'));
+        assert!(escaped.contains("café"));
+        assert!(escaped.contains("\\u{1b}[31m"));
+        assert!(escaped.contains("\\nnext"));
+        assert!(escaped.contains("\"quoted\""));
+    }
 
     #[test]
     fn expires_in_parses_units_and_refuses_everything_else() {
@@ -3634,6 +3665,21 @@ mod tests {
         let viewer_json = serde_json::to_value(&viewer).unwrap();
         assert!(viewer_json["withdrawal_pending"].get("actor").is_none());
         assert!(viewer_json["withdrawal_pending"].get("reason").is_none());
+    }
+
+    #[test]
+    fn withdrawal_pending_label_escapes_control_characters() {
+        let pending = WithdrawalPending {
+            requested_at: "2026-01-18T10:31:20Z".into(),
+            operation_id: "op".into(),
+            actor: Some("alice".into()),
+            reason: Some("café\u{1b}[2J\nforged".into()),
+        };
+        let line = pending.line();
+        assert!(!line.contains('\u{1b}'));
+        assert!(!line.contains('\n'));
+        assert!(line.contains("café"));
+        assert!(line.contains("\\u{1b}[2J\\nforged"));
     }
 
     #[test]

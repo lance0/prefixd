@@ -512,11 +512,6 @@ pub trait RepositoryTrait: Send + Sync {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
-    /// Pending withdrawal for one mitigation; a failed read is an error.
-    async fn pending_withdrawal_for_mitigation(
-        &self,
-        mitigation_id: Uuid,
-    ) -> Result<Option<PendingWithdrawal>>;
     /// Pending withdrawal backlog for one POP on PostgreSQL's clock: total
     /// pending, oldest age clamped at zero, and
     /// whether any request time is ahead of the database clock. Fails on any
