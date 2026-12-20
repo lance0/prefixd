@@ -182,7 +182,8 @@ pub trait RepositoryTrait: Send + Sync {
 
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
     /// live victim/source selection, unban replay lookup, pending-withdrawal,
-    /// safelist and FlowSpec quota/rate reads by an absolute deadline. The implementation must bound server work and must not hand
+    /// safelist, global active count and FlowSpec quota/rate reads by an absolute
+    /// deadline. The implementation must bound server work and must not hand
     /// cancelled work, open transactions or changed session settings to later pool
     /// users; it should reuse pooled connections. Other reads and all mutations are outside
     /// this contract; persistence must use the original repository. Unsupported

@@ -645,10 +645,10 @@ INFO flowspec announced nlri_hash=...
 WARN guardrail rejected error="quota exceeded: customer acme has 10 active"
 ```
 
-**BGP issue:**
-```
-ERROR GoBGP announcement failed error="connection refused"
-```
+**GoBGP issue:** `GoBGP AddPath failed: Unknown` identifies the operation
+and gRPC code. Check the GoBGP daemon's log at the same time for the full
+diagnostic. The controller omits remote messages because they can contain
+secrets. Check the speaker's local RIB before retrying a change.
 
 ### Audit Log Queries
 

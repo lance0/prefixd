@@ -64,9 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Health detail stops waiting after five seconds.** A slow database or
-  scrubber no longer hides other observations. GoBGP errors report the
-  operation and status code without exposing the speaker's message.
+- **Health detail returns `503` after five seconds**, including time spent
+  authenticating. After authentication, slow active counts and scrubber
+  reads can return as unknown alongside completed observations. GoBGP RPC
+  errors report the operation and code without the speaker's message.
 
 ## [0.30.0] - 2026-12-20
 

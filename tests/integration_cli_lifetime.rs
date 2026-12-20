@@ -694,7 +694,9 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
 async fn cli_status_survives_an_unreadable_mode() {
     let health = serde_json::json!({
         "status": "degraded", "bgp_sessions": {}, "active_mitigations": null,
-        "database": "error: unavailable", "gobgp": { "status": "connected" }
+        "database": "error: unavailable", "gobgp": { "status": "connected" },
+        "speaker": { "backend": "rustbgpd", "scrubbers_unavailable": true,
+                     "capabilities": { "rule_reader": true, "peer_observer": true } }
     });
     for (health_status, settings_status, expected) in [
         (StatusCode::OK, StatusCode::FORBIDDEN, 0),
@@ -757,6 +759,7 @@ async fn cli_status_survives_an_unreadable_mode() {
             if format == "json" {
                 let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
                 assert_eq!(json["status"], "degraded", "{case}");
+                assert_eq!(json["speaker"]["scrubbers_unavailable"], true);
                 assert_eq!(
                     json.get("active_mitigations"),
                     Some(&serde_json::Value::Null)
@@ -764,6 +767,10 @@ async fn cli_status_survives_an_unreadable_mode() {
                 assert!(json.get("mode").is_none(), "{case}: {stdout}");
             } else {
                 assert!(stdout.contains("Status: degraded"), "{case}: {stdout}");
+                assert!(
+                    stdout.contains("Scrubber readiness: unavailable"),
+                    "{case}: {stdout}"
+                );
                 assert!(
                     stdout.contains("Active Mitigations: unavailable"),
                     "{case}: {stdout}"

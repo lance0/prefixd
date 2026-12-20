@@ -309,7 +309,12 @@ pub async fn health_detail(
     let ((bgp_map, gobgp_health), daemon, count, scrubbers) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
-        tokio::time::timeout_at(deadline, state.repo.count_active_global()),
+        tokio::time::timeout_at(deadline, async {
+            // Bound server work too: dropping the SQLx future alone can
+            // leave the pool's release ping waiting for a blocked COUNT.
+            let repo = state.repo.clone().for_bounded_reads(deadline)?;
+            repo.count_active_global().await
+        }),
         async {
             if state.settings.scrubber.enabled {
                 tokio::time::timeout_at(deadline, state.scrubber.profiles())
@@ -411,4 +416,70 @@ pub async fn health_detail(
         },
         auth_mode: resolve_auth_mode(&state),
     }))
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+#[tokio::test]
+async fn health_count_releases_the_only_connection_while_mitigations_stays_locked() {
+    use crate::db::turn_tests::{postgres, while_waiting};
+    use axum::{body::Body, http::Request};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let (_container, observer) = postgres().await;
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(observer.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let mut settings: crate::config::Settings =
+        crate::config::parse_yaml(include_str!("../../../configs/prefixd.yaml")).unwrap();
+    settings.http.auth.mode = crate::config::AuthMode::None;
+    settings.bgp.mode = crate::config::BgpMode::Mock;
+    settings.bgp.rustbgpd = None;
+    let state = AppState::new(
+        settings,
+        crate::config::Inventory::new(vec![]),
+        crate::config::Playbooks { playbooks: vec![] },
+        Arc::new(crate::db::Repository::new(pool.clone())),
+        Arc::new(crate::bgp::MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let app = crate::api::create_test_router(state);
+    let mut lock = observer.begin().await.unwrap();
+    sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let response = while_waiting(
+        &observer,
+        "SELECT COUNT(*) FROM mitigations%",
+        app.oneshot(
+            Request::get("/v1/health/detail")
+                .body(Body::empty())
+                .unwrap(),
+        ),
+        async {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["status"], "degraded");
+    assert_eq!(
+        health.get("active_mitigations"),
+        Some(&serde_json::Value::Null)
+    );
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        sqlx::query("SELECT 1").execute(&pool),
+    )
+    .await
+    .expect("blocked health count still occupies the pool")
+    .unwrap();
+    lock.rollback().await.unwrap();
 }

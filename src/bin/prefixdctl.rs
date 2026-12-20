@@ -513,6 +513,8 @@ struct HealthResponse {
 struct SpeakerHealth {
     backend: String,
     capabilities: prefixd::bgp::SpeakerCapabilities,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scrubbers_unavailable: bool,
     #[serde(default)]
     daemon: Option<DaemonHealthObservation>,
 }
@@ -1393,6 +1395,9 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             }
             if let Some(speaker) = &health.speaker {
                 println!("Speaker: {}", speaker.backend);
+                if speaker.scrubbers_unavailable {
+                    println!("  Scrubber readiness: unavailable");
+                }
                 match &speaker.daemon {
                     Some(daemon) if daemon.status == "observed" => {
                         println!(
