@@ -11,6 +11,13 @@ Reload now requires all three startup files: `prefixd.yaml`, `inventory.yaml`
 and `playbooks.yaml`. When changing one file, leave the other two in place.
 Only `alerting.yaml` and `correlation.yaml` are optional.
 
+### Destination ports without repeats
+
+New rules, from detectors and operators, hold destination ports in ascending
+order without repeats. Events keep the list as the detector sent it. Existing
+rules keep their original terms even when extended, so the controller can
+withdraw the exact route it announced. No database rewrite is needed.
+
 ### Check webhook port formats
 
 Check `fields.top_dst_ports` and `fields.top_src_ports` against a real ban
