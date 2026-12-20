@@ -654,9 +654,9 @@ controlled deployment.
 
 ## Compose container log limits
 
-`docker-compose.yml` now sets Docker's `json-file` logging driver with
-`max-size: "50m"` and `max-file: "4"` on every service (at most about 200 MB
-per service, or about 1.6 GB across all 8 services in a profile).
+After 0.30.0, `docker-compose.yml` sets Docker's `json-file` logging driver
+with `max-size: "50m"` and `max-file: "4"` on every service (at most about
+200 MB per service, or about 1.6 GB across all 8 services in a profile).
 
 - **Who is affected:** Compose deployments whose Docker daemon uses a logging
   driver other than `json-file` (for example `journald`, `fluentd` or `syslog`).
@@ -666,47 +666,19 @@ per service, or about 1.6 GB across all 8 services in a profile).
   prints `json-file`, no override is needed (and you can retire any custom
   `docker-compose.logging.yml` that only added those limits).
 - **How to keep another host logging driver:** before recreating containers,
-  add a `docker-compose.logging.yml` override file using `logging: !reset null`
-  (requires Docker Compose v2.24.4 or newer) so both `driver: json-file` and
-  its `max-size` / `max-file` options are removed (drivers such as `journald`
-  refuse `max-size` and fail to start containers):
-
-```yaml
-services:
-  nginx:
-    logging: !reset null
-  init:
-    logging: !reset null
-  prefixd-rustbgpd:
-    logging: !reset null
-  prefixd-gobgp:
-    logging: !reset null
-  dashboard:
-    logging: !reset null
-  postgres:
-    logging: !reset null
-  rustbgpd:
-    logging: !reset null
-  gobgp:
-    logging: !reset null
-  prometheus:
-    logging: !reset null
-  grafana:
-    logging: !reset null
-```
-
-Append `:docker-compose.logging.yml` to `COMPOSE_FILE` in `.env` (or set
-`COMPOSE_FILE=docker-compose.yml:docker-compose.logging.yml` if unset), then
-confirm with `docker compose --profile rustbgpd config | grep -n -E 'logging:|max-size|max-file'`
-(or `--profile gobgp`) that no `logging:` block or `max-size` option remains.
-To name a specific driver and options in Compose instead of inheriting the host
-daemon default, use `logging: !override` with your `driver` and `options`. See
-[Log size](deployment.md#log-size).
+  add the `docker-compose.logging.yml` override file in
+  [Log size](deployment.md#log-size) using `logging: !reset null` (requires
+  Docker Compose v2.24.4 or newer) so both `driver: json-file` and its
+  `max-size` / `max-file` options are removed (drivers such as `journald`
+  refuse `max-size` and fail to start containers). Verify with
+  `docker compose --profile rustbgpd config | grep -n -E 'logging:|max-size|max-file'`
+  (or `--profile gobgp`) that no output is printed.
 
 Existing containers receive the new log configuration only when recreated. The
-next `docker compose up -d` recreates every service whose logging configuration
-changed, including PostgreSQL and the speaker (dropping BGP sessions) and
-clearing each recreated container's old logs.
+next plain `docker compose up -d` after updating the checkout recreates every
+service, including PostgreSQL and the speaker, so BGP sessions drop, unleased
+rules leave routers' tables until announced again, and each recreated
+container's old logs are cleared. Plan a maintenance window.
 
 ## Source-bound ingest tokens
 
