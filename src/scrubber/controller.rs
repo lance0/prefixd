@@ -720,8 +720,8 @@ impl ScrubberController {
             ));
         }
         state
-            .precheck_scope(scope.as_ref().map(|scope| &scope.identity))
-            .await?;
+            .announcer
+            .register_scope(scope.as_ref().map(|scope| &scope.identity))?;
         let mut nlri = req.scope.clone();
         nlri.scope = scope.as_ref().map(|scope| scope.identity.clone());
         let prefix: ipnet::IpNet = nlri
@@ -927,9 +927,6 @@ impl ScrubberController {
         Self::ensure_request(state, &mut runtime, &turn)?;
         if !row.dry_run {
             if let Err(error) = self.drive(state, &mut runtime, &turn, &mut row).await {
-                if let Some(scope) = &row.rule.nlri.scope {
-                    state.vpn_probes.invalidate(scope.family);
-                }
                 Self::ensure_epoch(&mut runtime, &turn)?;
                 Self::failed(
                     &mut runtime,

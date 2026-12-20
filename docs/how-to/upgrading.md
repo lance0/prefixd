@@ -1,5 +1,39 @@
 # Upgrade Guide
 
+## After 0.30.0
+
+Keep rustbgpd at 0.88.0 or later throughout the controller's lifetime, including
+on reconnect. Stop prefixd before changing speakers. The controller checks the
+minimum at startup and no longer probes VPN support on each operation.
+
+If you monitor `speaker.vpn_families` or the `blackhole_lease` capability,
+treat them as backend support only. Check `speaker.lease` for the actual
+lease state. With leases configured, startup requires a successful lease
+listing. Update log filters to match `injection lease recovered` and
+`injection lease recovery failed`.
+
+VPN FlowSpec preview can now pass while rustbgpd is unreachable. Previously
+a failed scope probe stopped creation before saving intent. Now an enforced
+request that passes admission can return `202` with a mitigation ID and
+`announcement_outcome: "unconfirmed"`. Reconciliation can announce the rule
+when the speaker returns if the intent is still eligible. Treat `202` as
+accepted. Check the saved mitigation and speaker inventory instead of
+resubmitting. If the response was lost, look up the intent before retrying.
+
+Check enforced blackhole playbooks before upgrading:
+
+- `bgp.rustbgpd.leased_flowspec: true` does not lease blackholes. With
+  `blackhole.leased: false` and empty `blackhole.detector_sources`, saving
+  or reloading a blackhole step now fails even after FlowSpec lease recovery.
+  Enable blackhole leasing or explicitly allow the unleased detector sources.
+- With `blackhole.leased: true` and rustbgpd, a blackhole step can now pass
+  startup validation with an empty source list. Lease recovery must still
+  succeed. An empty list authorizes no detector.
+- With blackholes enabled, leasing off for blackholes and a nonempty source
+  list, startup now warns even if FlowSpec is leased. Expect
+  `speaker.detector_unleased: true` and `prefixd_blackhole_detector_unleased`
+  equal to `1`. These routes can outlive their TTL while prefixd is down.
+
 Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). It requires
 rustbgpd v0.88.0; upgrade the speaker first. Migration 028 is one-way and needs
 every controller on the database stopped, and the controller refuses

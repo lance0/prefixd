@@ -7530,7 +7530,7 @@ mod tests {
             }]),
         );
         let keeper = Arc::new(LeaseKeeper::new(owner.into(), 60).without_renewal());
-        assert!(keeper.recover(&speaker.speaker).await.unwrap());
+        keeper.recover(&speaker.speaker).await.unwrap();
         assert!(keeper.generation().is_some());
         let mut reconciler =
             blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), true)

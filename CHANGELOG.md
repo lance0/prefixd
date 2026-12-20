@@ -7,12 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Check speaker monitoring.** VPN family and lease capabilities now report
+  backend support, not successful RPCs. [Update log filters and health
+  checks](docs/how-to/upgrading.md#after-0300).
+- **Check enforced blackhole playbooks.** With no detector sources, a
+  blackhole step now passes startup validation on rustbgpd with
+  `blackhole.leased: true`, but save and reload refuse it with only FlowSpec
+  leased. With unleased blackholes enabled and detectors listed, startup
+  warns and `prefixd_blackhole_detector_unleased` reports `1` even when
+  FlowSpec is leased.
+- **Do not retry accepted VPN requests.** Preview can pass with the speaker
+  offline. Creation can save intent and return `202` for later reconciliation.
+
 ### Changed
 
 - **Scheduler database waits are bounded per rule.** A slow lookup or write
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See
   [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
+- **rustbgpd replies must confirm the result.** Blackhole adds without an
+  outcome remain unconfirmed. A missing page version or inconsistent row
+  count fails the entire blackhole inventory read.
 
 ## [0.30.0] - 2026-12-20
 
