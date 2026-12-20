@@ -88,6 +88,16 @@ jobs:
       - name: ${{ matrix.suite.step }}
         run: just ${{ matrix.suite.recipe }}
 
+      - name: Install cosign for recorded release checks
+        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      - name: Verify recorded release and reject tampering offline
+        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+        run: cargo test --locked --all-features --bin prefixdctl --test integration_update_verify recorded_ -- --ignored
+
   # One stable check for every suite. Anything but success fails it,
   # except a docs-only change that skipped the suites on purpose.
   test:

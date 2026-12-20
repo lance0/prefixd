@@ -77,7 +77,7 @@ fn rejects_non_increasing_versions_and_missing_signature_or_verifier() {
             .contains("signature")
     );
     assert!(
-        refused(offline(Path::new(RELEASE)).env("PATH", dir.path()), 7)["reason"]
+        refused(offline(Path::new(RELEASE)).env("PATH", dir.path()), 8)["reason"]
             .as_str()
             .unwrap()
             .contains("cosign 3.1.6")
@@ -118,6 +118,17 @@ fn recorded_release_and_tampered_copies() {
     assert!(text.contains("docker pull ghcr.io/lance0/prefixd-dashboard@sha256:a47f1a2d"));
     assert!(text.contains("--check") && text.contains("private final backup"));
     assert_eq!(refused(&mut offline(release), 8)["signature"], "verified");
+    let bad_root = dir.path().join("bad-root.json");
+    fs::write(&bad_root, "{}").unwrap();
+    let bad = refused(
+        verify("0.29.1")
+            .arg("--bundle-dir")
+            .arg(release)
+            .arg("--trusted-root")
+            .arg(&bad_root),
+        8,
+    );
+    assert!(bad["reason"].as_str().unwrap().contains("--trusted-root"));
     let bad_tags = dir.path().join("tags.json");
     fs::write(
         &bad_tags,
@@ -126,7 +137,7 @@ fn recorded_release_and_tampered_copies() {
     .unwrap();
     assert_eq!(
         refused(offline(release).arg("--tags").arg(bad_tags), 7)["tag"],
-        "unconfirmed"
+        "mismatch"
     );
     let unlisted = &mut verify("0.29.0");
     unlisted
@@ -212,6 +223,21 @@ async fn authenticated_health_and_rendered_env_stay_private() {
     }
     server.abort();
 }
+#[test]
+#[ignore = "requires independently installed cosign 3.1.6"]
+fn blocked_sigstore_cache_is_incomplete_not_invalid() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join(".sigstore"), SECRET).unwrap();
+    let report = refused(verify("0.29.1").env("HOME", home.path()), 8);
+    assert_eq!(report["status"], "incomplete verification");
+    assert!(
+        report["reason"]
+            .as_str()
+            .unwrap()
+            .contains("cannot load the Sigstore trusted root")
+    );
+}
+
 #[test]
 #[ignore = "requires network and independently installed cosign 3.1.6"]
 fn published_release() {

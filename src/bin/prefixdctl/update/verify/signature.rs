@@ -1,9 +1,13 @@
 use super::{
-    BUNDLE, Command, Evidence, Failure, MANIFEST, Operational, Path, REPO, Refused, capture, fs,
+    BUNDLE, Command, CommandError, Evidence, Failure, Incomplete, MANIFEST, Operational, Path,
+    REPO, Refused, capture, fs,
 };
 
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
-const REQUIRED: Failure = Refused("install cosign 3.1.6; no other version is accepted");
+const REQUIRED: Failure = Incomplete("install cosign 3.1.6; no other version is accepted");
+const TRUST_UNAVAILABLE: Failure = Incomplete(
+    "cannot load the Sigstore trusted root; retry or verify offline with --trusted-root",
+);
 
 fn cosign() -> Command {
     // Do not inherit alternate Sigstore authorities, flags or API credentials.
@@ -54,10 +58,51 @@ fn snapshot(dir: &Path, name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, 
     Ok(file)
 }
 
-pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Result<(), Failure> {
+fn operational(error: CommandError) -> Failure {
+    match error {
+        CommandError::Unavailable => REQUIRED,
+        CommandError::TimedOut => Operational("cosign timed out"),
+        CommandError::Output => Operational("cosign output unreadable or too large"),
+        CommandError::Crashed | CommandError::Exited(_) => {
+            Operational("cosign terminated unexpectedly")
+        }
+    }
+}
+
+async fn check_version() -> Result<(), Failure> {
     let mut version = cosign();
     version.args(["version", "--json"]);
-    require_version(&capture(version).await.map_err(|_| REQUIRED)?)?;
+    require_version(&capture(version).await.map_err(operational)?)
+}
+
+// Once per online command, before verifying either target or source.
+pub(super) async fn initialize() -> Result<(), Failure> {
+    check_version().await?;
+    let mut cmd = cosign();
+    cmd.arg("initialize");
+    capture(cmd).await.map_err(|_| TRUST_UNAVAILABLE)?;
+    Ok(())
+}
+
+pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Result<(), Failure> {
+    if let Some(root) = &evidence.root {
+        check_version().await?;
+        // Catch a misplaced TUF bootstrap root or malformed file separately.
+        // Only cosign decides whether the trust material verifies the signature.
+        let value = serde_json::from_slice::<serde_json::Value>(root).ok();
+        if !value.is_some_and(|v| {
+            v["mediaType"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("application/vnd.dev.sigstore.trustedroot+json;"))
+                && ["certificateAuthorities", "tlogs", "ctlogs"]
+                    .iter()
+                    .all(|k| v[k].as_array().is_some_and(|a| !a.is_empty()))
+        }) {
+            return Err(Incomplete(
+                "invalid --trusted-root; supply Sigstore trusted_root.json",
+            ));
+        }
+    }
     // Use the same bytes for parsing and verification, even on a mutable mount.
     let dir =
         tempfile::tempdir().map_err(|_| Operational("cannot create verification directory"))?;
@@ -81,18 +126,30 @@ pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Resu
         cmd.arg(&manifest);
         match capture(cmd).await {
             Ok(_) => return Ok(()),
-            Err("command failed") => continue,
-            Err(_) => return Err(Operational("cosign did not complete verification")),
+            Err(CommandError::Exited(1)) => continue,
+            Err(error) => return Err(operational(error)),
         }
     }
     Err(Refused(
-        "signature, trusted root or required Release workflow identity claims invalid",
+        "signature or required Release workflow claims did not verify against the trusted root",
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifier_crashes_and_timeouts_are_not_signature_refusals() {
+        for error in [
+            CommandError::Crashed,
+            CommandError::TimedOut,
+            CommandError::Exited(2),
+            CommandError::Output,
+        ] {
+            assert_eq!(operational(error).outcome().0, 1);
+        }
+    }
 
     #[test]
     fn exact_cosign_version() {
@@ -151,7 +208,7 @@ mod tests {
             "--certificate-github-workflow-repository",
             "--certificate-github-workflow-sha",
         ] {
-            assert_eq!(verify(flag).await, Err("command failed"), "{flag}");
+            assert_eq!(verify(flag).await, Err(CommandError::Exited(1)), "{flag}");
         }
     }
 }

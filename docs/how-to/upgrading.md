@@ -548,9 +548,13 @@ rules could lapse while the controller is down.
 
 ## Verify before upgrading
 
-Before editing `.env`, pulling images or stopping services, run a trusted
-host CLI that includes `update verify` from your Compose checkout. Install
-cosign 3.1.6 separately. For example, to check the first signed release:
+`update verify` first ships in the release after 0.30.0. Use the host
+`prefixdctl` from that release's `prefixd-linux-*.tar.gz` for your
+architecture, checked as described in [Verify a signed release](#verify-a-signed-release).
+Install cosign 3.1.6 separately.
+
+From your Compose checkout, run the check before editing `.env`, pulling
+images or stopping services. For example, to check the first signed release:
 
 ```bash
 prefixdctl --token-file .prefixd/cli.token update verify \

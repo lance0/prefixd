@@ -81,7 +81,14 @@ fn project<'a>(cwd: &'a Path, text: &'a str) -> Result<Project<'a>, &'static str
             .ok_or(LAYOUT)?;
         let raw = value.trim();
         let value = match raw.chars().next() {
-            Some(q @ ('\'' | '"')) => raw[1..].strip_suffix(q).ok_or(LAYOUT)?,
+            Some(q @ ('\'' | '"')) => {
+                let (value, rest) = raw[1..].split_once(q).ok_or(LAYOUT)?;
+                let rest = rest.trim_start();
+                if !rest.is_empty() && !rest.starts_with('#') {
+                    return Err(LAYOUT);
+                }
+                value
+            }
             _ => raw.split_once(" #").map_or(raw, |(v, _)| v.trim_end()),
         };
         let slot = match key.trim() {
@@ -351,6 +358,15 @@ mod tests {
     fn ambiguous_profiles_and_override_files_are_not_deployment_evidence() {
         let cwd = Path::new("prefixd");
         for text in [
+            "COMPOSE_PROFILES='rustbgpd' # selected speaker",
+            "COMPOSE_PROFILES=\"rustbgpd\"#comment",
+            "COMPOSE_PROFILES='rustbgpd'",
+        ] {
+            assert_eq!(project(cwd, text).unwrap().profile, "rustbgpd");
+        }
+        for text in [
+            "COMPOSE_PROFILES='rustbgpd' extra # not a comment",
+            "COMPOSE_PROFILES=\"gobgp\"suffix",
             "COMPOSE_PROFILES=both",
             "COMPOSE_PROFILES=gobgp\nCOMPOSE_PROFILES=rustbgpd",
             "COMPOSE_PROFILES=gobgp\nCOMPOSE_FILE=other.yml",

@@ -275,10 +275,16 @@ The report separates `signature`, `tag`, `hop`, `schema`, `speaker`, `platform`
 and `host`. Use `-f json` for one object with those fields, `status`, `reason`
 and a `plan` array. No commands in the plan run. The verifier never pulls or
 replaces images, changes `.env`, starts containers or connects to PostgreSQL.
+Online verification needs direct HTTPS access to GitHub and Sigstore, and
+to GHCR for signed source images. Proxy variables such as `HTTPS_PROXY` are
+ignored. Use offline verification on a proxy-only host. Apart from private
+temporary files, online verification writes only cosign's TUF cache under
+`~/.sigstore` when it runs `cosign initialize`.
 
 - The usual API credential goes only to the configured controller's
-  `/v1/health/detail` request, without redirects. An unavailable API leaves
-  controller and speaker observations unknown. The signed schema numbers
+  `/v1/health/detail` request, without redirects. A 401 or 403 reports
+  `health detail refused credentials`. An unavailable API leaves controller
+  and speaker observations unknown. The signed schema numbers
   describe the path; the API does not report the live schema.
 - Host checks use the local default Docker context and Compose v2. Run from
   the project root with one `COMPOSE_PROFILES=rustbgpd` or `COMPOSE_PROFILES=gobgp`
@@ -287,9 +293,11 @@ replaces images, changes `.env`, starts containers or connects to PostgreSQL.
   Unset shell overrides for images, Compose project, files, profile, Docker
   host/context and database password. A different layout needs manual review.
 - For signed sources the verifier checks the running controller and dashboard
-  image IDs against the platform config digests reached through the signed
-  **source** indexes. It reads public image metadata from GHCR. A missing
-  observation is not a match. Releases through 0.29.1 have no signed manifest;
+  image IDs against the signed **source** index digest, the selected platform
+  manifest digest or that manifest's config digest. Docker image stores differ
+  in which ID they expose. The verifier checks both digest links using
+  public metadata from GHCR. A missing observation is not a match.
+  Releases through 0.29.1 have no signed manifest;
   `unverified source` alone does not mean the host has drifted.
 
 #### Offline verification
@@ -297,7 +305,9 @@ replaces images, changes `.env`, starts containers or connects to PostgreSQL.
 On a trusted connected machine, obtain the two release files and separately
 provision the trust material. Use the Sigstore public-good `trusted_root.json`
 from a successful `cosign initialize` using the default authenticated TUF
-repository. Resolve each tag independently, for example:
+repository. With cosign 3.1.6 the file is
+`~/.sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json`.
+Resolve each tag independently, for example:
 
 ```bash
 gh api repos/lance0/prefixd/commits/refs/tags/v0.30.0 --jq '{"v0.30.0": .sha}' > tags.json
@@ -1000,9 +1010,13 @@ release" from "could not check". It does not use codes 3 through 6. See
 for operational errors, 2 for usage and 3 for a release download transport
 failure. Read the report on stdout: 7 with `refused` means stop; 7 with
 `manual only` includes the guide and digest pins, not replacement commands.
-8 means incomplete verification, for example an unconfirmed tag. Neither a
-refusal nor incomplete verification produces a plan. Controller observation
-errors appear in the report rather than using codes 4 through 6.
+A definite tag mismatch or a signature that fails against the supplied
+trust material is a refusal (7). An unconfirmed tag, missing or wrong cosign
+version, unavailable TUF cache or malformed offline root means incomplete
+verification (8). A verifier crash or verification timeout is an operational
+error (1). Neither a refusal nor incomplete verification produces a plan.
+Controller observation errors appear in the report rather than using codes 4
+through 6.
 
 Stderr still carries the HTTP status for API errors and the controller's error
 message. When a 403 response carries no message, stderr names it as a permission

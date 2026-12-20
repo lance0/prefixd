@@ -1,5 +1,5 @@
-//! A Docker container's Image field is the config digest, two levels below
-//! the signed multi-platform index. Never resolve a mutable version tag here.
+//! Depending on Docker's image store, Image can name the signed index, the
+//! platform manifest or its config. Never resolve a mutable version tag here.
 use super::{
     Args, Report, authenticate,
     compose::Deployment,
@@ -99,7 +99,12 @@ async fn blob(dir: Option<&Path>, registry: Option<&Registry>, digest: &str) -> 
     download(request).await.ok()
 }
 
-async fn config_id(image: &Image, platform: &str, dir: Option<&Path>) -> Option<String> {
+async fn matches_image(
+    image: &Image,
+    platform: &str,
+    dir: Option<&Path>,
+    running: &str,
+) -> Option<bool> {
     let registry = if dir.is_some() {
         None
     } else {
@@ -109,7 +114,9 @@ async fn config_id(image: &Image, platform: &str, dir: Option<&Path>) -> Option<
     let digest = select(&index, &image.index_digest, platform)?;
     let child = blob(dir, registry.as_ref(), &digest).await?;
     let manifest: Manifest = verified(&child, &digest)?;
-    valid_digest(&manifest.config.digest).then_some(manifest.config.digest)
+    valid_digest(&manifest.config.digest).then_some(
+        running == image.index_digest || running == digest || running == manifest.config.digest,
+    )
 }
 
 pub(super) async fn source(args: &Args, deployment: &Deployment) -> &'static str {
@@ -129,29 +136,25 @@ pub(super) async fn source(args: &Args, deployment: &Deployment) -> &'static str
         return "unknown: cannot verify signed source release";
     };
     let (controller, dashboard) = tokio::join!(
-        config_id(
+        matches_image(
             &source.images.controller,
             &deployment.platform,
-            dir.as_deref()
+            dir.as_deref(),
+            &deployment.controller
         ),
-        config_id(
+        matches_image(
             &source.images.dashboard,
             &deployment.platform,
-            dir.as_deref()
+            dir.as_deref(),
+            &deployment.dashboard
         )
     );
-    if controller
-        .as_ref()
-        .is_some_and(|id| id != &deployment.controller)
-        || dashboard
-            .as_ref()
-            .is_some_and(|id| id != &deployment.dashboard)
-    {
-        "drift: running image ID differs from signed source platform config"
-    } else if controller.is_none() || dashboard.is_none() {
-        "unknown: source index or platform manifest unavailable or invalid"
-    } else {
-        "both running image IDs match signed source platform configs"
+    match (controller, dashboard) {
+        (Some(false), _) | (_, Some(false)) => {
+            "drift: running image ID differs from signed source image"
+        }
+        (Some(true), Some(true)) => "both running image IDs match signed source images",
+        _ => "unknown: source index or platform manifest unavailable or invalid",
     }
 }
 
@@ -181,17 +184,31 @@ mod tests {
             index_digest: index.clone(),
         };
         let root = Some(dir.path());
-        assert_eq!(config_id(&image, "linux/arm64", root).await, Some(config));
-        assert_eq!(config_id(&image, "linux/amd64", root).await, None);
+        for id in [&index, &child, &config] {
+            assert_eq!(
+                matches_image(&image, "linux/arm64", root, id).await,
+                Some(true)
+            );
+        }
+        let unrelated = format!("sha256:{}", "2".repeat(64));
+        assert_eq!(
+            matches_image(&image, "linux/arm64", root, &unrelated).await,
+            Some(false)
+        );
+        assert_eq!(
+            matches_image(&image, "linux/amd64", root, &index).await,
+            None
+        );
         let duplicate = put(json!({"manifests":[entry,entry]}));
         assert_eq!(
-            config_id(
+            matches_image(
                 &Image {
                     index_digest: duplicate,
                     repository: image.repository.clone()
                 },
                 "linux/arm64",
-                root
+                root,
+                &config
             )
             .await,
             None
@@ -201,7 +218,10 @@ mod tests {
             let mut data = std::fs::read(&path).unwrap();
             data.push(b' ');
             std::fs::write(&path, &data).unwrap();
-            assert_eq!(config_id(&image, "linux/arm64", root).await, None);
+            assert_eq!(
+                matches_image(&image, "linux/arm64", root, &image.index_digest).await,
+                None
+            );
             data.pop();
             std::fs::write(path, data).unwrap();
         }

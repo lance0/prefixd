@@ -29,27 +29,30 @@ struct Daemon {
     ready: Option<bool>,
 }
 
-async fn detail(client: &Client, offline: bool) -> Option<Detail> {
-    let url = reqwest::Url::parse(&client.base_url).ok()?;
+async fn detail(client: &Client, offline: bool) -> Result<Detail, &'static str> {
+    const UNKNOWN: &str = "health detail unavailable";
+    let url = reqwest::Url::parse(&client.base_url).map_err(|_| UNKNOWN)?;
     if offline && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
-        return None;
+        return Err(UNKNOWN);
     }
     let request = client
         .request(reqwest::Method::GET, "/v1/health/detail")
         .timeout(Duration::from_secs(5));
-    let response = request.send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
+    let mut response = request.send().await.map_err(|_| UNKNOWN)?;
+    if matches!(response.status().as_u16(), 401 | 403) {
+        return Err("health detail refused credentials");
     }
-    let mut response = response;
+    if !response.status().is_success() {
+        return Err(UNKNOWN);
+    }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
+    while let Some(chunk) = response.chunk().await.map_err(|_| UNKNOWN)? {
         if chunk.len() > super::LIMIT - body.len() {
-            return None;
+            return Err(UNKNOWN);
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).ok()
+    serde_json::from_slice(&body).map_err(|_| UNKNOWN)
 }
 
 fn speaker(detail: &Detail, profile: Option<&str>, minimum: &str) -> String {
@@ -107,7 +110,7 @@ pub(super) async fn observe(
     let minimum = &manifest.speaker.rustbgpd.minimum_version;
     let profile = deployment.as_ref().ok().map(|d| d.profile.as_str());
     let (running, observation) = match health {
-        Some(detail) => {
+        Ok(detail) => {
             let state = if detail.version == args.from_version {
                 "controller version matches"
             } else {
@@ -115,10 +118,7 @@ pub(super) async fn observe(
             };
             (state, speaker(&detail, profile, minimum))
         }
-        None => (
-            "controller version unknown",
-            "health detail unavailable".into(),
-        ),
+        Err(reason) => ("controller version unknown", reason.into()),
     };
     report.speaker = format!("rustbgpd minimum {minimum}; {observation}");
     let layout = match &deployment {
@@ -171,6 +171,30 @@ pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn refused_health_credentials_are_not_an_unavailable_controller() {
+        use axum::{Router, http::StatusCode, routing::get};
+        for (status, expected) in [
+            (
+                StatusCode::UNAUTHORIZED,
+                "health detail refused credentials",
+            ),
+            (StatusCode::FORBIDDEN, "health detail refused credentials"),
+            (StatusCode::SERVICE_UNAVAILABLE, "health detail unavailable"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new().route(
+                "/v1/health/detail",
+                get(move || async move { (status, "private response") }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = Client::new(url, None).unwrap();
+            assert_eq!(detail(&client, true).await.err(), Some(expected));
+            server.abort();
+        }
+    }
+
     #[test]
     fn version_checks_require_matching_backend_observation_and_readiness() {
         let mut detail = Detail {

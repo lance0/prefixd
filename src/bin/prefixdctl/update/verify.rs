@@ -116,14 +116,23 @@ impl Failure {
 }
 
 // Never relay child output or stderr: even a diagnostic can include credentials.
-async fn capture(mut cmd: Command) -> Result<Vec<u8>, &'static str> {
+#[derive(Debug, PartialEq, Eq)]
+enum CommandError {
+    Unavailable,
+    Output,
+    TimedOut,
+    Exited(i32),
+    Crashed,
+}
+
+async fn capture(mut cmd: Command) -> Result<Vec<u8>, CommandError> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| "command unavailable")?;
+        .map_err(|_| CommandError::Unavailable)?;
     let mut pipe = child
         .stdout
         .take()
@@ -133,17 +142,18 @@ async fn capture(mut cmd: Command) -> Result<Vec<u8>, &'static str> {
         let mut bytes = Vec::new();
         pipe.read_to_end(&mut bytes)
             .await
-            .map_err(|_| "command output unavailable")?;
+            .map_err(|_| CommandError::Output)?;
         if bytes.len() > LIMIT {
-            return Err("command output too large");
+            return Err(CommandError::Output);
         }
-        if !child.wait().await.is_ok_and(|status| status.success()) {
-            return Err("command failed");
+        match child.wait().await.ok().and_then(|status| status.code()) {
+            Some(0) => Ok(bytes),
+            Some(code) => Err(CommandError::Exited(code)),
+            None => Err(CommandError::Crashed),
         }
-        Ok(bytes)
     })
     .await
-    .map_err(|_| "command timed out")?
+    .map_err(|_| CommandError::TimedOut)?
 }
 
 fn local(path: &Path) -> Option<Vec<u8>> {
@@ -250,12 +260,14 @@ impl Evidence {
     }
 }
 
-fn binding(commit: Option<&str>, signed: &str) -> Result<(), Failure> {
+fn binding(commit: Option<&str>, signed: &str, offline: bool) -> Result<(), Failure> {
     let Some(commit) = commit.filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
     else {
-        return Err(Incomplete(
-            "cannot confirm tag-to-commit mapping; offline supply independent --tags",
-        ));
+        return Err(Incomplete(if offline {
+            "cannot confirm tag-to-commit mapping; supply independent --tags"
+        } else {
+            "cannot confirm tag-to-commit mapping with GitHub; retry the lookup"
+        }));
     };
     if commit != signed {
         return Err(Refused("tag resolves to a different commit"));
@@ -273,9 +285,17 @@ async fn authenticate(
     let manifest = policy::parse(&evidence.manifest, tag).map_err(Refused)?;
     signature::verify(&evidence, tag, &manifest.release.commit).await?;
     report.signature = "verified";
-    report.tag = "unconfirmed";
-    binding(evidence.commit.as_deref(), &manifest.release.commit)?;
-    report.tag = "verified";
+    let result = binding(
+        evidence.commit.as_deref(),
+        &manifest.release.commit,
+        args.bundle_dir.is_some(),
+    );
+    report.tag = match result {
+        Ok(()) => "verified",
+        Err(Refused(_)) => "mismatch",
+        Err(_) => "unconfirmed",
+    };
+    result?;
     Ok(manifest)
 }
 
@@ -302,6 +322,9 @@ async fn check(
     controller: &crate::Client,
 ) -> Result<(), Failure> {
     versions(args)?;
+    if args.bundle_dir.is_none() {
+        signature::initialize().await?;
+    }
     let manifest = authenticate(args, &args.to, report).await?;
     report.hop = "unlisted";
     let upgrade = hop(&manifest, &args.from_version)?;
@@ -330,4 +353,15 @@ pub(crate) async fn run(args: Args, format: OutputFormat, controller: &crate::Cl
     report.reason = reason;
     report.print(format);
     ExitCode::from(code)
+}
+
+#[test]
+fn unconfirmed_tag_names_only_the_available_recovery_path() {
+    for offline in [true, false] {
+        let Err(Incomplete(reason)) = binding(None, "", offline) else {
+            panic!("unknown tag should be incomplete")
+        };
+        assert_eq!(reason.contains("--tags"), offline);
+        assert_eq!(reason.contains("GitHub"), !offline);
+    }
 }
