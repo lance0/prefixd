@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
+  Startup now refuses a dangling link instead of using inline settings.
 - **Allow an unknown active count.** Update `prefixdctl` and
   [health checks](docs/how-to/upgrading.md#after-0300) to accept
   `active_mitigations: null` when PostgreSQL cannot answer.
@@ -87,9 +89,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Reload refuses unreadable files** instead of silently skipping them.
-  The running configuration stays unchanged. When `alerting.yaml` replaces
-  inline alerting, startup, reload and `prefixd --check` no longer require
-  the unused inline destinations' environment variables.
+  The running configuration stays unchanged. When `alerting.yaml` or
+  `correlation.yaml` replaces inline settings, startup, reload and
+  `prefixd --check` no longer require environment variables for the
+  unused inline destinations or adapters.
 - **Health detail returns `503` after five seconds**, including time spent
   authenticating. After authentication, slow active counts and scrubber
   reads can return as unknown alongside completed observations. GoBGP RPC

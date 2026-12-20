@@ -17811,8 +17811,73 @@ mod manual_destination_cidr {
             assert!(!state.inventory.read().await.customers.is_empty());
         }
         fs::remove_file(link).unwrap();
+        fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&state.settings).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("playbooks.yaml"),
+            include_str!("../configs/playbooks.yaml"),
+        )
+        .unwrap();
+        prefixd::config::AppConfig::load(dir.path()).unwrap();
+        let link = dir.path().join("correlation.yaml");
+        symlink(&target, &link).unwrap();
+        for blocked in [Some(&private), None] {
+            if let Some(path) = blocked {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+                assert_eq!(
+                    fs::read(&link).unwrap_err().kind(),
+                    ErrorKind::PermissionDenied
+                );
+            } else {
+                fs::remove_file(&target).unwrap();
+            }
+            let startup = prefixd::config::AppConfig::load(dir.path());
+            let result = state.reload_config().await;
+            fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+            let error = result.unwrap_err();
+            assert!(
+                error.public_message().contains("correlation.yaml"),
+                "{error}"
+            );
+            assert!(!state.inventory.read().await.customers.is_empty());
+            let error = startup.unwrap_err().to_string();
+            assert!(error.contains("correlation.yaml"), "{error}");
+        }
+        fs::remove_file(link).unwrap();
         state.reload_config().await.unwrap();
         assert!(state.inventory.read().await.customers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_checks_only_the_effective_correlation_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
+        Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        let mut document = serde_json::to_value(&state.settings).unwrap();
+        document["correlation"] = json!({"webhook_adapters": [{
+            "name":"unused", "enabled":true,
+            "auth":{"type":"hmac","secret_env":"PREFIXD_WEBHOOK_TEST_REMOVED","header":"X-Signature"},
+            "fields":{"victim_ip":"$.ip"}
+        }]});
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&document).unwrap(),
+        )
+        .unwrap();
+        let path = dir.path().join("correlation.yaml");
+        std::fs::write(&path, "window_seconds: 123\n").unwrap();
+        state.reload_config().await.unwrap();
+        assert_eq!(state.correlation_config.read().await.window_seconds, 123);
+        std::fs::remove_file(path).unwrap();
+        let error = state.reload_config().await.unwrap_err().to_string();
+        assert!(
+            error.contains("PREFIXD_WEBHOOK_TEST_REMOVED is not set"),
+            "{error}"
+        );
+        assert_eq!(state.correlation_config.read().await.window_seconds, 123);
     }
 
     #[tokio::test]

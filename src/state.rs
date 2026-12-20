@@ -287,11 +287,13 @@ impl AppState {
             }
         };
         let alerting_file = read("alerting.yaml")?;
+        let correlation_file = read("correlation.yaml")?;
         let settings = read("prefixd.yaml")?
             .map(|content| {
                 let (settings, keys) =
                     Settings::from_yaml(&content).map_err(|e| invalid("prefixd.yaml", e))?;
-                let errors = settings.validate_for_load(alerting_file.is_none());
+                let errors =
+                    settings.validate_for_load(alerting_file.is_none(), correlation_file.is_none());
                 if !errors.is_empty() {
                     return Err(invalid("prefixd.yaml", errors.join("; ")));
                 }
@@ -299,7 +301,7 @@ impl AppState {
                 Ok::<_, ReloadError>(settings)
             })
             .transpose()?;
-        let correlation_file = read("correlation.yaml")?
+        let correlation_file = correlation_file
             .map(|content| {
                 let (correlation, keys) = CorrelationConfig::from_yaml(&content)
                     .map_err(|e| invalid("correlation.yaml", e))?;

@@ -345,8 +345,16 @@ impl CorrelationConfig {
     /// Startup, reload and `PUT /v1/config/correlation` all run it, so none of
     /// them can introduce a refused shape. Returns the errors; empty is valid.
     pub fn validate(&self, ingest: &IngestAuthorization<'_>) -> Vec<String> {
+        self.validate_for_load(ingest, true)
+    }
+
+    pub(crate) fn validate_for_load(
+        &self,
+        ingest: &IngestAuthorization<'_>,
+        check_secrets: bool,
+    ) -> Vec<String> {
         let mut errors = self.validate_fields();
-        errors.extend(self.ingest_errors(ingest));
+        errors.extend(self.adapter_errors(ingest, check_secrets));
         errors
     }
 
@@ -354,6 +362,10 @@ impl CorrelationConfig {
     /// the auth mode and both allowlists, which live in `prefixd.yaml`, and the
     /// adapter secrets in the environment.
     pub fn ingest_errors(&self, ingest: &IngestAuthorization<'_>) -> Vec<String> {
+        self.adapter_errors(ingest, true)
+    }
+
+    fn adapter_errors(&self, ingest: &IngestAuthorization<'_>, check_secrets: bool) -> Vec<String> {
         let mut errors = Vec::new();
         // A disabled adapter serves no requests, so it is no credential; reload
         // and the editor check it again when it is enabled.
@@ -388,7 +400,7 @@ impl CorrelationConfig {
                         errors.push(format!(
                             "webhook_adapter '{name}': auth.secret_env must name a variable starting with {WEBHOOK_SECRET_ENV_PREFIX}"
                         ));
-                    } else {
+                    } else if check_secrets {
                         // The value is the credential: never echo it.
                         match std::env::var_os(secret_env) {
                             None => errors.push(format!(

@@ -818,10 +818,11 @@ victims are matched as IPv4 and it would never protect the host.
 
 ### Correlation
 
-At startup and reload, a present `correlation.yaml` takes precedence over the
-inline `correlation` section in `prefixd.yaml`. Startup still validates the main
-settings file first. Only a missing standalone file falls back to the inline
-section; malformed, invalid or unreadable standalone configuration fails loading.
+Startup, reload and `prefixd --check` use `correlation.yaml` when present.
+They still check the fields of inline `correlation` in `prefixd.yaml`, but
+only the active adapters need their secrets in the environment. Only an
+absent `correlation.yaml` selects inline settings. A dangling symlink,
+unreadable file or invalid configuration stops loading.
 The authenticated correlation editor saves to this standalone file, so saved
 changes also survive a daemon restart.
 
@@ -1997,9 +1998,10 @@ and must not contain removed keys or events.
   section of `prefixd.yaml`
 - alerting, from `alerting.yaml` only
 
-Only a file not found is skipped. If a file or directory cannot be read,
-including through a symlink, reload names the file and leaves every running
-section unchanged. Every other
+Reload skips absent files. A dangling symlink or unreadable file or directory
+stops reload. The error names the file and every running section stays
+unchanged. When `correlation.yaml` replaces inline correlation, reload checks
+inline fields but does not look up unused adapter secrets. Every other
 `prefixd.yaml` key, including `alerting` when there is no `alerting.yaml`, is
 read only at startup; the response's `restart_required` lists the ones that
 differ from the running settings. Reload still refuses inline `alerting` that

@@ -2,6 +2,12 @@
 
 ## After 0.30.0
 
+### Check configuration symlinks
+
+Startup, reload and `prefixd --check` now refuse dangling configuration
+symlinks. Mount the target volume or repair the link before restarting.
+Remove an optional link only if you intend to use the inline settings.
+
 ### Remove escalation filters
 
 For upgrades past 0.30.0, check the inline `alerting` section of `prefixd.yaml`

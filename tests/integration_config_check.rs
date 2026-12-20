@@ -322,6 +322,70 @@ fn check_reports_every_error_one_per_line() {
 }
 
 #[test]
+fn startup_and_check_use_only_the_effective_correlation_environment() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let document = format!(
+        "{SHIPPED}
+correlation:
+  webhook_adapters:
+    - name: unused
+      enabled: true
+      auth:
+        type: hmac
+        secret_env: PREFIXD_WEBHOOK_TEST_REMOVED
+        header: X-Signature
+      fields:
+        victim_ip: $.ip
+"
+    );
+    write_directory(dir, &document);
+    let output = check(dir);
+    assert!(output.status.success(), "{:?}", stderr_lines(&output));
+    let loaded = prefixd::config::AppConfig::load(dir).unwrap();
+    assert!(loaded.settings.correlation.webhook_adapters.is_empty());
+    std::fs::remove_file(dir.join("correlation.yaml")).unwrap();
+    let error = prefixd::config::AppConfig::load(dir)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("PREFIXD_WEBHOOK_TEST_REMOVED is not set"),
+        "{error}"
+    );
+    let output = check(dir);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_lines(&output)
+            .join("\n")
+            .contains("PREFIXD_WEBHOOK_TEST_REMOVED is not set")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_and_check_refuse_dangling_correlation() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    write_directory(dir, SHIPPED);
+    let path = dir.join("correlation.yaml");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(dir.join("unmounted"), &path).unwrap();
+    let error = prefixd::config::AppConfig::load(dir)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("correlation.yaml"), "{error}");
+    let output = check(dir);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_lines(&output)
+            .join("\n")
+            .contains("correlation.yaml")
+    );
+    std::fs::remove_file(path).unwrap();
+    assert!(check(dir).status.success());
+}
+
+#[test]
 fn startup_and_check_use_only_the_effective_alerting_environment() {
     let directory = tempfile::tempdir().unwrap();
     let dir = directory.path();
