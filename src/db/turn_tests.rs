@@ -5,7 +5,7 @@ use crate::bgp::GuardedRule;
 use crate::config::{BlackholeConfig, OperationMode, QuotasConfig};
 use crate::domain::{
     ActionParams, ActionType, AttackEvent, AttackVector, FlowSpecNlri, MatchCriteria, Mitigation,
-    MitigationIntent, SpeakerTarget, VerifiedSpeakerBinding,
+    MitigationIntent, SpeakerTarget, VerifiedSpeakerBinding, WithdrawalRequest,
 };
 use crate::error::{PrefixdError, Result};
 use crate::fence::{ControllerFence, HeldEpoch};
@@ -451,27 +451,27 @@ async fn no_wait_before_commit_outlives_its_limit() {
         .unwrap();
     let starved = Repository::new(single.clone());
     let occupied = single.acquire().await.unwrap();
-    let request = crate::domain::request_withdrawal(
-        &repo,
+    let mut request = WithdrawalRequest::new(
         &prepared.stored,
         false,
         "operator",
         "alice",
         "investigated".into(),
         false,
-        Some(&binding),
     )
-    .await
     .unwrap();
+    request.target_id = Some(binding.target_id());
     for (write, message) in [
         ("extend mitigation", "mitigation extension timed out"),
         ("save diversion", "scrubber save timed out"),
+        ("begin withdrawal", "withdrawal request timed out"),
         ("finish withdrawal", "withdrawal completion timed out"),
     ] {
         // Only timers are left to wait for, so the paused clock runs to the first.
         tokio::time::pause();
         let started = tokio::time::Instant::now();
         let outcome = match write {
+            "begin withdrawal" => starved.begin_withdrawal(&request, None).await.map(|_| ()),
             "finish withdrawal" => starved.finish_withdrawal(&request, None).await.map(|_| ()),
             _ => prepared.write(&starved, write, None).await,
         };
@@ -484,6 +484,10 @@ async fn no_wait_before_commit_outlives_its_limit() {
     }
     drop(occupied);
     assert_eq!(stored(&pool).await, before);
+    let pending = async || repo.pending_withdrawals(Some(POP)).await.unwrap();
+    assert!(pending().await.is_empty());
+    // The rule is still active, so the next attempt records the withdrawal.
+    let request = repo.begin_withdrawal(&request, None).await.unwrap();
 
     let mut barrier = pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
@@ -516,7 +520,7 @@ async fn no_wait_before_commit_outlives_its_limit() {
         .expect("the server ends its wait too");
     barrier.rollback().await.unwrap();
     assert_eq!(stored(&pool).await, before);
-    let pending = repo.pending_withdrawals(Some(POP)).await.unwrap();
+    let pending = pending().await;
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].operation_id, request.operation_id);
 }

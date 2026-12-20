@@ -1343,14 +1343,23 @@ impl RepositoryTrait for Repository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest> {
-        let mut tx = self.write_transaction(5000, 5000).await?;
-        // Operator and scheduler withdrawals obey the same lock protocol as
-        // detector unbans and extensions, including when COMMIT outlives a caller.
-        sqlx::query("SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
+        // Bound preparation, but never cancel an in-flight COMMIT. Until then a
+        // dropped transaction records no withdrawal and the rule stays active.
+        let (tx, stored) = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut tx = self.write_transaction(5000, 5000).await?;
+            // Operator and scheduler withdrawals obey the same lock protocol as
+            // detector unbans and extensions, including when COMMIT outlives a caller.
+            sqlx::query(
+                "SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+            )
             .bind(request.mitigation_id)
             .execute(&mut *tx)
             .await?;
-        let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
+            let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
+            Ok::<_, PrefixdError>((tx, stored))
+        })
+        .await
+        .map_err(|_| PrefixdError::Internal("withdrawal request timed out".into()))??;
         Self::commit_held(tx, fence).await?;
         Ok(stored)
     }
@@ -1388,53 +1397,53 @@ impl RepositoryTrait for Repository {
         // Bound preparation, but never cancel an in-flight COMMIT. Until then a
         // dropped transaction keeps the request pending.
         let prepared = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut transaction = self.write_transaction(5000, 5000).await?;
-        let pending = sqlx::query_as::<_, WithdrawalRequest>(
-            "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND mitigation_id = $2 AND completed_at IS NULL AND pop = $3 AND target_id IS NOT DISTINCT FROM $4 FOR UPDATE",
-        )
-        .bind(request.operation_id)
-        .bind(request.mitigation_id)
-        .bind(&request.pop)
-        .bind(request.target_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let Some(pending) = pending else {
-            return Ok(None);
-        };
-        let now = Utc::now();
-        let row = sqlx::query_as::<_, MitigationRow>(
-            r#"UPDATE mitigations SET status = $3, withdrawn_at = $4, updated_at = $4,
-                reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END
-               WHERE mitigation_id = $1 AND updated_at = $2 AND pop = $6
-                 AND status IN ('active', 'escalated') RETURNING *"#,
-        )
-        .bind(pending.mitigation_id)
-        .bind(pending.mitigation_updated_at)
-        .bind(&pending.terminal_status)
-        .bind(now)
-        .bind(&pending.reason)
-        .bind(&pending.pop)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let Some(row) = row else { return Ok(None) };
-        let mitigation = Mitigation::from_row(row)?;
-        sqlx::query("UPDATE withdrawal_requests SET completed_at = $2 WHERE operation_id = $1")
-            .bind(pending.operation_id)
+            let mut transaction = self.write_transaction(5000, 5000).await?;
+            let pending = sqlx::query_as::<_, WithdrawalRequest>(
+                "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND mitigation_id = $2 AND completed_at IS NULL AND pop = $3 AND target_id IS NOT DISTINCT FROM $4 FOR UPDATE",
+            )
+            .bind(request.operation_id)
+            .bind(request.mitigation_id)
+            .bind(&request.pop)
+            .bind(request.target_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            let Some(pending) = pending else {
+                return Ok(None);
+            };
+            let now = Utc::now();
+            let row = sqlx::query_as::<_, MitigationRow>(
+                r#"UPDATE mitigations SET status = $3, withdrawn_at = $4, updated_at = $4,
+                    reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END
+                   WHERE mitigation_id = $1 AND updated_at = $2 AND pop = $6
+                     AND status IN ('active', 'escalated') RETURNING *"#,
+            )
+            .bind(pending.mitigation_id)
+            .bind(pending.mitigation_updated_at)
+            .bind(&pending.terminal_status)
             .bind(now)
-            .execute(&mut *transaction)
+            .bind(&pending.reason)
+            .bind(&pending.pop)
+            .fetch_optional(&mut *transaction)
             .await?;
-        let entry = pending.audit_entry(&mitigation);
-        sqlx::query("INSERT INTO audit_log (audit_id, timestamp, actor_type, actor_id, action, target_type, target_id, details_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-            .bind(entry.audit_id)
-            .bind(entry.timestamp)
-            .bind(&pending.actor_type)
-            .bind(&entry.actor_id)
-            .bind(&entry.action)
-            .bind(&entry.target_type)
-            .bind(&entry.target_id)
-            .bind(serde_json::to_string(&entry.details)?)
-            .execute(&mut *transaction)
-            .await?;
+            let Some(row) = row else { return Ok(None) };
+            let mitigation = Mitigation::from_row(row)?;
+            sqlx::query("UPDATE withdrawal_requests SET completed_at = $2 WHERE operation_id = $1")
+                .bind(pending.operation_id)
+                .bind(now)
+                .execute(&mut *transaction)
+                .await?;
+            let entry = pending.audit_entry(&mitigation);
+            sqlx::query("INSERT INTO audit_log (audit_id, timestamp, actor_type, actor_id, action, target_type, target_id, details_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+                .bind(entry.audit_id)
+                .bind(entry.timestamp)
+                .bind(&pending.actor_type)
+                .bind(&entry.actor_id)
+                .bind(&entry.action)
+                .bind(&entry.target_type)
+                .bind(&entry.target_id)
+                .bind(serde_json::to_string(&entry.details)?)
+                .execute(&mut *transaction)
+                .await?;
             Ok::<_, PrefixdError>(Some((transaction, mitigation)))
         })
         .await
