@@ -134,6 +134,56 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(strip).not.toHaveTextContent(/installed|speaker version|speaker uptime/i)
   })
 
+  it("shows router session counts, disabled peers, and latch states", async () => {
+    const snapshot = health("connected", { edge1: "established", edge2: "idle", disabled: "idle" })
+    snapshot.speaker = { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } }
+    snapshot.status = "degraded"
+    snapshot.reasons = [{ code: "router_session_down", message: "router down" }]
+    snapshot.router_sessions = {
+      status: "observed",
+      configured: 3,
+      disabled: 1,
+      established: 1,
+      down: [{ peer: "192.0.2.2", state: "max_prefix_latched", description: "edge max" }],
+    }
+    served = snapshot
+    await show(<BgpSessionStatus />)
+    const strip = screen.getByLabelText("Speaker and controller health")
+    expect(strip).toHaveTextContent("1/2 established (1 disabled)")
+    expect(strip).toHaveTextContent("Not connected: edge max (max_prefix_latched)")
+  })
+
+  it("says clearly when no router session is established", async () => {
+    const snapshot = health("connected", { edge1: "idle" })
+    snapshot.status = "healthy"
+    snapshot.reasons = []
+    snapshot.router_sessions = {
+      status: "observed",
+      configured: 1,
+      disabled: 0,
+      established: 0,
+      down: [{ peer: "192.0.2.1", state: "active" }],
+    }
+    served = snapshot
+    await show(<BgpSessionStatus />)
+    expect(screen.getByRole("status", { name: "" })).toBeInTheDocument()
+    expect(screen.getByText("No router session established")).toBeInTheDocument()
+    expect(screen.getByLabelText("Speaker and controller health")).toHaveTextContent("0/1 established")
+  })
+
+  it("keeps unknown and error router session states distinct", async () => {
+    const snapshot = health("connected", {})
+    snapshot.router_sessions = { status: "unknown" }
+    served = snapshot
+    const view = await show(<BgpSessionStatus />)
+    expect(screen.getByText("unknown")).toBeInTheDocument()
+    expect(screen.getByText("Router session state unknown")).toBeInTheDocument()
+    snapshot.router_sessions = { status: "error" }
+    await act(() => view.mutate()("health-detail"))
+    await settle()
+    expect(screen.getByText("Router session state unavailable")).toBeInTheDocument()
+  })
+
   it("keeps an initial health fetch separate from successful empty peers", async () => {
     await show(<BgpSessionStatus />)
     expect(screen.getByText("loading")).toBeInTheDocument()

@@ -3462,7 +3462,7 @@ unchanged.
   "uptime_seconds": 86400,
   "bgp_sessions": {
     "172.30.30.3": "established",
-    "172.30.31.3": "active"
+    "172.30.31.3": "established"
   },
   "active_mitigations": 12,
   "database": "connected",
@@ -3534,15 +3534,84 @@ unchanged.
       "observed_at": "2026-10-18T12:00:00Z"
     }
   },
+  "router_sessions": {
+    "status": "observed",
+    "configured": 2,
+    "disabled": 0,
+    "established": 2,
+    "down": []
+  },
+  "reasons": [],
   "auth_mode": "credentials"
 }
 ```
 
 | Status | Meaning |
 |--------|---------|
-| `healthy` | Database and supported observations succeeded; observed daemon is ready |
-| `degraded` | Database or supported observation failed, observed daemon is not ready, active export evidence is historical, an active route is committed to no Established peer, or FlowSpec export observation fails or finds no local rule |
-| `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values) |
+| `healthy` | Database and supported observations succeeded; observed daemon is ready; no entry in `reasons` |
+| `degraded` | At least one entry in `reasons`: database/observation failure, daemon not ready, historical or stale export evidence, an active route committed to no Established peer, FlowSpec export read/no-local-route failure, lease failure/overdue, or active enforced non-dry-run mitigations with an enabled router session not Established |
+| `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values); `reasons` is empty |
+
+`reasons` is always present as a list of `{code, message}` entries; it is empty
+unless `status` is `degraded`, and `status` is `degraded` exactly when the list
+is non-empty. Each active degraded condition adds one entry; messages contain
+operator guidance and a field or log to inspect, never speaker error text,
+credentials or URLs. Stable codes:
+
+| Code | Condition |
+| --- | --- |
+| `database_unavailable` | The bounded active mitigation count read failed or timed out; see `database`. |
+| `scrubbers_unavailable` | Enabled scrubber profiles could not be read before the deadline; see `speaker.scrubbers_unavailable`. |
+| `peer_observation_failed` | The fresh router peer read failed or timed out; see `gobgp`. |
+| `daemon_observation_failed` | The speaker daemon metadata read failed; see `speaker.daemon`. |
+| `daemon_not_ready` | The observed daemon reported `ready: false`; see `speaker.daemon.ready`. |
+| `blackhole_export_historical` | Blackhole export evidence is historical or stale because a listed peer left Established after it was read. |
+| `blackhole_export_unexported` | An active blackhole is committed to no Established peer; see `speaker.blackhole_exports.unexported`. |
+| `flowspec_export_historical` | FlowSpec export evidence is historical or stale because a listed peer left Established after it was read. |
+| `flowspec_export_error` | A FlowSpec export read failed or was incomplete; see `speaker.flowspec_exports.errors`. |
+| `flowspec_export_no_local_route` | The speaker holds no local FlowSpec route for an active rule; see `speaker.flowspec_exports.no_local_route`. |
+| `flowspec_export_unexported` | An active FlowSpec rule is committed to no Established peer; see `speaker.flowspec_exports.unexported`. |
+| `lease_renewal_failing` | The injection lease is `renewal_failing`; see `speaker.lease`. |
+| `lease_expired` | The injection lease is `expired`; see `speaker.lease`. |
+| `lease_renewal_overdue` | Lease renewal is overdue; see `speaker.lease.renewal_overdue`. |
+| `router_session_down` | The controller is active and enforced, has active non-dry-run mitigations for its own POP, read peer sessions successfully, and at least one enabled router peer is not Established; see `router_sessions.down`. |
+
+`router_sessions` summarizes the fresh peer read already performed for
+`bgp_sessions`; health adds no second peer RPC and keeps the same three-second
+after-authentication budget. `status` is `observed` (read succeeded), `no_peers`
+(configured count is zero), `unknown` (peer observation is not supported by the
+speaker) or `error` (the read failed or timed out). Counters `configured`,
+`disabled` and `established` are absent for `unknown` and `error`, never zero.
+`configured` counts configured live peers; `disabled` counts peers an
+administrator disabled and excludes them from `down` and from the session-down
+condition; `established` counts enabled Established peers that are not held
+down. `down` is always a sorted list (capped at 32) of `{peer, state}` for
+enabled peers that are not Established or are held down; an optional
+`description` is included when the backend reports one. The state is the FSM
+state, or the latch/hold or unknown name `max_prefix_latched`,
+`session_crash_latched`, `pfx_ct` (`ADMIN_STATE_PFX_CT`) or
+`admin_state_unknown`, which count as down, not disabled, even while the FSM
+reports Established. `bgp_sessions` keeps the raw FSM state. rustbgpd reports
+`NeighborState.admin_state` (`OPERATOR_DISABLED` and `CONFIG_ADMIN_DOWN` are
+disabled; `MAX_PREFIX_LATCHED` and `SESSION_CRASH_LATCHED` are down;
+`UNSPECIFIED` is treated as enabled), ignores retention-only rows, and supplies
+description and `uptime_seconds`. GoBGP uses `PeerConf.admin_down` and
+`PeerState.admin_state` (`ADMIN_STATE_DOWN` disabled; `ADMIN_STATE_PFX_CT`
+down), with `PeerConf/PeerState.description` and `TimersState.uptime`; a
+configured peer that never came up is simply a non-Established row. Missing
+optional backend fields never invent a disabled state.
+
+`router_session_down` is added only when this controller holds the fence, its
+configured mode is `enforced`, the same bounded count read found at least one
+active non-dry-run mitigation for this controller's POP (`pop`), the fresh peer
+read succeeded, and an enabled peer is not Established (one of several is
+enough). `active_mitigations` stays global across POPs. With no active
+non-dry-run mitigations for this POP, `status` does not change, but
+`router_sessions` still reports
+`established: 0` and the down peers; the dashboard strip/Admin health panel and
+`prefixdctl status` show "No router session established" when enabled peers
+exist but none is Established. Standby reports `standby` with empty `reasons`;
+dry-run and no-peer configurations do not add `router_session_down`.
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog
 query as the scheduler's withdrawal sample. `status` is `observed` when the read
@@ -3645,6 +3714,22 @@ last loss of ownership. The top-level status remains `standby` while ownership
 is absent; after ownership returns, historical evidence makes it `degraded`
 until a fresh complete observation replaces each retained route. Historical
 counts and warnings describe the retained observation, not current export.
+
+Export freshness is judged against the same fresh peer read when it succeeds.
+Evidence is stale when a peer listed as Established in the retained evidence is
+now missing, disabled, not Established or held down by a latch or unknown admin
+state, or its current session is younger than the evidence: the backend's
+current session age (rustbgpd `uptime_seconds`, GoBGP `TimersState.uptime`) is
+compared with the age of the evidence's `observed_at`, with an allowance toward
+continuity of two seconds plus the peer read time, to absorb rounding, small
+clock differences and the read's latency. A clearly younger session is stale; a
+restart within the allowance can remain hidden until the next pass. When the
+backend reports no session age, only current state is used, so a short flap
+between two passes is not visible. Stale evidence uses the existing historical
+export treatment and `blackhole_export_historical` or
+`flowspec_export_historical`; after a short flap, health may stay `degraded`
+until the next complete reconciliation pass replaces the evidence. Health never
+performs an export RPC.
 
 Peer identifiers in `bgp_sessions` preserve IPv6 link-local scope, for example
 `fe80::1%eth0`. Interface-only neighbors use a stable `interface:eth0` key.
