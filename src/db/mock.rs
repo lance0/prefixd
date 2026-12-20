@@ -150,6 +150,8 @@ pub struct MockRepository {
     /// Every active-mitigation inventory read fails.
     #[cfg(test)]
     pub fail_active_reads: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) stall_active_count: std::sync::atomic::AtomicBool,
     /// Simulate transactional audit failure before committing an expiry change.
     #[cfg(test)]
     pub fail_extension_audit: std::sync::atomic::AtomicBool,
@@ -432,6 +434,8 @@ impl MockRepository {
             lose_unban_ack: Default::default(),
             #[cfg(test)]
             fail_active_reads: Default::default(),
+            #[cfg(test)]
+            stall_active_count: Default::default(),
             #[cfg(test)]
             fail_extension_audit: Default::default(),
             #[cfg(test)]
@@ -2154,6 +2158,13 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn count_active_global(&self) -> Result<u32> {
+        #[cfg(test)]
+        if self
+            .stall_active_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return std::future::pending().await;
+        }
         let mitigations = self.mitigations.lock().unwrap();
         Ok(mitigations.iter().filter(|m| m.is_active()).count() as u32)
     }

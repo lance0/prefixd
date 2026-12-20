@@ -396,6 +396,7 @@ struct Fake {
     paths: Arc<Mutex<VecDeque<PathReply>>>,
     peers: Vec<ListPeerResponse>,
     stream_error: bool,
+    refuse_mutations: bool,
     tail: Tail,
     delay_ipv4: bool,
     polled: Arc<tokio::sync::Notify>,
@@ -432,7 +433,7 @@ impl Fake {
                 polls.fetch_add(1, SeqCst);
                 polled.notify_one();
                 if stream_error {
-                    return Some((Err(Status::data_loss("error after rows")), ()));
+                    return Some((Err(Status::data_loss("private-gobgp-secret")), ()));
                 }
                 match tail {
                     Tail::Finish => None,
@@ -510,6 +511,9 @@ impl tonic::server::UnaryService<AddPathRequest> for Fake {
     type Future = BoxFuture<Response<Self::Response>, Status>;
     fn call(&mut self, request: Request<AddPathRequest>) -> Self::Future {
         self.adds.lock().unwrap().push(request.into_inner());
+        if self.refuse_mutations {
+            return Box::pin(async { Err(Status::unknown("private-add-secret")) });
+        }
         let mute = self.mute.clone();
         self.entered.notify_one();
         Box::pin(async move {
@@ -526,6 +530,9 @@ impl tonic::server::UnaryService<DeletePathRequest> for Fake {
     type Future = BoxFuture<Response<Self::Response>, Status>;
     fn call(&mut self, request: Request<DeletePathRequest>) -> Self::Future {
         self.deletes.lock().unwrap().push(request.into_inner());
+        if self.refuse_mutations {
+            return Box::pin(async { Err(Status::unknown("private-delete-secret")) });
+        }
         let mute = self.mute.clone();
         self.entered.notify_one();
         Box::pin(async move {
@@ -710,14 +717,9 @@ async fn either_family_failure_fails_whole_inventory() {
         }
         requests.push((failed_afi, Err(Status::unavailable("family failed"))));
         let (speaker, _server) = serve(inventory(requests)).await;
-        assert!(
-            speaker
-                .list_active()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("family failed")
-        );
+        let error = speaker.list_active().await.unwrap_err().to_string();
+        assert!(!error.contains("family failed"));
+        assert!(error.contains("Unavailable"));
     }
 }
 
@@ -727,22 +729,103 @@ async fn valid_rows_then_stream_error_fail_inventory_and_peers() {
     fake.stream_error = true;
     fake.peers = vec![peer_row("192.0.2.1", 6)];
     let (speaker, _server) = serve(fake).await;
+    for error in [
+        speaker.list_active().await.unwrap_err(),
+        speaker.session_status().await.unwrap_err(),
+    ] {
+        assert!(!error.to_string().contains("private-gobgp-secret"));
+        assert!(error.to_string().contains("DataLoss"));
+    }
+}
+
+#[tokio::test]
+async fn gobgp_mutation_errors_keep_the_operation_and_not_the_message() {
+    let (speaker, _server) = serve(Fake {
+        refuse_mutations: true,
+        ..Default::default()
+    })
+    .await;
+    let wanted = rule("192.0.2.1/32");
+    let add = speaker
+        .announce_bounded(&wanted, crate::fence::fixture::auth())
+        .await
+        .unwrap_err();
+    let delete = speaker
+        .withdraw_bounded(&wanted, crate::fence::fixture::turn())
+        .await
+        .unwrap_err();
+    for (error, operation) in [(add, "AddPath"), (delete, "DeletePath")] {
+        let text = error.to_string();
+        assert!(!text.contains("private-"));
+        assert!(text.contains(&format!("GoBGP {operation} failed: Unknown")));
+    }
+}
+
+#[tokio::test]
+async fn gobgp_connection_errors_omit_the_endpoint() {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = socket.local_addr().unwrap().to_string();
+    let mut client = GoBgpAnnouncer::new(address.clone());
+    let error = client.connect().await.unwrap_err().to_string();
+    assert!(error.contains("GoBGP connection failed"));
+    assert!(!error.contains(&address));
+    let mut invalid = GoBgpAnnouncer::new("http://user:private-secret@bad address".into());
+    let error = invalid.connect().await.unwrap_err().to_string();
+    assert!(error.contains("invalid GoBGP endpoint"));
+    assert!(!error.contains("private-secret"));
+}
+
+#[tokio::test]
+async fn health_detail_redacts_gobgp_stream_status() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let (speaker, _server) = serve(Fake {
+        peers: vec![peer_row("192.0.2.1", 6)],
+        stream_error: true,
+        ..Default::default()
+    })
+    .await;
+    let mut settings: crate::config::Settings =
+        crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+    settings.http.auth.mode = crate::config::AuthMode::None;
+    let state = crate::AppState::new(
+        settings,
+        crate::config::Inventory::new(vec![]),
+        crate::config::Playbooks { playbooks: vec![] },
+        Arc::new(crate::db::MockRepository::new()),
+        Arc::new(speaker),
+        ".".into(),
+    )
+    .unwrap();
+    let response = crate::api::create_test_router(state)
+        .oneshot(
+            http::Request::get("/v1/health/detail")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
     assert!(
-        speaker
-            .list_active()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("error after rows")
+        !std::str::from_utf8(&body)
+            .unwrap()
+            .contains("private-gobgp-secret")
     );
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "degraded");
+    assert_eq!(json["gobgp"]["status"], "error");
     assert!(
-        speaker
-            .session_status()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("error after rows")
+        json["gobgp"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("DataLoss")
     );
+    assert_eq!(json["bgp_sessions"], serde_json::json!({}));
 }
 
 #[tokio::test]
