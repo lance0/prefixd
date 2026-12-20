@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Distinguish split rules in the dashboard.** The overview and mitigation
+  list show destination ports. Open a mitigation for the full list. Events
+  flag partial port coverage and show which ports policy omitted, which were
+  refused and which remain unconfirmed.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run

@@ -60,6 +60,24 @@ afterEach(() => {
 })
 
 describe("amplification match display", () => {
+  it("distinguishes split destinations on desktop and mobile without hiding the full match", async () => {
+    signIn(controller, "credentials", operatorResponse("viewer"))
+
+    const mitigations = [
+      rule("first", { dst_ports: [53, 80, 123, 443, 5353] }),
+      rule("second", { dst_ports: [8080] }),
+      sourcePortRule,
+    ]
+
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations, count: 3, next_cursor: null, has_more: false }))
+    renderApp(<MitigationsContentLive />, { url: "/mitigations" })
+    const long = await screen.findByText("UDP dst 53, 80, 123 +2", { selector: "td" })
+    expect(long).toHaveAttribute("title", "Destination ports: 53, 80, 123, 443, 5353")
+    expect(screen.getByText(/UDP dst 53, 80, 123 \+2 · created/)).toHaveAttribute("title", long.title)
+    expect(screen.getByText("UDP dst 8080", { selector: "td" })).toBeVisible()
+    expect(screen.getByText(/^UDP from .* src /, { selector: "td" })).not.toHaveTextContent("dst")
+  })
+
   it("shows source ports, fragments and packet length in the mitigation list", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     await act(async () => {
