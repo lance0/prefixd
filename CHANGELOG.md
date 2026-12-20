@@ -110,6 +110,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **PagerDuty and Opsgenie incidents no longer reopen after they resolve.**
+  Withdrawing or expiring a mitigation stops pending `mitigation.created` retries
+  for that mitigation at each destination, and a resolve waits for a trigger
+  request already in flight before it sends. Chat and generic destinations keep
+  both messages unchanged. A timed-out trigger request may still arrive at the
+  provider after the resolve, and a configuration reload starts fresh ordering;
+  see [current limits](docs/how-to/alerting.md#current-limits).
 - **Alert destinations no longer delay or drop each other.** Each configured
   destination has its own in-flight delivery queue, and an alert fans out to
   destinations concurrently. A slow or failing destination no longer holds up
