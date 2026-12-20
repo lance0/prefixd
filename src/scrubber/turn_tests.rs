@@ -612,6 +612,135 @@ async fn a_failed_save_in_an_ended_turn_stops_the_pass_for_every_row() {
     }
 }
 
+/// The turn ends in each read and each speaker call of an operation in order,
+/// and that call succeeds or fails. The operation sends, saves and publishes
+/// nothing more, and blames no row: it answers `Standby`.
+#[tokio::test]
+async fn a_turn_that_ends_in_any_call_ends_the_operation() {
+    for (op, calls) in [
+        ("create", 5),
+        ("first withdrawal", 1),
+        ("final withdrawal", 2),
+        ("pass", 4),
+    ] {
+        // `None` is the read of the rows, before any speaker call.
+        for call in std::iter::once(None).chain((0..calls).map(Some)) {
+            for fails in [false, true] {
+                if call.is_none() && (op != "pass" || fails) {
+                    continue;
+                }
+                let case = format!("{op}, call {call:?}, fails {fails}");
+                let (state, repo, fake) = fixture(OperationMode::Enforced).await;
+                ready(&state).await;
+                let request = confirmed(&state, "a", 20).await;
+                let mut id = Uuid::nil();
+                if op != "create" {
+                    let row = state.scrubber.create(&state, &request, "admin").await;
+                    id = row.unwrap().id;
+                }
+                let withdraw = || {
+                    let reason = "operator withdrawal".into();
+                    state.scrubber.withdraw(&state, id, "admin", reason)
+                };
+                if op == "final withdrawal" {
+                    withdraw().await.unwrap();
+                    let mut runtime = state.scrubber.runtime.lock().await;
+                    runtime.drains.insert(id, Instant::now());
+                }
+                let mut feed = state.ws_broadcast.subscribe();
+                let seen = Arc::new(StdMutex::new(None));
+                let (end, record) = (end(&state, true), seen.clone());
+                let (speaker, saved) = (fake.clone(), repo.clone());
+                let hook = move || {
+                    end();
+                    let audits = audits(&saved).now_or_never().unwrap();
+                    *record.lock().unwrap() = Some((speaker.writes.load(SeqCst), audits));
+                    if fails {
+                        return Err(PrefixdError::Internal("unknown outcome".into()));
+                    }
+                    Ok(())
+                };
+                match call {
+                    Some(call) => *fake.on_call.lock().unwrap() = Some((call, Box::new(hook))),
+                    None => {
+                        let hook = Box::new(move || hook().unwrap());
+                        *repo.on_diversion_read.lock().unwrap() = Some(hook);
+                    }
+                }
+                let outcome = match op {
+                    "create" => {
+                        let created = state.scrubber.create(&state, &request, "admin").await;
+                        created.map(|_| ())
+                    }
+                    "pass" => pass(&state).await,
+                    _ => withdraw().await.map(|_| ()),
+                };
+                let seen = seen.lock().unwrap().take();
+                assert!(seen.is_some(), "{case}: no such call");
+                assert!(
+                    matches!(outcome, Err(PrefixdError::Standby)),
+                    "{case}: {outcome:?}"
+                );
+                let done = (fake.writes.load(SeqCst), audits(&repo).await);
+                assert_eq!(Some(done), seen, "{case}");
+                assert_eq!(told(&mut feed), 0, "{case}");
+                let reason = latched(&state).await;
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("controller ownership changed"),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A profile is armed only by the turn that proved it: one that ended in the
+/// inventory read opens no window, and one that ended after that arms nothing.
+#[tokio::test]
+async fn an_ended_turn_arms_no_profile() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let report = axum::routing::get(async || {
+        axum::Json(serde_json::json!({
+            "profile": "a", "revision": "fixture-v1", "policy_binding": "fixture-policy-v1",
+            "observed_at": Utc::now(), "valid_until": Utc::now() + chrono::Duration::seconds(8),
+            "process_ready": true, "filters_ready": true, "target_reachable": true,
+            "capacity_available": true, "canary_passed": true, "export_isolated": true,
+        }))
+    });
+    let router = axum::Router::new().route("/readiness", report);
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
+    for (ends_in, windows) in [(Some(0), 0), (Some(1), 1), (None, 1)] {
+        let (mut state, _repo, fake) = fixture(OperationMode::Enforced).await;
+        let inner = Arc::get_mut(&mut state).unwrap();
+        inner.scrubber.client = Some(reqwest::Client::new());
+        inner.settings.scrubber.profiles[0].readiness_url = format!("http://{address}/readiness");
+        ready(&state).await;
+        let mut runtime = state.scrubber.runtime.lock().await;
+        runtime.profiles.get_mut("a").unwrap().latch("fixture");
+        drop(runtime);
+        if let Some(call) = ends_in {
+            let end = end(&state, true);
+            let hook = Box::new(move || {
+                end();
+                Ok(())
+            });
+            *fake.on_call.lock().unwrap() = Some((call, hook));
+        }
+        let outcome = state.scrubber.arm(&state, "a", "fixture-v1", "admin").await;
+        match ends_in {
+            Some(_) => assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}"),
+            None => outcome.unwrap(),
+        }
+        assert_eq!(fake.writes.load(SeqCst), windows, "{ends_in:?}");
+        let armed = state.scrubber.profiles().await["a"].armed;
+        assert_eq!(armed, ends_in.is_none(), "{ends_in:?}");
+    }
+    server.abort();
+}
+
 #[cfg(feature = "test-utils")]
 mod commit {
     use super::*;

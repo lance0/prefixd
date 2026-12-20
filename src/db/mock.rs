@@ -79,7 +79,7 @@ pub struct MockRepository {
     /// its audit action. An error fails that save, as a lost database does.
     #[cfg(test)]
     pub before_diversion_commit: MockSaveHook,
-    /// Runs inside the next read of one diversion, before its row is read.
+    /// Runs inside the next read of one diversion or of all, before the rows are read.
     #[cfg(test)]
     pub on_diversion_read: MockHook,
     /// Runs once the next admission committed, before it returns.
@@ -526,6 +526,8 @@ fn check_access_writer(
 #[async_trait]
 impl RepositoryTrait for MockRepository {
     async fn list_diversions(&self, pop: &str) -> Result<Vec<crate::scrubber::Diversion>> {
+        #[cfg(test)]
+        run_once(&self.on_diversion_read);
         #[cfg(test)]
         if self
             .fail_diversion_reads

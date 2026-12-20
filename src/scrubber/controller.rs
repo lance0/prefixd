@@ -1190,7 +1190,6 @@ impl ScrubberController {
             }
             row.status = Withdrawn;
             row.last_error = None;
-            Self::ensure_epoch(runtime, turn)?;
             failures[index] = Self::save(state, runtime, turn, row, "scrubber_withdrawn").await?;
             if failures[index].is_none() {
                 runtime.drains.remove(&row.id);
@@ -1290,6 +1289,7 @@ impl ScrubberController {
 
         let mut mutated = vec![];
         for (profile, members) in owners {
+            Self::ensure_epoch(runtime, turn)?;
             let owner = rows[members[0]].rule.owner.clone();
             let window = match self.window(runtime, speaker, &profile, &owner).await {
                 Ok(window) => window,
@@ -1672,7 +1672,6 @@ impl ScrubberController {
         {
             Ok(failures) => failures,
             Err(error) => {
-                Self::ensure_epoch(&mut runtime, &turn)?;
                 tracing::warn!(code = %error.status_code(), "scrubber lifecycle pass failed");
                 rows.iter()
                     .map(|_| Some(PrefixdError::Internal("lifecycle pass failed".into())))

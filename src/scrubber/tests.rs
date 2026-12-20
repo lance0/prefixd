@@ -41,8 +41,25 @@ struct Fake {
     deleted: StdMutex<Vec<String>>,
     /// Committed export peers reported for a key.
     exports: StdMutex<HashMap<String, Vec<String>>>,
+    /// Runs inside a speaker call that took effect, after this many earlier
+    /// calls. Its result is the call's.
+    on_call: StdMutex<Option<(usize, SpeakerHook)>>,
 }
+type SpeakerHook = Box<dyn FnOnce() -> Result<()> + Send>;
 impl Fake {
+    fn called(&self) -> Result<()> {
+        let mut pending = self.on_call.lock().unwrap();
+        match pending.take() {
+            Some((0, hook)) => {
+                drop(pending);
+                hook()
+            }
+            later => {
+                *pending = later.map(|(calls, hook)| (calls - 1, hook));
+                Ok(())
+            }
+        }
+    }
     fn new(repo: Arc<dyn RepositoryTrait>) -> Self {
         Self {
             repo,
@@ -64,6 +81,7 @@ impl Fake {
             fail_delete: Default::default(),
             deleted: Default::default(),
             exports: Default::default(),
+            on_call: Default::default(),
         }
     }
     fn live_window(&self, owner: &str, stamp: GuardedStamp) -> Result<Instant> {
@@ -127,6 +145,7 @@ impl ExportObserver for Fake {
             .get(&nlri.compute_hash())
             .cloned()
             .unwrap_or_default();
+        self.called()?;
         Ok(Some(
             peers
                 .into_iter()
@@ -167,6 +186,7 @@ impl GuardedFlowSpecSpeaker for Fake {
                 Instant::now() + Duration::from_secs(seconds.into()),
             ),
         );
+        self.called()?;
         Ok(IssuedWindow {
             stamp: GuardedStamp {
                 incarnation: 1,
@@ -214,6 +234,7 @@ impl GuardedFlowSpecSpeaker for Fake {
             .lock()
             .unwrap()
             .insert(rule.nlri.compute_hash(), (rule.clone(), until));
+        self.called()?;
         Ok(GuardedStamp {
             incarnation: 1,
             sequence: 1,
@@ -234,6 +255,7 @@ impl GuardedFlowSpecSpeaker for Fake {
                 *deadline = until;
             }
         }
+        self.called()?;
         Ok(30_000)
     }
     async fn delete_guarded(&self, rule: &GuardedRule) -> Result<()> {
@@ -251,10 +273,11 @@ impl GuardedFlowSpecSpeaker for Fake {
             return Err(PrefixdError::Conflict("owner or revision mismatch".into()));
         }
         rows.remove(&key);
-        Ok(())
+        self.called()
     }
     async fn guarded_inventory(&self) -> Result<GuardedInventory> {
         self.reads.fetch_add(1, SeqCst);
+        self.called()?;
         let mut rows = self.rows.lock().unwrap();
         rows.retain(|_, (_, until)| *until > Instant::now());
         Ok(GuardedInventory {
