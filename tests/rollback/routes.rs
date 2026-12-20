@@ -12,6 +12,7 @@ use prefixd::{
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 const EDGE_TARGET: Uuid = Uuid::from_u128(0x11111111111141118111111111111111);
@@ -168,7 +169,7 @@ pub(super) async fn insert_source(pool: &PgPool, row: &Mitigation) {
     .expect("insert source mitigation");
 }
 
-async fn insert_target(pool: &PgPool, row: &Mitigation) {
+pub(super) async fn insert_target(pool: &PgPool, row: &Mitigation) {
     let match_json = serde_json::to_string(&row.match_criteria).expect("match json");
     let action_json = serde_json::to_string(&row.action_params).expect("action json");
     let status = row.status.as_str();
@@ -1690,4 +1691,778 @@ pub(super) async fn cases(f: &Fixture) {
     diversions(f).await;
     route_history_mismatch(f).await;
     completed_withdrawal_mismatch(f).await;
+}
+
+const PENDING_ID: u128 = 2007;
+const APPLY_DIVERSION_ID: u128 = 2009;
+
+#[derive(Clone)]
+struct TargetRowState {
+    status: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    withdrawn_at: Option<DateTime<Utc>>,
+    reason: Option<String>,
+    match_json: String,
+    action_params_json: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct TargetStateRow {
+    mitigation_id: Uuid,
+    status: String,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    expires_at: DateTime<Utc>,
+    withdrawn_at: Option<DateTime<Utc>>,
+    reason: Option<String>,
+    match_json: String,
+    action_params_json: Option<String>,
+}
+
+async fn target_states(pool: &PgPool) -> BTreeMap<Uuid, TargetRowState> {
+    let rows = sqlx::query_as::<_, TargetStateRow>(
+        "SELECT mitigation_id, status, created_at, updated_at, expires_at,
+                withdrawn_at, reason, match_json, action_params_json
+         FROM public.mitigations ORDER BY mitigation_id",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("target rows");
+    rows.into_iter()
+        .map(|row| {
+            (
+                row.mitigation_id,
+                TargetRowState {
+                    status: row.status,
+                    created_at: row.created_at,
+                    updated_at: row.updated_at,
+                    expires_at: row.expires_at,
+                    withdrawn_at: row.withdrawn_at,
+                    reason: row.reason,
+                    match_json: row.match_json,
+                    action_params_json: row.action_params_json,
+                },
+            )
+        })
+        .collect()
+}
+
+#[derive(sqlx::FromRow)]
+struct PendingRequestRow {
+    operation_id: Uuid,
+    completed_at: Option<DateTime<Utc>>,
+    mitigation_updated_at: DateTime<Utc>,
+    actor: String,
+    reason: String,
+    rule_json: String,
+}
+
+async fn receipt_details(pool: &PgPool) -> (Uuid, String, Value) {
+    let (id, text): (Uuid, String) = sqlx::query_as(
+        "SELECT audit_id, details_json FROM public.audit_log
+         WHERE action='rollback.apply' AND target_type='rollback'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("rollback receipt");
+    let value: Value = serde_json::from_str(&text).expect("receipt json");
+    (id, text, value)
+}
+
+fn detail_time(value: &Value) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(value.as_str().expect("time string"))
+        .expect("receipt time")
+        .with_timezone(&Utc)
+}
+
+fn ids_at(report: &Value, field: &str, pop: &str) -> BTreeSet<Uuid> {
+    report[field]
+        .get(pop)
+        .and_then(Value::as_array)
+        .map(|ids| {
+            ids.iter()
+                .map(|id| Uuid::parse_str(id.as_str().expect("id")).expect("uuid"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn blocker_has(report: &Value, message: &str) -> bool {
+    report["blockers"].as_array().is_some_and(|blockers| {
+        blockers
+            .iter()
+            .any(|blocker| blocker["message"].as_str() == Some(message))
+    })
+}
+
+struct Seeded {
+    forced: Vec<(Uuid, Mitigation)>,
+    shortened: (Uuid, Mitigation),
+    unchanged: Vec<(Uuid, Mitigation)>,
+    pending: (Uuid, WithdrawalRequest),
+    diversion: Diversion,
+}
+
+fn retired_target(
+    mitigation_id: Uuid,
+    prefix: &str,
+    at: DateTime<Utc>,
+    future: DateTime<Utc>,
+) -> Mitigation {
+    let mut target = live(mitigation_id, "edge", prefix, at, future);
+    target.updated_at = at - Duration::minutes(60);
+    target
+}
+
+async fn seed_apply(f: &Fixture, at: DateTime<Utc>) -> Seeded {
+    let future = at + Duration::minutes(30);
+    let mut forced = Vec::new();
+
+    let withdrawn_id = id(2001);
+    let _ = seed_retired(
+        f,
+        withdrawn_id,
+        "203.0.113.201/32",
+        MitigationStatus::Withdrawn,
+        at,
+        future,
+        true,
+    )
+    .await;
+    forced.push((
+        withdrawn_id,
+        retired_target(withdrawn_id, "203.0.113.201/32", at, future),
+    ));
+
+    let expired_id = id(2002);
+    let _ = seed_retired(
+        f,
+        expired_id,
+        "203.0.113.202/32",
+        MitigationStatus::Expired,
+        at,
+        future,
+        true,
+    )
+    .await;
+    forced.push((
+        expired_id,
+        retired_target(expired_id, "203.0.113.202/32", at, future),
+    ));
+
+    let source_past_id = id(2003);
+    let mut target = live(source_past_id, "edge", "203.0.113.203/32", at, future);
+    // A recent admission needs the full clock margin, not just created_at.
+    target.created_at = at - Duration::minutes(10);
+    target.updated_at = target.created_at;
+    let mut source = target.clone();
+    source.expires_at = at - Duration::minutes(5);
+    insert_source(&f.s, &source).await;
+    insert_target(&f.t, &target).await;
+    forced.push((source_past_id, target));
+
+    let target_due_id = id(2004);
+    let source = live(target_due_id, "edge", "203.0.113.204/32", at, future);
+    let mut target = live(target_due_id, "edge", "203.0.113.204/32", at, future);
+    target.expires_at = at - Duration::hours(4);
+    insert_source(&f.s, &source).await;
+    insert_target(&f.t, &target).await;
+    forced.push((target_due_id, target));
+
+    let shortened_id = id(2005);
+    let mut shortened_source = live(shortened_id, "edge", "203.0.113.205/32", at, future);
+    shortened_source.expires_at = at + Duration::minutes(10);
+    let shortened_target = live(shortened_id, "edge", "203.0.113.205/32", at, future);
+    insert_source(&f.s, &shortened_source).await;
+    insert_target(&f.t, &shortened_target).await;
+
+    let unchanged_id = id(2006);
+    let mut source = live(
+        unchanged_id,
+        "edge",
+        "203.0.113.206/32",
+        at,
+        at + Duration::minutes(40),
+    );
+    let unchanged_target = live(
+        unchanged_id,
+        "edge",
+        "203.0.113.206/32",
+        at,
+        at + Duration::minutes(20),
+    );
+    source.updated_at = at - Duration::minutes(5);
+    insert_source(&f.s, &source).await;
+    insert_target(&f.t, &unchanged_target).await;
+
+    let pending_id = id(PENDING_ID);
+    let mut request = seed_retired(
+        f,
+        pending_id,
+        "203.0.113.207/32",
+        MitigationStatus::Withdrawn,
+        at,
+        future,
+        true,
+    )
+    .await;
+    request.reason = "withdrawal recorded after admission".into();
+    sqlx::query("UPDATE public.withdrawal_requests SET reason=$1 WHERE operation_id=$2")
+        .bind(&request.reason)
+        .bind(request.operation_id)
+        .execute(&f.s)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE public.mitigations SET reason=$1 WHERE mitigation_id=$2")
+        .bind(&request.reason)
+        .bind(pending_id)
+        .execute(&f.s)
+        .await
+        .unwrap();
+    request.completed_at = None;
+    insert_withdrawal(&f.t, &request).await;
+    forced.push((
+        pending_id,
+        retired_target(pending_id, "203.0.113.207/32", at, future),
+    ));
+
+    let absent_id = id(2008);
+    let absent_at = at - Duration::minutes(30);
+    let mut absent = live(absent_id, "edge", "203.0.113.208/32", at, absent_at);
+    absent.status = MitigationStatus::Expired;
+    absent.updated_at = absent_at;
+    let mut absent_request = withdrawal(&absent, EDGE_TARGET, true, true);
+    absent_request.completed_at = Some(absent_at);
+    insert_source(&f.s, &absent).await;
+    insert_withdrawal(&f.s, &absent_request).await;
+
+    let diversion_id = id(APPLY_DIVERSION_ID);
+    let target_diversion = diversion(diversion_id, "edge", 31, DiversionStatus::Active, at, 201);
+    let source_diversion = diversion(
+        diversion_id,
+        "edge",
+        31,
+        DiversionStatus::Withdrawn,
+        at,
+        201,
+    );
+    insert_diversion(&f.s, &source_diversion, 31).await;
+    insert_diversion(&f.t, &target_diversion, 31).await;
+
+    let west_id = id(2010);
+    let mut source = live(
+        west_id,
+        "west",
+        "203.0.113.210/32",
+        at,
+        at + Duration::minutes(45),
+    );
+    source.updated_at = at - Duration::minutes(5);
+    let west_target = live(
+        west_id,
+        "west",
+        "203.0.113.210/32",
+        at,
+        at + Duration::minutes(25),
+    );
+    insert_source(&f.s, &source).await;
+    insert_target(&f.t, &west_target).await;
+
+    Seeded {
+        forced,
+        shortened: (shortened_id, shortened_source),
+        unchanged: vec![(unchanged_id, unchanged_target), (west_id, west_target)],
+        pending: (pending_id, request),
+        diversion: target_diversion,
+    }
+}
+
+async fn converge(f: &Fixture, seed: &Seeded) {
+    let completed = now();
+    for (id, row) in &seed.forced {
+        if *id == seed.pending.0 {
+            continue;
+        }
+        let mut request = withdrawal(row, EDGE_TARGET, true, true);
+        request.actor_type = "system".into();
+        request.actor = "scheduler".into();
+        request.reason = "TTL expired".into();
+        request.completed_at = Some(completed);
+        insert_withdrawal(&f.t, &request).await;
+        sqlx::query(
+            "UPDATE public.mitigations
+             SET status='expired', withdrawn_at=$2, updated_at=$2
+             WHERE mitigation_id=$1",
+        )
+        .bind(id)
+        .bind(completed)
+        .execute(&f.t)
+        .await
+        .expect("complete TTL expiry");
+    }
+    let (pending_id, pending_request) = &seed.pending;
+    sqlx::query("UPDATE public.withdrawal_requests SET completed_at=$2 WHERE operation_id=$1")
+        .bind(pending_request.operation_id)
+        .bind(completed)
+        .execute(&f.t)
+        .await
+        .expect("complete pending request");
+    sqlx::query(
+        "UPDATE public.mitigations
+         SET status=$2, withdrawn_at=$3, updated_at=$3, reason=$4
+         WHERE mitigation_id=$1",
+    )
+    .bind(pending_id)
+    .bind(&pending_request.terminal_status)
+    .bind(completed)
+    .bind(&pending_request.reason)
+    .execute(&f.t)
+    .await
+    .expect("complete pending mitigation");
+
+    drain_diversion(f, seed.diversion.clone()).await;
+}
+
+pub(super) async fn drain_diversion(f: &Fixture, mut drained: Diversion) {
+    drained.status = DiversionStatus::Withdrawn;
+    // The old startup drain supplies a reason, not a new operator.
+    drained.withdrawal_reason = Some(
+        "readiness, lifetime, ownership or configuration no longer authorizes diversion".into(),
+    );
+    sqlx::query(
+        "UPDATE public.scrubber_diversions SET status='withdrawn', snapshot_json=$2 WHERE id=$1",
+    )
+    .bind(drained.id)
+    .bind(serde_json::to_string(&drained).expect("drained snapshot"))
+    .execute(&f.t)
+    .await
+    .expect("drain diversion");
+}
+
+async fn prepare_committed(f: &Fixture, at: DateTime<Utc>) -> Seeded {
+    f.reset().await;
+    let seed = seed_apply(f, at).await;
+    let applied = f.commit(0).await;
+    assert_eq!(applied["result"], "rollback applied");
+    seed
+}
+
+async fn assert_verify_pending(f: &Fixture, seed: &Seeded) {
+    let pending = f.verify(1).await;
+    assert_eq!(pending["result"], "blocked");
+    assert!(
+        blocker_has(&pending, "rollback verification pending"),
+        "{pending}"
+    );
+    let mut expected: BTreeSet<_> = seed.forced.iter().map(|(id, _)| *id).collect();
+    expected.insert(seed.pending.1.operation_id);
+    expected.insert(id(APPLY_DIVERSION_ID));
+    assert_eq!(ids_at(&pending, "outstanding", "edge"), expected);
+    assert_eq!(
+        ids_at(&pending, "desired", "edge"),
+        BTreeSet::from([id(2005), id(2006)])
+    );
+    assert_eq!(
+        ids_at(&pending, "desired", "west"),
+        BTreeSet::from([id(2010)])
+    );
+}
+
+async fn assert_verify_converged(f: &Fixture) {
+    let verified = f.verify(0).await;
+    assert_eq!(verified["result"], "rollback verified");
+    assert_eq!(verified["blockers"], json!([]));
+    assert!(ids_at(&verified, "outstanding", "edge").is_empty());
+    assert!(ids_at(&verified, "outstanding", "west").is_empty());
+    assert_eq!(
+        ids_at(&verified, "desired", "edge"),
+        BTreeSet::from([id(2005), id(2006)])
+    );
+    assert_eq!(
+        ids_at(&verified, "desired", "west"),
+        BTreeSet::from([id(2010)])
+    );
+    assert_eq!(verified["counts"]["desired"], 3);
+    assert_eq!(verified["counts"]["outstanding"], 0);
+}
+
+pub(super) async fn apply_cases(f: &Fixture) {
+    let at = now();
+    f.reset().await;
+    let seed = seed_apply(f, at).await;
+    let before = target_states(&f.t).await;
+    let diversion_snapshot: String =
+        sqlx::query_scalar("SELECT snapshot_json FROM public.scrubber_diversions WHERE id=$1")
+            .bind(id(APPLY_DIVERSION_ID))
+            .fetch_one(&f.t)
+            .await
+            .expect("diversion snapshot");
+
+    let applied = f.commit(0).await;
+    assert_eq!(applied["result"], "rollback applied");
+    assert!(applied["receipt_id"].is_string());
+    let (receipt_id, receipt_text, details) = receipt_details(&f.t).await;
+    assert_eq!(applied["receipt_id"], receipt_id.to_string());
+    assert_eq!(details["version"], 1);
+    assert_eq!(details["source_version"], 28);
+    assert_eq!(details["target_version"], 27);
+    for key in [
+        "source_fingerprint",
+        "target_before",
+        "target_after",
+        "routes_after",
+        "access_after",
+    ] {
+        let fingerprint = details[key].as_str().expect(key);
+        assert_eq!(fingerprint.len(), 64);
+    }
+    assert!(!receipt_text.contains("rollback route fixture"));
+    assert!(!receipt_text.contains("203.0.113."));
+    let comparison = detail_time(&details["comparison_time"]);
+    let transaction = detail_time(&details["transaction_time"]);
+    let deadlines = details["deadlines"].as_object().expect("deadlines");
+    assert_eq!(deadlines.len(), 6);
+    assert_eq!(details["may_be_withdrawn_early"], json!([]));
+
+    let after = target_states(&f.t).await;
+    assert_eq!(
+        before.keys().copied().collect::<BTreeSet<_>>(),
+        after.keys().copied().collect::<BTreeSet<_>>()
+    );
+    for (id, state) in &before {
+        let next = &after[id];
+        assert_eq!(next.status, state.status);
+        assert_eq!(next.created_at, state.created_at);
+        assert_eq!(next.updated_at, state.updated_at);
+        assert_eq!(next.withdrawn_at, state.withdrawn_at);
+        assert_eq!(next.reason, state.reason);
+        assert_eq!(next.match_json, state.match_json);
+        assert_eq!(next.action_params_json, state.action_params_json);
+        let expected = deadlines
+            .get(id.to_string().as_str())
+            .map(detail_time)
+            .unwrap_or(state.expires_at);
+        assert_eq!(next.expires_at, expected, "{id}");
+    }
+    for (id, row) in &seed.forced {
+        let expected = row
+            .expires_at
+            .min(row.created_at)
+            .min(transaction - Duration::hours(1));
+        let deadline = deadlines
+            .get(id.to_string().as_str())
+            .expect("forced deadline");
+        assert_eq!(detail_time(deadline), expected, "forced {id}");
+        assert!(expected < comparison);
+    }
+    let shortened_expected = seed.shortened.1.expires_at;
+    let shortened_deadline = deadlines
+        .get(seed.shortened.0.to_string().as_str())
+        .expect("shortened deadline");
+    assert_eq!(detail_time(shortened_deadline), shortened_expected);
+    assert!(deadlines.get(id(2006).to_string().as_str()).is_none());
+    assert!(deadlines.get(id(2010).to_string().as_str()).is_none());
+    assert_eq!(
+        details["pending_operations"][seed.pending.0.to_string()],
+        seed.pending.1.operation_id.to_string()
+    );
+    for (key, expected) in [
+        ("forced", 5),
+        ("shortened", 1),
+        ("unchanged", 2),
+        ("pending", 1),
+        ("absent_on_restore", 1),
+        ("withdrawals_absent_on_restore", 1),
+        ("acknowledgments_lost", 0),
+        ("diversions_absent_on_restore", 0),
+    ] {
+        assert_eq!(details["counts"][key], expected, "{key}");
+    }
+
+    let pending_requests: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.withdrawal_requests")
+            .fetch_one(&f.t)
+            .await
+            .expect("request count");
+    assert_eq!(pending_requests, 1);
+    let pending_row = sqlx::query_as::<_, PendingRequestRow>(
+        "SELECT operation_id, completed_at, mitigation_updated_at, actor, reason, rule_json
+         FROM public.withdrawal_requests WHERE mitigation_id=$1",
+    )
+    .bind(id(PENDING_ID))
+    .fetch_one(&f.t)
+    .await
+    .expect("pending request untouched");
+    assert_eq!(pending_row.operation_id, seed.pending.1.operation_id);
+    assert_eq!(pending_row.completed_at, None);
+    assert_eq!(
+        pending_row.mitigation_updated_at,
+        seed.pending.1.mitigation_updated_at
+    );
+    assert_eq!(pending_row.actor, seed.pending.1.actor);
+    assert_eq!(pending_row.reason, seed.pending.1.reason);
+    assert_eq!(pending_row.rule_json, seed.pending.1.rule_json);
+    let absent_present: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM public.mitigations WHERE mitigation_id=$1")
+            .bind(id(2008))
+            .fetch_one(&f.t)
+            .await
+            .expect("absent count");
+    assert_eq!(absent_present, 0);
+    let after_snapshot: String =
+        sqlx::query_scalar("SELECT snapshot_json FROM public.scrubber_diversions WHERE id=$1")
+            .bind(id(APPLY_DIVERSION_ID))
+            .fetch_one(&f.t)
+            .await
+            .expect("diversion snapshot");
+    let after_status: String =
+        sqlx::query_scalar("SELECT status FROM public.scrubber_diversions WHERE id=$1")
+            .bind(id(APPLY_DIVERSION_ID))
+            .fetch_one(&f.t)
+            .await
+            .expect("diversion status");
+    assert_eq!(after_snapshot, diversion_snapshot);
+    assert_eq!(after_status, "active");
+
+    let repeated = f.commit(0).await;
+    assert_eq!(repeated["result"], "already applied; 0 changes");
+    assert_eq!(repeated["receipt_id"], receipt_id.to_string());
+    assert_eq!(receipt_details(&f.t).await.0, receipt_id);
+    assert_eq!(repeated["counts"]["forced"], 5);
+    assert_eq!(repeated["per_pop"], applied["per_pop"]);
+
+    assert_verify_pending(f, &seed).await;
+    converge(f, &seed).await;
+    assert_verify_converged(f).await;
+
+    for (victim, edit) in [
+        (
+            id(2006),
+            "UPDATE public.mitigations SET reason='edited while active' WHERE mitigation_id=$1",
+        ),
+        (
+            id(2006),
+            "UPDATE public.mitigations SET withdrawn_at=now() WHERE mitigation_id=$1",
+        ),
+        (
+            id(2001),
+            "UPDATE public.mitigations SET reason='edited after TTL expiry' WHERE mitigation_id=$1",
+        ),
+        (
+            seed.pending.0,
+            "UPDATE public.mitigations SET reason='not the request reason' WHERE mitigation_id=$1",
+        ),
+    ] {
+        let seeded = prepare_committed(f, now()).await;
+        converge(f, &seeded).await;
+        sqlx::query(edit).bind(victim).execute(&f.t).await.unwrap();
+        let blocked = f.verify(1).await;
+        assert!(
+            blocker_has(&blocked, "rollback state differs from receipt"),
+            "{edit}: {blocked}"
+        );
+    }
+
+    // An already finished diversion has no startup transition to authorize.
+    f.reset().await;
+    let mut history = diversion(id(2011), "edge", 32, DiversionStatus::Withdrawn, now(), 42);
+    for pool in [&f.s, &f.t] {
+        insert_diversion(pool, &history, 32).await;
+    }
+    f.commit(0).await;
+    f.verify(0).await;
+    history.withdrawal_reason = Some("rewritten history".into());
+    sqlx::query("UPDATE public.scrubber_diversions SET snapshot_json=$1 WHERE id=$2")
+        .bind(serde_json::to_string(&history).unwrap())
+        .bind(history.id)
+        .execute(&f.t)
+        .await
+        .unwrap();
+    let blocked = f.verify(1).await;
+    assert!(
+        blocker_has(&blocked, "rollback state differs from receipt"),
+        "{blocked}"
+    );
+
+    // A local-only TTL retirement or a different revision is not evidence
+    // that the controller withdrew the restored enforced rule.
+    for sql in [
+        "UPDATE public.withdrawal_requests SET speaker_delete_required=false WHERE mitigation_id=$1",
+        "UPDATE public.withdrawal_requests SET mitigation_updated_at=mitigation_updated_at + interval '1 second' WHERE mitigation_id=$1",
+        "UPDATE public.withdrawal_requests SET actor='other' WHERE mitigation_id=$1",
+        "UPDATE public.withdrawal_requests SET completed_at=completed_at + interval '1 second' WHERE mitigation_id=$1",
+    ] {
+        let seed = prepare_committed(f, now()).await;
+        converge(f, &seed).await;
+        sqlx::query(sql)
+            .bind(id(2001))
+            .execute(&f.t)
+            .await
+            .expect("change TTL evidence");
+        let drift = f.verify(1).await;
+        assert!(
+            blocker_has(&drift, "rollback state differs from receipt"),
+            "{drift}"
+        );
+    }
+
+    // A changed pending operation's immutable evidence refuses verification.
+    let seed = prepare_committed(f, now()).await;
+    converge(f, &seed).await;
+    sqlx::query("UPDATE public.withdrawal_requests SET actor='changed' WHERE mitigation_id=$1")
+        .bind(id(PENDING_ID))
+        .execute(&f.t)
+        .await
+        .expect("change pending actor");
+    let drift = f.verify(1).await;
+    assert!(
+        blocker_has(&drift, "rollback state differs from receipt"),
+        "{drift}"
+    );
+
+    // A vanished completed request leaves the terminal row without evidence.
+    let seed = prepare_committed(f, now()).await;
+    converge(f, &seed).await;
+    sqlx::query("DELETE FROM public.withdrawal_requests WHERE mitigation_id=$1")
+        .bind(id(PENDING_ID))
+        .execute(&f.t)
+        .await
+        .expect("delete request evidence");
+    let missing = f.verify(1).await;
+    assert!(
+        blocker_has(&missing, "rollback verification failed"),
+        "{missing}"
+    );
+
+    // A forced row cannot be rejected instead of expired/withdrawn.
+    let seed = prepare_committed(f, now()).await;
+    converge(f, &seed).await;
+    sqlx::query("UPDATE public.mitigations SET status='rejected' WHERE mitigation_id=$1")
+        .bind(id(2001))
+        .execute(&f.t)
+        .await
+        .expect("reject forced row");
+    let rejected = f.verify(1).await;
+    assert!(
+        blocker_has(&rejected, "rollback state differs from receipt"),
+        "{rejected}"
+    );
+
+    // Missing mitigation evidence and an unexpected live ID are refused.
+    let seed = prepare_committed(f, now()).await;
+    converge(f, &seed).await;
+    sqlx::query("DELETE FROM public.withdrawal_requests WHERE mitigation_id=$1")
+        .bind(id(2001))
+        .execute(&f.t)
+        .await
+        .expect("delete forced request");
+    sqlx::query("DELETE FROM public.mitigations WHERE mitigation_id=$1")
+        .bind(id(2001))
+        .execute(&f.t)
+        .await
+        .expect("delete forced row");
+    let gone = f.verify(1).await;
+    assert!(
+        blocker_has(&gone, "rollback state differs from receipt"),
+        "{gone}"
+    );
+
+    let seed = prepare_committed(f, now()).await;
+    converge(f, &seed).await;
+    insert_target(
+        &f.t,
+        &live(
+            id(2011),
+            "edge",
+            "203.0.113.211/32",
+            now(),
+            now() + Duration::minutes(30),
+        ),
+    )
+    .await;
+    let unexpected = f.verify(1).await;
+    assert!(
+        blocker_has(&unexpected, "rollback state differs from receipt"),
+        "{unexpected}"
+    );
+
+    // A survivor cannot expire early, extend its deadline or change its rule.
+    let seed = prepare_committed(f, now()).await;
+    converge(f, &seed).await;
+    let premature = now();
+    let mut request = withdrawal(&seed.unchanged[0].1, EDGE_TARGET, true, true);
+    request.actor_type = "system".into();
+    request.actor = "scheduler".into();
+    request.reason = "TTL expired".into();
+    request.completed_at = Some(premature);
+    insert_withdrawal(&f.t, &request).await;
+    sqlx::query(
+        "UPDATE public.mitigations SET status='expired', withdrawn_at=$2, updated_at=$2 WHERE mitigation_id=$1",
+    )
+    .bind(id(2006))
+    .bind(premature)
+    .execute(&f.t)
+    .await
+    .expect("early expire survivor");
+    let early = f.verify(1).await;
+    assert!(
+        blocker_has(&early, "rollback state differs from receipt"),
+        "{early}"
+    );
+
+    // The controller clock is ahead of the verifier. The old recheck
+    // permits expiry at the deadline, but not one microsecond earlier.
+    let expiry = seed.unchanged[0].1.expires_at;
+    let completed = expiry + Duration::seconds(1);
+    sqlx::query(
+        "UPDATE public.mitigations SET updated_at=$2, withdrawn_at=$2 WHERE mitigation_id=$1",
+    )
+    .bind(id(2006))
+    .bind(completed)
+    .execute(&f.t)
+    .await
+    .unwrap();
+    for (requested, code) in [
+        (expiry - Duration::microseconds(1), 1),
+        (expiry, 0),
+        (expiry + Duration::microseconds(1), 0),
+    ] {
+        sqlx::query("UPDATE public.withdrawal_requests SET requested_at=$2, completed_at=$3 WHERE mitigation_id=$1")
+            .bind(id(2006)).bind(requested).bind(completed).execute(&f.t).await.unwrap();
+        let report = f.verify(code).await;
+        if code == 1 {
+            assert!(blocker_has(&report, "rollback state differs from receipt"));
+        } else {
+            assert_eq!(report["result"], "rollback verified");
+            assert!(!ids_at(&report, "desired", "edge").contains(&id(2006)));
+        }
+    }
+
+    let seed = prepare_committed(f, now()).await;
+    converge(f, &seed).await;
+    sqlx::query("UPDATE public.mitigations SET expires_at=expires_at + interval '10 minutes' WHERE mitigation_id=$1")
+        .bind(id(2006))
+        .execute(&f.t)
+        .await
+        .expect("extend survivor");
+    let extended = f.verify(1).await;
+    assert!(
+        blocker_has(&extended, "rollback state differs from receipt"),
+        "{extended}"
+    );
+
+    let seed = prepare_committed(f, now()).await;
+    converge(f, &seed).await;
+    sqlx::query("UPDATE public.mitigations SET scope_hash='changed' WHERE mitigation_id=$1")
+        .bind(id(2006))
+        .execute(&f.t)
+        .await
+        .expect("change frozen rule");
+    let frozen = f.verify(1).await;
+    assert!(
+        blocker_has(&frozen, "rollback state differs from receipt"),
+        "{frozen}"
+    );
 }

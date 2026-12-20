@@ -594,58 +594,141 @@ error: 422 Unprocessable Entity: reload failed: playbooks.yaml is invalid: <load
 prefixdctl migrations
 ```
 
-### Preview a database rollback
+### Roll back a database
 
-**Preview only.** `prefixdctl rollback` compares a stopped schema 028 database
-with a separate restore of the final schema 027 backup from 0.29.1. It cannot
-restore a backup, apply a rollback or verify that a controller is safe to start.
-There is no `--commit` or `verify` command.
+This procedure hasn't been tested end to end with a live speaker yet.
 
-Stop all controllers, standbys, detector deliveries, maintenance jobs and
-other writers. Keep both databases isolated. Confirm the backup's origin and
-digest independently: a rehearsal copy can pass the same checks. Set these
-variables through your secret store, not command-line arguments:
-
-- `PREFIXD_ROLLBACK_SOURCE_URL`: the stopped newer primary (028).
-- `DATABASE_URL`: the restored primary (027), never the source.
-
-Use trusted, protected connections pinned to individual PostgreSQL sessions.
-Transaction pooling and replicas are unsuitable. The maintenance role needs
-full visibility, permission to lock the tables and disable bind-value logging,
-and the privileges for the proposed changes on the restore, including ownership
-of both sequences. The preview takes locks that exclude writers, rolls back
-both transactions and consumes no sequence values.
+`prefixdctl rollback` prepares a restored copy of the final 0.29.1 (schema 027)
+backup for startup after 0.30.0 (schema 028). The direct 028 → 027 pair is the
+only pair it handles. It never restores a backup, drops a database, runs
+migrations, starts a controller, rewrites configuration or calls a speaker.
+Follow the operator procedure in [rollback 0.30.0 to
+0.29.1](../how-to/upgrading.md#rollback-0300-to-0291). Run the **new 0.30.0**
+`prefixdctl` for every form.
 
 ```bash
+# Locked comparison and preview only; no durable change or sequence allocation.
 prefixdctl rollback
+
+# Fresh locked comparison; apply all target changes in one transaction if safe.
+prefixdctl rollback --commit
+
+# Strictly read-only convergence check after known commit and old startup.
+prefixdctl rollback verify
+
+# JSON output; --format goes before the subcommand.
 prefixdctl --format json rollback
+prefixdctl --format json rollback --commit
+prefixdctl --format json rollback verify
 ```
 
-Exit 0 means the preview found no blockers, **not permission to start the old
-controller**. Exit 1 means a blocker or runtime failure. Exit 2 means invalid
-usage. Keep both databases stopped for writes while investigating any refusal.
+There is no `--force`, selective POP, route-only or access-only form. Passing
+`--commit` before or after `verify` is invalid usage, exit 2.
 
-- Compare the latest audit, ingestion and mitigation times with the upgrade
-  record. They show activity, not backup time. Synchronize every controller
-  host independently. The preview checks only its own clock and the databases.
-- Review proposed expiries by POP, outstanding withdrawals, account changes,
-  session and sign-in purges, and the next values proposed for both counters.
-  New operators and tokens on the source would not transfer. Confirm that
-  a surviving local Admin can sign in on the source before shutting it down.
-- The preview compares finished mitigations, withdrawals and diversions by
-  their stored fields, even if a POP has moved or retired. It counts finished
+Stop all controllers, standbys, detector deliveries, maintenance jobs and other
+writers, and keep both databases isolated. Confirm the final backup's origin,
+time and digest independently: a rehearsal or earlier dump can pass the same
+checks. Set these variables through your secret store, not command-line
+arguments:
+
+- `PREFIXD_ROLLBACK_SOURCE_URL`: the stopped newer primary (028), never written.
+- `DATABASE_URL`: the restored primary (027), never the source.
+
+The two must be distinct databases; the same cluster, another disk or another
+host is supported. Use trusted, protected connections pinned to individual
+PostgreSQL sessions. Transaction pooling and read replicas are unsuitable; a
+read replica is not an authoritative stopped source. The maintenance role needs
+full visibility, permission to lock the tables, and the privileges for the
+proposed changes on the restore, including ownership of both sequences. Ensure
+neither database nor driver logging records bind values or raw errors. Database
+commands need no API token, ignore token files, and make no HTTP call.
+
+**Preview and commit locks.** Preview and commit open one direct connection per
+database, source first then target, in READ COMMITTED with bounded connection,
+lock, statement and total waits. They try the migration advisory lock and every
+registered POP's controller fence, refusing immediately when one is busy,
+stabilize bindings, then lock the remaining tables in fixed order: `SHARE` on
+the source and preview, `SHARE ROW EXCLUSIVE` on the target for commit. They
+reread data after locking. Preview rolls both transactions back, never calls
+`nextval`, `ALTER SEQUENCE` or `setval`, and allocates no sequence value.
+Commit revalidates the comparison, applies every target write in **one**
+transaction, leaves the source read-only, and inserts one `rollback.apply` audit
+receipt last. Any failed check or write rolls everything back.
+
+**Commit outcomes.** `--commit` prints `rollback applied` with the receipt UUID
+only after a known successful commit. Running it again after success checks the
+receipt and exact postconditions and prints `already applied; 0 changes` without
+writing. If the connection is lost after COMMIT is sent, the result is
+`rollback commit outcome unknown` and exit 1; it is neither success nor failure.
+Keep both databases isolated and never start 0.29.1 on an unknown outcome.
+Repeat the same `prefixdctl rollback --commit`: under both sets of locks it
+checks the receipt and postconditions, reporting `already applied; 0 changes`
+if committed, planning again from scratch if there is no receipt and all
+blockers clear, and refusing on a mismatched receipt.
+
+**Verify is read-only.** `verify` uses two bounded REPEATABLE READ READ ONLY
+snapshots on source and target. It is only the convergence check after a known
+successful commit and old-controller startup. It checks `pg_locks`: at least
+one registered POP must hold its target fence, as must every POP with a
+live rule, unfinished withdrawal or outstanding diversion. A POP with a
+deadline, pending operation or diversion to drain in the receipt must hold
+its fence even after that work finishes. If a required fence is missing,
+check the named controllers and rerun `verify`. Other unfenced bindings
+appear in `warnings` with the POP and message `no active controller` and do
+not change the exit code. A held source fence blocks verification.
+A missing fence or pending route does not suppress access failures. Check
+all reported blockers before retrying.
+A lock does not prove controller identity. Verify
+never takes a controller fence or write lock, repairs data, advances a sequence
+or inserts an audit row. The old controller may reconcile the target while
+verification runs. A missing or mismatched receipt exits 1. For an unknown
+commit, repeat `prefixdctl rollback --commit` while both databases remain
+isolated and controllers stopped. Rerun `verify` after convergence; do not use `--commit`
+to clear pending work.
+
+**Output.** Table and JSON carry the same stable fields: `mode` (`preview`,
+`commit` or `verify`), `result`, `notice`, `activity`, `next_action`,
+`source_version`, `target_version`, `times`, `counts`, `blockers`, `warnings`,
+`per_pop`, `desired`, `outstanding`, `may_be_withdrawn_early`,
+`sequence_floors` and `receipt_id`. Blockers carry a fixed safe message and an
+optional safe ID. `times` uses UTC at microsecond precision and includes the
+latest target audit timestamp, event ingestion and mitigation creation and
+update separately (null if empty), their maximum, source 028 `applied_at`,
+comparison, target and host clocks, latest forced deadline, and target
+transaction time. Output labels these **activity, not backup time**. Counts
+show source-only operators and tokens that will not transfer, even with no
+live rules. During verification, `desired` lists surviving mitigation IDs
+by POP. `outstanding` lists due mitigation IDs, pending withdrawal operation
+IDs and undrained diversion IDs by POP. Diagnostics go to stderr; a failure
+never prints a success result. No rule bodies, endpoints, reasons, actor
+text, tokens, hashes, session data or raw database errors are printed.
+
+- Compare activity times, IDs, counts and omissions with the backup record.
+  Review proposed expiries by POP, outstanding withdrawals, account changes,
+  session and sign-in purges, and the next values for both counters. New
+  operators and tokens on the source do not transfer. Confirm that a surviving
+  local Admin can sign in on the source before shutting it down.
+- The comparison includes finished mitigations, withdrawals and diversions by
+  their stored fields, even if a POP has moved or retired, and counts finished
   records found only on the source. `acknowledgments_lost` counts mitigation
   acknowledgments missing from the restore, including those made after
-  withdrawal or expiry. Changing or removing an existing acknowledgment
-  blocks the preview. If either side still has live intent or
-  pending work, the preview also checks the rules and speaker bindings.
+  withdrawal or expiry; changing or removing an existing acknowledgment blocks.
+  If either side still has live intent or pending work, the comparison also
+  checks rules and speaker bindings.
 - **May be withdrawn early** lists surviving rules whose last detector event
   changed after the backup, except when the restored event came from the
   FastNetMon host adapter. A missing event also raises the warning. An old
   Alertmanager resolve or FastNetMon hostgroup unban could end an extended rule.
-  Watch these IDs after reopening alert delivery. Create a manual rule if one
-  is withdrawn while the attack continues. The warning does not change the
-  exit code.
+  Watch these IDs after reopening alert delivery and create a manual rule if one
+  is withdrawn while the attack continues. The warning does not change `mode`,
+  `result` or the exit code, and the receipt records these IDs for repeat
+  checks.
+- A preview with no blockers exits 0, **not** permission to start the old
+  controller. A blocker or runtime failure exits 1 with nothing written.
+  Enforce the clock gate before starting each old controller; the command
+  refuses observed clock skew of an hour or more or a host clock at or before
+  the latest forced deadline. Discard queued detector deliveries from before the
+  rollback instead of replaying them.
 
 ### Send a Corroborating Signal
 
@@ -734,6 +817,15 @@ in a body that did arrive uses code 1. A command that makes more than one
 request uses the exit code of the request that failed. `status` is the
 exception: its `GET /v1/config/settings` read only supplies the mode, so a
 failure or timeout there warns and leaves the exit code to the health request.
+
+`prefixdctl rollback` uses only exit codes 0, 1 and 2. It exits 0 only for a
+successful safe preview, `rollback applied`, `already applied; 0 changes`, or
+converged `rollback verified`. It exits 1 for every runtime failure, including
+missing or invalid env vars, connection/TLS or permission errors, busy locks or
+fences, validation or refusal, timeout, unknown commit outcome and pending or
+failed verification. Invalid command-line usage, including `--commit` with
+`verify` in either order, exits 2. Database failures never use codes 3 through
+6. See [Roll back a database](#roll-back-a-database).
 
 `update check` exits 0 for a completed comparison, including `update_available`,
 `same_version` and `ahead`. It exits 1 only when it cannot read a valid

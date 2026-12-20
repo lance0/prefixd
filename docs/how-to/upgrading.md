@@ -2150,13 +2150,17 @@ tracking. The controller replays migrations 1-3, whose statements are all
 and records the rest. Stored events, mitigations, pending withdrawals and audit
 history are not rewritten.
 
-A controlled downgrade is a restore, not an in-place rollback:
+A controlled downgrade restores a backup; it never runs an older binary against
+the migrated database. For the 0.30.0 → 0.29.1 schema pair (028 → 027), restore
+into a **separate** database and use [rollback 0.30.0 to
+0.29.1](#rollback-0300-to-0291). For other releases:
 
 1. With the newer release still running, pause inputs and drain pending cleanup
    on the original target, following the sections above for the parts of the
    schema that changed.
 2. Stop the controller.
-3. Restore the database backup taken immediately before the upgrade.
+3. Restore the database backup taken immediately before the upgrade into a
+   fresh database.
 4. Start the older binary against the restored copy, and verify that speaker
    state matches the restored intent before connecting it.
 
@@ -2182,6 +2186,251 @@ Active rows or lose pending withdrawals. Treat database disaster recovery as a
 separate coordinated restoration of controller and speaker state, with an
 explicitly reviewed version/state recovery plan; do not restore a backup as the
 routine undo step for a speaker switch.
+
+### Rollback 0.30.0 to 0.29.1
+
+This procedure hasn't been tested end to end with a live speaker yet.
+
+`prefixdctl rollback` prepares a **restored copy** of the final 0.29.1 (schema
+027) backup for startup after 0.30.0 (schema 028). It compares the restored copy
+with the stopped 0.30.0 database, then either previews the changes, applies them
+atomically to the restored copy, or verifies the result after startup. It never
+restores a backup, drops a database, runs migrations or a controller, rewrites
+configuration or calls a speaker. You restore the backup yourself into a
+separate database; only the 0.29.1 controller does the routing work.
+
+This procedure handles only the direct 028 → 027 pair. Older pairs keep the
+procedures in their release sections. Keep the stopped source **S** and the
+restored target **T** until verification finishes. Never point a controller at S
+after stopping it, and never let a controller, dashboard or management client
+reach T before commit.
+
+#### Before upgrading to 0.30.0
+
+- Stop every 0.29.1 controller and writer that shares the database, then take
+  the **final** whole-database backup, including both sequences. This is the
+  dump rollback restores; a rehearsal, hot dump or earlier dump is not a
+  substitute. Record its provenance, time and digest independently, test a full
+  restore into an isolated database, and protect the backup as a secret. Keep
+  the old 0.29.1 binary, images, configuration, and credentials stored outside
+  PostgreSQL.
+- Confirm the old configuration uses the same POPs, speaker targets, mode, VPN
+  snapshots, ownership and scrubber profiles. Prepare a maintenance role with
+  full database visibility, lock and read permissions, target DML and ownership
+  of both target sequences. Use direct, session-pinned connections with
+  protected transport; transaction pooling and read replicas are unsuitable.
+
+#### While 0.30.0 is still running
+
+- Confirm that a local Admin from the backup can still sign in on S. Rollback
+  requires at least one usable Admin with the same UUID on both databases.
+  A new account with the same username does not qualify. Review access and
+  configuration changes outside PostgreSQL separately.
+
+- Stop detector delivery, queued retries and other writers, leaving only
+  isolated operator access for draining. Withdraw every post-backup live
+  mitigation, let pending withdrawals and held unbans finish, and drain every
+  enforced scrubber diversion, including both legs. Do not drain surviving
+  ordinary protections just to make counts match. Resolve speaker faults on
+  0.30.0; never delete withdrawal rows or edit mitigation rows to get past a
+  blocker.
+- Source and target speaker bindings and the safelist must agree. Resolve a
+  changed protection on the owning release under review or abandon the
+  rollback; never remove protections to force a match.
+- Stop every 0.30.0 controller and standby across all POPs, automatic restarts,
+  CLI writers, cleanup and maintenance jobs. S must remain stopped and unchanged
+  while comparing and committing.
+
+#### Restore and preview on isolated databases
+
+Restore the final 0.29.1 backup into a fresh database T, on the same cluster,
+another disk or another host, using stop-on-error (`pg_restore` or
+`psql -X -v ON_ERROR_STOP=1`). Confirm the complete restore of both sequences
+and schema 027, and keep T unreachable by controllers and management clients.
+Never overwrite S; preserve it with its audit and withdrawal history.
+
+Set both URLs through your secret store, never command-line arguments:
+
+```bash
+export PREFIXD_ROLLBACK_SOURCE_URL='postgresql://…/stopped-028-source'
+export DATABASE_URL='postgresql://…/restored-027-target'
+```
+
+Use the **new 0.30.0** `prefixdctl` for every rollback invocation. It needs no
+API token and makes no HTTP, speaker or migration call:
+
+```bash
+prefixdctl rollback
+prefixdctl --format json rollback
+```
+
+The preview takes bounded locks on both databases, tries the migration advisory
+lock and every registered POP's controller fence, and rolls both transactions
+back. It makes no durable change and allocates no sequence value. A held fence
+blocks immediately; a table writer can cause a lock timeout. Compare the
+reported activity times (activity, not
+backup time), IDs, counts and omissions with the backup record. Exit 0 means no
+blockers were found, **not** permission to start 0.29.1; exit 1 means a blocker
+or runtime failure; exit 2 means invalid usage. With any blocker, nothing was
+written. After any restart of a controller or writer, stop everything again and
+repeat the preview.
+
+Common blockers and remedies:
+
+- A live source mitigation absent from the restored live intent, pending source
+  withdrawals, a live source unban deferral, or undrained source diversions:
+  resume S in isolation and finish those on 0.30.0, then stop S and compare
+  again. A hold deadline alone is not a deferral.
+- Changed bindings or safelist, inconsistent history or diversion identity,
+  unsupported verifier, or no usable local Admin: verify the final backup and
+  POP/target identity, resolve on the owning release, or restore the correct
+  complete backup. For a local-only retirement of enforced restored intent, keep
+  S and require separately reviewed ownership recovery; never issue a restored
+  TTL delete against a possible foreign owner. Never work around these by
+  editing rows, deleting requests or resurrecting an account.
+- Schema, layout, visibility, sequence, lock-busy, or clock refusals: check the
+  direction, complete restore, permissions, competing sessions and synchronized
+  clocks. Do not run migrations or DDL by hand.
+
+**May be withdrawn early** is a warning, not a blocker: surviving rules whose
+last detector event changed after the backup, except when the restored event
+came from the FastNetMon host adapter, may be ended by an old Alertmanager
+resolve or FastNetMon hostgroup unban. The warning does not change the exit
+code. T does not have events stored after the backup, so a detector that resends
+one is treated as sending it for the first time. Discard queued detector
+deliveries from before the rollback instead of replaying them, then let
+detectors report current attacks. Watch the listed rules after reopening alert
+delivery, and create a manual rule if one is withdrawn while an attack
+continues. Never patch `last_event_id` or force-expire a rule to clear the
+warning.
+
+#### Commit and enforce the clock gate
+
+```bash
+prefixdctl rollback --commit
+prefixdctl --format json rollback --commit
+```
+
+`--commit` makes a fresh locked comparison; it does not reuse a preview. If
+safe, it applies every target change in **one** transaction on T, leaving S
+read-only, and inserts one `rollback.apply` audit receipt last. It prints
+`rollback applied` with the receipt UUID only after a known successful commit.
+Running it again after success prints `already applied; 0 changes` after
+checking the receipt and exact postconditions; it changes nothing. There is no
+force or partial switch. A failed check or write rolls back everything.
+
+For an already due rule or one retired on S, the command sets expiry to the
+earliest of T's existing expiry, creation time and transaction time minus one
+hour. Other rules keep the earlier of the two expiries. It never extends a rule
+or changes its revision, status or pending request. The old controller finishes
+restored pending operations under their original IDs. Otherwise the old audit
+records TTL expiry, not the actor who withdrew the rule on S. Keep S for that
+history. The receipt records the affected IDs, deadlines, counts, next
+sequence values and checksums, not a copy of the rules or credentials.
+Verification allows only diversions outstanding at commit to drain. Finished
+diversions must stay unchanged. A live mitigation keeps its reason until a
+withdrawal completes. Expiry preserves the original reason.
+
+If the connection is lost after COMMIT is sent, the outcome is **unknown**, not
+success or failure. The command exits 1 and reports `rollback commit outcome
+unknown`. Keep both databases isolated and never start 0.29.1 on an unknown
+outcome. Restore connectivity and repeat the same `prefixdctl rollback --commit`.
+Under both sets of locks it checks the receipt and postconditions: a committed
+rollback reports `already applied; 0 changes`; with no receipt and all blockers
+clear it plans and commits again from scratch; a receipt or state that does not
+match refuses rather than repairing by guess.
+
+Compare the CLI UTC with both database clocks before startup. The command
+displays the latest forced deadline and the target transaction time and refuses
+observed absolute skew of an hour or more, or a host clock at or before the
+latest forced deadline. Run it from the intended controller host where possible
+with synchronized clocks. Before starting **each** 0.29.1 process, independently
+check that the host UTC is strictly greater than every forced deadline and
+synchronized with the database; equality is not sufficient. If a host is an
+hour or more behind, keep it stopped, synchronize it and recheck. CLI success
+cannot certify another host's clock.
+
+#### Start 0.29.1 and verify
+
+After a known successful commit and the clock gate, point only the **0.29.1**
+controllers at T, using their original mode. Do not run 0.30.0 on T, even as
+standby, and do not use a dry-run detour. Keep ingress closed, including
+dashboard sign-ins. Wait for active fence acquisition, reconciliation and
+scrubber ticks; the old controller drains restored diversions, completes
+restored pending requests and processes the forced expiries through its own TTL
+path. Check speaker state separately before reopening.
+
+```bash
+prefixdctl rollback verify
+prefixdctl --format json rollback verify
+```
+
+`verify` is a strictly read-only convergence check after a known successful
+commit and old startup. At least one registered POP must hold its fence on T.
+Every POP with a live rule, unfinished withdrawal or outstanding diversion
+must hold its fence. The same applies to any POP with a deadline, pending
+operation or diversion to drain in the receipt, even after that work finishes.
+Check the controllers for any POPs reported as missing a required fence, then
+rerun `verify`. A retired POP can still have a binding. For bindings without
+work, `no active controller` is a warning, not a blocker. A held fence on S
+still blocks verification.
+
+`verify` observes fences but never takes write locks, writes, repairs,
+advances sequences or inserts audit rows. Passing `--commit` before or after
+`verify` is a usage error, exit 2. If there's no valid receipt and the commit
+outcome is unknown, keep both databases isolated and repeat
+`prefixdctl rollback --commit` before startup.
+
+Exit 0 confirms the required fences and database work. It does not mean the
+controller has run its first reconciliation pass against the speaker. Exit 1
+means verification is pending or failed. A restored diversion takes about two
+minutes to drain, so `pending` is normal during that time.
+If `verify` also reports an access failure, investigate it now. Waiting for
+a fence or a diversion to drain will not fix it.
+
+Check the reported outstanding IDs and POPs, let the old controller
+retry, repair speaker connectivity or isolate the discrepancy, and rerun
+`verify`; do not repeat `--commit` to clear pending work. Verify checks the
+receipt and IDs, terminal states, no unresolved requests or outstanding
+diversions, desired rules by POP, no unexpected live IDs, purged sessions,
+grants and logins, revoked tokens, surviving operators, directory tombstones
+and cutoffs, and sequence floors without consuming a value. It cannot prove a
+route was never sent.
+
+#### Check speakers and access before reopening
+
+Database verification is not a speaker receipt. For each POP, compare the
+desired rules in both directions, including siblings on the same victim and
+foreign rules that must remain untouched, and check exact family, NLRI, action,
+owner and peer. With rustbgpd, check retained local intent, the accepted RIB,
+`rbgp flowspec advertised` for global and configured VPN IPv4/IPv6 families, and
+`rbgp rib --prefix … advertised` for frozen blackhole host routes, plus both
+diversion legs and lease recovery. Leased rules can disappear during downtime
+(60 seconds by default); unleased rules on either backend can outlive their
+TTL. With GoBGP, check the accepted global IPv4/IPv6 FlowSpec RIB and each
+peer's Adj-RIB-Out; GoBGP has no VPN, blackhole or lease claim. A failed or
+ambiguous delete stays pending, blocks replacement and must converge; never
+clear it by hand.
+
+Before the first sign-in, confirm that T has no dashboard sessions, directory
+grants or outstanding login attempts. Test in isolation that old cookies,
+outstanding callbacks, revoked tokens and superseded passwords fail. A surviving
+local account uses its **current password from S**: rollback copies the validated
+verifier, not a temporary password. It deletes removed local accounts and
+their preferences and never imports new accounts or tokens. Tokens missing or
+revoked on S stay unusable, even if they had already expired on T.
+
+A directory deletion or advanced sign-in cutoff on S leaves a tombstone on T
+and removes the identity's preferences, even if the user signed in again on S.
+A fresh authorized sign-in can restore that identity. Deny access at the IdP
+for permanent removal. Test fresh authorized access and unchanged tokens.
+
+Discard queued detector deliveries from before the rollback, even if no rules
+were listed as **may be withdrawn early**. Reopen ingress and detector delivery
+only after database verification, speaker checks and access checks pass.
+Once T has started, do not switch back to S without a separate recovery
+decision. Retain the receipt, both backups and the evidence under the incident
+retention policy.
 
 ---
 
@@ -2232,8 +2481,11 @@ GoBGP rule, can outlive their TTL during the stop. See
 [Controller restart](#controller-restart).
 
 **Downgrade only by restore.** 0.29.1 refuses to start on schema version 28.
-Follow [database schema version and downgrade](#database-schema-version-and-downgrade)
-with the backup from step 3. Do not edit `schema_migrations`.
+Restore the final pre-upgrade backup into a separate database and follow
+[rollback 0.30.0 to 0.29.1](#rollback-0300-to-0291), or the
+[database schema version and downgrade](#database-schema-version-and-downgrade)
+rules for other releases. Do not start 0.29.1 against the migrated database or
+edit `schema_migrations`.
 
 **What changes with holds off.** Holds are off by default, and an unban still
 withdraws at once. These changes apply anyway:
