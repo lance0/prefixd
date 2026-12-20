@@ -3,15 +3,19 @@ use crate::db::{MockRepository, RepositoryTrait};
 
 #[path = "return_leg_tests.rs"]
 mod return_leg;
+#[path = "turn_tests.rs"]
+mod turns;
 use async_trait::async_trait;
 use std::sync::{
     Mutex as StdMutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 
+/// The POP of `configs/prefixd.yaml`.
+const POP: &str = "iad1";
+
 struct Fake {
-    repo: Arc<MockRepository>,
-    pop: String,
+    repo: Arc<dyn RepositoryTrait>,
     rows: StdMutex<HashMap<String, (GuardedRule, Instant)>>,
     other_matches: StdMutex<Vec<FlowSpecNlri>>,
     windows: StdMutex<HashMap<u64, (String, Instant)>>,
@@ -33,10 +37,35 @@ struct Fake {
     fail_add: StdMutex<HashMap<String, bool>>,
     /// Next delete at this key reports an unknown outcome without deleting.
     fail_delete: StdMutex<std::collections::HashSet<String>>,
+    /// Keys of attempted guarded deletes, in dispatch order.
+    deleted: StdMutex<Vec<String>>,
     /// Committed export peers reported for a key.
     exports: StdMutex<HashMap<String, Vec<String>>>,
 }
 impl Fake {
+    fn new(repo: Arc<dyn RepositoryTrait>) -> Self {
+        Self {
+            repo,
+            rows: Default::default(),
+            other_matches: Default::default(),
+            windows: Default::default(),
+            sequence: AtomicU64::new(1),
+            writes: Default::default(),
+            queue_add: Default::default(),
+            queued: Default::default(),
+            stall_add: Default::default(),
+            gate: Default::default(),
+            reads: Default::default(),
+            renewals: Default::default(),
+            export_reads: Default::default(),
+            export_delay: Default::default(),
+            added: Default::default(),
+            fail_add: Default::default(),
+            fail_delete: Default::default(),
+            deleted: Default::default(),
+            exports: Default::default(),
+        }
+    }
     fn live_window(&self, owner: &str, stamp: GuardedStamp) -> Result<Instant> {
         self.windows
             .lock()
@@ -152,7 +181,7 @@ impl GuardedFlowSpecSpeaker for Fake {
         window: GuardedStamp,
         _: u32,
     ) -> Result<GuardedStamp> {
-        let durable = self.repo.list_diversions(&self.pop).await?;
+        let durable = self.repo.list_diversions(POP).await?;
         assert!(
             durable
                 .iter()
@@ -211,6 +240,7 @@ impl GuardedFlowSpecSpeaker for Fake {
         self.writes.fetch_add(1, SeqCst);
         let mut rows = self.rows.lock().unwrap();
         let key = rule.nlri.compute_hash();
+        self.deleted.lock().unwrap().push(key.clone());
         if self.fail_delete.lock().unwrap().remove(&key) {
             return Err(PrefixdError::Internal("unknown delete outcome".into()));
         }
@@ -267,6 +297,17 @@ fn profile(id: &str) -> ScrubberProfile {
     }
 }
 async fn fixture(mode: OperationMode) -> (Arc<AppState>, Arc<MockRepository>, Arc<Fake>) {
+    let repo = Arc::new(MockRepository::new());
+    let fake = Arc::new(Fake::new(repo.clone()));
+    let state = state_on(mode, repo.clone(), fake.clone()).await;
+    (state, repo, fake)
+}
+/// One controller process on this database and speaker.
+async fn state_on(
+    mode: OperationMode,
+    repo: Arc<dyn RepositoryTrait>,
+    fake: Arc<Fake>,
+) -> Arc<AppState> {
     let mut settings: crate::config::Settings =
         crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
     settings.mode = mode;
@@ -281,28 +322,6 @@ async fn fixture(mode: OperationMode) -> (Arc<AppState>, Arc<MockRepository>, Ar
         profiles: vec![profile("a"), profile("b")],
         readiness_ca_cert: None,
     };
-    let repo = Arc::new(MockRepository::new());
-    let fake = Arc::new(Fake {
-        repo: repo.clone(),
-        pop: settings.pop.clone(),
-        rows: Default::default(),
-        other_matches: Default::default(),
-        windows: Default::default(),
-        sequence: AtomicU64::new(1),
-        writes: AtomicUsize::new(0),
-        queue_add: AtomicBool::new(false),
-        queued: Default::default(),
-        stall_add: AtomicBool::new(false),
-        gate: Default::default(),
-        reads: AtomicUsize::new(0),
-        renewals: AtomicUsize::new(0),
-        export_reads: AtomicUsize::new(0),
-        export_delay: AtomicU64::new(0),
-        added: Default::default(),
-        fail_add: Default::default(),
-        fail_delete: Default::default(),
-        exports: Default::default(),
-    });
     let binding = repo
         .register_speaker_target(
             &settings.pop,
@@ -315,18 +334,17 @@ async fn fixture(mode: OperationMode) -> (Arc<AppState>, Arc<MockRepository>, Ar
         crate::config::parse_yaml(include_str!("../../configs/inventory.yaml")).unwrap();
     let playbooks =
         crate::config::parse_yaml(include_str!("../../configs/playbooks.yaml")).unwrap();
-    let state = AppState::new(
+    AppState::new(
         settings,
         crate::config::Inventory::new(inventory.customers),
         playbooks,
-        repo.clone(),
-        fake.clone(),
+        repo,
+        fake,
         std::path::PathBuf::new(),
     )
     .unwrap()
     .with_speaker_binding(binding)
-    .unwrap();
-    (state, repo, fake)
+    .unwrap()
 }
 fn request(profile: &str, host: u8) -> super::super::api::CreateDiversion {
     super::super::api::CreateDiversion {

@@ -11,13 +11,17 @@ fn return_leg() -> ReturnLeg {
 }
 
 /// Profile `a` carries a return leg; profile `b` does not.
-async fn pair_fixture() -> (Arc<AppState>, Arc<MockRepository>, Arc<Fake>) {
+pub(super) async fn pair_fixture() -> (Arc<AppState>, Arc<MockRepository>, Arc<Fake>) {
     let (mut state, repo, fake) = fixture(OperationMode::Enforced).await;
-    let settings = &mut Arc::get_mut(&mut state).unwrap().settings;
-    settings.scrubber.profiles[0].return_leg = Some(return_leg());
-    settings.guardrails.allow_src_prefix_match = true;
+    with_return_leg(&mut state);
     ready(&state).await;
     (state, repo, fake)
+}
+
+pub(super) fn with_return_leg(state: &mut Arc<AppState>) {
+    let settings = &mut Arc::get_mut(state).unwrap().settings;
+    settings.scrubber.profiles[0].return_leg = Some(return_leg());
+    settings.guardrails.allow_src_prefix_match = true;
 }
 
 /// The inbound and return keys of a pair.

@@ -3893,6 +3893,7 @@ mod unban_plan_under_lock {
     //! ADR 036: a pending immutable withdrawal wins over an in-hold deferral,
     //! and a new deferral versions the row it changes.
     use super::*;
+    use crate::db::turn_tests::while_waiting;
     use crate::domain::{
         ActionParams, AttackEventInput, AttackVector, DeferredUnban, MatchCriteria,
         MitigationIntent, PreparedDetectorDeferral, UnbanCommitGuard, UnbanPlanOutcome,
@@ -3974,40 +3975,6 @@ mod unban_plan_under_lock {
                 .expect("the ban records the hold"),
             already_deferred: false,
         }
-    }
-
-    /// Runs `meanwhile` once a statement like `query` waits for a lock, then
-    /// returns the writer's result. The wait is shorter than the writer's
-    /// five-second lock timeout; a writer that never waits fails at once.
-    async fn while_waiting<T: std::fmt::Debug>(
-        pool: &PgPool,
-        query: &str,
-        writer: impl Future<Output = T>,
-        meanwhile: impl Future<Output = ()>,
-    ) -> T {
-        tokio::pin!(writer);
-        let waiting = async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid())",
-            )
-            .bind(query)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-            {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::select! {
-            result = &mut writer => panic!("the writer never waited for the lock: {result:?}"),
-            seen = tokio::time::timeout(Duration::from_secs(3), waiting) => {
-                seen.expect("the writer waits for the lock");
-            }
-        }
-        meanwhile.await;
-        tokio::time::timeout(Duration::from_secs(10), writer)
-            .await
-            .expect("the writer finishes")
     }
 
     #[tokio::test]

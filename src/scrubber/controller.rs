@@ -1717,6 +1717,19 @@ impl ScrubberController {
         Ok(())
     }
 
+    /// Run one pass, and latch every profile unless it completed in its budget.
+    async fn within_budget(state: &AppState, pass: impl Future<Output = Result<()>>) {
+        let budget = Duration::from_secs(PASS_BUDGET_SECONDS);
+        if !matches!(tokio::time::timeout(budget, pass).await, Ok(Ok(()))) {
+            Self::latch_all(
+                &mut *state.scrubber.runtime.lock().await,
+                "scrubber reconciliation incomplete",
+            );
+            crate::observability::metrics::SCRUBBER_LIFECYCLE_FAILURES.inc();
+            tracing::warn!("scrubber profiles latched after incomplete reconciliation");
+        }
+    }
+
     pub async fn run(state: Arc<AppState>) {
         let mut shutdown = state.subscribe_shutdown();
         let mut interval = tokio::time::interval(Duration::from_secs(PASS_PERIOD_SECONDS));
@@ -1725,11 +1738,7 @@ impl ScrubberController {
             tokio::select! {
                 _=shutdown.recv()=>break,
                 _=interval.tick()=>{
-                    if !matches!(tokio::time::timeout(Duration::from_secs(PASS_BUDGET_SECONDS),state.scrubber.tick(&state)).await,Ok(Ok(()))) {
-                        Self::latch_all(&mut *state.scrubber.runtime.lock().await,"scrubber reconciliation incomplete");
-                        crate::observability::metrics::SCRUBBER_LIFECYCLE_FAILURES.inc();
-                        tracing::warn!("scrubber profiles latched after incomplete reconciliation");
-                    }
+                    Self::within_budget(&state, state.scrubber.tick(&state)).await;
                 }
             }
         }

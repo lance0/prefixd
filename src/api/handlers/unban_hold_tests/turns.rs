@@ -1013,3 +1013,83 @@ async fn a_late_check_is_not_answered_by_an_ended_turn() {
         assert_eq!(status, expected, "{body}");
     }
 }
+
+/// The turn ends while the admission waits in the database, right before its
+/// COMMIT. Nothing is stored, sent or published, and the answer is `503` rather
+/// than an unconfirmed creation. The next turn creates the mitigation once.
+#[tokio::test]
+async fn a_creation_that_outlived_its_turn_in_the_database_stores_nothing() {
+    for origin in CREATIONS.into_iter().chain(["detector blackhole"]) {
+        for regained in [false, true] {
+            let case = format!("{origin}, regained {regained}");
+            let f = fixture_with(0, 600, |settings| {
+                settings.http.auth.mode = crate::config::AuthMode::None;
+                settings.blackhole.enabled = true;
+                settings.blackhole.detector_sources = vec![SOURCE.into()];
+                settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+            });
+            let kind = match origin {
+                "detector" => Some("discard"),
+                "detector blackhole" => Some("blackhole"),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                *f.state.playbooks.write().await = playbook(kind);
+            }
+            let attempt = async || match kind {
+                Some(kind) => match detect(&f, kind, "b1").await {
+                    Ok(_) => StatusCode::ACCEPTED,
+                    Err(error) => error.status_code(),
+                },
+                None => create(&f, origin).await.0,
+            };
+            let mut feed = f.state.ws_broadcast.subscribe();
+            *f.repo.before_admission_commit.lock().unwrap() = Some(Box::new(lose(&f, regained)));
+            assert_eq!(attempt().await, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert!(rows(&f).await.is_empty(), "{case}");
+            assert!(audit(&f).await.is_empty(), "{case}");
+            assert_eq!(f.speaker.all_adds(), 0, "{case}");
+            let mut told = std::iter::from_fn(|| feed.try_recv().ok());
+            assert!(
+                !told.any(|message| matches!(
+                    message,
+                    crate::ws::WsMessage::MitigationCreated { .. }
+                )),
+                "{case}"
+            );
+
+            f.state.fence.set(true);
+            assert!(attempt().await.is_success(), "{case}");
+            assert_eq!(rows(&f).await.len(), 1, "{case}");
+            assert_eq!(f.speaker.all_adds(), 1, "{case}");
+        }
+    }
+}
+
+/// The same for a detector event that extends a stored mitigation.
+#[tokio::test]
+async fn an_extension_that_outlived_its_turn_in_the_database_stores_nothing() {
+    for regained in [false, true] {
+        let f = api();
+        detect(&f, "discard", "b1").await.unwrap();
+        let before = only_row(&f).await;
+        let audited = audit(&f).await.len();
+        let mut feed = f.state.ws_broadcast.subscribe();
+        *f.repo.before_extension_commit.lock().unwrap() = Some(Box::new(lose(&f, regained)));
+        let refused = detect(&f, "discard", "b2").await.unwrap_err();
+        assert!(matches!(refused, PrefixdError::Standby), "{refused}");
+        assert_eq!(only_row(&f).await, before);
+        assert_eq!(audit(&f).await.len(), audited);
+        let mut told = std::iter::from_fn(|| feed.try_recv().ok());
+        assert!(
+            !told.any(|message| matches!(message, crate::ws::WsMessage::MitigationUpdated { .. }))
+        );
+
+        f.state.fence.set(true);
+        detect(&f, "discard", "b2").await.unwrap();
+        let after = only_row(&f).await;
+        assert_ne!(after.last_event_id, before.last_event_id);
+        assert_eq!(after.mitigation_id, before.mitigation_id);
+        assert_eq!(f.speaker.all_adds(), 1);
+    }
+}

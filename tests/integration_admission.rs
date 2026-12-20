@@ -451,3 +451,176 @@ async fn postgres_detector_prefix_quota_is_atomic_and_detector_only() {
 async fn mock_detector_prefix_quota_is_atomic_and_detector_only() {
     exercise_atomic_detector_prefix_quota(Arc::new(prefixd::db::MockRepository::new())).await;
 }
+
+/// A connection through which PostgreSQL's answer to one statement can be
+/// withheld: the server has run it, and the client still waits.
+struct Delayed {
+    pool: sqlx::PgPool,
+    statement: Arc<std::sync::Mutex<Option<&'static str>>>,
+    answered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+impl Delayed {
+    async fn new(database: &sqlx::PgPool) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let options = database.connect_options().as_ref().clone();
+        let upstream = format!("{}:{}", options.get_host(), options.get_port());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let statement = Arc::new(std::sync::Mutex::new(None::<&'static str>));
+        let (answered, release) = <(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>::default();
+        let (due, seen, go) = (statement.clone(), answered.clone(), release.clone());
+        tokio::spawn(async move {
+            let (client, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            let withhold = Arc::new(AtomicBool::new(false));
+            let sent = withhold.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(count @ 1..) = from_client.read(&mut buffer).await {
+                    let bytes = &buffer[..count];
+                    let matches = |text: &mut &str| {
+                        bytes
+                            .windows(text.len())
+                            .any(|part| part == text.as_bytes())
+                    };
+                    if due.lock().unwrap().take_if(matches).is_some() {
+                        sent.store(true, SeqCst);
+                    }
+                    to_server.write_all(bytes).await.unwrap();
+                }
+            });
+            let mut buffer = vec![0; 1 << 16];
+            while let Ok(count @ 1..) = from_server.read(&mut buffer).await {
+                if withhold.swap(false, SeqCst) {
+                    seen.notify_one();
+                    go.notified().await;
+                }
+                if to_client.write_all(&buffer[..count]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options.host("127.0.0.1").port(port))
+            .await
+            .unwrap();
+        Self {
+            pool,
+            statement,
+            answered,
+            release,
+        }
+    }
+
+    /// The server state and statement limit of the connection once it is reused.
+    async fn reused(&self, database: &sqlx::PgPool) -> (String, String) {
+        let mut connection =
+            tokio::time::timeout(std::time::Duration::from_secs(5), self.pool.acquire())
+                .await
+                .expect("the connection returns to the pool")
+                .unwrap();
+        let (pid, limit): (i32, String) =
+            sqlx::query_as("SELECT pg_backend_pid(), current_setting('statement_timeout')")
+                .fetch_one(&mut *connection)
+                .await
+                .unwrap();
+        let state = sqlx::query_scalar("SELECT state FROM pg_stat_activity WHERE pid = $1")
+            .bind(pid)
+            .fetch_one(database)
+            .await
+            .unwrap();
+        (state, limit)
+    }
+}
+
+/// Repository transactions are dropped at any point, also between sending BEGIN
+/// and its reply, and rely on sqlx to roll that transaction back before the pool
+/// hands out the connection again. This guards that behavior of sqlx. BEGIN as
+/// an ordinary statement, which sqlx cannot track, shows that a leak is seen.
+#[tokio::test]
+async fn a_cancelled_begin_never_leaves_a_pooled_transaction_open() {
+    use sqlx::Executor;
+
+    let ctx = common::TestContext::new().await;
+    for (begin, expected) in [
+        ("write", "idle"),
+        ("bounded read", "idle"),
+        ("untracked", "idle in transaction"),
+    ] {
+        let delayed = Delayed::new(&ctx.pool).await;
+        *delayed.statement.lock().unwrap() = Some("BEGIN");
+        let repository = Arc::new(prefixd::db::Repository::new(delayed.pool.clone()));
+        {
+            let cancelled = async {
+                match begin {
+                    "write" => {
+                        let replay = repository.find_unban_replay("pop", "source", "event");
+                        replay.await.map(|_| ())
+                    }
+                    "bounded read" => {
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                        let view = repository.clone().for_bounded_reads(deadline).unwrap();
+                        view.get_mitigation(uuid::Uuid::new_v4()).await.map(|_| ())
+                    }
+                    _ => {
+                        let mut connection = delayed.pool.acquire().await.unwrap();
+                        connection.execute("BEGIN").await.unwrap();
+                        Ok(())
+                    }
+                }
+            };
+            tokio::pin!(cancelled);
+            tokio::select! {
+                done = &mut cancelled => panic!("{begin}: BEGIN was answered: {done:?}"),
+                () = delayed.answered.notified() => {}
+            }
+        }
+        delayed.release.notify_one();
+        assert_eq!(delayed.reused(&ctx.pool).await.0, expected, "{begin}");
+    }
+}
+
+/// The deadline of a bounded read covers the wait for a connection, BEGIN and
+/// the statement that sets its limit, and leaves nothing behind.
+#[tokio::test]
+async fn a_bounded_read_deadline_covers_its_whole_setup() {
+    let ctx = common::TestContext::new().await;
+    for stalled in ["pool", "BEGIN", "set_config"] {
+        let delayed = Delayed::new(&ctx.pool).await;
+        let repository = Arc::new(prefixd::db::Repository::new(delayed.pool.clone()));
+        let occupied = match stalled {
+            "pool" => Some(delayed.pool.acquire().await.unwrap()),
+            statement => {
+                *delayed.statement.lock().unwrap() = Some(statement);
+                None
+            }
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let view = repository.for_bounded_reads(deadline).unwrap();
+        let read = view.get_mitigation(uuid::Uuid::new_v4());
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+            .await
+            .unwrap_or_else(|_| panic!("{stalled}: the deadline did not end the read"));
+        assert!(
+            matches!(
+                outcome,
+                Err(prefixd::error::PrefixdError::Database(
+                    sqlx::Error::PoolTimedOut
+                ))
+            ),
+            "{stalled}: {outcome:?}"
+        );
+        drop(occupied);
+        delayed.release.notify_one();
+        let reused = delayed.reused(&ctx.pool).await;
+        assert_eq!(reused, ("idle".into(), "0".into()), "{stalled}");
+    }
+}
