@@ -528,7 +528,7 @@ one rule for one CIDR, regardless of its address count.
 
 `max_ports` applies to the destination-port list and the source-port list
 separately: a rule with five of each passes the default. A list over the cap
-is refused with `422`, never truncated. Duplicate source ports count once. A
+is refused with `422`, never truncated. Repeated ports count once in each list. A
 detector's `from_event` source ports are split into rules of at most
 `max_ports` ports, so the 20-port library becomes four source-port rules at
 the default.

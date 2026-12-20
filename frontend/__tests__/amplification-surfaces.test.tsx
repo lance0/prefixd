@@ -210,6 +210,11 @@ describe("manual rule validation", () => {
     expect(validateRule({ ...validForm, ...change }, guardrails)[field]).toContain(message)
   })
 
+  it("counts repeated destination ports once", () => {
+    expect(validateRule({ ...validForm, dstPorts: "1,2,3,4,5,1" }, { maxPorts: 5 })).toEqual({})
+    expect(validateRule({ ...validForm, dstPorts: "1,2,3,4,5,6,1" }, { maxPorts: 5 }).dstPorts).toContain("Too many ports: 6")
+  })
+
   it("accepts each component once its guardrail allows it", () => {
     const allowed = { maxPorts: 8, allowFragmentMatch: true, allowPacketLengthMatch: true }
     expect(validateRule(validForm, allowed)).toEqual({})

@@ -1,13 +1,11 @@
 //! Qualification against an owned, immutable GoBGP 4.10.0 fixture on Linux.
 //! Run `scripts/test-gobgp.sh`; no ambient speaker endpoint is accepted.
 #![cfg(target_os = "linux")]
-#[path = "common/authority.rs"]
-mod authority;
-
+mod common;
 #[path = "common/speaker_contract.rs"]
 mod contract;
-#[path = "common/gobgp.rs"]
-mod fixture;
+
+use common::{authority, gobgp as fixture};
 
 use prefixd::bgp::{FlowSpecReader, FlowSpecWriter, GoBgpAnnouncer};
 use prefixd::domain::{FlowSpecAction, FlowSpecNlri, FlowSpecRule};
@@ -766,6 +764,21 @@ async fn real_peers_receive_exact_actions_and_do_not_hide_nonselected_local_path
 #[cfg(feature = "test-utils")]
 #[path = "common/destination_lifecycle.rs"]
 mod destination_lifecycle;
+
+#[cfg(feature = "test-utils")]
+#[path = "common/destination_upgrade.rs"]
+mod destination_upgrade;
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+#[ignore = "requires Docker on Linux; run scripts/test-gobgp.sh"]
+async fn destination_port_repeats_survive_upgrade() {
+    let fixture = fixture::Speaker::start().await;
+    let mut bgp = common::test_settings().bgp;
+    bgp.mode = prefixd::config::BgpMode::Gobgp;
+    bgp.gobgp_grpc = fixture.endpoint.clone();
+    destination_upgrade::run(bgp, std::sync::Arc::new(fixture.connect().await)).await;
+}
 
 #[cfg(feature = "test-utils")]
 #[tokio::test]
