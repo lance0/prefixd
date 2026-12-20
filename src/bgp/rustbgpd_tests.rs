@@ -4388,7 +4388,7 @@ impl pb::rib_service_server::RibService for LeasedRepairHandle {
         auth(&request)?;
         let request = request.into_inner();
         let state = self.state.lock().unwrap();
-        let received_routes = state
+        let received_routes: Vec<pb::ReceivedFlowSpecRouteEntry> = state
             .flowspec
             .iter()
             .filter(|entry| entry.request.afi_safi == request.afi_safi)
@@ -4420,9 +4420,15 @@ impl pb::rib_service_server::RibService for LeasedRepairHandle {
                 }
             })
             .collect();
+        let total_count = received_routes.len() as u64;
         Ok(Response::new(pb::ListFlowSpecResponse {
             received_view: true,
             received_routes,
+            total_count,
+            page_version: Some(pb::RoutePageVersion {
+                epoch: 1,
+                generation: 7,
+            }),
             ..Default::default()
         }))
     }
