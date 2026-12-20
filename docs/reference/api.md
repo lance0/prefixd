@@ -488,6 +488,12 @@ stands, its `withdraw` audit entry names the deferred operation in
 `superseded_deferral`. The hold is off by default, so an unconfigured
 deployment sees `withdrawn` as before.
 
+Deferring an unban writes an `unban_deferred` audit entry targeting the
+mitigation, with `operation_id`, `source`, `unban_event_id` and `hold_until`.
+Clearing it writes `unban_deferral_cleared` targeting the mitigation, with
+`operation_id`, `unban_event_id` and `cleared_by`; the entry's actor records
+who cleared it.
+
 A resend of a deferred unban answers `unban_deferred` while any of its targets
 is still deferred, and `withdrawn` once none is. That includes a target that a
 later ban or an operator extension has reclaimed, so `withdrawn` on a resend
@@ -889,6 +895,8 @@ and no partial CSV. CSV timestamps remain UTC.
       "acknowledged_at": null,
       "acknowledged_by": null,
       "origin_mode": "enforced",
+      "unban_hold_until": null,
+      "deferred_by": null,
       "correlation": null
     }
   ],
@@ -922,6 +930,12 @@ omit it, which means no TCP flags component.
 `dry-run` for a simulation that prefixd never announced, or `enforced`. It is
 `null` for rows created before origin tracking that startup has not tagged;
 treat `null` as unknown, never as enforced. The field is always present.
+
+`unban_hold_until` is the detector-unban hold deadline recorded on the row, or
+`null` when no hold applies. While an active mitigation has a deferred unban,
+`deferred_by` is an object with `operation_id`, `event_id`, `source` and
+`deferred_at`; it is `null` otherwise, including on terminal rows. A deferral
+lowers `expires_at` to `unban_hold_until`.
 
 When a mitigation was created via multi-source corroboration (correlation engine enabled), the `correlation` field contains context about the decision:
 

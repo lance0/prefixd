@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/tooltip"
 import { useConfigInventory, useMitigations, usePops } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { getAllMitigations, apiErrorStatus, formatRoutingScope, withdrawMitigation, bulkWithdrawMitigations, type Mitigation } from "@/lib/api"
+import { getAllMitigations, formatRoutingScope, withdrawMitigation, requestOutcomeUnknown, withdrawalUnknownOutcomeMessage, bulkWithdrawMitigations, type Mitigation } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { downloadCsv } from "@/lib/csv"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
@@ -208,7 +208,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
 
       return true
     } catch (e) {
-      setWithdrawError(e instanceof Error ? e.message : "Failed to withdraw")
+      const error = e instanceof Error ? e : new Error("Failed to withdraw")
+      setWithdrawError(requestOutcomeUnknown(error) ? withdrawalUnknownOutcomeMessage(1) : error.message)
 
       return false
     }
@@ -331,14 +332,13 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
       return false
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Bulk withdraw failed")
-      const status = apiErrorStatus(error)
 
-      if (status === null || status === 502 || status === 504) {
+      if (requestOutcomeUnknown(error)) {
         const nextOutcomes = new Map(bulkOutcomes)
 
         for (const id of idsToSend) nextOutcomes.set(id, { kind: "unknown" })
         setBulkOutcomes(nextOutcomes)
-        setBulkWithdrawError(`No response arrived from the controller. The outcome is unknown for ${idsToSend.length} target${idsToSend.length === 1 ? "" : "s"} in this attempt.`)
+        setBulkWithdrawError(withdrawalUnknownOutcomeMessage(idsToSend.length))
       } else {
         setBulkWithdrawError(error.message)
       }

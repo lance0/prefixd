@@ -39,6 +39,17 @@ export function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject }
 }
 
+/** Route AbortSignal.timeout through the fake timer clock in Node/jsdom. */
+export function timeoutWithTestClock() {
+  return vi.spyOn(AbortSignal, "timeout").mockImplementation((milliseconds) => {
+    const controller = new AbortController()
+
+    setTimeout(() => controller.abort(new DOMException("The operation timed out.", "TimeoutError")), milliseconds)
+
+    return controller.signal
+  })
+}
+
 /**
  * A scripted controller behind the dashboard's real fetch path. Routes are keyed by
  * method and path ("GET /v1/health"); an unrouted request answers 404 like a missing
@@ -72,14 +83,29 @@ export function useFakeController(): FakeController {
     const handler = routes.get(`${method} ${path}`)
 
     if (!handler) return failure(404, `no fake route for ${method} ${path}`)
-    const signal = aborted.signal
+    const callerSignal = init?.signal
 
-    return Promise.race([
-      handler(request),
-      new Promise<never>((_, reject) => {
-        signal.addEventListener("abort", () => reject(new DOMException("test ended", "AbortError")))
-      }),
-    ])
+    if (callerSignal?.aborted) throw callerSignal.reason ?? new DOMException("request aborted", "AbortError")
+    const abortSignals: [AbortSignal, string][] = [[aborted.signal, "test ended"]]
+
+    if (callerSignal) abortSignals.push([callerSignal, "request aborted"])
+    const cleanups: (() => void)[] = []
+
+    const aborts = abortSignals.map(([signal, message]) => {
+      const { promise, reject } = Promise.withResolvers<never>()
+      const onAbort = () => reject(signal.reason ?? new DOMException(message, "AbortError"))
+
+      signal.addEventListener("abort", onAbort, { once: true })
+      cleanups.push(() => signal.removeEventListener("abort", onAbort))
+
+      return promise
+    })
+
+    try {
+      return await Promise.race([handler(request), ...aborts])
+    } finally {
+      for (const cleanup of cleanups) cleanup()
+    }
   }
 
   beforeEach(() => {

@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Give dashboard API requests and nginx matching timeouts.** The dashboard
+  now ends API requests after 60 seconds by default, after 60 seconds plus 3
+  seconds per target, up to 290 seconds, for a bulk withdrawal, and after 70
+  seconds for an alert destination test. The shipped
+  `configs/nginx.conf` gives `/api/prefixd/` and `/v1/` a 600-second read
+  timeout and keeps `/v1/ws/feed` in its own long-lived location. If you keep
+  your own nginx or proxy configuration, add the `/api/prefixd/` location with
+  a 600-second read timeout; otherwise large bulk withdrawals are cut off after
+  the proxy's 60-second default and shown as unknown. Splitting the WebSocket
+  route is optional for your own configuration. See
+  [HTTPS via nginx](docs/how-to/deployment.md#https-via-nginx-recommended-for-production).
 - **Detector unban holds are opt-in.** `timers.unban_hold_seconds` and a
   playbook `unban_hold_seconds` hold a detector ban for at least that long
   after the latest ban, for routers that run FlowSpec before sampling
@@ -16,7 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `unban_deferred` and the existing TTL expiry withdraws the rule with the
   detector's identity. Test in a lab before enabling. With a standby controller
   and leased rules, a database outage right after a deferred unban can keep the
-  rule up to its original TTL
+  rule installed up to its original TTL plus the usual lease margin, which with
+  a 60-second lease and the default reconciliation interval is up to 120 seconds
+  after the original TTL, instead of the hold deadline
   ([details](docs/how-to/upgrading.md#v0291--0300)).
 - **`timers.quiet_period_after_withdraw_seconds` is refused.** It was parsed
   but never read. Remove it from `prefixd.yaml`; the controller refuses to
@@ -57,8 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   promise rejection in the next release. [Validation rules](docs/reference/configuration.md#unknown-keys)
   are unchanged.
 - **Check sign-in log alerts.** Repeated directory sign-in failures before
-  token validation now share a warning per reason each minute. Use
-  [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
+  token validation now share a warning per reason each minute. The separate
+  `ignored unusable SSO issuer signing keys` warning has its own minute window.
+  Use [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
   how many failures went unreported between warnings.
 
 - **`prefixdctl` exit codes now distinguish failure kinds.** 0 is success,
@@ -144,18 +158,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
   the release and auxiliary images, `scripts/release-prepare.sh` moves the
   release pins, and both controller profiles check `/v1/ready`.
-- **Dependency updates.** Dashboard: @radix-ui/react-alert-dialog 1.2.1 →
-  1.2.5, @radix-ui/react-checkbox 1.4.1 → 1.4.5, @radix-ui/react-dialog 1.3.1 →
-  1.3.5, @radix-ui/react-dropdown-menu 2.2.1 → 2.3.0, @radix-ui/react-label
-  2.1.17 → 2.1.20, @radix-ui/react-select 2.4.1 → 2.5.0, @radix-ui/react-slot
-  1.5.0 → 1.5.3, @radix-ui/react-tabs 1.2.1 → 1.2.5 and @radix-ui/react-tooltip
-  1.4.1 → 1.5.0. The event details panel now reads the reduced-motion setting
-  before it first renders, so it still opens in place with these versions.
-  Development only: oxlint and @oxlint/plugins 1.97.0 → 1.98.0,
-  @vitejs/plugin-react 6.3.0 → 6.3.1 and vitest 5.1.0 → 5.1.2.
+- **Dependency updates.** Controller: ecdsa 0.17.0 → 0.17.1 in both lockfiles,
+  hyper-util 0.1.21 → 0.1.22, inquire 0.9.4 → 0.9.5, rcgen 0.14.10 → 0.14.12,
+  rustls-native-certs 0.8.3 → 0.8.5 and tonic-prost-build 0.14.6 → 0.14.11.
+  Dashboard: @radix-ui/react-alert-dialog 1.2.1 → 1.2.5,
+  @radix-ui/react-checkbox 1.4.1 → 1.4.5, @radix-ui/react-dialog 1.3.1 → 1.3.5,
+  @radix-ui/react-dropdown-menu 2.2.1 → 2.3.0, @radix-ui/react-label 2.1.17 →
+  2.1.20, @radix-ui/react-select 2.4.1 → 2.5.0, @radix-ui/react-slot 1.5.0 →
+  1.5.3, @radix-ui/react-tabs 1.2.1 → 1.2.5, @radix-ui/react-tooltip 1.4.1 →
+  1.5.0 and motion 15.0.2 → 15.0.3. The event details panel now reads the
+  reduced-motion setting before it first renders, so it still opens in place
+  with these versions. Development only: oxlint and @oxlint/plugins 1.97.0 →
+  1.98.0, @vitejs/plugin-react 6.3.0 → 6.3.1 and vitest 5.1.0 → 5.1.2.
 
 ### Fixed
 
+- **The nginx log check supports HTTPS files.** `scripts/test-nginx-logs.sh`
+  now handles HTTPS configurations with a throwaway self-signed certificate
+  and needs `openssl` for them.
+- **PagerDuty and Opsgenie incidents no longer reopen after they resolve.**
+  Withdrawing or expiring a mitigation stops pending `mitigation.created` retries
+  for that mitigation at each destination, and a resolve waits for a trigger
+  request already in flight before it sends. Chat and generic destinations keep
+  both messages unchanged. A timed-out trigger request may still arrive at the
+  provider after the resolve, and a configuration reload starts fresh ordering;
+  see [current limits](docs/how-to/alerting.md#current-limits).
+- **Dashboard dialogs recover when a request gets no answer.** Dashboard API
+  requests use a 60-second default deadline, 60 seconds plus 3 seconds per
+  target, up to 290 seconds, for bulk withdrawal, and 70 seconds for alert
+  destination tests. A single or bulk withdrawal that passes its deadline
+  reports an unknown outcome instead of failed or withdrawn, re-enables Cancel
+  and retry, and lets the operator close the dialog. A create or extend that
+  times out or gets a 502/504 from a proxy prints an unknown outcome because
+  the rule may already have been changed; other dialogs that block closing
+  while saving also recover.
 - **Bulk withdraw shows its targets and results.** `Withdraw selected (N)`
   lists each target's scope, action and expiry when the dialog opens and marks
   changes after a refresh. You can retry failed or unanswered targets with the
@@ -199,6 +235,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   includes requests when SSO is off. A burst of one failure does not hide
   another reason. Token validation, role, grant and session failures still
   log every time.
+- **Failed directory session saves are now logged as session failures.** When
+  saving a new directory session fails after the callback, the controller logs
+  `SSO sign-in failed` with `stage=session`, `reason=session_store` and
+  `http_status` instead of `stage=request` and `reason=http_status`.
+  `SSO sign-in succeeded` is logged only after the session is saved.
 
 ## [0.29.1] - 2026-12-14
 

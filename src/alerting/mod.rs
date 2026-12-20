@@ -15,9 +15,10 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tracing::Instrument;
 
 pub static ALERTS_SENT: LazyLock<CounterVec> = LazyLock::new(|| {
@@ -1384,6 +1385,65 @@ fn is_ipv6_documentation(v6: std::net::Ipv6Addr) -> bool {
     segments[0] == 0x2001 && segments[1] == 0x0db8
 }
 
+/// Ordering state for one incident at one destination.
+struct IncidentOrder {
+    resolved: watch::Sender<bool>,
+    lock: tokio::sync::Mutex<()>,
+    tasks: AtomicUsize,
+}
+
+impl IncidentOrder {
+    fn new() -> Self {
+        let (resolved, _) = watch::channel(false);
+        Self {
+            resolved,
+            lock: tokio::sync::Mutex::new(()),
+            tasks: AtomicUsize::new(0),
+        }
+    }
+
+    fn is_resolved(&self) -> bool {
+        *self.resolved.borrow()
+    }
+
+    fn mark_resolved(&self) {
+        self.resolved.send_replace(true);
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.resolved.subscribe()
+    }
+}
+
+/// Keeps an ordering entry alive for one spawned delivery and removes it after
+/// the last task using it ends.
+struct OrderTask {
+    service: Arc<AlertingService>,
+    index: usize,
+    key: String,
+    entry: Arc<IncidentOrder>,
+}
+
+impl Drop for OrderTask {
+    fn drop(&mut self) {
+        let mut orders = self.service.lock_orders();
+        if self.entry.tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let map_key = (self.index, self.key.clone());
+            if orders
+                .get(&map_key)
+                .is_some_and(|entry| Arc::ptr_eq(entry, &self.entry))
+            {
+                orders.remove(&map_key);
+            }
+        }
+    }
+}
+
+enum DeliveryStatus {
+    Delivered,
+    Stopped,
+}
+
 /// The alerting service that dispatches to all configured destinations
 pub struct AlertingService {
     config: AlertingConfig,
@@ -1392,6 +1452,10 @@ pub struct AlertingService {
     http_client: Option<reqwest::Client>,
     /// One semaphore per configured destination, in configuration order.
     destination_in_flight: Vec<Arc<Semaphore>>,
+    /// Per-destination incident ordering for PagerDuty and Opsgenie.
+    orders: Mutex<HashMap<(usize, String), Arc<IncidentOrder>>>,
+    #[cfg(test)]
+    opsgenie_base: Option<String>,
 }
 
 impl AlertingService {
@@ -1412,7 +1476,51 @@ impl AlertingService {
             config,
             http_client,
             destination_in_flight,
+            orders: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            opsgenie_base: None,
         })
+    }
+
+    fn lock_orders(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(usize, String), Arc<IncidentOrder>>> {
+        self.orders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn mark_incident_resolved(&self, index: usize, key: &str) {
+        let orders = self.lock_orders();
+        if let Some(entry) = orders.get(&(index, key.to_string())) {
+            entry.mark_resolved();
+        }
+    }
+
+    fn register_order_task(
+        self: &Arc<Self>,
+        index: usize,
+        key: String,
+        resolved: bool,
+    ) -> OrderTask {
+        let entry = {
+            let mut orders = self.lock_orders();
+            let entry = orders
+                .entry((index, key.clone()))
+                .or_insert_with(|| Arc::new(IncidentOrder::new()))
+                .clone();
+            if resolved {
+                entry.mark_resolved();
+            }
+            entry.tasks.fetch_add(1, Ordering::AcqRel);
+            entry
+        };
+        OrderTask {
+            service: Arc::clone(self),
+            index,
+            key,
+            entry,
+        }
     }
 
     pub fn config(&self) -> &AlertingConfig {
@@ -1423,6 +1531,14 @@ impl AlertingService {
     /// destination that has capacity). A full destination drops only its own
     /// delivery, never another destination's.
     pub fn notify(self: &Arc<Self>, alert: Alert) {
+        let resolve = is_resolve_alert(&alert);
+        if resolve {
+            for (index, dest) in self.config.destinations.iter().enumerate() {
+                if let Some(key) = incident_order_key(dest, &alert) {
+                    self.mark_incident_resolved(index, &key);
+                }
+            }
+        }
         if self.config.destinations.is_empty() || !self.has_any_recipient(&alert.event_type) {
             return;
         }
@@ -1434,16 +1550,27 @@ impl AlertingService {
             if !self.should_send(dest, &alert.event_type) {
                 continue;
             }
+            let order_key = incident_order_key(dest, &alert);
             let Some(permit) = self.reserve_delivery(index, &alert.event_type) else {
                 continue;
             };
             let this = Arc::clone(self);
             let alert = Arc::clone(&alert);
             let span = span.clone();
+            let order = order_key.map(|key| this.register_order_task(index, key, resolve));
             tokio::spawn(
                 async move {
                     let _permit = permit;
-                    let _ = this.send_destination(index, &alert).await;
+                    match &order {
+                        Some(order) => {
+                            this.send_destination_ordered(index, &alert, order, resolve)
+                                .await;
+                        }
+                        None => {
+                            let _ = this.send_destination(index, &alert).await;
+                        }
+                    }
+                    drop(order);
                 }
                 .instrument(span),
             );
@@ -1475,13 +1602,53 @@ impl AlertingService {
     async fn send_destination(&self, index: usize, alert: &Alert) -> Result<(), String> {
         let dest = &self.config.destinations[index];
         let dest_type = dest.destination_type();
-        let result = self.send_with_retry(dest, alert).await;
-        let status = if result.is_ok() { "success" } else { "error" };
-        ALERTS_SENT.with_label_values(&[dest_type, status]).inc();
-        if let Err(e) = &result {
-            tracing::warn!(destination = %dest_type, error = %e, "alert delivery failed");
+        let result = self.send_with_retry(dest, alert, None).await;
+        self.record_delivery(dest_type, alert, &result);
+        result.map(|_| ())
+    }
+
+    async fn send_destination_ordered(
+        &self,
+        index: usize,
+        alert: &Alert,
+        order: &OrderTask,
+        resolve: bool,
+    ) {
+        let dest = &self.config.destinations[index];
+        let dest_type = dest.destination_type();
+        let _lock = order.entry.lock.lock().await;
+        if !resolve && order.entry.is_resolved() {
+            self.record_delivery(dest_type, alert, &Ok(DeliveryStatus::Stopped));
+            return;
         }
-        result
+        let result = self
+            .send_with_retry(dest, alert, (!resolve).then_some(order.entry.as_ref()))
+            .await;
+        self.record_delivery(dest_type, alert, &result);
+    }
+
+    fn record_delivery(
+        &self,
+        dest_type: &str,
+        alert: &Alert,
+        result: &Result<DeliveryStatus, String>,
+    ) {
+        match result {
+            Ok(DeliveryStatus::Delivered) => {
+                ALERTS_SENT.with_label_values(&[dest_type, "success"]).inc();
+            }
+            Err(error) => {
+                ALERTS_SENT.with_label_values(&[dest_type, "error"]).inc();
+                tracing::warn!(destination = %dest_type, error = %error, "alert delivery failed");
+            }
+            Ok(DeliveryStatus::Stopped) => {
+                tracing::info!(
+                    event_type = %alert.event_type,
+                    destination = %dest_type,
+                    "alert trigger stopped because the incident resolved"
+                );
+            }
+        }
     }
 
     fn should_send(&self, dest: &DestinationConfig, event_type: &AlertEventType) -> bool {
@@ -1533,15 +1700,34 @@ impl AlertingService {
         join_all(deliveries).await
     }
 
-    async fn send_with_retry(&self, dest: &DestinationConfig, alert: &Alert) -> Result<(), String> {
+    async fn send_with_retry(
+        &self,
+        dest: &DestinationConfig,
+        alert: &Alert,
+        order: Option<&IncidentOrder>,
+    ) -> Result<DeliveryStatus, String> {
         let mut last_err = String::new();
         for attempt in 0..3u32 {
             if attempt > 0 {
                 let delay = Duration::from_secs(1 << attempt);
-                tokio::time::sleep(delay).await;
+                match order {
+                    Some(entry) => {
+                        let mut resolved = entry.subscribe();
+                        if !*resolved.borrow() {
+                            tokio::select! {
+                                _ = tokio::time::sleep(delay) => {}
+                                _ = resolved.wait_for(|resolved| *resolved) => {}
+                            }
+                        }
+                    }
+                    None => tokio::time::sleep(delay).await,
+                }
+            }
+            if order.is_some_and(IncidentOrder::is_resolved) {
+                return Ok(DeliveryStatus::Stopped);
             }
             match self.send_once(dest, alert).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(DeliveryStatus::Delivered),
                 Err(Failure { error, retry }) => {
                     last_err = error;
                     tracing::debug!(
@@ -1619,6 +1805,10 @@ impl AlertingService {
                 ..
             } => {
                 let api_key = resolve_secret(api_key, api_key_env).map_err(Failure::permanent)?;
+                #[cfg(test)]
+                if let Some(base) = &self.opsgenie_base {
+                    return opsgenie::send_to(client, &api_key, base, alert).await;
+                }
                 opsgenie::send(client, &api_key, region, alert).await
             }
             DestinationConfig::Generic {
@@ -1646,8 +1836,33 @@ impl Default for AlertingService {
             config: AlertingConfig::default(),
             http_client: reqwest::Client::builder().build().ok(),
             destination_in_flight: destination_limits(0),
+            orders: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            opsgenie_base: None,
         }
     }
+}
+
+fn is_resolve_alert(alert: &Alert) -> bool {
+    matches!(
+        alert.event_type,
+        AlertEventType::MitigationWithdrawn | AlertEventType::MitigationExpired
+    )
+}
+
+/// PagerDuty and Opsgenie identify an incident across its trigger and resolve.
+/// The key stays a plain string so operational incident keys can share it.
+fn incident_order_key(dest: &DestinationConfig, alert: &Alert) -> Option<String> {
+    if alert.event_type == AlertEventType::Test {
+        return None;
+    }
+    if !matches!(
+        dest,
+        DestinationConfig::Pagerduty { .. } | DestinationConfig::Opsgenie { .. }
+    ) {
+        return None;
+    }
+    alert.mitigation_id.clone()
 }
 
 #[cfg(test)]
@@ -1862,6 +2077,8 @@ mod tests {
             config,
             http_client: Some(reqwest::Client::new()),
             destination_in_flight: destination_limits(0),
+            orders: Mutex::new(HashMap::new()),
+            opsgenie_base: None,
         };
         let dest = test_dest();
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
@@ -1881,6 +2098,8 @@ mod tests {
             config,
             http_client: Some(reqwest::Client::new()),
             destination_in_flight: destination_limits(0),
+            orders: Mutex::new(HashMap::new()),
+            opsgenie_base: None,
         };
         // Dest overrides global: only escalated
         let dest = DestinationConfig::Slack {
@@ -1904,6 +2123,8 @@ mod tests {
             config,
             http_client: Some(reqwest::Client::new()),
             destination_in_flight: destination_limits(0),
+            orders: Mutex::new(HashMap::new()),
+            opsgenie_base: None,
         };
         let dest = test_dest(); // events: vec![] -> inherits global
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
@@ -1936,6 +2157,8 @@ mod tests {
             },
             http_client: None,
             destination_in_flight: destination_limits(destination_count),
+            orders: Mutex::new(HashMap::new()),
+            opsgenie_base: None,
         });
         let failed = || {
             kinds
@@ -3500,5 +3723,631 @@ mod tests {
             .collect();
         assert_eq!(generic.len(), 1);
         assert_eq!(generic[0].body["event_type"], "test");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MockProvider {
+        PagerDuty,
+        Opsgenie,
+    }
+
+    impl MockProvider {
+        fn success_status(self) -> axum::http::StatusCode {
+            match self {
+                Self::PagerDuty => axum::http::StatusCode::OK,
+                Self::Opsgenie => axum::http::StatusCode::ACCEPTED,
+            }
+        }
+
+        fn destination_type(self) -> &'static str {
+            match self {
+                Self::PagerDuty => "pagerduty",
+                Self::Opsgenie => "opsgenie",
+            }
+        }
+
+        fn is_resolve(self, uri: &axum::http::Uri, body: &serde_json::Value) -> bool {
+            match self {
+                Self::PagerDuty => body["event_action"] == "resolve",
+                Self::Opsgenie => uri.path().ends_with("/close"),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockMode {
+        AlwaysSucceed,
+        Trigger503,
+        HoldTrigger,
+    }
+
+    #[derive(Debug)]
+    struct MockHit {
+        resolve: bool,
+        incident: String,
+    }
+
+    #[derive(Clone)]
+    struct MockState {
+        provider: MockProvider,
+        mode: MockMode,
+        hits: tokio::sync::mpsc::UnboundedSender<MockHit>,
+        release: Arc<Semaphore>,
+        hold_next_trigger: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn mock_handler(
+        axum::extract::State(state): axum::extract::State<MockState>,
+        uri: axum::http::Uri,
+        body: String,
+    ) -> axum::http::StatusCode {
+        let value: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let resolve = state.provider.is_resolve(&uri, &value);
+        let incident = match state.provider {
+            MockProvider::PagerDuty => value["dedup_key"].as_str().unwrap_or("").to_string(),
+            MockProvider::Opsgenie => {
+                if resolve {
+                    uri.path()
+                        .trim_start_matches("/v2/alerts/")
+                        .split('/')
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                } else {
+                    value["alias"].as_str().unwrap_or("").to_string()
+                }
+            }
+        };
+        let _ = state.hits.send(MockHit { resolve, incident });
+        match state.mode {
+            MockMode::AlwaysSucceed => state.provider.success_status(),
+            MockMode::Trigger503 if !resolve => axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            MockMode::Trigger503 => state.provider.success_status(),
+            MockMode::HoldTrigger
+                if !resolve
+                    && state
+                        .hold_next_trigger
+                        .swap(false, std::sync::atomic::Ordering::AcqRel) =>
+            {
+                let _ = state.release.acquire().await;
+                state.provider.success_status()
+            }
+            MockMode::HoldTrigger => state.provider.success_status(),
+        }
+    }
+
+    async fn mock_server(
+        provider: MockProvider,
+        mode: MockMode,
+    ) -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<MockHit>,
+        Arc<Semaphore>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (hits, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let state = MockState {
+            provider,
+            mode,
+            hits,
+            release: Arc::clone(&release),
+            hold_next_trigger: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let app = axum::Router::new().fallback(mock_handler).with_state(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), receiver, release, server)
+    }
+
+    fn pagerduty_destination(events_url: String) -> DestinationConfig {
+        DestinationConfig::Pagerduty {
+            routing_key: "routing-key".into(),
+            routing_key_env: None,
+            events_url,
+            events: vec![],
+        }
+    }
+
+    fn provider_service(provider: MockProvider, base: &str) -> Arc<AlertingService> {
+        provider_service_with_events(provider, base, vec![])
+    }
+
+    fn provider_service_with_events(
+        provider: MockProvider,
+        base: &str,
+        events: Vec<AlertEventType>,
+    ) -> Arc<AlertingService> {
+        let destination = match provider {
+            MockProvider::PagerDuty => DestinationConfig::Pagerduty {
+                routing_key: "routing-key".into(),
+                routing_key_env: None,
+                events_url: format!("{base}/events"),
+                events,
+            },
+            MockProvider::Opsgenie => DestinationConfig::Opsgenie {
+                api_key: "api-key".into(),
+                api_key_env: None,
+                region: "us".into(),
+                events,
+            },
+        };
+        let mut service = AlertingService::new(AlertingConfig {
+            destinations: vec![destination],
+            events: vec![],
+        });
+        if provider == MockProvider::Opsgenie {
+            Arc::get_mut(&mut service)
+                .expect("service has one reference")
+                .opsgenie_base = Some(base.to_string());
+        }
+        service
+    }
+
+    fn lifecycle_alert(event_type: AlertEventType, id: &str) -> Alert {
+        let mut alert = Alert::test_alert();
+        alert.event_type = event_type;
+        alert.title = event_type.to_string();
+        alert.mitigation_id = Some(id.to_string());
+        alert
+    }
+
+    async fn recv_hit(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<MockHit>) -> MockHit {
+        tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .expect("timed out waiting for provider request")
+            .expect("provider hit channel closed")
+    }
+
+    async fn wait_orders_empty(service: &AlertingService) {
+        for _ in 0..10_000 {
+            if service.lock_orders().is_empty() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("alert ordering entries remained after deliveries finished");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_stops_trigger_retry_for_pagerduty_and_opsgenie() {
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, _release, server) =
+                mock_server(provider, MockMode::Trigger503).await;
+            let service = provider_service(provider, &base);
+            let start = tokio::time::Instant::now();
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationCreated,
+                "mit-ordered",
+            ));
+            let first = recv_hit(&mut hits).await;
+            assert!(
+                !first.resolve,
+                "{provider:?}: first request was not a trigger"
+            );
+            assert_eq!(first.incident, "mit-ordered");
+            // Let the trigger task receive the 503 and enter its 2 s backoff.
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationWithdrawn,
+                "mit-ordered",
+            ));
+            let second = recv_hit(&mut hits).await;
+            assert!(
+                second.resolve,
+                "{provider:?}: expected resolve after trigger"
+            );
+            assert_eq!(second.incident, "mit-ordered");
+            wait_orders_empty(&service).await;
+            assert_eq!(
+                tokio::time::Instant::now(),
+                start,
+                "{provider:?}: backoff was not woken by resolve"
+            );
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                hits.try_recv().is_err(),
+                "{provider:?}: trigger retried after resolve"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn created_only_destination_stops_trigger_retry_after_withdraw() {
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, _release, server) =
+                mock_server(provider, MockMode::Trigger503).await;
+            let service = provider_service_with_events(
+                provider,
+                &base,
+                vec![AlertEventType::MitigationCreated],
+            );
+            let start = tokio::time::Instant::now();
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationCreated,
+                "mit-created-only",
+            ));
+            let first = recv_hit(&mut hits).await;
+            assert!(
+                !first.resolve,
+                "{provider:?}: first request was not a trigger"
+            );
+            assert_eq!(first.incident, "mit-created-only");
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationWithdrawn,
+                "mit-created-only",
+            ));
+            wait_orders_empty(&service).await;
+            assert_eq!(
+                tokio::time::Instant::now(),
+                start,
+                "{provider:?}: backoff was not woken by filtered resolve"
+            );
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                hits.try_recv().is_err(),
+                "{provider:?}: created-only destination retried trigger or sent filtered resolve"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_waits_for_an_in_flight_trigger_request() {
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, release, server) =
+                mock_server(provider, MockMode::HoldTrigger).await;
+            let service = provider_service(provider, &base);
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationCreated,
+                "mit-in-flight",
+            ));
+            let first = recv_hit(&mut hits).await;
+            assert!(!first.resolve);
+            assert_eq!(first.incident, "mit-in-flight");
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationWithdrawn,
+                "mit-in-flight",
+            ));
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                hits.try_recv().is_err(),
+                "{provider:?}: resolve was sent while the trigger was in flight"
+            );
+            release.add_permits(1);
+            let second = recv_hit(&mut hits).await;
+            assert!(
+                second.resolve,
+                "{provider:?}: resolve did not follow trigger"
+            );
+            assert_eq!(second.incident, "mit-in-flight");
+            wait_orders_empty(&service).await;
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropped_resolve_still_stops_trigger_retry() {
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, _release, server) =
+                mock_server(provider, MockMode::Trigger503).await;
+            let service = provider_service(provider, &base);
+            let limit = service.destination_in_flight[0].available_permits();
+            let mut held = Vec::new();
+            for _ in 0..limit - 1 {
+                held.push(
+                    service.destination_in_flight[0]
+                        .clone()
+                        .try_acquire_owned()
+                        .unwrap(),
+                );
+            }
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationCreated,
+                "mit-full",
+            ));
+            let first = recv_hit(&mut hits).await;
+            assert!(!first.resolve);
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            let before = ALERTS_DROPPED
+                .with_label_values(&[provider.destination_type()])
+                .get();
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationWithdrawn,
+                "mit-full",
+            ));
+            let after = ALERTS_DROPPED
+                .with_label_values(&[provider.destination_type()])
+                .get();
+            assert_eq!(
+                after - before,
+                1.0,
+                "{provider:?}: full destination did not drop the resolve"
+            );
+            wait_for_permits(&service.destination_in_flight[0], 1).await;
+            wait_orders_empty(&service).await;
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                hits.try_recv().is_err(),
+                "{provider:?}: dropped resolve allowed a trigger retry or send"
+            );
+            drop(held);
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolve_before_trigger_task_runs_suppresses_trigger() {
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, _release, server) =
+                mock_server(provider, MockMode::AlwaysSucceed).await;
+            let service = provider_service(provider, &base);
+            let logs = CapturedLogs::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationCreated,
+                "mit-early",
+            ));
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationWithdrawn,
+                "mit-early",
+            ));
+            let first = recv_hit(&mut hits).await;
+            assert!(first.resolve, "{provider:?}: trigger ran before resolve");
+            assert_eq!(first.incident, "mit-early");
+            wait_orders_empty(&service).await;
+            drop(guard);
+            tokio::task::yield_now().await;
+            assert!(
+                hits.try_recv().is_err(),
+                "{provider:?}: suppressed trigger still reached the provider"
+            );
+            let logs = logs.text();
+            assert!(
+                logs.contains("event_type=mitigation.created"),
+                "{provider:?}: stopped log missing event: {logs}"
+            );
+            assert!(
+                logs.contains(&format!("destination={}", provider.destination_type())),
+                "{provider:?}: stopped log missing destination type: {logs}"
+            );
+            assert!(
+                !logs.contains("mit-early"),
+                "{provider:?}: stopped log included the incident key: {logs}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn held_trigger_does_not_delay_another_mitigation_or_destination() {
+        let (held_base, mut held_hits, release, held_server) =
+            mock_server(MockProvider::PagerDuty, MockMode::HoldTrigger).await;
+        let (fast_base, mut fast_hits, _fast_release, fast_server) =
+            mock_server(MockProvider::PagerDuty, MockMode::AlwaysSucceed).await;
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![
+                pagerduty_destination(format!("{held_base}/events")),
+                pagerduty_destination(format!("{fast_base}/events")),
+            ],
+            events: vec![],
+        });
+        let start = tokio::time::Instant::now();
+        service.notify(lifecycle_alert(
+            AlertEventType::MitigationCreated,
+            "mit-held",
+        ));
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start,
+            "notify waited on a held delivery"
+        );
+        let held_first = recv_hit(&mut held_hits).await;
+        assert!(!held_first.resolve);
+        assert_eq!(held_first.incident, "mit-held");
+        let fast_first = recv_hit(&mut fast_hits).await;
+        assert_eq!(fast_first.incident, "mit-held");
+
+        service.notify(lifecycle_alert(
+            AlertEventType::MitigationCreated,
+            "mit-other",
+        ));
+        let held_second = recv_hit(&mut held_hits).await;
+        assert_eq!(held_second.incident, "mit-other");
+        let fast_second = recv_hit(&mut fast_hits).await;
+        assert_eq!(fast_second.incident, "mit-other");
+
+        service.notify(lifecycle_alert(
+            AlertEventType::MitigationWithdrawn,
+            "mit-other",
+        ));
+        let held_resolve = recv_hit(&mut held_hits).await;
+        assert!(held_resolve.resolve);
+        assert_eq!(held_resolve.incident, "mit-other");
+        let fast_resolve = recv_hit(&mut fast_hits).await;
+        assert!(fast_resolve.resolve);
+        assert_eq!(fast_resolve.incident, "mit-other");
+
+        service.notify(lifecycle_alert(
+            AlertEventType::MitigationWithdrawn,
+            "mit-held",
+        ));
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            held_hits.try_recv().is_err(),
+            "held mitigation's resolve ran before its trigger finished"
+        );
+        release.add_permits(1);
+        let final_held = recv_hit(&mut held_hits).await;
+        assert!(final_held.resolve);
+        assert_eq!(final_held.incident, "mit-held");
+        wait_orders_empty(&service).await;
+        held_server.abort();
+        let _ = held_server.await;
+        fast_server.abort();
+        let _ = fast_server.await;
+    }
+
+    #[derive(Clone)]
+    struct SlackRetryState {
+        requests: Arc<AtomicUsize>,
+        hits: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    }
+
+    async fn slack_retry_handler(
+        axum::extract::State(state): axum::extract::State<SlackRetryState>,
+        body: String,
+    ) -> axum::http::StatusCode {
+        let value: serde_json::Value =
+            serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        let _ = state.hits.send(value);
+        if state.requests.fetch_add(1, Ordering::AcqRel) == 0 {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            axum::http::StatusCode::OK
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slack_still_receives_both_messages_when_first_is_retried() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (hits, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let state = SlackRetryState {
+            requests: Arc::new(AtomicUsize::new(0)),
+            hits,
+        };
+        let app = axum::Router::new()
+            .fallback(slack_retry_handler)
+            .with_state(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let service = AlertingService::new(AlertingConfig {
+            destinations: vec![DestinationConfig::Slack {
+                webhook_url: format!("http://{address}/slack"),
+                webhook_url_env: None,
+                channel: None,
+                events: vec![],
+            }],
+            events: vec![],
+        });
+        service.notify(lifecycle_alert(
+            AlertEventType::MitigationCreated,
+            "mit-slack",
+        ));
+        let body = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("timed out waiting for first Slack message")
+            .expect("Slack hit channel closed");
+        let mut titles = vec![
+            body["blocks"][0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        ];
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        service.notify(lifecycle_alert(
+            AlertEventType::MitigationWithdrawn,
+            "mit-slack",
+        ));
+        let body = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("timed out waiting for Slack withdrawal")
+            .expect("Slack hit channel closed");
+        titles.push(
+            body["blocks"][0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let body = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("timed out waiting for Slack retry")
+            .expect("Slack hit channel closed");
+        titles.push(
+            body["blocks"][0]["text"]["text"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        assert_eq!(
+            titles
+                .iter()
+                .filter(|title| title.contains("mitigation.created"))
+                .count(),
+            2,
+            "Slack did not receive the first message and its retry: {titles:?}"
+        );
+        assert_eq!(
+            titles
+                .iter()
+                .filter(|title| title.contains("mitigation.withdrawn"))
+                .count(),
+            1,
+            "Slack did not receive the resolve message: {titles:?}"
+        );
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordering_entries_are_removed_when_deliveries_finish() {
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, _release, server) =
+                mock_server(provider, MockMode::AlwaysSucceed).await;
+            let service = provider_service(provider, &base);
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationCreated,
+                "mit-clean",
+            ));
+            let trigger = recv_hit(&mut hits).await;
+            assert!(!trigger.resolve);
+            wait_orders_empty(&service).await;
+            assert!(service.lock_orders().is_empty());
+
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationWithdrawn,
+                "mit-clean",
+            ));
+            let resolve = recv_hit(&mut hits).await;
+            assert!(resolve.resolve);
+            wait_orders_empty(&service).await;
+            assert!(service.lock_orders().is_empty());
+            server.abort();
+            let _ = server.await;
+        }
     }
 }

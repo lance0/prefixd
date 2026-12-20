@@ -75,6 +75,16 @@ These changes apply to every deployment, with or without SSO:
   first reads it. After that, the request gets `408` and nothing is accepted. Give
   any custom detector a retry for `408` that sends the same event ID. Reinstall the
   bundled FastNetMon script to get this.
+- **Match your proxy timeout to the dashboard API deadlines.** The dashboard
+  now ends API requests after 60 seconds by default, 60 seconds plus 3 seconds
+  per bulk-withdrawal target, up to 290 seconds, and 70 seconds for alert
+  destination tests. The shipped nginx configuration gives `/api/prefixd/` and
+  `/v1/` a 600-second read timeout. If you keep your own nginx or proxy
+  configuration, add the `/api/prefixd/` location with a 600-second read
+  timeout; otherwise large bulk withdrawals are cut off after the proxy's
+  60-second default and shown as unknown. Splitting the WebSocket route is
+  optional for your own configuration. See
+  [HTTPS via nginx](deployment.md#https-via-nginx-recommended-for-production).
 - A new connection must send its first complete request head within 10 seconds
   of the TLS handshake, or of connecting over plain HTTP. An HTTP/1 connection
   that idles 120 seconds between requests, or takes that long to send a request
