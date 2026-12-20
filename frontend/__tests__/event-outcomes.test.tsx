@@ -50,42 +50,6 @@ function renderEvents() {
 }
 
 describe("event outcomes", () => {
-  it.each([
-    ["mitigated", "quota exceeded; destination ports: created [15, 20, 90], refused [1, 3, 5, 7, 8]; destination ports omitted by policy (first 8 distinct eligible ports only): [9]", ["Refused: 1, 3, 5, 7, 8", "Omitted by policy: 9"]],
-    ["extended", "destination ports: extended [53], refused [123]", ["Refused: 123"]],
-    ["dry_run", "destination ports: created [443]; destination ports omitted by policy (first 8 distinct eligible ports only): [80, 90]", ["Omitted by policy: 80, 90"]],
-    ["mitigated", "destination ports: unconfirmed [80], created [443]; 1 rule(s) not confirmed as created or extended", ["Unconfirmed: 80"]],
-  ] as const)("marks partial %s and identifies missing destinations: %s", async (outcome, reason, labels) => {
-    const events = [{ ...rows[0], outcome, outcome_reason: reason }, rows[1], rows[2]]
-    controller.route("GET", "/v1/events", () => json({ events, count: 3, has_more: false, next_cursor: null }))
-    renderEvents()
-    await screen.findByRole("link", { name: "203.0.113.10" })
-    const [, partial] = screen.getAllByRole("row")
-    expect(within(partial).getByText("Partial port coverage")).toBeVisible()
-    expect(screen.getAllByText("Partial port coverage")).toHaveLength(1)
-    fireEvent.click(within(partial).getByRole("button", { name: "View event details" }))
-    const dialog = within(await screen.findByRole("dialog"))
-
-    for (const label of labels) expect(dialog.getByText(label)).toBeVisible()
-    expect(dialog.getByText(reason)).toBeVisible()
-    expect(dialog.queryByText(/^Refused:/) !== null).toBe(reason.includes("refused ["))
-  })
-
-  it("does not infer partial success from reported ports or a fully rejected event", async () => {
-    const events = [
-      { ...rows[0], top_dst_ports_json: "[80,443]", outcome_reason: "rule(s) not confirmed as created or extended" },
-      { ...rows[1], outcome: "guardrail_rejected", outcome_reason: "quota exceeded; destination ports omitted by policy (first 8 distinct eligible ports only): [90]" },
-    ]
-
-    controller.route("GET", "/v1/events", () => json({ events, count: 2, has_more: false, next_cursor: null }))
-    renderEvents()
-    await screen.findByRole("link", { name: "203.0.113.10" })
-    expect(screen.queryByText("Partial port coverage")).not.toBeInTheDocument()
-    fireEvent.click(screen.getAllByRole("button", { name: "View event details" })[1])
-    const dialog = within(await screen.findByRole("dialog"))
-    expect(dialog.getByText("Omitted by policy: 90")).toBeVisible()
-  })
-
   it("shows why each event did or did not mitigate", async () => {
     renderEvents()
     await screen.findByRole("link", { name: "203.0.113.10" })

@@ -4,7 +4,6 @@ import { useState, useEffect, useRef } from "react"
 import Link from "next/link"
 import { Eye, Search, Filter, RefreshCw, Download } from "lucide-react"
 import { EVENT_OUTCOME_LABELS, EventOutcomePill, Tag } from "@/components/dashboard/status-pill"
-import { EventPortCoverage } from "./event-port-coverage"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatBps, formatPps, formatRelative } from "@/lib/format"
@@ -250,9 +249,8 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
                       </TableCell>
                       <TableCell className="min-w-0 p-0 md:px-3 md:py-2">
                         <EventOutcomePill outcome={event.outcome} />
-                        <EventPortCoverage event={event} />
                         {event.outcome_reason && (
-                          <span className="mt-1 block max-w-40 truncate text-xs text-muted-foreground md:max-w-64" title={event.outcome_reason}>
+                          <span className="mt-1 block max-w-64 truncate text-xs text-muted-foreground" title={event.outcome_reason}>
                             {event.outcome_reason}
                           </span>
                         )}
