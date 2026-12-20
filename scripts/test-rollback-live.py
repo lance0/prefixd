@@ -63,8 +63,8 @@ def stamp():
     return {"utc": datetime.datetime.now(datetime.UTC).isoformat(), "mono_ns": time.monotonic_ns()}
 
 
-def journal(path, **fields):
-    with path.open("a") as stream:
+def journal(destination, /, **fields):
+    with destination.open("a") as stream:
         print(json.dumps(stamp() | fields, sort_keys=True), file=stream)
 
 
@@ -361,9 +361,20 @@ class Recorder(grpc.GenericRpcHandler):
                 else:
                     yield self.channel.unary_unary(path)(raw, metadata=headers, timeout=timeout)
             except grpc.RpcError as exc:
-                # A speaker failure must not turn into an empty inventory. NOT_FOUND
-                # is meaningful for some deletes; forward its exact status too.
-                if method.name.startswith(("List", "Get")):
+                # These two diagnostics look up a single local key. As in
+                # export_dispositions, only the first page can report absence.
+                if (
+                    method.name in {"ListFlowSpecExportDispositions", "ListPathExportDispositions"}
+                    and not data.get("pageToken")
+                    and exc.code() == grpc.StatusCode.NOT_FOUND
+                ):
+                    journal(
+                        self.path.with_name("absent-keys.jsonl"),
+                        seq=event["seq"],
+                        method=method.name,
+                        request=data,
+                    )
+                elif method.name.startswith(("List", "Get")):
                     self.errors.append(RuntimeError(f"{path}: {exc.code()}"))
                 context.abort(exc.code(), exc.details())
 
@@ -1664,7 +1675,7 @@ prefixd-test = "operator"''',
                 "unexpected withdrawal or changed wire payload",
             )
         adds = []
-        original = set()
+        original = {}
         for i, call in enumerate(self.rpc.calls):
             if not call["method"].startswith(("Add", "Delete")):
                 continue
@@ -1672,18 +1683,26 @@ prefixd-test = "operator"''',
             require(victim != FOREIGN, "foreign mutation attempted")
             if call["method"].startswith("Add"):
                 request = call["request"]
-                payload = json.dumps(
-                    [
-                        call["method"],
+                age = None
+                if self.rust:
+                    identity = [
                         request.get("rule", request.get("path", request)),
                         request.get("lease", {}).get("owner"),
-                    ],
-                    sort_keys=True,
-                )
+                    ]
+                else:
+                    # GoBGP timestamps each AddPath anew. Compare the rest of
+                    # the entire request and verify the timestamp separately.
+                    path = request["path"].copy()
+                    age = datetime.datetime.fromisoformat(path.pop("age"))
+                    require(age.tzinfo == datetime.UTC, "invalid GoBGP announcement time")
+                    identity = request | {"path": path}
+                payload = json.dumps([call["method"], identity], sort_keys=True)
                 if i < self.rpc_seed_end:
-                    original.add(payload)
+                    original[payload] = age
                 if i >= self.rpc_start:
                     require(payload in original, "new or changed announcement during rollback")
+                    if not self.rust:
+                        require(age > original[payload], "stale GoBGP announcement time")
                     adds.append(victim)
         advertised = [e["victim"] for e in changes if e["add"]]
         if self.control:
@@ -1776,7 +1795,8 @@ prefixd-test = "operator"''',
     def snapshot(self, database):
         # Compare logical contents, not pg_dump's random delimiters or heap
         # order. Keep credential-bearing rows in PostgreSQL and the digests
-        # in memory only. Sequence relations include last_value and is_called.
+        # in memory only. A sequence has no named composite type, so project
+        # every column through a subquery before converting the row to JSON.
         state = self.sql(
             r"""
             BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;
@@ -1784,7 +1804,7 @@ prefixd-test = "operator"''',
             SELECT format(
                 $query$SELECT %L, count(*), encode(sha256(convert_to(
                     coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text COLLATE "C")::text, '[]'),
-                    'UTF8')), 'hex') FROM %I.%I AS t$query$,
+                    'UTF8')), 'hex') FROM (SELECT * FROM %I.%I) AS t$query$,
                 n.nspname || '.' || c.relname, n.nspname, c.relname)
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname IN ('public', 'tower_sessions') AND c.relkind IN ('r', 'p', 'S')
