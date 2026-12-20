@@ -6206,6 +6206,16 @@ mod tests {
                 }
                 // Reload of the same file: refused in enforced mode, playbooks unchanged.
                 blackhole_playbooks(600).save(&saved).unwrap();
+                std::fs::write(
+                    dir.path().join("inventory.yaml"),
+                    serde_saphyr::to_string(&*state.inventory.read().await).unwrap(),
+                )
+                .unwrap();
+                std::fs::write(
+                    dir.path().join("prefixd.yaml"),
+                    serde_saphyr::to_string(&state.settings).unwrap(),
+                )
+                .unwrap();
                 let result = state.reload_config().await;
                 assert_eq!(result.is_err(), enforced, "{mode:?}: {result:?}");
                 assert_eq!(

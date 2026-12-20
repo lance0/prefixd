@@ -73,7 +73,9 @@ router software, address family and import policy. Dated [FRR receipts](docs/ref
 cover FlowSpec BGP receipt through rustbgpd and GoBGP. The separate
 [rustbgpd blackhole receipt](docs/reference/qualification/blackhole-frr-2026-10-19.md)
 covers discard state in zebra and the container kernel. These do not prove packet
-forwarding; see [vendor compatibility](docs/reference/vendors.md) for their scope.
+forwarding. One dated [Junos receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
+shows a virtual router dropping packets at a low rate. See
+[vendor compatibility](docs/reference/vendors.md) for their scope.
 
 ## Try it locally
 
@@ -243,6 +245,7 @@ Start with the [documentation index](docs/README.md), or go to your task:
 | Task | Guide |
 |------|-------|
 | Run it for the first time | [Quickstart](docs/tutorials/quickstart.md) · [Cookbook](docs/cookbook/README.md) |
+| Set up a Juniper router | [Juniper guide](docs/how-to/juniper.md) |
 | Connect a detector | [FastNetMon](docs/how-to/detectors/fastnetmon.md) · [Generic webhook](docs/how-to/detectors/generic-webhook.md) · [Correlation](docs/reference/configuration.md#correlation) |
 | Send alerts to chat or paging | [Alerting](docs/how-to/alerting.md) |
 | Configure, deploy or upgrade | [Configuration](docs/reference/configuration.md) · [Deployment](docs/how-to/deployment.md) · [Upgrading](docs/how-to/upgrading.md) |

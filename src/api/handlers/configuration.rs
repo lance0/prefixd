@@ -33,7 +33,7 @@ pub struct ReloadResponse {
         (status = 200, description = "Reloaded sections and restart-required keys", body = ReloadResponse),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Admin role required"),
-        (status = 422, description = "A configuration file is invalid; running configuration unchanged", body = ErrorResponse),
+        (status = 422, description = "A required file is missing or a configuration file is unreadable or invalid; running configuration unchanged", body = ErrorResponse),
         (status = 500, description = "Reload failed; running configuration unchanged", body = ErrorResponse)
     )
 )]

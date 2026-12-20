@@ -122,8 +122,9 @@ Peer            AS  Up/Down State       |#Received  Accepted
 | State | Cause | Fix |
 |-------|-------|-----|
 | Idle | No route to peer | Check network/firewall |
-| Active | TCP connection failing | Firewall, wrong IP |
+| Active | TCP connection failing | Firewall, wrong IP, or [Docker's extra hop](#ebgp-router-next-to-a-docker-host) |
 | OpenSent | Capability mismatch | Check AFI/SAFI config |
+| OpenSent, while the router says Active | The router's packets expire at the Docker host | See [Docker's extra hop](#ebgp-router-next-to-a-docker-host) |
 | OpenConfirm | Authentication failed | Check MD5 password |
 
 **Debug connectivity:**
@@ -135,6 +136,27 @@ nc -zv 10.0.0.1 179
 # Check firewall
 iptables -L -n | grep 179
 ```
+
+#### eBGP router next to a Docker host
+
+With the published port, an eBGP session to a router on the host's own subnet
+never reaches `Established`. rustbgpd can stay at `OpenSent` while the router says
+`Active`. A capture on the host shows the connection open,
+then ICMP `time exceeded` sent to the router, because the router sends TTL 1
+and the published port is one hop more:
+
+```bash
+sudo tcpdump -ni <interface> 'tcp port 179 or icmp[icmptype] == icmp-timxceed'
+```
+
+For an IPv6 session, the speaker's log instead shows `inbound connection from
+unknown peer` with a Docker bridge address such as `172.18.0.1`.
+
+| Router | Fix |
+|--------|-----|
+| eBGP on the host's subnet, or any IPv6 session | [Router overlay](../tutorials/quickstart.md#peer-with-a-router); for GoBGP, [its own address](deployment.md#gobgp-next-to-the-router) |
+| eBGP several hops away | Published port, with multihop on the router, and [on GoBGP](deployment.md#docker-gobgp-profile) |
+| iBGP | Published port |
 
 ### FlowSpec Not Reaching Router
 
@@ -188,7 +210,7 @@ completes on the first reconciliation pass after the speaker answers.
 
 ### Juniper (Junos / Junos Evolved)
 
-Tested on vJunos-router 25.4R1.12 with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run); earlier GoBGP lab report used cJunosEvolved 25.4R1.13-EVO.
+For setup and a short check table, see the [Juniper guide](juniper.md). Tested on vJunos-router 25.4R1.12 with prefixd 0.30.0 and rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-end-to-end-2026-12-20.md)); an earlier GoBGP lab report used cJunosEvolved 25.4R1.13-EVO.
 
 #### Check FlowSpec Routes
 

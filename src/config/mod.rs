@@ -11,6 +11,51 @@ pub use vpn_scope::*;
 use anyhow::Result;
 use std::path::Path;
 
+/// Startup, check and reload all require these files. Only the two standalone
+/// overrides may fall back to inline settings.
+pub(crate) const REQUIRED_FILES: [&str; 3] = ["prefixd.yaml", "inventory.yaml", "playbooks.yaml"];
+
+pub(crate) fn read_required(path: &Path) -> std::io::Result<String> {
+    read_optional(path)?.ok_or_else(|| std::io::ErrorKind::NotFound.into())
+}
+
+/// Read once, following configured symlinks. An inaccessible target is not absent.
+pub(crate) fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink still selects this file, not the inline settings.
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => Err(error),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Editors must not follow a symlink, including a dangling link at the backup.
+pub(crate) fn backup_config(path: &Path) -> Result<()> {
+    fn present(path: &Path) -> Result<bool> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_symlink() => {
+                anyhow::bail!("refusing to write {} through symlink", path.display())
+            }
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => anyhow::bail!("cannot inspect {}: {error}", path.display()),
+        }
+    }
+
+    if present(path)? {
+        let backup = path.with_extension("yaml.bak");
+        present(&backup)?;
+        std::fs::copy(path, &backup)?;
+    }
+    Ok(())
+}
+
 /// Fixed parsing policy for operator-owned configuration. No includes or interpolation.
 fn yaml_options() -> serde_saphyr::Options {
     serde_saphyr::options! {
@@ -518,25 +563,26 @@ impl AppConfig {
     fn load_all(config_dir: &Path) -> (Loaded, ConfigCheck) {
         let path = |name: &str| config_dir.join(name);
         let mut check = ConfigCheck::default();
-        let read =
-            |check: &mut ConfigCheck, name: &str, optional: bool| match std::fs::read_to_string(
-                path(name),
-            ) {
-                Ok(content) => Some(content),
-                Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => {
-                    check.fail(&path(name), error);
-                    None
-                }
-            };
+        let read = |check: &mut ConfigCheck, name: &str| {
+            read_required(&path(name))
+                .map_err(|error| check.fail(&path(name), error))
+                .ok()
+        };
 
+        // Only absence selects inline settings, never a failed read or parse.
+        let alerting_file = read_optional(&path("alerting.yaml"));
+        let correlation_file = read_optional(&path("correlation.yaml"));
         let mut settings = None;
-        if let Some(content) = read(&mut check, "prefixd.yaml", false) {
+        let [main_file, inventory_file, playbooks_file] = REQUIRED_FILES;
+        if let Some(content) = read(&mut check, main_file) {
             match Settings::from_yaml(&content) {
                 Ok((loaded, keys)) => {
                     check.validated.push("prefixd.yaml");
                     check.unknown(&path("prefixd.yaml"), keys);
-                    for error in loaded.validate_errors() {
+                    for error in loaded.validate_for_load(
+                        matches!(alerting_file, Ok(None)),
+                        matches!(correlation_file, Ok(None)),
+                    ) {
                         check.fail(&path("prefixd.yaml"), error);
                     }
                     settings = Some(loaded);
@@ -545,36 +591,50 @@ impl AppConfig {
             }
         }
 
-        if let Some(content) = read(&mut check, "correlation.yaml", true) {
-            match crate::correlation::CorrelationConfig::from_yaml(&content) {
-                Ok((correlation, keys)) => {
-                    check.validated.push("correlation.yaml");
-                    check.unknown(&path("correlation.yaml"), keys);
-                    // Without settings only this file's own checks can run;
-                    // settings that failed to load are reported above.
-                    let errors = match settings.as_ref() {
-                        Some(settings) => correlation.validate(&settings.ingest_authorization()),
-                        None => correlation.validate_fields(),
-                    };
-                    if !errors.is_empty() {
-                        check.fail(
-                            &path("correlation.yaml"),
-                            format!("invalid correlation config: {}", errors.join("; ")),
-                        );
+        match correlation_file {
+            Err(error) => check.fail(&path("correlation.yaml"), error),
+            Ok(None) => {}
+            Ok(Some(content)) => {
+                match crate::correlation::CorrelationConfig::from_yaml(&content) {
+                    Ok((correlation, keys)) => {
+                        check.validated.push("correlation.yaml");
+                        check.unknown(&path("correlation.yaml"), keys);
+                        // Without settings only this file's own checks can run;
+                        // settings that failed to load are reported above.
+                        let errors = match settings.as_ref() {
+                            Some(settings) => {
+                                correlation.validate(&settings.ingest_authorization())
+                            }
+                            None => correlation.validate_fields(),
+                        };
+                        if !errors.is_empty() {
+                            check.fail(
+                                &path("correlation.yaml"),
+                                format!("invalid correlation config: {}", errors.join("; ")),
+                            );
+                        }
+                        if let Some(settings) = settings.as_mut() {
+                            settings.correlation = correlation;
+                        }
                     }
-                    if let Some(settings) = settings.as_mut() {
-                        settings.correlation = correlation;
-                    }
+                    Err(error) => check.fail(&path("correlation.yaml"), format!("{error:#}")),
                 }
-                Err(error) => check.fail(&path("correlation.yaml"), format!("{error:#}")),
             }
         }
 
         // A present alerting.yaml replaces inline alerting. Either one gets the
         // destination checks reload and the alerting editor apply.
         let mut alerting_source = "prefixd.yaml";
-        if let Some(content) = read(&mut check, "alerting.yaml", true) {
-            match crate::alerting::AlertingConfig::from_yaml(&content) {
+        match alerting_file {
+            Err(error) => check.fail(&path("alerting.yaml"), error),
+            Ok(None) => {
+                if let Some(settings) = &settings {
+                    for error in settings.alerting.validate() {
+                        check.fail(&path("prefixd.yaml"), format!("alerting: {error}"));
+                    }
+                }
+            }
+            Ok(Some(content)) => match crate::alerting::AlertingConfig::from_yaml(&content) {
                 Ok((alerting, keys)) => {
                     check.validated.push("alerting.yaml");
                     alerting_source = "alerting.yaml";
@@ -582,51 +642,41 @@ impl AppConfig {
                     for error in alerting.load_errors() {
                         check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
                     }
+                    for error in alerting.validate() {
+                        check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
+                    }
                     if let Some(settings) = settings.as_mut() {
                         settings.alerting = alerting;
-                    } else {
-                        for error in alerting.validate() {
-                            check.fail(&path("alerting.yaml"), format!("alerting: {error}"));
-                        }
                     }
                 }
                 Err(error) => check.fail(&path("alerting.yaml"), format!("{error:#}")),
-            }
-        }
-        // The effective destinations; `fail` drops the placeholder errors the
-        // load checks above already reported.
-        if let Some(settings) = &settings {
-            for error in settings.alerting.validate() {
-                check.fail(&path(alerting_source), format!("alerting: {error}"));
-            }
+            },
         }
 
-        let inventory =
-            read(&mut check, "inventory.yaml", false).and_then(
-                |content| match Inventory::from_yaml(&content) {
-                    Ok(inventory) => {
-                        check.validated.push("inventory.yaml");
-                        Some(inventory)
-                    }
-                    Err(error) => {
-                        check.fail(&path("inventory.yaml"), format!("{error:#}"));
-                        None
-                    }
-                },
-            );
-        let playbooks =
-            read(&mut check, "playbooks.yaml", false).and_then(
-                |content| match Playbooks::from_yaml(&content) {
-                    Ok(playbooks) => {
-                        check.validated.push("playbooks.yaml");
-                        Some(playbooks)
-                    }
-                    Err(error) => {
-                        check.fail(&path("playbooks.yaml"), format!("{error:#}"));
-                        None
-                    }
-                },
-            );
+        let inventory = read(&mut check, inventory_file).and_then(|content| {
+            match Inventory::from_yaml(&content) {
+                Ok(inventory) => {
+                    check.validated.push("inventory.yaml");
+                    Some(inventory)
+                }
+                Err(error) => {
+                    check.fail(&path("inventory.yaml"), format!("{error:#}"));
+                    None
+                }
+            }
+        });
+        let playbooks = read(&mut check, playbooks_file).and_then(|content| {
+            match Playbooks::from_yaml(&content) {
+                Ok(playbooks) => {
+                    check.validated.push("playbooks.yaml");
+                    Some(playbooks)
+                }
+                Err(error) => {
+                    check.fail(&path("playbooks.yaml"), format!("{error:#}"));
+                    None
+                }
+            }
+        });
 
         let loaded = Loaded {
             settings,

@@ -203,8 +203,8 @@ Content-Type: application/json
 | `vector` | string | yes | Attack type: `udp_flood`, `syn_flood`, `ack_flood`, `icmp_flood`, `udp_amplification`, `unknown` |
 | `bps` | integer | no | Bits per second |
 | `pps` | integer | no | Packets per second |
-| `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400 |
-| `top_dst_ports` | array | no | Sorted and deduplicated. Each rule allows `guardrails.max_ports` distinct destination ports (default 5) after service filtering. More are refused, not split or truncated. |
+| `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0 toward the signal group's confidence. With the shipped settings, a first ban without it is `accepted` with a null `mitigation_id` |
+| `top_dst_ports` | array | no | Destination ports involved, sorted and without repeats. Ports outside the service's allowed ports are removed first. If the rule then has more than `guardrails.max_ports` distinct ports (default 5), the event returns 422 and creates no mitigation |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
 | `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
@@ -3919,8 +3919,11 @@ so a failed reload leaves the running configuration unchanged.
 read only at startup; it names keys, never values. A key added or removed under
 a section, such as a map entry, reports the section's path.
 
-**Response (422 Unprocessable Entity):** a present file failed to load or
-validate. The error names the file. It includes the loader detail only for
+**Response (422 Unprocessable Entity):** a file failed to load or validate.
+Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`. Only
+`alerting.yaml` and `correlation.yaml` may be absent. A missing directory,
+dangling symlink or permission error fails the reload.
+The error names the file and includes detail only for
 `inventory.yaml` and `playbooks.yaml`; for `prefixd.yaml`, `correlation.yaml`
 and `alerting.yaml` it points to the controller log. For a YAML parse error,
 that log entry names the key path, line and column but never the value, because

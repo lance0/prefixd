@@ -606,6 +606,7 @@ async fn bound_lifecycle_is_scoped_to_each_pop_and_reload_does_not_retarget() {
         "prefixd.yaml",
         &serde_saphyr::to_string(&edited).unwrap(),
     );
+    common::reload::complete(config_dir.path(), &edited);
     a_state.reload_config().await.unwrap();
     assert_eq!(a_state.settings.pop, "pop-a");
     assert_eq!(a_state.settings.bgp.gobgp_grpc, a_config.bgp.gobgp_grpc);

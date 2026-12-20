@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
+  Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
   Map each port list to a single array of JSON integers before upgrading.
 - **Allow an unknown active count.** Update `prefixdctl` and
@@ -97,6 +99,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Repeated destination ports count once** in detector events, manual
   previews and new rules. Repeats no longer consume the port limit or appear
   twice on the speaker. The default limit remains five distinct ports per rule.
+- **Reload refuses unreadable files and missing startup files** instead of
+  silently skipping them, including when the configuration volume is empty.
+  The running configuration stays unchanged. When `alerting.yaml` or
+  `correlation.yaml` replaces inline settings, startup, reload and
+  `prefixd --check` no longer require environment variables for the
+  unused inline destinations or adapters.
 - **Generic webhooks reject malformed destination ports** instead of dropping
   invalid entries and potentially applying a rule to every port on the host.
   Unbans ignore both port fields.
@@ -104,6 +112,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   authenticating. After authentication, slow active counts and scrubber
   reads can return as unknown alongside completed observations. GoBGP RPC
   errors report the operation and code without the speaker's message.
+- **An eBGP router on the Docker host's own subnet can peer.** Its packets have
+  TTL 1 and cannot pass Docker's published port, so the session never reached
+  `Established`. The optional `docker-compose.router.yml` puts rustbgpd on the
+  host's network; IPv6 BGP sessions need it at any distance. See
+  [peer with a router](docs/tutorials/quickstart.md#peer-with-a-router).
+  The default stack is unchanged, and installs with a working session need no
+  action.
+
+### Documentation
+
+- **Juniper guide.** A [step-by-step guide](docs/how-to/juniper.md) takes a
+  Juniper MX router from first check to one blocked test address and back out
+  again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
+  covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
+  [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
 
 ## [0.30.0] - 2026-12-20
 
