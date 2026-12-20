@@ -56,16 +56,23 @@ fn destination_limits(destination_count: usize) -> Vec<Arc<Semaphore>> {
         .collect()
 }
 
+/// Removed escalation event name. It is refused in alert filters and
+/// notification mutes, and omitted when stored preferences are read.
+pub(crate) const REMOVED_ESCALATED_EVENT: &str = "mitigation.escalated";
+
+const REMOVED_ESCALATED_FILTER_ERROR: &str = "`mitigation.escalated` was removed; list the events to keep or remove the destination. An empty destination list inherits the global filter; an empty global list matches all events";
+
+/// Guidance when a saved notification preference still mutes the removed
+/// escalation event.
+pub(crate) const REMOVED_ESCALATED_MUTE_ERROR: &str =
+    "`mitigation.escalated` was removed; remove it from `muted_events`";
+
 /// Alert event types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertEventType {
     #[serde(rename = "mitigation.created")]
     MitigationCreated,
-    // Never emitted: no code path escalates a mitigation. Kept so stored
-    // destination filters and notification mutes that list it still parse.
-    #[serde(rename = "mitigation.escalated")]
-    MitigationEscalated,
     #[serde(rename = "mitigation.withdrawn")]
     MitigationWithdrawn,
     #[serde(rename = "mitigation.expired")]
@@ -86,21 +93,19 @@ pub enum AlertEventType {
 
 impl AlertEventType {
     /// Values a destination filter or notification mute may hold. Test is
-    /// absent: it is not an event an operator routes.
+    /// absent: it is not an event an operator routes. The removed
+    /// `mitigation.escalated` is absent and refused with guidance.
     pub const ALL: &[AlertEventType] = &[
         Self::MitigationCreated,
-        Self::MitigationEscalated,
         Self::MitigationWithdrawn,
         Self::MitigationExpired,
         Self::ConfigReloaded,
         Self::GuardrailRejected,
     ];
 
-    /// Values accepted when validating saved preferences, including the
-    /// never-emitted `mitigation.escalated`, so existing mutes still save.
+    /// Values accepted when validating preferences.
     pub const ALL_STRINGS: &[&str] = &[
         "mitigation.created",
-        "mitigation.escalated",
         "mitigation.withdrawn",
         "mitigation.expired",
         "config.reloaded",
@@ -112,7 +117,6 @@ impl std::fmt::Display for AlertEventType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MitigationCreated => write!(f, "mitigation.created"),
-            Self::MitigationEscalated => write!(f, "mitigation.escalated"),
             Self::MitigationWithdrawn => write!(f, "mitigation.withdrawn"),
             Self::MitigationExpired => write!(f, "mitigation.expired"),
             Self::ConfigReloaded => write!(f, "config.reloaded"),
@@ -209,27 +213,6 @@ impl Alert {
             dry_run: false,
         }
         .mark_dry_run(m.is_dry_run_origin())
-    }
-
-    pub fn mitigation_escalated(m: &Mitigation) -> Self {
-        Self {
-            event_type: AlertEventType::MitigationEscalated,
-            severity: AlertSeverity::Critical,
-            title: "Mitigation Escalated".into(),
-            message: format!(
-                "Escalated to {} for {} — attack persisting",
-                m.action_type, m.victim_ip
-            ),
-            source: "prefixd".into(),
-            timestamp: chrono::Utc::now(),
-            mitigation_id: Some(m.mitigation_id.to_string()),
-            victim_ip: Some(m.victim_ip.clone()),
-            customer_id: m.customer_id.clone(),
-            vector: Some(m.vector.to_string()),
-            action_type: Some(m.action_type.to_string()),
-            pop: Some(m.pop.clone()),
-            dry_run: false,
-        }
     }
 
     pub fn mitigation_withdrawn(m: &Mitigation) -> Self {
@@ -783,7 +766,19 @@ impl AlertingConfig {
     /// placeholder checks stay separate ([`AlertingConfig::load_errors`]) so
     /// `--check` can report every error.
     pub fn from_yaml(content: &str) -> Result<(Self, Vec<String>)> {
-        let (config, mut unknown_keys) = crate::config::parse_secret_yaml(content)?;
+        let (config, mut unknown_keys) = match crate::config::parse_secret_yaml(content) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                // The typed parser's destination error can lose the inner
+                // field path; recover the actionable path without echoing
+                // values, and otherwise preserve the secret-redacted error.
+                if let Ok(document) = crate::config::parse_yaml::<serde_json::Value>(content) {
+                    let errors = Self::removed_escalated_event_errors(&document);
+                    anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+                }
+                return Err(error);
+            }
+        };
         if let Ok(probe) = crate::config::parse_yaml::<DestinationKeys>(content) {
             unknown_keys.extend(probe.unknown());
         }
@@ -824,6 +819,47 @@ impl AlertingConfig {
                 }
             }
             errors.extend(dest.env_errors(&ctx));
+        }
+        errors
+    }
+
+    /// Key paths of removed `mitigation.escalated` entries in a parsed alerting
+    /// document, top level or per destination. Paths only; values are never
+    /// echoed.
+    pub(crate) fn removed_escalated_event_errors(value: &serde_json::Value) -> Vec<String> {
+        Self::removed_escalated_event_errors_at(value, "")
+    }
+
+    /// [`Self::removed_escalated_event_errors`] with a path prefix for the
+    /// inline `alerting` section of `prefixd.yaml`.
+    pub(crate) fn removed_escalated_event_errors_at(
+        value: &serde_json::Value,
+        prefix: &str,
+    ) -> Vec<String> {
+        fn scan(path: &str, events: Option<&serde_json::Value>, errors: &mut Vec<String>) {
+            let Some(events) = events.and_then(serde_json::Value::as_array) else {
+                return;
+            };
+            for (index, event) in events.iter().enumerate() {
+                if event.as_str() == Some(REMOVED_ESCALATED_EVENT) {
+                    errors.push(format!("{path}[{index}]: {REMOVED_ESCALATED_FILTER_ERROR}"));
+                }
+            }
+        }
+
+        let mut errors = Vec::new();
+        scan(&format!("{prefix}events"), value.get("events"), &mut errors);
+        if let Some(destinations) = value
+            .get("destinations")
+            .and_then(serde_json::Value::as_array)
+        {
+            for (index, destination) in destinations.iter().enumerate() {
+                scan(
+                    &format!("{prefix}destinations[{index}].events"),
+                    destination.get("events"),
+                    &mut errors,
+                );
+            }
         }
         errors
     }
@@ -1886,11 +1922,7 @@ mod tests {
     #[test]
     fn legacy_events_stay_accepted_and_test_is_not_filterable() {
         // Stored filters and mutes written by older releases must keep loading.
-        for legacy in [
-            "config.reloaded",
-            "guardrail.rejected",
-            "mitigation.escalated",
-        ] {
+        for legacy in ["config.reloaded", "guardrail.rejected"] {
             assert!(AlertEventType::ALL_STRINGS.contains(&legacy), "{legacy}");
         }
         for legacy in AlertEventType::ALL_STRINGS {
@@ -1903,6 +1935,12 @@ mod tests {
         assert!(!AlertEventType::ALL_STRINGS.contains(&"test"));
         assert!(!AlertEventType::ALL.contains(&AlertEventType::Test));
         assert!(serde_json::from_value::<AlertEventType>(serde_json::json!("test")).is_err());
+        // The removed escalation event is not listed and does not parse.
+        assert!(!AlertEventType::ALL_STRINGS.contains(&"mitigation.escalated"));
+        assert!(
+            serde_json::from_value::<AlertEventType>(serde_json::json!("mitigation.escalated"))
+                .is_err()
+        );
         // It still serializes, so test payloads carry `event_type: test`.
         assert_eq!(
             serde_json::to_value(AlertEventType::Test).unwrap(),
@@ -2037,19 +2075,67 @@ mod tests {
         assert!(!unknown_keys.join(" ").contains(CANARY));
     }
 
+    /// The removed escalation event is refused at the top level, alone or
+    /// mixed, and on a destination, with its key path and guidance. The path is
+    /// reported, never a neighboring secret value.
     #[test]
-    fn test_stored_config_with_legacy_escalated_event_still_parses() {
-        let dest: DestinationConfig = serde_json::from_value(serde_json::json!({
-            "type": "generic",
-            "url": "https://example.com/hook",
-            "events": ["mitigation.escalated"],
-        }))
-        .unwrap();
-        let DestinationConfig::Generic { events, .. } = dest else {
-            panic!("expected generic destination");
-        };
-        assert_eq!(events, vec![AlertEventType::MitigationEscalated]);
-        assert!(AlertEventType::ALL_STRINGS.contains(&"mitigation.escalated"));
+    fn removed_escalated_event_is_refused_in_alerting_filters() {
+        const CANARY: &str = "hunter2-canary";
+        for (yaml, path) in [
+            (
+                "events:\n  - mitigation.escalated\n".to_string(),
+                "events[0]",
+            ),
+            (
+                "events:\n  - mitigation.created\n  - mitigation.escalated\n".to_string(),
+                "events[1]",
+            ),
+            (
+                "destinations:\n  - type: generic\n    url: https://example.com/hook\n    \
+                 secret: hunter2-canary\n    events:\n      - mitigation.created\n      \
+                 - mitigation.escalated\n"
+                    .to_string(),
+                "destinations[0].events[1]",
+            ),
+        ] {
+            let error = format!("{:#}", AlertingConfig::from_yaml(&yaml).unwrap_err());
+            assert!(error.contains(path), "{path}: {error}");
+            assert!(error.contains(REMOVED_ESCALATED_FILTER_ERROR), "{error}");
+            assert!(
+                error.contains("empty global list matches all events"),
+                "{error}"
+            );
+            assert!(!error.contains(CANARY), "{error}");
+        }
+
+        // The JSON editor path reports the same paths and guidance.
+        for (value, path) in [
+            (
+                serde_json::json!({ "events": ["mitigation.escalated"] }),
+                "events[0]",
+            ),
+            (
+                serde_json::json!({
+                    "destinations": [{
+                        "type": "generic",
+                        "events": ["mitigation.escalated"],
+                    }],
+                }),
+                "destinations[0].events[0]",
+            ),
+        ] {
+            let errors = AlertingConfig::removed_escalated_event_errors(&value);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].starts_with(&format!("{path}: ")), "{errors:?}");
+            assert!(errors[0].contains(REMOVED_ESCALATED_FILTER_ERROR));
+        }
+        assert!(
+            AlertingConfig::removed_escalated_event_errors(&serde_json::json!({
+                "destinations": [{"type": "generic", "events": ["mitigation.created"]}],
+                "events": ["mitigation.created"],
+            }))
+            .is_empty()
+        );
     }
 
     fn test_dest() -> DestinationConfig {
@@ -2102,15 +2188,15 @@ mod tests {
             orders: Mutex::new(HashMap::new()),
             opsgenie_base: None,
         };
-        // Dest overrides global: only escalated
+        // Dest overrides global: only withdrawn
         let dest = DestinationConfig::Slack {
             webhook_url: "https://hooks.slack.com/test".into(),
             webhook_url_env: None,
             channel: None,
-            events: vec![AlertEventType::MitigationEscalated],
+            events: vec![AlertEventType::MitigationWithdrawn],
         };
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationCreated));
-        assert!(svc.should_send(&dest, &AlertEventType::MitigationEscalated));
+        assert!(svc.should_send(&dest, &AlertEventType::MitigationWithdrawn));
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationExpired));
     }
 

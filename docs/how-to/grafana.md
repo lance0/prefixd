@@ -49,7 +49,7 @@ Monitor system health and performance:
 | Panel | Description |
 |-------|-------------|
 | Active Mitigations | Current count with threshold colors |
-| BGP Sessions by Backend | Last complete UP/DOWN observation for each backend and peer |
+| BGP Sessions by Backend | Fresh successful peer observation only: supported observation within `F` on the active controller; stale retained values are hidden |
 | HTTP Request Rate | Requests per second |
 | In-Flight Requests | Concurrent request count |
 | Active Mitigations by POP | Time series breakdown |
@@ -59,6 +59,15 @@ Monitor system health and performance:
 | HTTP Response Codes | 2xx/4xx/5xx breakdown |
 | Reconciliation Runs | Success/failure rates |
 | Speaker Capabilities | Available or unavailable/unconfirmed capabilities, separate from health |
+| Fence by Domain | Active or standby state grouped by the trusted `fence_domain` scrape label |
+| Operational Monitoring | Enforced or dry-run state from `prefixd_operational_monitoring_enabled` |
+| Observation Freshness Limit | Configured `F = max(120 s, 3 x reconciliation interval)` |
+| Withdrawal Backlog | Pending and overdue counts, sample success and clock skew flag; backlog values only appear on a fresh successful sample |
+| Withdrawal Ages | Oldest pending age (fresh sample only) and age since last success, in seconds |
+| Speaker Observation Ages | Failure span (fresh supported completion only), last completed age and last success age, in seconds |
+| Speaker Observation Counts | Supported flag and consecutive failure count (fresh supported completion only) |
+| Reconciliation Freshness | Failure span (fresh completion only) and ages since last completion and success, in seconds |
+| Reconciliation Failures | Consecutive failed pass count (fresh completion only) |
 
 ### Security Dashboard
 
@@ -81,23 +90,67 @@ Monitor attack events and policy enforcement:
 
 ## Prometheus Configuration
 
-Add prefixd to your `prometheus.yml`:
+Add prefixd to your `prometheus.yml`, matching
+[`grafana/prometheus.yml`](../../grafana/prometheus.yml):
 
 ```yaml
 scrape_configs:
   - job_name: 'prefixd'
     static_configs:
       - targets: ['prefixd:8080']
+        labels:
+          fence_domain: default
     metrics_path: /metrics
     scrape_interval: 15s
 ```
+
+### Multi-POP grouping with fence_domain
+
+Several POPs or speaker targets can share one Prometheus job. Grouping must not
+use the application `pop` label, because that label comes from metric content
+and can collide with scrape labels or another application. Instead, attach the
+trusted static scrape label `fence_domain` to each target:
+
+- Use one `fence_domain` value per deployment/POP/speaker target. Do not reuse
+  one value for unrelated POPs or targets.
+- Give the active and standby controllers for that same deployment/POP/target
+  the same `fence_domain` value. They compete for one POP fence, so one domain
+  has at most one active member; grouping keeps a standby from masking or
+  duplicating the active controller.
+- Rules group by `(job, fence_domain)`. The fence gauge itself is unlabelled by
+  the application, so the label must come from static target metadata.
+- If you omit `fence_domain`, every scraped prefixd target in the job remains
+  one legacy single-domain group. Existing single-POP deployments keep working,
+  but a multi-POP deployment without the label merges its POPs and can hide one
+  POP's fault behind another. Add the label before scraping multiple POPs in
+  one job.
+
+For example, two POPs in one job, with both controllers for the first POP
+sharing its domain:
+
+```yaml
+scrape_configs:
+  - job_name: prefixd
+    static_configs:
+      - targets: ['prefixd-a1:8080', 'prefixd-a2:8080']
+        labels:
+          fence_domain: pop-a
+      - targets: ['prefixd-b:8080']
+        labels:
+          fence_domain: pop-b
+```
+
+The rules expect the scrape job to be named `prefixd`. A separate job scraping
+a different application cannot join the operational rules because target joins
+use `(job, instance, fence_domain)`. Keep target identity stable across
+controller restarts.
 
 ## Alert Rules
 
 ### Availability alerts
 
 [`grafana/prometheus-alerts.yml`](../../grafana/prometheus-alerts.yml) ships
-availability, [export](#export-alerts) and
+availability, [operational](#operational-alerts), [export](#export-alerts) and
 [replacement-conflict](#replacement-conflict-alert) rules, loaded by the Compose
 Prometheus through `rule_files` in
 `grafana/prometheus.yml`. They expect the scrape job to be named `prefixd`.
@@ -108,11 +161,25 @@ holds its POP's fence, so monitor it independently of BGP health:
 | --- | --- | --- |
 | `PrefixdDown` | `up{job="prefixd"} == 0` for 2 minutes | Controller TTL cleanup stops; leased routes may lapse and unleased routes can remain |
 | `PrefixdLeasedMitigationsAtRisk` | A target is down or its renewal is overdue, with a positive last leased count from the past hour, for 15 seconds | Leased FlowSpec and blackholes may lapse while mitigation intent remains active |
-| `PrefixdNotReady` | Every scraped process reports `prefixd_controller_fence_active` 0 for 2 minutes | No controller admits, expires, withdraws or reconciles routes; bounded lease renewal may continue |
-| `PrefixdBlackholesWhileDegraded` | No controller is up and active for 2 minutes, and `prefixd_mitigations_active{action_type="blackhole"}` was above zero when the last active controller was last seen (within 3 days, at 5-minute resolution) | Unleased blackholes can stay announced until prefixd returns or an operator withdraws them; leased blackholes may lapse |
+| `PrefixdNotReady` | Every scraped process in one `(job, fence_domain)` group reports `prefixd_controller_fence_active` 0 for 2 minutes | No controller in that deployment/POP/target admits, expires, withdraws or reconciles routes; bounded lease renewal may continue |
+| `PrefixdFenceSeriesMissing` | An `up{job="prefixd"} == 1` target reports no `prefixd_controller_fence_active` sample for 2 minutes | Active or standby state is unknown, not zero; missing fence does not confirm an active controller, and a healthy peer in the same domain does not hide it |
+| `PrefixdBlackholesWhileDegraded` | In one `(job, fence_domain)` group, no controller is up and active for 2 minutes, and `prefixd_mitigations_active{action_type="blackhole"}` was above zero when the last active controller was last seen (within 3 days, at 5-minute resolution) | Unleased blackholes can stay announced until prefixd returns or an operator withdraws them; leased blackholes may lapse |
+
+`PrefixdNotReady` and `PrefixdBlackholesWhileDegraded` are grouped by
+`(job, fence_domain)`, never by `job` alone. A healthy active POP does not hide
+a standby-only POP in the same job, and a standby controller alongside an
+active controller in the same domain does not suppress or duplicate the
+domain's alert. `PrefixdFenceSeriesMissing` checks every up target, so a
+healthy controller in the same domain cannot hide a target whose fence series
+is missing; missing is unknown, not a standby vote. The blackhole lookup
+follows the same `fence_domain` group and treats an absent series as missing,
+not zero. The legacy single-domain fallback applies when `fence_domain` is
+absent.
 
 The leased alert retains `job`, `instance` and `pop`: another healthy controller
-does not hide the affected instance. It uses the last successful leased-intent
+does not hide the affected instance. It stays target-level and independent of
+the operational rules below, so a controller, database or observation fault
+cannot inhibit this urgent lease-risk signal. It uses the last successful leased-intent
 inventory, including explicit zero after the last leased mitigation ends. A
 database read failure retains the previous count; an unreadable inventory is
 never an empty one. Unleased rules, pending admissions, dry-run simulations and
@@ -135,10 +202,11 @@ can trigger after two failed samples; a single failed sample that recovers
 before the hold ends stays quiet. The down branch remembers the last leased
 count for one hour, then clears even if the outage continues; `PrefixdDown`
 still fires. Removing a target from Prometheus discovery is not a failed scrape
-and is not covered. Keep a stable target identity across controller restarts.
-This alert reports retained intent and renewal risk, not confirmed route loss
-or router enforcement. Restore the controller, then check database connectivity,
-lease health and current speaker state.
+and is not covered by `PrefixdDown`; configure expected targets and
+`PrefixdTargetMissing` below to detect it. Keep a stable target identity across
+controller restarts. This alert reports retained intent and renewal risk, not
+confirmed route loss or router enforcement. Restore the controller, then check
+database connectivity, lease health and current speaker state.
 
 The blackhole gauge counts database state, not routes on the speaker. Route
 these alerts to whoever can restart prefixd or withdraw a blackhole on the
@@ -155,6 +223,120 @@ docker run --rm -v "$PWD/grafana:/rules:ro" --entrypoint promtool \
 docker run --rm -v "$PWD/grafana:/rules:ro" --entrypoint promtool \
   prom/prometheus:v3.15.0 test rules /rules/prometheus-alerts.test.yml
 ```
+
+### Operational alerts
+
+Prometheus evaluates the `prefixd-operations` group. These alerts do not
+use prefixd's webhook destinations. Group related alerts by `job` and
+`fence_domain` in Alertmanager. Monitor the database independently.
+
+The controller-derived rules below apply only to an active enforced controller:
+the `prefixd:operational_active` recording rule selects targets reporting
+`prefixd_operational_monitoring_enabled == 1`,
+`up{job="prefixd"} == 1` and `prefixd_controller_fence_active == 1`. Dry run
+reports `0` and still samples local intent, speaker observation and pass
+results, but these operational alerts stay quiet; the availability rules above
+still apply. `PrefixdTargetMissing` is a scrape-presence check described under
+[Expected targets](#expected-targets) and is not gated by controller mode.
+`prefixd_operational_monitoring_enabled` and
+`prefixd_observation_freshness_seconds` are reported by scraped controllers,
+including standby; withdrawal and stream gauges are absent on standby, and the
+rules also require the fence, so a standby alongside an active controller
+neither fires nor hides the active controller. Missing gauges before the first
+sample or observation are unknown, never zero.
+
+| Alert | Fires when | Why it matters |
+| --- | --- | --- |
+| `PrefixdTargetMissing` | An expected `prefixd_expected_controller{job,fence_domain}` series has no matching `up{job="prefixd"}` series for 2 minutes | A target removed from discovery is not a failed scrape and sends no `up=0`; its controller and TTL cleanup may have stopped |
+| `PrefixdWithdrawalsOverdue` | `prefixd_withdrawals_overdue >= 1` and `prefixd_withdrawal_oldest_age_seconds >= 120`, on a fresh successful sample (`sample_success == 1`, last success at most 60 seconds old) | Pending withdrawals past the threshold may leave routes installed until retried |
+| `PrefixdWithdrawalSampleStale` | The last successful withdrawal database sample is older than 60 seconds | Last-good backlog counts may be retained but are stale after a failed sample, database outage or stalled aggregate task |
+| `PrefixdWithdrawalSampleMissing` | An active enforced controller has `prefixd_operational_active_seconds > 60` and no successful withdrawal sample since this active epoch started | The withdrawal backlog has no usable evidence; a retained older success is reported by the stale rule instead |
+| `PrefixdSpeakerObservationFailing` | A supported observation has at least 2 consecutive errors with `prefixd_speaker_observation_failure_span_seconds >= 60` and a fresh completion within `F` | Speaker observation is failing; this can be a bad response, auth error or malformed peer, not proof the daemon or peers are down; stale failure counters are reported by the stalled rule instead |
+| `PrefixdSpeakerObservationMissing` | An active enforced controller has `prefixd_operational_active_seconds > F` and no completed speaker observation | Observation never completed after the active start; missing is unknown, not healthy or unsupported |
+| `PrefixdSpeakerObservationStalled` | A supported observation's last completion is older than `F` | The observation task or RPC stalled, and retained peer values may be stale |
+| `PrefixdReconciliationFailing` | `prefixd_reconciliation_consecutive_failures >= 3` and `prefixd_reconciliation_failure_span_seconds >= 60` and a fresh completion within `F` | Repeated failed passes; expiry, withdrawals or repairs may be failing even when the speaker responds; stale failure counters are reported by the stalled rule instead |
+| `PrefixdReconciliationMissing` | An active enforced controller has `prefixd_operational_active_seconds > F` and no completed reconciliation pass | No first pass after the active start; a missing completion is not a healthy pass |
+| `PrefixdReconciliationStalled` | The last completed reconciliation pass is older than `F` | Passes stopped completing; liveness alone does not prove progress |
+
+`F` is `prefixd_observation_freshness_seconds`, `max(120 s, 3 x configured
+reconciliation interval)`. `prefixd_operational_active_seconds` is active-only
+monotonic seconds since the current active fence epoch began; it resets on
+takeover or restart and is absent on standby. Missing first-sample rules wait
+until it exceeds 60 seconds for the database sample or `F` for speaker
+observation and reconciliation. Failure rules require the count, the span and
+a fresh completion within `F`: at least 2 speaker observation errors or 3
+failed reconciliation passes, spanning at least 60 seconds. A supported
+successful observation, including an empty peer list or idle peers, resets the
+observation streak; a completed successful pass resets the pass streak.
+Unsupported speaker observation is inapplicable: it reports
+`prefixd_speaker_observation_supported == 0`, emits
+`prefixd_speaker_observation_last_completed_timestamp_seconds` on a completed
+unsupported attempt, and has no success, failure-streak or failure-span gauges.
+The speaker missing, failure and stalled rules stay quiet for it.
+
+Withdrawal and stream gauges are sparse: they are absent on standby and before
+the first sample or observation, so a missing series is unknown and never
+zero. Withdrawal gauges (`prefixd_withdrawals_pending`,
+`prefixd_withdrawal_oldest_age_seconds`, `prefixd_withdrawals_overdue`,
+`prefixd_withdrawal_clock_skew` and
+`prefixd_withdrawal_last_success_timestamp_seconds`) keep last-good values when
+a database sample errors, while `prefixd_withdrawal_sample_success` becomes
+`0`. `prefixd_withdrawal_clock_skew` is `1` when any pending request is dated
+after the database sample time, not a duration. Overdue alerts therefore
+require a fresh successful sample; stale and failed samples raise
+`PrefixdWithdrawalSampleStale` instead. Timestamps are wall-clock epoch
+seconds, so keep controller hosts synchronized. The Withdrawal Backlog and
+Withdrawal Ages panels show the retained values only while fresh, plus sample
+success, ages and the clock skew flag.
+
+Speaker observation publishes `prefixd_speaker_observation_supported`,
+`prefixd_speaker_observation_last_completed_timestamp_seconds`,
+`prefixd_speaker_observation_last_success_timestamp_seconds`,
+`prefixd_speaker_observation_consecutive_failures` and
+`prefixd_speaker_observation_failure_span_seconds` (last observation time minus
+the streak start). Reconciliation publishes the same stream gauges with the
+`prefixd_reconciliation_` prefix.
+
+#### Expected targets
+
+`PrefixdDown` only sees targets Prometheus still discovers, because a target
+removed from discovery emits no `up=0` sample. Define one expected-target
+recording rule per deployment/POP/speaker target and load it with the alert
+rules:
+
+```yaml
+groups:
+  - name: prefixd-expected-targets
+    rules:
+      - record: prefixd_expected_controller
+        expr: vector(1)
+        labels:
+          job: prefixd
+          fence_domain: pop-a
+```
+
+The `job` and `fence_domain` labels must match the target's static scrape
+labels. Add one entry per expected domain. `PrefixdTargetMissing` fires after 2
+minutes when an expected domain has no `up{job="prefixd"}` series. An existing
+target with a failed scrape still has an `up` series and is covered by
+`PrefixdDown`, not this rule. Removing a domain from service requires removing
+its expected entry too. This scrape-presence check applies to expected targets
+in every mode, including dry run; it is not gated by
+`prefixd_operational_monitoring_enabled`.
+
+The operational rules do not inhibit the urgent `PrefixdLeasedMitigationsAtRisk`
+alert. Route it independently so a controller, database or observation fault
+cannot suppress a separate lease-expiry risk.
+
+The dashboard hides stale values instead of showing retained samples as
+current. BGP Sessions queries only supported successful peer observations
+within `F` on the active controller. Withdrawal Backlog counts, the clock skew
+flag and oldest pending age require `sample_success == 1` and a successful
+sample no more than 60 seconds old; failed samples leave only the sample
+success and age-since-success series visible. Speaker and reconciliation
+failure counts and spans likewise require fresh completions within `F`, while
+age panels keep growing so staleness is visible. Ages use seconds and counts
+and flags use unitless short values.
 
 ### Export alerts
 
@@ -198,10 +380,13 @@ adds do not increment the counter.
 More example Prometheus alerting rules:
 
 Session samples carry `backend` and `peer`. A successful complete observation
-removes deleted peers, and the operations dashboard uses an instant query to
-avoid showing their historical state. Failed reads retain the last complete
-samples; a retained `UP` is not proof of a fresh observation. The dashboard also
-shows `prefixd_speaker_capability{backend,capability}`. Availability is separate
+removes deleted peers. Failed, stalled or unsupported reads retain the last
+complete samples, so peer values can be stale; a retained `UP` is not proof of
+a fresh observation. The BGP Sessions panel shows a peer sample only after a
+supported successful observation within `F` on the active controller. The
+Speaker Observation panels and speaker observation alerts show supported state,
+completion age, failure streak and failure span. The dashboard also shows
+`prefixd_speaker_capability{backend,capability}`. Availability is separate
 from health: lease capability remains unconfirmed until the runtime probe
 succeeds. See [speaker series](../reference/api.md#speaker-series).
 
@@ -210,7 +395,14 @@ groups:
   - name: prefixd
     rules:
       - alert: PrefixdBGPDown
-        expr: prefixd_bgp_session_up == 0
+        expr: |
+          (prefixd_bgp_session_up == 0)
+          and on (job, instance, fence_domain) prefixd:operational_active
+          and on (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures == 0)
+          and on (job, instance, fence_domain) (
+            time() - prefixd_speaker_observation_last_success_timestamp_seconds
+            <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds
+          )
         for: 1m
         labels:
           severity: critical
@@ -219,7 +411,7 @@ groups:
           description: "prefixd BGP session has been down for 1 minute"
 
       - alert: PrefixdHighMitigations
-        expr: sum(prefixd_mitigations_active) > 100
+        expr: sum by (job, fence_domain) (prefixd_mitigations_active) > 100
         for: 5m
         labels:
           severity: warning

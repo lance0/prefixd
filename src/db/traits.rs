@@ -13,7 +13,7 @@ use crate::domain::{
 use crate::error::Result;
 use crate::observability::AuditEntry;
 
-use super::{GlobalStats, PopInfo, SafelistEntry, TimeseriesBucket};
+use super::{GlobalStats, PopInfo, SafelistEntry, TimeseriesBucket, WithdrawalBacklog};
 
 /// What a stored detector unban withdraws, for a resend or replay of its
 /// event ID on the same POP.
@@ -455,6 +455,16 @@ pub trait RepositoryTrait: Send + Sync {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
+    /// Pending withdrawal backlog for one POP on PostgreSQL's clock: total
+    /// pending, pending at least 120 s old, oldest age clamped at zero, and
+    /// whether any request time is ahead of the database clock. Fails on any
+    /// null-safe target mismatch rather than returning partial evidence.
+    /// Uses only spare pool capacity and never queues.
+    async fn withdrawal_backlog(
+        &self,
+        pop: &str,
+        target_id: Option<Uuid>,
+    ) -> Result<WithdrawalBacklog>;
     /// Atomically complete this exact operation and its unchanged mitigation
     /// revision. `fence` is checked last, as in `begin_withdrawal`: a lost one
     /// leaves the request pending and the row active.

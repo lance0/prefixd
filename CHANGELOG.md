@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Replace `mitigation.escalated` filters before upgrading.** Check both
+  `prefixd.yaml` and `alerting.yaml`. If this was the only event, choose
+  specific events or remove the destination. Clearing the list can enable
+  delivery. [Upgrade steps](docs/how-to/upgrading.md#remove-escalation-filters).
+- **Group Prometheus targets by fence domain.** When monitoring several
+  POPs or speaker targets, set `fence_domain` on each scrape target before
+  loading the [availability rules](docs/how-to/grafana.md#availability-alerts).
+
 - **Verify the signed release before installing it.** Releases now publish
   `prefixd-release-manifest.json` and its Sigstore bundle, with no unsigned
   fallback. Verify the signature and digests first, then install by digest.
@@ -107,6 +115,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from requests.
 
 ### Added
+
+- **Monitor withdrawal delays and stalled reconciliation.** The
+  [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
+  distinguish a failing peer read from an unsupported observer or an empty
+  result. Export evidence errors alone no longer count as failed passes.
 
 - **[Apply and verify a database rollback](docs/reference/cli.md#roll-back-a-database).**
   `prefixdctl rollback` compares a stopped schema 028 database with a restored

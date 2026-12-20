@@ -49,7 +49,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "sum(prefixd_mitigations_active)",
+          "expr": "sum(prefixd_mitigations_active and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
           "refId": "A"
         }
       ],
@@ -70,7 +70,7 @@
       },
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
       "id": 2,
-      "description": "Last complete peer observation. Failed or unsupported reads retain prior samples; peer state does not confirm rule installation.",
+      "description": "Only fresh successful peer observations: a supported observation succeeded within F on the active controller. Stale retained values from failed, stalled or unsupported reads are hidden; see Speaker Observation for freshness and failures. Peer state does not confirm rule installation.",
       "options": {
         "colorMode": "background",
         "graphMode": "none",
@@ -83,10 +83,10 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "prefixd_bgp_session_up",
+          "expr": "max by (job, instance, fence_domain, backend, peer) (prefixd_bgp_session_up and on (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures == 0) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_speaker_observation_last_success_timestamp_seconds <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
           "instant": true,
           "range": false,
-          "legendFormat": "{{backend}} {{peer}}",
+          "legendFormat": "{{fence_domain}} {{instance}} {{backend}} {{peer}}",
           "refId": "A"
         }
       ],
@@ -195,8 +195,8 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "sum(prefixd_mitigations_active) by (pop)",
-          "legendFormat": "{{pop}}",
+          "expr": "sum by (job, fence_domain, pop) (prefixd_mitigations_active and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
+          "legendFormat": "{{fence_domain}} {{pop}}",
           "refId": "A"
         }
       ],
@@ -478,11 +478,12 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "sum(rate(prefixd_reconciliation_runs_total[5m])) by (status)",
-          "legendFormat": "{{status}}",
+          "expr": "sum by (job, fence_domain, status) (rate(prefixd_reconciliation_runs_total[5m]))",
+          "legendFormat": "{{fence_domain}} {{status}}",
           "refId": "A"
         }
       ],
+      "description": "Cumulative reconciliation run outcomes. See Reconciliation Freshness for last completion, failure streak and freshness; series are active-controller only.",
       "title": "Reconciliation Runs",
       "type": "timeseries"
     },
@@ -515,12 +516,461 @@
           "expr": "prefixd_speaker_capability",
           "instant": true,
           "range": false,
-          "legendFormat": "{{backend}} {{capability}}",
+          "legendFormat": "{{fence_domain}} {{instance}} {{backend}} {{capability}}",
           "refId": "A"
         }
       ],
       "title": "Speaker Capabilities",
       "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Active or standby state per trusted fence_domain. Active and standby controllers for one deployment/POP/speaker target share a domain; grouping uses static scrape labels, never the application pop label. A legacy job without fence_domain is one group.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "mappings": [
+            { "options": { "0": { "color": "yellow", "index": 1, "text": "Standby" }, "1": { "color": "green", "index": 0, "text": "Active" } }, "type": "value" }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "yellow", "value": null }, { "color": "green", "value": 1 }] }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 34 },
+      "id": 12,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, fence_domain) (prefixd_controller_fence_active)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "{{job}} {{fence_domain}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Fence by Domain",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Operational alert gate: 1 enforced, 0 dry run. Every scraped controller reports its mode; active dry run still samples local intent, observations and passes, while new operational alerts require an active enforced controller. Availability alerts still apply.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "mappings": [
+            { "options": { "0": { "color": "blue", "index": 1, "text": "Dry run" }, "1": { "color": "green", "index": 0, "text": "Enforced" } }, "type": "value" }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }, { "color": "green", "value": 1 }] }
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 34 },
+      "id": 13,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_operational_monitoring_enabled)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "{{fence_domain}} {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Operational Monitoring",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "F = max(120 s, 3 x configured reconciliation interval), reported by scraped controllers. Supported speaker observations and reconciliation passes older than this are stale; missing series is unknown, not zero, and operational rules require an active controller.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "thresholds" },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 4, "w": 12, "x": 12, "y": 34 },
+      "id": 14,
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_observation_freshness_seconds)",
+          "instant": true,
+          "range": false,
+          "legendFormat": "{{fence_domain}} {{instance}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Observation Freshness Limit",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Pending and overdue counts and the clock skew flag (1 when any pending request is dated after the database sample), shown only from a fresh successful DB sample (sample_success 1, last success <= 60 s) on the active controller. sample_success shows 0 after a failed sample while retained values stay hidden. Counts and flags are unitless.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": { "type": "linear" },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": { "group": "A", "mode": "none" },
+            "thresholdsStyle": { "mode": "off" }
+          },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 38 },
+      "id": 15,
+      "options": {
+        "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_withdrawals_pending and on (job, instance, fence_domain) (prefixd_withdrawal_sample_success == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60))",
+          "legendFormat": "{{fence_domain}} {{instance}} pending",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_withdrawals_overdue and on (job, instance, fence_domain) (prefixd_withdrawal_sample_success == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60))",
+          "legendFormat": "{{fence_domain}} {{instance}} overdue",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_withdrawal_sample_success and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
+          "legendFormat": "{{fence_domain}} {{instance}} sample success",
+          "refId": "C"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_withdrawal_clock_skew and on (job, instance, fence_domain) (prefixd_withdrawal_sample_success == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60))",
+          "legendFormat": "{{fence_domain}} {{instance}} clock skew flag",
+          "refId": "D"
+        }
+      ],
+      "title": "Withdrawal Backlog",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Withdrawal ages in seconds on the active controller. Oldest pending age is shown only on a fresh successful DB sample; age since last success keeps growing while a sample fails or stalls so staleness is visible. Absent on standby and before first sample.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": { "type": "linear" },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": { "group": "A", "mode": "none" },
+            "thresholdsStyle": { "mode": "off" }
+          },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 38 },
+      "id": 16,
+      "options": {
+        "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_withdrawal_oldest_age_seconds and on (job, instance, fence_domain) (prefixd_withdrawal_sample_success == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60))",
+          "legendFormat": "{{fence_domain}} {{instance}} oldest pending age",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) ((time() - prefixd_withdrawal_last_success_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
+          "legendFormat": "{{fence_domain}} {{instance}} age since success",
+          "refId": "B"
+        }
+      ],
+      "title": "Withdrawal Ages",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Active controller speaker observation ages in seconds. Failure span is shown only for supported fresh completions within F; last completed and last success ages keep growing when observation fails or stalls. Retained peer values are hidden in BGP Sessions unless fresh.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": { "type": "linear" },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": { "group": "A", "mode": "none" },
+            "thresholdsStyle": { "mode": "off" }
+          },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 46 },
+      "id": 17,
+      "options": {
+        "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_speaker_observation_failure_span_seconds and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "legendFormat": "{{fence_domain}} {{instance}} failure span",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_completed_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
+          "legendFormat": "{{fence_domain}} {{instance}} last completed age",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_success_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
+          "legendFormat": "{{fence_domain}} {{instance}} last success age",
+          "refId": "C"
+        }
+      ],
+      "title": "Speaker Observation Ages",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Active controller reconciliation ages in seconds. Failure span is shown only for fresh completions within F; last completed and last success ages keep growing when passes stall. Missing series is unknown (standby or no first completion yet), not a healthy pass.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": { "type": "linear" },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": { "group": "A", "mode": "none" },
+            "thresholdsStyle": { "mode": "off" }
+          },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "s"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 46 },
+      "id": 18,
+      "options": {
+        "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_reconciliation_failure_span_seconds and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "legendFormat": "{{fence_domain}} {{instance}} failure span",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_completed_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
+          "legendFormat": "{{fence_domain}} {{instance}} last completed age",
+          "refId": "B"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_success_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
+          "legendFormat": "{{fence_domain}} {{instance}} last success age",
+          "refId": "C"
+        }
+      ],
+      "title": "Reconciliation Freshness",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Active controller speaker observation counts and supported flag. supported=0 is unsupported, not healthy, and has no failure streak. Consecutive failures are shown only for supported fresh completions within F; counts are unitless.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": { "type": "linear" },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": { "group": "A", "mode": "none" },
+            "thresholdsStyle": { "mode": "off" }
+          },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 54 },
+      "id": 19,
+      "options": {
+        "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_speaker_observation_supported and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
+          "legendFormat": "{{fence_domain}} {{instance}} supported",
+          "refId": "A"
+        },
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "legendFormat": "{{fence_domain}} {{instance}} consecutive failures",
+          "refId": "B"
+        }
+      ],
+      "title": "Speaker Observation Counts",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "description": "Active controller failed reconciliation streak, shown only for fresh completions within F. Failed passes count once per pass regardless of failed stages; stale counters are hidden and last completion age grows in Reconciliation Freshness. Unitless count.",
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 20,
+            "gradientMode": "none",
+            "hideFrom": { "legend": false, "tooltip": false, "viz": false },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": { "type": "linear" },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": { "group": "A", "mode": "none" },
+            "thresholdsStyle": { "mode": "off" }
+          },
+          "mappings": [],
+          "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 54 },
+      "id": 20,
+      "options": {
+        "legend": { "calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      },
+      "targets": [
+        {
+          "datasource": { "type": "prometheus", "uid": "${datasource}" },
+          "expr": "max by (job, instance, fence_domain) (prefixd_reconciliation_consecutive_failures and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "legendFormat": "{{fence_domain}} {{instance}} consecutive failures",
+          "refId": "A"
+        }
+      ],
+      "title": "Reconciliation Failures",
+      "type": "timeseries"
     }
   ],
   "refresh": "30s",

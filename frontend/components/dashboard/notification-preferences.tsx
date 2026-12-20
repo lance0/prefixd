@@ -9,13 +9,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Save } from "lucide-react"
 import { ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { useNotificationPreferences } from "@/hooks/use-api"
-import { updateNotificationPreferences } from "@/lib/api"
+import { serverErrors, updateNotificationPreferences } from "@/lib/api"
 import { toast } from "sonner"
 
-// mitigation.escalated and guardrail.rejected are never emitted, so they are
-// not offered; a saved mute that lists them is kept on save and the backend
-// still accepts it. config.reloaded matches the WebSocket resync the dashboard
-// asks for when it falls behind, not a controller configuration reload.
+// guardrail.rejected is never emitted, so it is not offered.
+// mitigation.escalated was removed: the controller omits it when preferences
+// are read, refuses it when saved, and the dashboard drops any stale copy.
+// config.reloaded matches the WebSocket resync the dashboard asks for when it
+// falls behind, not a controller configuration reload.
+const REMOVED_EVENT = "mitigation.escalated"
+
 const EVENT_TYPES = [
   { value: "mitigation.created", label: "Mitigation created or extended", critical: true },
   { value: "mitigation.withdrawn", label: "Mitigation withdrawn", critical: false },
@@ -36,7 +39,7 @@ export function NotificationPreferencesPanel() {
 
   useEffect(() => {
     if (data) {
-      setMutedEvents(data.muted_events)
+      setMutedEvents(data.muted_events.filter((event) => event !== REMOVED_EVENT))
       setQuietStart(data.quiet_hours_start)
       setQuietEnd(data.quiet_hours_end)
       setDirty(false)
@@ -65,7 +68,9 @@ export function NotificationPreferencesPanel() {
       setDirty(false)
       toast.success("Notification preferences saved")
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Failed to save preferences")
+      const message = e instanceof Error ? e.message : "Failed to save preferences"
+
+      toast.error(serverErrors(message).join("; "))
     } finally {
       setSaving(false)
     }

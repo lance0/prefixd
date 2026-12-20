@@ -1242,8 +1242,9 @@ impl Settings {
     }
 }
 
-/// Names each removed key present, and the removed `bearer` auth mode, never
-/// a value. Content that isn't valid YAML is left to typed parsing to report.
+/// Names each removed key present, the removed `bearer` auth mode and any
+/// removed alert event in the inline `alerting` section, never a value.
+/// Content that isn't valid YAML is left to typed parsing to report.
 fn reject_removed_keys(content: &str) -> Result<()> {
     let Ok(document) = crate::config::parse_yaml::<serde_json::Value>(content) else {
         return Ok(());
@@ -1279,6 +1280,14 @@ fn reject_removed_keys(content: &str) -> Result<()> {
         errors.push(format!(
             "`http.auth.mode: bearer` was removed in {TOKENS_RELEASE}: set `credentials` and use API tokens; see docs/how-to/upgrading.md#source-bound-ingest-tokens"
         ));
+    }
+    if let Some(alerting) = document.get("alerting") {
+        errors.extend(
+            crate::alerting::AlertingConfig::removed_escalated_event_errors_at(
+                alerting,
+                "alerting.",
+            ),
+        );
     }
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())

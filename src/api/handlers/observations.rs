@@ -145,7 +145,7 @@ pub async fn metrics(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     }
     state.fence.with_observation_epoch(|epoch| {
         crate::observability::metrics::update_export_metrics(&state, epoch);
-        crate::observability::gather_metrics()
+        crate::observability::metrics::gather_controller_metrics(&state, epoch)
     })
 }
 

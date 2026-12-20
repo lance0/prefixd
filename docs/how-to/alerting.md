@@ -404,11 +404,14 @@ prefixd sends these events:
 | `mitigation.withdrawn` | An operator withdraws a mitigation, a detector sends an unban, a safelist addition withdraws one, or the controller completes a pending withdrawal. |
 | `mitigation.expired` | A mitigation's TTL expires and the controller withdraws it. Expiry needs the running controller. |
 
-Filters still accept `config.reloaded`, `guardrail.rejected` and
-`mitigation.escalated` so configuration files written by older releases keep
-loading, but prefixd sends no alert for any of them and the editor does not
-offer them. `test` is not a filter value: the test alert ignores filters, and a
-file or editor save that lists `test` is refused.
+Filters still accept `config.reloaded` and `guardrail.rejected` so
+configuration files written by older releases keep loading, but prefixd sends
+no alert for either and the editor does not offer them. `mitigation.escalated`
+was removed and is refused in a file or editor save, at the top level or on a
+destination, naming the key and what to do: remove it and list the events the
+filter should keep. Clearing a list can widen delivery. `test` is not a
+filter value: the test alert ignores filters, and a file or editor save that
+lists `test` is refused.
 
 A destination with a nonempty `events` list receives only those events. A
 destination whose list is absent or empty, including `events: []`, uses the

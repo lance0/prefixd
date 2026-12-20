@@ -378,7 +378,14 @@ impl ReconciliationLoop {
     }
 
     async fn record_run(&self) {
-        let status = match self.reconcile().await {
+        let Ok(turn) = self.fence.begin_turn() else {
+            return;
+        };
+        let result = self.reconcile_in(&turn).await;
+        if let Some(state) = &self.state {
+            super::operations::reconciliation(state, &turn, result.is_ok());
+        }
+        let status = match result {
             Ok(()) => "success",
             Err(e) => {
                 tracing::error!(error = %e, "reconciliation failed");
@@ -392,14 +399,12 @@ impl ReconciliationLoop {
 
     /// Run one reconciliation cycle (for testing)
     pub async fn reconcile(&self) -> anyhow::Result<()> {
-        // The scheduler entry point: a standby controller expires, repairs and withdraws nothing.
-        if let Some(state) = &self.state {
-            state.fence.ensure_active()?;
-        }
-        let export_epoch = self
-            .state
-            .as_ref()
-            .and_then(|state| state.fence.with_observation_epoch(|epoch| epoch));
+        let turn = self.fence.begin_turn()?;
+        self.reconcile_in(&turn).await
+    }
+
+    async fn reconcile_in(&self, turn: &Turn) -> anyhow::Result<()> {
+        let export_epoch = self.state.as_ref().map(|_| turn.epoch());
         self.verified_speaker_binding()?;
         let mut failure = None;
         // One requested full leased re-add covers both route kinds; taken
@@ -449,7 +454,12 @@ impl ReconciliationLoop {
             Some(observer) => Some(observer.session_status().await),
             None => None,
         };
-        self.update_bgp_session_metrics(sessions.as_ref());
+        if let Some(state) = &self.state {
+            super::operations::speaker(state, turn, sessions.as_ref().map(Result::is_ok));
+        }
+        if turn.ensure().is_ok() {
+            self.update_bgp_session_metrics(sessions.as_ref());
+        }
         let flowspec = match self.flowspec_export_candidates().await {
             Ok(rules) => Some(rules),
             Err(error) => {
@@ -463,7 +473,7 @@ impl ReconciliationLoop {
                         }
                     });
                 }
-                failure = Some(error.into());
+                // Observation-only failure: export health reports unknown evidence.
                 None
             }
         };
@@ -5324,6 +5334,7 @@ mod tests {
                 "stale prerequisites start no export read"
             );
             assert_eq!(reconciler.export_cursor.load(SeqCst), 0);
+            assert!(state.observations.current(Some(1)).speaker.is_none());
 
             reconciler.reconcile().await.unwrap();
             let current = state.fence.with_observation_epoch(|epoch| {
@@ -8152,5 +8163,6 @@ mod tests {
     #[cfg(feature = "test-utils")]
     mod replay_budget_tests;
 
+    mod operations;
     mod turns;
 }

@@ -3581,7 +3581,7 @@ variable name in its `*_env` key, such as `routing_key_env`. Variable names are
 not secret; their values are never returned. See
 [alert destination secrets](configuration.md#alert-destination-secrets).
 
-**Per-destination events:** Each destination may include an optional `events` array to override the global event filter. If present, only those event types are sent to that destination. If absent or empty, the destination inherits the global `events` list. The `test` alert from the test endpoint ignores every filter and reaches each destination; `test` is not a filter value, and a save that lists it is refused. See ADR 017.
+**Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
 
 ### Update Alerting Config
 
@@ -3615,6 +3615,7 @@ Content-Type: application/json
 - URL host protections: `localhost`, `.localhost`, and literal private/local IPs (including `169.254.169.254`) are rejected
 - A `*_env` key must name a set, nonempty variable; URL checks apply to its value
 - A string value written entirely as `${...}` is rejected, naming its key; prefixd does not expand placeholders
+- For `mitigation.escalated`, the error identifies the filter path. List the events to keep or remove the destination. Clearing the list can widen delivery.
 
 **Error response (400):**
 
@@ -4106,7 +4107,49 @@ supported observer. The Grafana session panel uses an instant query so retired
 peers are not displayed from historical samples.
 
 `prefixd_controller_fence_active` is `1` while this controller holds its POP's
-fence and `0` in standby. Alert when no controller for a POP reports `1`.
+fence and `0` in standby. Alert when no controller for a fence domain reports
+`1`. Use a trusted scrape label `fence_domain` shared only by replicas for
+the same deployment, POP and speaker target.
+
+The following gauges have no application labels. `prefixd_operational_monitoring_enabled`
+is `1` in enforced mode and `0` in dry run. `prefixd_observation_freshness_seconds`
+is the larger of 120 seconds and three reconciliation intervals. Other gauges
+below are absent on standby and until observed in the current fence tenure.
+Scrapes and health requests do not run the observations.
+
+| Metric | Meaning |
+|---|---|
+| `prefixd_operational_active_seconds` | Monotonic time since this controller acquired the fence. Resets on takeover, even if no scrape saw the intervening standby. |
+| `prefixd_withdrawal_sample_success` | Latest pending-request read succeeded (`1`) or failed (`0`), including timeout, unavailable spare connection or target mismatch. |
+| `prefixd_withdrawal_last_success_timestamp_seconds` | Unix time of the last successful read. |
+| `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
+| `prefixd_withdrawals_overdue` | Pending requests at least 120 seconds old. |
+| `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. |
+| `prefixd_withdrawal_clock_skew` | `1` if any request was dated after the database observation time. Synchronize controller and database clocks. |
+| `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |
+
+An independent task samples withdrawals every 15 seconds. The count, age and
+skew retain the last successful sample on error. Check the success flag and
+timestamp before using them. A pending request does not prove a route remains
+installed.
+
+Both `prefixd_speaker_observation` and `prefixd_reconciliation` have these
+suffixes:
+
+| Suffix | Meaning |
+|---|---|
+| `_last_completed_timestamp_seconds` | Unix time of the latest completed attempt or unsupported capability check. |
+| `_last_success_timestamp_seconds` | Unix time of the latest success, absent before one succeeds. |
+| `_consecutive_failures` | Failed completions since success or a gap longer than the freshness limit. |
+| `_failure_span_seconds` | Monotonic seconds between the first and latest failure in that run, not time since the last scrape. |
+
+Unsupported peer observation omits the last three gauges. A complete read
+succeeds even with no peers or only Idle peers. Peer read failures do not
+themselves fail reconciliation. `prefixd_reconciliation_runs_total{status}`
+counts each finished pass once (`success` or `error`), including maintenance
+stages. Errors limited to collecting export evidence appear in the export
+metrics, not as pass failures.
+
 `prefixd_blackhole_detector_unleased` is `1` when enforced detector blackholes
 run without the rustbgpd injection lease, matching health detail's
 `speaker.detector_unleased`. The shipped
@@ -4433,7 +4476,7 @@ Authorization: Bearer <token>
 
 Returns the current operator's notification preferences. Preferences belong to
 an operator account, so both preference routes need a signed-in session; a
-token, an mTLS client and `none` mode get `403`. Defaults to all toasts enabled, no quiet hours. `quiet_hours_start` and `quiet_hours_end` are always present (as integers or `null`).
+token, an mTLS client and `none` mode get `403`. Defaults to all toasts enabled, no quiet hours. `quiet_hours_start` and `quiet_hours_end` are always present (as integers or `null`). Stored legacy `mitigation.escalated` mutes are omitted from `muted_events`; other mutes and quiet hours are preserved.
 
 **Response (operator with preferences):**
 
@@ -4476,7 +4519,7 @@ Updates the current operator's notification preferences. `muted_events` contains
 **Validation:**
 - `quiet_hours_start` and `quiet_hours_end` must both be present or both be `null` (no half-configured state)
 - `quiet_hours_start`/`quiet_hours_end` must be 0-23 if present
-- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `config.reloaded`, `guardrail.rejected`). Legacy `mitigation.escalated` is still accepted so saved preferences load. `mitigation.escalated` and `guardrail.rejected` never fire and the dashboard offers neither; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
+- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `config.reloaded`, `guardrail.rejected`). `mitigation.escalated` was removed and is refused, alone or mixed, with `400` and `{"errors": ["..."]}` guidance to remove it from `muted_events` while keeping the other mutes and settings. `guardrail.rejected` never fires and the dashboard does not offer it; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
 
 ---
 
