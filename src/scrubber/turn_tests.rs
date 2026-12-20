@@ -2,6 +2,7 @@
 //! this controller holds the fence again, it answers `Standby` and nothing
 //! follows: no speaker call, no write and no broadcast.
 use super::*;
+use crate::clock::ManualClock;
 use crate::ws::WsMessage;
 use futures_util::{FutureExt as _, poll};
 use tokio::sync::broadcast::Receiver;
@@ -1022,6 +1023,644 @@ async fn an_ended_turn_neither_arms_nor_refuses_a_profile() {
         }
     }
     server.abort();
+}
+
+#[tokio::test]
+async fn a_guarded_add_standby_stops_the_pass_before_another_row_and_latches_all() {
+    let (state, repo, fake) = fixture(OperationMode::Enforced).await;
+    ready(&state).await;
+    let mut ids = Vec::new();
+    for host in [20, 21] {
+        let request = confirmed(&state, "a", host).await;
+        let turn = state.fence.begin_turn().unwrap();
+        let row = state
+            .scrubber
+            .prepare(&state, &request, "admin", &turn)
+            .await
+            .unwrap();
+        let quotas = &state.settings.quotas;
+        ids.push(
+            repo.admit_diversion(&row, &profile("a"), quotas, None)
+                .await
+                .unwrap()
+                .id,
+        );
+    }
+    ready(&state).await;
+    let mut feed = state.ws_broadcast.subscribe();
+    let end = end(&state, true);
+    // Calls: guarded_inventory, issue_window, then the first row's add.
+    *fake.on_call.lock().unwrap() = Some((
+        2,
+        Box::new(move || {
+            end();
+            Ok(())
+        }),
+    ));
+    fake.standby_add.store(true, SeqCst);
+    let outcome = pass(&state).await;
+    assert!(matches!(outcome, Err(PrefixdError::Standby)));
+    assert_eq!(
+        fake.added.lock().unwrap().len(),
+        1,
+        "no second leg or row was dispatched after Standby"
+    );
+    for id in ids {
+        let row = repo.get_diversion(id).await.unwrap().unwrap();
+        assert_eq!(row.status, DiversionStatus::Pending);
+        assert!(row.generation.is_none());
+    }
+    assert_eq!(told(&mut feed), 0);
+    let runtime = state.scrubber.runtime.lock().await;
+    for id in ["a", "b"] {
+        assert!(!runtime.profiles[id].armed, "{id}");
+        assert_eq!(
+            runtime.profiles[id].latch_reason.as_deref(),
+            Some("controller ownership changed"),
+            "{id}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guarded_pair_refused_at_expiry_drains_both_legs() {
+    let repo = Arc::new(MockRepository::new());
+    let fake = Arc::new(Fake::new(repo.clone()));
+    let now = Utc::now();
+    let clock = Arc::new(ManualClock::new(now));
+    let mut state = state_on_with_clock(
+        OperationMode::Enforced,
+        repo.clone(),
+        fake.clone(),
+        Some(clock.clone()),
+    )
+    .await;
+    return_leg::with_return_leg(&mut state);
+    ready(&state).await;
+    let request = confirmed(&state, "a", 20).await;
+    let candidate = state
+        .scrubber
+        .prepare(
+            &state,
+            &request,
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
+        .await
+        .unwrap();
+    let (inbound, ret) = (
+        candidate.rule.nlri.compute_hash(),
+        candidate.return_rule.as_ref().unwrap().nlri.compute_hash(),
+    );
+    let expire = clock.clone();
+    // Calls: guarded_inventory, issue_window, return-leg add.
+    *fake.on_call.lock().unwrap() = Some((
+        2,
+        Box::new(move || {
+            expire.advance(chrono::Duration::hours(1));
+            Ok(())
+        }),
+    ));
+    let row = state
+        .scrubber
+        .create(&state, &request, "admin")
+        .await
+        .unwrap();
+    assert_eq!(row.status, DiversionStatus::Withdrawing);
+    assert!(!state.scrubber.profiles().await["a"].armed);
+    assert_eq!(*fake.added.lock().unwrap(), [ret.clone(), inbound.clone()]);
+    assert_eq!(
+        fake.rows.lock().unwrap().len(),
+        1,
+        "the expired inbound add changed nothing"
+    );
+    let row = state
+        .scrubber
+        .withdraw(&state, row.id, "admin", "operator withdrawal".into())
+        .await
+        .unwrap();
+    assert_eq!(row.status, DiversionStatus::Withdrawing);
+    tokio::time::advance(Duration::from_secs(u64::from(WINDOW_SECONDS) + 1)).await;
+    let row = state
+        .scrubber
+        .withdraw(&state, row.id, "admin", "operator withdrawal".into())
+        .await
+        .unwrap();
+    assert_eq!(row.status, DiversionStatus::Withdrawn);
+    assert!(fake.rows.lock().unwrap().is_empty());
+    let deleted = fake.deleted.lock().unwrap();
+    for key in [inbound, ret] {
+        assert!(deleted.contains(&key), "both legs are drained");
+    }
+}
+
+async fn two_active_rows_with_ttl(
+    ttls: [u32; 2],
+) -> (
+    Arc<AppState>,
+    Arc<MockRepository>,
+    Arc<Fake>,
+    Arc<ManualClock>,
+    [Uuid; 2],
+) {
+    let repo = Arc::new(MockRepository::new());
+    let fake = Arc::new(Fake::new(repo.clone()));
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state = state_on_with_clock(
+        OperationMode::Enforced,
+        repo.clone(),
+        fake.clone(),
+        Some(clock.clone()),
+    )
+    .await;
+    ready(&state).await;
+    let mut ids = [Uuid::nil(); 2];
+    for (slot, host) in [20, 21].into_iter().enumerate() {
+        let mut request = request("a", host);
+        request.ttl_seconds = ttls[slot];
+        let candidate = state
+            .scrubber
+            .prepare(
+                &state,
+                &request,
+                "admin",
+                &state.fence.begin_turn().unwrap(),
+            )
+            .await
+            .unwrap();
+        request.confirmation = Some(ScrubberController::confirmation(&candidate).unwrap());
+        let row = state
+            .scrubber
+            .create(&state, &request, "admin")
+            .await
+            .unwrap();
+        ids[slot] = row.id;
+    }
+    (state, repo, fake, clock, ids)
+}
+
+#[tokio::test]
+async fn shared_guarded_renewal_uses_the_latest_row_expiry() {
+    let (state, _repo, fake, clock, ids) = two_active_rows_with_ttl([60, 300]).await;
+    let advance = clock.clone();
+    *fake.before_renew_auth.lock().unwrap() = Some(Box::new(move || {
+        advance.advance(chrono::Duration::seconds(120));
+    }));
+    let writes = fake.writes.load(SeqCst);
+    let renewals = fake.renewals.load(SeqCst);
+    pass(&state).await.unwrap();
+    assert_eq!(fake.renewals.load(SeqCst), renewals + 1);
+    assert_eq!(
+        fake.writes.load(SeqCst),
+        writes + 1,
+        "the shared renewal is still authorized by its latest row"
+    );
+    let saved = async |id| state.repo.get_diversion(id).await.unwrap().unwrap();
+    assert_eq!(saved(ids[0]).await.status, DiversionStatus::Active);
+    assert_eq!(saved(ids[1]).await.status, DiversionStatus::Active);
+    assert!(state.scrubber.profiles().await["a"].armed);
+}
+
+#[tokio::test]
+async fn shared_guarded_renewal_that_expires_during_the_call_latches_nothing() {
+    let (state, repo, fake, clock, ids) = two_active_rows_with_ttl([30, 60]).await;
+    let advance = clock.clone();
+    *fake.before_renew_auth.lock().unwrap() = Some(Box::new(move || {
+        advance.advance(chrono::Duration::seconds(120));
+    }));
+    let writes = fake.writes.load(SeqCst);
+    let audits_before = audits(&repo).await;
+    pass(&state).await.unwrap();
+    assert_eq!(fake.writes.load(SeqCst), writes, "no row was renewed");
+    assert_eq!(audits(&repo).await, audits_before, "no row was saved");
+    assert!(
+        state.scrubber.profiles().await["a"].armed,
+        "ordinary expiry does not latch the profile"
+    );
+    for &id in &ids {
+        assert_eq!(
+            repo.get_diversion(id).await.unwrap().unwrap().status,
+            DiversionStatus::Active,
+            "the expired rows wait for the next pass"
+        );
+    }
+    pass(&state).await.unwrap();
+    assert!(state.scrubber.profiles().await["a"].armed);
+    let mut keys = vec![];
+    for id in ids {
+        let row = repo.get_diversion(id).await.unwrap().unwrap();
+        assert_eq!(row.status, DiversionStatus::Withdrawing);
+        keys.push(row.rule.nlri.compute_hash());
+    }
+    let deleted = fake.deleted.lock().unwrap();
+    for key in keys {
+        assert!(
+            deleted.contains(&key),
+            "the next pass deletes the expired row"
+        );
+    }
+}
+
+async fn mixed_renewal_and_pending_add() -> (
+    Arc<AppState>,
+    Arc<MockRepository>,
+    Arc<Fake>,
+    Arc<ManualClock>,
+    [Uuid; 2],
+) {
+    let repo = Arc::new(MockRepository::new());
+    let fake = Arc::new(Fake::new(repo.clone()));
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state = state_on_with_clock(
+        OperationMode::Enforced,
+        repo.clone(),
+        fake.clone(),
+        Some(clock.clone()),
+    )
+    .await;
+    ready(&state).await;
+    let mut active_request = request("a", 20);
+    active_request.ttl_seconds = 60;
+    let candidate = state
+        .scrubber
+        .prepare(
+            &state,
+            &active_request,
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
+        .await
+        .unwrap();
+    active_request.confirmation = Some(ScrubberController::confirmation(&candidate).unwrap());
+    let active = state
+        .scrubber
+        .create(&state, &active_request, "admin")
+        .await
+        .unwrap();
+    let stamp = {
+        let runtime = state.scrubber.runtime.lock().await;
+        runtime.windows["a"].0
+    };
+    let mut pending_request = request("a", 21);
+    pending_request.ttl_seconds = 300;
+    let turn = state.fence.begin_turn().unwrap();
+    let mut pending = state
+        .scrubber
+        .prepare(&state, &pending_request, "admin", &turn)
+        .await
+        .unwrap();
+    pending.windows.push(stamp);
+    let pending = repo
+        .admit_diversion(&pending, &profile("a"), &state.settings.quotas, None)
+        .await
+        .unwrap();
+    (state, repo, fake, clock, [active.id, pending.id])
+}
+
+#[tokio::test]
+async fn an_expired_renewal_does_not_block_a_live_add_at_the_check() {
+    let (state, repo, fake, clock, [expired_id, pending_id]) =
+        mixed_renewal_and_pending_add().await;
+    let advance = clock.clone();
+    *fake.on_call.lock().unwrap() = Some((
+        0,
+        Box::new(move || {
+            advance.advance(chrono::Duration::seconds(120));
+            Ok(())
+        }),
+    ));
+    pass(&state).await.unwrap();
+    assert!(
+        state.scrubber.profiles().await["a"].armed,
+        "the expired renewal does not latch the profile"
+    );
+    let pending = repo.get_diversion(pending_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, DiversionStatus::Active);
+    assert!(pending.generation.is_some());
+    let pending_key = pending.rule.nlri.compute_hash();
+    assert!(fake.added.lock().unwrap().contains(&pending_key));
+    assert_eq!(
+        repo.get_diversion(expired_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DiversionStatus::Active
+    );
+    pass(&state).await.unwrap();
+    assert!(state.scrubber.profiles().await["a"].armed);
+    let expired = repo.get_diversion(expired_id).await.unwrap().unwrap();
+    assert_eq!(expired.status, DiversionStatus::Withdrawing);
+    let expired_key = expired.rule.nlri.compute_hash();
+    assert_ne!(expired_key, pending_key);
+    let pending = repo.get_diversion(pending_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, DiversionStatus::Active);
+    let deleted = fake.deleted.lock().unwrap();
+    assert!(deleted.contains(&expired_key));
+    assert!(!deleted.contains(&pending_key));
+}
+
+#[tokio::test]
+async fn an_expired_renewal_does_not_block_a_live_add_during_the_call() {
+    let (state, repo, fake, clock, [expired_id, pending_id]) =
+        mixed_renewal_and_pending_add().await;
+    let advance = clock.clone();
+    *fake.before_renew_auth.lock().unwrap() = Some(Box::new(move || {
+        advance.advance(chrono::Duration::seconds(120));
+    }));
+    pass(&state).await.unwrap();
+    assert!(
+        state.scrubber.profiles().await["a"].armed,
+        "the expired renewal does not latch the profile"
+    );
+    let pending = repo.get_diversion(pending_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, DiversionStatus::Active);
+    assert!(pending.generation.is_some());
+    let pending_key = pending.rule.nlri.compute_hash();
+    assert!(fake.added.lock().unwrap().contains(&pending_key));
+    assert_eq!(
+        repo.get_diversion(expired_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DiversionStatus::Active
+    );
+    pass(&state).await.unwrap();
+    assert!(state.scrubber.profiles().await["a"].armed);
+    let expired = repo.get_diversion(expired_id).await.unwrap().unwrap();
+    assert_eq!(expired.status, DiversionStatus::Withdrawing);
+    let expired_key = expired.rule.nlri.compute_hash();
+    assert_ne!(expired_key, pending_key);
+    let pending = repo.get_diversion(pending_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, DiversionStatus::Active);
+    let deleted = fake.deleted.lock().unwrap();
+    assert!(deleted.contains(&expired_key));
+    assert!(!deleted.contains(&pending_key));
+}
+
+#[tokio::test]
+async fn a_renewal_failure_with_a_live_row_still_latches_the_profile() {
+    let (state, repo, fake, _clock, ids) = two_active_rows_with_ttl([300, 300]).await;
+    // Calls: guarded inventory, then the renewal.
+    *fake.on_call.lock().unwrap() = Some((
+        1,
+        Box::new(|| Err(PrefixdError::Internal("speaker reply failed".into()))),
+    ));
+    pass(&state).await.unwrap();
+    assert!(
+        !state.scrubber.profiles().await["a"].armed,
+        "a real renewal failure still latches"
+    );
+    assert_eq!(
+        latched(&state).await.as_deref(),
+        Some("diversion lifecycle failed; explicit re-arm required")
+    );
+    for id in ids {
+        assert_eq!(
+            repo.get_diversion(id).await.unwrap().unwrap().status,
+            DiversionStatus::Withdrawing
+        );
+    }
+}
+
+#[tokio::test]
+async fn shared_guarded_renewal_is_refused_when_every_row_expires() {
+    let (state, repo, fake, clock, ids) = two_active_rows_with_ttl([30, 60]).await;
+    let advance = clock.clone();
+    // Calls: guarded inventory, then the renewal check. Expire both rows after
+    // they pass `authorized` but before the pre-mutation check.
+    *fake.on_call.lock().unwrap() = Some((
+        0,
+        Box::new(move || {
+            advance.advance(chrono::Duration::seconds(120));
+            Ok(())
+        }),
+    ));
+    let writes = fake.writes.load(SeqCst);
+    let renewals = fake.renewals.load(SeqCst);
+    pass(&state).await.unwrap();
+    assert_eq!(
+        fake.renewals.load(SeqCst),
+        renewals,
+        "no live row means no renewal"
+    );
+    assert_eq!(
+        fake.writes.load(SeqCst),
+        writes,
+        "the pass changed no speaker state"
+    );
+    assert!(
+        state.scrubber.profiles().await["a"].armed,
+        "ordinary expiry does not latch the profile"
+    );
+    for &id in &ids {
+        assert_eq!(
+            repo.get_diversion(id).await.unwrap().unwrap().status,
+            DiversionStatus::Active,
+            "the expired row waits for the next ordinary withdrawal pass"
+        );
+    }
+    pass(&state).await.unwrap();
+    assert_eq!(fake.renewals.load(SeqCst), renewals);
+    assert!(state.scrubber.profiles().await["a"].armed);
+    let mut keys = vec![];
+    for id in ids {
+        let row = repo.get_diversion(id).await.unwrap().unwrap();
+        assert_eq!(row.status, DiversionStatus::Withdrawing);
+        keys.push(row.rule.nlri.compute_hash());
+    }
+    let deleted = fake.deleted.lock().unwrap();
+    for key in keys {
+        assert!(
+            deleted.contains(&key),
+            "the next pass withdraws the expired row"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_expired_row_is_deleted_while_the_owners_healthy_row_renews() {
+    let (state, repo, fake, clock, ids) = two_active_rows_with_ttl([60, 300]).await;
+    let advance = clock.clone();
+    // Calls: guarded inventory, then the renewal check. Expire only the 60 s
+    // row after both pass `authorized` but before the pre-mutation check.
+    *fake.on_call.lock().unwrap() = Some((
+        0,
+        Box::new(move || {
+            advance.advance(chrono::Duration::seconds(120));
+            Ok(())
+        }),
+    ));
+    let writes = fake.writes.load(SeqCst);
+    let renewals = fake.renewals.load(SeqCst);
+    pass(&state).await.unwrap();
+    assert_eq!(
+        fake.renewals.load(SeqCst),
+        renewals + 1,
+        "the healthy sibling renews"
+    );
+    assert_eq!(
+        fake.writes.load(SeqCst),
+        writes + 1,
+        "the expired row leaves no failure or delete in this pass"
+    );
+    assert!(state.scrubber.profiles().await["a"].armed);
+    assert_eq!(
+        repo.get_diversion(ids[0]).await.unwrap().unwrap().status,
+        DiversionStatus::Active,
+        "the expired row waits for its own withdrawal on the next pass"
+    );
+    assert_eq!(
+        repo.get_diversion(ids[1]).await.unwrap().unwrap().status,
+        DiversionStatus::Active,
+        "the healthy row remains active"
+    );
+    let healthy_key = repo
+        .get_diversion(ids[1])
+        .await
+        .unwrap()
+        .unwrap()
+        .rule
+        .nlri
+        .compute_hash();
+    pass(&state).await.unwrap();
+    assert_eq!(
+        fake.renewals.load(SeqCst),
+        renewals + 2,
+        "the healthy row is renewed in both passes"
+    );
+    assert!(state.scrubber.profiles().await["a"].armed);
+    let healthy = repo.get_diversion(ids[1]).await.unwrap().unwrap();
+    assert_eq!(
+        healthy.status,
+        DiversionStatus::Active,
+        "the healthy row stays active after both passes"
+    );
+    let expired = repo.get_diversion(ids[0]).await.unwrap().unwrap();
+    assert_eq!(
+        expired.status,
+        DiversionStatus::Withdrawing,
+        "the expired row leaves through its own withdrawal"
+    );
+    assert_eq!(
+        expired.withdrawal_reason.as_deref(),
+        Some("readiness, lifetime, ownership or configuration no longer authorizes diversion")
+    );
+    let expired_key = expired.rule.nlri.compute_hash();
+    assert_ne!(expired_key, healthy_key);
+    let deleted = fake.deleted.lock().unwrap();
+    assert!(
+        deleted.contains(&expired_key),
+        "the expired row was deleted"
+    );
+    assert!(
+        !deleted.contains(&healthy_key),
+        "the healthy sibling was never deleted"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_add_in_an_ended_turn_stops_before_readback_and_exports() {
+    let (state, repo, fake) = fixture(OperationMode::Enforced).await;
+    ready(&state).await;
+    let active_request = confirmed(&state, "a", 20).await;
+    state
+        .scrubber
+        .create(&state, &active_request, "admin")
+        .await
+        .unwrap();
+    let stamp = {
+        let runtime = state.scrubber.runtime.lock().await;
+        runtime.windows["a"].0
+    };
+    let pending_request = confirmed(&state, "a", 21).await;
+    let turn = state.fence.begin_turn().unwrap();
+    let mut pending = state
+        .scrubber
+        .prepare(&state, &pending_request, "admin", &turn)
+        .await
+        .unwrap();
+    pending.windows.push(stamp);
+    let pending = repo
+        .admit_diversion(&pending, &profile("a"), &state.settings.quotas, None)
+        .await
+        .unwrap();
+    let reads = fake.reads.load(SeqCst);
+    let exports = fake.export_reads.load(SeqCst);
+    let audits_before = audits(&repo).await;
+    let mut feed = state.ws_broadcast.subscribe();
+    let end = end(&state, true);
+    // Calls: guarded inventory, active renewal, then the pending add.
+    *fake.on_call.lock().unwrap() = Some((
+        2,
+        Box::new(move || {
+            end();
+            Err(PrefixdError::Internal("speaker reply failed".into()))
+        }),
+    ));
+    let outcome = pass(&state).await;
+    assert!(matches!(outcome, Err(PrefixdError::Standby)));
+    assert_eq!(
+        fake.reads.load(SeqCst),
+        reads + 1,
+        "no read-back after the add failed in an ended turn"
+    );
+    assert_eq!(
+        fake.export_reads.load(SeqCst),
+        exports,
+        "no export read after the add failed in an ended turn"
+    );
+    assert_eq!(
+        audits(&repo).await,
+        audits_before + 1,
+        "only the required pre-dispatch window save; no save after failure"
+    );
+    assert_eq!(told(&mut feed), 0);
+    let saved = repo.get_diversion(pending.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, DiversionStatus::Pending);
+    assert!(saved.generation.is_none());
+}
+
+#[tokio::test]
+async fn a_failed_renewal_in_an_ended_turn_stops_before_readback_and_exports() {
+    let (state, repo, fake) = fixture(OperationMode::Enforced).await;
+    ready(&state).await;
+    for (profile_id, host) in [("a", 20), ("b", 21)] {
+        let request = confirmed(&state, profile_id, host).await;
+        state
+            .scrubber
+            .create(&state, &request, "admin")
+            .await
+            .unwrap();
+    }
+    let reads = fake.reads.load(SeqCst);
+    let exports = fake.export_reads.load(SeqCst);
+    let audits_before = audits(&repo).await;
+    let mut feed = state.ws_broadcast.subscribe();
+    let end = end(&state, true);
+    // Calls: guarded inventory, the first owner's renewal, then the second.
+    *fake.on_call.lock().unwrap() = Some((
+        2,
+        Box::new(move || {
+            end();
+            Err(PrefixdError::Internal("speaker reply failed".into()))
+        }),
+    ));
+    let outcome = pass(&state).await;
+    assert!(matches!(outcome, Err(PrefixdError::Standby)));
+    assert_eq!(
+        fake.reads.load(SeqCst),
+        reads + 1,
+        "no read-back after the renewal failed in an ended turn"
+    );
+    assert_eq!(
+        fake.export_reads.load(SeqCst),
+        exports,
+        "no export read after the renewal failed in an ended turn"
+    );
+    assert_eq!(audits(&repo).await, audits_before, "no save after failure");
+    assert_eq!(told(&mut feed), 0);
 }
 
 #[cfg(feature = "test-utils")]

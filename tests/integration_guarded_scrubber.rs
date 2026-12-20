@@ -35,7 +35,10 @@ async fn guarded_contract_preserves_targets_revisions_and_independent_owners() {
     let sibling = rule("192.0.2.3/32", "192.0.2.99", "prefixd.scrub.a", 3);
     let wa = speaker.issue_window(&a.owner, 30).await.unwrap();
     let wb = speaker.issue_window(&b.owner, 30).await.unwrap();
-    let ga = speaker.add_guarded(&a, wa.stamp, 30).await.unwrap();
+    let ga = speaker
+        .add_guarded(&a, wa.stamp, 30, authority::auth())
+        .await
+        .unwrap();
     let raw_v4 = fixture.received_flow_spec(3, "0.0.0.0").await;
     assert_eq!(
         raw_v4.received_routes[0]
@@ -46,10 +49,16 @@ async fn guarded_contract_preserves_targets_revisions_and_independent_owners() {
         [0x010c_c000_0263_0000]
     );
     assert_eq!(
-        speaker.add_guarded(&sibling, wa.stamp, 30).await.unwrap(),
+        speaker
+            .add_guarded(&sibling, wa.stamp, 30, authority::auth())
+            .await
+            .unwrap(),
         ga
     );
-    let gb = speaker.add_guarded(&b, wb.stamp, 30).await.unwrap();
+    let gb = speaker
+        .add_guarded(&b, wb.stamp, 30, authority::auth())
+        .await
+        .unwrap();
     let raw_v6 = fixture.received_flow_spec(4, "0.0.0.0").await;
     assert_eq!(
         raw_v6.received_routes[0]
@@ -59,7 +68,13 @@ async fn guarded_contract_preserves_targets_revisions_and_independent_owners() {
             .ipv6_extended_communities,
         [hex::decode("000c20010db80000000000000000000000990000").unwrap()]
     );
-    assert_eq!(speaker.add_guarded(&a, wa.stamp, 30).await.unwrap(), ga);
+    assert_eq!(
+        speaker
+            .add_guarded(&a, wa.stamp, 30, authority::auth())
+            .await
+            .unwrap(),
+        ga
+    );
     let inventory = speaker.guarded_inventory().await.unwrap();
     for expected in [&a, &b, &sibling] {
         assert!(
@@ -81,14 +96,19 @@ async fn guarded_contract_preserves_targets_revisions_and_independent_owners() {
     assert!(speaker.delete_guarded(&wrong).await.is_err());
     let mut wrong = a.clone();
     wrong.target = Some("192.0.2.98".parse().unwrap());
-    assert!(speaker.add_guarded(&wrong, wa.stamp, 30).await.is_err());
+    assert!(
+        speaker
+            .add_guarded(&wrong, wa.stamp, 30, authority::auth())
+            .await
+            .is_err()
+    );
     assert_eq!(speaker.guarded_inventory().await.unwrap().len(), 3);
     speaker.delete_guarded(&a).await.unwrap();
     speaker.delete_guarded(&a).await.unwrap();
     let mut replacement = a.clone();
     replacement.revision = 4;
     speaker
-        .add_guarded(&replacement, wa.stamp, 30)
+        .add_guarded(&replacement, wa.stamp, 30, authority::auth())
         .await
         .unwrap();
     assert!(
@@ -110,19 +130,19 @@ async fn guarded_contract_preserves_targets_revisions_and_independent_owners() {
     tokio::time::sleep(Duration::from_millis(1200)).await;
     assert!(
         speaker
-            .add_guarded(&replacement, expired.stamp, 30)
+            .add_guarded(&replacement, expired.stamp, 30, authority::auth())
             .await
             .is_err()
     );
     assert!(
         speaker
-            .renew_guarded(&a.owner, ga, expired.stamp, 30)
+            .renew_guarded(&a.owner, ga, expired.stamp, 30, authority::auth())
             .await
             .is_err()
     );
     assert!(
         speaker
-            .renew_guarded(&b.owner, gb, wb.stamp, 30)
+            .renew_guarded(&b.owner, gb, wb.stamp, 30, authority::auth())
             .await
             .unwrap()
             > 0
@@ -141,7 +161,10 @@ async fn guarded_contract_preserves_targets_revisions_and_independent_owners() {
     // Another tool's guarded rule is an occupied key, never ours, never a read failure.
     let foreign = rule("192.0.2.4/32", "192.0.2.99", "other.tool", 5);
     let wf = speaker.issue_window(&foreign.owner, 30).await.unwrap();
-    speaker.add_guarded(&foreign, wf.stamp, 30).await.unwrap();
+    speaker
+        .add_guarded(&foreign, wf.stamp, 30, authority::auth())
+        .await
+        .unwrap();
     assert!(speaker.list_active().await.unwrap().is_empty());
     let inventory = speaker.guarded_inventory().await.unwrap();
     assert!(inventory.is_empty());
@@ -168,11 +191,14 @@ async fn held_guarded_mutations_cannot_remove_a_reused_key_or_outlive_their_wind
     let first = rule("192.0.2.31/32", "192.0.2.99", owner, 11);
     let window = speaker.issue_window(owner, 30).await.unwrap();
     let generation = speaker
-        .add_guarded(&sibling, window.stamp, 30)
+        .add_guarded(&sibling, window.stamp, 30, authority::auth())
         .await
         .unwrap();
     assert_eq!(
-        speaker.add_guarded(&first, window.stamp, 30).await.unwrap(),
+        speaker
+            .add_guarded(&first, window.stamp, 30, authority::auth())
+            .await
+            .unwrap(),
         generation
     );
     let d1 = speaker.delete_guarded(&first);
@@ -188,7 +214,7 @@ async fn held_guarded_mutations_cannot_remove_a_reused_key_or_outlive_their_wind
     replacement.revision = 12;
     assert_eq!(
         speaker
-            .add_guarded(&replacement, window.stamp, 30)
+            .add_guarded(&replacement, window.stamp, 30, authority::auth())
             .await
             .unwrap(),
         generation,
@@ -268,10 +294,10 @@ async fn held_guarded_mutations_cannot_remove_a_reused_key_or_outlive_their_wind
     let pending = rule("192.0.2.51/32", "192.0.2.99", owner, 21);
     let short = speaker.issue_window(owner, 5).await.unwrap();
     let generation = speaker
-        .add_guarded(&sibling, short.stamp, 30)
+        .add_guarded(&sibling, short.stamp, 30, authority::auth())
         .await
         .unwrap();
-    let held_add = speaker.add_guarded(&pending, short.stamp, 30);
+    let held_add = speaker.add_guarded(&pending, short.stamp, 30, authority::auth());
     speaker.delete_guarded(&pending).await.unwrap();
     assert!(
         !speaker
@@ -294,7 +320,7 @@ async fn held_guarded_mutations_cannot_remove_a_reused_key_or_outlive_their_wind
     // Keep the sibling's lease beyond the short window.
     let long = speaker.issue_window(owner, 30).await.unwrap();
     speaker
-        .renew_guarded(owner, generation, long.stamp, 30)
+        .renew_guarded(owner, generation, long.stamp, 30, authority::auth())
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(u64::from(short.remaining_ms) + 500)).await;
@@ -308,7 +334,7 @@ async fn held_guarded_mutations_cannot_remove_a_reused_key_or_outlive_their_wind
     );
     assert!(
         speaker
-            .add_guarded(&pending, short.stamp, 30)
+            .add_guarded(&pending, short.stamp, 30, authority::auth())
             .await
             .is_err(),
         "a replay after the window cannot recreate the key"
@@ -347,7 +373,7 @@ async fn guarded_vpn_scope_keeps_rd_targets_and_held_revision() {
     ] {
         let global = rule(prefix, target, "prefixd.scrub.vpnfixture", 1);
         speaker
-            .add_guarded(&global, window.stamp, 30)
+            .add_guarded(&global, window.stamp, 30, authority::auth())
             .await
             .unwrap();
         let mut a = global.clone();
@@ -355,8 +381,14 @@ async fn guarded_vpn_scope_keeps_rd_targets_and_held_revision() {
         a.route_targets = vec!["64500:777".into()];
         let mut b = a.clone();
         b.nlri.scope = Some(VpnFlowSpecIdentity::new(family, "64500:41").unwrap());
-        speaker.add_guarded(&a, window.stamp, 30).await.unwrap();
-        speaker.add_guarded(&b, window.stamp, 30).await.unwrap();
+        speaker
+            .add_guarded(&a, window.stamp, 30, authority::auth())
+            .await
+            .unwrap();
+        speaker
+            .add_guarded(&b, window.stamp, 30, authority::auth())
+            .await
+            .unwrap();
         let inventory = speaker.guarded_inventory().await.unwrap();
         for expected in [&global, &a, &b] {
             assert!(
@@ -369,7 +401,7 @@ async fn guarded_vpn_scope_keeps_rd_targets_and_held_revision() {
         replaced.route_targets = vec!["64500:778".into()];
         assert!(
             speaker
-                .add_guarded(&replaced, window.stamp, 30)
+                .add_guarded(&replaced, window.stamp, 30, authority::auth())
                 .await
                 .is_err()
         );
@@ -384,7 +416,7 @@ async fn guarded_vpn_scope_keeps_rd_targets_and_held_revision() {
         speaker.delete_guarded(&a).await.unwrap();
         replaced.revision = 2;
         speaker
-            .add_guarded(&replaced, window.stamp, 30)
+            .add_guarded(&replaced, window.stamp, 30, authority::auth())
             .await
             .unwrap();
         assert!(
@@ -435,7 +467,7 @@ async fn guarded_vpn_vrf_redirects_keep_action_and_scope_targets_separate() {
             scoped.nlri.scope = Some(VpnFlowSpecIdentity::new(family, "64500:40").unwrap());
             scoped.route_targets = vec!["64500:777".into()];
             speaker
-                .add_guarded(&scoped, window.stamp, 30)
+                .add_guarded(&scoped, window.stamp, 30, authority::auth())
                 .await
                 .unwrap();
             let raw = fixture
@@ -462,14 +494,14 @@ async fn guarded_vpn_vrf_redirects_keep_action_and_scope_targets_separate() {
             replacement.redirect_route_target = Some("64500:889".into());
             assert!(
                 speaker
-                    .add_guarded(&replacement, window.stamp, 30)
+                    .add_guarded(&replacement, window.stamp, 30, authority::auth())
                     .await
                     .is_err()
             );
             speaker.delete_guarded(&scoped).await.unwrap();
             replacement.revision = scoped.revision + 1;
             speaker
-                .add_guarded(&replacement, window.stamp, 30)
+                .add_guarded(&replacement, window.stamp, 30, authority::auth())
                 .await
                 .unwrap();
             assert!(speaker.delete_guarded(&scoped).await.is_err());
