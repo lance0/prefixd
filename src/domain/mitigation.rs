@@ -162,7 +162,11 @@ pub struct MatchCriteria {
 
 /// Sorted, deduplicated ports: the one form source ports are stored, compared and hashed in.
 pub fn canonical_ports(ports: &[u16]) -> Vec<u16> {
-    let mut ports = ports.to_vec();
+    canonicalize_ports(ports.to_vec())
+}
+
+/// Apply to new destination matches only. Stored terms identify the original wire rule.
+pub(crate) fn canonicalize_ports(mut ports: Vec<u16>) -> Vec<u16> {
     ports.sort_unstable();
     ports.dedup();
     ports

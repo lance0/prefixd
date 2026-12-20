@@ -2055,6 +2055,20 @@ async fn live_rustbgpd_leased_flowspec_renewal_restart_and_expiry() {
 #[path = "common/destination_lifecycle.rs"]
 mod destination_lifecycle;
 
+#[path = "common/destination_upgrade.rs"]
+mod destination_upgrade;
+
+#[tokio::test]
+#[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
+async fn destination_port_repeats_survive_upgrade() {
+    let fixture = fixture::Speaker::start().await;
+    destination_upgrade::run(
+        fixture_settings(&fixture, "destination-upgrade").bgp,
+        std::sync::Arc::new(fixture.connect().await),
+    )
+    .await;
+}
+
 #[tokio::test]
 #[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
 async fn manual_destination_cidrs_survive_restart_then_withdraw_and_expire_exactly() {
