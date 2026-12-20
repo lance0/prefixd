@@ -1244,6 +1244,15 @@ async fn rollback_canaries_never_reach_output() {
 }
 
 #[tokio::test]
+async fn rollback_apply_access() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        access::apply_cases(&Fixture::start().await).await;
+    })
+    .await
+    .expect("access deadline");
+}
+
+#[tokio::test]
 async fn rollback_access_module_cases() {
     let case = async {
         let f = Fixture::start().await;

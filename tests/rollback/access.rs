@@ -1,6 +1,10 @@
+use std::time::Duration;
+
 use super::routes::{diversion, insert_diversion};
-use argon2::PasswordHasher;
+use argon2::{PasswordHasher, PasswordVerifier};
 use chrono::{DateTime, Utc};
+use prefixd::db::{Repository, RepositoryTrait};
+use prefixd::domain::{NewOidcGrant, NewOidcLogin, OidcLoginSecrets, OperatorRole};
 use prefixd::scrubber::DiversionStatus;
 use serde_json::Value;
 use sqlx::PgPool;
@@ -822,4 +826,759 @@ async fn sequences_target_ownership(f: &Fixture) {
     let target = limited_url(&f.t_url);
     f.blocked_urls(&f.s_url, &target, VISIBILITY_OWNERSHIP)
         .await;
+}
+
+const DRIFT_MESSAGE: &str = "rollback state differs from receipt";
+const VERIFY_FAILED: &str = "rollback verification failed";
+
+fn hash_password(password: &str) -> String {
+    argon2::Argon2::default()
+        .hash_password(password.as_bytes())
+        .expect("hash password")
+        .to_string()
+}
+
+fn verifies_password(password: &str, encoded: &str) -> bool {
+    let Ok(parsed) = argon2::PasswordHash::new(encoded) else {
+        return false;
+    };
+    argon2::Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+fn has_message(json: &Value, message: &str) -> bool {
+    json["blockers"].as_array().is_some_and(|blockers| {
+        blockers
+            .iter()
+            .any(|blocker| blocker["message"].as_str() == Some(message))
+    })
+}
+
+fn target_transaction(json: &Value) -> DateTime<Utc> {
+    let text = json["times"]["target_transaction"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing target_transaction in {json}"));
+    DateTime::parse_from_rfc3339(text)
+        .expect("target transaction timestamp")
+        .with_timezone(&Utc)
+}
+
+async fn operator_record(pool: &PgPool, operator_id: Uuid) -> Option<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT username, role, password_hash FROM public.operators WHERE operator_id = $1",
+    )
+    .bind(operator_id)
+    .fetch_optional(pool)
+    .await
+    .expect("operator record")
+}
+
+async fn token_revocation(
+    pool: &PgPool,
+    token_id: Uuid,
+) -> Option<(Option<DateTime<Utc>>, Option<String>)> {
+    sqlx::query_as("SELECT revoked_at, revoked_by FROM public.api_tokens WHERE token_id = $1")
+        .bind(token_id)
+        .fetch_optional(pool)
+        .await
+        .expect("token revocation")
+}
+
+async fn token_hash_bytes(pool: &PgPool, token_id: Uuid) -> Vec<u8> {
+    sqlx::query_scalar("SELECT token_hash FROM public.api_tokens WHERE token_id = $1")
+        .bind(token_id)
+        .fetch_one(pool)
+        .await
+        .expect("token hash")
+}
+
+async fn identity_record(pool: &PgPool, identity_id: Uuid) -> Option<(Option<DateTime<Utc>>, i64)> {
+    sqlx::query_as(
+        "SELECT deleted_at, sign_in_cutoff FROM public.oidc_identities WHERE identity_id = $1",
+    )
+    .bind(identity_id)
+    .fetch_optional(pool)
+    .await
+    .expect("identity record")
+}
+
+async fn preference_exists(pool: &PgPool, operator_id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.notification_preferences WHERE operator_id = $1)",
+    )
+    .bind(operator_id)
+    .fetch_one(pool)
+    .await
+    .expect("preference exists")
+}
+
+async fn table_count(pool: &PgPool, table: &str) -> i64 {
+    let sql = match table {
+        "sessions" => "SELECT COUNT(*) FROM tower_sessions.session",
+        "grants" => "SELECT COUNT(*) FROM public.oidc_grants",
+        "logins" => "SELECT COUNT(*) FROM public.oidc_logins",
+        "preferences" => "SELECT COUNT(*) FROM public.notification_preferences",
+        "operators" => "SELECT COUNT(*) FROM public.operators",
+        "receipts" => "SELECT COUNT(*) FROM public.audit_log WHERE action = 'rollback.apply'",
+        _ => panic!("unknown counted table"),
+    };
+    sqlx::query_scalar(sql)
+        .fetch_one(pool)
+        .await
+        .expect("count table")
+}
+
+async fn sequence_state(pool: &PgPool, kind: &str) -> (i64, bool) {
+    let sql = match kind {
+        SCRUBBER_SEQUENCE => "SELECT last_value, is_called FROM public.scrubber_admission_revision",
+        OIDC_SEQUENCE => "SELECT last_value, is_called FROM public.oidc_sign_in_order",
+        _ => panic!("unknown sequence"),
+    };
+    sqlx::query_as::<_, (i64, bool)>(sql)
+        .fetch_one(pool)
+        .await
+        .expect("sequence state")
+}
+
+async fn set_sequence(pool: &PgPool, kind: &str, value: i64, called: bool) {
+    let sql = match kind {
+        SCRUBBER_SEQUENCE => "SELECT setval('public.scrubber_admission_revision', $1, $2)",
+        OIDC_SEQUENCE => "SELECT setval('public.oidc_sign_in_order', $1, $2)",
+        _ => panic!("unknown sequence"),
+    };
+    sqlx::query_scalar::<_, i64>(sql)
+        .bind(value)
+        .bind(called)
+        .fetch_one(pool)
+        .await
+        .expect("set sequence");
+}
+
+async fn next_sequence(pool: &PgPool, kind: &str) -> i64 {
+    let sql = match kind {
+        SCRUBBER_SEQUENCE => "SELECT nextval('public.scrubber_admission_revision')",
+        OIDC_SEQUENCE => "SELECT nextval('public.oidc_sign_in_order')",
+        _ => panic!("unknown sequence"),
+    };
+    sqlx::query_scalar::<_, i64>(sql)
+        .fetch_one(pool)
+        .await
+        .expect("next sequence")
+}
+
+pub(super) async fn apply_cases(f: &Fixture) {
+    apply_access_projection(f).await;
+    apply_oidc_unused_sequences(f).await;
+    apply_blocked_writes_nothing(f).await;
+    apply_repeat_and_verify_drift(f).await;
+    apply_verify_sequence_state(f).await;
+}
+
+async fn apply_access_projection(f: &Fixture) {
+    f.reset().await;
+    let old_password = "rollback-old-password";
+    let new_password = "rollback-new-password";
+    let old_hash = hash_password(old_password);
+    let new_hash = hash_password(new_password);
+
+    // Rotated shared password; deleted target-only local; reused username with
+    // a different UUID and a lower role; source-only admin; unchanged admin.
+    let rotated = id(0x2000_0000_0000_4000_8000_0000_0000_0001);
+    insert_operator(&f.s, rotated, "rotated", "viewer", &new_hash).await;
+    insert_operator(&f.t, rotated, "rotated", "viewer", &old_hash).await;
+    let removed = id(0x2000_0000_0000_4000_8000_0000_0000_0002);
+    insert_operator(&f.t, removed, "removed-local", "operator", admin_hash()).await;
+    insert_pref(&f.t, removed, "rollback-muted").await;
+    let source_reused = id(0x2000_0000_0000_4000_8000_0000_0000_0003);
+    let target_reused = id(0x2000_0000_0000_4000_8000_0000_0000_0004);
+    insert_operator(&f.s, source_reused, "reused", "admin", &new_hash).await;
+    insert_operator(&f.t, target_reused, "reused", "viewer", &old_hash).await;
+    insert_pref(&f.t, target_reused, "rollback-muted").await;
+    let source_admin = id(0x2000_0000_0000_4000_8000_0000_0000_0005);
+    insert_operator(&f.s, source_admin, "source-admin", "admin", &new_hash).await;
+    insert_pref(&f.t, admin_id(), "rollback-muted").await;
+
+    // Tokens: source-revoked shared, unchanged shared, target-only missing and
+    // expired, target-only and shared already revoked, source-only.
+    let shared_revoked = id(0x2000_0000_0000_4000_8000_0000_0000_0011);
+    let mut seed = TokenSeed::new(shared_revoked, "shared-revoked");
+    seed.revoked_at = Some(at(1_700_000_500));
+    seed.revoked_by = Some("admin");
+    insert_token(&f.s, &seed).await;
+    seed.revoked_at = None;
+    seed.revoked_by = None;
+    insert_token(&f.t, &seed).await;
+    let expected_shared_hash = seed.hash.clone();
+    let shared_unchanged = id(0x2000_0000_0000_4000_8000_0000_0000_0012);
+    let token = TokenSeed::new(shared_unchanged, "shared-unchanged");
+    insert_token(&f.s, &token).await;
+    insert_token(&f.t, &token).await;
+    let target_only_missing = id(0x2000_0000_0000_4000_8000_0000_0000_0013);
+    let seed = TokenSeed::new(target_only_missing, "target-only-missing");
+    insert_token(&f.t, &seed).await;
+    let target_only_expired = id(0x2000_0000_0000_4000_8000_0000_0000_0014);
+    let mut seed = TokenSeed::new(target_only_expired, "target-only-expired");
+    seed.expires_at = Some(at(1_600_000_000));
+    insert_token(&f.t, &seed).await;
+    let source_only = id(0x2000_0000_0000_4000_8000_0000_0000_0015);
+    let seed = TokenSeed::new(source_only, "source-only-token");
+    insert_token(&f.s, &seed).await;
+    let target_already_revoked = id(0x2000_0000_0000_4000_8000_0000_0000_0016);
+    let mut seed = TokenSeed::new(target_already_revoked, "target-revoked-older");
+    seed.revoked_at = Some(at(1_690_000_000));
+    seed.revoked_by = Some("legacy-admin");
+    insert_token(&f.t, &seed).await;
+    seed.revoked_at = Some(at(1_700_000_900));
+    seed.revoked_by = Some("admin");
+    insert_token(&f.s, &seed).await;
+    let target_only_revoked = id(0x2000_0000_0000_4000_8000_0000_0000_0017);
+    let mut seed = TokenSeed::new(target_only_revoked, "target-only-revoked");
+    seed.revoked_at = Some(at(1_690_000_001));
+    seed.revoked_by = Some("legacy-admin");
+    insert_token(&f.t, &seed).await;
+
+    // Directory identities: raised cutoff, source deletion, existing target
+    // tombstone, live shared, source-only; grants/logins/sessions purged.
+    let cutoff_raised = id(0x2000_0000_0000_4000_8000_0000_0000_0021);
+    insert_identity(&f.s, cutoff_raised, "issuer-a", "subject-a", None, 50).await;
+    insert_identity(&f.t, cutoff_raised, "issuer-a", "subject-a", None, 10).await;
+    let source_deleted = id(0x2000_0000_0000_4000_8000_0000_0000_0022);
+    insert_identity(
+        &f.s,
+        source_deleted,
+        "issuer-b",
+        "subject-b",
+        Some(at(1_700_000_100)),
+        0,
+    )
+    .await;
+    insert_identity(&f.t, source_deleted, "issuer-b", "subject-b", None, 0).await;
+    let existing_tombstone = id(0x2000_0000_0000_4000_8000_0000_0000_0023);
+    insert_identity(&f.s, existing_tombstone, "issuer-c", "subject-c", None, 20).await;
+    insert_identity(
+        &f.t,
+        existing_tombstone,
+        "issuer-c",
+        "subject-c",
+        Some(at(1_690_000_000)),
+        20,
+    )
+    .await;
+    let live = id(0x2000_0000_0000_4000_8000_0000_0000_0024);
+    insert_identity(&f.s, live, "issuer-d", "subject-d", None, 20).await;
+    insert_identity(&f.t, live, "issuer-d", "subject-d", None, 20).await;
+    let source_only_identity = id(0x2000_0000_0000_4000_8000_0000_0000_0025);
+    insert_identity(&f.s, source_only_identity, "issuer-e", "subject-e", None, 0).await;
+    for identity_id in [cutoff_raised, source_deleted, existing_tombstone, live] {
+        insert_pref(&f.t, identity_id, "rollback-muted").await;
+    }
+    insert_grant(&f.t, cutoff_raised).await;
+    insert_grant(&f.t, live).await;
+    insert_login(
+        &f.t,
+        id(0x2000_0000_0000_4000_8000_0000_0000_0101),
+        40,
+        "stale-login",
+    )
+    .await;
+    insert_session(&f.t, "session-a", b"session-bytes-a").await;
+    insert_session(&f.t, "session-b", b"session-bytes-b").await;
+
+    set_sequence(&f.s, SCRUBBER_SEQUENCE, 75, true).await;
+    set_sequence(&f.t, SCRUBBER_SEQUENCE, 5, true).await;
+    set_sequence(&f.s, OIDC_SEQUENCE, 7, false).await;
+    set_sequence(&f.t, OIDC_SEQUENCE, 3, true).await;
+
+    let json = f.commit(0).await;
+    assert_eq!(json["result"], "rollback applied", "{json}");
+    assert!(json["receipt_id"].is_string(), "{json}");
+    let transaction = target_transaction(&json);
+    assert_eq!(count(&json, "operators_deleted"), 2);
+    assert_eq!(count(&json, "operators_source_only"), 2);
+    assert_eq!(count(&json, "operators_password_updated"), 1);
+    assert_eq!(count(&json, "admins_surviving"), 1);
+    assert_eq!(count(&json, "notification_preferences_deleted"), 5);
+    assert_eq!(count(&json, "tokens_revoked"), 3);
+    assert_eq!(count(&json, "tokens_source_only"), 1);
+    assert_eq!(count(&json, "oidc_identities_tombstoned"), 2);
+    assert_eq!(count(&json, "oidc_cutoffs_raised"), 1);
+    assert_eq!(count(&json, "oidc_grants_deleted"), 2);
+    assert_eq!(count(&json, "oidc_logins_deleted"), 1);
+    assert_eq!(count(&json, "sessions_deleted"), 2);
+    assert_eq!(floor(&json, OIDC_SEQUENCE), 51);
+    assert_eq!(floor(&json, SCRUBBER_SEQUENCE), 76);
+
+    // Old local credentials fail; the source password works only.
+    let (username, role, hash) = operator_record(&f.t, rotated)
+        .await
+        .expect("rotated operator");
+    assert_eq!((username.as_str(), role.as_str()), ("rotated", "viewer"));
+    assert_eq!(hash, new_hash);
+    assert_ne!(hash, old_hash);
+    assert!(!verifies_password(old_password, &hash));
+    assert!(verifies_password(new_password, &hash));
+    for missing in [removed, target_reused, source_reused, source_admin] {
+        assert_eq!(operator_record(&f.t, missing).await, None);
+    }
+    let reused: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM public.operators WHERE username = 'reused'")
+            .fetch_one(&f.t)
+            .await
+            .expect("reused username");
+    assert_eq!(reused, 0);
+    assert_eq!(
+        operator_record(&f.t, admin_id()).await.expect("admin").2,
+        admin_hash()
+    );
+    let admins: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM public.operators WHERE role = 'admin'")
+            .fetch_one(&f.t)
+            .await
+            .expect("admin count");
+    assert_eq!(admins, 1);
+
+    for kept in [admin_id(), live] {
+        assert!(preference_exists(&f.t, kept).await);
+    }
+    for removed_pref in [
+        removed,
+        target_reused,
+        cutoff_raised,
+        source_deleted,
+        existing_tombstone,
+    ] {
+        assert!(!preference_exists(&f.t, removed_pref).await);
+    }
+
+    // Old token credentials fail because they remain revoked; hashes unchanged.
+    assert_eq!(
+        token_revocation(&f.t, shared_revoked).await,
+        Some((Some(at(1_700_000_500)), Some("prefixdctl".to_owned())))
+    );
+    assert_eq!(
+        token_hash_bytes(&f.t, shared_revoked).await,
+        expected_shared_hash
+    );
+    assert_eq!(
+        token_revocation(&f.t, target_only_missing).await,
+        Some((Some(transaction), Some("prefixdctl".to_owned())))
+    );
+    assert_eq!(
+        token_revocation(&f.t, target_only_expired).await,
+        Some((Some(transaction), Some("prefixdctl".to_owned())))
+    );
+    assert_eq!(
+        token_revocation(&f.t, shared_unchanged).await,
+        Some((None::<DateTime<Utc>>, None::<String>))
+    );
+    assert_eq!(token_revocation(&f.t, source_only).await, None);
+    assert_eq!(
+        token_revocation(&f.t, target_already_revoked).await,
+        Some((Some(at(1_690_000_000)), Some("legacy-admin".to_owned())))
+    );
+    assert_eq!(
+        token_revocation(&f.t, target_only_revoked).await,
+        Some((Some(at(1_690_000_001)), Some("legacy-admin".to_owned())))
+    );
+
+    // OIDC tombstones/cutoffs and purged sessions/grants/logins.
+    assert_eq!(
+        identity_record(&f.t, cutoff_raised).await,
+        Some((Some(transaction), 50))
+    );
+    assert_eq!(
+        identity_record(&f.t, source_deleted).await,
+        Some((Some(at(1_700_000_100)), 0))
+    );
+    assert_eq!(
+        identity_record(&f.t, existing_tombstone).await,
+        Some((Some(at(1_690_000_000)), 20))
+    );
+    assert_eq!(
+        identity_record(&f.t, live).await,
+        Some((None::<DateTime<Utc>>, 20))
+    );
+    assert_eq!(identity_record(&f.t, source_only_identity).await, None);
+    for table in ["sessions", "grants", "logins"] {
+        assert_eq!(table_count(&f.t, table).await, 0, "{table}");
+    }
+
+    // Transactional sequence restart: exact floors uncalled.
+    assert_eq!(sequence_state(&f.t, SCRUBBER_SEQUENCE).await, (76, false));
+    assert_eq!(sequence_state(&f.t, OIDC_SEQUENCE).await, (51, false));
+
+    // Receipt is valid JSON text and never carries password verifiers.
+    let receipt_id =
+        Uuid::parse_str(json["receipt_id"].as_str().expect("receipt id")).expect("receipt uuid");
+    let (schema_version, actor_type, actor_id, action, target_type, details_text): (
+        i32,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        String,
+    ) = sqlx::query_as(
+        "SELECT schema_version, actor_type, actor_id, action, target_type, details_json \
+         FROM public.audit_log WHERE audit_id = $1",
+    )
+    .bind(receipt_id)
+    .fetch_one(&f.t)
+    .await
+    .expect("receipt row");
+    assert_eq!(schema_version, 1);
+    assert_eq!(actor_type, "system");
+    assert_eq!(actor_id.as_deref(), Some("prefixdctl"));
+    assert_eq!(action, "rollback.apply");
+    assert_eq!(target_type.as_deref(), Some("rollback"));
+    assert!(!details_text.contains(&old_hash));
+    assert!(!details_text.contains(&new_hash));
+    let details: Value = serde_json::from_str(&details_text).expect("receipt details");
+    assert_eq!(details["sequence_floors"][OIDC_SEQUENCE], 51);
+    assert_eq!(details["sequence_floors"][SCRUBBER_SEQUENCE], 76);
+    assert_eq!(details["access_after"].as_str().map(str::len), Some(64));
+
+    let repeated = f.commit(0).await;
+    assert_eq!(repeated["result"], "already applied; 0 changes");
+    assert_eq!(repeated["receipt_id"], json["receipt_id"]);
+    assert_eq!(table_count(&f.t, "receipts").await, 1);
+    let verified = f.verify(0).await;
+    assert_eq!(verified["result"], "rollback verified", "{verified}");
+    assert_eq!(sequence_state(&f.t, SCRUBBER_SEQUENCE).await, (76, false));
+    assert_eq!(sequence_state(&f.t, OIDC_SEQUENCE).await, (51, false));
+
+    // A fresh authorized sign-in gets an order above the cutoff, and a new
+    // diversion gets a revision strictly above the source high water.
+    let fresh_order = next_sequence(&f.t, OIDC_SEQUENCE).await;
+    assert_eq!(fresh_order, 51);
+    assert!(fresh_order > 50);
+    let fresh_revision = next_sequence(&f.t, SCRUBBER_SEQUENCE).await;
+    assert_eq!(fresh_revision, 76);
+    assert!(fresh_revision > 75);
+}
+
+async fn apply_oidc_unused_sequences(f: &Fixture) {
+    f.reset().await;
+    let relogged = id(0x2100_0000_0000_4000_8000_0000_0000_0001);
+    insert_identity(&f.s, relogged, "issuer-relog", "subject-relog", None, 30).await;
+    insert_identity(&f.t, relogged, "issuer-relog", "subject-relog", None, 0).await;
+    let old_tombstone = id(0x2100_0000_0000_4000_8000_0000_0000_0002);
+    insert_identity(&f.s, old_tombstone, "issuer-old", "subject-old", None, 10).await;
+    insert_identity(
+        &f.t,
+        old_tombstone,
+        "issuer-old",
+        "subject-old",
+        Some(at(1_690_000_000)),
+        10,
+    )
+    .await;
+    insert_pref(&f.t, relogged, "rollback-muted").await;
+    insert_pref(&f.t, old_tombstone, "rollback-muted").await;
+    insert_grant(&f.t, relogged).await;
+    let stale_login = id(0x2100_0000_0000_4000_8000_0000_0000_0101);
+    insert_login(&f.t, stale_login, 50, "stale-callback").await;
+    insert_session(&f.t, "session-stale", b"session-stale-bytes").await;
+    set_sequence(&f.s, OIDC_SEQUENCE, 10, true).await;
+    set_sequence(&f.t, OIDC_SEQUENCE, 45, false).await;
+
+    let json = f.commit(0).await;
+    assert_eq!(json["result"], "rollback applied", "{json}");
+    let transaction = target_transaction(&json);
+    assert_eq!(count(&json, "oidc_identities_tombstoned"), 1);
+    assert_eq!(count(&json, "oidc_cutoffs_raised"), 1);
+    assert_eq!(count(&json, "notification_preferences_deleted"), 2);
+    assert_eq!(count(&json, "oidc_grants_deleted"), 1);
+    assert_eq!(count(&json, "oidc_logins_deleted"), 1);
+    assert_eq!(count(&json, "sessions_deleted"), 1);
+    assert_eq!(floor(&json, OIDC_SEQUENCE), 51);
+    assert_eq!(floor(&json, SCRUBBER_SEQUENCE), 2);
+
+    assert_eq!(
+        identity_record(&f.t, relogged).await,
+        Some((Some(transaction), 30))
+    );
+    assert_eq!(
+        identity_record(&f.t, old_tombstone).await,
+        Some((Some(at(1_690_000_000)), 10))
+    );
+    assert!(!preference_exists(&f.t, relogged).await);
+    assert!(!preference_exists(&f.t, old_tombstone).await);
+    for table in ["grants", "logins", "sessions"] {
+        assert_eq!(table_count(&f.t, table).await, 0, "{table}");
+    }
+    assert_eq!(sequence_state(&f.t, OIDC_SEQUENCE).await, (51, false));
+    assert_eq!(f.commit(0).await["result"], "already applied; 0 changes");
+    assert_eq!(f.verify(0).await["result"], "rollback verified");
+
+    let repo = Repository::new(f.t.clone());
+    let mut stale_state = [0u8; 32];
+    stale_state[..16].copy_from_slice(stale_login.as_bytes());
+    stale_state[16..].copy_from_slice(stale_login.as_bytes());
+    let stale_browser = [0x22; 32];
+    let stale_config = [0x33; 32];
+    assert!(
+        repo.claim_oidc_login(&stale_state, &stale_browser, &stale_config)
+            .await
+            .expect("stale claim")
+            .is_none()
+    );
+    assert_eq!(table_count(&f.t, "logins").await, 0);
+
+    let state_hash = [0x41; 32];
+    let browser_hash = [0x42; 32];
+    let config_hash = [0x43; 32];
+    repo.create_oidc_login(&NewOidcLogin {
+        state_hash,
+        browser_hash,
+        config_hash,
+        secrets: OidcLoginSecrets {
+            nonce: "fresh-nonce".into(),
+            pkce_verifier: "fresh-verifier".into(),
+        },
+        lifetime: Duration::from_secs(300),
+    })
+    .await
+    .expect("start fresh login");
+    assert_eq!(sequence_state(&f.t, OIDC_SEQUENCE).await, (51, true));
+    let claimed = repo
+        .claim_oidc_login(&state_hash, &browser_hash, &config_hash)
+        .await
+        .expect("claim fresh login")
+        .expect("fresh login exists");
+    assert_eq!(claimed.start_order, 51);
+    assert_eq!(claimed.secrets.nonce.expose_secret(), "fresh-nonce");
+    assert_eq!(
+        claimed.secrets.pkce_verifier.expose_secret(),
+        "fresh-verifier"
+    );
+    assert_eq!(table_count(&f.t, "logins").await, 0);
+    let grant = repo
+        .create_oidc_grant(&NewOidcGrant {
+            issuer: "issuer-relog",
+            subject: "subject-relog",
+            display_name: Some("Relogged"),
+            role: OperatorRole::Viewer,
+            config_hash,
+            lifetime: Duration::from_secs(3600),
+            start_order: claimed.start_order,
+        })
+        .await
+        .expect("create fresh grant")
+        .expect("fresh grant accepted");
+    assert_eq!(grant.identity_id, relogged);
+    assert_eq!(grant.role, OperatorRole::Viewer);
+    assert_eq!(grant.display_name.as_deref(), Some("Relogged"));
+    assert_eq!(
+        identity_record(&f.t, relogged).await,
+        Some((None::<DateTime<Utc>>, 30))
+    );
+    assert_eq!(table_count(&f.t, "grants").await, 1);
+}
+
+async fn apply_blocked_writes_nothing(f: &Fixture) {
+    f.reset().await;
+    let old_password = "blocked-old-password";
+    let new_password = "blocked-new-password";
+    let old_hash = hash_password(old_password);
+    let new_hash = hash_password(new_password);
+    let rotated = id(0x2200_0000_0000_4000_8000_0000_0000_0001);
+    insert_operator(&f.s, rotated, "rotated", "viewer", &new_hash).await;
+    insert_operator(&f.t, rotated, "rotated", "viewer", &old_hash).await;
+    insert_pref(&f.t, rotated, "rollback-muted").await;
+    let token_id = id(0x2200_0000_0000_4000_8000_0000_0000_0011);
+    let mut seed = TokenSeed::new(token_id, "blocked-token");
+    seed.revoked_at = Some(at(1_700_000_500));
+    seed.revoked_by = Some("admin");
+    insert_token(&f.s, &seed).await;
+    seed.revoked_at = None;
+    seed.revoked_by = None;
+    insert_token(&f.t, &seed).await;
+    insert_session(&f.t, "session-blocked", b"session-blocked-bytes").await;
+    insert_login(
+        &f.t,
+        id(0x2200_0000_0000_4000_8000_0000_0000_0101),
+        7,
+        "blocked-login",
+    )
+    .await;
+    set_sequence(&f.s, SCRUBBER_SEQUENCE, 75, true).await;
+    set_sequence(&f.t, SCRUBBER_SEQUENCE, 5, true).await;
+    set_sequence(&f.s, OIDC_SEQUENCE, 20, true).await;
+    set_sequence(&f.t, OIDC_SEQUENCE, 8, true).await;
+    sqlx::query("UPDATE public.operators SET password_hash = 'not-a-phc' WHERE operator_id = $1")
+        .bind(admin_id())
+        .execute(&f.s)
+        .await
+        .expect("break admin verifier");
+
+    let blocked = f.commit(1).await;
+    assert_eq!(blocked["result"], "blocked");
+    assert!(blocked["receipt_id"].is_null());
+    assert!(has_blocker(&blocked, UNSUPPORTED_VERIFIER, admin_id()));
+    assert!(blocker_count(&blocked, NO_LOCAL_ADMIN) > 0);
+    let (_, _, hash) = operator_record(&f.t, rotated).await.expect("rotated");
+    assert_eq!(hash, old_hash);
+    assert!(verifies_password(old_password, &hash));
+    assert!(!verifies_password(new_password, &hash));
+    assert!(preference_exists(&f.t, rotated).await);
+    assert_eq!(table_count(&f.t, "sessions").await, 1);
+    assert_eq!(table_count(&f.t, "logins").await, 1);
+    assert_eq!(
+        token_revocation(&f.t, token_id).await,
+        Some((None::<DateTime<Utc>>, None::<String>))
+    );
+    assert_eq!(sequence_state(&f.t, SCRUBBER_SEQUENCE).await, (5, true));
+    assert_eq!(sequence_state(&f.t, OIDC_SEQUENCE).await, (8, true));
+    assert_eq!(table_count(&f.t, "receipts").await, 0);
+}
+
+async fn apply_repeat_and_verify_drift(f: &Fixture) {
+    // Password verifier drift is caught in memory because fingerprints do not
+    // derive from verifiers.
+    f.reset().await;
+    let old_password = "drift-old-password";
+    let new_password = "drift-new-password";
+    let old_hash = hash_password(old_password);
+    let new_hash = hash_password(new_password);
+    let rotated = id(0x2300_0000_0000_4000_8000_0000_0000_0001);
+    insert_operator(&f.s, rotated, "rotated", "viewer", &new_hash).await;
+    insert_operator(&f.t, rotated, "rotated", "viewer", &old_hash).await;
+    assert_eq!(f.commit(0).await["result"], "rollback applied");
+    let tampered = hash_password("tampered-password");
+    sqlx::query("UPDATE public.operators SET password_hash = $1 WHERE operator_id = $2")
+        .bind(&tampered)
+        .bind(rotated)
+        .execute(&f.t)
+        .await
+        .expect("tamper verifier");
+    let repeated = f.commit(1).await;
+    assert_eq!(repeated["result"], "blocked");
+    assert!(has_blocker(&repeated, DRIFT_MESSAGE, rotated), "{repeated}");
+    let verified = f.verify(1).await;
+    assert_eq!(verified["result"], "blocked");
+    assert!(has_blocker(&verified, VERIFY_FAILED, rotated), "{verified}");
+
+    // Source-side verifier drift is also a private-memory mismatch.
+    f.reset().await;
+    insert_operator(&f.s, rotated, "rotated", "viewer", &new_hash).await;
+    insert_operator(&f.t, rotated, "rotated", "viewer", &old_hash).await;
+    assert_eq!(f.commit(0).await["result"], "rollback applied");
+    let source_tampered = hash_password("source-tampered-password");
+    sqlx::query("UPDATE public.operators SET password_hash = $1 WHERE operator_id = $2")
+        .bind(&source_tampered)
+        .bind(rotated)
+        .execute(&f.s)
+        .await
+        .expect("tamper source verifier");
+    let repeated = f.commit(1).await;
+    assert_eq!(repeated["result"], "blocked");
+    assert!(has_blocker(&repeated, DRIFT_MESSAGE, rotated), "{repeated}");
+    let verified = f.verify(1).await;
+    assert_eq!(verified["result"], "blocked");
+    assert!(has_blocker(&verified, VERIFY_FAILED, rotated), "{verified}");
+
+    // Revoked-token drift after apply.
+    f.reset().await;
+    let token_id = id(0x2300_0000_0000_4000_8000_0000_0000_0011);
+    let mut seed = TokenSeed::new(token_id, "drift-token");
+    seed.revoked_at = Some(at(1_700_000_500));
+    seed.revoked_by = Some("admin");
+    insert_token(&f.s, &seed).await;
+    seed.revoked_at = None;
+    seed.revoked_by = None;
+    insert_token(&f.t, &seed).await;
+    assert_eq!(f.commit(0).await["result"], "rollback applied");
+    sqlx::query(
+        "UPDATE public.api_tokens SET revoked_at = NULL, revoked_by = NULL WHERE token_id = $1",
+    )
+    .bind(token_id)
+    .execute(&f.t)
+    .await
+    .expect("drift token revocation");
+    let repeated = f.commit(1).await;
+    assert!(has_message(&repeated, DRIFT_MESSAGE), "{repeated}");
+    let verified = f.verify(1).await;
+    assert_eq!(verified["result"], "blocked");
+    assert!(
+        has_blocker(&verified, VERIFY_FAILED, token_id),
+        "{verified}"
+    );
+
+    // A still-revoked token whose revocation timestamp drifted is caught by
+    // the receipt postcondition projection.
+    f.reset().await;
+    let mut seed = TokenSeed::new(token_id, "drift-token");
+    seed.revoked_at = Some(at(1_700_000_500));
+    seed.revoked_by = Some("admin");
+    insert_token(&f.s, &seed).await;
+    seed.revoked_at = None;
+    seed.revoked_by = None;
+    insert_token(&f.t, &seed).await;
+    assert_eq!(f.commit(0).await["result"], "rollback applied");
+    sqlx::query(
+        "UPDATE public.api_tokens SET revoked_at = revoked_at + interval '1 second' \
+         WHERE token_id = $1",
+    )
+    .bind(token_id)
+    .execute(&f.t)
+    .await
+    .expect("drift token timestamp");
+    let repeated = f.commit(1).await;
+    assert!(has_message(&repeated, DRIFT_MESSAGE), "{repeated}");
+    let verified = f.verify(1).await;
+    assert_eq!(verified["result"], "blocked");
+    assert!(has_message(&verified, VERIFY_FAILED), "{verified}");
+
+    // Missing target operator: drift is rejected; no repair is attempted.
+    f.reset().await;
+    assert_eq!(f.commit(0).await["result"], "rollback applied");
+    sqlx::query("DELETE FROM public.operators WHERE operator_id = $1")
+        .bind(admin_id())
+        .execute(&f.t)
+        .await
+        .expect("delete target admin");
+    let verified = f.verify(1).await;
+    assert_eq!(verified["result"], "blocked");
+    assert!(has_message(&verified, VERIFY_FAILED), "{verified}");
+    let repeated = f.commit(1).await;
+    assert!(has_message(&repeated, DRIFT_MESSAGE), "{repeated}");
+}
+
+async fn apply_verify_sequence_state(f: &Fixture) {
+    // A lowered target sequence fails verify and repeat; verified progress is
+    // accepted without consuming another value.
+    f.reset().await;
+    assert_eq!(f.commit(0).await["result"], "rollback applied");
+    set_sequence(&f.t, OIDC_SEQUENCE, 1, false).await;
+    let repeated = f.commit(1).await;
+    assert!(has_message(&repeated, DRIFT_MESSAGE), "{repeated}");
+    let verified = f.verify(1).await;
+    assert_eq!(verified["result"], "blocked");
+    assert!(has_message(&verified, VERIFY_FAILED), "{verified}");
+
+    // A called sequence at its configured maximum has no usable next value.
+    f.reset().await;
+    assert_eq!(f.commit(0).await["result"], "rollback applied");
+    sqlx::query("ALTER SEQUENCE public.oidc_sign_in_order MAXVALUE 10")
+        .execute(&f.t)
+        .await
+        .expect("bound oidc sequence");
+    set_sequence(&f.t, OIDC_SEQUENCE, 10, true).await;
+    let repeated = f.commit(1).await;
+    assert!(has_message(&repeated, DRIFT_MESSAGE), "{repeated}");
+    let verified = f.verify(1).await;
+    assert_eq!(verified["result"], "blocked");
+    assert!(has_message(&verified, VERIFY_FAILED), "{verified}");
+
+    f.reset().await;
+    assert_eq!(f.commit(0).await["result"], "rollback applied");
+    let consumed = next_sequence(&f.t, OIDC_SEQUENCE).await;
+    assert_eq!(consumed, 2);
+    assert_eq!(sequence_state(&f.t, OIDC_SEQUENCE).await, (2, true));
+    let verified = f.verify(0).await;
+    assert_eq!(verified["result"], "rollback verified", "{verified}");
+    assert_eq!(sequence_state(&f.t, OIDC_SEQUENCE).await, (2, true));
+    let repeated = f.commit(1).await;
+    assert!(has_message(&repeated, DRIFT_MESSAGE), "{repeated}");
 }
