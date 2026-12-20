@@ -5,6 +5,9 @@ cd "$root"
 
 tag=v0.29.1
 target_dir="${CARGO_TARGET_DIR:-$root/target}/rollback-old"
+if [[ $target_dir != /* ]]; then
+    target_dir="$root/$target_dir"
+fi
 binary="$target_dir/debug/prefixd"
 build_only=0
 for arg in "$@"; do
