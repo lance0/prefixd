@@ -62,6 +62,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Verify a signed upgrade before changing the host](docs/how-to/upgrading.md#verify-before-upgrading).**
+  `prefixdctl update verify` checks a release online or offline with cosign
+  3.1.6 and reports the signed path, image digests and local Compose evidence.
+  It prints manual steps without replacing containers.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run

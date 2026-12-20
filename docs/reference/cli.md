@@ -253,6 +253,81 @@ still names both versions and the release notes link.
 the same number as a release. `ahead` means the controller reports a higher
 version than the release. Do not downgrade based on this check.
 
+### Verify an upgrade
+
+Run a trusted host copy of `prefixdctl` from the deployment checkout.
+Install [cosign 3.1.6](https://docs.sigstore.dev/cosign/system_config/installation/)
+independently on `PATH`. Other versions are refused. For example:
+
+```bash
+prefixdctl --token-file .prefixd/cli.token update verify \
+  --to v0.30.0 --from-version 0.29.1
+```
+
+`--to` takes a stable tag. `--from-version` takes the installed version without
+`v`. The command downloads the [manifest and signature](release-manifest.md)
+from GitHub, checks the release workflow identity with cosign and independently
+resolves the tag to a commit through the GitHub API. It requires an increasing
+version and a signed direct path. It does not establish that a release is the
+latest or verify the downloaded binaries, SBOM or registry tags.
+
+The report separates `signature`, `tag`, `hop`, `schema`, `speaker`, `platform`
+and `host`. Use `-f json` for one object with those fields, `status`, `reason`
+and a `plan` array. No commands in the plan run. The verifier never pulls or
+replaces images, changes `.env`, starts containers or connects to PostgreSQL.
+
+- The usual API credential goes only to the configured controller's
+  `/v1/health/detail` request, without redirects. An unavailable API leaves
+  controller and speaker observations unknown. The signed schema numbers
+  describe the path; the API does not report the live schema.
+- Host checks use the local default Docker context and Compose v2. Run from
+  the project root with one `COMPOSE_PROFILES=rustbgpd` or `COMPOSE_PROFILES=gobgp`
+  line in `.env`. Use `docker-compose.yml` alone or set
+  `COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml` in `.env`.
+  Unset shell overrides for images, Compose project, files, profile, Docker
+  host/context and database password. A different layout needs manual review.
+- For signed sources the verifier checks the running controller and dashboard
+  image IDs against the platform config digests reached through the signed
+  **source** indexes. It reads public image metadata from GHCR. A missing
+  observation is not a match. Releases through 0.29.1 have no signed manifest;
+  `unverified source` alone does not mean the host has drifted.
+
+#### Offline verification
+
+On a trusted connected machine, obtain the two release files and separately
+provision the trust material. Use the Sigstore public-good `trusted_root.json`
+from a successful `cosign initialize` using the default authenticated TUF
+repository. Resolve each tag independently, for example:
+
+```bash
+gh api repos/lance0/prefixd/commits/refs/tags/v0.30.0 --jq '{"v0.30.0": .sha}' > tags.json
+```
+
+Transfer that JSON object and the trusted root through a trusted channel,
+outside the release directory. Never use keys or a commit list supplied by
+the release being checked. Refresh both independently: an offline snapshot
+cannot detect later key removals or a moved tag. For example:
+
+```bash
+prefixdctl -f json update verify --to v0.30.0 --from-version 0.29.1 \
+  --bundle-dir /media/releases/v0.30.0 \
+  --trusted-root /etc/prefixd/update/trusted_root.json \
+  --tags /etc/prefixd/update/tags.json
+```
+
+`--bundle-dir` must contain `prefixd-release-manifest.json` and
+`prefixd-release-manifest.sigstore.json`. No release or registry request is
+made, and only a loopback controller is queried. For a signed source, put its
+two files under `--bundle-dir` in a subdirectory named for the source tag
+and include that tag in the independent map. Under that subdirectory, supply
+both OCI indexes and the selected platform manifests as `blobs/sha256/<hex>`
+for image comparison. Missing source evidence leaves the image check unknown.
+
+A verified path is not permission to replace containers. No current manifest
+qualifies an image-only Compose change, even if no migration is needed.
+Follow the [upgrade guide](../how-to/upgrading.md#verify-before-upgrading)
+and check the [exit code](#exit-codes).
+
 ### Peers
 
 ```bash
@@ -884,6 +959,8 @@ prefixdctl -f json mitigations list
 | 4 | The controller answered `401 Unauthorized` or `403 Forbidden` |
 | 5 | The controller answered `404 Not Found` |
 | 6 | The controller answered `400 Bad Request` or `422 Unprocessable Entity` |
+| 7 | `update verify` refused the release or the upgrade is manual only |
+| 8 | `update verify` could not complete independent verification |
 
 These codes come from the command's own failure, the HTTP response status, or the
 transport error, not from the error text. Any failure sending a request or
@@ -918,6 +995,14 @@ controller version or the published release, including a connection failure or
 an HTTP error, so a timer or script can distinguish "checked and found a newer
 release" from "could not check". It does not use codes 3 through 6. See
 [Check for Updates](#check-for-updates).
+
+`update verify` reserves 0 for a verified and qualified upgrade. It uses 1
+for operational errors, 2 for usage and 3 for a release download transport
+failure. Read the report on stdout: 7 with `refused` means stop; 7 with
+`manual only` includes the guide and digest pins, not replacement commands.
+8 means incomplete verification, for example an unconfirmed tag. Neither a
+refusal nor incomplete verification produces a plan. Controller observation
+errors appear in the report rather than using codes 4 through 6.
 
 Stderr still carries the HTTP status for API errors and the controller's error
 message. When a 403 response carries no message, stderr names it as a permission
