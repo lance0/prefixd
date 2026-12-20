@@ -307,7 +307,7 @@ enum MitigationCommands {
 
     /// List mitigations, newest first, in every status unless --status is given
     List {
-        /// Filter by status (active, expired or withdrawn)
+        /// Filter by status (comma-separated; withdrawing selects pending withdrawals as a union)
         #[arg(short, long)]
         status: Option<String>,
 
@@ -494,6 +494,19 @@ fn parse_reason(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+/// Escape control characters for terminal output while keeping normal Unicode.
+fn human_text(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_control() {
+            escaped.extend(ch.escape_default());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
 // API Response types
 #[derive(Debug, Deserialize, Serialize)]
 struct HealthResponse {
@@ -507,6 +520,40 @@ struct HealthResponse {
     /// Operation mode, from `/v1/config/settings`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode: Option<String>,
+    /// Absent from controllers that predate the backlog read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdrawal_backlog: Option<WithdrawalBacklogHealth>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct WithdrawalBacklogHealth {
+    status: String,
+    #[serde(default)]
+    pending: Option<u64>,
+    #[serde(default)]
+    oldest_age_seconds: Option<f64>,
+}
+
+fn withdrawal_backlog_summary(backlog: &WithdrawalBacklogHealth) -> String {
+    if backlog.status != "observed" {
+        return "unknown".into();
+    }
+    let Some(pending) = backlog.pending else {
+        return "unknown".into();
+    };
+    if pending == 0 {
+        return "0 (oldest: none)".into();
+    }
+    let oldest = backlog.oldest_age_seconds.map_or_else(
+        || "unknown".to_string(),
+        |age| {
+            format!(
+                "{} ago",
+                prefixd::observability::format_duration(age.floor() as i64)
+            )
+        },
+    );
+    format!("{pending} (oldest: {oldest})")
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -558,6 +605,9 @@ struct MitigationResponse {
     dst_prefix: Option<String>,
     vector: String,
     action_type: String,
+    /// Stored reason; omitted from JSON to preserve the existing subset.
+    #[serde(default, skip_serializing)]
+    reason: String,
     rate_bps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dscp: Option<u8>,
@@ -584,6 +634,54 @@ struct MitigationResponse {
     /// Present only for a blackhole, which drops all traffic to the victim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blackhole: Option<BlackholeRoute>,
+    /// Absent when the controller did not read the withdrawal ledger,
+    /// `null` when the ledger was read and nothing is pending, or the durable
+    /// withdrawal that is still pending completion.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    withdrawal_pending: Option<Option<WithdrawalPending>>,
+}
+
+/// Keep a present JSON `null` distinct from an absent field.
+fn deserialize_present_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct WithdrawalPending {
+    requested_at: String,
+    operation_id: String,
+    /// Present only for the operator role and above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    actor: Option<String>,
+    /// Present only for the operator role and above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl WithdrawalPending {
+    fn line(&self) -> String {
+        let detail = match (&self.actor, &self.reason) {
+            (Some(actor), Some(reason)) if reason.starts_with(&format!("{actor}: ")) => {
+                format!(": {reason}")
+            }
+            (Some(actor), Some(reason)) => format!(" ({actor}): {reason}"),
+            _ => String::new(),
+        };
+        human_text(&format!(
+            "withdrawal pending since {}{detail}",
+            self.requested_at
+        ))
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -593,6 +691,16 @@ struct PacketLength {
 }
 
 impl MitigationResponse {
+    /// One line describing the durable withdrawal state. Absent means the
+    /// controller did not report it, which is unknown rather than none.
+    fn pending_withdrawal_line(&self) -> Option<String> {
+        match &self.withdrawal_pending {
+            None => Some("withdrawal state unknown".into()),
+            Some(None) => None,
+            Some(Some(pending)) => Some(pending.line()),
+        }
+    }
+
     fn destination_label(&self) -> &str {
         if self.vpn_scope.is_some() && self.dst_prefix.as_deref() == Some("") {
             "any"
@@ -1454,6 +1562,12 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                     peer_indicator, health.gobgp.status
                 );
             }
+            if let Some(backlog) = &health.withdrawal_backlog {
+                println!(
+                    "  Pending withdrawals: {}",
+                    withdrawal_backlog_summary(backlog)
+                );
+            }
             println!();
             println!("BGP Sessions:");
             if let Err(error) = health.require_peer_observation() {
@@ -1633,6 +1747,9 @@ async fn cmd_mitigations(
                             expires,
                             m.match_summary()
                         );
+                        if let Some(line) = m.pending_withdrawal_line() {
+                            println!("  {line}");
+                        }
                     }
 
                     println!();
@@ -1681,10 +1798,26 @@ async fn cmd_mitigations(
                     }
                     println!(
                         "Customer:       {}",
-                        m.customer_id.as_deref().unwrap_or("N/A")
+                        human_text(m.customer_id.as_deref().unwrap_or("N/A"))
                     );
+                    println!("Reason:         {}", human_text(&m.reason));
                     println!("Created:        {}", m.created_at);
                     println!("Expires:        {}", m.expires_at);
+                    match &m.withdrawal_pending {
+                        None => println!("Withdrawal:     state unknown"),
+                        Some(None) => {}
+                        Some(Some(pending)) => {
+                            println!("Withdrawal:     pending since {}", pending.requested_at);
+                            match (&pending.actor, &pending.reason) {
+                                (Some(actor), Some(reason)) => {
+                                    println!("Requested by:   {}", human_text(actor));
+                                    println!("Reason:         {}", human_text(reason));
+                                }
+                                _ => println!("Requested by:   requires operator role"),
+                            }
+                            println!("Operation:      {}", pending.operation_id);
+                        }
+                    }
                     println!("Scope Hash:     {}", m.scope_hash);
                 }
             }
@@ -1759,10 +1892,10 @@ async fn cmd_safelist(
                         let added = &e.added_at[..19];
                         println!(
                             "{:<20}  {:<15}  {:<20}  {}",
-                            e.prefix,
-                            e.added_by,
+                            human_text(&e.prefix),
+                            human_text(&e.added_by),
                             added,
-                            e.reason.as_deref().unwrap_or("")
+                            human_text(e.reason.as_deref().unwrap_or(""))
                         );
                     }
                 }
@@ -1776,13 +1909,13 @@ async fn cmd_safelist(
             });
 
             client.post_empty("/v1/safelist", &body).await?;
-            println!("Added {} to safelist", prefix);
+            println!("Added {} to safelist", human_text(&prefix));
         }
 
         SafelistCommands::Remove { prefix } => {
             let path = format!("/v1/safelist/{}", urlencoding::encode(&prefix));
             client.delete(&path).await?;
-            println!("Removed {} from safelist", prefix);
+            println!("Removed {} from safelist", human_text(&prefix));
         }
     }
 
@@ -2365,6 +2498,17 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_output_escapes_controls_and_keeps_unicode() {
+        let escaped = human_text("café\u{1b}[31m\nnext \"quoted\"");
+        assert!(!escaped.contains('\u{1b}'));
+        assert!(!escaped.contains('\n'));
+        assert!(escaped.contains("café"));
+        assert!(escaped.contains("\\u{1b}[31m"));
+        assert!(escaped.contains("\\nnext"));
+        assert!(escaped.contains("\"quoted\""));
+    }
 
     #[test]
     fn expires_in_parses_units_and_refuses_everything_else() {
@@ -3442,6 +3586,100 @@ mod tests {
             );
             assert_eq!(*received.lock().unwrap(), paths);
         }
+    }
+
+    #[test]
+    fn withdrawal_backlog_summary_never_invents_zero_and_formats_long_ages() {
+        let summary = |status: &str, pending: Option<u64>, oldest: Option<f64>| {
+            withdrawal_backlog_summary(&WithdrawalBacklogHealth {
+                status: status.into(),
+                pending,
+                oldest_age_seconds: oldest,
+            })
+        };
+        assert_eq!(summary("unknown", None, None), "unknown");
+        assert_eq!(summary("observed", None, None), "unknown");
+        assert_eq!(summary("observed", Some(2), None), "2 (oldest: unknown)");
+        assert_eq!(summary("observed", Some(0), Some(0.0)), "0 (oldest: none)");
+        assert_eq!(
+            summary("observed", Some(2), Some(90_061.0)),
+            "2 (oldest: 1d 1h ago)"
+        );
+    }
+
+    #[test]
+    fn withdrawal_pending_distinguishes_absent_null_and_pending() {
+        let base = serde_json::json!({
+            "mitigation_id": "m", "status": "active", "customer_id": null,
+            "victim_ip": "203.0.113.10", "vector": "udp_flood",
+            "action_type": "discard", "rate_bps": null, "created_at": "",
+            "expires_at": "", "scope_hash": "s"
+        });
+        let parse = |extra: serde_json::Value| {
+            let mut value = base.clone();
+            for (key, field) in extra.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            serde_json::from_value::<MitigationResponse>(value).unwrap()
+        };
+
+        let absent = parse(serde_json::json!({}));
+        assert!(absent.withdrawal_pending.is_none());
+        assert_eq!(
+            absent.pending_withdrawal_line().as_deref(),
+            Some("withdrawal state unknown")
+        );
+        let absent_json = serde_json::to_value(&absent).unwrap();
+        assert!(absent_json.get("withdrawal_pending").is_none());
+
+        let null = parse(serde_json::json!({ "withdrawal_pending": null }));
+        assert!(matches!(null.withdrawal_pending, Some(None)));
+        assert_eq!(null.pending_withdrawal_line(), None);
+        let null_json = serde_json::to_value(&null).unwrap();
+        assert!(null_json.get("withdrawal_pending").is_some());
+        assert!(null_json["withdrawal_pending"].is_null());
+
+        let pending = parse(serde_json::json!({
+            "withdrawal_pending": {
+                "requested_at": "2026-01-18T10:31:20Z",
+                "operation_id": "op",
+                "actor": "alice",
+                "reason": "alice: false positive"
+            }
+        }));
+        assert!(matches!(pending.withdrawal_pending, Some(Some(_))));
+        assert_eq!(
+            pending.pending_withdrawal_line().as_deref(),
+            Some("withdrawal pending since 2026-01-18T10:31:20Z: alice: false positive")
+        );
+        let viewer = parse(serde_json::json!({
+            "withdrawal_pending": {
+                "requested_at": "2026-01-18T10:31:20Z",
+                "operation_id": "op"
+            }
+        }));
+        assert_eq!(
+            viewer.pending_withdrawal_line().as_deref(),
+            Some("withdrawal pending since 2026-01-18T10:31:20Z")
+        );
+        let viewer_json = serde_json::to_value(&viewer).unwrap();
+        assert!(viewer_json["withdrawal_pending"].get("actor").is_none());
+        assert!(viewer_json["withdrawal_pending"].get("reason").is_none());
+    }
+
+    #[test]
+    fn withdrawal_pending_label_escapes_control_characters() {
+        let pending = WithdrawalPending {
+            requested_at: "2026-01-18T10:31:20Z".into(),
+            operation_id: "op".into(),
+            actor: Some("alice".into()),
+            reason: Some("café\u{1b}[2J\nforged".into()),
+        };
+        let line = pending.line();
+        assert!(!line.contains('\u{1b}'));
+        assert!(!line.contains('\n'));
+        assert!(line.contains("café"));
+        assert!(line.contains("\\u{1b}[2J\\nforged"));
     }
 
     #[test]

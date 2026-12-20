@@ -5,8 +5,9 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 use super::{
-    GlobalStats, ListParams, MitigationListParams, NotificationPreferences, PopInfo, PopStats,
-    RepositoryTrait, SafelistEntry, TimeseriesBucket, WithdrawalBacklog,
+    GlobalStats, ListParams, MitigationListParams, MitigationListRow, NotificationPreferences,
+    PendingWithdrawal, PopInfo, PopStats, RepositoryTrait, SafelistEntry, TimeseriesBucket,
+    WithdrawalBacklog,
 };
 use crate::correlation::engine::{
     CorroboratingSignal, EventDimensions, SignalGroup, SignalGroupEvent, SignalGroupFilter,
@@ -161,6 +162,9 @@ pub struct MockRepository {
     pub fail_active_reads: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) stall_active_count: std::sync::atomic::AtomicBool,
+    /// Every withdrawal-ledger read fails, as an unavailable database does.
+    #[cfg(test)]
+    pub fail_pending_reads: std::sync::atomic::AtomicBool,
     /// Simulate transactional audit failure before committing an expiry change.
     #[cfg(test)]
     pub fail_extension_audit: std::sync::atomic::AtomicBool,
@@ -365,6 +369,19 @@ impl MockRepository {
         self.withdrawals.lock().unwrap().push(request);
     }
 
+    fn pending_ledger_available(&self) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_pending_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(PrefixdError::Internal(
+                "withdrawal ledger unavailable".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new() -> Self {
         Self {
             speaker_bindings: Mutex::new(MockSpeakerBindings::default()),
@@ -451,6 +468,8 @@ impl MockRepository {
             fail_active_reads: Default::default(),
             #[cfg(test)]
             stall_active_count: Default::default(),
+            #[cfg(test)]
+            fail_pending_reads: Default::default(),
             #[cfg(test)]
             fail_extension_audit: Default::default(),
             #[cfg(test)]
@@ -1526,6 +1545,7 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>> {
+        self.pending_ledger_available()?;
         #[cfg(test)]
         self.pending_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1544,6 +1564,7 @@ impl RepositoryTrait for MockRepository {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>> {
+        self.pending_ledger_available()?;
         #[cfg(test)]
         run_once(&self.on_pending_read);
         Ok(self
@@ -1560,6 +1581,7 @@ impl RepositoryTrait for MockRepository {
         pop: &str,
         target_id: Option<Uuid>,
     ) -> Result<WithdrawalBacklog> {
+        self.pending_ledger_available()?;
         let withdrawals = self.withdrawals.lock().unwrap();
         let now = Utc::now();
         let mut pending = 0i64;
@@ -2087,6 +2109,31 @@ impl RepositoryTrait for MockRepository {
         Ok(mitigations.iter().find(|m| m.mitigation_id == id).cloned())
     }
 
+    async fn get_mitigation_with_pending(&self, id: Uuid) -> Result<Option<MitigationListRow>> {
+        let mitigation = self
+            .mitigations
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.mitigation_id == id)
+            .cloned();
+        let Some(mitigation) = mitigation else {
+            return Ok(None);
+        };
+        self.pending_ledger_available()?;
+        let withdrawal_pending = self
+            .withdrawals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.mitigation_id == id && r.completed_at.is_none())
+            .map(PendingWithdrawal::from);
+        Ok(Some(MitigationListRow {
+            mitigation,
+            withdrawal_pending,
+        }))
+    }
+
     async fn find_active_by_scope(
         &self,
         scope_hash: &str,
@@ -2135,21 +2182,29 @@ impl RepositoryTrait for MockRepository {
         Ok(found)
     }
 
-    async fn list_mitigations(
+    async fn list_mitigations_with_pending(
         &self,
         status_filter: Option<&[MitigationStatus]>,
         customer_id: Option<&str>,
         victim_ip: Option<&str>,
         acknowledged: Option<bool>,
         params: &MitigationListParams,
-    ) -> Result<Vec<Mitigation>> {
+    ) -> Result<Vec<MitigationListRow>> {
+        self.pending_ledger_available()?;
         let mitigations = self.mitigations.lock().unwrap();
+        let withdrawals = self.withdrawals.lock().unwrap();
         let mut matching: Vec<_> = mitigations
             .iter()
             .filter(|m| {
-                let status_ok = status_filter
-                    .map(|statuses| statuses.contains(&m.status))
-                    .unwrap_or(true);
+                let has_pending = withdrawals
+                    .iter()
+                    .any(|r| r.completed_at.is_none() && r.mitigation_id == m.mitigation_id);
+                let status_ok = match (status_filter, params.withdrawing) {
+                    (None, false) => true,
+                    (Some(statuses), false) => statuses.contains(&m.status),
+                    (None, true) => has_pending,
+                    (Some(statuses), true) => statuses.contains(&m.status) || has_pending,
+                };
                 let customer_ok = customer_id
                     .map(|cid| m.customer_id.as_deref() == Some(cid))
                     .unwrap_or(true);
@@ -2193,7 +2248,13 @@ impl RepositoryTrait for MockRepository {
         Ok(matching
             .into_iter()
             .take(params.limit as usize)
-            .cloned()
+            .map(|m| MitigationListRow {
+                mitigation: m.clone(),
+                withdrawal_pending: withdrawals
+                    .iter()
+                    .find(|r| r.completed_at.is_none() && r.mitigation_id == m.mitigation_id)
+                    .map(PendingWithdrawal::from),
+            })
             .collect())
     }
 

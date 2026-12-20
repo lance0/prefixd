@@ -1146,23 +1146,36 @@ impl Settings {
     /// Every cross-check startup runs before it connects, in startup order.
     /// Each message names the key it refuses and never a value.
     pub fn validate_errors(&self) -> Vec<String> {
+        self.validate_for_load(true, true)
+    }
+
+    pub(crate) fn validate_for_load(
+        &self,
+        inline_alerting: bool,
+        inline_correlation: bool,
+    ) -> Vec<String> {
         let mut errors = Vec::new();
         // Alerting reports in the alerting editor's form, under its section.
         match serde_json::to_value(self) {
             Ok(mut document) => {
                 if let Some(object) = document.as_object_mut() {
                     object.remove("alerting");
+                    if !inline_correlation {
+                        object.remove("correlation");
+                    }
                 }
                 errors.extend(crate::config::env_placeholder_errors(&document));
             }
             Err(error) => errors.push(error.to_string()),
         }
-        errors.extend(
-            self.alerting
-                .load_errors()
-                .into_iter()
-                .map(|error| format!("alerting: {error}")),
-        );
+        if inline_alerting {
+            errors.extend(
+                self.alerting
+                    .load_errors()
+                    .into_iter()
+                    .map(|error| format!("alerting: {error}")),
+            );
+        }
         if let Err(error) = self.bgp.validate_vpn_scopes() {
             errors.push(error.to_string());
         }
@@ -1231,7 +1244,9 @@ impl Settings {
                 ));
             }
         }
-        let correlation_errors = self.correlation.validate(&self.ingest_authorization());
+        let correlation_errors = self
+            .correlation
+            .validate_for_load(&self.ingest_authorization(), inline_correlation);
         if !correlation_errors.is_empty() {
             errors.push(format!(
                 "invalid correlation config in settings: {}",

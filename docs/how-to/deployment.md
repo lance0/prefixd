@@ -73,6 +73,9 @@ With a locally built controller,
 `PREFIXD_IMAGE=prefixd:local python3 scripts/test-compose.py` checks
 profile isolation, duplicate-profile rejection, private management, missing-only
 config seeding across initializer recreation and the optional host-inventory mount.
+With `PREFIXD_TEST_ROUTER=1` it also peers the stack with a directly connected
+FRR router, with and without `docker-compose.router.yml`, inside a privileged
+Docker-in-Docker container.
 
 Controller RPC acceptance, peer receipt and vendor-router enforcement remain
 different evidence. Follow the [upgrade guide](upgrading.md) before changing
@@ -458,6 +461,61 @@ is not. Recreate both services together when replacing GoBGP:
 docker compose --profile gobgp up -d --force-recreate gobgp prefixd-gobgp
 ```
 
+The published port suits iBGP and IPv4 eBGP routers several hops away. For eBGP
+across hops, set multihop on both sides. In `configs/gobgp.conf`, inside that
+neighbor:
+
+```toml
+  [neighbors.ebgp-multihop.config]
+    enabled = true
+    multihop-ttl = 10
+```
+
+rustbgpd has no such setting, because it never lowers its TTL; only the router
+needs multihop there.
+
+### GoBGP next to the router
+
+An eBGP router on the host's own subnet sends TTL 1 and cannot use the
+published port. For rustbgpd, use the
+[router overlay](../tutorials/quickstart.md#peer-with-a-router). That overlay
+does not cover GoBGP: the controller shares GoBGP's network, and on the host's
+network it could not resolve `postgres` and its HTTP port 8080 would be open on
+the host. For an IPv4 session, set multihop on both sides as above. For IPv4
+and IPv6 without multihop, give GoBGP its own address on the router's subnet:
+
+```yaml
+# docker-compose.override.yml
+services:
+  gobgp:
+    ports: !reset []
+    networks:
+      default:
+        aliases: [prefixd]
+      router:
+        ipv4_address: 198.51.100.11
+        ipv6_address: "2001:db8:0:10::11"
+networks:
+  router:
+    driver: macvlan
+    driver_opts:
+      parent: eth1   # host interface on the router's subnet
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 198.51.100.0/28
+          gateway: 198.51.100.14
+        - subnet: "2001:db8:0:10::/64"
+          gateway: "2001:db8:0:10::e"
+```
+
+The address must be free, and the router peers with it instead of the host's
+address. If `.env` sets `COMPOSE_FILE`, add this file to that list. The
+controller's HTTP port 8080 also answers on that address, and the host's
+firewall does not filter it; API authentication still applies. The host itself
+cannot reach a macvlan address, and a virtual machine's hypervisor must allow a
+second MAC address on the port.
+
 ### GoBGP Configuration
 
 `configs/gobgp.conf`:
@@ -524,7 +582,7 @@ Do not use accept-all FlowSpec import policies in production. Every receiving ro
 
 We publish configuration to paste only for a router we have tested. See [Router Import Recipes](../reference/vendors.md#router-import-recipes):
 
-- [Juniper Junos](../reference/vendors.md#juniper-junos--guarded-recipe) — guarded recipe tested on virtual routers with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run; hardware unproven; historical GoBGP-only report in [Tested Environments](../reference/vendors.md#juniper--reported-gobgp-lab))
+- [Juniper Junos](../reference/vendors.md#juniper-junos--guarded-recipe) — step-by-step [Juniper guide](juniper.md), and a guarded recipe tested on a virtual router with prefixd 0.30.0 and rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-end-to-end-2026-12-20.md); hardware unproven; historical GoBGP-only report in [Tested Environments](../reference/vendors.md#juniper--reported-gobgp-lab))
 - [Cisco IOS XR](../reference/vendors.md#cisco-ios-xr--import-checklist-no-tested-recipe) — checklist only, not tested
 - [Arista EOS](../reference/vendors.md#arista-eos--import-checklist-no-tested-recipe) — checklist only, not tested
 - [Nokia SR OS](../reference/vendors.md#nokia-sr-os--no-recipe-provided-untestable) — no recipe provided (untestable without SR-SIM); SR Linux does not support FlowSpec

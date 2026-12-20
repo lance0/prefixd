@@ -135,6 +135,15 @@ fn token_principal(token: ApiToken) -> Result<Principal, PrefixdError> {
 }
 
 impl AuthPrincipal {
+    /// Whether an operator-equivalent principal has at least `required_role`.
+    /// Ingest tokens and missing credentials have no role.
+    pub fn has_role(&self, required_role: OperatorRole) -> bool {
+        match &self.0 {
+            Some(Principal::Operator(operator, _)) => operator.role.has_permission(&required_role),
+            _ => false,
+        }
+    }
+
     /// Resolve the principal. `none` mode is anonymous Admin and ignores
     /// credentials; `mtls` mode is Admin for every verified client certificate
     /// and consults no token. In `credentials` mode a Bearer header is the

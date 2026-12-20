@@ -255,59 +255,60 @@ impl AppState {
     /// the lifecycle lock is taken first, then the editors' write guards, the
     /// same order the handlers use. Inventory has no editor, so it is parsed before the locks are taken.
     pub async fn reload_config(&self) -> std::result::Result<ReloadReport, ReloadError> {
-        let present = |name: &str| {
-            let path = self.config_dir.join(name);
-            path.exists().then_some(path)
+        let [main_file, inventory_file, playbooks_file] = crate::config::REQUIRED_FILES;
+        let required = |name: &'static str| {
+            crate::config::read_required(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
         };
-        let inventory = present("inventory.yaml")
-            .map(|path| Inventory::load(&path).map_err(|e| invalid("inventory.yaml", e)))
-            .transpose()?;
+        let optional = |name: &'static str| {
+            crate::config::read_optional(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
+        };
+        let inventory = Inventory::from_yaml(&required(inventory_file)?)
+            .map_err(|e| invalid(inventory_file, e))?;
 
         let _mitigation_guard = self.mitigation_lock.lock().await;
         let mut playbooks_guard = self.playbooks.write().await;
         let mut alerting_guard = self.alerting.write().await;
         let mut correlation_guard = self.correlation_config.write().await;
 
-        let playbooks = present("playbooks.yaml")
-            .map(|path| {
-                let playbooks = Playbooks::load(&path).map_err(|e| invalid("playbooks.yaml", e))?;
-                let errors =
-                    playbooks.check_settings(&self.settings, self.announcer.capabilities());
-                if errors.is_empty() {
-                    Ok(playbooks)
-                } else {
-                    Err(invalid("playbooks.yaml", errors.join("; ")))
-                }
-            })
-            .transpose()?;
+        let playbooks = Playbooks::from_yaml(&required(playbooks_file)?)
+            .map_err(|e| invalid(playbooks_file, e))?;
+        let errors = playbooks.check_settings(&self.settings, self.announcer.capabilities());
+        if !errors.is_empty() {
+            return Err(invalid(playbooks_file, errors.join("; ")));
+        }
         // Match the startup warning for each ignored key.
-        let warn_unknown = |path: &std::path::Path, keys: Vec<String>| {
+        let warn_unknown = |name: &str, keys: Vec<String>| {
             for key in keys {
-                tracing::warn!(file = %path.display(), key = %key, "unknown configuration key ignored");
+                tracing::warn!(file = %self.config_dir.join(name).display(), key = %key, "unknown configuration key ignored");
             }
         };
-        let settings = present("prefixd.yaml")
-            .map(|path| {
-                let (settings, keys) = Settings::load_with_unknown_keys(&path)
-                    .map_err(|e| invalid("prefixd.yaml", e))?;
-                warn_unknown(&path, keys);
-                Ok::<_, ReloadError>(settings)
-            })
-            .transpose()?;
-        let correlation_file = present("correlation.yaml")
-            .map(|path| {
-                let (correlation, keys) = CorrelationConfig::load_with_unknown_keys(&path)
+        let alerting_file = optional("alerting.yaml")?;
+        let correlation_file = optional("correlation.yaml")?;
+        let (settings, keys) =
+            Settings::from_yaml(&required(main_file)?).map_err(|e| invalid(main_file, e))?;
+        let errors =
+            settings.validate_for_load(alerting_file.is_none(), correlation_file.is_none());
+        if !errors.is_empty() {
+            return Err(invalid(main_file, errors.join("; ")));
+        }
+        warn_unknown(main_file, keys);
+        let correlation_file = correlation_file
+            .map(|content| {
+                let (correlation, keys) = CorrelationConfig::from_yaml(&content)
                     .map_err(|e| invalid("correlation.yaml", e))?;
-                warn_unknown(&path, keys);
+                warn_unknown("correlation.yaml", keys);
                 Ok::<_, ReloadError>(correlation)
             })
             .transpose()?;
-        let alerting = present("alerting.yaml")
-            .map(|path| {
-                let (alerting, keys) =
-                    crate::alerting::AlertingConfig::load_with_unknown_keys(&path)
-                        .map_err(|e| invalid("alerting.yaml", e))?;
-                warn_unknown(&path, keys);
+        let alerting = alerting_file
+            .map(|content| {
+                let (alerting, keys) = crate::alerting::AlertingConfig::from_yaml(&content)
+                    .map_err(|e| invalid("alerting.yaml", e))?;
+                let errors = alerting.load_errors();
+                if !errors.is_empty() {
+                    return Err(invalid("alerting.yaml", errors.join("; ")));
+                }
+                warn_unknown("alerting.yaml", keys);
                 let errors = alerting.validate();
                 if errors.is_empty() {
                     Ok(alerting)
@@ -318,10 +319,8 @@ impl AppState {
             .transpose()?;
         // Without `alerting.yaml`, the next startup uses inline alerting, so
         // refuse what startup would refuse. With it, the inline section is unused.
-        if alerting.is_none()
-            && let Some(file) = &settings
-        {
-            let errors = file.alerting.validate();
+        if alerting.is_none() {
+            let errors = settings.alerting.validate();
             if !errors.is_empty() {
                 return Err(invalid(
                     "prefixd.yaml",
@@ -329,42 +328,30 @@ impl AppState {
                 ));
             }
         }
-        let restart_required = match &settings {
-            // Without `alerting.yaml`, inline alerting applies only at startup;
-            // compare it with what is running, which an earlier reload may have set.
-            Some(file) => {
-                self.restart_required(file, alerting.is_none().then(|| alerting_guard.config()))?
-            }
-            None => Vec::new(),
+        let restart_required = self.restart_required(
+            &settings,
+            alerting.is_none().then(|| alerting_guard.config()),
+        )?;
+        // Validate against both the running authorization and the next startup.
+        let file = if correlation_file.is_some() {
+            "correlation.yaml"
+        } else {
+            main_file
         };
-        // The correlation refusals read prefixd.yaml (ADR 034 §5). What this
-        // reload publishes must pass against the running settings, and against
-        // prefixd.yaml as the next start reads it.
-        if let Some(candidate) = correlation_file
-            .as_ref()
-            .or(settings.as_ref().map(|s| &s.correlation))
-        {
-            let mut errors = candidate.validate(&self.settings.ingest_authorization());
-            if let Some(next) = &settings {
-                for error in candidate.ingest_errors(&next.ingest_authorization()) {
-                    if !errors.contains(&error) {
-                        errors.push(error);
-                    }
-                }
-            }
-            if !errors.is_empty() {
-                let file = if correlation_file.is_some() {
-                    "correlation.yaml"
-                } else {
-                    "prefixd.yaml"
-                };
-                return Err(invalid(
-                    file,
-                    format!("invalid correlation config: {}", errors.join("; ")),
-                ));
+        let candidate = correlation_file.as_ref().unwrap_or(&settings.correlation);
+        let mut errors = candidate.validate(&self.settings.ingest_authorization());
+        for error in candidate.ingest_errors(&settings.ingest_authorization()) {
+            if !errors.contains(&error) {
+                errors.push(error);
             }
         }
-        let correlation = correlation_file.or(settings.map(|s| s.correlation));
+        if !errors.is_empty() {
+            return Err(invalid(
+                file,
+                format!("invalid correlation config: {}", errors.join("; ")),
+            ));
+        }
+        let correlation = correlation_file.unwrap_or(settings.correlation);
 
         // Everything validated. Take the remaining guards, then publish with no
         // further await, so a canceled reload cannot publish only some sections.
@@ -374,23 +361,18 @@ impl AppState {
         let mut correlation_loaded_at = self.correlation_loaded_at.write().await;
         let mut alerting_loaded_at = self.alerting_loaded_at.write().await;
         let now = Utc::now();
-        let mut reloaded = Vec::new();
-        if let Some(inventory) = inventory {
-            *inventory_guard = inventory;
-            *inventory_loaded_at = now;
-            reloaded.push("inventory".to_string());
-        }
-        if let Some(playbooks) = playbooks {
-            playbooks.log_warnings(&self.settings);
-            *playbooks_guard = playbooks;
-            *playbooks_loaded_at = now;
-            reloaded.push("playbooks".to_string());
-        }
-        if let Some(correlation) = correlation {
-            *correlation_guard = correlation;
-            *correlation_loaded_at = now;
-            reloaded.push("correlation".to_string());
-        }
+        *inventory_guard = inventory;
+        *inventory_loaded_at = now;
+        playbooks.log_warnings(&self.settings);
+        *playbooks_guard = playbooks;
+        *playbooks_loaded_at = now;
+        *correlation_guard = correlation;
+        *correlation_loaded_at = now;
+        let mut reloaded = vec![
+            "inventory".to_string(),
+            "playbooks".to_string(),
+            "correlation".to_string(),
+        ];
         if let Some(alerting) = alerting {
             *alerting_guard = AlertingService::new(alerting);
             *alerting_loaded_at = now;
@@ -447,7 +429,7 @@ pub struct ReloadReport {
 /// Why a reload failed. Nothing was published either way.
 #[derive(Debug, thiserror::Error)]
 pub enum ReloadError {
-    /// A present file failed to load or validate.
+    /// A required file is absent or a file failed to load or validate.
     #[error("{file}: {detail}")]
     Invalid { file: &'static str, detail: String },
     #[error(transparent)]
