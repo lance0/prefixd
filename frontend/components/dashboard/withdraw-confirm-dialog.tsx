@@ -19,13 +19,14 @@ interface WithdrawConfirmDialogProps {
   open: boolean
   /** Called on Cancel, Escape or completion; never while a request is in flight. */
   onClose: () => void
-  onCompletedClose?: () => void
   title: string
   description: ReactNode
   reasonPlaceholder: string
   reasonReadOnly?: boolean
   submitLabel?: string
   pendingStatus: string
+  /** Disable submission while the current state is unknown and a fresh read is required. */
+  confirmDisabled?: boolean
   /** Sends the withdrawal. Resolve true when it completed and the dialog should close. */
   onConfirm: (reason: string) => Promise<boolean>
   error?: string | null
@@ -44,7 +45,7 @@ const encoder = new TextEncoder()
 /** The one withdrawal confirmation: a request in flight cannot be repeated or dismissed. */
 export function WithdrawConfirmDialog({
   open, onClose, title, description, reasonPlaceholder, submitLabel = "Withdraw", pendingStatus,
-  onConfirm, onCompletedClose, reasonReadOnly, error, errorDetail, trigger, fallback, children,
+  confirmDisabled, onConfirm, reasonReadOnly, error, errorDetail, trigger, fallback, children,
 }: WithdrawConfirmDialogProps) {
   const reasonId = useId()
   const [reason, setReason] = useState("")
@@ -63,7 +64,7 @@ export function WithdrawConfirmDialog({
   const confirm = async () => {
     const trimmed = reason.trim()
 
-    if (inFlight.current || !trimmed || overLimit) return
+    if (inFlight.current || confirmDisabled || !trimmed || overLimit) return
     inFlight.current = true
     setBusy(true)
     let done = false
@@ -88,15 +89,16 @@ export function WithdrawConfirmDialog({
     <AlertDialog open={open} onOpenChange={(next) => { if (!next && !inFlight.current) close() }}>
       <AlertDialogContent
         className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden"
-        onOpenAutoFocus={() => { completed.current = false }}
+        onOpenAutoFocus={() => {
+          completed.current = false
+          setReason("")
+        }}
         onCloseAutoFocus={(event) => {
           event.preventDefault()
           const opener = trigger.current
           const usable = !completed.current && opener?.isConnected && !(opener instanceof HTMLButtonElement && opener.disabled)
           const target = usable ? opener : fallback.current
           target?.focus()
-
-          if (completed.current) onCompletedClose?.()
         }}
       >
         <AlertDialogHeader className="shrink-0">
@@ -131,7 +133,7 @@ export function WithdrawConfirmDialog({
         </div>
         <AlertDialogFooter className="shrink-0">
           <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-          <Button type="button" variant="destructive" onClick={confirm} disabled={busy || !reason.trim() || overLimit}>
+          <Button type="button" variant="destructive" onClick={confirm} disabled={busy || confirmDisabled || !reason.trim() || overLimit}>
             {busy && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
             {busy ? "Withdrawing…" : submitLabel}
           </Button>

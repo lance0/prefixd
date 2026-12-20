@@ -527,7 +527,12 @@ class BlackholeLab(Lab):
         self.bstep(
             "withdraw",
             lambda: [
-                self.api("POST", f"/v1/mitigations/{m}/withdraw", {"reason": "interop withdrawal"})
+                self.api(
+                    "POST",
+                    f"/v1/mitigations/{m}/withdraw",
+                    {"reason": "interop withdrawal"},
+                    expect=(200,),
+                )
                 for m in ids
             ],
             gone,
@@ -694,7 +699,12 @@ class BlackholeLab(Lab):
         self.bstep(
             "rpki-withdraw",
             lambda: [
-                self.api("POST", f"/v1/mitigations/{m}/withdraw", {"reason": "interop withdrawal"})
+                self.api(
+                    "POST",
+                    f"/v1/mitigations/{m}/withdraw",
+                    {"reason": "interop withdrawal"},
+                    expect=(200,),
+                )
                 for m in ids
             ],
             dropped,

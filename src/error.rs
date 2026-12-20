@@ -115,10 +115,12 @@ pub enum PrefixdError {
     #[error("mitigation changed during detector admission; retry the event")]
     BanAdmissionChanged,
 
-    /// A detector ban failed on the database. The driver text is in the log;
-    /// a resend of the same event is safe.
-    #[error("detector ban storage unavailable")]
-    BanStorageUnavailable,
+    #[error("storage unavailable")]
+    StorageUnavailable,
+
+    /// Only the initial withdrawal transaction can leave recording uncertain.
+    #[error("withdrawal commit outcome unknown")]
+    WithdrawalCommitUnknown(#[source] sqlx::Error),
 
     /// The API token store could not be read. Distinct from 401 so a storage
     /// outage does not look like a credential problem.
@@ -304,7 +306,7 @@ impl PrefixdError {
     /// that nothing was saved.
     pub fn public_message(&self) -> String {
         match self {
-            Self::Database(_) | Self::DatabaseBudgetExceeded | Self::BanStorageUnavailable => {
+            Self::Database(_) | Self::DatabaseBudgetExceeded | Self::StorageUnavailable => {
                 "The database could not complete the request; check the current state before retrying."
                     .to_string()
             }
@@ -326,7 +328,8 @@ impl PrefixdError {
             | Self::WithdrawalIncomplete(_)
             | Self::UnbanStorageUnavailable
             | Self::BanAdmissionChanged
-            | Self::BanStorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::StorageUnavailable
+            | Self::WithdrawalCommitUnknown(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::DuplicateEvent { .. }
             | Self::Conflict(_)
             | Self::RetiredAtAdmission(_)

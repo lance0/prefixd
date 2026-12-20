@@ -24,7 +24,7 @@ const created: Mitigation = {
   scope_hash: "scope-now", status: "active", customer_id: null, service_id: null, pop: "test-pop",
   victim_ip: "203.0.113.10", vector: "udp_flood", action_type: "police", rate_bps: 5_000_000,
   dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53], created_at: now, updated_at: now,
-  expires_at: now, withdrawn_at: null, triggering_event_id: "manual", last_event_id: "manual", reason: "x",
+  expires_at: now, withdrawn_at: null, withdrawal_pending: null, triggering_event_id: "manual", last_event_id: "manual", reason: "x",
   acknowledged_at: null, acknowledged_by: null, origin_mode: "enforced",
 }
 
