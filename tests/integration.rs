@@ -1493,13 +1493,10 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
 
     #[async_trait::async_trait]
     impl InjectionLeases for LeaseTransport {
-        async fn incarnation(&self) -> prefixd::error::Result<Option<u64>> {
+        async fn incarnation(&self) -> prefixd::error::Result<u64> {
             self.inner.incarnation().await
         }
-        async fn live_lease(
-            &self,
-            owner: &str,
-        ) -> prefixd::error::Result<Option<Option<LeaseGeneration>>> {
+        async fn live_lease(&self, owner: &str) -> prefixd::error::Result<Option<LeaseGeneration>> {
             self.inner.live_lease(owner).await
         }
         async fn renew_lease(
@@ -1514,9 +1511,6 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 ));
             }
             self.inner.renew_lease(owner, generation, seconds).await
-        }
-        fn lease_confirmed(&self) -> bool {
-            self.inner.lease_confirmed()
         }
     }
 
@@ -1989,7 +1983,6 @@ async fn test_config_settings_endpoint() {
 
 #[tokio::test]
 async fn metrics_remain_unauthenticated_on_the_private_api_listener() {
-    use prefixd::bgp::InjectionLeases;
     prefixd::observability::init_metrics("test-pop");
     let speaker = Arc::new(MockAnnouncer::new());
     let mut state = AppState::new(
@@ -1997,7 +1990,7 @@ async fn metrics_remain_unauthenticated_on_the_private_api_listener() {
         test_inventory(),
         test_playbooks(),
         Arc::new(MockRepository::new()),
-        speaker.clone(),
+        speaker,
         std::path::PathBuf::from("."),
     )
     .unwrap();
@@ -2036,33 +2029,11 @@ async fn metrics_remain_unauthenticated_on_the_private_api_listener() {
     assert!(scrape.contains("prefixd_reconciliation_runs_total{status=\"success\"}"));
     assert!(
         scrape.contains(
-            r#"prefixd_speaker_capability{backend="mock",capability="blackhole_lease"} 0"#
+            r#"prefixd_speaker_capability{backend="mock",capability="blackhole_lease"} 1"#
         )
     );
     assert!(
         scrape.contains(r#"prefixd_speaker_capability{backend="mock",capability="rule_reader"} 1"#)
-    );
-    assert!(
-        !speaker.lease_confirmed(),
-        "metrics must not probe the daemon"
-    );
-    speaker.live_lease("metrics-test").await.unwrap();
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/metrics")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    assert!(
-        std::str::from_utf8(&body).unwrap().contains(
-            r#"prefixd_speaker_capability{backend="mock",capability="blackhole_lease"} 1"#
-        )
     );
 }
 

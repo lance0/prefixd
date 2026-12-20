@@ -423,14 +423,11 @@ impl LeaseKeeper {
              refreshed leased intent, so the speaker removes leased routes within one lease");
     }
 
-    /// `ListInjectionLeases(owner)`: the capability probe, and the live
-    /// generation after a prefixd restart. `false` when the daemon does not
-    /// implement leases.
-    pub async fn recover(&self, leases: &dyn InjectionLeases) -> Result<bool> {
-        let Some(live) = leases.live_lease(&self.owner).await? else {
-            return Ok(false);
-        };
-        if let Some(generation) = live {
+    /// `ListInjectionLeases(owner)`: recovers the live generation after a
+    /// prefixd restart. A failed read is an error, so configured leases refuse
+    /// startup rather than starting without recovery.
+    pub async fn recover(&self, leases: &dyn InjectionLeases) -> Result<()> {
+        if let Some(generation) = leases.live_lease(&self.owner).await? {
             let mut held = self.held.lock().unwrap();
             if held.generation.is_none() {
                 held.generation = Some(generation);
@@ -441,7 +438,7 @@ impl LeaseKeeper {
                 tracing::info!(owner = %self.owner, ?generation, "adopted the live injection lease");
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Every leased add returns the owner's live generation. A different one
@@ -486,7 +483,7 @@ impl LeaseKeeper {
         let Some(generation) = self.generation() else {
             return;
         };
-        let Ok(Ok(Some(incarnation))) =
+        let Ok(Ok(incarnation)) =
             tokio::time::timeout(RESTART_PROBE_INTERVAL, leases.incarnation()).await
         else {
             return;
@@ -831,7 +828,7 @@ mod tests {
 
     #[derive(Default)]
     struct Probe {
-        incarnation: Option<u64>,
+        incarnation: u64,
         fail: bool,
         block: bool,
         entered: tokio::sync::Notify,
@@ -840,7 +837,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl InjectionLeases for Probe {
-        async fn incarnation(&self) -> Result<Option<u64>> {
+        async fn incarnation(&self) -> Result<u64> {
             self.entered.notify_one();
             if self.block {
                 self.release.notified().await;
@@ -851,14 +848,11 @@ mod tests {
                 Ok(self.incarnation)
             }
         }
-        async fn live_lease(&self, _: &str) -> Result<Option<Option<LeaseGeneration>>> {
+        async fn live_lease(&self, _: &str) -> Result<Option<LeaseGeneration>> {
             unreachable!()
         }
         async fn renew_lease(&self, _: &str, _: LeaseGeneration, _: u32) -> Result<bool> {
             unreachable!()
-        }
-        fn lease_confirmed(&self) -> bool {
-            true
         }
     }
 
@@ -944,12 +938,11 @@ mod tests {
             sequence: 1,
         };
         for (incarnation, fail, block) in [
-            (Some(42), false, false),
-            (Some(0), false, false),
-            (None, false, false),
-            (Some(43), true, false),
-            (Some(43), false, true),
-            (Some(43), false, false),
+            (42, false, false),
+            (0, false, false),
+            (43, true, false),
+            (43, false, true),
+            (43, false, false),
         ] {
             let keeper = LeaseKeeper::new(OWNER.into(), 60);
             keeper.take_readd();
@@ -961,7 +954,7 @@ mod tests {
                 block,
                 ..Default::default()
             };
-            let changed = incarnation == Some(43) && !fail && !block;
+            let changed = incarnation == 43 && !fail && !block;
             keeper.probe_restart(&probe).await;
             assert_eq!(
                 keeper.generation(),
@@ -1009,7 +1002,7 @@ mod tests {
                 sequence: 1,
             });
             let probe = Probe {
-                incarnation: Some(43),
+                incarnation: 43,
                 block: true,
                 ..Default::default()
             };
@@ -1708,7 +1701,7 @@ mod tests {
             .await
             .unwrap();
         let keeper = LeaseKeeper::new(OWNER.into(), 60).without_renewal();
-        assert!(keeper.recover(&speaker).await.unwrap());
+        keeper.recover(&speaker).await.unwrap();
         assert!(keeper.generation().is_some());
         keeper.renew_once(&speaker).await;
         assert_eq!(speaker.renewals.load(SeqCst), 0);
@@ -1721,10 +1714,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_adopts_only_a_live_lease_and_reports_support() {
+    async fn recovery_adopts_only_a_live_lease() {
         let speaker = crate::bgp::MockAnnouncer::new();
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
-        assert!(keeper.recover(&speaker).await.unwrap());
+        keeper.recover(&speaker).await.unwrap();
         assert_eq!(keeper.generation(), None);
         let generation = speaker
             .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
@@ -1732,7 +1725,7 @@ mod tests {
             .unwrap()
             .0;
         let restarted = LeaseKeeper::new(OWNER.into(), 60);
-        assert!(restarted.recover(&speaker).await.unwrap());
+        restarted.recover(&speaker).await.unwrap();
         assert_eq!(restarted.generation(), Some(generation));
         assert_eq!(restarted.health().state, LeaseState::Live);
         // Re-adding joins the recovered lease: no second re-add.
@@ -1747,6 +1740,30 @@ mod tests {
         assert!(!restarted.take_readd());
     }
 
+    /// A failed lease listing is an error, so configured leases refuse startup
+    /// instead of starting without recovery.
+    #[tokio::test]
+    async fn recovery_propagates_a_failed_lease_read() {
+        struct Failing;
+        #[async_trait::async_trait]
+        impl InjectionLeases for Failing {
+            async fn incarnation(&self) -> Result<u64> {
+                unreachable!()
+            }
+            async fn live_lease(&self, _: &str) -> Result<Option<LeaseGeneration>> {
+                Err(PrefixdError::Internal("lease listing failed".into()))
+            }
+            async fn renew_lease(&self, _: &str, _: LeaseGeneration, _: u32) -> Result<bool> {
+                unreachable!()
+            }
+        }
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        let error = keeper.recover(&Failing).await.unwrap_err().to_string();
+        assert!(error.contains("lease listing failed"), "{error}");
+        assert_eq!(keeper.generation(), None);
+        assert_eq!(keeper.health().state, LeaseState::None);
+    }
+
     /// A renewal of g1 in flight while an add adopts g2: g1's late refusal
     /// neither drops g2 nor requests a second re-add.
     #[tokio::test]
@@ -1758,7 +1775,10 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl InjectionLeases for Gated {
-            async fn live_lease(&self, owner: &str) -> Result<Option<Option<LeaseGeneration>>> {
+            async fn incarnation(&self) -> Result<u64> {
+                self.inner.incarnation().await
+            }
+            async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
                 self.inner.live_lease(owner).await
             }
             async fn renew_lease(
@@ -1772,9 +1792,6 @@ mod tests {
                 self.inner
                     .renew_lease(owner, generation, lease_seconds)
                     .await
-            }
-            fn lease_confirmed(&self) -> bool {
-                true
             }
         }
         let speaker = Gated {

@@ -1,5 +1,17 @@
 # Upgrade Guide
 
+## After 0.30.0
+
+Keep rustbgpd at 0.88.0 or later throughout the controller's lifetime, including
+on reconnect. Stop prefixd before changing speakers. The controller checks the
+minimum at startup and no longer probes VPN support on each operation.
+
+If you monitor `speaker.vpn_families` or the `blackhole_lease` capability,
+treat them as backend support only. Check `speaker.lease` for the actual
+lease state. With leases configured, startup requires a successful lease
+listing. Update log filters to match `injection lease recovered` and
+`injection lease recovery failed`.
+
 Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). It requires
 rustbgpd v0.88.0; upgrade the speaker first. Migration 028 is one-way and needs
 every controller on the database stopped, and the controller refuses
@@ -1639,7 +1651,7 @@ a backup and verify the rollback binary against a restored copy first.
 Manual [scrubber diversion](scrubber-diversion.md) is disabled by default.
 Global IP-target diversion requires rustbgpd v0.88.0, prefixd's minimum
 speaker; VPN-scoped diversion, including redirect-to-VRF, also requires a
-successful family probe. An older daemon refuses the guarded RPCs; prefixd
+configured VPN scope. An older daemon refuses the guarded RPCs; prefixd
 never retries them through ordinary leased or unleased methods. Migration 019
 adds the `scrubber_diversions` table and its admission-revision sequence. It
 creates no rows and changes no existing mitigation; with scrubbers disabled,
@@ -3474,7 +3486,7 @@ Then check that:
   log=.prefixd/controller.log
   if (umask 077; docker compose logs "$PREFIXD_SERVICE" > "$log") &&
     grep -q 'database migrations checked' "$log"; then
-    echo "== lease"; grep -E 'speaker provides the injection lease|injection lease probe failed' "$log"
+    echo "== lease"; grep -E 'injection lease recovered|injection lease recovery failed' "$log"
     echo "== repairs"; grep -E 'repairing local (announcement|blackhole route)' "$log"
     echo "== blackholes"; grep 'blackhole route accepted by the speaker' "$log" | grep -v Unchanged
     echo "== end of log checks"
@@ -3484,11 +3496,11 @@ Then check that:
   - **Lease:** with leased rules or blackholes active before the stop, every
     start's `generation` field must be `Some(...)`. `None` means the lease had
     lapsed, and routers had no leased rule until prefixd sent them again.
-    `injection lease probe failed` means that start could not tell. GoBGP and
+    `injection lease recovery failed` stops startup. GoBGP and
     unleased deployments print no line.
   - **Repairs:** this must be empty. A warning means the speaker had lost or
     changed a rule, even if the next check shows that prefixd put it back.
-  - **Blackholes:** explain every line, `Unknown` included: the speaker did not
+  - **Blackholes:** explain every line: the speaker did not
     confirm that it still held that route. One created after the start also
     prints `Created`. One that expired during the stop is not sent again and
     prints nothing;

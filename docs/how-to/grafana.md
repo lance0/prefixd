@@ -202,8 +202,8 @@ removes deleted peers, and the operations dashboard uses an instant query to
 avoid showing their historical state. Failed reads retain the last complete
 samples; a retained `UP` is not proof of a fresh observation. The dashboard also
 shows `prefixd_speaker_capability{backend,capability}`. Availability is separate
-from health: lease capability remains unconfirmed until the runtime probe
-succeeds. See [speaker series](../reference/api.md#speaker-series).
+from health: lease support does not mean a lease is configured or live.
+See [speaker series](../reference/api.md#speaker-series).
 
 ```yaml
 groups:

@@ -2,11 +2,9 @@
 
 VPN FlowSpec selects an RD and scope route targets for a mitigation. The receiving
 PE imports those RTs into its VRF; prefixd and rustbgpd do not create VRFs.
-Each configured scope requires rustbgpd 0.88.0 and a successful read-only
-probe of its family: 13 for `ipv4` and 14 for `ipv6`. Configuring both
-`TRANSIT` and `TRANSIT6` requires both probes, and startup refuses to run when
-a configured or retained scope's family is unsupported. Global FlowSpec has
-the same 0.88.0 minimum. GoBGP refuses VPN requests before an RPC.
+rustbgpd 0.88.0 supports both VPN families. Only configured or retained scopes
+enable VPN inventory reads: 13 for `ipv4` and 14 for `ipv6`. GoBGP refuses
+VPN requests before an RPC.
 
 The Compose stack ships rustbgpd 0.88.0, and the rustbgpd neighbor must also
 list `l3vpn_ipv4_flowspec` and/or `l3vpn_ipv6_flowspec`; the shipped
@@ -214,10 +212,9 @@ router acceptance; controller encoding does not establish installation.
 ## Observe and upgrade
 
 API responses, CLI output, dashboard detail and local inventory show scope
-family, RD and RTs. Authenticated health reports configured-family probes as
-supported, unsupported or error, with `observed_at`; each family is probed at
-most once per 10 s window. A transport/authentication error or timeout is not
-an unsupported answer. The bounded `prefixd_flowspec_active_by_family` gauge
+family, RD and RTs. Authenticated health reports local backend support for
+each configured family. `observed_at` dates the local check, not a successful
+speaker read. The bounded `prefixd_flowspec_active_by_family` gauge
 counts desired ordinary mitigations by routing family; it does not count
 installed router rules and has no arbitrary RD/RT labels. Speaker acceptance,
 withdrawal and unknown-route logs include `routing_scope` and `route_targets`;

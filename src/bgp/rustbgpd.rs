@@ -28,14 +28,7 @@ use tonic::{
 pub struct RustBgpdAnnouncer {
     channel: Channel,
     token: Option<tonic::metadata::MetadataValue<tonic::metadata::Ascii>>,
-    /// The daemon last answered `ListInjectionLeases`; an `UNIMPLEMENTED` lease RPC clears it.
-    lease_confirmed: std::sync::atomic::AtomicBool,
     vpn_families: std::sync::atomic::AtomicU8,
-}
-
-enum ScopedRpcError {
-    Probe(PrefixdError),
-    Mutation(tonic::Status),
 }
 
 /// The oldest daemon prefixd runs against. 0.86.0 adds paged FlowSpec reads;
@@ -184,100 +177,10 @@ impl RustBgpdAnnouncer {
         Ok(Self::new(channel, token))
     }
 
-    async fn probe_vpn_family(&self, family: i32) -> Result<()> {
-        let bit = match family {
-            13 => 1,
-            14 => 2,
-            _ => return Err(invalid("invalid VPN FlowSpec family")),
-        };
-        self.vpn_families
-            .fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-        let response = tokio::time::timeout(
-            GUARDED_RPC_DEADLINE,
-            self.call("ListFlowSpecRoutes", || async {
-                // One row answers the probe; the rest of the view is not read.
-                let mut request = self.request(pb::ListFlowSpecRequest {
-                    afi_safi: family,
-                    received_peer_address: "0.0.0.0".into(),
-                    page_size: 1,
-                    ..Default::default()
-                });
-                request.set_timeout(GUARDED_RPC_DEADLINE);
-                pb::rib_service_client::RibServiceClient::new(self.channel.clone())
-                    .list_flow_spec_routes(request)
-                    .await
-            }),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(tonic::Status::deadline_exceeded(
-                "capability probe deadline elapsed",
-            ))
-        })
-        .map_err(|status| {
-            if status.code() == Code::InvalidArgument {
-                PrefixdError::UnsupportedFlowSpecScope {
-                    backend: "rustbgpd",
-                    family,
-                }
-            } else {
-                failed("ListFlowSpecRoutes", &status)
-            }
-        })?;
-        acknowledge_local_intent(&response)
-    }
-
-    /// Lease renewal only. It extends what this owner already holds, so it needs
-    /// no controller turn; every add and delete goes through `mutation_call`.
-    /// Each retry probes again before dispatch; reconnects may change capability.
-    async fn renewal_call<T, F, Fut>(
-        &self,
-        operation: &str,
-        families: &[i32],
-        mut call: F,
-    ) -> std::result::Result<T, ScopedRpcError>
-    where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
-    {
-        let policy = RetryPolicy::Durable;
-        if families.is_empty() {
-            return self
-                .call_with_policy(operation, policy, call)
-                .await
-                .map_err(ScopedRpcError::Mutation);
-        }
-        for attempt in 0..policy.attempts() {
-            for family in families {
-                self.probe_vpn_family(*family)
-                    .await
-                    .map_err(ScopedRpcError::Probe)?;
-            }
-            let result = tokio::time::timeout(policy.attempt_deadline(), call())
-                .await
-                .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("RPC deadline elapsed")));
-            match result {
-                Ok(response) => return Ok(response.into_inner()),
-                Err(status) if attempt + 1 < policy.attempts() && transient(&status) => {
-                    warn_retry(operation, attempt, &status);
-                    tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
-                }
-                Err(status) => return Err(ScopedRpcError::Mutation(status)),
-            }
-        }
-        unreachable!()
-    }
-
-    /// Every FlowSpec and blackhole add and delete. The turn, and an add's
-    /// expiry, are checked before any work and again right before each send.
-    ///
-    /// Each durable retry probes again before dispatch; reconnects may change
-    /// capability. A bounded policy makes one attempt whose probes and mutation
-    /// share one deadline, so a caller holding the lifecycle mutex waits once.
+    /// Recheck authority and expiry immediately before every dispatch.
     async fn mutation_call<T, F, Fut>(
         &self,
         operation: &str,
-        families: &[i32],
         policy: RetryPolicy,
         mutation: Mutation<'_>,
         mut call: F,
@@ -286,11 +189,7 @@ impl RustBgpdAnnouncer {
         F: FnMut(Duration) -> Fut,
         Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     {
-        let now = tokio::time::Instant::now;
-        let bounded_end = policy
-            .is_bounded()
-            .then(|| now() + policy.attempt_deadline());
-        let end = || bounded_end.unwrap_or_else(|| now() + policy.attempt_deadline());
+        let end = || tokio::time::Instant::now() + policy.attempt_deadline();
         let mut attempts = Attempts::new(mutation);
         // The last reply or timeout that left the speaker's state unknown.
         // Nothing later in this call may hide it behind a cleaner error.
@@ -300,18 +199,6 @@ impl RustBgpdAnnouncer {
             None => error,
         };
         for attempt in 0..policy.attempts() {
-            for family in families {
-                let error = match attempts
-                    .prepare(end(), self.probe_vpn_family(*family))
-                    .await
-                {
-                    Ok(Ok(())) => continue,
-                    Ok(Err(error)) => error,
-                    Err(Stop::Budget) => invalid("capability probe deadline elapsed"),
-                    Err(stop) => attempts.stopped(stop, operation),
-                };
-                return Err(failed_by(ambiguous, error));
-            }
             let status = match attempts.send(end(), &mut call).await {
                 Ok(Ok(response)) => return Ok(response.into_inner()),
                 Ok(Err(status)) => status,
@@ -362,7 +249,6 @@ impl RustBgpdAnnouncer {
         Self {
             channel,
             token,
-            lease_confirmed: Default::default(),
             vpn_families: Default::default(),
         }
     }
@@ -437,19 +323,10 @@ impl RustBgpdAnnouncer {
         unreachable!()
     }
 
-    /// A lease RPC answered `UNIMPLEMENTED`: the daemon was rolled back.
-    fn lease_unsupported(&self, status: &tonic::Status) {
-        if status.code() == Code::Unimplemented {
-            self.lease_confirmed
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
     /// Add or delete failure. `FAILED_PRECONDITION` is the daemon's ownership
     /// refusal (rustbgpd ADR-0141 §3): the key is held by another owner or by
     /// no owner, and nothing changed.
     fn mutation_error(&self, operation: &str, status: &tonic::Status) -> PrefixdError {
-        self.lease_unsupported(status);
         if status.code() == Code::FailedPrecondition {
             let reason = match injection_refusal_reason(status) {
                 Some(
@@ -1419,20 +1296,12 @@ fn encode_blackhole(route: &BlackholeRoute) -> pb::AddPathRequest {
     }
 }
 
-/// A reply without an outcome is still an accepted add; an unknown value is not.
-fn path_add_outcome(operation: &str, response: Option<pb::AddPathResponse>) -> Result<AddOutcome> {
+fn path_add_outcome(response: Option<pb::AddPathResponse>) -> Result<AddOutcome> {
     match response.map(|response| pb::PathInjectOutcome::try_from(response.outcome)) {
         Some(Ok(pb::PathInjectOutcome::Created)) => Ok(AddOutcome::Created),
         Some(Ok(pb::PathInjectOutcome::Replaced)) => Ok(AddOutcome::Replaced),
         Some(Ok(pb::PathInjectOutcome::Unchanged)) => Ok(AddOutcome::Unchanged),
-        None | Some(Ok(pb::PathInjectOutcome::Unspecified)) => {
-            tracing::warn!(
-                operation,
-                "rustbgpd accepted the add without reporting an outcome"
-            );
-            Ok(AddOutcome::Unknown)
-        }
-        Some(Err(_)) => Err(invalid("unsupported rustbgpd injection outcome")),
+        _ => Err(invalid("missing or unsupported rustbgpd injection outcome")),
     }
 }
 
@@ -1679,27 +1548,16 @@ impl RustBgpdAnnouncer {
             return Err(invalid("a leased rule needs AddLeasedFlowSpec"));
         }
         let payload = encode(rule)?;
+        self.register_scope(rule.nlri.scope.as_ref())?;
         let response = self
-            .mutation_call(
-                "AddFlowSpec",
-                rule.nlri
-                    .scope
-                    .as_ref()
-                    .map(|scope| scope.family.afi_safi())
-                    .as_slice(),
-                policy,
-                Mutation::Add(auth),
-                |left| {
-                    let request = self.request_within(payload.clone(), left);
-                    async move {
-                        pb::injection_service_client::InjectionServiceClient::new(
-                            self.channel.clone(),
-                        )
+            .mutation_call("AddFlowSpec", policy, Mutation::Add(auth), |left| {
+                let request = self.request_within(payload.clone(), left);
+                async move {
+                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
                         .add_flow_spec(request)
                         .await
-                    }
-                },
-            )
+                }
+            })
             .await?;
         match pb::FlowSpecInjectOutcome::try_from(response.outcome) {
             Ok(
@@ -1726,6 +1584,7 @@ impl RustBgpdAnnouncer {
             return Err(invalid("a leased add needs an injection owner"));
         }
         let encoded = encode(rule)?;
+        self.register_scope(rule.nlri.scope.as_ref())?;
         let payload = pb::AddLeasedFlowSpecRequest {
             rule: Some(encoded),
             lease: Some(pb::InjectionLease {
@@ -1734,26 +1593,14 @@ impl RustBgpdAnnouncer {
             }),
         };
         let response = self
-            .mutation_call(
-                "AddLeasedFlowSpec",
-                rule.nlri
-                    .scope
-                    .as_ref()
-                    .map(|scope| scope.family.afi_safi())
-                    .as_slice(),
-                policy,
-                Mutation::Add(auth),
-                |left| {
-                    let request = self.request_within(payload.clone(), left);
-                    async move {
-                        pb::injection_service_client::InjectionServiceClient::new(
-                            self.channel.clone(),
-                        )
+            .mutation_call("AddLeasedFlowSpec", policy, Mutation::Add(auth), |left| {
+                let request = self.request_within(payload.clone(), left);
+                async move {
+                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
                         .add_leased_flow_spec(request)
                         .await
-                    }
-                },
-            )
+                }
+            })
             .await?;
         match response
             .result
@@ -1779,6 +1626,7 @@ impl RustBgpdAnnouncer {
         turn: &Turn,
     ) -> Result<()> {
         let (afi_safi, components) = encode_match(&rule.nlri)?;
+        self.register_scope(rule.nlri.scope.as_ref())?;
         // The recorded owner and never override_owner: a mismatch is FAILED_PRECONDITION.
         let payload = pb::DeleteFlowSpecRequest {
             afi_safi,
@@ -1793,32 +1641,21 @@ impl RustBgpdAnnouncer {
             ..Default::default()
         };
         let response = self
-            .mutation_call(
-                "DeleteFlowSpec",
-                rule.nlri
-                    .scope
-                    .as_ref()
-                    .map(|scope| scope.family.afi_safi())
-                    .as_slice(),
-                policy,
-                Mutation::Delete(turn),
-                |left| {
-                    let mut client = pb::injection_service_client::InjectionServiceClient::new(
-                        self.channel.clone(),
-                    );
-                    let request = self.request_within(payload.clone(), left);
-                    async move {
-                        match client.delete_flow_spec(request).await {
-                            Err(status) if status.code() == Code::NotFound => {
-                                Ok(tonic::Response::new(pb::DeleteFlowSpecResponse {
-                                    outcome: 2,
-                                }))
-                            }
-                            result => result,
+            .mutation_call("DeleteFlowSpec", policy, Mutation::Delete(turn), |left| {
+                let mut client =
+                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone());
+                let request = self.request_within(payload.clone(), left);
+                async move {
+                    match client.delete_flow_spec(request).await {
+                        Err(status) if status.code() == Code::NotFound => {
+                            Ok(tonic::Response::new(pb::DeleteFlowSpecResponse {
+                                outcome: 2,
+                            }))
                         }
+                        result => result,
                     }
-                },
-            )
+                }
+            })
             .await?;
         match pb::FlowSpecDeleteOutcome::try_from(response.outcome) {
             Ok(pb::FlowSpecDeleteOutcome::Deleted | pb::FlowSpecDeleteOutcome::NotPresent) => {
@@ -1840,14 +1677,6 @@ impl FlowSpecWriter for RustBgpdAnnouncer {
             };
             self.vpn_families
                 .fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(())
-    }
-
-    async fn validate_scope(&self, scope: Option<&VpnFlowSpecIdentity>) -> Result<()> {
-        self.register_scope(scope)?;
-        if let Some(scope) = scope {
-            self.probe_vpn_family(scope.family.afi_safi()).await?;
         }
         Ok(())
     }
@@ -1955,7 +1784,7 @@ impl RustBgpdAnnouncer {
         let payload = encode_blackhole(route);
         // OK is local Adj-RIB-In acceptance only.
         let response = self
-            .mutation_call("AddPath", &[], policy, Mutation::Add(auth), |left| {
+            .mutation_call("AddPath", policy, Mutation::Add(auth), |left| {
                 let request = self.request_within(payload.clone(), left);
                 async move {
                     pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
@@ -1964,7 +1793,7 @@ impl RustBgpdAnnouncer {
                 }
             })
             .await?;
-        path_add_outcome("AddPath", Some(response))
+        path_add_outcome(Some(response))
     }
 
     async fn add_leased_blackhole(
@@ -1986,7 +1815,7 @@ impl RustBgpdAnnouncer {
             }),
         };
         let response = self
-            .mutation_call("AddLeasedPath", &[], policy, Mutation::Add(auth), |left| {
+            .mutation_call("AddLeasedPath", policy, Mutation::Add(auth), |left| {
                 let request = self.request_within(payload.clone(), left);
                 async move {
                     pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
@@ -1995,7 +1824,7 @@ impl RustBgpdAnnouncer {
                 }
             })
             .await?;
-        let outcome = path_add_outcome("AddLeasedPath", response.result)?;
+        let outcome = path_add_outcome(response.result)?;
         Ok((generation(response.generation)?, outcome))
     }
 
@@ -2017,7 +1846,7 @@ impl RustBgpdAnnouncer {
             ..Default::default()
         };
         let response = self
-            .mutation_call("DeletePath", &[], policy, Mutation::Delete(turn), |left| {
+            .mutation_call("DeletePath", policy, Mutation::Delete(turn), |left| {
                 let request = self.request_within(payload.clone(), left);
                 async move {
                     pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
@@ -2104,7 +1933,8 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
             pb::AddressFamily::Ipv6Unicast as i32,
         ] {
             let mut page_token = String::new();
-            let mut version = None;
+            let mut snapshot = None;
+            let mut received = 0_u64;
             // A mutation mid-walk returns ABORTED, which fails the whole read.
             loop {
                 let response = self
@@ -2127,13 +1957,19 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
                             .await
                     })
                     .await?;
-                // A paged walk without a version is unfenced.
-                let paged = !page_token.is_empty() || !response.next_page_token.is_empty();
-                if paged && response.page_version.is_none() {
-                    return Err(invalid("paged local intent read carried no page version"));
-                }
-                if *version.get_or_insert(response.page_version) != response.page_version {
+                let version = response
+                    .page_version
+                    .ok_or_else(|| invalid("local intent read carried no page version"))?;
+                let page = (version, response.total_count);
+                if *snapshot.get_or_insert(page) != page {
                     return Err(invalid("local intent changed during the read"));
+                }
+                // Count wire rows, including expired and unrecognized routes.
+                received += response.routes.len() as u64;
+                if received > response.total_count
+                    || (response.next_page_token.is_empty() && received != response.total_count)
+                {
+                    return Err(invalid("local intent read count mismatch"));
                 }
                 for route in response.routes {
                     decode_blackhole(route, family, &mut inventory)?;
@@ -2153,45 +1989,30 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
 
 #[async_trait]
 impl InjectionLeases for RustBgpdAnnouncer {
-    async fn incarnation(&self) -> Result<Option<u64>> {
-        match self
-            .call("CheckLiveness", || async {
-                pb::control_service_client::ControlServiceClient::new(self.channel.clone())
-                    .check_liveness(self.request(pb::CheckLivenessRequest {}))
-                    .await
-            })
-            .await
-        {
-            Ok(response) => Ok(Some(response.incarnation)),
-            Err(status) if status.code() == Code::Unimplemented => Ok(None),
-            Err(status) => Err(failed("CheckLiveness", &status)),
-        }
+    async fn incarnation(&self) -> Result<u64> {
+        self.rpc("CheckLiveness", || async {
+            pb::control_service_client::ControlServiceClient::new(self.channel.clone())
+                .check_liveness(self.request(pb::CheckLivenessRequest {}))
+                .await
+        })
+        .await
+        .map(|response| response.incarnation)
     }
 
-    async fn live_lease(&self, owner: &str) -> Result<Option<Option<LeaseGeneration>>> {
+    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
         let request = pb::ListInjectionLeasesRequest {
             owner: owner.into(),
         };
-        let response = match self
-            .call("ListInjectionLeases", || async {
+        let response = self
+            .rpc("ListInjectionLeases", || async {
                 pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
                     .list_injection_leases(self.request(request.clone()))
                     .await
             })
-            .await
-        {
-            Ok(response) => response,
-            Err(status) if status.code() == Code::Unimplemented => {
-                self.lease_unsupported(&status);
-                return Ok(None);
-            }
-            Err(status) => return Err(failed("ListInjectionLeases", &status)),
-        };
+            .await?;
         if response.leases.len() > 1 || response.leases.iter().any(|lease| lease.owner != owner) {
             return Err(invalid("lease listing ignored the owner filter"));
         }
-        self.lease_confirmed
-            .store(true, std::sync::atomic::Ordering::SeqCst);
         // Zero remaining is expired, withdrawal pending: not renewable, so not adopted.
         response
             .leases
@@ -2199,7 +2020,6 @@ impl InjectionLeases for RustBgpdAnnouncer {
             .find(|lease| lease.lease_remaining_ms > 0)
             .map(|lease| generation(lease.generation))
             .transpose()
-            .map(Some)
     }
 
     async fn renew_lease(
@@ -2216,13 +2036,8 @@ impl InjectionLeases for RustBgpdAnnouncer {
             }),
             lease_seconds,
         };
-        let families: Vec<_> = self
-            .inventory_families()
-            .into_iter()
-            .filter(|family| *family > 4)
-            .collect();
         match self
-            .renewal_call("RenewLease", &families, || async {
+            .call("RenewLease", || async {
                 pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
                     .renew_lease(self.request(request.clone()))
                     .await
@@ -2230,8 +2045,8 @@ impl InjectionLeases for RustBgpdAnnouncer {
             .await
         {
             Ok(_) => Ok(true),
-            // Preserve code-only recovery if an older or malformed server omits ErrorInfo.
-            Err(ScopedRpcError::Mutation(status)) if status.code() == Code::FailedPrecondition => {
+            // The status code remains authoritative even without ErrorInfo.
+            Err(status) if status.code() == Code::FailedPrecondition => {
                 let reason = match injection_refusal_reason(&status) {
                     Some(InjectionRefusalReason::GenerationNotLive) => {
                         InjectionRefusalReason::GenerationNotLive
@@ -2244,17 +2059,8 @@ impl InjectionLeases for RustBgpdAnnouncer {
                 );
                 Ok(false)
             }
-            Err(ScopedRpcError::Probe(error)) => Err(error),
-            Err(ScopedRpcError::Mutation(status)) => {
-                self.lease_unsupported(&status);
-                Err(failed("RenewLease", &status))
-            }
+            Err(status) => Err(failed("RenewLease", &status)),
         }
-    }
-
-    fn lease_confirmed(&self) -> bool {
-        self.lease_confirmed
-            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -2475,9 +2281,7 @@ impl ExportObserver for RustBgpdAnnouncer {
     async fn flowspec_exports(&self, nlri: &FlowSpecNlri) -> Result<Option<Vec<PeerExport>>> {
         // A read-only key lookup; a diversion return leg is a valid key here.
         let (afi_safi, components) = encode_components(nlri, crate::bgp::is_return_shape(nlri))?;
-        // Older daemons must refuse a scoped export read explicitly; the
-        // disposition RPC alone can ignore scope fields.
-        self.validate_scope(nlri.scope.as_ref()).await?;
+        self.register_scope(nlri.scope.as_ref())?;
         let rd = nlri
             .scope
             .as_ref()
@@ -2934,204 +2738,6 @@ mod tests {
             extended_communities: vec![0x8006_u64 << 48],
             ..Default::default()
         }
-    }
-
-    #[cfg(feature = "test-utils")]
-    #[tokio::test]
-    async fn vpn_probe_refuses_before_mutation_and_is_not_cached_across_calls() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering::SeqCst},
-        };
-        #[derive(Clone, Default)]
-        struct Service {
-            mode: Arc<AtomicUsize>,
-            probes: Arc<AtomicUsize>,
-            mutations: Arc<AtomicUsize>,
-        }
-        #[async_trait]
-        impl pb::rib_service_server::RibService for Service {
-            async fn list_flow_spec_routes(
-                &self,
-                request: Request<pb::ListFlowSpecRequest>,
-            ) -> std::result::Result<tonic::Response<pb::ListFlowSpecResponse>, tonic::Status>
-            {
-                let request = request.into_inner();
-                assert_eq!(request.received_peer_address, "0.0.0.0");
-                assert!(request.advertised_peer_address.is_empty());
-                if request.afi_safi > 4 {
-                    assert!(matches!(request.afi_safi, 13 | 14));
-                    self.probes.fetch_add(1, SeqCst);
-                    match self.mode.load(SeqCst) {
-                        1 => return Err(tonic::Status::invalid_argument("unsupported family")),
-                        2 => return Err(tonic::Status::unauthenticated("test rejection")),
-                        3 => return Ok(tonic::Response::new(pb::ListFlowSpecResponse::default())),
-                        _ => {}
-                    }
-                }
-                Ok(tonic::Response::new(pb::ListFlowSpecResponse {
-                    received_view: true,
-                    ..Default::default()
-                }))
-            }
-        }
-        #[async_trait]
-        impl pb::injection_service_server::InjectionService for Service {
-            async fn add_flow_spec(
-                &self,
-                _: Request<pb::AddFlowSpecRequest>,
-            ) -> std::result::Result<tonic::Response<pb::AddFlowSpecResponse>, tonic::Status>
-            {
-                self.mutations.fetch_add(1, SeqCst);
-                if self.mode.load(SeqCst) == 4 {
-                    self.mode.store(1, SeqCst);
-                    return Err(tonic::Status::unavailable("daemon changed after dispatch"));
-                }
-                Ok(tonic::Response::new(pb::AddFlowSpecResponse { outcome: 1 }))
-            }
-            async fn add_leased_flow_spec(
-                &self,
-                _: Request<pb::AddLeasedFlowSpecRequest>,
-            ) -> std::result::Result<tonic::Response<pb::AddLeasedFlowSpecResponse>, tonic::Status>
-            {
-                self.mutations.fetch_add(1, SeqCst);
-                Ok(tonic::Response::new(pb::AddLeasedFlowSpecResponse {
-                    result: Some(pb::AddFlowSpecResponse { outcome: 1 }),
-                    generation: Some(pb::LeaseGeneration {
-                        incarnation: 1,
-                        sequence: 1,
-                    }),
-                }))
-            }
-            async fn delete_flow_spec(
-                &self,
-                _: Request<pb::DeleteFlowSpecRequest>,
-            ) -> std::result::Result<tonic::Response<pb::DeleteFlowSpecResponse>, tonic::Status>
-            {
-                self.mutations.fetch_add(1, SeqCst);
-                Ok(tonic::Response::new(pb::DeleteFlowSpecResponse {
-                    outcome: 1,
-                }))
-            }
-        }
-        let service = Service::default();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let incoming = futures_util::stream::unfold(listener, |listener| async move {
-            Some((listener.accept().await.map(|(socket, _)| socket), listener))
-        });
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let server = tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(pb::rib_service_server::RibServiceServer::new(
-                    service.clone(),
-                ))
-                .add_service(pb::injection_service_server::InjectionServiceServer::new(
-                    service.clone(),
-                ))
-                .serve_with_incoming_shutdown(incoming, async {
-                    let _ = stopped.await;
-                }),
-        );
-        let channel = Endpoint::from_shared(format!("http://{address}"))
-            .unwrap()
-            .connect()
-            .await
-            .unwrap();
-        let speaker = RustBgpdAnnouncer::new(channel, None);
-        let global = FlowSpecRule::new(
-            FlowSpecNlri {
-                dst_prefix: "192.0.2.1/32".into(),
-                ..Default::default()
-            },
-            FlowSpecAction::discard(),
-        );
-        assert_eq!(speaker.inventory_families(), [3, 4]);
-        speaker
-            .announce(&global, crate::fence::fixture::auth())
-            .await
-            .unwrap();
-        assert_eq!(service.probes.load(SeqCst), 0);
-        for family in [VpnFlowSpecFamily::Ipv4, VpnFlowSpecFamily::Ipv6] {
-            let rule = FlowSpecRule::new(
-                FlowSpecNlri {
-                    scope: Some(VpnFlowSpecIdentity::new(family, "64500:40").unwrap()),
-                    dst_prefix: if family == VpnFlowSpecFamily::Ipv4 {
-                        "192.0.2.1/32"
-                    } else {
-                        "2001:db8::1/128"
-                    }
-                    .into(),
-                    ..Default::default()
-                },
-                FlowSpecAction::discard(),
-            )
-            .with_route_targets(vec!["64500:777".into()]);
-            service.mode.store(0, SeqCst);
-            let before = service.probes.load(SeqCst);
-            speaker
-                .announce(&rule, crate::fence::fixture::auth())
-                .await
-                .unwrap();
-            let leased = rule.clone().with_owner("prefixd.test");
-            speaker
-                .announce_leased(&leased, 30, crate::fence::fixture::auth())
-                .await
-                .unwrap();
-            speaker
-                .withdraw(&leased, crate::fence::fixture::turn())
-                .await
-                .unwrap();
-            assert_eq!(service.probes.load(SeqCst), before + 3);
-            let held = service.mutations.load(SeqCst);
-            for mode in [1, 2, 3] {
-                service.mode.store(mode, SeqCst);
-                let errors = [
-                    speaker
-                        .announce(&rule, crate::fence::fixture::auth())
-                        .await
-                        .unwrap_err(),
-                    speaker
-                        .announce_leased(&leased, 30, crate::fence::fixture::auth())
-                        .await
-                        .unwrap_err(),
-                    speaker
-                        .withdraw(&leased, crate::fence::fixture::turn())
-                        .await
-                        .unwrap_err(),
-                ];
-                for error in errors {
-                    assert_eq!(
-                        matches!(error, PrefixdError::UnsupportedFlowSpecScope { .. }),
-                        mode == 1
-                    );
-                }
-                assert_eq!(service.mutations.load(SeqCst), held);
-                assert!(
-                    speaker.list_active().await.is_err(),
-                    "a registered failed VPN read cannot become empty inventory"
-                );
-            }
-            service.mode.store(4, SeqCst);
-            let probes = service.probes.load(SeqCst);
-            // The first attempt may have landed, so the second probe's refusal
-            // must not report that nothing was sent.
-            let error = speaker
-                .announce(&rule, crate::fence::fixture::auth())
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(error.contains("Unavailable"), "{error}");
-            assert_eq!(service.probes.load(SeqCst), probes + 2);
-            assert_eq!(
-                service.mutations.load(SeqCst),
-                held + 1,
-                "retry must re-probe before a second dispatch"
-            );
-        }
-        assert_eq!(speaker.inventory_families(), [3, 4, 13, 14]);
-        stop.send(()).unwrap();
-        server.await.unwrap().unwrap();
     }
 
     #[test]

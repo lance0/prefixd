@@ -16,7 +16,6 @@ struct MockLeases {
     incarnation: u64,
     sequence: u64,
     live: std::collections::HashMap<String, LeaseGeneration>,
-    confirmed: bool,
 }
 
 /// Mock announcer for testing
@@ -400,14 +399,12 @@ impl BlackholeSpeaker for MockAnnouncer {
 }
 #[async_trait]
 impl InjectionLeases for MockAnnouncer {
-    async fn incarnation(&self) -> Result<Option<u64>> {
-        Ok(Some(self.leases.lock().unwrap().incarnation))
+    async fn incarnation(&self) -> Result<u64> {
+        Ok(self.leases.lock().unwrap().incarnation)
     }
 
-    async fn live_lease(&self, owner: &str) -> Result<Option<Option<LeaseGeneration>>> {
-        let mut leases = self.leases.lock().unwrap();
-        leases.confirmed = true;
-        Ok(Some(leases.live.get(owner).copied()))
+    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
+        Ok(self.leases.lock().unwrap().live.get(owner).copied())
     }
     async fn renew_lease(
         &self,
@@ -416,10 +413,6 @@ impl InjectionLeases for MockAnnouncer {
         _lease_seconds: u32,
     ) -> Result<bool> {
         Ok(self.leases.lock().unwrap().live.get(owner) == Some(&generation))
-    }
-    /// Like a daemon, confirmed only once probed.
-    fn lease_confirmed(&self) -> bool {
-        self.leases.lock().unwrap().confirmed
     }
 }
 /// Synthetic: a held route is committed to every Established mock peer.
@@ -648,11 +641,11 @@ impl FlowSpecAnnouncer for FaultyBlackholes {
 #[cfg(test)]
 #[async_trait]
 impl InjectionLeases for FaultyBlackholes {
-    async fn incarnation(&self) -> Result<Option<u64>> {
+    async fn incarnation(&self) -> Result<u64> {
         self.inner.incarnation().await
     }
 
-    async fn live_lease(&self, owner: &str) -> Result<Option<Option<LeaseGeneration>>> {
+    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
         self.inner.live_lease(owner).await
     }
     async fn renew_lease(
@@ -677,9 +670,6 @@ impl InjectionLeases for FaultyBlackholes {
         self.inner
             .renew_lease(owner, generation, lease_seconds)
             .await
-    }
-    fn lease_confirmed(&self) -> bool {
-        self.inner.lease_confirmed()
     }
 }
 

@@ -139,6 +139,14 @@ VRF action RTs remain distinct from scope RTs.
 
 ### Capabilities and release compatibility
 
+**Amendment, 2026-12-20.** The 0.88.0 minimum supersedes the probe
+requirement below. Both VPN families are part of the rustbgpd contract.
+Register configured and retained families locally before recovery. Read only
+registered VPN families and reject incomplete inventories. Health reports
+backend support, not daemon reachability. Never reconnect a running controller
+to a daemon below the minimum: stop the controller before changing the speaker.
+GoBGP continues to reject scoped intent.
+
 Keep the global daemon minimum at **0.81.0**. VPN is opt-in and requires the
 read-only `ListFlowSpecRoutes` probe with `afi_safi: 13` or `14` for the selected family and
 `received_peer_address: "0.0.0.0"`, acknowledging `received_view: true`.
