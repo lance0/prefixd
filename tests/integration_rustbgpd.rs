@@ -699,6 +699,8 @@ async fn live_rustbgpd_ttl_reconciliation() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 30,
                 reason: "live TTL test".into(),
+
+                unban_hold_seconds: 0,
             },
             ip.into(),
             AttackVector::UdpFlood,
@@ -839,6 +841,8 @@ async fn live_rustbgpd_restart_recovers_with_the_same_client_and_desired_state()
                 },
                 ttl_seconds: 300,
                 reason: "restart test".into(),
+
+                unban_hold_seconds: 0,
             },
             ip.into(),
             AttackVector::UdpFlood,
@@ -1262,6 +1266,8 @@ async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() 
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "live blackhole lifecycle".into(),
+
+                unban_hold_seconds: 0,
             },
             prefixd::domain::AttackVector::Unknown,
             None,
@@ -1269,6 +1275,7 @@ async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() 
             speaker.as_ref(),
             Some(&binding),
             None,
+            &prefixd::clock::SystemClock,
         )
         .await
         .unwrap();
@@ -1534,6 +1541,8 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "live leased blackhole".into(),
+
+                unban_hold_seconds: 0,
             },
             prefixd::domain::AttackVector::Unknown,
             None,
@@ -1541,6 +1550,7 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
             harness.speaker.as_ref(),
             Some(&harness.binding),
             Some(&keeper),
+            &prefixd::clock::SystemClock,
         )
         .await
         .unwrap();
@@ -1788,6 +1798,8 @@ async fn live_rustbgpd_leased_flowspec_renewal_restart_and_expiry() {
                 },
                 ttl_seconds: 600,
                 reason: "live leased FlowSpec".into(),
+
+                unban_hold_seconds: 0,
             },
             prefix.split('/').next().unwrap().into(),
             AttackVector::UdpFlood,
@@ -2626,6 +2638,7 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
             scope: EventScope::Prefix,
         },
         correlation: None,
+        unban_hold_seconds: None,
         steps: vec![PlaybookStep {
             action: Some(PlaybookAction::Discard),
             rate_bps: None,

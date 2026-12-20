@@ -37,6 +37,8 @@ fn mitigation(target: &str, prefix: &str) -> Mitigation {
             },
             ttl_seconds: 300,
             reason: "subnet port attack".into(),
+
+            unban_hold_seconds: 0,
         },
         target.into(),
         AttackVector::Unknown,

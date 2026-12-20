@@ -442,6 +442,7 @@ impl AppConfig {
                     .prefix_scope_warnings(&settings.guardrails)
                     .into_iter()
                     .chain(playbooks.unexecuted_steps_warnings())
+                    .chain(playbooks.unban_hold_warnings(settings))
                     .map(|warning| format!("{}: {warning}", path.display())),
             );
         }

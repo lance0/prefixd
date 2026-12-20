@@ -244,6 +244,8 @@ async fn released_peer_restart_reconciles_original_desired_state_without_extra_r
                 },
                 ttl_seconds: 300,
                 reason: "owned peer restart recovery".into(),
+
+                unban_hold_seconds: 0,
             },
             rule.nlri.dst_prefix.split('/').next().unwrap().into(),
             AttackVector::UdpFlood,

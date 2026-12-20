@@ -192,13 +192,18 @@ pub enum EventOutcome {
     /// A detector unban found no live mitigation of its source for the
     /// victim, so it withdrew nothing.
     NoActiveMitigation,
+    /// A detector unban arrived inside the ban's hold and was deferred to the
+    /// mitigation's lowered expiry (ADR 036). Write-once: it stays
+    /// `unban_deferred` after the rule is withdrawn; the mitigation's status
+    /// is authoritative.
+    UnbanDeferred,
     /// Stored before outcomes were recorded, or processing never finished.
     #[default]
     NotRecorded,
 }
 
 impl EventOutcome {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Mitigated,
         Self::Extended,
         Self::DryRun,
@@ -211,6 +216,7 @@ impl EventOutcome {
         Self::Failed,
         Self::Withdrawn,
         Self::NoActiveMitigation,
+        Self::UnbanDeferred,
         Self::NotRecorded,
     ];
 
@@ -228,6 +234,7 @@ impl EventOutcome {
             Self::Failed => "failed",
             Self::Withdrawn => "withdrawn",
             Self::NoActiveMitigation => "no_active_mitigation",
+            Self::UnbanDeferred => "unban_deferred",
             Self::NotRecorded => "not_recorded",
         }
     }

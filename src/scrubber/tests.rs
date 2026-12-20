@@ -859,6 +859,8 @@ async fn fresh_safelist_prevents_repair_and_ordinary_admission_conflicts() {
             action_params: ActionParams::default(),
             ttl_seconds: 60,
             reason: "conflicting intent".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.20".into(),
         AttackVector::Unknown,

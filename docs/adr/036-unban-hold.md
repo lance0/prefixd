@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (design only). Proposed 2026-12-11 and accepted 2026-12-11. Extends [ADR 003](003-fail-open-ttl.md),
+Accepted. Proposed 2026-12-11 and accepted 2026-12-11; implemented 2026-12-14. Extends [ADR 003](003-fail-open-ttl.md),
 [ADR 012](012-playbook-policy-engine.md) and the unban amendments of
 [ADR 034](034-source-bound-api-tokens.md#amendment-unban-by-victim). It keeps
 the immutable withdrawal intent of
@@ -156,23 +156,29 @@ The `min()` makes a repeated unban idempotent:
 `begin_unban` stores `unban_deferred_ids` on the unban's event row, in the
 same transaction as `unban_target_ids`: the targets this event deferred or
 found already deferred. A resend of the unban event ID makes no fresh
-selection. It checks each stored target in order and applies the first rule
-that matches:
+selection. It is looked up before planning and again inside the commit
+transaction, under the replay key's advisory lock and before any write. If the
+second lookup finds a stored decision, the new plan is discarded and the stored
+decision answers, unless this controller has lost its fence since it took the
+lifecycle mutex: it then answers `503`, and the controller that holds the fence
+answers the resend (section 5). A resend checks each stored target in order and
+applies the first rule that matches:
 
 | Target state | Replay result |
 | --- | --- |
 | Terminal | Done |
 | Pending withdrawal request | Retried, as today |
+| Active, not listed in this event's `unban_deferred_ids`: an immediate target with no recorded intent, or a record from before this change | `409`, as today, even if a later unban has deferred the mitigation |
 | Active with `deferred_by` set, naming any event | `unban_deferred`; nothing changes. A second unban's replay can name the first event |
-| Active with no deferral or pending request, and listed in this event's `unban_deferred_ids` | Reclaimed by a ban or operator extension, the only writes that clear a deferral; skipped without error |
-| Anything else, such as an immediate target or a record from before this change | `409`, as today |
+| Active with no deferral | Reclaimed by a ban or operator extension, the only writes that clear a deferral; skipped without error |
 
 The replay rule reads only stored target sets. It does not use timestamps,
 which come from two clocks (section 8), or the event outcome, which is per
 event and can be missing after a crash.
 
-The response status is `unban_deferred` when any target is deferred, and
-`withdrawn` otherwise. A failed immediate delete still returns `503` with its
+The response status is `unban_deferred` when any target is deferred,
+`no_active_mitigation` when the unban selected nothing, and `withdrawn`
+otherwise. A failed immediate delete still returns `503` with its
 intent pending. A mixed unban therefore keeps retrying its immediate targets,
 and a replay after a re-ban answers without a `409` loop.
 
@@ -185,12 +191,53 @@ and a replay after a re-ban answers without a `409` loop.
 - **Lease.** Lowering `expires_at` can only lower the lease keeper's
   `renew_until` ([ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)).
   A rustbgpd `leased_flowspec` rule is still withdrawn within one lease after
-  prefixd stops.
+  prefixd stops. The commit and the lower bound belong to one detached task
+  that holds the lifecycle mutex, so a client that disconnects cannot separate
+  them. The task gives the transaction five seconds. The repository marks the
+  point at which it sends `COMMIT`. A failure before that point wrote nothing, so
+  the original bound stays. A failure or timeout after it leaves the outcome
+  unknown, so the keeper assumes that the deferral landed. The next successful
+  inventory read replaces that bound and restores the original one if the
+  transaction rolled back. Until such a read, the keeper can stop renewing at the
+  hold deadline although the rule keeps its original TTL. That ends protection
+  early and never extends it. The bound is
+  always the latest expiry among the owner's leased rules, so a deferral never
+  shortens renewal for another rule.
+- **Fence epoch.** An unban records the controller fence's loss epoch when it
+  takes the lifecycle mutex, and checks it again immediately before `COMMIT`,
+  before it answers from a stored decision, before it completes each withdrawal,
+  immediately before it commits an outcome, before it audits a refusal and
+  before it answers. An expiry or repair pass
+  records the epoch before it reads its inventory, and checks it after it takes
+  the mutex and, when it persists a withdrawal, immediately before `COMMIT`.
+  Losing the fence in between stops the work, even if the same process has taken
+  it back. The unban answers `503` and records no outcome. Intent it had already
+  committed stays pending for the controller that holds the fence. The epoch is
+  not checked again during a speaker call, its probes or its retry delays.
+- **One read deadline.** An unban's replay lookup, target selection and
+  ownership reads share one five-second deadline while it holds the lifecycle
+  mutex. No speaker change runs under that deadline.
+- **Never added after its deadline.** A rule's TTL starts when its row is
+  created. A new route or a repair that reaches its deadline during the last
+  read before the add is not sent, and expiry ends the row.
 - **Controller outage.** The ADR 003 caveat still applies. GoBGP rules and
   unleased rustbgpd rules need the running controller to expire. If
   prefixd stops during a hold, those rules stay installed until it returns or
   the speaker drops them, even though the detector has already unbanned.
   Without a hold the same unban would have withdrawn them at once.
+- **Standby during a database outage (limitation).** A standby renews the same
+  owner's lease up to the expiry it last read, and it reads once per
+  `timers.reconciliation_interval_seconds` (30 by default). If the active
+  controller commits a deferral and the database goes down before the standby's
+  next read, the standby keeps the rule's original expiry as its bound. The
+  same holds for the active controller if a commit it gave up on lands after a
+  later inventory read. The rule can then outlive the hold deadline, but the
+  bound is never later than the original TTL, as if the unban had not arrived.
+  The ADR 003 margin and one lease still follow that bound, with or without a
+  hold: with a 60-second lease and the default interval, rustbgpd removes the
+  rule at most 120 seconds after the original TTL. The ADR 003 owner-wide rule
+  also still applies, so another leased rule with a later expiry keeps the
+  lease alive longer. prefixd does not coordinate bounds between controllers.
 - **Detector and manual mitigations.** Manual creation sets no hold. A
   detector ban that extends a manual rule (owners are matched by rule) sets
   one, but detector unbans never select manual mitigations, so the hold has no
@@ -230,8 +277,10 @@ The hold is off by default. Whether a router samples before or after FlowSpec
 is a platform fact prefixd cannot observe, and on a platform that samples
 first a hold only delays the withdrawal of a false positive. The FastNetMon and
 detector guides tell operators to enable the hold after a lab test shows
-blinding, as M3AAWG recommends. Because it is off by default, it needs no
-upgrade action.
+blinding, as M3AAWG recommends. Leaving the hold off needs no configuration
+change. The upgrade itself does need operator action, with or without a hold:
+migration 028 is one-way and every controller on the database stops for it. See
+the [upgrade guide](../how-to/upgrading.md#v0291--0300).
 
 `timers.quiet_period_after_withdraw_seconds` moves to the removed-keys table.
 A configuration that sets it fails to load with a message naming the key. This
@@ -279,9 +328,10 @@ It also adds a nullable `events.unban_deferred_ids UUID[]` (section 4).
 
 A `CHECK` constraint requires the `deferred_unban_*` columns to be all set or
 all null. Adding nullable columns rewrites no row. Adding the `CHECK` does
-not rewrite `mitigations`, but it scans the table while holding the migration
-lock, within the migration's `lock_timeout`. The upgrade note says so. There
-is no new table.
+not rewrite `mitigations`, but it scans the table under `ACCESS EXCLUSIVE`,
+which blocks every other read and write of it until the migration commits. The
+migration's `lock_timeout` bounds only the wait for that lock, not the scan. The
+upgrade note says so. There is no new table.
 
 `deferred_unban_*` stays on terminal rows as retention history. The API
 exposes `deferred_by` only while the mitigation is active, and returns null

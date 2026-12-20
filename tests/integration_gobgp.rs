@@ -297,6 +297,8 @@ async fn action_reconciliation_rejects_port_order_alias_without_mutation() {
                     action_params: ActionParams::default(),
                     ttl_seconds: 300,
                     reason: "port order alias qualification".into(),
+
+                    unban_hold_seconds: 0,
                 },
                 prefix.split('/').next().unwrap().into(),
                 AttackVector::UdpFlood,
@@ -475,6 +477,8 @@ async fn restart_recovers_through_the_same_client_and_reconciler() {
                 },
                 ttl_seconds: 300,
                 reason: "speaker restart qualification".into(),
+
+                unban_hold_seconds: 0,
             },
             rule.nlri.dst_prefix.split('/').next().unwrap().into(),
             AttackVector::UdpFlood,

@@ -492,6 +492,7 @@ fn prefix_state(
             scope: EventScope::Prefix,
         },
         correlation: None,
+        unban_hold_seconds: None,
         steps: vec![PlaybookStep {
             action: Some(PlaybookAction::Discard),
             rate_bps: None,

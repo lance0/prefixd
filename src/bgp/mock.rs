@@ -515,6 +515,7 @@ pub struct FaultyBlackholes {
     pub mute_reads: std::sync::atomic::AtomicBool,
     /// Every FlowSpec read fails.
     pub fail_flowspec_reads: std::sync::atomic::AtomicBool,
+    pub fail_flowspec_deletes: std::sync::atomic::AtomicBool,
     /// Every add fails without changing the speaker.
     pub fail_adds: std::sync::atomic::AtomicBool,
     /// A route to insert immediately before an add, simulating a writer racing admission.
@@ -655,6 +656,12 @@ impl FlowSpecWriter for FaultyBlackholes {
             .lock()
             .unwrap()
             .push(rule.owner.clone());
+        if self
+            .fail_flowspec_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::BgpWithdrawalFailed("delete failed".into()));
+        }
         self.inner.withdraw(rule).await
     }
 }
@@ -875,6 +882,8 @@ mod tests {
                         action_params: params,
                         ttl_seconds: 60,
                         reason: "synthetic historical mark fixture".into(),
+
+                        unban_hold_seconds: 0,
                     },
                     destination.into(),
                     AttackVector::Unknown,

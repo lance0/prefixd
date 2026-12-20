@@ -43,7 +43,8 @@ pub struct AppState {
     pub db_pool: Option<PgPool>,
     /// Serializes lifecycle reads, speaker RPCs and commits within one controller.
     /// The interprocess guard is `fence`; this mutex does not cross processes.
-    pub mitigation_lock: tokio::sync::Mutex<()>,
+    /// Shared, so a detached commit can own the guard past its request.
+    pub mitigation_lock: Arc<tokio::sync::Mutex<()>>,
     /// Advisory-lock fence state (ADR 027). Standalone fixtures run unfenced (active).
     pub fence: Arc<crate::fence::ControllerFence>,
     /// The controller's injection lease when `blackhole.leased` is on (ADR 027).
@@ -60,6 +61,9 @@ pub struct AppState {
     pub sign_in_failures: Arc<crate::auth::SignInFailures>,
     /// Bounded VPN family probes shared by health and admission pre-checks.
     pub vpn_probes: crate::bgp::VpnProbeCache,
+    /// Lifecycle clock (ADR 036). Production uses the system clock; tests
+    /// install a manual one before sharing state.
+    pub clock: Arc<dyn crate::clock::Clock>,
     /// Directory containing config files (for hot-reload)
     pub config_dir: PathBuf,
     shutting_down: AtomicBool,
@@ -118,7 +122,7 @@ impl AppState {
             start_time: Instant::now(),
             inventory_loaded_at: RwLock::new(Utc::now()),
             playbooks_loaded_at: RwLock::new(Utc::now()),
-            mitigation_lock: tokio::sync::Mutex::new(()),
+            mitigation_lock: Arc::new(tokio::sync::Mutex::new(())),
             fence: Arc::new(crate::fence::ControllerFence::new(true)),
             lease: None,
             export_evidence: Default::default(),
@@ -127,6 +131,7 @@ impl AppState {
             issuer,
             sign_in_failures: Default::default(),
             db_pool,
+            clock: Arc::new(crate::clock::SystemClock),
             config_dir,
             vpn_probes: Default::default(),
             shutting_down: AtomicBool::new(false),
@@ -150,6 +155,18 @@ impl AppState {
             )
         })?;
         state.speaker_binding = Some(binding);
+        Ok(self)
+    }
+
+    /// Install the lifecycle clock before sharing state.
+    pub fn with_clock(
+        mut self: Arc<Self>,
+        clock: Arc<dyn crate::clock::Clock>,
+    ) -> Result<Arc<Self>> {
+        let state = Arc::get_mut(&mut self).ok_or_else(|| {
+            PrefixdError::Internal("clock must be installed before sharing state".into())
+        })?;
+        state.clock = clock;
         Ok(self)
     }
 
@@ -377,7 +394,7 @@ impl AppState {
             reloaded.push("inventory".to_string());
         }
         if let Some(playbooks) = playbooks {
-            playbooks.log_warnings(&self.settings.guardrails);
+            playbooks.log_warnings(&self.settings);
             *playbooks_guard = playbooks;
             *playbooks_loaded_at = now;
             reloaded.push("playbooks".to_string());

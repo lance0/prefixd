@@ -19,9 +19,11 @@ interface WithdrawConfirmDialogProps {
   open: boolean
   /** Called on Cancel, Escape or completion; never while a request is in flight. */
   onClose: () => void
+  onCompletedClose?: () => void
   title: string
   description: ReactNode
   reasonPlaceholder: string
+  reasonReadOnly?: boolean
   submitLabel?: string
   pendingStatus: string
   /** Sends the withdrawal. Resolve true when it completed and the dialog should close. */
@@ -42,7 +44,7 @@ const encoder = new TextEncoder()
 /** The one withdrawal confirmation: a request in flight cannot be repeated or dismissed. */
 export function WithdrawConfirmDialog({
   open, onClose, title, description, reasonPlaceholder, submitLabel = "Withdraw", pendingStatus,
-  onConfirm, error, errorDetail, trigger, fallback, children,
+  onConfirm, onCompletedClose, reasonReadOnly, error, errorDetail, trigger, fallback, children,
 }: WithdrawConfirmDialogProps) {
   const reasonId = useId()
   const [reason, setReason] = useState("")
@@ -85,7 +87,7 @@ export function WithdrawConfirmDialog({
   return (
     <AlertDialog open={open} onOpenChange={(next) => { if (!next && !inFlight.current) close() }}>
       <AlertDialogContent
-        className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+        className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden"
         onOpenAutoFocus={() => { completed.current = false }}
         onCloseAutoFocus={(event) => {
           event.preventDefault()
@@ -93,13 +95,15 @@ export function WithdrawConfirmDialog({
           const usable = !completed.current && opener?.isConnected && !(opener instanceof HTMLButtonElement && opener.disabled)
           const target = usable ? opener : fallback.current
           target?.focus()
+
+          if (completed.current) onCompletedClose?.()
         }}
       >
-        <AlertDialogHeader>
+        <AlertDialogHeader className="shrink-0">
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
-        <div className="py-4">
+        <div className="min-h-0 flex-1 overflow-y-auto py-4">
           <Label htmlFor={reasonId}>Withdrawal reason</Label>
           <Input
             id={reasonId}
@@ -110,7 +114,8 @@ export function WithdrawConfirmDialog({
             placeholder={reasonPlaceholder}
             value={reason}
             disabled={busy}
-            onChange={(event) => setReason(event.target.value)}
+            readOnly={reasonReadOnly}
+            onChange={reasonReadOnly ? undefined : (event) => setReason(event.target.value)}
           />
           <p id={`${reasonId}-count`} className={`mt-1 text-xs tabular-nums ${overLimit ? "text-destructive" : "text-muted-foreground"}`}>
             {reasonBytes} / {MAX_REASON_BYTES} bytes{overLimit ? " (over limit)" : ""}
@@ -124,7 +129,7 @@ export function WithdrawConfirmDialog({
           <p role="status" className="mt-2 text-sm text-muted-foreground">{busy ? pendingStatus : ""}</p>
           {children}
         </div>
-        <AlertDialogFooter>
+        <AlertDialogFooter className="shrink-0">
           <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
           <Button type="button" variant="destructive" onClick={confirm} disabled={busy || !reason.trim() || overLimit}>
             {busy && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}

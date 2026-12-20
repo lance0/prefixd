@@ -55,6 +55,8 @@ async fn request(ctx: &common::TestContext) -> LifetimeExtension {
             action_params: ActionParams::default(),
             ttl_seconds: 120,
             reason: "detector event".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.10".into(),
         AttackVector::UdpFlood,

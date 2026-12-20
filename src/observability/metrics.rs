@@ -110,6 +110,17 @@ pub static MITIGATIONS_WITHDRAWN: Lazy<CounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
+/// Detector unbans deferred to the mitigation's lowered expiry (ADR 036).
+/// No `source` label, to keep cardinality bounded.
+pub static UNBANS_DEFERRED: Lazy<CounterVec> = Lazy::new(|| {
+    register_counter_vec!(
+        "prefixd_unbans_deferred_total",
+        "Total detector unbans deferred inside the ban hold",
+        &["pop"]
+    )
+    .unwrap()
+});
+
 // BGP metrics
 pub static ANNOUNCEMENTS_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
     register_counter_vec!(
@@ -635,6 +646,7 @@ pub fn init_metrics(pop: &str) {
     Lazy::force(&MITIGATIONS_CREATED);
     Lazy::force(&MITIGATIONS_EXPIRED);
     Lazy::force(&MITIGATIONS_WITHDRAWN);
+    Lazy::force(&UNBANS_DEFERRED);
     Lazy::force(&ANNOUNCEMENTS_TOTAL);
     Lazy::force(&ANNOUNCEMENTS_LATENCY);
     Lazy::force(&BGP_SESSION_UP);

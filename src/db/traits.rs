@@ -17,12 +17,16 @@ use super::{GlobalStats, PopInfo, SafelistEntry, TimeseriesBucket};
 
 /// What a stored detector unban withdraws, for a resend or replay of its
 /// event ID on the same POP.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct UnbanReplay {
     pub event_id: Uuid,
     pub external_event_id: Option<String>,
     pub victim_ip: String,
+    /// Every target the unban selected, in selection order.
     pub target_ids: Vec<Uuid>,
+    /// The targets it deferred or found already deferred (ADR 036); empty for
+    /// unbans stored before that migration.
+    pub deferred_ids: Vec<Uuid>,
 }
 
 /// Return value for `delete_expired_corroborating_signals`.
@@ -156,8 +160,8 @@ pub trait RepositoryTrait: Send + Sync {
         ))
     }
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
-    /// pending-withdrawal, safelist and FlowSpec quota/rate reads by an absolute
-    /// deadline. The implementation must bound server work and must not hand
+    /// live victim/source selection, unban replay lookup, pending-withdrawal,
+    /// safelist and FlowSpec quota/rate reads by an absolute deadline. The implementation must bound server work and must not hand
     /// cancelled work, open transactions or changed session settings to later pool
     /// users; it should reuse pooled connections. Other reads and all mutations are outside
     /// this contract; persistence must use the original repository. Unsupported
@@ -237,6 +241,34 @@ pub trait RepositoryTrait: Send + Sync {
         pop: &str,
         targets: &[crate::domain::PreparedDetectorWithdrawal],
     ) -> Result<Vec<WithdrawalRequest>>;
+    /// Commit the unban's event, its immediate withdrawal intents and its
+    /// in-hold deferrals in one transaction at the injected clock (ADR 036).
+    /// `target_ids` is every committed target in selection order, so a replay
+    /// reads only this event's stored decision. A deferral target that already
+    /// has an immutable pending request is not deferred: the existing request
+    /// is returned in `requests` instead. The replay key is checked again under
+    /// the transaction's advisory lock and before any write: a plan whose event
+    /// committed in between returns `AlreadyRecorded`. `guard`, when the ingest
+    /// path passes it, is entered after the writes and immediately before
+    /// COMMIT; a controller that lost the fence since preparation commits nothing.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Commit one prepared unban plan under the injected clock and fence epoch"
+    )]
+    async fn begin_unban_plan(
+        &self,
+        _event: &AttackEvent,
+        _pop: &str,
+        _targets: &[crate::domain::PreparedDetectorWithdrawal],
+        _deferrals: &[crate::domain::PreparedDetectorDeferral],
+        _target_ids: &[Uuid],
+        _now: DateTime<Utc>,
+        _guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
+    ) -> Result<crate::domain::UnbanPlanOutcome> {
+        Err(crate::error::PrefixdError::Internal(
+            "deferred detector unbans are unsupported by this repository".into(),
+        ))
+    }
     /// The first unban `source` sent on `pop` with this external ID that has
     /// a replay record: the targets a resend or replay of it reuses. Unbans
     /// stored without one are not returned.
@@ -256,10 +288,12 @@ pub trait RepositoryTrait: Send + Sync {
     async fn list_events_filtered(&self, params: &EventListParams) -> Result<Vec<AttackEvent>>;
     /// Record what ingestion did with a stored event, preserving committed
     /// mitigation IDs. Final outcomes are write-once; a failed ban may recover.
+    /// `fence` is checked right before COMMIT, as for `begin_withdrawal`.
     async fn record_event_outcome(
         &self,
         event_id: Uuid,
         record: &crate::domain::EventOutcomeRecord,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
 
     // Audit Log
@@ -295,6 +329,7 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         expected: &Mitigation,
         updated: &Mitigation,
+        actor: &crate::observability::CreationActor,
     ) -> Result<()>;
     /// Atomically extend an unchanged live FlowSpec row and its authenticated
     /// audit. Implementations must recheck time, binding and pending withdrawal
@@ -343,9 +378,14 @@ pub trait RepositoryTrait: Send + Sync {
     /// This reserves no capacity; `admit_mitigation` rechecks under its transaction lock.
     async fn check_new_mitigation_rate(&self, pop: &str, max: u32) -> Result<()>;
     async fn find_expired_mitigations(&self) -> Result<Vec<Mitigation>>;
-    /// Strict complete expiry inventory; `None` requests all POPs for standalone reconciliation.
-    /// Legacy enumeration cannot promise strict decoding or SQL-level POP isolation.
-    async fn expired_mitigation_inventory(&self, _pop: Option<&str>) -> Result<Vec<Mitigation>> {
+    /// Strict complete expiry inventory at the injected clock; `None` requests
+    /// all POPs for standalone reconciliation. Legacy enumeration cannot
+    /// promise strict decoding or SQL-level POP isolation.
+    async fn expired_mitigation_inventory(
+        &self,
+        _pop: Option<&str>,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<Mitigation>> {
         Err(crate::error::PrefixdError::Internal(
             "strict expiry inventory is unsupported by this repository".into(),
         ))
@@ -364,7 +404,14 @@ pub trait RepositoryTrait: Send + Sync {
         }
     }
 
-    async fn begin_withdrawal(&self, request: &WithdrawalRequest) -> Result<WithdrawalRequest>;
+    /// Persist one immutable withdrawal, or return the pending one. `fence` is
+    /// checked last, after every lock wait and right before COMMIT: a controller
+    /// that lost it since the caller's reads stores nothing.
+    async fn begin_withdrawal(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<WithdrawalRequest>;
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>>;
     /// One pending withdrawal by operation ID within `pop`, so completing a
     /// request reads that row instead of every pending request.

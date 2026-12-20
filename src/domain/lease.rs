@@ -156,6 +156,10 @@ struct Held {
     has_leased_intent: Option<bool>,
     /// Renewal stopped at the TTL bound and logged its one warning.
     ttl_bound: bool,
+    /// Bumped by a committed deferral. A leased-intent read samples this
+    /// before its inventory query and publishes only if it is still current,
+    /// so a snapshot taken before the deferral cannot restore the old bound.
+    intent_generation: u64,
 }
 
 /// One per controller. Every leased add and renewal uses its owner and
@@ -199,6 +203,7 @@ impl LeaseKeeper {
                 written_since_read: None,
                 has_leased_intent: None,
                 ttl_bound: false,
+                intent_generation: 0,
             }),
             readd: AtomicBool::new(true),
             readd_requested: tokio::sync::Notify::new(),
@@ -272,16 +277,54 @@ impl LeaseKeeper {
     /// Renewal is deliberately independent of the database and the fence, so
     /// this bound is what keeps a database outage from extending the lease
     /// past every TTL: renewal stops one margin after it and the speaker
-    /// removes the routes within one more lease.
+    /// removes the routes within one more lease. A read that may overlap a
+    /// committed deferral samples [`Self::intent_generation`] first and
+    /// publishes through [`Self::observe_intent_expiry_if`].
     // ponytail: one reader (the reconciliation task) observes at a time; a
     // second concurrent reader would need per-read write tokens.
     pub fn observe_intent_expiry(&self, latest_expiry: Option<DateTime<Utc>>) {
         let read = RenewUntil::from_expiry(latest_expiry, self.started);
         let mut held = self.held.lock().unwrap();
+        self.publish_read(&mut held, read, latest_expiry);
+        self.resume(held);
+    }
+
+    /// Sample the intent generation before a leased-intent inventory read.
+    /// [`Self::observe_intent_expiry_if`] publishes the read only when no
+    /// committed deferral lowered the bound while that read was in flight.
+    pub fn intent_generation(&self) -> u64 {
+        self.held.lock().unwrap().intent_generation
+    }
+
+    /// [`Self::observe_intent_expiry`] for an inventory read that may predate a
+    /// committed deferral. Returns `false` without touching the bound when the
+    /// generation moved after it was sampled, so a stale snapshot cannot
+    /// restore the pre-deferral deadline during a database outage.
+    pub fn observe_intent_expiry_if(
+        &self,
+        generation: u64,
+        latest_expiry: Option<DateTime<Utc>>,
+    ) -> bool {
+        let read = RenewUntil::from_expiry(latest_expiry, self.started);
+        let mut held = self.held.lock().unwrap();
+        if held.intent_generation != generation {
+            return false;
+        }
+        self.publish_read(&mut held, read, latest_expiry);
+        self.resume(held);
+        true
+    }
+
+    /// Apply one successful read under an already held lock.
+    fn publish_read(
+        &self,
+        held: &mut Held,
+        read: RenewUntil,
+        latest_expiry: Option<DateTime<Utc>>,
+    ) {
         let written = held.written_since_read.take();
         held.has_leased_intent = Some(latest_expiry.is_some() || written.is_some());
         held.renew_until = Some(read.later(written));
-        self.resume(held);
     }
 
     /// A committed leased admission or TTL extension raises the bound to its
@@ -296,6 +339,26 @@ impl LeaseKeeper {
         held.has_leased_intent = Some(true);
         held.written_since_read = Some(written.later(held.written_since_read));
         held.renew_until = Some(written.later(held.renew_until));
+        self.resume(held);
+    }
+
+    /// A committed detector deferral lowered one or more of this owner's rows
+    /// inside the hold (ADR 036 §5). `latest_expiry` is the owner-wide latest
+    /// `expires_at` after that commit, over the same active leased rows
+    /// [`Self::observe_intent_expiry`] bounds on, so a lowered row never
+    /// shortens another leased rule. Unlike a leased write, this observation
+    /// may lower the bound: it replaces the pre-deferral write's watermarks,
+    /// so a database outage that blocks the next read cannot renew the
+    /// deferred route against its old deadline. `None`, as for an empty read,
+    /// stops renewal one margin after the commit.
+    pub fn observe_deferred_expiry(&self, latest_expiry: Option<DateTime<Utc>>) {
+        let observed = RenewUntil::from_expiry(latest_expiry, self.started);
+        let mut held = self.held.lock().unwrap();
+        // Invalidate every inventory read that sampled the pre-deferral bound.
+        held.intent_generation = held.intent_generation.wrapping_add(1);
+        held.has_leased_intent = Some(latest_expiry.is_some());
+        held.written_since_read = None;
+        held.renew_until = Some(observed);
         self.resume(held);
     }
 
@@ -1293,6 +1356,8 @@ mod tests {
                 },
                 ttl_seconds,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             "192.0.2.10".into(),
             super::super::AttackVector::UdpFlood,
@@ -1342,6 +1407,120 @@ mod tests {
         keeper.observe_intent_expiry(None);
         assert_eq!(keeper.health().has_leased_intent, Some(false));
         assert_ne!(keeper.health().renew_until, Some(row.expires_at));
+    }
+
+    /// A committed deferral lowers the owner's bound at once. With the database
+    /// then unreadable, renewal must stop one margin after the hold instead of
+    /// renewing the leased route against the TTL the ban installed.
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_deferral_lowers_the_renewal_bound_during_a_database_outage() {
+        let speaker = FaultyBlackholes::default();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.take_readd();
+        keeper.observe_add(
+            speaker
+                .announce_leased_blackhole(&route(), 60)
+                .await
+                .unwrap()
+                .0,
+        );
+        let now = Utc::now();
+        let mut admitted = leased_rule(3600);
+        admitted.expires_at = now + chrono::Duration::seconds(3600);
+        keeper.observe_leased_write(&admitted);
+        assert_eq!(keeper.health().renew_until, Some(admitted.expires_at));
+        // The detector unban commits a hold at +300s and the owner-wide latest
+        // expiry after it is the hold itself; no read follows.
+        let hold = now + chrono::Duration::seconds(300);
+        keeper.observe_deferred_expiry(Some(hold));
+        assert_eq!(keeper.health().renew_until, Some(hold));
+        assert_eq!(keeper.health().has_leased_intent, Some(true));
+        tokio::time::advance(Duration::from_secs(300)).await;
+        keeper.renew_once(&speaker).await;
+        assert_eq!(speaker.renewals.load(SeqCst), 1);
+        tokio::time::advance(Duration::from_secs(61)).await;
+        keeper.renew_once(&speaker).await;
+        assert_eq!(
+            speaker.renewals.load(SeqCst),
+            1,
+            "the lowered hold deadline, not the old ban TTL, bounds renewal"
+        );
+        assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+    }
+
+    /// The bound is owner-wide: deferring one rule never shortens a longer
+    /// leased rule another victim or customer holds under the same owner.
+    #[tokio::test(start_paused = true)]
+    async fn a_committed_deferral_keeps_a_longer_owner_rule_renewing() {
+        let speaker = FaultyBlackholes::default();
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.take_readd();
+        keeper.observe_add(
+            speaker
+                .announce_leased_blackhole(&route(), 60)
+                .await
+                .unwrap()
+                .0,
+        );
+        let now = Utc::now();
+        let mut deferred = leased_rule(300);
+        deferred.expires_at = now + chrono::Duration::seconds(300);
+        let mut longer = leased_rule(1200);
+        longer.expires_at = now + chrono::Duration::seconds(1200);
+        keeper.observe_leased_write(&deferred);
+        keeper.observe_leased_write(&longer);
+        assert_eq!(keeper.health().renew_until, Some(longer.expires_at));
+        // The deferral lowers `deferred`, but the owner-wide latest expiry is
+        // still the longer rule, so renewal must continue for it.
+        keeper.observe_deferred_expiry(Some(longer.expires_at));
+        assert_eq!(keeper.health().renew_until, Some(longer.expires_at));
+        tokio::time::advance(Duration::from_secs(361)).await;
+        keeper.renew_once(&speaker).await;
+        assert_eq!(
+            speaker.renewals.load(SeqCst),
+            1,
+            "a deferred rule must not stop renewal for a longer owner rule"
+        );
+        tokio::time::advance(Duration::from_secs(900)).await;
+        keeper.renew_once(&speaker).await;
+        assert_eq!(
+            speaker.renewals.load(SeqCst),
+            1,
+            "renewal stops after the longer owner rule and its margin"
+        );
+        assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+    }
+
+    /// A read that sampled the pre-deferral bound cannot publish its stale
+    /// maximum after a deferral lowers it; the next read publishes normally.
+    #[tokio::test]
+    async fn a_stale_intent_read_cannot_restore_the_pre_deferral_bound() {
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        let now = Utc::now();
+        let mut admitted = leased_rule(3600);
+        admitted.expires_at = now + chrono::Duration::seconds(3600);
+        keeper.observe_leased_write(&admitted);
+        let stale = keeper.intent_generation();
+        let hold = now + chrono::Duration::seconds(300);
+        keeper.observe_deferred_expiry(Some(hold));
+        assert_ne!(keeper.intent_generation(), stale);
+        assert_eq!(keeper.health().renew_until, Some(hold));
+        assert!(
+            !keeper.observe_intent_expiry_if(stale, Some(admitted.expires_at)),
+            "the snapshot predates the deferral"
+        );
+        assert_eq!(
+            keeper.health().renew_until,
+            Some(hold),
+            "a late pre-deferral read must not restore the old deadline"
+        );
+        let current = keeper.intent_generation();
+        assert!(keeper.observe_intent_expiry_if(current, Some(hold)));
+        assert_eq!(keeper.health().renew_until, Some(hold));
+        // A later current read may still lower the bound when rows end.
+        let current = keeper.intent_generation();
+        assert!(keeper.observe_intent_expiry_if(current, None));
+        assert_ne!(keeper.health().renew_until, Some(hold));
     }
 
     /// A row past its TTL but not yet withdrawn keeps its past deadline:
