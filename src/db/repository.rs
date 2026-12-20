@@ -18,7 +18,8 @@ use crate::correlation::engine::{
 use crate::domain::{
     AccessWriter, ActingSession, ActionType, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
     MitigationRow, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, OidcLoginSecrets,
-    Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalRequest,
+    Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalBatchOutcome, WithdrawalConflict,
+    WithdrawalRequest,
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
 use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PARSE_ERRORS};
@@ -162,6 +163,20 @@ pub struct Repository {
     budget: Option<Arc<super::DbBudget>>,
 }
 
+/// Safe identifiers for a COMMIT whose reply is unknown. No ID is invented
+/// when the operation has no mitigation (safelist upsert or a batch).
+enum CommitContext<'a> {
+    Mitigation {
+        mitigation_id: Uuid,
+        operation_id: Option<Uuid>,
+        audit_id: Option<Uuid>,
+    },
+    Prefix(&'a str),
+    Batch {
+        count: usize,
+    },
+}
+
 impl Repository {
     /// A write transaction with lock and statement limits in milliseconds. A
     /// caller may drop this future at any point: sqlx counts the transaction
@@ -276,11 +291,11 @@ impl Repository {
         Ok(())
     }
 
-    async fn begin_withdrawal_on(
+    async fn insert_withdrawal_on(
         connection: &mut PgConnection,
         request: &WithdrawalRequest,
-    ) -> Result<WithdrawalRequest> {
-        sqlx::query(
+    ) -> Result<Option<WithdrawalRequest>> {
+        Ok(sqlx::query_as::<_, WithdrawalRequest>(
             r#"INSERT INTO withdrawal_requests (
                 operation_id, mitigation_id, pop, nlri_hash, rule_json, mitigation_updated_at,
                 terminal_status, actor_type, actor, reason, requested_at, speaker_delete_required, target_id,
@@ -290,7 +305,8 @@ impl Repository {
                 AND status IN ('active', 'escalated')
                 AND (($13::uuid IS NULL AND NOT EXISTS (SELECT 1 FROM speaker_pop_bindings WHERE pop = $3))
                   OR EXISTS (SELECT 1 FROM speaker_pop_bindings WHERE pop = $3 AND target_id = $13))
-              ON CONFLICT (mitigation_id) DO NOTHING"#,
+              ON CONFLICT (mitigation_id) DO NOTHING
+              RETURNING *"#,
         )
         .bind(request.operation_id)
         .bind(request.mitigation_id)
@@ -307,8 +323,17 @@ impl Repository {
         .bind(request.target_id)
         .bind(&request.rule_kind)
         .bind(&request.detector_source)
-        .execute(&mut *connection)
-        .await?;
+        .fetch_optional(&mut *connection)
+        .await?)
+    }
+
+    async fn begin_withdrawal_on(
+        connection: &mut PgConnection,
+        request: &WithdrawalRequest,
+    ) -> Result<WithdrawalRequest> {
+        if let Some(inserted) = Self::insert_withdrawal_on(connection, request).await? {
+            return Ok(inserted);
+        }
         sqlx::query_as::<_, WithdrawalRequest>(
             "SELECT * FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL AND pop = $2 AND target_id IS NOT DISTINCT FROM $3",
         )
@@ -448,18 +473,30 @@ impl Repository {
     async fn commit_prepared(
         &self,
         operation: &str,
-        mitigation_id: Uuid,
-        operation_id: Option<Uuid>,
-        audit_id: Option<Uuid>,
+        context: CommitContext<'_>,
         tx: sqlx::Transaction<'_, sqlx::Postgres>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         Self::commit_held(tx, fence).await.inspect_err(|error| {
             if self.budget.is_some() && matches!(error, PrefixdError::Database(_)) {
-                if let Some(audit_id) = audit_id {
-                    tracing::error!(operation, phase = "commit", %mitigation_id, %audit_id, "database commit outcome unknown");
-                } else {
-                    tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, "database commit outcome unknown");
+                match context {
+                    CommitContext::Mitigation {
+                        mitigation_id,
+                        operation_id,
+                        audit_id,
+                    } => {
+                        if let Some(audit_id) = audit_id {
+                            tracing::error!(operation, phase = "commit", %mitigation_id, %audit_id, "database commit outcome unknown");
+                        } else {
+                            tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, "database commit outcome unknown");
+                        }
+                    }
+                    CommitContext::Prefix(prefix) => {
+                        tracing::error!(operation, phase = "commit", %prefix, "database commit outcome unknown");
+                    }
+                    CommitContext::Batch { count } => {
+                        tracing::error!(operation, phase = "commit", count, "database commit outcome unknown");
+                    }
                 }
             }
         })
@@ -730,6 +767,28 @@ impl Repository {
         .fetch_one(connection)
         .await?;
         check_new_mitigation_rate(u32::try_from(count).unwrap_or(u32::MAX), max)
+    }
+
+    async fn insert_safelist_on(
+        connection: &mut PgConnection,
+        prefix: &str,
+        added_by: &str,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO safelist (prefix, added_at, added_by, reason)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (prefix) DO UPDATE SET added_at = $2, added_by = $3, reason = $4
+            "#,
+        )
+        .bind(prefix)
+        .bind(Utc::now())
+        .bind(added_by)
+        .bind(reason)
+        .execute(connection)
+        .await?;
+        Ok(())
     }
 }
 
@@ -1379,9 +1438,11 @@ impl RepositoryTrait for Repository {
             .await?;
         self.commit_prepared(
             OP,
-            mitigation_id,
-            None,
-            Some(entry.audit_id),
+            CommitContext::Mitigation {
+                mitigation_id,
+                operation_id: None,
+                audit_id: Some(entry.audit_id),
+            },
             tx,
             Some(fence),
         )
@@ -1468,14 +1529,85 @@ impl RepositoryTrait for Repository {
             .await?;
         self.commit_prepared(
             "begin_withdrawal",
-            stored.mitigation_id,
-            Some(stored.operation_id),
-            None,
+            CommitContext::Mitigation {
+                mitigation_id: stored.mitigation_id,
+                operation_id: Some(stored.operation_id),
+                audit_id: None,
+            },
             tx,
             fence,
         )
         .await?;
         Ok(stored)
+    }
+
+    async fn begin_safelisted_withdrawals(
+        &self,
+        requests: &[WithdrawalRequest],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<WithdrawalBatchOutcome> {
+        if requests.is_empty() {
+            return Ok(WithdrawalBatchOutcome::default());
+        }
+        let (tx, stored, conflicts) = self
+            .prepare_write(
+                "begin_safelisted_withdrawals",
+                false,
+                "safelist withdrawal recording timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    let ids: Vec<Uuid> = requests
+                        .iter()
+                        .map(|request| request.mitigation_id)
+                        .collect();
+                    sqlx::query(
+                        "SELECT mitigation_id FROM mitigations WHERE mitigation_id = ANY($1)
+                         ORDER BY mitigation_id FOR UPDATE",
+                    )
+                    .bind(&ids)
+                    .execute(&mut *tx)
+                    .await?;
+                    let pending: std::collections::HashSet<Uuid> = sqlx::query_scalar(
+                        "SELECT mitigation_id FROM withdrawal_requests
+                         WHERE mitigation_id = ANY($1) AND completed_at IS NULL",
+                    )
+                    .bind(&ids)
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
+                    let mut stored = Vec::new();
+                    let mut conflicts = Vec::new();
+                    for request in requests {
+                        let message = if pending.contains(&request.mitigation_id) {
+                            "mitigation already has a pending withdrawal"
+                        } else if let Some(saved) =
+                            Self::insert_withdrawal_on(&mut tx, request).await?
+                        {
+                            stored.push(saved);
+                            continue;
+                        } else {
+                            "mitigation or speaker target changed before withdrawal was persisted"
+                        };
+                        conflicts.push(WithdrawalConflict {
+                            mitigation_id: request.mitigation_id,
+                            message: message.into(),
+                        });
+                    }
+                    Ok::<_, PrefixdError>((tx, stored, conflicts))
+                },
+            )
+            .await?;
+        self.commit_prepared(
+            "begin_safelisted_withdrawals",
+            CommitContext::Batch {
+                count: stored.len(),
+            },
+            tx,
+            fence,
+        )
+        .await?;
+        Ok(WithdrawalBatchOutcome { stored, conflicts })
     }
 
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>> {
@@ -1577,9 +1709,11 @@ impl RepositoryTrait for Repository {
         };
         self.commit_prepared(
             "finish_withdrawal",
-            request.mitigation_id,
-            Some(request.operation_id),
-            None,
+            CommitContext::Mitigation {
+                mitigation_id: request.mitigation_id,
+                operation_id: Some(request.operation_id),
+                audit_id: None,
+            },
             transaction,
             fence,
         )
@@ -1698,8 +1832,17 @@ impl RepositoryTrait for Repository {
                 }
                 error
             })?;
-        self.commit_prepared("admit_mitigation", m.mitigation_id, None, None, tx, fence)
-            .await
+        self.commit_prepared(
+            "admit_mitigation",
+            CommitContext::Mitigation {
+                mitigation_id: m.mitigation_id,
+                operation_id: None,
+                audit_id: None,
+            },
+            tx,
+            fence,
+        )
+        .await
     }
 
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()> {
@@ -1892,9 +2035,11 @@ impl RepositoryTrait for Repository {
         }).await?;
         self.commit_prepared(
             "extend_flowspec_lifetime",
-            request.expected.mitigation_id,
-            None,
-            None,
+            CommitContext::Mitigation {
+                mitigation_id: request.expected.mitigation_id,
+                operation_id: None,
+                audit_id: None,
+            },
             tx,
             Some((fence, request.fence_epoch)),
         )
@@ -2194,20 +2339,36 @@ impl RepositoryTrait for Repository {
         added_by: &str,
         reason: Option<&str>,
     ) -> Result<()> {
-        sqlx::query(
-            r#"
-            INSERT INTO safelist (prefix, added_at, added_by, reason)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT (prefix) DO UPDATE SET added_at = $2, added_by = $3, reason = $4
-            "#,
+        let mut connection = self.pool.acquire().await?;
+        Self::insert_safelist_on(&mut connection, prefix, added_by, reason).await
+    }
+
+    async fn insert_safelist_fenced(
+        &self,
+        prefix: &str,
+        added_by: &str,
+        reason: Option<&str>,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<()> {
+        let tx = self
+            .prepare_write(
+                "insert_safelist",
+                false,
+                "safelist add timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    Self::insert_safelist_on(&mut tx, prefix, added_by, reason).await?;
+                    Ok::<_, PrefixdError>(tx)
+                },
+            )
+            .await?;
+        self.commit_prepared(
+            "insert_safelist",
+            CommitContext::Prefix(prefix),
+            tx,
+            Some(fence),
         )
-        .bind(prefix)
-        .bind(Utc::now())
-        .bind(added_by)
-        .bind(reason)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn remove_safelist(&self, prefix: &str) -> Result<bool> {
