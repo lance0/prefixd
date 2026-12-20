@@ -621,7 +621,8 @@ async fn postgres_extension_checks_complete_snapshot_without_timestamp_change() 
             .extend_mitigation_for_event(
                 &expected,
                 &proposed,
-                &prefixd::observability::CreationActor::detector("test")
+                &prefixd::observability::CreationActor::detector("test"),
+                None
             )
             .await,
         Err(prefixd::error::PrefixdError::BanAdmissionChanged),

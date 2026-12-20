@@ -35,10 +35,16 @@ validation = "off"
 address = "127.0.0.1:8282"
 retry_interval = 5
 
-# Export drops RPKI-Invalid routes, as operators commonly configure. prefixd's
-# blackholes carry no AS_PATH, so rustbgpd rates them NotFound and they pass.
+# Export drops RPKI-Invalid routes, as operators commonly configure. From
+# rustbgpd 0.87.0, prefixd's injected blackholes carry no AS_PATH, so rustbgpd
+# validates them against its own AS; a covering ROA makes the /32 or /128
+# Invalid. Permit BLACKHOLE ahead of the Invalid deny so the chain passes it.
 [policy.definitions.reject-rpki-invalid]
 default_action = "permit"
+
+[[policy.definitions.reject-rpki-invalid.statements]]
+match_community = ["BLACKHOLE"]
+action = "permit"
 
 [[policy.definitions.reject-rpki-invalid.statements]]
 match_rpki_validation = "invalid"

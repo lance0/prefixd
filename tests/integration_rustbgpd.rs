@@ -171,7 +171,7 @@ async fn live_rustbgpd_controller_roundtrip() {
     let speaker = fixture.connect().await;
     contract::run_readable_contract(&speaker).await.unwrap();
     let health = speaker.daemon_health().await.unwrap();
-    let expected = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
+    let expected = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
     assert_eq!(health.version.as_deref(), Some(expected.as_str()));
     assert!(health.ready);
 }
@@ -198,7 +198,7 @@ async fn live_rustbgpd_startup_refuses_a_release_older_than_the_minimum() {
         .to_string();
     assert_eq!(
         error,
-        "rustbgpd 0.82.0 is older than the minimum 0.83.0; upgrade the speaker first"
+        "rustbgpd 0.87.0 is older than the minimum 0.88.0; upgrade the speaker first"
     );
     fixture.container.rm().await.unwrap();
 }
@@ -342,7 +342,7 @@ async fn live_rustbgpd_v081_inventory_refuses_unrepresented_attributes_without_m
 #[tokio::test]
 #[ignore = "requires isolated pinned Linux Docker speaker; run scripts/test-rustbgpd.sh"]
 async fn live_rustbgpd_v080_observes_unbound_interface_neighbor_identity() {
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
+    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
     let fixture = fixture::Speaker::start_observation_neighbors().await;
     let speaker = fixture.connect().await;
     let interface_name = format!("interface:{}", fixture::UNBOUND_INTERFACE);
@@ -412,7 +412,7 @@ async fn live_rustbgpd_source_prefix_components_are_retained_in_both_families() 
 async fn live_rustbgpd_amplification_components_inject_read_and_delete() {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
+    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
     // The daemon's own rendering of the injected components (ADR 028 read-back column).
     let rules = contract::amplification_rules();
     for rule in &rules {
@@ -1158,60 +1158,44 @@ async fn secure_controller_lifecycle(transport: &str) {
                 assert!(client.announce(&rule, authority::auth()).await.is_err());
             }
         }
-        // rustbgpd 0.87.0 and later serve TLS 1.3 only and log the group each
-        // accepted client negotiated; older releases also accept TLS 1.2.
-        let version: [u64; 3] = fixture
-            .version()
-            .split('.')
-            .map(|part| part.parse().ok())
-            .collect::<Option<Vec<_>>>()
-            .and_then(|parts| parts.try_into().ok())
-            .unwrap_or_else(|| panic!("unparseable rustbgpd version {:?}", fixture.version()));
-        let post_quantum = version >= [0, 87, 0];
-        if post_quantum {
-            // The daemon logs one line per accepted TLS connection, with the
-            // client address. Only prefixd's valid credentials were accepted.
-            let logs = fixture.logs().await;
-            let accepted: Vec<_> = logs
-                .lines()
-                .filter(|line| line.contains("accepted gRPC mTLS client certificate"))
-                .collect();
-            eprintln!("accepted prefixd TLS clients: {accepted:#?}");
-            let clients: std::collections::BTreeSet<_> = accepted
-                .iter()
-                .map(|line| {
-                    line.split_once(" client=")
-                        .and_then(|(_, rest)| rest.split_whitespace().next())
-                        .unwrap_or_else(|| panic!("accepted connection without a client: {line}"))
-                })
-                .collect();
-            // At least the readiness connection and this test's controller.
-            assert!(clients.len() >= 2, "{clients:?}\n{logs}");
-            for line in &accepted {
-                assert!(
-                    line.contains("key_exchange_group=\"X25519MLKEM768\""),
-                    "{line}\n{logs}"
-                );
-            }
+        // The daemon serves TLS 1.3 only and logs the group each accepted
+        // client negotiated.
+        let logs = fixture.logs().await;
+        let accepted: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains("accepted gRPC mTLS client certificate"))
+            .collect();
+        eprintln!("accepted prefixd TLS clients: {accepted:#?}");
+        let clients: std::collections::BTreeSet<_> = accepted
+            .iter()
+            .map(|line| {
+                line.split_once(" client=")
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .unwrap_or_else(|| panic!("accepted connection without a client: {line}"))
+            })
+            .collect();
+        // At least the readiness connection and this test's controller.
+        assert!(clients.len() >= 2, "{clients:?}\n{logs}");
+        for line in &accepted {
+            assert!(
+                line.contains("key_exchange_group=\"X25519MLKEM768\""),
+                "{line}\n{logs}"
+            );
         }
         let tls12 = tls12_only_handshake(&fixture.config).await;
         eprintln!("TLS 1.2-only client: {tls12:?}");
-        if post_quantum {
-            // The listener refuses the ClientHello itself, not the connection
-            // or a credential.
-            let error = tls12.expect_err("0.87.0 and later refuse TLS 1.2");
-            assert_eq!(
-                error
-                    .get_ref()
-                    .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
-                Some(&rustls::Error::AlertReceived(
-                    rustls::AlertDescription::ProtocolVersion
-                )),
-                "{error:?}"
-            );
-        } else {
-            tls12.unwrap();
-        }
+        // The listener refuses the ClientHello itself, not the connection or a
+        // credential.
+        let error = tls12.expect_err("the listener refuses TLS 1.2");
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+            Some(&rustls::Error::AlertReceived(
+                rustls::AlertDescription::ProtocolVersion
+            )),
+            "{error:?}"
+        );
         fixture.assert_partial_tls_rejected().await;
     }
     assert!(speaker.list_active().await.unwrap().is_empty());
@@ -2120,11 +2104,8 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
         }
     }
 
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
-    assert!(
-        matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"),
-        "unqualified release {version}"
-    );
+    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
+    assert_eq!(version.as_str(), "0.88.0", "unqualified release {version}");
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     assert_eq!(
@@ -2357,8 +2338,8 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
         matching[0].lease_generation.unwrap()
     }
 
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
-    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"));
+    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
+    assert_eq!(version.as_str(), "0.88.0");
     let fixture = fixture::Speaker::start().await;
     for (family, prefix, global_family) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.232/32", 3),
@@ -2573,7 +2554,7 @@ async fn live_marking_release_matrix_preserves_dscp_in_both_vpn_families() {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"));
+    assert_eq!(version.as_str(), "0.88.0");
     for (family, prefix) in [
         (VpnFlowSpecFamily::Ipv4, "192.0.2.231/32"),
         (VpnFlowSpecFamily::Ipv6, "2001:db8::231/128"),
@@ -2693,10 +2674,7 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
     let fixture = fixture::Speaker::start().await;
     let speaker = Arc::new(fixture.connect().await);
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(
-        matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"),
-        "{version}"
-    );
+    assert_eq!(version.as_str(), "0.88.0", "{version}");
     let repo = Arc::new(MockRepository::new());
     let mut settings: Settings = fixture_settings(&fixture, "vpn-prefix");
     settings.guardrails.allow_detector_prefix = true;
@@ -3078,18 +3056,11 @@ mod tap {
     }
 }
 
-/// Whether the pinned test release pages `ListFlowSpecRoutes` and reports
-/// selection release state. v0.83.0, the minimum, does neither.
-fn paging_release() -> bool {
-    std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into()) != "0.83.0"
-}
-
 #[tokio::test]
 #[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
 async fn live_rustbgpd_flowspec_inventory_reads_every_page_and_restarts_an_aborted_walk() {
     use futures_util::StreamExt as _;
     use std::collections::BTreeSet;
-    let paging = paging_release();
     let fixture = fixture::Speaker::start().await;
     let writer = fixture.connect().await;
     let (tap, reader) = tap::start(&fixture).await;
@@ -3129,80 +3100,51 @@ async fn live_rustbgpd_flowspec_inventory_reads_every_page_and_restarts_an_abort
     let ipv4: Vec<_> = pages.iter().filter(|page| page.family == 3).collect();
     let ipv6: Vec<_> = pages.iter().filter(|page| page.family == 4).collect();
     assert_eq!(ipv4.len() + ipv6.len(), pages.len(), "{pages:?}");
-    if paging {
-        // Each request carries the previous reply's token, to the last page.
-        let replies: Vec<_> = ipv4
+    // Each request carries the previous reply's token, to the last page.
+    let replies: Vec<_> = ipv4
+        .iter()
+        .map(|page| page.reply.clone().unwrap())
+        .collect();
+    let tokens: Vec<_> = ipv4.iter().map(|page| page.token.as_str()).collect();
+    let (first, second) = (replies[0].0.as_str(), replies[1].0.as_str());
+    assert!(!first.is_empty() && !second.is_empty() && first != second);
+    assert_eq!(tokens, ["", first, second]);
+    assert_eq!(
+        replies
             .iter()
-            .map(|page| page.reply.clone().unwrap())
-            .collect();
-        let tokens: Vec<_> = ipv4.iter().map(|page| page.token.as_str()).collect();
-        let (first, second) = (replies[0].0.as_str(), replies[1].0.as_str());
-        assert!(!first.is_empty() && !second.is_empty() && first != second);
-        assert_eq!(tokens, ["", first, second]);
-        assert_eq!(
-            replies
-                .iter()
-                .map(|reply| (reply.1, reply.2))
-                .collect::<Vec<_>>(),
-            [(2001, 1000), (2001, 1000), (2001, 1)]
-        );
-        assert!(replies[2].0.is_empty());
-        assert_eq!(
-            ipv6.iter()
-                .map(|page| page.reply.clone())
-                .collect::<Vec<_>>(),
-            [Ok((String::new(), 1, 1))]
-        );
-    } else {
-        // v0.83.0 ignores page_size: one whole view, no token and total 0.
-        assert_eq!(
-            ipv4.iter()
-                .map(|page| (page.token.as_str(), page.reply.clone()))
-                .collect::<Vec<_>>(),
-            [("", Ok((String::new(), 0, 2001)))]
-        );
-        assert_eq!(
-            ipv6.iter()
-                .map(|page| (page.token.as_str(), page.reply.clone()))
-                .collect::<Vec<_>>(),
-            [("", Ok((String::new(), 0, 1)))]
-        );
-    }
+            .map(|reply| (reply.1, reply.2))
+            .collect::<Vec<_>>(),
+        [(2001, 1000), (2001, 1000), (2001, 1)]
+    );
+    assert!(replies[2].0.is_empty());
+    assert_eq!(
+        ipv6.iter()
+            .map(|page| page.reply.clone())
+            .collect::<Vec<_>>(),
+        [Ok((String::new(), 1, 1))]
+    );
 
     // A rule added between pages: the daemon aborts the held second page, and
     // the walk restarts from the first page instead of returning a partial set.
     let extra = rule("192.0.2.80/32", 2002);
     let hold = tap.hold(3);
-    let listed = if paging {
-        tap::across_hold(reader.list_active(), hold, async {
-            writer.announce(&extra, authority::auth()).await.unwrap();
-        })
-        .await
-    } else {
-        let (mut arrived, _release) = hold;
-        let listed = reader.list_active().await;
-        assert!(arrived.try_recv().is_err(), "no continuation page to hold");
-        listed
-    };
+    let listed = tap::across_hold(reader.list_active(), hold, async {
+        writer.announce(&extra, authority::auth()).await.unwrap();
+    })
+    .await;
     let listed = listed.unwrap();
     let ipv4: Vec<_> = take().into_iter().filter(|page| page.family == 3).collect();
-    if paging {
-        rules.push(extra);
-        assert_eq!(hashes(&listed), hashes(&rules));
-        assert_eq!(ipv4[1].reply, Err(tonic::Code::Aborted), "{ipv4:?}");
-        assert_eq!(
-            ipv4.iter()
-                .map(|page| page.token.is_empty())
-                .collect::<Vec<_>>(),
-            [true, false, true, false, false],
-            "{ipv4:?}"
-        );
-        assert_eq!(ipv4.last().unwrap().reply.as_ref().unwrap().1, 2002);
-    } else {
-        // No continuation page exists to hold.
-        assert_eq!(hashes(&listed), hashes(&rules));
-        assert_eq!(ipv4.len(), 1, "{ipv4:?}");
-    }
+    rules.push(extra);
+    assert_eq!(hashes(&listed), hashes(&rules));
+    assert_eq!(ipv4[1].reply, Err(tonic::Code::Aborted), "{ipv4:?}");
+    assert_eq!(
+        ipv4.iter()
+            .map(|page| page.token.is_empty())
+            .collect::<Vec<_>>(),
+        [true, false, true, false, false],
+        "{ipv4:?}"
+    );
+    assert_eq!(ipv4.last().unwrap().reply.as_ref().unwrap().1, 2002);
     fixture.container.rm().await.unwrap();
 }
 
@@ -3211,7 +3153,6 @@ async fn live_rustbgpd_flowspec_inventory_reads_every_page_and_restarts_an_abort
 async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_aborted_walk() {
     use futures_util::StreamExt as _;
     use prefixd::bgp::BlackholeRoute;
-    let reports_release = paging_release();
     let fixture = fixture::Speaker::start().await;
     let writer = fixture.connect().await;
     let writer = writer.blackhole().unwrap();
@@ -3249,8 +3190,8 @@ async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_abor
     complete(reader.list_blackholes().await.unwrap(), &routes);
     let pages = take();
     // Every page opts in to a startup selection release and keeps the
-    // version fence. v0.83.0 ignores the opt-in and reports no release state;
-    // later releases report it on every page, and the read ignores it.
+    // version fence. The daemon reports release state on every page, and the
+    // read ignores it.
     assert_eq!(
         pages
             .iter()
@@ -3263,9 +3204,9 @@ async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_abor
             ))
             .collect::<Vec<_>>(),
         [
-            (1, true, true, false, Ok(reports_release)),
-            (1, false, true, false, Ok(reports_release)),
-            (2, true, true, false, Ok(reports_release)),
+            (1, true, true, false, Ok(true)),
+            (1, false, true, false, Ok(true)),
+            (2, true, true, false, Ok(true)),
         ]
     );
 
@@ -3286,10 +3227,7 @@ async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_abor
             .iter()
             .map(|page| (page.family, page.token.is_empty(), page.reply))
             .collect::<Vec<_>>(),
-        [
-            (1, true, Ok(reports_release)),
-            (1, false, Err(tonic::Code::Aborted)),
-        ]
+        [(1, true, Ok(true)), (1, false, Err(tonic::Code::Aborted)),]
     );
     // The next pass reads the whole table again.
     routes.push(extra);

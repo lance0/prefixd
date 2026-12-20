@@ -1,14 +1,6 @@
 {
-  "0.83.0": {
-    "image": "ghcr.io/lance0/rustbgpd:0.83.0@sha256:79a6a584b59dae0574a8f5240a4e8f68454fdfede1b7fe31ed446fcf92a30979",
-    "source_commit": "3686a4b67a555db16fa9a3825867f77d0cedb5b3"
-  },
-  "0.86.0": {
-    "image": "ghcr.io/lance0/rustbgpd:0.86.0@sha256:8e5c2d81d1268aed2291f51b65a05086668e838a80ef9b7dd7ab23ca6b449bb5",
-    "source_commit": "2272e30b5c546d6bc4de0eec1940d045e85b4497"
-  },
-  "0.87.0": {
-    "image": "ghcr.io/lance0/rustbgpd:0.87.0@sha256:f8cd2208555d8bb1352a218e361a282e0a2af8a941c2b784d2b95938774ba9f5",
-    "source_commit": "50ac4c66474a615fc383513d2ad42624361030ae"
+  "0.88.0": {
+    "image": "ghcr.io/lance0/rustbgpd:0.88.0@sha256:2b89d0e71678d4d951f3aeca89b5de1ade7b6eba7b631a6d257dcf8121376231",
+    "source_commit": "f9bff90b9d94d5badf54d93fa3fd668514d0f7f9"
   }
 }

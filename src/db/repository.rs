@@ -2,7 +2,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{FromRow, PgConnection, PgPool};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
@@ -155,21 +157,42 @@ impl std::ops::DerefMut for ReadConnection {
 #[derive(Clone)]
 pub struct Repository {
     pool: PgPool,
-    read_deadline: Option<tokio::time::Instant>,
+    read_deadline: Option<Instant>,
+    budget: Option<Arc<super::DbBudget>>,
 }
 
 impl Repository {
-    async fn withdrawal_transaction(&self) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
-        // A cancelled BEGIN must still produce a transaction whose drop rolls back.
-        let pool = self.pool.clone();
-        let mut tx = tokio::spawn(async move {
-            pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-                .await
-        })
-        .await
-        .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        self.limit_transaction(&mut tx, 5000, 5000).await?;
+    /// A write transaction with lock and statement limits in milliseconds. A
+    /// caller may drop this future at any point: sqlx counts the transaction
+    /// before it waits for BEGIN's reply, so even a cancelled BEGIN is rolled
+    /// back before the pool hands out its connection again.
+    async fn write_transaction(
+        &self,
+        lock: i32,
+        statement: i32,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+        // A session default of REPEATABLE READ would keep the snapshot taken
+        // before a lock wait.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        self.limit_transaction(&mut tx, lock, statement).await?;
         Ok(tx)
+    }
+
+    /// COMMIT, unless the caller's turn ended: then the transaction is dropped
+    /// and nothing is stored. Call it last, after every lock wait and write, and
+    /// outside any deadline of the preparation: once COMMIT is sent, neither an
+    /// error nor a cancellation proves what PostgreSQL kept.
+    async fn commit_held(
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        Ok(tx.commit().await?)
     }
 
     async fn lock_unban_replay(
@@ -379,7 +402,61 @@ impl Repository {
         Self {
             pool,
             read_deadline: None,
+            budget: None,
         }
+    }
+
+    fn at_deadline(&self, deadline: Instant) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            read_deadline: Some(self.read_deadline.map_or(deadline, |d| d.min(deadline))),
+            budget: None,
+        }
+    }
+
+    async fn read_phase<T>(
+        &self,
+        operation: &str,
+        read: impl AsyncFnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let Some(budget) = &self.budget else {
+            return read(self).await;
+        };
+        let phase = budget.phase(false)?;
+        let view = self.at_deadline(phase.deadline);
+        phase.run(operation, "read", read(&view)).await
+    }
+
+    async fn prepare_write<T>(
+        &self,
+        operation: &str,
+        finishing: bool,
+        timeout: &str,
+        prepare: impl AsyncFnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let Some(budget) = &self.budget else {
+            return tokio::time::timeout(Duration::from_secs(5), prepare(self))
+                .await
+                .map_err(|_| PrefixdError::Internal(timeout.into()))?;
+        };
+        let phase = budget.phase(finishing)?;
+        let view = self.at_deadline(phase.deadline);
+        phase.run(operation, "prepare", prepare(&view)).await
+    }
+
+    async fn commit_prepared(
+        &self,
+        operation: &str,
+        mitigation_id: Uuid,
+        operation_id: Option<Uuid>,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        Self::commit_held(tx, fence).await.inspect_err(|error| {
+            if self.budget.is_some() && matches!(error, PrefixdError::Database(_)) {
+                tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, "database commit outcome unknown");
+            }
+        })
     }
 
     /// Set the transaction's lock and statement limits in milliseconds, or less
@@ -426,29 +503,27 @@ impl Repository {
         let Some(deadline) = self.read_deadline else {
             return Ok(ReadConnection::Pooled(self.pool.acquire().await?));
         };
-        // SQLx records a transaction only after BEGIN's reply; cancelling that
-        // await would return an open transaction to the pool. The detached task
-        // always finishes BEGIN, so a dropped result rolls back normally.
-        let pool = self.pool.clone();
-        let begin = tokio::spawn(async move { pool.begin_with("BEGIN READ ONLY").await });
-        let mut transaction = tokio::time::timeout_at(deadline, begin)
-            .await
-            .map_err(|_| sqlx::Error::PoolTimedOut)?
-            .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        let milliseconds = Self::statement_budget(deadline)?;
-        // pg_settings stores this GUC in milliseconds. Preserve a stricter
-        // server limit; zero means disabled and must never be our new limit.
-        let _: String = sqlx::query_scalar(
-            r#"SELECT pg_catalog.set_config(
+        // The deadline covers the pool, BEGIN and its setup. Cancelling any of
+        // them rolls back, as in `write_transaction`.
+        tokio::time::timeout_at(deadline, async {
+            let mut transaction = self.pool.begin_with("BEGIN READ ONLY").await?;
+            let milliseconds = Self::statement_budget(deadline)?;
+            // pg_settings stores this GUC in milliseconds. Preserve a stricter
+            // server limit; zero means disabled and must never be our new limit.
+            let _: String = sqlx::query_scalar(
+                r#"SELECT pg_catalog.set_config(
                 'statement_timeout',
                 LEAST($1::int, COALESCE(NULLIF(setting::int, 0), $1::int))::text,
                 true
             ) FROM pg_catalog.pg_settings WHERE name = 'statement_timeout'"#,
-        )
-        .bind(milliseconds)
-        .fetch_one(&mut *transaction)
-        .await?;
-        Ok(ReadConnection::ReadOnly(transaction))
+            )
+            .bind(milliseconds)
+            .fetch_one(&mut *transaction)
+            .await?;
+            Ok(ReadConnection::ReadOnly(transaction))
+        })
+        .await
+        .map_err(|_| sqlx::Error::PoolTimedOut)?
     }
 
     async fn insert_mitigation_on(connection: &mut PgConnection, m: &Mitigation) -> Result<()> {
@@ -700,11 +775,10 @@ impl RepositoryTrait for Repository {
         intent: &crate::scrubber::Diversion,
         profile: &crate::scrubber::ScrubberProfile,
         quotas: &QuotasConfig,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<crate::scrubber::Diversion> {
         let (tx, intent) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-            sqlx::query("SET LOCAL lock_timeout='5s'").execute(&mut *tx).await?;
-            sqlx::query("SET LOCAL statement_timeout='5s'").execute(&mut *tx).await?;
+            let mut tx = self.write_transaction(5000, 5000).await?;
             sqlx::query("SELECT pg_advisory_xact_lock(1886545528, 1903522164)").execute(&mut *tx).await?;
             let conflict: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM mitigations m WHERE m.pop=$1 AND $2::inet <<= (CASE WHEN m.match_json::jsonb->>'dst_prefix' = '' AND m.match_json::jsonb->'scope'->'identity'->>'family' = 'ipv4' AND m.match_json::jsonb->>'src_prefix' IS NOT NULL AND family((m.match_json::jsonb->>'src_prefix')::inet) = 4 THEN '0.0.0.0/0' WHEN m.match_json::jsonb->>'dst_prefix' = '' AND m.match_json::jsonb->'scope'->'identity'->>'family' = 'ipv6' AND m.match_json::jsonb->>'src_prefix' IS NOT NULL AND family((m.match_json::jsonb->>'src_prefix')::inet) = 6 THEN '::/0' ELSE m.match_json::jsonb->>'dst_prefix' END)::inet AND (m.status IN ('active','escalated') OR EXISTS(SELECT 1 FROM withdrawal_requests w WHERE w.mitigation_id=m.mitigation_id AND w.completed_at IS NULL))) OR EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim=$2::inet AND status IN ('pending','active','withdrawing'))")
                 .bind(&intent.pop).bind(intent.victim()).fetch_one(&mut *tx).await?;
@@ -734,6 +808,7 @@ impl RepositoryTrait for Repository {
                 check_room(scope, u32::try_from(count).unwrap_or(u32::MAX), rules, limit)?;
             }
             Self::check_new_mitigation_rate_on(&mut tx, &intent.pop,quotas.max_new_per_minute).await?;
+            // A rollback leaves a gap in the sequence, never a reused revision.
             let revision: i64 = sqlx::query_scalar("SELECT nextval('scrubber_admission_revision')").fetch_one(&mut *tx).await?;
             let mut intent = intent.clone(); intent.rule.revision = revision.try_into().map_err(|_| PrefixdError::Internal("scrubber revision exhausted".into()))?;
             // Both legs carry the row's single admission revision (ADR 030 R3).
@@ -744,37 +819,50 @@ impl RepositoryTrait for Repository {
             Self::insert_audit_on(&mut tx,&intent.audit("scrubber_admit")).await?;
             Ok::<_,PrefixdError>((tx,intent))
         }).await.map_err(|_| PrefixdError::Internal("scrubber admission timed out".into()))??;
-        tx.commit().await?;
+        Self::commit_held(tx, fence).await?;
         Ok(intent)
     }
     async fn save_diversion(
         &self,
         intent: &crate::scrubber::Diversion,
         action: &str,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
-        sqlx::query("SET LOCAL statement_timeout='5s'")
-            .execute(&mut *tx)
-            .await?;
-        // Mirrors Diversion::may_replace: lifecycle only moves forward, and the
-        // first withdrawal reason and requester are immutable.
-        let result = sqlx::query("UPDATE scrubber_diversions SET status=$2,snapshot_json=$3 WHERE id=$1 AND pop=$4 AND admission_revision=$5 AND (snapshot_json::jsonb - ARRAY['status','withdrawal_reason','withdrawal_actor','windows','generation','last_error','export_observation','return_export_observation']) = ($3::jsonb - ARRAY['status','withdrawal_reason','withdrawal_actor','windows','generation','last_error','export_observation','return_export_observation']) AND (status=$2 OR (status='pending' AND $2 IN ('active','withdrawing')) OR (status='active' AND $2='withdrawing') OR (status='withdrawing' AND $2='withdrawn')) AND COALESCE(snapshot_json::jsonb->'withdrawal_reason','null'::jsonb) IN ('null'::jsonb, $3::jsonb->'withdrawal_reason') AND COALESCE(snapshot_json::jsonb->'withdrawal_actor','null'::jsonb) IN ('null'::jsonb, $3::jsonb->'withdrawal_actor')")
-            .bind(intent.id).bind(intent.status.as_str()).bind(serde_json::to_string(intent)?).bind(&intent.pop).bind(i64::try_from(intent.rule.revision).unwrap_or(-1)).execute(&mut *tx).await?;
-        if result.rows_affected() != 1 {
-            return Err(PrefixdError::Conflict("scrubber intent changed".into()));
-        }
-        Self::insert_audit_on(&mut tx, &intent.audit(action)).await?;
-        tx.commit().await?;
-        Ok(())
+        // This deadline ends before COMMIT, but the four-second budget of a
+        // scrubber pass covers both. A COMMIT it cancels may still land; that
+        // pass latches every profile and the next one reads the rows again.
+        let tx = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut tx = self.write_transaction(5000, 5000).await?;
+            // Mirrors Diversion::may_replace: lifecycle only moves forward, and the
+            // first withdrawal reason and requester are immutable.
+            let result = sqlx::query("UPDATE scrubber_diversions SET status=$2,snapshot_json=$3 WHERE id=$1 AND pop=$4 AND admission_revision=$5 AND (snapshot_json::jsonb - ARRAY['status','withdrawal_reason','withdrawal_actor','windows','generation','last_error','export_observation','return_export_observation']) = ($3::jsonb - ARRAY['status','withdrawal_reason','withdrawal_actor','windows','generation','last_error','export_observation','return_export_observation']) AND (status=$2 OR (status='pending' AND $2 IN ('active','withdrawing')) OR (status='active' AND $2='withdrawing') OR (status='withdrawing' AND $2='withdrawn')) AND COALESCE(snapshot_json::jsonb->'withdrawal_reason','null'::jsonb) IN ('null'::jsonb, $3::jsonb->'withdrawal_reason') AND COALESCE(snapshot_json::jsonb->'withdrawal_actor','null'::jsonb) IN ('null'::jsonb, $3::jsonb->'withdrawal_actor')")
+                .bind(intent.id).bind(intent.status.as_str()).bind(serde_json::to_string(intent)?).bind(&intent.pop).bind(i64::try_from(intent.rule.revision).unwrap_or(-1)).execute(&mut *tx).await?;
+            if result.rows_affected() != 1 {
+                return Err(PrefixdError::Conflict("scrubber intent changed".into()));
+            }
+            Self::insert_audit_on(&mut tx, &intent.audit(action)).await?;
+            Ok::<_, PrefixdError>(tx)
+        })
+        .await
+        .map_err(|_| PrefixdError::Internal("scrubber save timed out".into()))??;
+        Self::commit_held(tx, fence).await
     }
-    fn for_bounded_reads(
-        self: std::sync::Arc<Self>,
-        deadline: tokio::time::Instant,
-    ) -> Result<std::sync::Arc<dyn RepositoryTrait>> {
-        Ok(std::sync::Arc::new(Self {
+    fn for_lifecycle(self: Arc<Self>, budget: super::DbBudget) -> Result<Arc<dyn RepositoryTrait>> {
+        if self.read_deadline.is_some() || self.budget.is_some() {
+            return Err(PrefixdError::Config("repository already scoped".into()));
+        }
+        Ok(Arc::new(Self {
             pool: self.pool.clone(),
-            read_deadline: Some(deadline),
+            read_deadline: None,
+            budget: Some(Arc::new(budget)),
         }))
+    }
+
+    fn for_bounded_reads(self: Arc<Self>, deadline: Instant) -> Result<Arc<dyn RepositoryTrait>> {
+        if self.budget.is_some() {
+            return Err(PrefixdError::Config("repository already scoped".into()));
+        }
+        Ok(Arc::new(self.at_deadline(deadline)))
     }
 
     async fn register_speaker_target(
@@ -948,7 +1036,7 @@ impl RepositoryTrait for Repository {
         now: DateTime<Utc>,
         guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
     ) -> Result<crate::domain::UnbanPlanOutcome> {
-        let mut tx = self.withdrawal_transaction().await?;
+        let mut tx = self.write_transaction(5000, 5000).await?;
         Self::lock_unban_replay(
             &mut tx,
             pop,
@@ -1157,7 +1245,7 @@ impl RepositoryTrait for Repository {
     ) -> Result<Option<UnbanReplay>> {
         // A dropped COMMIT can still land. Wait for that entire unban before
         // deciding that its replay record is absent.
-        let mut tx = self.withdrawal_transaction().await?;
+        let mut tx = self.write_transaction(5000, 5000).await?;
         Self::lock_unban_replay(&mut tx, pop, source, Some(external_id)).await?;
         let replay = Self::unban_replay_on(&mut tx, pop, source, external_id).await?;
         tx.commit().await?;
@@ -1170,16 +1258,9 @@ impl RepositoryTrait for Repository {
         external_id: &str,
     ) -> Result<Option<AttackEvent>> {
         // Row locking linearizes a retry with an earlier admission's COMMIT.
-        // Bound this new wait, including pool acquisition, and let a dropped
-        // BEGIN finish so its detached result rolls back normally.
+        // Bound this new wait, including pool acquisition.
         tokio::time::timeout(Duration::from_secs(5), async {
-            let pool = self.pool.clone();
-            let mut tx = tokio::spawn(async move {
-                pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await
-            })
-            .await
-            .map_err(|_| sqlx::Error::PoolTimedOut)??;
-            self.limit_transaction(&mut tx, 3000, 4000).await?;
+            let mut tx = self.write_transaction(3000, 4000).await?;
             let event = sqlx::query_as::<_, AttackEvent>(
             r#"
             SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
@@ -1253,18 +1334,9 @@ impl RepositoryTrait for Repository {
         record: &crate::domain::EventOutcomeRecord,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        // As for bounded reads, finish BEGIN even if the caller's deadline
-        // drops this future; the detached result then rolls back normally.
-        let pool = self.pool.clone();
-        let mut tx = tokio::spawn(async move { pool.begin().await })
-            .await
-            .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        sqlx::query("SET LOCAL lock_timeout = '3s'")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL statement_timeout = '4s'")
-            .execute(&mut *tx)
-            .await?;
+        // The handler's five-second limit also covers this COMMIT. A write it
+        // cancels there may still land; it is evidence only, and write-once.
+        let mut tx = self.write_transaction(3000, 4000).await?;
         // A failed ban may recover; no final outcome or committed ID is erased.
         sqlx::query(
             "UPDATE events SET outcome = $2, outcome_reason = $3,
@@ -1279,11 +1351,7 @@ impl RepositoryTrait for Repository {
         .bind(&record.outcome_mitigation_ids)
         .execute(&mut *tx)
         .await?;
-        if let Some((fence, epoch)) = fence {
-            fence.ensure_epoch(epoch)?;
-        }
-        tx.commit().await?;
-        Ok(())
+        Self::commit_held(tx, fence).await
     }
 
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
@@ -1325,7 +1393,8 @@ impl RepositoryTrait for Repository {
     }
 
     async fn active_mitigation_inventory(&self, pop: Option<&str>) -> Result<Vec<Mitigation>> {
-        let mut connection = self.bounded_read_connection().await?;
+        self.read_phase("active_mitigation_inventory", async |db| {
+        let mut connection = db.bounded_read_connection().await?;
         let rows = sqlx::query_as::<_, MitigationRow>(
             "SELECT * FROM mitigations WHERE ($1::text IS NULL OR pop = $1) AND status IN ('active', 'escalated')",
         )
@@ -1333,6 +1402,7 @@ impl RepositoryTrait for Repository {
         .fetch_all(&mut *connection)
         .await?;
         rows.into_iter().map(Mitigation::from_row).collect()
+        }).await
     }
 
     async fn begin_withdrawal(
@@ -1340,18 +1410,36 @@ impl RepositoryTrait for Repository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest> {
-        let mut tx = self.withdrawal_transaction().await?;
-        // Operator and scheduler withdrawals obey the same lock protocol as
-        // detector unbans and extensions, including when COMMIT outlives a caller.
-        sqlx::query("SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
-            .bind(request.mitigation_id)
-            .execute(&mut *tx)
+        // Bound preparation, but never cancel an in-flight COMMIT. Until then a
+        // dropped transaction records no withdrawal and the rule stays active.
+        let (tx, stored) = self
+            .prepare_write(
+                "begin_withdrawal",
+                false,
+                "withdrawal request timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    // Operator and scheduler withdrawals obey the same lock protocol as
+                    // detector unbans and extensions, including when COMMIT outlives a caller.
+                    sqlx::query(
+                        "SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+                    )
+                    .bind(request.mitigation_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
+                    Ok::<_, PrefixdError>((tx, stored))
+                },
+            )
             .await?;
-        let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
-        if let Some((fence, epoch)) = fence {
-            fence.ensure_epoch(epoch)?;
-        }
-        tx.commit().await?;
+        self.commit_prepared(
+            "begin_withdrawal",
+            stored.mitigation_id,
+            Some(stored.operation_id),
+            tx,
+            fence,
+        )
+        .await?;
         Ok(stored)
     }
 
@@ -1370,7 +1458,8 @@ impl RepositoryTrait for Repository {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>> {
-        let mut connection = self.bounded_read_connection().await?;
+        self.read_phase("pending_withdrawal", async |db| {
+        let mut connection = db.bounded_read_connection().await?;
         Ok(sqlx::query_as::<_, WithdrawalRequest>(
             "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND pop = $2 AND completed_at IS NULL",
         )
@@ -1378,6 +1467,7 @@ impl RepositoryTrait for Repository {
         .bind(pop)
         .fetch_optional(&mut *connection)
         .await?)
+        }).await
     }
 
     async fn finish_withdrawal(
@@ -1385,59 +1475,69 @@ impl RepositoryTrait for Repository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<Option<Mitigation>> {
-        let mut transaction = self.pool.begin().await?;
-        let pending = sqlx::query_as::<_, WithdrawalRequest>(
-            "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND mitigation_id = $2 AND completed_at IS NULL AND pop = $3 AND target_id IS NOT DISTINCT FROM $4 FOR UPDATE",
-        )
-        .bind(request.operation_id)
-        .bind(request.mitigation_id)
-        .bind(&request.pop)
-        .bind(request.target_id)
-        .fetch_optional(&mut *transaction)
-        .await?;
-        let Some(pending) = pending else {
+        // Bound preparation, but never cancel an in-flight COMMIT. Until then a
+        // dropped transaction keeps the request pending.
+        let prepared = self.prepare_write("finish_withdrawal", true, "withdrawal completion timed out", async |db| {
+            let mut transaction = db.write_transaction(5000, 5000).await?;
+            let pending = sqlx::query_as::<_, WithdrawalRequest>(
+                "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND mitigation_id = $2 AND completed_at IS NULL AND pop = $3 AND target_id IS NOT DISTINCT FROM $4 FOR UPDATE",
+            )
+            .bind(request.operation_id)
+            .bind(request.mitigation_id)
+            .bind(&request.pop)
+            .bind(request.target_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            let Some(pending) = pending else {
+                return Ok(None);
+            };
+            let now = Utc::now();
+            let row = sqlx::query_as::<_, MitigationRow>(
+                r#"UPDATE mitigations SET status = $3, withdrawn_at = $4, updated_at = $4,
+                    reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END
+                   WHERE mitigation_id = $1 AND updated_at = $2 AND pop = $6
+                     AND status IN ('active', 'escalated') RETURNING *"#,
+            )
+            .bind(pending.mitigation_id)
+            .bind(pending.mitigation_updated_at)
+            .bind(&pending.terminal_status)
+            .bind(now)
+            .bind(&pending.reason)
+            .bind(&pending.pop)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            let Some(row) = row else { return Ok(None) };
+            let mitigation = Mitigation::from_row(row)?;
+            sqlx::query("UPDATE withdrawal_requests SET completed_at = $2 WHERE operation_id = $1")
+                .bind(pending.operation_id)
+                .bind(now)
+                .execute(&mut *transaction)
+                .await?;
+            let entry = pending.audit_entry(&mitigation);
+            sqlx::query("INSERT INTO audit_log (audit_id, timestamp, actor_type, actor_id, action, target_type, target_id, details_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+                .bind(entry.audit_id)
+                .bind(entry.timestamp)
+                .bind(&pending.actor_type)
+                .bind(&entry.actor_id)
+                .bind(&entry.action)
+                .bind(&entry.target_type)
+                .bind(&entry.target_id)
+                .bind(serde_json::to_string(&entry.details)?)
+                .execute(&mut *transaction)
+                .await?;
+            Ok::<_, PrefixdError>(Some((transaction, mitigation)))
+        }).await?;
+        let Some((transaction, mitigation)) = prepared else {
             return Ok(None);
         };
-        let now = Utc::now();
-        let row = sqlx::query_as::<_, MitigationRow>(
-            r#"UPDATE mitigations SET status = $3, withdrawn_at = $4, updated_at = $4,
-                reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END
-               WHERE mitigation_id = $1 AND updated_at = $2 AND pop = $6
-                 AND status IN ('active', 'escalated') RETURNING *"#,
+        self.commit_prepared(
+            "finish_withdrawal",
+            request.mitigation_id,
+            Some(request.operation_id),
+            transaction,
+            fence,
         )
-        .bind(pending.mitigation_id)
-        .bind(pending.mitigation_updated_at)
-        .bind(&pending.terminal_status)
-        .bind(now)
-        .bind(&pending.reason)
-        .bind(&pending.pop)
-        .fetch_optional(&mut *transaction)
         .await?;
-        let Some(row) = row else { return Ok(None) };
-        let mitigation = Mitigation::from_row(row)?;
-        sqlx::query("UPDATE withdrawal_requests SET completed_at = $2 WHERE operation_id = $1")
-            .bind(pending.operation_id)
-            .bind(now)
-            .execute(&mut *transaction)
-            .await?;
-        let entry = pending.audit_entry(&mitigation);
-        sqlx::query("INSERT INTO audit_log (audit_id, timestamp, actor_type, actor_id, action, target_type, target_id, details_json) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
-            .bind(entry.audit_id)
-            .bind(entry.timestamp)
-            .bind(&pending.actor_type)
-            .bind(&entry.actor_id)
-            .bind(&entry.action)
-            .bind(&entry.target_type)
-            .bind(&entry.target_id)
-            .bind(serde_json::to_string(&entry.details)?)
-            .execute(&mut *transaction)
-            .await?;
-        // Last, after every lock wait: dropping the transaction keeps the
-        // request pending. COMMIT itself cannot be recalled.
-        if let Some((fence, epoch)) = fence {
-            fence.ensure_epoch(epoch)?;
-        }
-        transaction.commit().await?;
         Ok(Some(mitigation))
     }
 
@@ -1456,6 +1556,7 @@ impl RepositoryTrait for Repository {
         quotas: &QuotasConfig,
         blackhole: &BlackholeConfig,
         actor: &CreationActor,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         if !m.is_active() {
             return Err(PrefixdError::Internal(format!(
@@ -1467,11 +1568,7 @@ impl RepositoryTrait for Repository {
         // limit residual work while SQLx drives rollback after cancellation. COMMIT stays
         // outside the deadline: once sent, cancelling it cannot prove the row was not kept.
         let tx = tokio::time::timeout(Duration::from_secs(5), async {
-            // Explicit isolation is required: a session default of REPEATABLE READ could
-            // otherwise keep the snapshot taken before waiting for the admission lock.
-            let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-            sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await?;
-            sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
+            let mut tx = self.write_transaction(5000, 5000).await?;
             // Fixed two-key namespace: prefixd / quota admission. This serializes only
             // new admissions; lifecycle updates and withdrawals do not take this lock.
             sqlx::query("SELECT pg_advisory_xact_lock(1886545528, 1903522164)")
@@ -1535,9 +1632,14 @@ impl RepositoryTrait for Repository {
             Self::insert_mitigation_on(&mut tx, m).await?;
             Self::record_ban_mitigation_on(&mut tx, m).await?;
             Ok::<_, PrefixdError>(tx)
-        }).await.map_err(|_| PrefixdError::Internal("mitigation admission timed out".into()))??;
-        tx.commit().await?;
-        Ok(())
+        }).await.map_err(|_| {
+            tracing::error!(
+                mitigation_id = %m.mitigation_id,
+                "mitigation admission timed out"
+            );
+            PrefixdError::Internal("mitigation admission timed out".into())
+        })??;
+        Self::commit_held(tx, fence).await
     }
 
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()> {
@@ -1549,63 +1651,63 @@ impl RepositoryTrait for Repository {
         expected: &Mitigation,
         m: &Mitigation,
         actor: &CreationActor,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        let pool = self.pool.clone();
-        let mut tx = tokio::spawn(async move {
-            pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-                .await
+        // Bound preparation, but never cancel an in-flight COMMIT.
+        let tx = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut tx = self.write_transaction(5000, 5000).await?;
+            let row = sqlx::query_as::<_, MitigationRow>(
+                "SELECT * FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+            )
+            .bind(expected.mitigation_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(PrefixdError::MitigationNotFound(expected.mitigation_id))?;
+            let current = Mitigation::from_row(row)?;
+            if &current != expected || !current.is_active() {
+                return Err(PrefixdError::BanAdmissionChanged);
+            }
+            // A dropped unban future can leave COMMIT running after the process
+            // mutex releases. Its transaction locks this row before inserting its
+            // intent; a new statement sees that intent after our lock wait ends.
+            let withdrawing: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL)",
+            )
+            .bind(current.mitigation_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if withdrawing {
+                return Err(PrefixdError::BanAdmissionChanged);
+            }
+            Self::update_mitigation_on(&mut tx, m).await?;
+            Self::record_ban_mitigation_on(&mut tx, m).await?;
+            // A detector ban that clears a deferral audits it in the same
+            // transaction (ADR 036 §3).
+            if let Some(deferred) = &current.deferred_by {
+                let (actor_type, actor_id) = match actor {
+                    CreationActor::Operator(id) => (ActorType::Operator, id.clone()),
+                    CreationActor::Detector {
+                        actor_type,
+                        actor_id,
+                        ..
+                    } => (*actor_type, actor_id.clone()),
+                };
+                let entry = crate::observability::AuditEntry::unban_deferral_cleared(
+                    m, deferred, actor_type, &actor_id, "ban",
+                );
+                Self::insert_audit_on(&mut tx, &entry).await?;
+            }
+            Ok::<_, PrefixdError>(tx)
         })
         .await
-        .map_err(|_| sqlx::Error::PoolTimedOut)??;
-        sqlx::query("SET LOCAL lock_timeout = '5s'")
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("SET LOCAL statement_timeout = '5s'")
-            .execute(&mut *tx)
-            .await?;
-        let row = sqlx::query_as::<_, MitigationRow>(
-            "SELECT * FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
-        )
-        .bind(expected.mitigation_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(PrefixdError::MitigationNotFound(expected.mitigation_id))?;
-        let current = Mitigation::from_row(row)?;
-        if &current != expected || !current.is_active() {
-            return Err(PrefixdError::BanAdmissionChanged);
-        }
-        // A dropped unban future can leave COMMIT running after the process
-        // mutex releases. Its transaction locks this row before inserting its
-        // intent; a new statement sees that intent after our lock wait ends.
-        let withdrawing: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL)",
-        )
-        .bind(current.mitigation_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if withdrawing {
-            return Err(PrefixdError::BanAdmissionChanged);
-        }
-        Self::update_mitigation_on(&mut tx, m).await?;
-        Self::record_ban_mitigation_on(&mut tx, m).await?;
-        // A detector ban that clears a deferral audits it in the same
-        // transaction (ADR 036 §3).
-        if let Some(deferred) = &current.deferred_by {
-            let (actor_type, actor_id) = match actor {
-                CreationActor::Operator(id) => (ActorType::Operator, id.clone()),
-                CreationActor::Detector {
-                    actor_type,
-                    actor_id,
-                    ..
-                } => (*actor_type, actor_id.clone()),
-            };
-            let entry = crate::observability::AuditEntry::unban_deferral_cleared(
-                m, deferred, actor_type, &actor_id, "ban",
+        .map_err(|_| {
+            tracing::error!(
+                mitigation_id = %expected.mitigation_id,
+                "mitigation extension timed out"
             );
-            Self::insert_audit_on(&mut tx, &entry).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+            PrefixdError::Internal("mitigation extension timed out".into())
+        })??;
+        Self::commit_held(tx, fence).await
     }
 
     async fn extend_flowspec_lifetime(
@@ -1616,12 +1718,8 @@ impl RepositoryTrait for Repository {
         use crate::domain::LifetimeExtensionOutcome;
 
         // Bound preparation, but never cancel an in-flight COMMIT.
-        let (tx, outcome) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.pool.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED").await?;
-            sqlx::query("SET LOCAL statement_timeout = '4s'")
-                .execute(&mut *tx).await?;
-            sqlx::query("SET LOCAL lock_timeout = '3s'")
-                .execute(&mut *tx).await?;
+        let (tx, outcome) = self.prepare_write("extend_flowspec_lifetime", false, "lifetime update timed out; refresh mitigation and audit before retrying", async |db| {
+            let mut tx = db.write_transaction(3000, 4000).await?;
             // Protect both a registered row and the absent-row mock case from
             // registration/transfer while this bounded update is in progress.
             sqlx::query("LOCK TABLE speaker_pop_bindings IN SHARE MODE")
@@ -1731,17 +1829,23 @@ impl RepositoryTrait for Repository {
                 extended,
             };
             Ok::<_, PrefixdError>((tx, outcome))
-        }).await.map_err(|_| PrefixdError::Internal(
-            "lifetime update timed out; refresh mitigation and audit before retrying".into(),
-        ))??;
-        tx.commit().await?;
+        }).await?;
+        self.commit_prepared(
+            "extend_flowspec_lifetime",
+            request.expected.mitigation_id,
+            None,
+            tx,
+            Some((fence, request.fence_epoch)),
+        )
+        .await?;
         Ok(outcome)
     }
 
     async fn get_mitigation(&self, id: Uuid) -> Result<Option<Mitigation>> {
-        let mut connection = self.bounded_read_connection().await?;
-        let row = sqlx::query_as::<_, MitigationRow>(
-            r#"
+        self.read_phase("get_mitigation", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row = sqlx::query_as::<_, MitigationRow>(
+                r#"
             SELECT mitigation_id, scope_hash, pop, customer_id, service_id, victim_ip, vector,
                    match_json, action_type, action_params_json, status,
                    created_at, updated_at, expires_at, withdrawn_at,
@@ -1752,14 +1856,16 @@ impl RepositoryTrait for Repository {
                    deferred_unban_reason, deferred_unban_at
             FROM mitigations WHERE mitigation_id = $1
             "#,
-        )
-        .bind(id)
-        .fetch_optional(&mut *connection)
-        .await?;
-        match row {
-            Some(r) => Ok(Some(Mitigation::from_row(r)?)),
-            None => Ok(None),
-        }
+            )
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            match row {
+                Some(r) => Ok(Some(Mitigation::from_row(r)?)),
+                None => Ok(None),
+            }
+        })
+        .await
     }
 
     async fn find_active_by_scope(
@@ -3911,6 +4017,7 @@ mod unban_plan_under_lock {
     //! ADR 036: a pending immutable withdrawal wins over an in-hold deferral,
     //! and a new deferral versions the row it changes.
     use super::*;
+    use crate::db::turn_tests::while_waiting;
     use crate::domain::{
         ActionParams, AttackEventInput, AttackVector, DeferredUnban, MatchCriteria,
         MitigationIntent, PreparedDetectorDeferral, UnbanCommitGuard, UnbanPlanOutcome,
@@ -3992,40 +4099,6 @@ mod unban_plan_under_lock {
                 .expect("the ban records the hold"),
             already_deferred: false,
         }
-    }
-
-    /// Runs `meanwhile` once a statement like `query` waits for a lock, then
-    /// returns the writer's result. The wait is shorter than the writer's
-    /// five-second lock timeout; a writer that never waits fails at once.
-    async fn while_waiting<T: std::fmt::Debug>(
-        pool: &PgPool,
-        query: &str,
-        writer: impl Future<Output = T>,
-        meanwhile: impl Future<Output = ()>,
-    ) -> T {
-        tokio::pin!(writer);
-        let waiting = async {
-            while !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE $1 AND pid <> pg_backend_pid())",
-            )
-            .bind(query)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-            {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::select! {
-            result = &mut writer => panic!("the writer never waited for the lock: {result:?}"),
-            seen = tokio::time::timeout(Duration::from_secs(3), waiting) => {
-                seen.expect("the writer waits for the lock");
-            }
-        }
-        meanwhile.await;
-        tokio::time::timeout(Duration::from_secs(10), writer)
-            .await
-            .expect("the writer finishes")
     }
 
     #[tokio::test]

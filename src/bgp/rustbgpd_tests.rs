@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{CapturedLogs, capture};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
@@ -92,9 +93,9 @@ impl pb::control_service_server::ControlService for Fake {
             _ => {}
         }
         let daemon_version = match self.mode.load(SeqCst) {
-            23 => "0.82.0",
-            24 => "0.83.0",
-            25 => "0.84.0-dev",
+            23 => "0.87.0",
+            24 => "0.88.0",
+            25 => "0.89.0-dev",
             _ => "observed-daemon-version",
         };
         Ok(Response::new(pb::HealthResponse {
@@ -151,7 +152,7 @@ async fn startup_refuses_a_daemon_older_than_the_minimum_contract() {
         .to_string();
     assert_eq!(
         error,
-        "rustbgpd 0.82.0 is older than the minimum 0.83.0; upgrade the speaker first"
+        "rustbgpd 0.87.0 is older than the minimum 0.88.0; upgrade the speaker first"
     );
     // No version, an unreadable one or a failed read refuses too, without upstream detail.
     for (mode, expected) in [
@@ -417,9 +418,15 @@ impl pb::rib_service_server::RibService for Fake {
                     ..Default::default()
                 }),
         );
+        let total_count = received_routes.len() as u64;
         Ok(Response::new(pb::ListFlowSpecResponse {
             received_view: self.mode.load(SeqCst) != 6,
             received_routes,
+            total_count,
+            page_version: Some(pb::RoutePageVersion {
+                epoch: 1,
+                generation: 7,
+            }),
             ..Default::default()
         }))
     }
@@ -456,7 +463,10 @@ impl pb::neighbor_service_server::NeighborService for Fake {
                 },
             );
         }
-        Ok(Response::new(pb::ListNeighborsResponse { neighbors }))
+        Ok(Response::new(pb::ListNeighborsResponse {
+            neighbors,
+            ..Default::default()
+        }))
     }
 }
 
@@ -1282,7 +1292,7 @@ async fn tls_client_refuses_a_tls12_only_speaker() {
 
 #[tokio::test]
 async fn tls_client_negotiates_p384_with_a_classical_speaker() {
-    // rustbgpd v0.86.0 and older: ring's X25519, P-256 and P-384.
+    // A TLS-terminating proxy that offers only X25519, P-256 and P-384.
     use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519};
     let (config, mut server) = tls_policy_speaker(
         &[&rustls::version::TLS12, &rustls::version::TLS13],
@@ -1937,43 +1947,16 @@ fn every_connect_cause_is_documented() {
     }
 }
 
-/// Captured JSON log lines.
-#[derive(Clone, Default)]
-struct LogCapture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogCapture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl LogCapture {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
 /// A reconnect failure names its cause in the retry log and the final error,
 /// and neither carries endpoint userinfo, credential paths or the token.
 #[tokio::test]
 async fn reconnect_failure_names_the_cause_without_secrets() {
-    // With a single live dispatcher, tracing-core computes the interest of a
-    // callsite first reached on another test's thread from that thread's
-    // default, which disables it here too. A second live one makes it
-    // consult every live dispatcher.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let logs = LogCapture::default();
-    let writer = logs.clone();
-    let _guard = tracing::subscriber::set_default(
+    let logs = CapturedLogs::default();
+    let _guard = capture(
         tracing_subscriber::fmt()
             .json()
             .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || writer.clone())
+            .with_writer(logs.clone())
             .finish(),
     );
     // Every credential file sits under a canary path.
@@ -2088,8 +2071,6 @@ struct UnicastFake {
     /// Report the requested family as releasing on every page, and end each
     /// family with an empty terminal page, as a daemon mid-release does.
     releasing: Arc<std::sync::atomic::AtomicBool>,
-    /// Omit `selection_release`, as a daemon that predates it does.
-    no_release_status: Arc<std::sync::atomic::AtomicBool>,
     /// While releasing, hold every page read that does not opt in, as
     /// rustbgpd's release fence does, and signal `held`.
     holds_unopted: Arc<std::sync::atomic::AtomicBool>,
@@ -2370,15 +2351,13 @@ impl pb::rib_service_server::RibService for UnicastFake {
             REPEATED_TOKEN => "page-1".into(),
             _ => format!("page-{next}"),
         };
-        // A current daemon reports release state on every page; an older one omits it.
-        let selection_release =
-            (!self.no_release_status.load(SeqCst)).then(|| pb::SelectionReleaseState {
-                releasing_families: if releasing {
-                    vec![request.afi_safi]
-                } else {
-                    vec![]
-                },
-            });
+        let selection_release = Some(pb::SelectionReleaseState {
+            releasing_families: if releasing {
+                vec![request.afi_safi]
+            } else {
+                vec![]
+            },
+        });
         Ok(Response::new(pb::ListRoutesResponse {
             routes,
             next_page_token,
@@ -2579,17 +2558,6 @@ async fn blackhole_read_ignores_release_state_and_returns_every_route() {
         7,
         "five routes and two empty final pages"
     );
-    server.abort();
-}
-
-/// A daemon that predates release state reads as it did before.
-#[tokio::test]
-async fn blackhole_read_without_release_state_is_unchanged() {
-    let (speaker, fake, server) = unicast_speaker().await;
-    let expected = seed_blackholes(&speaker).await;
-    fake.no_release_status.store(true, SeqCst);
-    assert_eq!(speaker.list_blackholes().await.unwrap().routes, expected);
-    assert_eq!(fake.pages.load(SeqCst), 5, "one route per page");
     server.abort();
 }
 

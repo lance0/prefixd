@@ -1507,12 +1507,12 @@ unchanged. A successful response is saved desired intent, not proof of speaker
 retention, export or router enforcement. Expiry still requires a running
 controller. See the [operator workflow](../how-to/extending-mitigations.md).
 
-Read-only lifetime preparation has a five-second budget covering lifecycle-lock
-and pool acquisition. Each database read uses a server statement deadline within
-that remaining budget, preserving any shorter server limit. Each read runs in a
-read-only transaction that rolls back when it finishes or is interrupted, so
-retries cannot strand blocked queries or shared pool slots. The atomic expiry/audit update and COMMIT use the
-ordinary repository outside this cancellable read-only preparation.
+Lifetime extension has five seconds from queuing for the lifecycle lock through
+preparing the atomic expiry and audit update. Pool acquisition and reads count
+against the same budget. Each read uses a read-only transaction with a server
+statement deadline that preserves any shorter server limit. If time runs out
+before commit, the transaction rolls back. The controller waits for the commit
+reply outside this budget. A lost reply does not prove that the update failed.
 
 ### Get Mitigation
 
@@ -1612,15 +1612,20 @@ or overlong reason returns `400` with
 }
 ```
 
-Withdrawal intent is saved before calling the speaker. An uncertain speaker
-reply, including no answer within the three-second
+After acquiring the lifecycle lock, the controller allows five seconds for
+database reads and write preparation per mitigation, including each bulk item.
+It reserves the last second for recording completion. This is not a response
+deadline: speaker calls and commit acknowledgments do not count against it.
+
+The controller saves withdrawal intent before calling the speaker. A `500`
+before that write can leave no request to retry. Once saved, an uncertain
+speaker reply, including no answer within the three-second
 [interactive deadline](speaker-backends.md#interactive-speaker-deadline), or a
-database completion failure leaves cleanup pending; reconciliation
-retries it, including after a controller restart. The mitigation keeps its
-previous status until deletion and the terminal-state/audit transaction succeed.
-A `500` can also come before intent is saved, when the mitigation lookup or the
-intent write fails; then nothing is pending. After a `500`, re-read the
-mitigation for its status.
+timeout preparing completion leaves the original request for reconciliation,
+even after restart. The mitigation keeps its previous status until deletion
+and the terminal-state/audit transaction succeed. A lost commit reply can
+also produce a `500` even if the write succeeded. Check the mitigation and
+audit before retrying. Bulk withdrawal reports failures per item under `200`.
 Pending cleanup is excluded from announcement repair. The original principal
 and reason are retained when the scheduler completes the request; the legacy
 `operator_id` request field does not override the authenticated principal.
@@ -3085,6 +3090,8 @@ and returns `500`. Public liveness at `/v1/health` remains available; unknown
 paths return `404` without loading a session.
 
 `mode` is the configured controller operation mode, `dry-run` or `enforced`.
+`database` is `connected`, or `error: unavailable` when the health read cannot
+reach PostgreSQL; the database error itself stays in the controller log.
 Lease states `renewal_failing` and `expired`, or `renewal_overdue: true`, make
 the top-level `status` `degraded` unless a successful intent read confirmed
 that no owned leased mitigation remains. A lost controller fence takes
@@ -4260,6 +4267,14 @@ Structured errors follow this format:
 
 `retry_after_seconds` is only present for rate-limit responses.
 
+When the database could not complete a request, `error` is the fixed message:
+
+```
+The database could not complete the request; check the current state before retrying.
+```
+
+The database's own error text stays in the controller log. Check current mitigations, events and audit entries before retrying. Per-item errors in batch event, Alertmanager and webhook responses use the same fixed message. The admission preview and scrubber API keep their own fixed messages for failures they hide.
+
 Some handlers intentionally return status-only errors (no JSON body), especially for simple auth/CRUD failures.
 
 ### Common Error Codes
@@ -4395,6 +4410,10 @@ the controller has taken the fence back:
 - A [bulk withdrawal](#bulk-withdraw-mitigations) still answers `200` with a
   result for each ID in order. The interrupted ID and the ones after it report
   `withdrawal failed`.
+- A scrubber diversion creation or withdrawal answers `503`, even if it was
+  already saved. The active controller drains a saved diversion and completes a
+  saved withdrawal, so list the diversions before you retry. In dry-run a saved
+  simulation is not listed and needs no cleanup: create it again.
 - A [safelist addition](#add-to-safelist) still answers `201`. It lists the
   mitigations it finished withdrawing and sets `withdrawal_error`.
 
@@ -4515,7 +4534,7 @@ see [failed sign-ins](../how-to/oidc.md#failed-sign-ins).
 
 All reads require authentication; manual mutations and preview require Admin.
 The feature is disabled by default and needs the rustbgpd backend; every
-supported rustbgpd (0.83.0 or later) has the guarded methods. Detector and
+supported rustbgpd (0.88.0 or later) has the guarded methods. Detector and
 playbook requests cannot choose a scrubber target.
 
 | Method and path | Meaning |

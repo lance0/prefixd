@@ -41,6 +41,7 @@ pub async fn request_id(mut req: Request<Body>, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{CapturedLogs, capture};
     use axum::{Router, middleware::from_fn, routing::get};
     use std::sync::Arc;
     use tokio::sync::Notify;
@@ -55,12 +56,11 @@ mod tests {
         use crate::db::MockRepository;
         use axum::http::{StatusCode, header};
 
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let _subscriber = tracing::subscriber::set_default(
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
             tracing_subscriber::fmt()
                 .json()
-                .with_writer(Arc::new(log.reopen().unwrap()))
+                .with_writer(logs.clone())
                 .finish(),
         );
 
@@ -115,7 +115,7 @@ mod tests {
             LARGE
         );
 
-        let output = std::fs::read_to_string(log.path()).unwrap();
+        let output = logs.text();
         let warning = output
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
@@ -128,12 +128,7 @@ mod tests {
     /// current there: the next task would log as that request.
     #[tokio::test]
     async fn a_waiting_request_leaves_no_current_span() {
-        // With a single live dispatcher, tracing-core computes the interest of a
-        // callsite first reached on another test's thread from that thread's
-        // default, which disables it here too. A second live one makes it
-        // consult every live dispatcher.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let _subscriber = capture(tracing_subscriber::registry());
         let gate = Arc::new(Notify::new());
         let opened = gate.clone();
         let app = Router::new()

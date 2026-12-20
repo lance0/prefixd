@@ -35,6 +35,27 @@ fn export(address: &str, interface: &str) -> pb::PathExportDispositionEntry {
 }
 
 #[test]
+fn missing_rib_counts_do_not_make_a_current_session_stale() {
+    for status in [
+        pb::NeighborRibStatus::Timeout,
+        pb::NeighborRibStatus::Unavailable,
+    ] {
+        let mut row = addressed("192.0.2.1", "", pb::SessionState::Established);
+        row.rib_status = status as i32;
+        row.prefixes_sent = None;
+        row.negotiated_session = Some(pb::NegotiatedSessionState {
+            notification_graceful_restart: Some(true),
+            ..Default::default()
+        });
+        let peer = decode_peer_status(row.clone()).unwrap();
+        assert!(peer.state.is_established());
+        assert_eq!(peer.address, "192.0.2.1");
+        row.stale = true;
+        assert!(decode_peer_status(row).is_err());
+    }
+}
+
+#[test]
 fn numbered_peers_keep_their_existing_identity() {
     for address in ["192.0.2.1", "2001:db8::1"] {
         let peer =

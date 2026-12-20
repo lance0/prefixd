@@ -116,6 +116,9 @@ fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
         Ok(value) => (status, Json(value)).into_response(),
         Err(error) => {
             let code = error.status_code();
+            if code.is_server_error() {
+                crate::api::handlers::log_server_error(&error, "scrubber operation");
+            }
             let text = if code.is_server_error() {
                 "scrubber operation could not be confirmed".into()
             } else {
@@ -198,7 +201,8 @@ pub async fn preview(
 ) -> std::result::Result<Response, StatusCode> {
     let actor = admin(&principal)?;
     let result=async {
-        let candidate=state.scrubber.prepare(&state,&req,&actor).await?;
+        let turn=state.fence.begin_turn()?;
+        let candidate=state.scrubber.prepare(&state,&req,&actor,&turn).await?;
         let confirmation=ScrubberController::confirmation(&candidate)?;
         let readiness=state.scrubber.profiles().await.remove(&candidate.profile.id);
         Ok(DiversionPreview { candidate,confirmation,readiness,evidence:"Preview only; no rule reserved or speaker mutation sent. Withdrawal returns traffic to ordinary routing." })
@@ -342,18 +346,18 @@ mod tests {
     use super::*;
     use crate::config::{AuthMode, BgpMode, Inventory, Playbooks, Settings, parse_yaml};
     use crate::db::MockRepository;
+    use crate::test_support::{CapturedLogs, capture};
     use tracing::Instrument;
 
     /// A scrubber mutation runs in a spawned task. Its log lines keep the
     /// request's ID without entering the span on this thread.
     #[tokio::test]
     async fn detached_work_keeps_the_request_span() {
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let _subscriber = tracing::subscriber::set_default(
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
             tracing_subscriber::fmt()
                 .json()
-                .with_writer(Arc::new(log.reopen().unwrap()))
+                .with_writer(logs.clone())
                 .finish(),
         );
         let mut settings: Settings =
@@ -380,12 +384,59 @@ mod tests {
         .await;
         assert!(result.is_ok());
 
-        let output = std::fs::read_to_string(log.path()).unwrap();
+        let output = logs.text();
         let line = output
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .find(|line| line["fields"]["message"] == "scrubber change recorded")
             .unwrap_or_else(|| panic!("no scrubber line in {output}"));
         assert_eq!(line["span"]["request_id"], "seed-scrubber-change", "{line}");
+    }
+
+    #[tokio::test]
+    async fn non_database_server_error_is_logged_once_with_the_fixed_body() {
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let response = response::<serde_json::Value>(
+            Err(PrefixdError::Internal(
+                "non-database scrubber failure".into(),
+            )),
+            StatusCode::OK,
+        );
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("non-database scrubber failure"), "{body}");
+        assert!(
+            body.contains("scrubber operation could not be confirmed"),
+            "{body}"
+        );
+        let text = logs.text();
+        assert_eq!(
+            text.matches("non-database scrubber failure").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_is_not_logged_as_a_scrubber_failure() {
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let response = response::<serde_json::Value>(Err(PrefixdError::Standby), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(logs.text().is_empty(), "{}", logs.text());
     }
 }

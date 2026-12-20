@@ -69,7 +69,7 @@ mod tests {
     use std::{
         io::{Read, Write},
         net::SocketAddr,
-        sync::{Arc, Mutex},
+        sync::Arc,
         time::Duration,
     };
 
@@ -84,40 +84,24 @@ mod tests {
 
     use super::*;
     use crate::fixture_tls;
+    use crate::test_support::{CapturedLogs, capture as capture_with};
 
-    #[derive(Clone, Default)]
-    struct LogCapture(Arc<Mutex<Vec<u8>>>);
-
-    impl Write for LogCapture {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Captures this thread's debug events. Every test here installs it before
-    /// its first handshake: tracing caches a callsite's interest from the
-    /// first thread to reach it, and a concurrent test without a debug
-    /// subscriber would otherwise turn the handshake events off for all.
-    fn capture_logs() -> (LogCapture, tracing::subscriber::DefaultGuard) {
-        let capture = LogCapture::default();
-        let writer = capture.clone();
-        let guard = tracing::subscriber::set_default(
+    /// Captures this thread's debug events.
+    fn capture_logs() -> (CapturedLogs, tracing::subscriber::DefaultGuard) {
+        let capture = CapturedLogs::default();
+        let guard = capture_with(
             tracing_subscriber::fmt()
                 .json()
                 .with_max_level(tracing::Level::DEBUG)
-                .with_writer(move || writer.clone())
+                .with_writer(capture.clone())
                 .finish(),
         );
         (capture, guard)
     }
 
     /// The fields of each captured event with this message.
-    fn events(capture: &LogCapture, message: &str) -> Vec<Value> {
-        let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    fn events(capture: &CapturedLogs, message: &str) -> Vec<Value> {
+        let output = capture.text();
         output
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())

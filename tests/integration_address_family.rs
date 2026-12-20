@@ -939,6 +939,7 @@ async fn detector_prefix_police_never_renews_a_saved_portless_discard() {
         &state.settings.quotas,
         &state.settings.blackhole,
         &prefixd::observability::CreationActor::Operator("admin".into()),
+        None,
     )
     .await
     .unwrap();

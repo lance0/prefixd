@@ -181,6 +181,11 @@ impl Turn {
         self.ensure().err().unwrap_or(error)
     }
 
+    /// The fence epoch this turn belongs to.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// The same turn for a repository check before COMMIT.
     pub(crate) fn held(&self) -> HeldEpoch<'_> {
         (&self.fence, self.epoch)
@@ -431,6 +436,10 @@ impl FlowSpecAnnouncer for FencedAnnouncer {
     }
 }
 
+/// Adds and renewals check the turn that selected their rows because a stale
+/// window could recreate a withdrawn rule or shorten a newer window's lease.
+/// Deleting names the exact rule and revision; issuing a window and reading are
+/// bounded or side-effect free; ordinary lease renewal is unfenced by design.
 #[async_trait]
 impl crate::bgp::GuardedFlowSpecSpeaker for FencedAnnouncer {
     async fn issue_window(&self, owner: &str, seconds: u32) -> Result<crate::bgp::IssuedWindow> {
@@ -446,12 +455,13 @@ impl crate::bgp::GuardedFlowSpecSpeaker for FencedAnnouncer {
         rule: &crate::bgp::GuardedRule,
         window: crate::bgp::GuardedStamp,
         seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<crate::bgp::GuardedStamp> {
-        self.fence.ensure_active()?;
+        auth.turn().ensure_for(&self.fence)?;
         self.inner
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?
-            .add_guarded(rule, window, seconds)
+            .add_guarded(rule, window, seconds, auth)
             .await
     }
     async fn renew_guarded(
@@ -460,12 +470,13 @@ impl crate::bgp::GuardedFlowSpecSpeaker for FencedAnnouncer {
         generation: crate::bgp::GuardedStamp,
         window: crate::bgp::GuardedStamp,
         seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<u32> {
-        self.fence.ensure_active()?;
+        auth.turn().ensure_for(&self.fence)?;
         self.inner
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?
-            .renew_guarded(owner, generation, window, seconds)
+            .renew_guarded(owner, generation, window, seconds, auth)
             .await
     }
     async fn delete_guarded(&self, rule: &crate::bgp::GuardedRule) -> Result<()> {
@@ -936,6 +947,166 @@ mod tests {
         fn blackhole(&self) -> Option<&dyn BlackholeSpeaker> {
             Some(self)
         }
+    }
+
+    #[derive(Default)]
+    struct GuardedRecorder {
+        issues: std::sync::atomic::AtomicUsize,
+        adds: std::sync::atomic::AtomicUsize,
+        renews: std::sync::atomic::AtomicUsize,
+        deletes: std::sync::atomic::AtomicUsize,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl FlowSpecWriter for GuardedRecorder {
+        async fn announce(&self, _: &FlowSpecRule, _: AddAuth<'_>) -> Result<()> {
+            Err(PrefixdError::Internal("ordinary announce".into()))
+        }
+        async fn withdraw(&self, _: &FlowSpecRule, _: &Turn) -> Result<()> {
+            Err(PrefixdError::Internal("ordinary withdraw".into()))
+        }
+    }
+
+    impl FlowSpecAnnouncer for GuardedRecorder {
+        fn backend(&self) -> &'static str {
+            "mock"
+        }
+        fn guarded_flowspec(&self) -> Option<&dyn crate::bgp::GuardedFlowSpecSpeaker> {
+            Some(self)
+        }
+    }
+
+    #[async_trait]
+    impl crate::bgp::GuardedFlowSpecSpeaker for GuardedRecorder {
+        async fn issue_window(&self, _: &str, seconds: u32) -> Result<crate::bgp::IssuedWindow> {
+            self.issues
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::bgp::IssuedWindow {
+                stamp: crate::bgp::GuardedStamp {
+                    incarnation: 1,
+                    sequence: 1,
+                },
+                remaining_ms: seconds * 1000,
+            })
+        }
+        async fn add_guarded(
+            &self,
+            _: &crate::bgp::GuardedRule,
+            _: crate::bgp::GuardedStamp,
+            _: u32,
+            _: AddAuth<'_>,
+        ) -> Result<crate::bgp::GuardedStamp> {
+            self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::bgp::GuardedStamp {
+                incarnation: 1,
+                sequence: 1,
+            })
+        }
+        async fn renew_guarded(
+            &self,
+            _: &str,
+            _: crate::bgp::GuardedStamp,
+            _: crate::bgp::GuardedStamp,
+            _: u32,
+            _: AddAuth<'_>,
+        ) -> Result<u32> {
+            self.renews
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(30_000)
+        }
+        async fn delete_guarded(&self, _: &crate::bgp::GuardedRule) -> Result<()> {
+            self.deletes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn guarded_inventory(&self) -> Result<crate::bgp::GuardedInventory> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Default::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_add_and_renew_refuse_a_lost_turn_but_other_calls_stay_as_they_were() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let inner = Arc::new(GuardedRecorder::default());
+        let fence = Arc::new(ControllerFence::new(true));
+        let old = fence.begin_turn().unwrap();
+        fence.set(false);
+        fence.set(true);
+        let writer = FencedAnnouncer::new(inner.clone(), fence.clone());
+        let speaker = writer.guarded_flowspec().unwrap();
+        let rule = crate::bgp::GuardedRule {
+            nlri: FlowSpecNlri {
+                dst_prefix: "192.0.2.1/32".into(),
+                protocol: Some(6),
+                dst_ports: vec![443],
+                ..Default::default()
+            },
+            route_targets: vec![],
+            target: Some("192.0.2.99".parse().unwrap()),
+            redirect_route_target: None,
+            owner: "prefixd.scrub.a".into(),
+            revision: 1,
+            export_community: None,
+        };
+        let stamp = crate::bgp::GuardedStamp {
+            incarnation: 1,
+            sequence: 1,
+        };
+        let stale = fixture::auth_in(&old);
+        assert!(matches!(
+            speaker.add_guarded(&rule, stamp, 30, stale).await,
+            Err(PrefixdError::Standby)
+        ));
+        assert!(matches!(
+            speaker
+                .renew_guarded("prefixd.scrub.a", stamp, stamp, 30, stale)
+                .await,
+            Err(PrefixdError::Standby)
+        ));
+        let unrelated_fence = Arc::new(ControllerFence::new(true));
+        unrelated_fence.set(false);
+        unrelated_fence.set(true);
+        let unrelated = unrelated_fence.begin_turn().unwrap();
+        assert_eq!(unrelated.epoch, fence.epoch().unwrap());
+        let auth = fixture::auth_in(&unrelated);
+        assert!(matches!(
+            speaker.add_guarded(&rule, stamp, 30, auth).await,
+            Err(PrefixdError::Standby)
+        ));
+        assert!(matches!(
+            speaker
+                .renew_guarded("prefixd.scrub.a", stamp, stamp, 30, auth)
+                .await,
+            Err(PrefixdError::Standby)
+        ));
+        assert_eq!(
+            inner.adds.load(SeqCst) + inner.renews.load(SeqCst),
+            0,
+            "no stale guarded add or renewal reached the inner speaker"
+        );
+        // The accepted gap: these calls stay guarded only by active state or
+        // exact revision, not by the selecting turn.
+        speaker.issue_window("prefixd.scrub.a", 30).await.unwrap();
+        speaker.delete_guarded(&rule).await.unwrap();
+        assert_eq!(
+            (inner.issues.load(SeqCst), inner.deletes.load(SeqCst)),
+            (1, 1)
+        );
+        fence.set(false);
+        speaker.guarded_inventory().await.unwrap();
+        assert_eq!(inner.reads.load(SeqCst), 1, "reads stay available");
+
+        fence.set(true);
+        let fresh = fence.begin_turn().unwrap();
+        let auth = fixture::auth_in(&fresh);
+        speaker.add_guarded(&rule, stamp, 30, auth).await.unwrap();
+        speaker
+            .renew_guarded("prefixd.scrub.a", stamp, stamp, 30, auth)
+            .await
+            .unwrap();
+        assert_eq!((inner.adds.load(SeqCst), inner.renews.load(SeqCst)), (1, 1));
     }
 
     /// Production wraps every backend in the fence, so the bounded variants must

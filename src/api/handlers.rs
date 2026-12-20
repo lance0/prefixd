@@ -1,4 +1,6 @@
 mod lifetime;
+#[cfg(all(test, feature = "test-utils"))]
+mod withdraw_budget_tests;
 pub use lifetime::{
     __path_extend_mitigation, ExtendMitigationRequest, ExtendMitigationResponse, extend_mitigation,
 };
@@ -901,7 +903,13 @@ async fn persist_new_mitigation(
     mitigation.origin_mode = Some(state.settings.mode);
     state
         .repo
-        .admit_mitigation(mitigation, &quotas, &state.settings.blackhole, actor)
+        .admit_mitigation(
+            mitigation,
+            &quotas,
+            &state.settings.blackhole,
+            actor,
+            Some(turn.held()),
+        )
         .await
         .map_err(|error| turn.refuse(error))
         .inspect_err(|error| {
@@ -1039,11 +1047,21 @@ async fn publish_mitigation_created(
     }
 }
 
+fn withdrawal_repo(state: &AppState) -> crate::error::Result<Arc<dyn crate::db::RepositoryTrait>> {
+    // An unsaved request needs an operator retry. Once saved, reconciliation
+    // can finish it, so reserve just the last second for completion.
+    state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
+        None,
+        std::time::Duration::from_secs(1),
+    ))
+}
+
 /// Caller holds the lifecycle mutex. The delete makes one bounded attempt, so a
 /// wedged speaker cannot freeze ingest: a timeout leaves the withdrawal pending
 /// with its recorded intent for reconciliation to complete.
 async fn withdraw_and_notify(
     state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
     mitigation: &Mitigation,
     actor_type: &str,
     actor: &str,
@@ -1057,7 +1075,7 @@ async fn withdraw_and_notify(
         ));
     }
     let request = crate::domain::request_withdrawal_at(
-        state.repo.as_ref(),
+        repo,
         mitigation,
         false,
         actor_type,
@@ -1069,7 +1087,7 @@ async fn withdraw_and_notify(
         Some(turn.held()),
     )
     .await?;
-    complete_withdrawal(state, &request, turn).await
+    complete_withdrawal(state, repo, &request, turn).await
 }
 
 /// Caller holds the lifecycle mutex. Make one bounded delete attempt for a
@@ -1078,12 +1096,13 @@ async fn withdraw_and_notify(
 /// `turn` ended right after it, but then another controller announces it.
 async fn complete_withdrawal(
     state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
     request: &crate::domain::WithdrawalRequest,
     turn: &Turn,
 ) -> crate::error::Result<Mitigation> {
     let binding = state.verified_speaker_binding()?;
     let mitigation = crate::domain::finish_withdrawal_request(
-        state.repo.as_ref(),
+        repo,
         state.announcer.as_ref(),
         state.is_dry_run(),
         request,
@@ -1684,7 +1703,7 @@ async fn complete_unban_targets(
     let mut failure = None;
     for (completed, request) in requests.iter().enumerate() {
         turn.ensure()?;
-        match complete_withdrawal(state, request, turn).await {
+        match complete_withdrawal(state, state.repo.as_ref(), request, turn).await {
             Ok(mitigation) => {
                 tracing::info!(mitigation_id = %mitigation.mitigation_id,
                     victim_ip = %mitigation.victim_ip, "withdrew mitigation via detector unban");
@@ -1693,8 +1712,9 @@ async fn complete_unban_targets(
                 tracing::warn!(mitigation_id = %request.mitigation_id, %error,
                     "detector unban delete failed; it and the rest stay pending");
                 failure = Some(PrefixdError::WithdrawalIncomplete(format!(
-                    "{completed} of {} deletes completed; the rest are pending: {error}",
-                    requests.len()
+                    "{completed} of {} deletes completed; the rest are pending: {}",
+                    requests.len(),
+                    error.public_message()
                 )));
                 break;
             }
@@ -1845,7 +1865,7 @@ async fn audit_refusal(
         (grant.actor_type(), grant.actor_id()),
         outcome.as_str(),
         &guardrail,
-        &error.to_string(),
+        &error.public_message(),
         stored,
     );
     if let Err(audit_error) = state.repo.insert_audit(&entry).await {
@@ -1865,6 +1885,8 @@ async fn record_event_outcome(
     if turn.ensure().is_err() {
         return;
     }
+    // This limit covers the write's COMMIT too, so a write reported as timed out
+    // may still land. It is evidence only: it selects no mitigation.
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
         state
@@ -2097,8 +2119,15 @@ async fn admit_ban(
                         .is_err_and(|error| error.status_code().is_server_error())
                 })
                 .unwrap_or(0);
-            if let Err(error) = owners.swap_remove(index) {
-                return Err(AppError(error));
+            if let Err(returned) = owners.swap_remove(index) {
+                for error in owners {
+                    if let Err(error) = error
+                        && error.status_code().is_server_error()
+                    {
+                        log_server_error(&error, "event rule owner lookup");
+                    }
+                }
+                return Err(AppError(returned));
             }
         }
     }
@@ -2498,7 +2527,7 @@ async fn admit_ban(
             if matches!(e, PrefixdError::NoPlaybookFound(_)) {
                 trace.outcome = Some(EventOutcomeRecord::new(
                     EventOutcome::NoPlaybook,
-                    Some(e.to_string()),
+                    Some(e.public_message()),
                     Vec::new(),
                 ));
             } else {
@@ -2532,6 +2561,7 @@ async fn admit_ban(
     let mut rules = Vec::with_capacity(decision.intents.len());
     let mut first_error = None;
     let mut first_later_server_error = None;
+    let mut database_rule_failures = Vec::new();
     let mut created_any = false;
     for (intent, owner) in decision.intents.into_iter().zip(owners) {
         let scope = intent.match_criteria.clone();
@@ -2578,7 +2608,7 @@ async fn admit_ban(
                 }
                 state
                     .repo
-                    .extend_mitigation_for_event(&expected, &existing, &actor)
+                    .extend_mitigation_for_event(&expected, &existing, &actor, Some(turn.held()))
                     .await?;
                 if let Some(lease) = state.lease.as_deref() {
                     lease.observe_leased_write(&existing);
@@ -2618,18 +2648,20 @@ async fn admit_ban(
                 )
                 .await?
             } else {
-                if let Err(e) = guardrails
+                if let Err(error) = guardrails
                     .validate(&intent, state.repo.as_ref(), is_safelisted)
                     .await
                 {
                     // Nothing is committed for this rule yet.
                     turn.ensure()?;
-                    let reason = guardrail_reason(&e);
-                    crate::observability::metrics::GUARDRAIL_REJECTIONS
-                        .with_label_values(&[&reason])
-                        .inc();
-                    tracing::warn!(error = %e, "guardrail rejected mitigation");
-                    return Err(e);
+                    if matches!(error, PrefixdError::GuardrailViolation(_)) {
+                        let reason = guardrail_reason(&error);
+                        crate::observability::metrics::GUARDRAIL_REJECTIONS
+                            .with_label_values(&[&reason])
+                            .inc();
+                        tracing::warn!(error = %error, "guardrail rejected mitigation");
+                    }
+                    return Err(error);
                 }
 
                 let mut mitigation = Mitigation::from_intent_at(
@@ -2681,6 +2713,10 @@ async fn admit_ban(
                 if let PrefixdError::RetiredAtAdmission(message) = &error {
                     trace.retired.get_or_insert_with(|| message.clone());
                 }
+                let public_reason = error.public_message();
+                if matches!(error, PrefixdError::Database(_)) {
+                    database_rule_failures.push(error.to_string());
+                }
                 if matches!(
                     error,
                     PrefixdError::GuardrailViolation(GuardrailError::LifetimeCapExceeded { .. })
@@ -2725,7 +2761,7 @@ async fn admit_ban(
                                 "quota_type": quota_type,
                                 "current": current,
                                 "max": max,
-                                "reason": error.to_string(),
+                                "reason": public_reason.clone(),
                             }),
                         );
                         if turn.ensure().is_ok()
@@ -2745,7 +2781,7 @@ async fn admit_ban(
                     action_type,
                     quota_type,
                     mitigation_id: None,
-                    reason: Some(error.to_string()),
+                    reason: Some(public_reason),
                     announcement_outcome: None,
                 });
                 if first_error.is_none() {
@@ -2779,8 +2815,11 @@ async fn admit_ban(
                 .with_label_values(&[event.source.as_str(), "guardrail"])
                 .inc();
         }
+        let returned = matches!(error, PrefixdError::Database(_)).then(|| error.to_string());
+        log_rule_database_failures(database_rule_failures, returned.as_deref());
         return Err(AppError(error));
     }
+    log_rule_database_failures(database_rule_failures, None);
 
     trace.outcome = Some(EventOutcomeRecord::new(
         if state.is_dry_run() {
@@ -3014,7 +3053,7 @@ pub async fn list_events(
             outcomes,
         })
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_error)?;
 
     let has_more = events.len() > limit as usize;
     if has_more {
@@ -3140,7 +3179,7 @@ pub async fn list_mitigations(
             &params,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_error)?;
 
     let has_more = mitigations.len() > limit as usize;
     if has_more {
@@ -3220,7 +3259,7 @@ pub async fn get_mitigation(
         .repo
         .get_mitigation(id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(internal_error)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let mut response = MitigationResponse::from(&mitigation);
@@ -3652,10 +3691,21 @@ pub async fn withdraw_mitigation(
     }
 
     let _mitigation_guard = state.mitigation_lock.lock().await;
-    let found = state.repo.get_mitigation(id).await;
+    let failure = |error: PrefixdError| {
+        let status = error.status_code();
+        if status.is_server_error() && !matches!(error, PrefixdError::Standby) {
+            tracing::error!(mitigation_id = %id, %status, %error, "withdrawal failed");
+        }
+        status
+    };
+    let repo = withdrawal_repo(&state).map_err(failure)?;
+    let found = repo.get_mitigation(id).await;
     turn.ensure().map_err(|error| error.status_code())?;
     let mitigation = found
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| {
+            failure(error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     if !mitigation.is_active() {
@@ -3664,6 +3714,7 @@ pub async fn withdraw_mitigation(
 
     let mitigation = withdraw_and_notify(
         &state,
+        repo.as_ref(),
         &mitigation,
         "operator",
         &operator_id,
@@ -3671,7 +3722,7 @@ pub async fn withdraw_mitigation(
         &turn,
     )
     .await
-    .map_err(|error| turn.refuse(error).status_code())?;
+    .map_err(|error| failure(turn.refuse(error)))?;
 
     tracing::info!(
         mitigation_id = %mitigation.mitigation_id,
@@ -3726,7 +3777,11 @@ async fn bulk_withdraw_one(
     turn.ensure().map_err(stopped)?;
     let _mitigation_guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(stopped)?;
-    let found = state.repo.get_mitigation(id).await;
+    let repo = withdrawal_repo(state).map_err(|error| {
+        tracing::error!(mitigation_id = %id, %error, "bulk withdrawal storage unavailable");
+        "internal error".to_string()
+    })?;
+    let found = repo.get_mitigation(id).await;
     turn.ensure().map_err(stopped)?;
     let mitigation = found
         .map_err(|error| {
@@ -3739,6 +3794,7 @@ async fn bulk_withdraw_one(
     }
     withdraw_and_notify(
         state,
+        repo.as_ref(),
         &mitigation,
         "operator",
         operator_id,
@@ -4060,7 +4116,7 @@ pub async fn ingest_events_batch(
                 status: "rejected".to_string(),
                 mitigation_id: None,
                 mitigation_ids: Vec::new(),
-                error: Some(err.to_string()),
+                error: Some(err.public_message()),
             });
             continue;
         }
@@ -4105,6 +4161,7 @@ pub async fn ingest_events_batch(
             }
             Err(AppError(err)) => {
                 rejected += 1;
+                log_database_error(&err, "batch event");
                 results.push(BatchEventResult {
                     announcement_outcome: None,
                     index,
@@ -4112,7 +4169,7 @@ pub async fn ingest_events_batch(
                     status: "rejected".to_string(),
                     mitigation_id: None,
                     mitigation_ids: Vec::new(),
-                    error: Some(err.to_string()),
+                    error: Some(err.public_message()),
                 });
             }
         }
@@ -4156,13 +4213,50 @@ pub async fn require_active_controller(
 
 // Error handling
 
+/// Logs a database driver failure once, where its public text replaces it in
+/// an answer. The display text stays in the log for diagnosis. A budget timeout
+/// was already logged with its operation, phase and cause.
+pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
+    if matches!(error, PrefixdError::Database(_)) {
+        tracing::error!(error = %error, %context, "database request failed");
+    }
+}
+
+/// Logs the failure behind a generic server error once when its answer hides
+/// the error text.
+pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
+    match error {
+        PrefixdError::Standby | PrefixdError::DatabaseBudgetExceeded => {}
+        PrefixdError::Database(_) => log_database_error(error, context),
+        _ => tracing::error!(error = %error, %context, "request failed"),
+    }
+}
+
+/// Logs the failure behind a status-only 500 answer, once.
+pub(crate) fn internal_error(error: PrefixdError) -> StatusCode {
+    log_server_error(&error, "status-only request");
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+fn log_rule_database_failures(failures: Vec<String>, returned: Option<&str>) {
+    let mut skipped = false;
+    for full_error in failures {
+        if !skipped && returned == Some(full_error.as_str()) {
+            skipped = true;
+            continue;
+        }
+        tracing::error!(error = %full_error, "event rule rejected: database request failed");
+    }
+}
+
 pub(crate) struct AppError(pub(crate) PrefixdError);
 
 impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
         let status = self.0.status_code();
+        log_database_error(&self.0, "request");
         let body = Json(ErrorResponse {
-            error: self.0.to_string(),
+            error: self.0.public_message(),
             event_outcome: match &self.0 {
                 PrefixdError::DuplicateEvent { outcome, .. } => Some(outcome.clone()),
                 _ => None,
@@ -4175,6 +4269,30 @@ impl IntoResponse for AppError {
             },
         });
         (status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod error_response_tests {
+    use super::AppError;
+    use crate::error::PrefixdError;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn public_error_conversion_does_not_log_a_budget_timeout_again() {
+        let logs = crate::test_support::CapturedLogs::default();
+        let _guard = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let response = AppError(PrefixdError::DatabaseBudgetExceeded).into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(logs.text().is_empty(), "{}", logs.text());
     }
 }
 
@@ -6821,6 +6939,7 @@ playbooks:
         // An operator withdrawal removes the other 8-port rule.
         let operator = super::withdraw_and_notify(
             &f.state,
+            f.state.repo.as_ref(),
             &get(&f, ids[1]).await,
             "operator",
             "op",
@@ -7899,6 +8018,7 @@ mod unban_hold_tests {
         let operation_id = row.deferred_by.clone().unwrap().operation_id;
         let withdrawn = super::withdraw_and_notify(
             &f.state,
+            f.state.repo.as_ref(),
             &row,
             "operator",
             "alice",

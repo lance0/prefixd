@@ -202,7 +202,7 @@ pub async fn check_lease_startup(
     let lease = speaker.capabilities().blackhole_lease;
     if leased_flowspec && !lease {
         return Err(PrefixdError::Config(format!(
-            "bgp.rustbgpd.leased_flowspec requires the rustbgpd injection lease (0.83.0 or later), \
+            "bgp.rustbgpd.leased_flowspec requires the rustbgpd injection lease (0.88.0 or later), \
              which the {} speaker does not provide, or the lease probe failed (see the preceding \
              warning)",
             speaker.backend()
@@ -501,8 +501,14 @@ pub async fn admit_blackhole(
     mitigation.signal_group_id = signal_group_id;
     mitigation.activate();
     mitigation.origin_mode = Some(settings.mode);
-    repo.admit_mitigation(&mitigation, &settings.quotas, config, actor)
-        .await?;
+    repo.admit_mitigation(
+        &mitigation,
+        &settings.quotas,
+        config,
+        actor,
+        Some(turn.held()),
+    )
+    .await?;
     if let Some(lease) = lease {
         lease.observe_leased_write(&mitigation);
     }
@@ -1343,9 +1349,15 @@ mod tests {
             );
             flowspec.customer_id = Some("customer-a".into());
             flowspec.activate();
-            repo.admit_mitigation(&flowspec, &settings.quotas, &settings.blackhole, &actor())
-                .await
-                .unwrap();
+            repo.admit_mitigation(
+                &flowspec,
+                &settings.quotas,
+                &settings.blackhole,
+                &actor(),
+                None,
+            )
+            .await
+            .unwrap();
             admit(&repo, &settings, &owned, intent("203.0.113.10/32"))
                 .await
                 .unwrap();
@@ -1377,17 +1389,29 @@ mod tests {
             second.match_criteria.dst_prefix = "203.0.113.8/32".into();
             second.scope_hash = second.match_criteria.compute_scope_hash();
             assert!(matches!(
-                repo.admit_mitigation(&second, &settings.quotas, &settings.blackhole, &actor())
-                    .await,
+                repo.admit_mitigation(
+                    &second,
+                    &settings.quotas,
+                    &settings.blackhole,
+                    &actor(),
+                    None
+                )
+                .await,
                 Err(PrefixdError::GuardrailViolation(
                     GuardrailError::QuotaExceeded { .. }
                 ))
             ));
             flowspec.withdraw(Some("release FlowSpec slot".into()));
             repo.update_mitigation(&flowspec).await.unwrap();
-            repo.admit_mitigation(&second, &settings.quotas, &settings.blackhole, &actor())
-                .await
-                .unwrap();
+            repo.admit_mitigation(
+                &second,
+                &settings.quotas,
+                &settings.blackhole,
+                &actor(),
+                None,
+            )
+            .await
+            .unwrap();
         }
     }
 
@@ -2050,12 +2074,12 @@ mod tests {
             leased_flowspec: true,
             ..Default::default()
         });
-        // An older daemon: the probe never confirmed the lease.
+        // The lease probe failed: leased startup is refused.
         let error = check_lease_startup(&settings, &speaker, &repo, OWNER)
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("0.83.0"), "{error}");
+        assert!(error.contains("0.88.0"), "{error}");
         assert!(error.contains("lease probe failed"), "{error}");
         speaker.inner.live_lease(OWNER).await.unwrap();
         check_lease_startup(&settings, &speaker, &repo, OWNER)
