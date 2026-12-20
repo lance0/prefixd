@@ -693,8 +693,8 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
 #[tokio::test]
 async fn cli_status_survives_an_unreadable_mode() {
     let health = serde_json::json!({
-        "status": "healthy", "bgp_sessions": {}, "active_mitigations": 0,
-        "database": "connected", "gobgp": { "status": "connected" }
+        "status": "degraded", "bgp_sessions": {}, "active_mitigations": null,
+        "database": "error: unavailable", "gobgp": { "status": "connected" }
     });
     for (health_status, settings_status, expected) in [
         (StatusCode::OK, StatusCode::FORBIDDEN, 0),
@@ -756,10 +756,18 @@ async fn cli_status_survives_an_unreadable_mode() {
             );
             if format == "json" {
                 let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-                assert_eq!(json["status"], "healthy", "{case}");
+                assert_eq!(json["status"], "degraded", "{case}");
+                assert_eq!(
+                    json.get("active_mitigations"),
+                    Some(&serde_json::Value::Null)
+                );
                 assert!(json.get("mode").is_none(), "{case}: {stdout}");
             } else {
-                assert!(stdout.contains("Status: healthy"), "{case}: {stdout}");
+                assert!(stdout.contains("Status: degraded"), "{case}: {stdout}");
+                assert!(
+                    stdout.contains("Active Mitigations: unavailable"),
+                    "{case}: {stdout}"
+                );
                 assert!(stdout.contains("Mode: unavailable"), "{case}: {stdout}");
             }
         }

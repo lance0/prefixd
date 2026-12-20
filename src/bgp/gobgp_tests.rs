@@ -432,7 +432,7 @@ impl Fake {
                 polls.fetch_add(1, SeqCst);
                 polled.notify_one();
                 if stream_error {
-                    return Some((Err(Status::data_loss("error after rows")), ()));
+                    return Some((Err(Status::data_loss("private-gobgp-secret")), ()));
                 }
                 match tail {
                     Tail::Finish => None,
@@ -710,14 +710,9 @@ async fn either_family_failure_fails_whole_inventory() {
         }
         requests.push((failed_afi, Err(Status::unavailable("family failed"))));
         let (speaker, _server) = serve(inventory(requests)).await;
-        assert!(
-            speaker
-                .list_active()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("family failed")
-        );
+        let error = speaker.list_active().await.unwrap_err().to_string();
+        assert!(!error.contains("family failed"));
+        assert!(error.contains("Unavailable"));
     }
 }
 
@@ -727,22 +722,65 @@ async fn valid_rows_then_stream_error_fail_inventory_and_peers() {
     fake.stream_error = true;
     fake.peers = vec![peer_row("192.0.2.1", 6)];
     let (speaker, _server) = serve(fake).await;
+    for error in [
+        speaker.list_active().await.unwrap_err(),
+        speaker.session_status().await.unwrap_err(),
+    ] {
+        assert!(!error.to_string().contains("private-gobgp-secret"));
+        assert!(error.to_string().contains("DataLoss"));
+    }
+}
+
+#[tokio::test]
+async fn health_detail_redacts_gobgp_stream_status() {
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    let (speaker, _server) = serve(Fake {
+        peers: vec![peer_row("192.0.2.1", 6)],
+        stream_error: true,
+        ..Default::default()
+    })
+    .await;
+    let mut settings: crate::config::Settings =
+        crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+    settings.http.auth.mode = crate::config::AuthMode::None;
+    let state = crate::AppState::new(
+        settings,
+        crate::config::Inventory::new(vec![]),
+        crate::config::Playbooks { playbooks: vec![] },
+        Arc::new(crate::db::MockRepository::new()),
+        Arc::new(speaker),
+        ".".into(),
+    )
+    .unwrap();
+    let response = crate::api::create_test_router(state)
+        .oneshot(
+            http::Request::get("/v1/health/detail")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
     assert!(
-        speaker
-            .list_active()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("error after rows")
+        !std::str::from_utf8(&body)
+            .unwrap()
+            .contains("private-gobgp-secret")
     );
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["status"], "degraded");
+    assert_eq!(json["gobgp"]["status"], "error");
     assert!(
-        speaker
-            .session_status()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("error after rows")
+        json["gobgp"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("DataLoss")
     );
+    assert_eq!(json["bgp_sessions"], serde_json::json!({}));
 }
 
 #[tokio::test]

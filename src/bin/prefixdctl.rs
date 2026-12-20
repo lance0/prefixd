@@ -499,7 +499,7 @@ fn parse_reason(value: &str) -> Result<String, String> {
 struct HealthResponse {
     status: String,
     bgp_sessions: std::collections::HashMap<String, String>,
-    active_mitigations: u32,
+    active_mitigations: Option<u32>,
     database: String,
     gobgp: ComponentHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1387,7 +1387,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
         OutputFormat::Table => {
             println!("Status: {}", health.status);
             println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
-            println!("Active Mitigations: {}", health.active_mitigations);
+            match health.active_mitigations {
+                Some(count) => println!("Active Mitigations: {count}"),
+                None => println!("Active Mitigations: unavailable"),
+            }
             if let Some(speaker) = &health.speaker {
                 println!("Speaker: {}", speaker.backend);
                 match &speaker.daemon {

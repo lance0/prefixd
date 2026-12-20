@@ -185,6 +185,9 @@ or takes more than 3 seconds, body included, status prints `Mode: unavailable`, 
 stderr, and still reports the health it read; the exit code follows the
 health request alone.
 
+If the active count is unknown, `status` prints `Active Mitigations: unavailable`
+and JSON reports `active_mitigations: null`.
+
 ### Check for Updates
 
 ```bash

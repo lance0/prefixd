@@ -432,6 +432,62 @@ async fn confirmed(
     request.confirmation = Some(ScrubberController::confirmation(&row).unwrap());
     request
 }
+#[tokio::test(start_paused = true)]
+async fn health_detail_bounds_independent_count_and_profile_waits() {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let (state, repo, _) = fixture(OperationMode::DryRun).await;
+    let app = crate::api::create_test_router(state.clone());
+    for (database, profiles) in [(true, false), (false, true), (true, true)] {
+        repo.stall_active_count.store(database, SeqCst);
+        let _busy = profiles.then(|| state.scrubber.runtime.try_lock().unwrap());
+        for path in ["/v1/health", "/v1/ready", "/v1/health/detail"] {
+            let start = Instant::now();
+            let response = tokio::time::timeout(
+                Duration::from_secs(6),
+                app.clone()
+                    .oneshot(Request::get(path).body(Body::empty()).unwrap()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(response.status(), 200);
+            let bytes = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if path != "/v1/health/detail" {
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                assert_eq!(
+                    json["status"],
+                    if path == "/v1/ready" { "ready" } else { "ok" }
+                );
+                continue;
+            }
+            assert_eq!(start.elapsed(), Duration::from_secs(3));
+            assert_eq!(json["status"], "degraded");
+            assert_eq!(
+                json["database"],
+                if database {
+                    "error: unavailable"
+                } else {
+                    "connected"
+                }
+            );
+            assert_eq!(
+                json.get("active_mitigations"),
+                Some(&serde_json::json!((!database).then_some(0)))
+            );
+            assert_eq!(
+                json["speaker"].get("scrubbers_unavailable"),
+                profiles.then_some(&serde_json::Value::Bool(true))
+            );
+            assert_eq!(json["speaker"]["scrubbers"].get("a").is_some(), !profiles);
+        }
+    }
+}
+
 async fn ready(state: &AppState) {
     let mut runtime = state.scrubber.runtime.lock().await;
     runtime.initialized = true;

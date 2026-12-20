@@ -237,6 +237,24 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn health_detail_deadline_includes_authentication() {
+        let f = fixture(AuthMode::Credentials);
+        let token = f
+            .repo
+            .mint_token_for_test("reader", TokenScope::Operator, None);
+        *f.repo.lookup_delay.lock().unwrap() = LOOKUP;
+        let start = Instant::now();
+        let request = Request::get("/v1/health/detail")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, _, body) = send(&f.app, request).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
+        assert!(body.get("speaker").is_none());
+    }
+
     /// A slow database must not reject a detector event that arrived on time.
     #[tokio::test(start_paused = true)]
     async fn a_slow_lookup_uses_none_of_the_limit() {

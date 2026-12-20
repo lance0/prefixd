@@ -1,5 +1,14 @@
 # Upgrade Guide
 
+## After 0.30.0
+
+Update health checks and `prefixdctl` before upgrading the controller.
+A failed database read returns `active_mitigations: null` rather than zero.
+Treat `speaker.scrubbers_unavailable: true` as unknown, not disabled.
+See [health detail](../reference/api.md#health-detail-authenticated).
+
+## Earlier releases
+
 Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). It requires
 rustbgpd v0.88.0; upgrade the speaker first. Migration 028 is one-way and needs
 every controller on the database stopped, and the controller refuses

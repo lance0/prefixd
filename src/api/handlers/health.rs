@@ -33,8 +33,9 @@ pub struct HealthResponse {
     uptime_seconds: u64,
     /// BGP session states by peer name
     bgp_sessions: std::collections::HashMap<String, String>,
-    /// Number of active mitigations
-    active_mitigations: u32,
+    /// Number of active mitigations, null when the database read failed.
+    #[schema(required = true)]
+    active_mitigations: Option<u32>,
     /// Database connectivity status: `connected`, or `error: unavailable` with the error in the controller log
     database: String,
     /// Peer observation status (legacy field name)
@@ -70,6 +71,9 @@ pub struct SpeakerHealth {
     daemon: DaemonHealthObservation,
     #[serde(skip_serializing_if = "Option::is_none")]
     scrubbers: Option<std::collections::HashMap<String, crate::scrubber::ProfileState>>,
+    /// Enabled, but the profile snapshot could not be read before the deadline.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    scrubbers_unavailable: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -167,15 +171,9 @@ fn resolve_auth_mode(state: &AppState) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-async fn check_health_status(
+async fn observe_peers(
     state: &AppState,
-) -> (
-    String,
-    std::collections::HashMap<String, String>,
-    u32,
-    String,
-    ComponentHealth,
-) {
+) -> (std::collections::HashMap<String, String>, ComponentHealth) {
     let observation = match state.announcer.peer_observer() {
         // Interactive read: the adapter's durable retry budget would hold the request.
         Some(observer) => Some(
@@ -217,26 +215,12 @@ async fn check_health_status(
         }
     };
 
-    let (active, db_status, db_error) = match state.repo.count_active_global().await {
-        Ok(count) => (count, "connected".to_string(), false),
-        Err(e) => {
-            tracing::warn!(error = %e, "database health check failed");
-            (0, "error: unavailable".to_string(), true)
-        }
-    };
-
     let bgp_map: std::collections::HashMap<_, _> = sessions
         .into_iter()
         .map(|s| (s.name, s.state.to_string()))
         .collect();
 
-    let status = if db_error || gobgp_health.status == "error" {
-        "degraded"
-    } else {
-        "healthy"
-    };
-
-    (status.to_string(), bgp_map, active, db_status, gobgp_health)
+    (bgp_map, gobgp_health)
 }
 
 /// Public health endpoint: minimal info safe for unauthenticated access
@@ -309,7 +293,8 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     path = "/v1/health/detail",
     tag = "health",
     responses(
-        (status = 200, description = "Detailed health status", body = HealthResponse)
+        (status = 200, description = "Detailed health status", body = HealthResponse),
+        (status = 503, description = "Health request deadline or credential store unavailable")
     )
 )]
 pub async fn health_detail(
@@ -318,11 +303,34 @@ pub async fn health_detail(
 ) -> Result<impl IntoResponse, StatusCode> {
     require_auth(&principal)?;
 
-    let ((mut status, bgp_map, active, db_status, gobgp_health), daemon, vpn_families) = tokio::join!(
-        check_health_status(&state),
+    let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
+    let ((bgp_map, gobgp_health), daemon, vpn_families, count, scrubbers) = tokio::join!(
+        observe_peers(&state),
         observe_daemon_health(&state),
-        observe_vpn_families(&state)
+        observe_vpn_families(&state),
+        tokio::time::timeout_at(deadline, state.repo.count_active_global()),
+        async {
+            if state.settings.scrubber.enabled {
+                tokio::time::timeout_at(deadline, state.scrubber.profiles())
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        }
     );
+    let scrubbers_unavailable = state.settings.scrubber.enabled && scrubbers.is_none();
+    let active = match count {
+        Ok(Ok(count)) => Some(count),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "database health check failed");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("database health check timed out");
+            None
+        }
+    };
     // Read from the reconciler's snapshot: health never reads export itself.
     let blackhole_exports = state.announcer.export_observer().map(|_| {
         state
@@ -354,24 +362,36 @@ pub async fn health_detail(
                 crate::domain::LeaseState::RenewalFailing | crate::domain::LeaseState::Expired
             ) || lease.renewal_overdue)
     });
-    if daemon.status == "error" || daemon.ready == Some(false) || export_degraded || lease_degraded
+    let status = if !state.fence.is_active() {
+        "standby"
+    } else if active.is_none()
+        || scrubbers_unavailable
+        || gobgp_health.status == "error"
+        || daemon.status == "error"
+        || daemon.ready == Some(false)
+        || vpn_families.iter().any(|family| family.status == "error")
+        || export_degraded
+        || lease_degraded
     {
-        status = "degraded".into();
-    }
-    // Another controller holds this POP's fence; this one mutates nothing.
-    if !state.fence.is_active() {
-        status = "standby".into();
-    }
+        "degraded"
+    } else {
+        "healthy"
+    };
 
     Ok(Json(HealthResponse {
-        status,
+        status: status.into(),
         mode: state.settings.mode.as_str(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         pop: state.settings.pop.clone(),
         uptime_seconds: state.start_time.elapsed().as_secs(),
         bgp_sessions: bgp_map,
         active_mitigations: active,
-        database: db_status,
+        database: if active.is_some() {
+            "connected"
+        } else {
+            "error: unavailable"
+        }
+        .into(),
         gobgp: gobgp_health,
         speaker: SpeakerHealth {
             vpn_families,
@@ -385,11 +405,8 @@ pub async fn health_detail(
             blackhole_exports,
             flowspec_exports,
             daemon,
-            scrubbers: if state.settings.scrubber.enabled {
-                Some(state.scrubber.profiles().await)
-            } else {
-                None
-            },
+            scrubbers,
+            scrubbers_unavailable,
         },
         auth_mode: resolve_auth_mode(&state),
     }))

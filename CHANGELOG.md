@@ -7,12 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Allow an unknown active count.** Update `prefixdctl` and
+  [health checks](docs/how-to/upgrading.md#after-0300) to accept
+  `active_mitigations: null` when PostgreSQL cannot answer.
+
 ### Changed
 
 - **Scheduler database waits are bounded per rule.** A slow lookup or write
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See
   [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
+
+### Fixed
+
+- **Health detail stops waiting after five seconds.** A slow database or
+  scrubber no longer hides other observations. GoBGP errors report the
+  operation and status code without exposing the speaker's message.
 
 ## [0.30.0] - 2026-12-20
 
