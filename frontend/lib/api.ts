@@ -1325,8 +1325,8 @@ function requireVpnAcknowledgement(preview: FlowSpecAdmissionPreview, scope: str
   }
 }
 
-export async function createVpnFlowSpec(scope: string, rule: CreateFlowSpecRequest): Promise<Mitigation> {
-  const preview = await previewVpnFlowSpec(scope, rule)
+export async function createVpnFlowSpec(scope: string, rule: CreateFlowSpecRequest, checked?: FlowSpecAdmissionPreview): Promise<Mitigation> {
+  const preview = checked ?? await previewVpnFlowSpec(scope, rule)
   requireVpnAcknowledgement(preview, scope, false)
 
   if (rule.action === "mark" && (preview.candidate?.action.action_type !== "mark" || preview.candidate.action.dscp !== rule.dscp)) throw new Error("The controller did not acknowledge the requested DSCP marking action.")
@@ -1336,9 +1336,9 @@ export async function createVpnFlowSpec(scope: string, rule: CreateFlowSpecReque
   return requireMutationField(response, "mitigation_id")
 }
 
-export async function createSourceOnlyVpn(request: SourceOnlyVpnRequest): Promise<Mitigation> {
+export async function createSourceOnlyVpn(request: SourceOnlyVpnRequest, checked?: FlowSpecAdmissionPreview): Promise<Mitigation> {
   if (request.confirm_destination_any !== true) throw new Error("Confirm that this rule affects every destination in the VPN.")
-  requireVpnAcknowledgement(await previewSourceOnlyVpn(request), request.scope, true)
+  requireVpnAcknowledgement(checked ?? await previewSourceOnlyVpn(request), request.scope, true)
 
   const response = await fetchApi<Mitigation>("/v1/vpn/source-rules", { method: "POST", body: JSON.stringify(request) })
 

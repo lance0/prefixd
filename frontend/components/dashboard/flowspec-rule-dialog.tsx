@@ -410,6 +410,8 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   const [error, setError] = useState<string | null>(null)
   const [admission, setAdmission] = useState<FlowSpecAdmissionPreview | null>(null)
   const [admissionError, setAdmissionError] = useState<string | null>(null)
+  const [pendingWarning, setPendingWarning] = useState<string | null>(null)
+  const [pendingPreview, setPendingPreview] = useState<FlowSpecAdmissionPreview | null>(null)
   const [isChecking, setIsChecking] = useState(false)
   const admissionGeneration = useRef(0)
 
@@ -461,6 +463,8 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     admissionGeneration.current += 1
     setAdmission(null)
     setAdmissionError(null)
+    setPendingWarning(null)
+    setPendingPreview(null)
     setIsChecking(false)
   }
 
@@ -523,24 +527,27 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     }
   }
 
-  const handleSubmit = async (event: FormEvent) => {
-    event.preventDefault()
-    setSubmitted(true)
+  const requestPreview = () => form.sourceOnly ? previewSourceOnlyVpn(sourceRequest())
+    : scopeName !== "global" ? previewVpnFlowSpec(scopeName, toRequest(form))
+      : previewFlowSpecAdmission(toRequest(form))
 
-    if (!isValid || isSubmitting) return
-    invalidateAdmission()
+  const createRule = async (preview: FlowSpecAdmissionPreview | null) => {
     setIsSubmitting(true)
     setError(null)
+    setPendingWarning(null)
+    setPendingPreview(null)
 
     try {
-      const mitigation = form.sourceOnly ? await createSourceOnlyVpn(sourceRequest())
-        : scopeName !== "global" ? await createVpnFlowSpec(scopeName, toRequest(form))
+      const mitigation = form.sourceOnly ? await createSourceOnlyVpn(sourceRequest(), preview ?? undefined)
+        : scopeName !== "global" ? await createVpnFlowSpec(scopeName, toRequest(form), preview ?? undefined)
           : await createMitigation(toRequest(form))
 
       if (mitigation.announcement_outcome === "unconfirmed") {
         toast.warning("Rule intent saved; announcement unconfirmed", {
           description: "Intent is saved for reconciliation. Check speaker state and mitigation details.",
         })
+      } else if (!form.sourceOnly && mitigation.customer_id === null) {
+        toast.warning("Destination belongs to no customer; rule saved", { description: form.victimIp })
       } else {
         toast.success("Rule created", { description: form.sourceOnly ? `Source ${form.srcPrefix} to any destination in ${scopeName}` : form.victimIp })
       }
@@ -556,6 +563,78 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     } finally {
       setIsSubmitting(false)
     }
+  }
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault()
+    setSubmitted(true)
+
+    if (!isValid || isSubmitting) return
+    invalidateAdmission()
+    setError(null)
+    setIsSubmitting(true)
+    const generation = ++admissionGeneration.current
+    const vpn = form.sourceOnly || scopeName !== "global"
+    let preview: FlowSpecAdmissionPreview | null = null
+
+    try {
+      preview = await requestPreview()
+
+      if (generation !== admissionGeneration.current) {
+        setIsSubmitting(false)
+
+        return
+      }
+
+      setAdmission(preview)
+    } catch (e) {
+      if (generation !== admissionGeneration.current) {
+        setIsSubmitting(false)
+
+        return
+      }
+
+      const message = e instanceof Error ? e.message : "Admission check unavailable. Retry the check."
+      setAdmissionError(message)
+
+      if (vpn) {
+        setError(message)
+        setIsSubmitting(false)
+
+        return
+      }
+    }
+
+    if (preview) {
+      if (preview.outcome === "refused") {
+        setError(preview.reason ?? "Admission was refused.")
+        setIsSubmitting(false)
+
+        return
+      }
+
+      if (preview.outcome === "unavailable" && vpn) {
+        setError(preview.reason ?? "Admission check unavailable. Retry the check.")
+        setIsSubmitting(false)
+
+        return
+      }
+
+      if (preview.warning) {
+        setPendingWarning(preview.warning)
+        setPendingPreview(preview)
+        setIsSubmitting(false)
+
+        return
+      }
+    }
+
+    await createRule(preview)
+  }
+
+  const handleCreateAnyway = async () => {
+    if (!pendingPreview || isSubmitting) return
+    await createRule(pendingPreview)
   }
 
   const fieldError = (field: keyof RuleForm, id: string) => {
@@ -914,16 +993,29 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
             }} disabled={isSubmitting}>
               Cancel
             </Button>
-            <Button type="submit" size="sm" disabled={isSubmitting || (form.sourceOnly === true && form.confirmDestinationAny !== true)}>
-              {isSubmitting ? (
-                <>
-                  <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
-                  Submitting…
-                </>
-              ) : (
-                "Create rule"
-              )}
-            </Button>
+            {pendingWarning ? (
+              <Button type="button" size="sm" onClick={handleCreateAnyway} disabled={isSubmitting}>
+                {isSubmitting ? (
+                  <>
+                    <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
+                    Submitting…
+                  </>
+                ) : (
+                  "Create anyway"
+                )}
+              </Button>
+            ) : (
+              <Button type="submit" size="sm" disabled={isSubmitting || (form.sourceOnly === true && form.confirmDestinationAny !== true)}>
+                {isSubmitting ? (
+                  <>
+                    <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
+                    Submitting…
+                  </>
+                ) : (
+                  "Create rule"
+                )}
+              </Button>
+            )}
           </DialogFooter>
         </form>
       </DialogContent>

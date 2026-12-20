@@ -1945,4 +1945,70 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
     }
+
+    #[tokio::test]
+    async fn create_audit_records_destination_ownership_for_destination_rules_only() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+
+        let fixture = Fixture::new(Fixture::settings(), FlowSpecMatchSupport::ALL);
+        let (status, created) = fixture
+            .post("/v1/mitigations", &request("203.0.112.10"))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let audit = fixture.repo.list_audit(&all()).await.unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "create")
+            .expect("owned creation audit entry");
+        assert_eq!(entry.details["destination_owned"], true);
+
+        let fixture = Fixture::new(Fixture::settings(), FlowSpecMatchSupport::ALL);
+        let (status, created) = fixture
+            .post("/v1/mitigations", &request("2001:db9::10"))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let audit = fixture.repo.list_audit(&all()).await.unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "create")
+            .expect("unowned IPv6 creation audit entry");
+        assert_eq!(entry.details["customer_id"], serde_json::Value::Null);
+        assert_eq!(entry.details["destination_owned"], false);
+
+        let fixture = Fixture::new(vpn_settings(), FlowSpecMatchSupport::ALL);
+        let (status, created) = fixture
+            .post(
+                "/v1/vpn/mitigations",
+                &json!({"scope":"TRANSIT", "rule": request("203.0.112.10")}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let audit = fixture.repo.list_audit(&all()).await.unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "create")
+            .expect("VPN destination creation audit entry");
+        assert_eq!(entry.details["destination_owned"], true);
+
+        let fixture = Fixture::new(vpn_settings(), FlowSpecMatchSupport::ALL);
+        let (status, created) = fixture
+            .post(
+                "/v1/vpn/source-rules",
+                &source_only_request("TRANSIT", "198.51.100.0/24"),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let audit = fixture.repo.list_audit(&all()).await.unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "create")
+            .expect("source-only creation audit entry");
+        assert!(
+            entry.details.get("destination_owned").is_none(),
+            "{:?}",
+            entry.details
+        );
+    }
 }

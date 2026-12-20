@@ -71,9 +71,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Warn when a manual rule protects an unowned address.** Manual FlowSpec
   previews, global and VPN-scoped, add an optional `warning` when a single
   destination address belongs to no customer; creation still succeeds and its
-  `create` audit entry records `destination_owned: false`. Unmanaged CIDRs
-  remain refused. `prefixdctl mitigations create` prints the warning before
-  creating, and the manual form shows it before submission.
+  `create` audit entry records `destination_owned: false`. Owned destination
+  rules, including detector rules, record `destination_owned: true`;
+  source-only VPN rules omit it. Unmanaged CIDRs remain refused.
+  `prefixdctl mitigations create` prints the warning before creating, and the
+  manual form requires confirmation before creating a warned rule.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run

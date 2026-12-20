@@ -136,6 +136,28 @@ describe("optional controller admission check", () => {
     expect(screen.queryByText("Controller checks passed")).not.toBeInTheDocument()
   })
 
+  it("requires confirmation when a direct submit preview warns and warns after create", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory; the rule can still be created."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }))
+    controller.route("POST", "/v1/mitigations", () => json({ mitigation_id: "unowned", customer_id: null }, 201))
+    const view = await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    expect(await screen.findByRole("button", { name: "Create anyway" })).toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent(warning)
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    expect(controller.calls("POST", "/v1/mitigations/preview")).toHaveLength(1)
+    fireEvent.click(screen.getByRole("button", { name: "Create anyway" }))
+    await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/unowned"))
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+    expect(controller.calls("POST", "/v1/mitigations/preview")).toHaveLength(1)
+    expect(await screen.findByText("Destination belongs to no customer; rule saved")).toBeInTheDocument()
+    expect(screen.queryByText("Rule created")).not.toBeInTheDocument()
+  })
+
   it("shows an unowned-address warning in the form before creation", async () => {
     const warning = "Address 198.51.100.10 belongs to no customer in the inventory; the rule can still be created."
     controller.route("POST", "/v1/mitigations/preview", () => json({
