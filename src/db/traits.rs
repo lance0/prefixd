@@ -168,8 +168,9 @@ pub trait RepositoryTrait: Send + Sync {
         ))
     }
     /// One lifecycle acquisition. Bounds get_mitigation, active inventory,
-    /// pending_withdrawal and preparation of begin/finish withdrawal and
-    /// lifetime extension. A COMMIT is never part of a cancellable phase.
+    /// pending withdrawal lists and operations, safelist checks, victim history,
+    /// and preparation of begin/finish withdrawal, speaker audit and lifetime
+    /// extension. A COMMIT is never part of a cancellable phase.
     fn for_lifecycle(
         self: Arc<Self>,
         _budget: super::DbBudget,
@@ -318,6 +319,13 @@ pub trait RepositoryTrait: Send + Sync {
 
     // Audit Log
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()>;
+    /// Record an accepted speaker mutation using the turn's completion allowance.
+    async fn insert_speaker_audit(
+        &self,
+        entry: &AuditEntry,
+        mitigation_id: Uuid,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<()>;
     async fn list_audit(&self, params: &ListParams) -> Result<Vec<AuditEntry>> {
         self.list_audit_filtered(&AuditListParams {
             pagination: params.clone(),

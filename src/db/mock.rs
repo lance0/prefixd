@@ -1319,6 +1319,16 @@ impl RepositoryTrait for MockRepository {
             .collect())
     }
 
+    async fn insert_speaker_audit(
+        &self,
+        entry: &AuditEntry,
+        _mitigation_id: Uuid,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<()> {
+        fence.0.ensure_epoch(fence.1)?;
+        self.insert_audit(entry).await
+    }
+
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
         #[cfg(test)]
         run_once(&self.on_audit);

@@ -175,9 +175,6 @@ pub async fn announce_blackhole(
 ) -> Result<BlackholeAnnouncement> {
     let rule = blackhole_rule(mitigation)?;
     let route = rule.route()?;
-    let speaker = announcer.blackhole().ok_or_else(|| {
-        PrefixdError::Internal("speaker does not support blackhole routes".into())
-    })?;
     let safelisted = repo
         .is_safelisted(&route.prefix().addr().to_string())
         .await?;
@@ -188,18 +185,49 @@ pub async fn announce_blackhole(
             withdraw_safelisted(repo, announcer, false, mitigation, binding, policy, turn).await?;
         return Ok(BlackholeAnnouncement::Withdrawn(Box::new(withdrawn)));
     }
+    Ok(
+        match add_checked_blackhole(
+            repo, announcer, mitigation, &rule, &route, lease, policy, clock, turn,
+        )
+        .await?
+        {
+            Some(outcome) => BlackholeAnnouncement::Announced(outcome),
+            None => BlackholeAnnouncement::Expired,
+        },
+    )
+}
+
+/// The caller checked this frozen route against the safelist under the lifecycle lock.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Share the checked route and the original lease, clock and turn between admission and repair"
+)]
+pub(crate) async fn add_checked_blackhole(
+    repo: &dyn RepositoryTrait,
+    announcer: &dyn FlowSpecAnnouncer,
+    mitigation: &Mitigation,
+    rule: &BlackholeRule,
+    route: &BlackholeRoute,
+    lease: Option<&LeaseKeeper>,
+    policy: RetryPolicy,
+    clock: &dyn crate::clock::Clock,
+    turn: &Turn,
+) -> Result<Option<AddOutcome>> {
+    let speaker = announcer.blackhole().ok_or_else(|| {
+        PrefixdError::Internal("speaker does not support blackhole routes".into())
+    })?;
     // The speaker checks again before each attempt. This one names the reason.
     if mitigation.expires_at <= clock.now() {
         tracing::warn!(mitigation_id = %mitigation.mitigation_id,
             "blackhole expired before its announcement; add skipped");
-        return Ok(BlackholeAnnouncement::Expired);
+        return Ok(None);
     }
     let auth = AddAuth::new(turn, mitigation.expires_at, clock);
     let start = std::time::Instant::now();
     let outcome = if rule.owner.is_empty() {
         let added = match policy {
-            RetryPolicy::Bounded => speaker.announce_blackhole_bounded(&route, auth).await,
-            RetryPolicy::Durable => speaker.announce_blackhole(&route, auth).await,
+            RetryPolicy::Bounded => speaker.announce_blackhole_bounded(route, auth).await,
+            RetryPolicy::Durable => speaker.announce_blackhole(route, auth).await,
         };
         turn.ensure()?;
         added?
@@ -216,12 +244,12 @@ pub async fn announce_blackhole(
         let added = match policy {
             RetryPolicy::Bounded => {
                 speaker
-                    .announce_leased_blackhole_bounded(&route, lease.lease_seconds(), auth)
+                    .announce_leased_blackhole_bounded(route, lease.lease_seconds(), auth)
                     .await
             }
             RetryPolicy::Durable => {
                 speaker
-                    .announce_leased_blackhole(&route, lease.lease_seconds(), auth)
+                    .announce_leased_blackhole(route, lease.lease_seconds(), auth)
                     .await
             }
         };
@@ -237,8 +265,8 @@ pub async fn announce_blackhole(
     crate::observability::metrics::ANNOUNCEMENTS_LATENCY
         .with_label_values(&[backend])
         .observe(start.elapsed().as_secs_f64());
-    record_announcement(repo, mitigation, &rule, outcome).await;
-    Ok(BlackholeAnnouncement::Announced(outcome))
+    record_announcement(repo, mitigation, rule, outcome, turn).await;
+    Ok(Some(outcome))
 }
 
 /// Audits what the add did at the speaker's local route. An `unchanged` re-add
@@ -250,6 +278,7 @@ async fn record_announcement(
     mitigation: &Mitigation,
     rule: &BlackholeRule,
     outcome: AddOutcome,
+    turn: &Turn,
 ) {
     tracing::info!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix, ?outcome,
         "blackhole route accepted by the speaker");
@@ -269,7 +298,10 @@ async fn record_announcement(
             "outcome": outcome,
         }),
     );
-    if let Err(error) = repo.insert_audit(&entry).await {
+    if let Err(error) = repo
+        .insert_speaker_audit(&entry, mitigation.mitigation_id, turn.held())
+        .await
+    {
         tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
             "failed to audit the blackhole add outcome");
     }

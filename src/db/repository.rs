@@ -1354,6 +1354,27 @@ impl RepositoryTrait for Repository {
         Self::commit_held(tx, fence).await
     }
 
+    async fn insert_speaker_audit(
+        &self,
+        entry: &AuditEntry,
+        mitigation_id: Uuid,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<()> {
+        if self.budget.is_none() {
+            return self.insert_audit(entry).await;
+        }
+        const OP: &str = "insert_speaker_audit";
+        let tx = self
+            .prepare_write(OP, true, "speaker audit timed out", async |db| {
+                let mut tx = db.write_transaction(5000, 5000).await?;
+                Self::insert_audit_on(&mut tx, entry).await?;
+                Ok(tx)
+            })
+            .await?;
+        self.commit_prepared(OP, mitigation_id, Some(entry.audit_id), tx, Some(fence))
+            .await
+    }
+
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
         Self::insert_audit_on(&mut *self.pool.acquire().await?, entry).await
     }
@@ -1444,13 +1465,15 @@ impl RepositoryTrait for Repository {
     }
 
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>> {
-        let mut connection = self.bounded_read_connection().await?;
-        Ok(sqlx::query_as::<_, WithdrawalRequest>(
-            "SELECT * FROM withdrawal_requests WHERE completed_at IS NULL AND ($1::text IS NULL OR pop = $1) ORDER BY requested_at, operation_id",
-        )
-        .bind(pop)
-        .fetch_all(&mut *connection)
-        .await?)
+        self.read_phase("pending_withdrawals", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            Ok(sqlx::query_as::<_, WithdrawalRequest>(
+                "SELECT * FROM withdrawal_requests WHERE completed_at IS NULL AND ($1::text IS NULL OR pop = $1) ORDER BY requested_at, operation_id",
+            )
+            .bind(pop)
+            .fetch_all(&mut *connection)
+            .await?)
+        }).await
     }
 
     async fn pending_withdrawal(
@@ -2145,20 +2168,23 @@ impl RepositoryTrait for Repository {
     }
 
     async fn is_safelisted(&self, target: &str) -> Result<bool> {
-        let mut connection = self.bounded_read_connection().await?;
-        // Overlap is symmetric: a broad candidate must not cover a protected
-        // host or subnet. Bare addresses retain their /32 or /128 semantics.
-        let row: (i64,) = sqlx::query_as(
-            r#"
-            SELECT COUNT(*) FROM safelist
-            WHERE $1::inet && prefix::inet
-            "#,
-        )
-        .bind(target)
-        .fetch_one(&mut *connection)
-        .await?;
+        self.read_phase("is_safelisted", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            // Overlap is symmetric: a broad candidate must not cover a protected
+            // host or subnet. Bare addresses retain their /32 or /128 semantics.
+            let row: (i64,) = sqlx::query_as(
+                r#"
+                SELECT COUNT(*) FROM safelist
+                WHERE $1::inet && prefix::inet
+                "#,
+            )
+            .bind(target)
+            .fetch_one(&mut *connection)
+            .await?;
 
-        Ok(row.0 > 0)
+            Ok(row.0 > 0)
+        })
+        .await
     }
 
     async fn list_pops(&self) -> Result<Vec<PopInfo>> {
@@ -2312,35 +2338,37 @@ impl RepositoryTrait for Repository {
     }
 
     async fn list_mitigations_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<Mitigation>> {
-        let rows = sqlx::query_as::<_, MitigationRow>(
-            r#"
-            SELECT mitigation_id, scope_hash, pop, customer_id, service_id, victim_ip, vector,
-                   match_json, action_type, action_params_json, status,
-                   created_at, updated_at, expires_at, withdrawn_at,
-                   triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
-                   acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
-                   unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
-                   deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                   deferred_unban_reason, deferred_unban_at
-            FROM mitigations
-            WHERE victim_ip = $1 OR prefixd_victim_inet(victim_ip) = ANY($3::inet[])
-            ORDER BY created_at DESC LIMIT $2
-            "#,
-        )
-        .bind(ip)
-        .bind(limit as i64)
-        .bind(crate::domain::victim_lookup_keys(ip))
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(|row| {
-                Mitigation::from_row(row).map_err(|e| {
-                    ROW_PARSE_ERRORS.with_label_values(&["mitigations"]).inc();
-                    tracing::error!(error = %e, "failed to parse mitigation history row");
-                    e
+        self.read_phase("list_mitigations_by_ip", async |db| {
+            let rows = sqlx::query_as::<_, MitigationRow>(
+                r#"
+                SELECT mitigation_id, scope_hash, pop, customer_id, service_id, victim_ip, vector,
+                       match_json, action_type, action_params_json, status,
+                       created_at, updated_at, expires_at, withdrawn_at,
+                       triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
+                       acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
+                       unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
+                       deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
+                       deferred_unban_reason, deferred_unban_at
+                FROM mitigations
+                WHERE victim_ip = $1 OR prefixd_victim_inet(victim_ip) = ANY($3::inet[])
+                ORDER BY created_at DESC LIMIT $2
+                "#,
+            )
+            .bind(ip)
+            .bind(limit as i64)
+            .bind(crate::domain::victim_lookup_keys(ip))
+            .fetch_all(&mut *db.bounded_read_connection().await?)
+            .await?;
+            rows.into_iter()
+                .map(|row| {
+                    Mitigation::from_row(row).map_err(|e| {
+                        ROW_PARSE_ERRORS.with_label_values(&["mitigations"]).inc();
+                        tracing::error!(error = %e, "failed to parse mitigation history row");
+                        e
+                    })
                 })
-            })
-            .collect()
+                .collect()
+        }).await
     }
 
     // Operator methods

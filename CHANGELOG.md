@@ -163,6 +163,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Scheduler database waits are bounded per rule.** A slow lookup or write
+  preparation fails that candidate without spending the next rule's time.
+  Persistent database delays can still prevent withdrawals. See
+  [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
 - **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
   the release and auxiliary images, `scripts/release-prepare.sh` moves the
   release pins, and both controller profiles check `/v1/ready`.
