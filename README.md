@@ -78,7 +78,9 @@ forwarding; see [vendor compatibility](docs/reference/vendors.md) for their scop
 ## Try it locally
 
 With Git and Docker Compose installed, start the controller, dashboard,
-PostgreSQL and rustbgpd from published images. Nothing compiles locally. The
+PostgreSQL and rustbgpd from published images. Nothing compiles locally. For a
+production install, [verify the signed release manifest](docs/how-to/upgrading.md#verify-a-signed-release)
+and pin its image digests before starting. The
 first command writes a random database password into `.env` (mode 0600);
 Compose refuses to start without one. It also records the `rustbgpd` profile
 there, so plain `docker compose` commands, `down` included, cover the
