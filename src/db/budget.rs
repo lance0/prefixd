@@ -41,14 +41,36 @@ impl DbBudget {
         })
     }
 
-    pub(crate) fn exceeded(operation: &str, phase: &str, elapsed: Duration) -> PrefixdError {
+    /// Only classify work that can still roll back. A timeout returned by
+    /// COMMIT says nothing about whether the transaction took effect.
+    pub(crate) fn before_commit<T>(
+        operation: &str,
+        phase: &str,
+        elapsed: impl FnOnce() -> Duration,
+        result: Option<Result<T>>,
+    ) -> Result<T> {
+        let cause = match result {
+            None => "client_deadline",
+            Some(Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))) => "pool_timeout",
+            Some(Err(PrefixdError::Database(sqlx::Error::Database(error)))) => {
+                // 57014 also covers cancellation by an administrator. Report the
+                // server code, not a claim that our own deadline fired.
+                match error.code().as_deref() {
+                    Some("57014") => "57014",
+                    Some("55P03") => "55P03",
+                    _ => return Err(sqlx::Error::Database(error).into()),
+                }
+            }
+            Some(result) => return result,
+        };
         tracing::error!(
             operation,
             phase,
-            elapsed_ms = elapsed.as_millis() as u64,
-            "database budget exhausted before commit"
+            elapsed_ms = elapsed().as_millis() as u64,
+            cause,
+            "database work timed out before commit"
         );
-        PrefixdError::DatabaseBudgetExceeded
+        Err(PrefixdError::DatabaseBudgetExceeded)
     }
 }
 
@@ -68,24 +90,22 @@ impl DbPhase<'_> {
     ) -> Result<T> {
         // timeout_at polls the work first. Even a Ready transaction must not
         // escape to COMMIT if the last poll used up the remaining time.
-        if Instant::now() < self.deadline
-            && let Ok(result) = tokio::time::timeout_at(self.deadline, work).await
-            && Instant::now() < self.deadline
-            && !matches!(
-                result,
-                Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))
-            )
-        {
-            return result;
-        }
-        let elapsed = match self.budget.cap {
+        let result = if Instant::now() < self.deadline {
+            tokio::time::timeout_at(self.deadline, work)
+                .await
+                .ok()
+                .filter(|_| Instant::now() < self.deadline)
+        } else {
+            None
+        };
+        let elapsed = || match self.budget.cap {
             Some(cap) => {
                 TOTAL.saturating_sub(cap.saturating_duration_since(self.start))
                     + self.start.elapsed()
             }
             None => TOTAL - self.left + self.start.elapsed(),
         };
-        Err(DbBudget::exceeded(operation, phase, elapsed))
+        DbBudget::before_commit(operation, phase, elapsed, result)
     }
 }
 

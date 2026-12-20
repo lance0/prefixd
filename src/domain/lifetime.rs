@@ -107,7 +107,7 @@ pub async fn extend_flowspec_lifetime(
     // through COMMIT, which is outside the cancellable work.
     let start = tokio::time::Instant::now();
     let deadline = start + std::time::Duration::from_secs(5);
-    let (_guard, request, writer) = tokio::time::timeout_at(deadline, async {
+    let reads = tokio::time::timeout_at(deadline, async {
         let guard = state.mitigation_lock.lock().await;
         let writer = state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
             Some(deadline),
@@ -268,10 +268,13 @@ pub async fn extend_flowspec_lifetime(
         request.ensure_fence(&state.fence)?;
         Ok::<_, PrefixdError>((guard, request, writer))
     })
-    .await
-    .map_err(|_| {
-        crate::db::DbBudget::exceeded("extend_flowspec_lifetime", "read", start.elapsed())
-    })??;
+    .await;
+    let (_guard, request, writer) = crate::db::DbBudget::before_commit(
+        "extend_flowspec_lifetime",
+        "read",
+        || start.elapsed(),
+        reads.ok(),
+    )?;
     let outcome = writer
         .extend_flowspec_lifetime(&request, &state.fence)
         .await?;

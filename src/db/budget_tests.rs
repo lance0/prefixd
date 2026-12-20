@@ -353,10 +353,10 @@ async fn lifetime_queue_and_reads_expire_at_the_absolute_deadline_without_writes
             "{block}: lifetime must queue behind the lifecycle mutex"
         );
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_millis(1250)).await;
         assert!(
             futures_util::poll!(&mut run).is_pending(),
-            "{block}: lifetime escaped the queue at 2s"
+            "{block}: lifetime escaped the queue at 1.25s"
         );
         tokio::time::resume();
         drop(guard);
@@ -365,9 +365,10 @@ async fn lifetime_queue_and_reads_expire_at_the_absolute_deadline_without_writes
             _ = wait_on_lock(&pool, read_blocker_pid, LIFETIME_APP, "%FROM mitigations WHERE mitigation_id = $1%") => {}
         }
 
-        // The queued 2s and blocked read 2s must both count toward the 5s cap.
+        // Queue and read consume 2.5 s, leaving 2 s after server headroom.
+        // Another 3 s exceeds the shared cutoff, not a fresh write timer.
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_millis(1250)).await;
         let polled = futures_util::poll!(&mut run);
         tokio::time::resume();
         assert!(
@@ -387,7 +388,7 @@ async fn lifetime_queue_and_reads_expire_at_the_absolute_deadline_without_writes
         }
 
         tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::advance(Duration::from_millis(3000)).await;
         let polled = futures_util::poll!(&mut run);
         tokio::time::resume();
         let outcome = match polled {
@@ -424,4 +425,147 @@ async fn lifetime_queue_and_reads_expire_at_the_absolute_deadline_without_writes
         assert_eq!(extend_audits(&pool, id).await, 1, "{block}");
     }
     lifecycle.close().await;
+}
+
+fn assert_timeout(
+    logs: &crate::test_support::CapturedLogs,
+    operation: &str,
+    phase: &str,
+    cause: &str,
+) {
+    let text = logs.text();
+    let mut lines = text
+        .lines()
+        .filter(|line| line.contains("database work timed out before commit"));
+    let line = lines
+        .next()
+        .unwrap_or_else(|| panic!("missing timeout: {text}"));
+    assert!(lines.next().is_none(), "duplicate timeout: {text}");
+    for (key, value) in [("operation", operation), ("phase", phase), ("cause", cause)] {
+        assert!(line.contains(&format!("{key}=\"{value}\"")), "{line}");
+    }
+    assert!(
+        line.split_whitespace().any(|field| field
+            .strip_prefix("elapsed_ms=")
+            .is_some_and(|ms| ms.parse::<u64>().is_ok_and(|v| v > 0))),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn withdrawal_server_statement_timeout_is_logged_once() {
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, APP).await;
+    let repo = scoped(&single, DbBudget::new(None, Duration::from_secs(1)));
+    let row = mitigation(POP, 51);
+    Repository::new(pool.clone())
+        .insert_mitigation(&row)
+        .await
+        .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let logs = crate::test_support::CapturedLogs::default();
+    let _guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let result = crate::domain::request_withdrawal_at(
+        repo.as_ref(),
+        &row,
+        false,
+        "operator",
+        "alice",
+        "withdraw".into(),
+        true,
+        None,
+        chrono::Utc::now(),
+        None,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
+        "{result:?}"
+    );
+    assert_timeout(&logs, "get_mitigation", "read", "57014");
+    blocker.rollback().await.unwrap();
+    assert!(
+        Repository::new(pool)
+            .pending_withdrawals(Some(POP))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn lifetime_server_lock_timeout_is_logged_once() {
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, LIFETIME_APP).await;
+    let state = lifetime_state(&single);
+    let row = mitigation(POP, 52);
+    let id = row.mitigation_id;
+    state.repo.insert_mitigation(&row).await.unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    // Plain SELECTs can proceed. Only the writer's FOR UPDATE has to wait.
+    sqlx::query("SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let logs = crate::test_support::CapturedLogs::default();
+    let _guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let result =
+        crate::domain::extend_flowspec_lifetime(&state, id, 600, "alice".into(), "ongoing".into())
+            .await;
+    assert!(
+        matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
+        "{result:?}"
+    );
+    assert_timeout(&logs, "extend_flowspec_lifetime", "prepare", "55P03");
+    blocker.rollback().await.unwrap();
+    assert_eq!(extend_audits(&pool, id).await, 0);
+}
+
+#[tokio::test]
+async fn lifetime_read_pool_timeout_is_logged_once() {
+    let (_container, pool) = postgres().await;
+    let single = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(1))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let state = lifetime_state(&single);
+    let _held = single.acquire().await.unwrap();
+    let logs = crate::test_support::CapturedLogs::default();
+    let _guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let result = crate::domain::extend_flowspec_lifetime(
+        &state,
+        Uuid::new_v4(),
+        600,
+        "alice".into(),
+        "ongoing".into(),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
+        "{result:?}"
+    );
+    assert_timeout(&logs, "extend_flowspec_lifetime", "read", "pool_timeout");
+    assert!(state.mitigation_lock.try_lock().is_ok());
 }

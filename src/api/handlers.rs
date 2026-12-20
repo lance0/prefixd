@@ -3673,16 +3673,21 @@ pub async fn withdraw_mitigation(
     }
 
     let _mitigation_guard = state.mitigation_lock.lock().await;
-    let repo = withdrawal_repo(&state).map_err(|error| {
-        tracing::error!(mitigation_id = %id, code = %error.status_code(), "withdrawal storage unavailable");
-        error.status_code()
-    })?;
-    let found = repo.get_mitigation(id).await.inspect_err(|error| {
-        tracing::error!(mitigation_id = %id, code = %error.status_code(), "withdrawal lookup failed");
-    });
+    let failure = |error: PrefixdError| {
+        let status = error.status_code();
+        if status.is_server_error() && !matches!(error, PrefixdError::Standby) {
+            tracing::error!(mitigation_id = %id, %status, %error, "withdrawal failed");
+        }
+        status
+    };
+    let repo = withdrawal_repo(&state).map_err(failure)?;
+    let found = repo.get_mitigation(id).await;
     turn.ensure().map_err(|error| error.status_code())?;
     let mitigation = found
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| {
+            failure(error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     if !mitigation.is_active() {
@@ -3699,11 +3704,7 @@ pub async fn withdraw_mitigation(
         &turn,
     )
     .await
-    .map_err(|error| {
-        let status = turn.refuse(error).status_code();
-        tracing::error!(mitigation_id = %id, %status, "withdrawal failed");
-        status
-    })?;
+    .map_err(|error| failure(turn.refuse(error)))?;
 
     tracing::info!(
         mitigation_id = %mitigation.mitigation_id,
@@ -3759,14 +3760,14 @@ async fn bulk_withdraw_one(
     let _mitigation_guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(stopped)?;
     let repo = withdrawal_repo(state).map_err(|error| {
-        tracing::error!(mitigation_id = %id, code = %error.status_code(), "bulk withdrawal storage unavailable");
+        tracing::error!(mitigation_id = %id, %error, "bulk withdrawal storage unavailable");
         "internal error".to_string()
     })?;
     let found = repo.get_mitigation(id).await;
     turn.ensure().map_err(stopped)?;
     let mitigation = found
         .map_err(|error| {
-            tracing::error!(code = %error.status_code(), mitigation_id = %id, "bulk_withdraw: get_mitigation failed");
+            tracing::error!(%error, mitigation_id = %id, "bulk_withdraw: get_mitigation failed");
             "internal error".to_string()
         })?
         .ok_or("not found")?;
@@ -3786,7 +3787,7 @@ async fn bulk_withdraw_one(
     .map(drop)
     .map_err(|error| {
         let error = turn.ensure().err().unwrap_or(error);
-        tracing::error!(code = %error.status_code(), mitigation_id = %id, "bulk withdrawal failed");
+        tracing::error!(%error, mitigation_id = %id, "bulk withdrawal failed");
         match error {
             PrefixdError::Conflict(message) => message,
             PrefixdError::BgpWithdrawalFailed(_) => "speaker withdrawal failed".into(),

@@ -655,7 +655,9 @@ async fn finish_case(f: &Fixture, pool: &PgPool, route: Route, finish: Finish, h
     } else {
         None
     };
-    assert!(advance_blocked(&mut call, 3800).await.is_pending());
+    // Leave 1.5 s before the front cutoff and 2 s before the server limit
+    // on finish. Counting the 2.7 s delete would still exceed five seconds.
+    assert!(advance_blocked(&mut call, 2500).await.is_pending());
     inventory.rollback().await.unwrap();
     let mut occupied = None;
     if sends {
@@ -671,7 +673,7 @@ async fn finish_case(f: &Fixture, pool: &PgPool, route: Route, finish: Finish, h
                     .unwrap(),
             );
         }
-        assert!(advance_blocked(&mut call, 2000).await.is_pending());
+        assert!(advance_blocked(&mut call, 2700).await.is_pending());
         f.speaker.release_delete.notify_one();
     }
     if matches!(finish, Finish::Prompt) {
@@ -689,7 +691,7 @@ async fn finish_case(f: &Fixture, pool: &PgPool, route: Route, finish: Finish, h
         } else {
             assert!(futures_util::poll!(&mut call).is_pending());
         }
-        let Poll::Ready(result) = advance_blocked(&mut call, 1500).await else {
+        let Poll::Ready(result) = advance_blocked(&mut call, 3000).await else {
             panic!("{route:?}: {finish:?} renewed the allowance")
         };
         assert_eq!(result_status(result), StatusCode::INTERNAL_SERVER_ERROR);
@@ -929,4 +931,55 @@ async fn lost_begin_and_finish_commit_replies_are_not_budget_refusals() {
             assert_eq!(withdrawal_count(&pool, id).await, 0);
         }
     }
+}
+
+#[tokio::test]
+async fn cancelled_commit_logs_unknown_outcome_not_preparation_timeout() {
+    let (_container, pool) = postgres().await;
+    let f = fixture(&pool).await;
+    hold_withdrawal_commits(&pool).await;
+    let (m, _) = seed(&f, 1).await;
+    let barrier = advisory_barrier(&pool).await;
+    let repo = withdrawal_repo(&f.state).unwrap();
+    let request =
+        WithdrawalRequest::new(&m, false, "operator", "alice", REASON.into(), true).unwrap();
+    let logs = crate::test_support::CapturedLogs::default();
+    let _guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let mut call = std::pin::pin!(repo.begin_withdrawal(&request, None));
+    let pid = tokio::select! {
+        done = &mut call => panic!("no COMMIT: {done:?}"),
+        pid = lock_waiter(&pool,"COMMIT") => pid,
+    };
+    // The same SQLSTATE as a statement timeout, but after commit dispatch.
+    let cancelled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(cancelled);
+    let error = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(&error,PrefixdError::Database(sqlx::Error::Database(e)) if e.code().as_deref()==Some("57014")),
+        "{error:?}"
+    );
+    let text = logs.text();
+    assert_eq!(
+        text.matches("database commit outcome unknown").count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("operation=\"begin_withdrawal\"") && text.contains("phase=\"commit\""),
+        "{text}"
+    );
+    assert!(!text.contains("timed out before commit"), "{text}");
+    barrier.rollback().await.unwrap();
 }
