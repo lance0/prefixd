@@ -4,7 +4,8 @@ import { use, useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import { useSWRConfig } from "swr"
 import { mitigationTargetHref } from "@/lib/destination"
-import { useMitigation, useMitigations, useConfigInventory, useSignalGroupDetail, useWithdrawalCache } from "@/hooks/use-api"
+import { useMitigation, useMitigations, useConfigInventory, useSignalGroupDetail } from "@/hooks/use-api"
+import { useSingleWithdrawal } from "@/hooks/use-withdrawal"
 import { StatusBadge } from "@/components/dashboard/status-badge"
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { Button } from "@/components/ui/button"
@@ -23,7 +24,7 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { FlowSpecPreview, describeMatch, formatFlowSpecRule, tcpFlagsLabel } from "@/components/dashboard/flowspec-preview"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
-import { formatRoutingScope, getMitigation, withdrawMitigation, withdrawalState, getIncidentReport, isNotFound, type Mitigation } from "@/lib/api"
+import { formatRoutingScope, liveMitigationStatus, getIncidentReport, isNotFound, type Mitigation } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
 import { toast } from "sonner"
 import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
@@ -95,7 +96,6 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
 
   const { data: mitigation, error: mitigationError, isLoading, mutate } = useMitigation(id)
   const { mutate: mutateCache } = useSWRConfig()
-  const patchCachedMitigations = useWithdrawalCache()
   const { data: inventory } = useConfigInventory()
 
   // Rules one event produced share triggering_event_id (ADR 028); list them as siblings.
@@ -111,10 +111,6 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
 
   const [copied, setCopied] = useState<string | null>(null)
   const [showWithdrawDialog, setShowWithdrawDialog] = useState(false)
-  const [withdrawError, setWithdrawError] = useState<string | null>(null)
-  const [withdrawOutcome, setWithdrawOutcome] = useState<"not_saved" | "unknown" | null>(null)
-  const [withdrawRecovery, setWithdrawRecovery] = useState<"idle" | "checking" | "unknown">("idle")
-  const singleSession = useRef(0)
   const withdrawTrigger = useRef<HTMLButtonElement | null>(null)
   const victimLink = useRef<HTMLAnchorElement | null>(null)
   const [reportMarkdown, setReportMarkdown] = useState<string | null>(null)
@@ -132,102 +128,24 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
     setTimeout(() => setCopied(null), 2000)
   }
 
-  const resetWithdrawDialog = () => {
-    singleSession.current++
-    setShowWithdrawDialog(false)
-    setWithdrawError(null)
-    setWithdrawOutcome(null)
-    setWithdrawRecovery("idle")
-  }
-
   const refreshAuditAndLists = () => {
     // The timeline's withdraw entry carries the actor and reason; refetch it with the record.
     return mutateCache((key) => key === "audit" || key === "mitigations" || (Array.isArray(key) && ["audit", "mitigations"].includes(key[0])))
   }
 
-  const handleWithdraw = async (reason: string) => {
-    if (!mitigation) return false
+  const withdrawal = useSingleWithdrawal({
+    target: showWithdrawDialog ? mitigation ?? null : null,
+    live: mitigation,
+    onAuditRefresh: () => { void mutateCache((key) => key === "audit" || (Array.isArray(key) && key[0] === "audit")) },
+    onRecovered: (fresh) => {
+      if (!liveMitigationStatus(fresh.status)) void refreshAuditAndLists()
+      setShowWithdrawDialog(false)
+    },
+  })
 
-    if (
-      (mitigation.status !== "active" && mitigation.status !== "escalated") ||
-      withdrawalState(mitigation) !== "none"
-    ) {
-      return false
-    }
-
-    const id = mitigation.mitigation_id
-    const session = singleSession.current
-    setWithdrawError(null)
-    setWithdrawOutcome(null)
-    setWithdrawRecovery("idle")
-
-    const result = await withdrawMitigation(id, reason)
-
-    if (session !== singleSession.current) return false
-
-    if (result.outcome === "withdrawn" || result.outcome === "pending") {
-      const status = result.outcome === "withdrawn" ? result.mitigation.status : result.status
-      const pending = result.outcome === "pending" ? result.pending : null
-
-      void patchCachedMitigations(new Map([[id, (row) => ({ ...row, status, withdrawal_pending: pending })]]), true)
-      void mutateCache((key) => key === "audit" || (Array.isArray(key) && key[0] === "audit"))
-
-      return true
-    }
-
-    if (result.outcome === "not_saved") {
-      setWithdrawOutcome("not_saved")
-      setWithdrawError(result.error)
-
-      return false
-    }
-
-    setWithdrawOutcome("unknown")
-    setWithdrawRecovery("checking")
-    setWithdrawError(result.error)
-    void patchCachedMitigations(new Map([[id, (row) => ({ ...row, withdrawal_pending: undefined })]]), false)
-    void mutateCache((key) => key === "audit" || (Array.isArray(key) && key[0] === "audit"))
-
-    void (async () => {
-      try {
-        const fresh = await getMitigation(id)
-
-        if (session !== singleSession.current) return
-
-        if (!fresh || fresh.mitigation_id !== id) throw new Error("malformed mitigation")
-        await mutate(fresh, { revalidate: false })
-        const state = withdrawalState(fresh)
-
-        if (state === "pending") {
-          resetWithdrawDialog()
-
-          return
-        }
-
-        if (fresh.status !== "active" && fresh.status !== "escalated") {
-          void refreshAuditAndLists()
-          resetWithdrawDialog()
-
-          return
-        }
-
-        if (state === "none") {
-          setWithdrawRecovery("idle")
-          setWithdrawError("The mitigation is still active and no withdrawal is pending. Retry the withdrawal if needed.")
-
-          return
-        }
-
-        setWithdrawRecovery("unknown")
-        setWithdrawError("Withdrawal state unknown: the controller did not report whether a withdrawal is pending. Refresh before retrying.")
-      } catch {
-        if (session !== singleSession.current) return
-        setWithdrawRecovery("unknown")
-        setWithdrawError("Withdrawal state unknown: the controller could not be read. Refresh before retrying.")
-      }
-    })()
-
-    return false
+  const resetWithdrawDialog = () => {
+    withdrawal.reset()
+    setShowWithdrawDialog(false)
   }
 
   const handleGenerateReport = async () => {
@@ -279,31 +197,8 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
     )
   }
 
-  const withdrawTargetState = (mitigation.status === "active" || mitigation.status === "escalated")
-    ? withdrawalState(mitigation)
-    : "inactive"
-
-  const withdrawTargetActionable = withdrawTargetState === "none"
-  const canWithdraw = withdrawTargetActionable
+  const canWithdraw = withdrawal.targetState === "actionable"
   const expired = Date.parse(mitigation.expires_at) <= now
-
-  const withdrawStateError = withdrawRecovery === "idle" && !withdrawTargetActionable
-    ? withdrawTargetState === "pending"
-      ? "A withdrawal is already pending for this mitigation."
-      : withdrawTargetState === "unknown"
-        ? "Withdrawal state unknown; refresh before withdrawing."
-        : "This mitigation is no longer active."
-    : null
-
-  const withdrawErrorDetail = withdrawStateError
-    ? "Cleanup may still be pending; a pending request retains its original recorded reason."
-    : withdrawOutcome === "not_saved"
-      ? "This attempt saved no withdrawal and sent no delete. An earlier request may still be pending."
-      : withdrawRecovery === "checking"
-        ? "Checking the current withdrawal state; retry is disabled until the fresh read decides."
-        : withdrawRecovery === "unknown"
-          ? undefined
-          : "Cleanup may still be pending; a pending request retains its original recorded reason."
 
   // Find customer context
   const customer = inventory?.customers.find(c => c.customer_id === mitigation.customer_id)
@@ -356,10 +251,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
                   variant="destructive"
                   size="sm"
                   onClick={() => {
-                    singleSession.current++
-                    setWithdrawError(null)
-                    setWithdrawOutcome(null)
-                    setWithdrawRecovery("idle")
+                    withdrawal.reset()
                     setShowWithdrawDialog(true)
                   }}
                 >
@@ -640,10 +532,10 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
         </>}
         reasonPlaceholder="e.g., False positive, attack subsided"
         pendingStatus="Waiting for local withdrawal completion..."
-        confirmDisabled={withdrawRecovery !== "idle" || !withdrawTargetActionable}
-        onConfirm={handleWithdraw}
-        error={withdrawStateError ?? withdrawError}
-        errorDetail={withdrawErrorDetail}
+        confirmDisabled={withdrawal.confirmDisabled}
+        onConfirm={withdrawal.withdraw}
+        error={withdrawal.error}
+        errorDetail={withdrawal.errorDetail}
         trigger={withdrawTrigger}
         fallback={victimLink}
       />

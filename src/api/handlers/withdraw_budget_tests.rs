@@ -873,6 +873,48 @@ async fn answer_body(
     serde_json::from_slice(&body).unwrap()
 }
 
+fn capture_withdrawals() -> (
+    crate::test_support::CapturedLogs,
+    tracing::subscriber::DefaultGuard,
+) {
+    let logs = crate::test_support::CapturedLogs::default();
+    let guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    (logs, guard)
+}
+
+#[tokio::test]
+async fn withdrawal_logs_preparation_and_completion_causes_without_returning_them() {
+    let (_container, pool) = postgres().await;
+    let f = fixture(&pool).await;
+    for (host, sql, status, message, cause) in [
+        (1, "CREATE FUNCTION fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN RAISE EXCEPTION 'audit insert refused'; END $$;
+             CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_audit();",
+             StatusCode::ACCEPTED, "withdrawal completion unconfirmed", "audit insert refused"),
+        (2, "CREATE FUNCTION skip_intent() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN RETURN NULL; END $$;
+             CREATE TRIGGER skip_intent BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION skip_intent();",
+             StatusCode::CONFLICT, "withdrawal refused", "mitigation changed before withdrawal was persisted"),
+        (3, "UPDATE mitigations SET match_json = '{' WHERE victim_ip = '192.0.2.3'",
+             StatusCode::INTERNAL_SERVER_ERROR, "withdrawal failed", "invalid match_json"),
+    ] {
+        let (m, _) = seed(&f, host).await;
+        sqlx::raw_sql(sql).execute(&pool).await.unwrap();
+        let (logs, _capture) = capture_withdrawals();
+        let response = withdraw_call(f.state.clone(), m.mitigation_id).await.unwrap();
+        let body = answer_body(response, status).await;
+        assert!(!body.to_string().contains(cause), "{body}");
+        let text = logs.text();
+        assert!(text.lines().any(|line| line.contains(message)
+            && line.contains(&m.mitigation_id.to_string()) && line.contains(cause)), "{text}");
+    }
+}
+
 #[tokio::test]
 async fn down_late_and_fenced_deletes_keep_one_operation_until_reconciliation() {
     use std::sync::atomic::Ordering::SeqCst;
@@ -884,6 +926,7 @@ async fn down_late_and_fenced_deletes_keep_one_operation_until_reconciliation() 
     for (host, scenario) in [(1, "down"), (2, "late"), (3, "fence")] {
         let (row, rule) = seed(&f, host).await;
         let id = row.mitigation_id;
+        let (logs, _capture) = capture_withdrawals();
         f.speaker
             .fail_flowspec_deletes
             .store(scenario == "down", SeqCst);
@@ -916,6 +959,16 @@ async fn down_late_and_fenced_deletes_keep_one_operation_until_reconciliation() 
         assert_eq!(body["status"], "active");
         assert_eq!(body["operation_id"], saved.operation_id.to_string());
         assert!(!body.to_string().contains("delete failed"));
+        if scenario == "down" {
+            let text = logs.text();
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("withdrawal completion unconfirmed")
+                        && line.contains("BGP withdrawal failed: delete failed")
+                        && line.contains(&id.to_string())),
+                "{text}"
+            );
+        }
         assert_eq!(speaker_has_rule(&f, &rule).await, scenario == "down");
         assert_eq!(audit_withdrawals(&pool, id).await, 0);
         f.speaker.fail_flowspec_deletes.store(false, SeqCst);
@@ -950,6 +1003,7 @@ async fn lost_begin_and_finish_commit_replies_are_not_budget_refusals() {
     let id = m.mitigation_id;
     let mut events = f.state.ws_broadcast.subscribe();
     for finish in [false, true] {
+        let (logs, _capture) = capture_withdrawals();
         f.speaker
             .block_deletes
             .store(finish, std::sync::atomic::Ordering::SeqCst);
@@ -991,6 +1045,20 @@ async fn lost_begin_and_finish_commit_replies_are_not_budget_refusals() {
             let body = answer_body(response, StatusCode::SERVICE_UNAVAILABLE).await;
             assert_eq!(body["code"], "withdrawal_unknown");
             assert_eq!(body["withdrawal"], "unknown");
+            let text = logs.text();
+            assert!(
+                text.lines()
+                    .any(|line| line.contains("database commit outcome unknown")
+                        && line.contains("error=database error:")
+                        && line.contains(&id.to_string())),
+                "{text}"
+            );
+            assert!(
+                text.lines().any(|line| line.contains("withdrawal failed")
+                    && line.contains("error=withdrawal commit outcome unknown")),
+                "{text}"
+            );
+            assert!(!body.to_string().contains("database error:"));
             assert_eq!(withdrawal_count(&pool, id).await, 0);
         }
     }
@@ -1006,13 +1074,7 @@ async fn cancelled_commit_logs_unknown_outcome_not_preparation_timeout() {
     let repo = withdrawal_repo(&f.state).unwrap();
     let request =
         WithdrawalRequest::new(&m, false, "operator", "alice", REASON.into(), true).unwrap();
-    let logs = crate::test_support::CapturedLogs::default();
-    let _guard = crate::test_support::capture(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let (logs, _guard) = capture_withdrawals();
     let mut call = std::pin::pin!(repo.begin_withdrawal(&request, None));
     let pid = tokio::select! {
         done = &mut call => panic!("no COMMIT: {done:?}"),
@@ -1040,7 +1102,9 @@ async fn cancelled_commit_logs_unknown_outcome_not_preparation_timeout() {
         "{text}"
     );
     assert!(
-        text.contains("operation=\"begin_withdrawal\"") && text.contains("phase=\"commit\""),
+        text.contains("operation=\"begin_withdrawal\"")
+            && text.contains("phase=\"commit\"")
+            && text.contains("sqlstate=\"57014\""),
         "{text}"
     );
     assert!(!text.contains("timed out before commit"), "{text}");

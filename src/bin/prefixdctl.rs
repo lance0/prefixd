@@ -1893,6 +1893,25 @@ async fn cmd_mitigations(
     Ok(())
 }
 
+fn same_mitigation_id(returned: &str, requested: &str) -> bool {
+    match (
+        uuid::Uuid::parse_str(returned),
+        uuid::Uuid::parse_str(requested),
+    ) {
+        (Ok(returned), Ok(requested)) => returned == requested,
+        _ => false,
+    }
+}
+
+fn unreadable_withdrawal_answer(status: reqwest::StatusCode, error: CliError) -> CliError {
+    CliError::new(
+        error.category,
+        format!(
+            "withdrawal outcome unknown ({status}): {error}. Check pending withdrawals and audit before retrying; do not recreate the rule."
+        ),
+    )
+}
+
 async fn cmd_withdraw_mitigation(
     client: &Client,
     id: &str,
@@ -1928,10 +1947,12 @@ async fn cmd_withdraw_mitigation(
         };
         return Err(format_http_error(status, message, client.credential()));
     }
-    let answer: serde_json::Value = response_json(resp).await?;
+    let answer: serde_json::Value = response_json(resp)
+        .await
+        .map_err(|error| unreadable_withdrawal_answer(status, error))?;
     if answer["mitigation_id"]
         .as_str()
-        .is_some_and(|returned| returned.eq_ignore_ascii_case(id))
+        .is_some_and(|returned| same_mitigation_id(returned, id))
     {
         match (
             status,
@@ -4046,9 +4067,17 @@ mod tests {
         status: reqwest::StatusCode,
         body: serde_json::Value,
     ) -> (Result<(), CliError>, Vec<String>) {
+        run_mitigation_withdraw_as(WITHDRAW_ID, status, body).await
+    }
+
+    async fn run_mitigation_withdraw_as(
+        id: &str,
+        status: reqwest::StatusCode,
+        body: serde_json::Value,
+    ) -> (Result<(), CliError>, Vec<String>) {
         let (base, requests, server) = one_response_server(status, body).await;
         let client = Client::new(base, None).unwrap();
-        let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "false positive".into()).await;
+        let result = cmd_withdraw_mitigation(&client, id, "false positive".into()).await;
         server.abort();
         let _ = server.await;
         (result, requests.lock().unwrap().clone())
@@ -4141,6 +4170,69 @@ mod tests {
                 message.contains("unexpected withdrawal response"),
                 "{message}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cli_accepts_hyphenless_ids_for_terminal_and_pending_answers() {
+        use reqwest::StatusCode;
+        let short = WITHDRAW_ID.replace('-', "");
+        let done = mitigation_fixture(WITHDRAW_ID, "withdrawn");
+        let (result, requests) = run_mitigation_withdraw_as(&short, StatusCode::OK, done).await;
+        result.unwrap();
+        assert_eq!(requests, [format!("POST /v1/mitigations/{short}/withdraw")]);
+        let operation = "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f";
+        let pending = serde_json::json!({
+            "mitigation_id": WITHDRAW_ID, "status": "escalated", "withdrawal": "pending",
+            "operation_id": operation, "requested_at": "2026-01-18T10:31:00Z",
+            "actor": "alice", "reason": "false positive"
+        });
+        let (result, _) = run_mitigation_withdraw_as(&short, StatusCode::ACCEPTED, pending).await;
+        let message = cli_error(result, 1);
+        for text in [
+            operation,
+            "withdrawal pending for",
+            "Saved; prefixd retries",
+            "Last known status: escalated",
+        ] {
+            assert!(message.contains(text), "{message}");
+        }
+        let compact_returned = mitigation_fixture(&short, "withdrawn");
+        let (result, _) = run_mitigation_withdraw(StatusCode::OK, compact_returned).await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cli_reports_unknown_outcome_for_unreadable_and_non_json_answers() {
+        let raw = b"raw-server-detail";
+        for (status, expected_exit, reason) in [
+            (200u16, 3u8, "OK"),
+            (202, 3, "Accepted"),
+            (200, 1, "OK"),
+            (202, 1, "Accepted"),
+        ] {
+            let content_length = if expected_exit == 3 { 100 } else { raw.len() };
+            let (base, server) =
+                body_response_server(status, reason, raw, content_length, false).await;
+            let client = Client::new(base, None).unwrap();
+            let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+            server.abort();
+            let _ = server.await;
+            let message = cli_error(result, expected_exit);
+            for text in [
+                "withdrawal outcome unknown",
+                "Check pending withdrawals and audit before retrying",
+                "do not recreate the rule",
+            ] {
+                assert!(message.contains(text), "{status}: {message}");
+            }
+            if expected_exit == 3 {
+                assert!(message.contains("request failed"), "{message}");
+            } else {
+                assert!(message.contains("parse error"), "{message}");
+            }
+            assert!(!message.contains("raw-server-detail"), "{message}");
+            assert!(!message.contains("not saved"), "{message}");
         }
     }
 

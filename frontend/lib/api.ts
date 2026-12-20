@@ -399,6 +399,68 @@ export function withdrawalState(mitigation: Pick<Mitigation, "withdrawal_pending
   return mitigation.withdrawal_pending === null ? "none" : "pending"
 }
 
+export function liveMitigationStatus(status: unknown): status is "active" | "escalated" {
+  return status === "active" || status === "escalated"
+}
+
+export type WithdrawalTargetState = "actionable" | "pending" | "unknown" | "inactive"
+
+/** Absence from the current page is not evidence the rule ended. */
+export function withdrawalTargetState(mitigation: Mitigation | null | undefined): WithdrawalTargetState {
+  if (!mitigation) return "actionable"
+
+  if (!liveMitigationStatus(mitigation.status)) return "inactive"
+
+  const state = withdrawalState(mitigation)
+
+  return state === "none" ? "actionable" : state
+}
+
+type WithdrawalReadResult =
+  | { kind: "withdrawn"; row: Mitigation }
+  | { kind: "inactive"; row: Mitigation }
+  | { kind: "pending"; row: Mitigation; status: "active" | "escalated"; pending: WithdrawalPending }
+  | { kind: "retryable"; row: Mitigation }
+  | { kind: "unknown"; row: Mitigation }
+
+/** Classify a fresh by-ID read while recovering an unknown withdrawal outcome. */
+function classifyWithdrawalRead(row: Mitigation): WithdrawalReadResult {
+  const status = row.status
+
+  if (!liveMitigationStatus(status)) return { kind: status === "withdrawn" ? "withdrawn" : "inactive", row }
+
+  const state = withdrawalState(row)
+
+  if (state === "pending" && row.withdrawal_pending) {
+    return { kind: "pending", row, status, pending: row.withdrawal_pending }
+  }
+
+  return state === "none" ? { kind: "retryable", row } : { kind: "unknown", row }
+}
+
+export type WithdrawalRead = { kind: "fresh"; result: WithdrawalReadResult } | { kind: "unreadable" }
+
+/** A failed, malformed or mismatched read decides nothing. */
+export async function checkWithdrawalById(id: string): Promise<WithdrawalRead> {
+  try {
+    const fresh = await getMitigation(id)
+
+    if (!fresh || fresh.mitigation_id !== id || !["pending", "active", "escalated", "withdrawn", "expired", "rejected"].includes(fresh.status)) {
+      return { kind: "unreadable" }
+    }
+
+    const pending = fresh.withdrawal_pending
+
+    if (pending != null && (!pending.operation_id || !Number.isFinite(Date.parse(pending.requested_at)))) {
+      return { kind: "unreadable" }
+    }
+
+    return { kind: "fresh", result: classifyWithdrawalRead(fresh) }
+  } catch {
+    return { kind: "unreadable" }
+  }
+}
+
 export interface PaginatedResponse<T> {
   count: number
   next_cursor: string | null
@@ -799,10 +861,6 @@ function nonEmptyString(value: JsonValue | undefined): value is string {
   return isText(value) && value.trim().length > 0
 }
 
-function isPendingStatus(value: JsonValue | undefined): value is "active" | "escalated" {
-  return value === "active" || value === "escalated"
-}
-
 function isNonNegativeInteger(value: JsonValue | undefined): value is number {
   return isWholeNumber(value) && value >= 0
 }
@@ -815,7 +873,7 @@ function parsePendingFields(
   const { operation_id, requested_at, actor, reason } = body
 
   if (
-    !isPendingStatus(status) ||
+    !liveMitigationStatus(status) ||
     !nonEmptyString(operation_id) ||
     !nonEmptyString(requested_at) ||
     !Number.isFinite(Date.parse(requested_at)) ||

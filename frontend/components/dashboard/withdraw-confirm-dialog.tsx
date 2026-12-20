@@ -19,7 +19,6 @@ interface WithdrawConfirmDialogProps {
   open: boolean
   /** Called on Cancel, Escape or completion; never while a request is in flight. */
   onClose: () => void
-  onCompletedClose?: () => void
   title: string
   description: ReactNode
   reasonPlaceholder: string
@@ -46,7 +45,7 @@ const encoder = new TextEncoder()
 /** The one withdrawal confirmation: a request in flight cannot be repeated or dismissed. */
 export function WithdrawConfirmDialog({
   open, onClose, title, description, reasonPlaceholder, submitLabel = "Withdraw", pendingStatus,
-  confirmDisabled, onConfirm, onCompletedClose, reasonReadOnly, error, errorDetail, trigger, fallback, children,
+  confirmDisabled, onConfirm, reasonReadOnly, error, errorDetail, trigger, fallback, children,
 }: WithdrawConfirmDialogProps) {
   const reasonId = useId()
   const [reason, setReason] = useState("")
@@ -100,8 +99,6 @@ export function WithdrawConfirmDialog({
           const usable = !completed.current && opener?.isConnected && !(opener instanceof HTMLButtonElement && opener.disabled)
           const target = usable ? opener : fallback.current
           target?.focus()
-
-          if (completed.current) onCompletedClose?.()
         }}
       >
         <AlertDialogHeader className="shrink-0">

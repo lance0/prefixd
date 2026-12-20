@@ -18588,6 +18588,53 @@ async fn test_event_search_filter_validation() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn withdrawal_rate_limit_preserves_retry_delay_for_single_and_bulk() {
+    let mut settings = test_settings();
+    settings.http.rate_limit = RateLimitConfig {
+        events_per_second: 1,
+        burst: 1,
+    };
+    let state = AppState::new(
+        settings,
+        test_inventory(),
+        test_playbooks(),
+        Arc::new(MockRepository::new()),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let app = create_test_router(state);
+    let single = "/v1/mitigations/00000000-0000-0000-0000-000000000001/withdraw";
+    for (index, path) in [single, single, "/v1/mitigations/withdraw"]
+        .into_iter()
+        .enumerate()
+    {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"reason":"retry test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if index == 0 {
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+            continue;
+        }
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["withdrawal"], "not_saved");
+        assert_eq!(error["code"], "rate_limited");
+        assert_eq!(error["retry_after_seconds"], 1);
+    }
+}
+
 #[tokio::test]
 async fn ingest_flood_does_not_rate_limit_withdrawal_or_readiness() {
     use axum::extract::ConnectInfo;

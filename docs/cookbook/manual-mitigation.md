@@ -179,15 +179,14 @@ curl -sS -b cookies.txt -X POST \
 
 prefixd saves the withdrawal intent, actor and reason before it calls the
 speaker. A `200` means deletion completion was committed and returns
-`"status": "withdrawn"` (or the actual terminal status if an earlier request was
-pending). A `202` means the intent was saved but completion is unconfirmed: it
+`"status": "withdrawn"`. Repeating a request while withdrawal is pending
+returns `202` without another delete. A `202` means the intent was saved but completion is unconfirmed: it
 returns `"withdrawal": "pending"`, the last known `status` (which can be out of
 date) and the original operation metadata, and reconciliation retries the same
 deletion with the original actor and reason. It never re-announces a rule with
-pending withdrawal. A `503` with `"withdrawal": "unknown"` means the initial
-withdrawal COMMIT reply was lost; check the mitigation and audit before
-retrying and do not recreate the rule. Other errors report
-`"withdrawal": "not_saved"` for that attempt.
+pending withdrawal. On an error, scripts must read `withdrawal`, not just
+the HTTP status. `not_saved` applies only to this attempt. For `unknown`,
+check the mitigation and audit before retrying. Do not recreate the rule.
 
 In the dashboard, **Withdraw** on a mitigation's detail page opens a
 confirmation dialog that requires a reason, then sends the same request.
@@ -220,6 +219,7 @@ Repeat the step 4 command: the rule for `203.0.113.10/32` is gone.
 - **`503` with `withdrawal: "unknown"`:** the initial COMMIT reply was lost.
   Check the mitigation's pending withdrawal, terminal status and audit before
   retrying; never recreate the rule.
-- **`500` on withdrawal:** stored data could not be decoded. Check the
-  controller logs.
+- **`500` on withdrawal:** a session failure can replace the answer after the
+  request ran (`unknown`). Check the mitigation and audit before retrying.
+  A stored row that could not be decoded gives `not_saved`. Check the logs.
 - **Anything else:** see [troubleshooting](../how-to/troubleshooting.md).

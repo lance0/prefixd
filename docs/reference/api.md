@@ -1762,7 +1762,10 @@ speaker text.
 | Completed | `200` | Deletion completion was committed; the body is the terminal mitigation response. Only this outcome is done. |
 | Pending | `202` | Withdrawal intent is saved, but completion is unconfirmed and may already have happened. The body gives the last known status and the original immutable request metadata. |
 | Not saved | `4xx` or `503` (stored-data decode failures keep `500`), with `"withdrawal": "not_saved"` | This attempt saved no withdrawal and sent no delete. It does not promise that the rule is still installed or that no earlier request exists. A non-active mitigation uses code `not_active`. |
-| Unknown | `503`, with `"code": "withdrawal_unknown"` and `"withdrawal": "unknown"` | The initial COMMIT reply was lost. Check the mitigation detail's `withdrawal_pending`, its terminal status and its audit entries before retrying; never recreate the rule. |
+| Unknown | `503` or `500`, with `"code": "withdrawal_unknown"` and `"withdrawal": "unknown"` | The initial COMMIT reply was lost (`503`), or the session layer failed and may have replaced the handler's answer (`500`). Check the mitigation detail's `withdrawal_pending`, terminal status and audit entries before retrying. Never recreate the rule. |
+
+On error, scripts must read `withdrawal`, not infer the outcome from HTTP
+status. A `429` includes `retry_after_seconds`.
 
 After acquiring the lifecycle lock, the controller allows five seconds for
 database reads and write preparation per mitigation, including each bulk item.
@@ -1870,8 +1873,9 @@ A bulk request itself can still fail with one of the single-route error bodies
 (for example authentication, standby or a malformed body) using `error`, `code`
 and `withdrawal`. If the controller loses its fence while processing the list,
 it stops before later items and reports those items `not_saved`. A database
-storage outage reports `not_saved`; only a lost initial withdrawal COMMIT reply
-is `withdrawal_unknown`.
+storage outage before saving reports `not_saved`. A session failure can replace
+the whole response with `500` and `withdrawal: "unknown"` even after some
+items ran. Check each mitigation and its audit before retrying.
 
 ### Bulk Acknowledge Mitigations
 

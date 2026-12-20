@@ -3852,6 +3852,7 @@ fn blackhole_rejection_reason(violation: &GuardrailError) -> &'static str {
         (status = 404, description = "Mitigation not found", body = WithdrawalError),
         (status = 409, description = "Ownership conflict", body = WithdrawalError),
         (status = 422, description = "Invalid request body", body = WithdrawalError),
+        (status = 429, description = "Rate limited; retry_after_seconds gives the delay", body = WithdrawalError),
         (status = 500, description = "Internal error; check withdrawal before retrying", body = WithdrawalError),
         (status = 503, description = "Storage unavailable, commit outcome unknown or standby", body = WithdrawalError)
     )
@@ -3915,6 +3916,8 @@ pub struct BulkWithdrawRequest {
         (status = 401, description = "Not authenticated", body = WithdrawalError),
         (status = 403, description = "Operator role required", body = WithdrawalError),
         (status = 422, description = "Invalid request body", body = WithdrawalError),
+        (status = 429, description = "Rate limited; retry_after_seconds gives the delay", body = WithdrawalError),
+        (status = 500, description = "Session failure; check withdrawal before retrying", body = WithdrawalError),
         (status = 503, description = "Unavailable before processing the batch", body = WithdrawalError)
     )
 )]

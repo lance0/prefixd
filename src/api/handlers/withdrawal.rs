@@ -58,6 +58,8 @@ pub struct WithdrawalError {
     withdrawal: Failure,
     code: &'static str,
     error: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u32>,
 }
 
 impl WithdrawalError {
@@ -67,6 +69,7 @@ impl WithdrawalError {
             withdrawal: Failure::NotSaved,
             code,
             error,
+            retry_after_seconds: None,
         }
     }
 
@@ -84,6 +87,7 @@ impl WithdrawalError {
             withdrawal: Failure::Unknown,
             code: "withdrawal_unknown",
             error,
+            retry_after_seconds: None,
         }
     }
 }
@@ -134,9 +138,13 @@ pub(in crate::api) async fn withdrawal_errors(request: Request, next: Next) -> R
             "conflict",
             "Speaker ownership unavailable. This request saved no withdrawal.",
         ),
-        StatusCode::TOO_MANY_REQUESTS => {
-            WithdrawalError::refused(status, "rate_limited", "Rate limited. No withdrawal saved.")
-        }
+        StatusCode::TOO_MANY_REQUESTS => WithdrawalError {
+            retry_after_seconds: response
+                .extensions()
+                .get::<crate::api::ratelimit::RetryAfterSeconds>()
+                .map(|delay| delay.0),
+            ..WithdrawalError::refused(status, "rate_limited", "Rate limited. No withdrawal saved.")
+        },
         // A session error can also replace the response after the handler ran.
         s if s.is_server_error() => WithdrawalError::unknown(
             status,
@@ -172,7 +180,9 @@ pub(super) async fn withdraw_one(
         let error = storage_error(error, "operator withdrawal");
         let status = error.status_code();
         if status.is_server_error() && !matches!(error, PrefixdError::Standby) {
-            tracing::error!(mitigation_id = %id, %status, "withdrawal failed");
+            tracing::error!(mitigation_id = %id, %status, %error, "withdrawal failed");
+        } else if status == StatusCode::CONFLICT {
+            tracing::warn!(mitigation_id = %id, %status, %error, "withdrawal refused");
         }
         match error {
             PrefixdError::WithdrawalCommitUnknown(_) => WithdrawalError::unknown(
@@ -253,7 +263,7 @@ pub(super) async fn withdraw_one(
                 return Ok((done, None));
             }
             Err(error) => {
-                tracing::warn!(mitigation_id = %id, operation_id = %saved.operation_id, status = %error.status_code(), "withdrawal completion unconfirmed")
+                tracing::warn!(mitigation_id = %id, operation_id = %saved.operation_id, status = %error.status_code(), %error, "withdrawal completion unconfirmed")
             }
         }
     }
