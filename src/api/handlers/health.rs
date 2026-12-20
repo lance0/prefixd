@@ -20,6 +20,15 @@ pub struct PublicHealthResponse {
 }
 
 #[derive(Serialize, ToSchema)]
+pub struct SchemaHealth {
+    /// Highest recorded migration, null for an empty ledger or an unavailable read.
+    #[schema(required = true)]
+    applied: Option<i32>,
+    /// Latest migration embedded in this controller binary.
+    expected: i32,
+}
+
+#[derive(Serialize, ToSchema)]
 pub struct HealthResponse {
     /// Health status (healthy, degraded, standby)
     status: String,
@@ -38,6 +47,8 @@ pub struct HealthResponse {
     active_mitigations: Option<u32>,
     /// Database connectivity status: `connected`, or `error: unavailable` with the error in the controller log
     database: String,
+    /// Schema versions observed independently of the mitigation count.
+    schema: SchemaHealth,
     /// Peer observation status (legacy field name)
     gobgp: ComponentHealth,
     /// Selected backend, capabilities and independent daemon observation
@@ -461,7 +472,7 @@ pub async fn health_detail(
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
     let health_pop = state.settings.pop.clone();
-    let (peers, daemon, count, scrubbers, withdrawal_backlog) = tokio::join!(
+    let (peers, daemon, count, scrubbers, withdrawal_backlog, applied) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
         tokio::time::timeout_at(deadline, async {
@@ -479,8 +490,21 @@ pub async fn health_detail(
                 None
             }
         },
-        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state))
+        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state)),
+        // Another binary can migrate a shared database while this one is running.
+        // Keep the version observable even when the count query no longer works.
+        tokio::time::timeout_at(deadline, async {
+            let repo = state.repo.clone().for_bounded_reads(deadline)?;
+            repo.applied_schema_version().await
+        })
     );
+    let schema = SchemaHealth {
+        applied: match applied {
+            Ok(Ok(version)) => version,
+            _ => None,
+        },
+        expected: crate::db::migrate::LATEST_VERSION,
+    };
     let scrubbers_unavailable = state.settings.scrubber.enabled && scrubbers.is_none();
     let active_counts = match count {
         Ok(Ok(counts)) => Some(counts),
@@ -529,6 +553,19 @@ pub async fn health_detail(
                 code: "database_unavailable".into(),
                 message: "Active mitigation count could not be read; see database and the controller log.".into(),
             });
+        }
+        match schema.applied {
+            None => reasons.push(HealthReason {
+                code: "schema_unavailable".into(),
+                message: "Cannot confirm the applied migration; check schema_migrations.".into(),
+            }),
+            Some(applied) if applied != schema.expected => reasons.push(HealthReason {
+                code: "schema_mismatch".into(),
+                message:
+                    "Database and controller schema versions differ; check schema before upgrading."
+                        .into(),
+            }),
+            Some(_) => {}
         }
         if scrubbers_unavailable {
             reasons.push(HealthReason {
@@ -649,6 +686,7 @@ pub async fn health_detail(
             "error: unavailable"
         }
         .into(),
+        schema,
         gobgp: peers.gobgp,
         speaker: SpeakerHealth {
             vpn_families,
@@ -674,7 +712,7 @@ pub async fn health_detail(
 
 #[cfg(all(test, feature = "test-utils"))]
 #[tokio::test]
-async fn health_count_releases_the_only_connection_while_mitigations_stays_locked() {
+async fn health_reads_release_the_only_connection_while_tables_stay_locked() {
     use crate::db::turn_tests::{postgres, while_waiting};
     use axum::{body::Body, http::Request};
     use std::time::Duration;
@@ -701,41 +739,48 @@ async fn health_count_releases_the_only_connection_while_mitigations_stays_locke
     )
     .unwrap();
     let app = crate::api::create_test_router(state);
-    let mut lock = observer.begin().await.unwrap();
-    sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *lock)
-        .await
-        .unwrap();
-    let response = while_waiting(
-        &observer,
-        "SELECT COUNT(*)%FROM mitigations%",
-        app.oneshot(
-            Request::get("/v1/health/detail")
-                .body(Body::empty())
-                .unwrap(),
+    for (lock_sql, waiting, field) in [
+        (
+            "LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE",
+            "SELECT COUNT(*)%FROM mitigations%",
+            "/active_mitigations",
         ),
-        async {},
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(response.into_body(), 65536)
+        (
+            "LOCK TABLE schema_migrations IN ACCESS EXCLUSIVE MODE",
+            "SELECT MAX(version) FROM schema_migrations%",
+            "/schema/applied",
+        ),
+    ] {
+        let mut lock = observer.begin().await.unwrap();
+        sqlx::query(lock_sql).execute(&mut *lock).await.unwrap();
+        let response = while_waiting(
+            &observer,
+            waiting,
+            app.clone().oneshot(
+                Request::get("/v1/health/detail")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+            async {},
+        )
         .await
         .unwrap();
-    let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(health["status"], "degraded");
-    assert_eq!(
-        health.get("active_mitigations"),
-        Some(&serde_json::Value::Null)
-    );
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        sqlx::query("SELECT 1").execute(&pool),
-    )
-    .await
-    .expect("blocked health count still occupies the pool")
-    .unwrap();
-    lock.rollback().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(health["status"], "degraded");
+        assert_eq!(health.pointer(field), Some(&serde_json::Value::Null));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            sqlx::query("SELECT 1").execute(&pool),
+        )
+        .await
+        .expect("blocked health read still occupies the pool")
+        .unwrap();
+        lock.rollback().await.unwrap();
+    }
 }
 
 #[cfg(all(test, feature = "test-utils"))]

@@ -136,6 +136,21 @@ Upgrade the controllers first. Then copy the new alert rules and operations
 dashboard into place and reload Prometheus. The new controller-based
 operational alerts stay silent against an old controller without the new gauges.
 
+### Check the running schema version
+
+`prefixdctl status` and authenticated
+[health detail](../reference/api.md#health-detail-authenticated) report
+the applied and expected migration versions. Startup applies missing
+migrations and refuses a database newer than the binary. A running process
+can still see a different version after another controller migrates the
+shared database or an operator restores an older backup.
+
+On `schema_mismatch`, stop the upgrade and check which database and
+controller versions are in use. Do not restart an older binary against a
+newer database. On `schema_unavailable`, confirm the migration history
+and database access before continuing. Neither condition changes readiness
+or transfers ownership to a standby.
+
 ### Review router session health
 
 Detailed health now reports `degraded` with a stable `reasons` list when an

@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Check the running schema version](docs/how-to/upgrading.md#check-the-running-schema-version).**
+  Authenticated health detail and `prefixdctl status` report the applied and
+  expected migration versions, including on standby. A mismatch or unknown
+  applied version degrades active health without changing readiness.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run

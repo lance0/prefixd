@@ -1408,6 +1408,7 @@ async fn test_health_endpoint() {
         "auth_mode should be a string"
     );
     // Sensitive fields should NOT be present on public health
+    assert!(json.get("schema").is_none());
     assert!(
         json["bgp_sessions"].is_null(),
         "bgp_sessions should not be on public health"
@@ -1685,6 +1686,11 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 "healthy"
             };
             assert_eq!(json["status"], expected, "{case}, fence active={active}");
+            let latest = prefixd::db::migrate::LATEST_VERSION;
+            assert_eq!(
+                json["schema"],
+                serde_json::json!({"applied":latest,"expected":latest})
+            );
             assert_eq!(json["mode"], if dry_run { "dry-run" } else { "enforced" });
             if matches!(case, "absent" | "dry_run_unleased") {
                 assert!(json["speaker"].get("lease").is_none());

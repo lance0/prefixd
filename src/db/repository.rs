@@ -2483,6 +2483,18 @@ impl RepositoryTrait for Repository {
         Ok(row.0 as u32)
     }
 
+    async fn applied_schema_version(&self) -> Result<Option<i32>> {
+        self.read_phase("applied_schema_version", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            Ok(
+                sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
+                    .fetch_one(&mut *connection)
+                    .await?,
+            )
+        })
+        .await
+    }
+
     async fn count_active_health(&self, pop: &str) -> Result<super::ActiveMitigationCounts> {
         self.read_phase("count_active_health", async |db| {
             let mut connection = db.bounded_read_connection().await?;

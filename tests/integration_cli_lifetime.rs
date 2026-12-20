@@ -336,6 +336,7 @@ async fn cli_reads_the_token_file_and_status_shows_the_mode() {
     };
     let health = serde_json::json!({
         "status": "healthy", "bgp_sessions": {}, "active_mitigations": 0,
+        "schema": {"applied": 28, "expected": 28},
         "database": "connected", "gobgp": { "status": "connected" }
     });
     let settings = serde_json::json!({ "settings": { "mode": "dry-run" } });
@@ -423,7 +424,15 @@ async fn cli_reads_the_token_file_and_status_shows_the_mode() {
         if label == "stdin" {
             let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
             assert_eq!(json["mode"], "dry-run", "{stdout}");
+            assert_eq!(
+                json["schema"],
+                serde_json::json!({"applied":28,"expected":28})
+            );
         } else {
+            assert!(
+                stdout.contains("Schema: applied 28, expected 28"),
+                "{stdout}"
+            );
             assert!(stdout.contains("Mode: dry-run"), "{label}: {stdout}");
         }
         assert!(
@@ -694,6 +703,7 @@ async fn cli_treats_a_blank_token_or_session_cookie_as_unset() {
 async fn cli_status_survives_an_unreadable_mode() {
     let health = serde_json::json!({
         "status": "degraded", "bgp_sessions": {}, "active_mitigations": null,
+        "schema": {"applied": null, "expected": 28},
         "database": "error: unavailable", "gobgp": { "status": "connected" },
         "speaker": { "backend": "rustbgpd", "scrubbers_unavailable": true,
                      "capabilities": { "rule_reader": true, "peer_observer": true } }
@@ -761,12 +771,20 @@ async fn cli_status_survives_an_unreadable_mode() {
                 assert_eq!(json["status"], "degraded", "{case}");
                 assert_eq!(json["speaker"]["scrubbers_unavailable"], true);
                 assert_eq!(
+                    json["schema"],
+                    serde_json::json!({"applied":null,"expected":28})
+                );
+                assert_eq!(
                     json.get("active_mitigations"),
                     Some(&serde_json::Value::Null)
                 );
                 assert!(json.get("mode").is_none(), "{case}: {stdout}");
             } else {
                 assert!(stdout.contains("Status: degraded"), "{case}: {stdout}");
+                assert!(
+                    stdout.contains("Schema: applied unknown, expected 28"),
+                    "{stdout}"
+                );
                 assert!(
                     stdout.contains("Scrubber readiness: unavailable"),
                     "{case}: {stdout}"

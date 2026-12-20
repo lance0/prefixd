@@ -2334,6 +2334,10 @@ impl RepositoryTrait for MockRepository {
             .count() as u32)
     }
 
+    async fn applied_schema_version(&self) -> Result<Option<i32>> {
+        Ok(Some(super::migrate::LATEST_VERSION))
+    }
+
     async fn count_active_health(&self, pop: &str) -> Result<super::ActiveMitigationCounts> {
         #[cfg(test)]
         if self

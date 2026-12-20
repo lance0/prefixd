@@ -221,7 +221,7 @@ pub trait RepositoryTrait: Send + Sync {
 
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
     /// live victim/source selection, unban replay lookup, pending-withdrawal,
-    /// safelist, global active count and FlowSpec quota/rate reads by an absolute
+    /// safelist, health counts, schema version and FlowSpec quota/rate reads by an absolute
     /// deadline. The implementation must bound server work and must not hand
     /// cancelled work, open transactions or changed session settings to later pool
     /// users; it should reuse pooled connections. Other reads and all mutations are outside
@@ -475,6 +475,8 @@ pub trait RepositoryTrait: Send + Sync {
     async fn count_active_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_by_pop(&self, pop: &str) -> Result<u32>;
     async fn count_active_global(&self) -> Result<u32>;
+    /// Highest recorded migration, or None when no migration is recorded.
+    async fn applied_schema_version(&self) -> Result<Option<i32>>;
     /// One bounded read for health: active rows and active non-dry-run rows
     /// for this POP.
     async fn count_active_health(&self, _pop: &str) -> Result<ActiveMitigationCounts> {

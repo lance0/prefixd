@@ -3489,8 +3489,17 @@ a successful count can report zero. GoBGP RPC failures report the operation
 and gRPC code, not the remote message.
 
 `mode` is the configured controller operation mode, `dry-run` or `enforced`.
-`database` is `connected`, or `error: unavailable` when the health read cannot
-reach PostgreSQL; the database error itself stays in the controller log.
+`database` is `connected` when the mitigation count succeeds, or
+`error: unavailable` if it fails or times out.
+
+`schema.applied` is the highest version recorded in `schema_migrations`.
+Each request reads it independently of the mitigation count under the same
+deadline. An empty table, failed read or timeout returns `null`, never the
+binary's version. `schema.expected` is the latest migration embedded in the
+running controller. Equal numbers do not prove every earlier migration is
+present. A mismatch or unknown applied version degrades an active controller.
+A standby reports both fields but keeps `status: standby` and empty `reasons`.
+Neither public health nor readiness reports schema information.
 Lease states `renewal_failing` and `expired`, or `renewal_overdue: true`, make
 the top-level `status` `degraded` unless a successful intent read confirmed
 that no owned leased mitigation remains. A lost controller fence takes
@@ -3515,6 +3524,7 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
+  "schema": {"applied": 28, "expected": 28},
   "withdrawal_backlog": {
     "status": "observed",
     "pending": 1,
@@ -3610,6 +3620,8 @@ credentials or URLs. Stable codes:
 | Code | Condition |
 | --- | --- |
 | `database_unavailable` | The bounded active mitigation count read failed or timed out; see `database`. |
+| `schema_mismatch` | `schema.applied` is higher or lower than `schema.expected`. Check the database and controller versions before restarting. |
+| `schema_unavailable` | No migration was recorded or the bounded schema read failed or timed out. |
 | `scrubbers_unavailable` | Enabled scrubber profiles could not be read before the deadline; see `speaker.scrubbers_unavailable`. |
 | `peer_observation_failed` | The fresh router peer read failed or timed out; see `gobgp`. |
 | `daemon_observation_failed` | The speaker daemon metadata read failed; see `speaker.daemon`. |
