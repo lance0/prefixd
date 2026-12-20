@@ -294,7 +294,12 @@ impl PeerStatus {
         self.admin_state.is_admin_disabled()
     }
 
-    /// State shown for an enabled peer that is not Established.
+    /// Established and not held down by a latch or an unknown admin state.
+    pub fn is_up(&self) -> bool {
+        self.state.is_established() && self.admin_state.down_state_name().is_none()
+    }
+
+    /// State shown for an enabled peer that is not up.
     pub fn down_state(&self) -> &'static str {
         self.admin_state
             .down_state_name()

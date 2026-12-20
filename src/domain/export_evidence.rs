@@ -202,7 +202,7 @@ fn evidence_peers_stale(
         else {
             return true;
         };
-        if current.is_admin_disabled() || !current.state.is_established() {
+        if current.is_admin_disabled() || !current.is_up() {
             return true;
         }
         if let Some(session_age) = current.session_age_seconds
@@ -612,6 +612,15 @@ mod tests {
             },
             PeerStatus {
                 admin_state: PeerAdminState::AdminDisabled,
+                ..established_session("192.0.2.1", Some(200.0))
+            },
+            // An Established FSM held down by a latch or unknown admin state is down.
+            PeerStatus {
+                admin_state: PeerAdminState::MaxPrefixLatched,
+                ..established_session("192.0.2.1", Some(200.0))
+            },
+            PeerStatus {
+                admin_state: PeerAdminState::AdminStateUnknown,
                 ..established_session("192.0.2.1", Some(200.0))
             },
         ] {

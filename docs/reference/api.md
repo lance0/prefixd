@@ -3578,18 +3578,20 @@ credentials or URLs. Stable codes:
 
 `router_sessions` summarizes the fresh peer read already performed for
 `bgp_sessions`; health adds no second peer RPC and keeps the same three-second
-after-authentication budget. `status` is `observed` (read succeeded),
-`no_peers` (configured count is zero), `unknown` (peer observation is not
-supported by the speaker) or `error` (the read failed or timed out). Counters
-`configured`, `disabled` and `established` are absent for `unknown` and
-`error`, never zero. `configured` counts configured live peers; `disabled`
-counts peers an administrator disabled and excludes them from `down` and from
-the session-down condition; `established` counts enabled Established peers.
-`down` is always a sorted list (capped at 32) of `{peer, state}` for enabled
-non-Established peers; an optional `description` is included when the backend
-reports one. The state is the FSM state, or the latch/hold or unknown name
-`max_prefix_latched`, `session_crash_latched`, `pfx_ct` (`ADMIN_STATE_PFX_CT`) or
-`admin_state_unknown`, which count as down, not disabled. rustbgpd reports
+after-authentication budget. `status` is `observed` (read succeeded), `no_peers`
+(configured count is zero), `unknown` (peer observation is not supported by the
+speaker) or `error` (the read failed or timed out). Counters `configured`,
+`disabled` and `established` are absent for `unknown` and `error`, never zero.
+`configured` counts configured live peers; `disabled` counts peers an
+administrator disabled and excludes them from `down` and from the session-down
+condition; `established` counts enabled Established peers that are not held
+down. `down` is always a sorted list (capped at 32) of `{peer, state}` for
+enabled peers that are not Established or are held down; an optional
+`description` is included when the backend reports one. The state is the FSM
+state, or the latch/hold or unknown name `max_prefix_latched`,
+`session_crash_latched`, `pfx_ct` (`ADMIN_STATE_PFX_CT`) or
+`admin_state_unknown`, which count as down, not disabled, even while the FSM
+reports Established. `bgp_sessions` keeps the raw FSM state. rustbgpd reports
 `NeighborState.admin_state` (`OPERATOR_DISABLED` and `CONFIG_ADMIN_DOWN` are
 disabled; `MAX_PREFIX_LATCHED` and `SESSION_CRASH_LATCHED` are down;
 `UNSPECIFIED` is treated as enabled), ignores retention-only rows, and supplies
@@ -3715,15 +3717,16 @@ counts and warnings describe the retained observation, not current export.
 
 Export freshness is judged against the same fresh peer read when it succeeds.
 Evidence is stale when a peer listed as Established in the retained evidence is
-now missing, disabled or not Established, or its current session is younger
-than the evidence: the backend's current session age (rustbgpd
-`uptime_seconds`, GoBGP `TimersState.uptime`) is compared with the age of the
-evidence's `observed_at`, with a two-second allowance toward continuity to
-absorb rounding and small clock differences. A clearly younger session is
-stale; a restart within the allowance can remain hidden until the next pass.
-When the backend reports no session age, only current state is used, so a
-short flap between two passes is not visible. Stale evidence uses the existing
-historical export treatment and `blackhole_export_historical` or
+now missing, disabled, not Established or held down by a latch or unknown admin
+state, or its current session is younger than the evidence: the backend's
+current session age (rustbgpd `uptime_seconds`, GoBGP `TimersState.uptime`) is
+compared with the age of the evidence's `observed_at`, with an allowance toward
+continuity of two seconds plus the peer read time, to absorb rounding, small
+clock differences and the read's latency. A clearly younger session is stale; a
+restart within the allowance can remain hidden until the next pass. When the
+backend reports no session age, only current state is used, so a short flap
+between two passes is not visible. Stale evidence uses the existing historical
+export treatment and `blackhole_export_historical` or
 `flowspec_export_historical`; after a short flap, health may stay `degraded`
 until the next complete reconciliation pass replaces the evidence. Health never
 performs an export RPC.

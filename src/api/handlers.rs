@@ -5598,6 +5598,55 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn health_router_sessions_count_established_held_down_peers_as_down() {
+            use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
+            let peer = |name: &str, admin_state| PeerStatus {
+                name: name.into(),
+                address: name.into(),
+                state: SessionState::Established,
+                admin_state,
+                session_age_seconds: Some(1000.0),
+                ..PeerStatus::default()
+            };
+            for (admin_state, name) in [
+                (PeerAdminState::MaxPrefixLatched, "max_prefix_latched"),
+                (PeerAdminState::AdminStateUnknown, "admin_state_unknown"),
+            ] {
+                let repo = Arc::new(MockRepository::new());
+                let speaker = Arc::new(MockAnnouncer::with_peers(vec![
+                    peer("192.0.2.40", PeerAdminState::Enabled),
+                    peer("192.0.2.41", admin_state),
+                ]));
+                let state = state(
+                    OperationMode::Enforced,
+                    repo.clone(),
+                    speaker,
+                    AuthMode::None,
+                );
+                let app = crate::api::create_test_router(state);
+                repo.insert_mitigation(&active_mitigation(
+                    "203.0.113.11",
+                    Some(OperationMode::Enforced),
+                ))
+                .await
+                .unwrap();
+                let (_, health) = get(&app, "/v1/health/detail").await;
+                let sessions = &health["router_sessions"];
+                assert_eq!(sessions["configured"], 2, "{health}");
+                assert_eq!(sessions["established"], 1, "{health}");
+                assert_eq!(
+                    sessions["down"],
+                    json!([{"peer": "192.0.2.41", "state": name}]),
+                    "{health}"
+                );
+                assert_eq!(health["status"], "degraded", "{health}");
+                assert_eq!(health["reasons"][0]["code"], "router_session_down");
+                // bgp_sessions keeps the raw FSM state.
+                assert_eq!(health["bgp_sessions"]["192.0.2.41"], "established");
+            }
+        }
+
+        #[tokio::test]
         async fn health_router_sessions_name_unknown_admin_state_and_bound_description() {
             use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
             let repo = Arc::new(MockRepository::new());

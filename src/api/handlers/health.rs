@@ -103,11 +103,11 @@ impl RouterSessionsHealth {
         let disabled = peers.iter().filter(|peer| peer.is_admin_disabled()).count();
         let established = peers
             .iter()
-            .filter(|peer| !peer.is_admin_disabled() && peer.state.is_established())
+            .filter(|peer| !peer.is_admin_disabled() && peer.is_up())
             .count();
         let mut down: Vec<_> = peers
             .iter()
-            .filter(|peer| !peer.is_admin_disabled() && !peer.state.is_established())
+            .filter(|peer| !peer.is_admin_disabled() && !peer.is_up())
             .map(|peer| RouterDownPeer {
                 peer: peer.name.clone(),
                 state: peer.down_state().to_string(),
@@ -318,8 +318,8 @@ struct PeerObservation {
 }
 
 async fn observe_peers(state: &AppState) -> PeerObservation {
-    // Session age is sampled before the speaker answers. The request start is
-    // the conservative reference for comparing it with export evidence.
+    // Session age is sampled before the speaker answers. Using the request
+    // start widens the export freshness allowance toward fresh by the read time.
     let observed_at = state.clock.now();
     let observation = match state.announcer.peer_observer() {
         // Interactive read: the adapter's durable retry budget would hold the request.
