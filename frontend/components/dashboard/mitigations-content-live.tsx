@@ -79,9 +79,16 @@ function bulkTargetChange(
   const liveScope = formatRoutingScope(live.vpn_scope)
 
   if (liveScope !== formatRoutingScope(snapshot.vpn_scope)) changes.push(`scope is now ${liveScope}`)
-  const liveAction = bulkActionLabel(live)
 
-  if (liveAction !== bulkActionLabel(snapshot)) changes.push(`action is now ${liveAction}`)
+  if (live.action_type !== snapshot.action_type || live.rate_bps !== snapshot.rate_bps || live.dscp !== snapshot.dscp) {
+    const liveAction = bulkActionLabel(live)
+
+    if (live.rate_bps != null && snapshot.rate_bps != null && liveAction === bulkActionLabel(snapshot)) {
+      changes.push(`rate changed from ${snapshot.rate_bps.toLocaleString("en-US")} bps to ${live.rate_bps.toLocaleString("en-US")} bps`)
+    } else {
+      changes.push(`action is now ${liveAction}`)
+    }
+  }
 
   if (live.expires_at !== snapshot.expires_at) changes.push(`expiry is now ${formatTime(live.expires_at, now)}`)
 

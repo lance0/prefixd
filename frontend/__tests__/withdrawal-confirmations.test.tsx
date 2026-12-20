@@ -448,6 +448,20 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     expect(secondRow).toHaveTextContent("Ended while this dialog was open: status is now expired")
   })
 
+  it("shows exact police rates when a refresh changes the rate but not its rounded label", async () => {
+    const original = makeTarget("policed", "203.0.113.42", { action_type: "police", rate_bps: 1_000_000 })
+    serveMitigations([original], original)
+    await renderView("list")
+    const { dialog } = await openBulk(1)
+    const row = rowFor(within(dialog).getByRole("list", { name: "Selected mitigations" }), original.mitigation_id)
+    expect(row).toHaveTextContent("1 Mbps")
+    expect(within(row).queryByRole("status")).not.toBeInTheDocument()
+
+    serveMitigations([{ ...original, rate_bps: 1_040_000 }], original)
+    await act(() => vi.advanceTimersByTimeAsync(5000))
+    await waitFor(() => expect(within(row).getByRole("status")).toHaveTextContent("rate changed from 1,000,000 bps to 1,040,000 bps"))
+  })
+
   it("shows no bulk withdrawal controls to a read-only user", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     await renderView("list")
