@@ -509,11 +509,13 @@ impl ReconciliationLoop {
             Some(turn.held()),
         )
         .await?;
-        if actor == crate::domain::SAFELIST_RECHECK_ACTOR {
+        // After a lost commit reply the saved request can have another actor.
+        let safelisted = request.actor == crate::domain::SAFELIST_RECHECK_ACTOR;
+        if safelisted {
             tracing::warn!(
                 mitigation_id = %row.mitigation_id,
                 operation_id = %request.operation_id,
-                actor = %actor,
+                actor = %request.actor,
                 "mitigation destination safelisted after admission; withdrawing"
             );
         }
@@ -529,7 +531,7 @@ impl ReconciliationLoop {
         )
         .await?;
         turn.ensure()?;
-        if actor == crate::domain::SAFELIST_RECHECK_ACTOR {
+        if safelisted {
             crate::observability::metrics::MITIGATIONS_WITHDRAWN
                 .with_label_values(&[withdrawn.action_type.as_str(), &withdrawn.pop, "safelisted"])
                 .inc();
@@ -4754,6 +4756,59 @@ mod tests {
             );
             assert_eq!(counter(reason), before + 1.0, "{actor_type}");
             assert_eq!(counter(other), untouched, "{actor_type}");
+        }
+        // A recheck that finds another actor's saved request, after a lost commit
+        // reply, reports that request and not its own reason.
+        let recheck = crate::domain::SAFELIST_RECHECK_ACTOR;
+        for (prefix, saved, caller) in [
+            ("192.0.2.76/32", recheck, "inventory-recheck"),
+            ("192.0.2.77/32", "inventory-recheck", recheck),
+        ] {
+            let mitigation = action_mitigation(prefix, FlowSpecAction::discard());
+            repo.insert_mitigation(&mitigation).await.unwrap();
+            let mitigation = repo
+                .get_mitigation(mitigation.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap();
+            request_withdrawal(
+                repo.as_ref(),
+                &mitigation,
+                false,
+                "system",
+                saved,
+                "test".into(),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            let logs = CapturedLogs::default();
+            let _capture = capture(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let before = counter("safelisted");
+            let turn = reconciler.fence.begin_turn().unwrap();
+            reconciler
+                .withdraw_unsafe_rule(repo.as_ref(), &mitigation, caller, "test".into(), &turn)
+                .await
+                .unwrap();
+            let safelisted = saved == recheck;
+            assert_eq!(
+                counter("safelisted"),
+                before + f64::from(u8::from(safelisted)),
+                "{saved}"
+            );
+            assert_eq!(
+                logs.text()
+                    .contains("destination safelisted after admission"),
+                safelisted,
+                "{saved}: {}",
+                logs.text()
+            );
         }
     }
 
