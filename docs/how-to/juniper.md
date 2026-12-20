@@ -193,10 +193,12 @@ Do the router first.
    event() {
      printf 'header = "Authorization: Bearer %s"\n' "$(cat .prefixd/fastnetmon.token)" |
        curl -sS -K - http://localhost/v1/events -H 'Content-Type: application/json' \
-         -d '{"timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","source":"fastnetmon","victim_ip":"'"$2"'","vector":"icmp_flood","confidence":0.9,"action":"'"$1"'"}'
+         -d '{"timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","source":"fastnetmon","victim_ip":"'"$2"'","vector":"icmp_flood","confidence":0.9,"action":"'"$1"'"}'"
      echo
    }
    ```
+
+   The helper sends `confidence: 0.9` so one event meets the shipped `min_sources: 1` and `confidence_threshold: 0.5`; omitted or null confidence counts as 0.0 and returns `awaiting_corroboration` with a reason instead of blocking the address.
 
 7. Check the BGP session from both sides:
 
@@ -231,7 +233,7 @@ Look for a `mitigation_id` in the answer (shortened here):
 {"status":"accepted","mitigation_id":"2c7917f1-...","rules":[{"outcome":"created", ...}]}
 ```
 
-**`accepted` alone is not enough.** With `"mitigation_id":null`, nothing was blocked.
+**`accepted` alone is not enough.** With `"mitigation_id":null`, nothing was blocked. An `awaiting_corroboration` answer has `"mitigation_id":null` and a `reason` naming the source-count or confidence comparison that failed; the event was recorded, but it created no rule.
 
 In our tests the ping stopped within 6 seconds. The control address must keep
 answering. The rule ends by itself after 5 minutes.
@@ -306,7 +308,7 @@ whole loop.
 | Session never `Established` | Wrong AS on one side; or speaker not in the router's subnet |
 | Speaker stays at `OpenSent`, router says `Active` | [The router is next to a Docker host](troubleshooting.md#ebgp-router-next-to-a-docker-host). Add `docker-compose.router.yml` to `COMPOSE_FILE`, then run `docker compose up -d --no-build` |
 | Session stays `Idle` after router changes | With rustbgpd 0.88.0, each refused connection lengthens the speaker's wait, up to 5 minutes; `speaker neighbor 198.51.100.9 reset` ends it |
-| `accepted` with `"mitigation_id":null` | With the shipped settings: the first event for this attack has no `confidence`, or one below 0.5 |
+| `awaiting_corroboration` with `"mitigation_id":null` | The signal group is below its thresholds; read `reason`. With the shipped settings, the first event for this attack has no `confidence`, or one below 0.5 |
 | `accepted_no_mitigation` | The address is not in `inventory.yaml` |
 | `accepted_no_playbook` | No playbook handles this attack type. A name prefixd does not know gets a `422` that lists the valid ones |
 | `no allowed ports for service` | The inventory limits that address to certain ports |

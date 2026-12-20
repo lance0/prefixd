@@ -203,7 +203,7 @@ Content-Type: application/json
 | `vector` | string | yes | Attack type: `udp_flood`, `syn_flood`, `ack_flood`, `icmp_flood`, `udp_amplification`, `unknown` |
 | `bps` | integer | no | Bits per second |
 | `pps` | integer | no | Packets per second |
-| `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0 toward the signal group's confidence. With the shipped settings, a first ban without it is `accepted` with a null `mitigation_id` |
+| `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0 toward the signal group's confidence and is named in the `reason` when that leaves the group below its threshold. With the shipped settings, a first ban without it is recorded as `awaiting_corroboration` with a null `mitigation_id` |
 | `top_dst_ports` | array | no | Destination ports involved. prefixd removes repeats and sorts the ports of the rule; the event keeps the list as sent. Ports outside the service's allowed ports are removed first. If the rule then has more than `guardrails.max_ports` distinct ports (default 5), the event returns 422 and creates no mitigation |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
@@ -345,7 +345,7 @@ the explicit-port intersection.
 `mitigation_ids` lists every mitigation the request created, extended or
 withdrew, in admission priority order; it is `[]` when there are none.
 `mitigation_id` is its first entry, or `null` when the list is empty (unowned
-victim, unmet correlation, or no playbook). `rules` reports
+victim, unmet corroboration, or no playbook). `rules` reports
 each rule a ban evaluated, in admission priority order, with `outcome` `created`,
 `extended` or `rejected` (with a `reason`); it is omitted when no rule was
 evaluated, for example on the unban path or with no playbook.
@@ -363,6 +363,31 @@ mitigations first. A server warning says the same. So does the stored
 and a controller that lost its fence does not write it.
 `POST /v1/events/batch`, `POST /v1/signals/alertmanager` and
 `POST /v1/signals/webhook/{name}` return `warning` on each result.
+
+`reason` is present only when `status` is `awaiting_corroboration`; it is
+omitted for every other status. It says which corroboration comparisons failed
+for the signal group after this event was included, with no source names,
+weights, group IDs or configuration values beyond the effective minimum. The
+group confidence is the weighted, time-decay-adjusted value, and the minimum is
+the effective playbook override when one exists. Numbers use the shortest form
+that round-trips the stored `f32`, not two-decimal rounding. When this event
+sent no `confidence` (the field was missing or null), the reason adds
+`confidence not sent, counts as 0.0;` before the group comparison; an explicit
+`0.0` is sent and does not add that clause. Examples:
+
+- Missing confidence: `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.`
+- Confidence below the minimum: `No mitigation: group confidence 0.0 is below the minimum 0.5.`
+- Too few sources: `No mitigation: 1 distinct source; minimum 2.` (`sources` when the count is not one)
+- Both: `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5; 1 distinct source; minimum 2.`
+
+An `awaiting_corroboration` ban is stored and recorded with no rules,
+announcement outcome, `error` or `warning`; it returns `202` on `/v1/events`
+and `/v1/signals/fastnetmon`, a `202` or `207` item on `/v1/events/batch`, and
+a `200` processed item on the Alertmanager and generic webhook endpoints. It
+counts as accepted for ingestion, not as a created rule. The event's stored
+outcome is `awaiting_corroboration` and its `outcome_reason` is the same text.
+It is a final outcome for that event ID: a resend returns `409` duplicate, and
+a later event that meets the thresholds has its own outcome.
 
 **Database limit:** all rules of one ban share five seconds of database work
 under the lifecycle lock: the lookup by event ID, ownership, safelist and quota
@@ -402,6 +427,7 @@ A `udp_amplification` event carries the reflected service in `top_src_ports`:
   "victim_ip": "203.0.113.10",
   "vector": "udp_amplification",
   "top_src_ports": [123, 389, 4444],
+  "confidence": 0.9,
   "action": "ban"
 }
 ```
@@ -422,6 +448,10 @@ source port, then fragment rules, then the remaining chunks by their highest
 ranked member. Other static rules retain their relative playbook order.
 `mitigation_ids` and `rules` follow this admission order. Chunk contents and
 scope identities remain unchanged when detector rankings change.
+
+If correlation leaves the signal group below its effective source count or
+confidence threshold, no rule is evaluated and the response is
+`awaiting_corroboration` with its `reason`, as for any other ban.
 
 Each rule is admitted on its own: guardrails, quotas and the new-mitigation
 rate apply per rule, so one rule can be created while another is rejected. The
@@ -578,13 +608,18 @@ atomic detector ingestion.
 
 Common status values:
 
-- Ban path: `"accepted"`, `"extended"`, `"accepted_no_playbook"`, `"accepted_no_mitigation"`.
-  `"accepted"` alone does not mean a mitigation exists: with correlation
-  enabled, an unmet threshold or source count returns `"accepted"` with
-  `"mitigation_id": null` and `"mitigation_ids": []`.
-  `"accepted_no_mitigation"` means the victim is outside the effective
-  inventory; `"accepted_no_playbook"` means policy produced no action. Check
-  `mitigation_id`, not `status` alone.
+- Ban path: `"accepted"`, `"extended"`, `"accepted_no_playbook"`,
+  `"accepted_no_mitigation"` or `"awaiting_corroboration"`.
+  `"accepted"` means this request created at least one mitigation and
+  `"extended"` means it only extended existing ones; `mitigation_id`,
+  `mitigation_ids` and `rules` identify the local intent, which is not proof of
+  speaker acceptance or router enforcement. `"accepted_no_mitigation"` means
+  the victim is outside the effective inventory; `"accepted_no_playbook"` means
+  policy produced no action. `"awaiting_corroboration"` means the event was
+  recorded in a signal group below its effective source count or confidence
+  threshold: it has `"mitigation_id": null`, `"mitigation_ids": []` and a
+  `reason` naming the failed comparisons. Check the IDs and rule outcomes for
+  intent, not the 2xx status alone.
 - Unban path: `"withdrawn"`, `"unban_deferred"` or `"no_active_mitigation"`
 
 When the matching playbook's step is `action: blackhole`
@@ -629,14 +664,16 @@ Content-Type: application/json
       "victim_ip": "203.0.113.10",
       "vector": "udp_flood",
       "bps": 5000000000,
-      "pps": 500000
+      "pps": 500000,
+      "confidence": 0.95
     },
     {
       "timestamp": "2026-01-15T14:32:01Z",
       "source": "fastnetmon",
       "victim_ip": "203.0.113.11",
       "vector": "syn_flood",
-      "bps": 2000000000
+      "bps": 2000000000,
+      "confidence": 0.95
     }
   ]
 }
@@ -647,7 +684,9 @@ sequentially through validation, deduplication, policy evaluation, event
 storage, correlation and guardrails, then admission and announcement. Partial
 success: if some events fail, the rest are still processed. Each result's
 `status` is the event response status: `accepted`, `extended`,
-`accepted_no_mitigation`, `accepted_no_playbook` or `rejected`.
+`accepted_no_mitigation`, `accepted_no_playbook`, `awaiting_corroboration` or
+`rejected`. A result with `awaiting_corroboration` also carries the same
+`reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
 
 **Response (all accepted — 202):**
 
@@ -683,7 +722,9 @@ success: if some events fail, the rest are still processed. Each result's
 | 401 | Authentication required |
 
 A result whose event created or extended several rules also lists them in
-`mitigation_ids` (omitted when empty).
+`mitigation_ids` (omitted when empty). An `awaiting_corroboration` item counts
+in `accepted` because the event was recorded, not because a rule was created;
+its `reason` says what stopped it.
 
 A result whose intent committed but whose announcement is unconfirmed includes
 `announcement_outcome: "unconfirmed"` and its mitigation ID. It counts as accepted,
@@ -787,7 +828,8 @@ authoritative; withdrawal and reconciliation may have changed it later.
 This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
 withdrew (`[]` when none). `outcome_reason` explains an event that did not
-mitigate; for `mitigated`, `extended` and `dry_run` it names the first refused
+mitigate; for `awaiting_corroboration` it is the same text as the response
+`reason`. For `mitigated`, `extended` and `dry_run` it names the first refused
 rule of a partial admission and is otherwise `null`.
 
 | Outcome | Meaning |
@@ -799,7 +841,7 @@ rule of a partial admission and is otherwise `null`.
 | `safelisted` | The destination is safelisted |
 | `no_playbook` | No playbook matched the event, or the matching playbook has no usable step |
 | `not_owned` | The destination is not in the inventory |
-| `awaiting_corroboration` | Corroboration not met: recorded in a signal group below its corroboration threshold at ingestion. A later event that meets it has its own outcome |
+| `awaiting_corroboration` | Corroboration not met: recorded in a signal group below its effective source count or confidence threshold at ingestion, with the reason in `outcome_reason` and no mitigation. Final for this event ID; a later event that meets the thresholds has its own outcome |
 | `conflict` | Refused because a dry-run simulation, a manual mark, another injection owner or an ownership change holds the match |
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
 | `withdrawn` | A detector `unban` withdrew the ban's mitigations |
@@ -2058,15 +2100,20 @@ it the same way. Resolved alerts ignore the annotation.
 
 | Status | Description |
 |--------|-------------|
-| `accepted` | Event created; check `mitigation_id` to see whether policy admitted one |
+| `accepted` | Event created at least one mitigation; `mitigation_id` names the first |
 | `extended` | Existing mitigation TTL extended |
 | `accepted_no_mitigation` | Victim outside the effective inventory; no mitigation |
 | `accepted_no_playbook` | Policy produced no action |
+| `awaiting_corroboration` | Recorded in a signal group below its effective source count or confidence threshold; no mitigation, and `reason` names the failed comparisons |
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
 | `no_active_mitigation` | A resolved alert found nothing live to withdraw |
 | `error` | Processing failed for this alert (see `error` field), and it counts in `failed` |
+
+An `awaiting_corroboration` alert is included in `processed`, not `failed`, and
+does not by itself change the response from `200`; a retryable sibling still
+produces `503`.
 
 **Error Responses:**
 
@@ -2229,7 +2276,7 @@ stands. TCP and ICMP attacks are never classified as amplification.
 }
 ```
 
-The response uses the same `EventResponse` shape as `POST /v1/events` for compatibility with existing scripts.
+The response uses the same `EventResponse` shape as `POST /v1/events` for compatibility with existing scripts, including `status: awaiting_corroboration` with its `reason` and null `mitigation_id` when the group's corroboration thresholds are not met.
 
 **Error Responses:**
 
@@ -2335,6 +2382,10 @@ existing `200` aggregate response with per-item errors.
 }
 ```
 
+Each item has the same status values as an Alertmanager result, including
+`awaiting_corroboration` with its `reason`; it stays in `processed`, not
+`failed`, and does not itself trigger a `503` response.
+
 **Configuration example** (`configs/correlation.yaml`):
 
 ```yaml
@@ -2436,7 +2487,9 @@ Content-Type: application/json
 
 **Invariant:** A signal group composed entirely of corroborating
 signals never triggers a mitigation, regardless of how high its
-`derived_confidence` climbs. Primary events are required.
+`derived_confidence` climbs. Primary events are required. Corroborator
+responses are unchanged and a corroborator never requests a ban; a later
+primary event is still needed.
 
 ### Get Corroborator Activity
 

@@ -195,6 +195,9 @@ pub struct EventResponse {
     pub external_event_id: Option<String>,
     /// Processing status
     pub status: String,
+    /// Unmet thresholds for `awaiting_corroboration` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The first mitigation this request created, extended or withdrew, if any.
     pub mitigation_id: Option<Uuid>,
     /// Every mitigation this request created, extended or withdrew, in admission
@@ -222,6 +225,7 @@ impl EventResponse {
             event_id,
             external_event_id,
             status: status.to_string(),
+            reason: None,
             mitigation_id,
             mitigation_ids: mitigation_id.into_iter().collect(),
             rules: Vec::new(),
@@ -853,7 +857,7 @@ pub struct WithdrawRequest {
     tag = "events",
     request_body = AttackEventInput,
     responses(
-        (status = 202, description = "Event accepted", body = EventResponse),
+        (status = 202, description = "Event processed. awaiting_corroboration includes a reason and creates or extends no mitigation", body = EventResponse),
         (status = 400, description = "Invalid input, including non-finite or out-of-range confidence"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to the body `source`: an ingest token bound to another source, an Operator or a Viewer"),
@@ -2367,8 +2371,6 @@ async fn admit_ban(
 
     // ── Correlation step ───────────────────────────────────────────────
     // If correlation.enabled, find/create a signal group and add the event.
-    // Check corroboration — if threshold not met, return 'accepted' without
-    // creating a mitigation. If threshold met, proceed to policy evaluation.
     let correlation_config = state.correlation_config.read().await.clone();
 
     // Find the matching playbook's correlation override
@@ -2573,22 +2575,23 @@ async fn admit_ban(
                 derived_confidence = derived_confidence,
                 "signal recorded, corroboration not met — no mitigation"
             );
-            trace.outcome = Some(EventOutcomeRecord::new(
-                EventOutcome::AwaitingCorroboration,
-                Some(format!(
-                    "corroboration not met: {source_count} source(s), derived confidence {derived_confidence:.2}"
-                )),
-                Vec::new(),
-            ));
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(EventResponse::new(
-                    event.event_id,
-                    event.external_event_id.clone(),
-                    "accepted",
-                    None,
-                )),
-            ));
+            let reason = corroboration_reason(
+                event.confidence.is_none(),
+                derived_confidence,
+                correlation_config.effective_confidence_threshold(playbook_override),
+                source_count as u32,
+                correlation_config.effective_min_sources(playbook_override),
+            );
+            let outcome = EventOutcome::AwaitingCorroboration;
+            let mut response = EventResponse::new(
+                event.event_id,
+                event.external_event_id.clone(),
+                outcome.as_str(),
+                None,
+            );
+            response.reason = Some(reason.clone());
+            trace.outcome = Some(EventOutcomeRecord::new(outcome, Some(reason), Vec::new()));
+            return Ok((StatusCode::ACCEPTED, Json(response)));
         }
 
         // Corroboration met — proceed to create mitigation
@@ -3006,12 +3009,46 @@ async fn admit_ban(
             event_id: event.event_id,
             external_event_id: event.external_event_id.clone(),
             status: if created_any { "accepted" } else { "extended" }.to_string(),
+            reason: None,
             mitigation_id: mitigation_ids.first().copied(),
             mitigation_ids,
             rules,
             warning,
         }),
     ))
+}
+
+fn corroboration_reason(
+    missing_confidence: bool,
+    confidence: f32,
+    threshold: f32,
+    sources: u32,
+    min_sources: u32,
+) -> String {
+    use std::fmt::Write;
+
+    let mut reason = String::from("No mitigation: ");
+    if missing_confidence {
+        reason.push_str("confidence not sent, counts as 0.0; ");
+    }
+    if confidence < threshold {
+        // Fixed precision could print the same value on both sides of a near miss.
+        write!(
+            reason,
+            "group confidence {confidence:?} is below the minimum {threshold:?}"
+        )
+        .expect("writing to a String cannot fail");
+        if sources < min_sources {
+            reason.push_str("; ");
+        }
+    }
+    if sources < min_sources {
+        let noun = if sources == 1 { "source" } else { "sources" };
+        write!(reason, "{sources} distinct {noun}; minimum {min_sources}")
+            .expect("writing to a String cannot fail");
+    }
+    reason.push('.');
+    reason
 }
 
 /// The `prefixd_guardrail_rejections_total` reason for a guardrail error.
@@ -4229,6 +4266,9 @@ pub struct BatchEventResult {
     index: usize,
     event_id: Uuid,
     status: String,
+    /// Unmet thresholds for `awaiting_corroboration` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mitigation_id: Option<Uuid>,
     /// Every mitigation the event created, extended or withdrew; see `EventResponse`.
@@ -4256,7 +4296,7 @@ pub struct BatchEventResponse {
     request_body = BatchEventRequest,
     responses(
         (status = 207, description = "Batch results (partial success)", body = BatchEventResponse),
-        (status = 202, description = "All events accepted", body = BatchEventResponse),
+        (status = 202, description = "All events processed. Items awaiting_corroboration count as accepted and include a reason", body = BatchEventResponse),
         (status = 400, description = "Empty batch or exceeds limit"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "An item's `source` is not bound to the credential; the whole batch is refused and nothing is stored"),
@@ -4314,6 +4354,7 @@ pub async fn ingest_events_batch(
                     mitigation_id: None,
                     mitigation_ids: Vec::new(),
                     error: Some(error.to_string()),
+                    reason: None,
                     warning: None,
                 });
                 continue;
@@ -4342,6 +4383,7 @@ pub async fn ingest_events_batch(
                 mitigation_id: None,
                 mitigation_ids: Vec::new(),
                 error: Some(err.public_message()),
+                reason: None,
                 warning: None,
             });
             continue;
@@ -4359,6 +4401,7 @@ pub async fn ingest_events_batch(
                 mitigation_id: None,
                 mitigation_ids: Vec::new(),
                 error: Some("source exceeds maximum length".into()),
+                reason: None,
                 warning: None,
             });
             continue;
@@ -4384,6 +4427,7 @@ pub async fn ingest_events_batch(
                     mitigation_id: resp.mitigation_id,
                     mitigation_ids: resp.mitigation_ids,
                     error: None,
+                    reason: resp.reason,
                     warning: resp.warning,
                 });
             }
@@ -4398,6 +4442,7 @@ pub async fn ingest_events_batch(
                     mitigation_id: None,
                     mitigation_ids: Vec::new(),
                     error: Some(err.public_message()),
+                    reason: None,
                     warning: None,
                 });
             }

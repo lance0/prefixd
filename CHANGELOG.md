@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
   Map each port list to a single array of JSON integers before upgrading.
+- **Handle `awaiting_corroboration` in detector clients.** A ban recorded below
+  its signal group's source-count or confidence threshold now returns
+  `status: "awaiting_corroboration"` with an optional `reason` instead of
+  `accepted`. Clients matching `accepted` must treat it as recorded without
+  action, check IDs and rule results for intent, and not retry the same event ID.
+  [Upgrade steps](docs/how-to/upgrading.md#handle-awaiting_corroboration-in-detector-clients).
 - **Allow an unknown active count.** Update `prefixdctl` and
   [health checks](docs/how-to/upgrading.md#after-0300) to accept
   `active_mitigations: null` when PostgreSQL cannot answer.
@@ -70,6 +76,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Record why a ban awaits corroboration.** A ban in a signal group below its
+  effective source count or confidence threshold now returns
+  `status: "awaiting_corroboration"` on `/v1/events`, `/v1/events/batch`,
+  `/v1/signals/fastnetmon`, `/v1/signals/alertmanager` and generic webhook
+  results, with `mitigation_id: null`, no rules and no mitigation. A new
+  optional `reason` field, present only for that status and stored as
+  `outcome_reason`, names the failed comparisons using the weighted,
+  decay-adjusted group confidence and effective playbook minimum; missing or
+  null confidence adds `confidence not sent, counts as 0.0;`. The status is
+  final for its event ID; a later qualifying event has its own outcome. Shipped
+  defaults remain `min_sources: 1` and `confidence_threshold: 0.5`. FastNetMon
+  scripts need no retry change. See [ingest attack event](docs/reference/api.md#ingest-attack-event)
+  and [correlation settings](docs/reference/configuration.md#correlation).
 - **Detector bans wait at most five seconds for database reads and write
   preparation.** The event lookup, ownership, safelist and quota reads, the event
   insert, correlation and all rules of a ban share this budget under the
@@ -150,6 +169,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
   covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
   [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
+- **Detector examples send confidence.** The quickstart, dry-run cookbook and
+  Juniper guide explain the score they send, and the API, configuration and
+  detector guides describe `awaiting_corroboration` and its reason.
 
 ## [0.30.0] - 2026-12-20
 

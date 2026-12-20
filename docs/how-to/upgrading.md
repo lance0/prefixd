@@ -26,6 +26,51 @@ before upgrading. Each JSONPath must select one array of integers from 0 to
 instead of losing the port restriction. Check `results[].error` even on HTTP
 200. See the [generic webhook example](detectors/generic-webhook.md).
 
+### Handle awaiting_corroboration in detector clients
+
+A ban recorded in a signal group below its effective source count or confidence
+threshold now answers `status: "awaiting_corroboration"` instead of
+`"accepted"`. `/v1/events` and `/v1/signals/fastnetmon` return `202`;
+`/v1/events/batch` counts the item as accepted for ingestion (`202` or `207`);
+and Alertmanager and generic webhook adapters return it as a processed item on
+`200`. It has a null `mitigation_id`, an empty `mitigation_ids` and no rules,
+announcement outcome, `error` or `warning`, and records the `awaiting_corroboration`
+event outcome. The optional `reason` field is present only for this status and
+is stored as the event's `outcome_reason`.
+
+Clients that match `"accepted"` must handle `awaiting_corroboration` as a
+recorded event with no action. Do not retry the same event ID to force a
+mitigation: the outcome is final, a resend returns a `409` duplicate, and a
+later event that meets the thresholds has its own outcome. Check mitigation IDs
+and rule outcomes for local intent; never infer speaker export or router
+enforcement from a `2xx` response.
+
+The `reason` names each failed comparison using the decay-adjusted, weighted
+group confidence and the effective playbook minimum or override, or the group's
+distinct source count and minimum. When the event sent no confidence (missing
+or null), it includes `confidence not sent, counts as 0.0;`; an explicit `0.0`
+does not add that clause. Numbers use the shortest form that round-trips the
+stored `f32`. Examples:
+
+- `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.`
+- `No mitigation: group confidence 0.0 is below the minimum 0.5.`
+- `No mitigation: 1 distinct source; minimum 2.`
+- `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5; 1 distinct source; minimum 2.`
+
+The shipped `min_sources: 1` and `confidence_threshold: 0.5` are unchanged.
+One trusted detector can qualify alone, while missing or null confidence counts
+as 0.0 and does not mitigate. `min_sources` must be at least 1, and lowering
+`confidence_threshold` to 0.0 would let omitted, null or explicit zero scores
+trigger mitigation; raise either globally or per playbook if you require
+corroboration or a higher score.
+
+The bundled FastNetMon script already sends `confidence: 0.9` and needs no
+retry change; it logs `awaiting_corroboration` as `NO_MITIGATION` with the
+response body, including `reason`. Older scripts that omit confidence produce
+this status instead of `accepted`; reinstall the current script. See
+[ingest attack event](../reference/api.md#ingest-attack-event) and the
+[correlation settings](../reference/configuration.md#correlation).
+
 ### Remove escalation filters
 
 For upgrades past 0.30.0, check the inline `alerting` section of `prefixd.yaml`

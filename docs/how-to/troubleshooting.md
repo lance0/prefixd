@@ -61,7 +61,7 @@ curl -K - --fail-with-body --silent --show-error -X POST http://localhost/v1/eve
 | 403 Forbidden | A role that cannot ingest, or a token bound to another POP | Check the token's scope and POP |
 | 422 Unprocessable | Guardrail rejection, including safelist, quota or unsupported VPN scope | Check the error message; `prefixdctl safelist list` |
 | 202 `accepted_no_mitigation` | IP not in the effective inventory | Read `/etc/prefixd/inventory.yaml` in the controller |
-| 202 `accepted` without `mitigation_id` | Correlation threshold or source count not met | Check effective `correlation.yaml`, confidence and source count |
+| 202 `awaiting_corroboration` | Correlation threshold or source count not met; `reason` names the failed comparison | Check effective `correlation.yaml`, confidence sent by the detector and source count |
 | 202 `accepted_no_playbook` | No enabled playbook matches the vector | Check `/etc/prefixd/playbooks.yaml` |
 | 429 Too Many Requests | Rate limited | Wait or increase limits |
 
