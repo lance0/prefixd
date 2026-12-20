@@ -264,3 +264,34 @@ A speaker whose certificate chains to a public CA while `ca_cert_path` names a
 different CA no longer connects, and the controller does not start. Such an
 operator unsets `ca_cert_path` to trust the system store, or points it at the
 issuing CA. A pre-1.0 break, with an upgrade note.
+
+## Amendment: rustbgpd 0.88.0 minimum
+
+**Status:** Accepted 2026-12-20. It changes the minimum daemon and the qualified
+release; the rest of the decision stands.
+
+### Context
+
+The paged FlowSpec amendment kept the minimum at 0.83.0.
+rustbgpd 0.88.0 fixes cases where a peer using Graceful Restart could keep a
+blackhole after it was deleted. It also stops withdrawing one source's FlowSpec
+rule from removing a rule another source still advertises when the two differ
+only in an ignored bit. Finally, FlowSpec rules are no longer sent back to the
+neighbor they came from.
+
+### Decision
+
+prefixd now requires rustbgpd 0.88.0, and startup refuses 0.87.0 and older. The
+minimum brings the 0.86.0 paged FlowSpec read contract, the 0.87.0 TLS 1.3
+groups, stricter injection validation and local-AS validation of injected
+blackholes, and the 0.88.0 fixes above. Both local FlowSpec inventory readers
+require a consistent page version and total count and reject stale rows.
+Version 0.88.0 is the only qualified
+release; the earlier 0.83.0, 0.86.0 and 0.87.0 lanes are removed.
+
+### Consequences
+
+An unversioned whole-table reply no longer counts as a complete inventory.
+The upgrade guide gives the ordered
+speaker upgrade; starting a newer controller against an older speaker runs
+migrations before refusing the speaker.

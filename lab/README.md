@@ -16,7 +16,7 @@ prefixd ── loopback gRPC ── speaker (AS 65010, 10.0.0.1) ── eBGP ─
 
 | Leg | Topology | Speaker image |
 |-----|----------|---------------|
-| rustbgpd | `interop/frr-rustbgpd.clab.yml` | `ghcr.io/lance0/rustbgpd:0.83.0`, digest-pinned |
+| rustbgpd | `interop/frr-rustbgpd.clab.yml` | `ghcr.io/lance0/rustbgpd:0.88.0`, digest-pinned |
 | GoBGP | `interop/frr-gobgp.clab.yml` | `jauderho/gobgp` digest that CI pins as 4.10.0 |
 
 CI runs `flowspec` and `amplification` with both speakers, plus `blackhole` with
@@ -121,10 +121,15 @@ IPv6 routes are suppressed. The steps are:
    are unleased, so nothing expires them without the controller. Restarting
    prefixd expires and removes them.
 8. RPKI: the `rtr` node (StayRTR) serves ROAs that make every lab host route
-   RPKI-Invalid for AS 65010, and rustbgpd's export chain drops Invalid. A
-   ban still reaches FRR as discard, because rustbgpd rates prefixd's
-   routes, which carry no AS_PATH, NotFound; a control route injected with
-   an AS_PATH is rated Invalid and withheld.
+   RPKI-Invalid for AS 65010. From rustbgpd 0.87.0, rustbgpd validates
+   prefixd's empty-AS_PATH blackholes against its own AS and rates them
+   Invalid. The lab speaker permits BLACKHOLE ahead of its Invalid deny, so a
+   ban still reaches FRR as discard and the speaker reports validation state
+   `invalid`. Negative control: the driver rewrites the per-run speaker
+   configuration copy to put the Invalid deny first and restarts the speaker.
+   Prefixd reconciliation re-adds the blackhole, rustbgpd withholds it from
+   FRR, and prefixd's export evidence reports it withheld with reason
+   `export_policy`; restoring the order returns the ban to discard.
 9. FRR then validates against the same cache and rates the ban Invalid. An
    Invalid filter after the BLACKHOLE permit keeps it as discard; one ahead
    of the permit (negative control) removes it, and removing that filter
@@ -136,7 +141,7 @@ FIB evidence inside the FRR container; no packets are forwarded. The dated
 [FRR blackhole receipt](../docs/reference/qualification/blackhole-frr-2026-10-19.md)
 records the results, and the
 [RPKI blackhole receipt](../docs/reference/qualification/blackhole-rpki-frr-2026-10-20.md)
-records the RPKI steps.
+records the earlier 0.79.0 RPKI steps.
 
 ### Amplification scenario
 
@@ -208,9 +213,10 @@ records both.
 ## Nokia
 
 **SR Linux.** `interop/srlinux-probe.clab.yml` peers SR Linux 25.10.1 with
-the digest-pinned rustbgpd 0.83.0 image. It is a manual probe, not a CI leg. SR Linux does not support
-BGP FlowSpec. The dated 2026-10-18 result used rustbgpd 0.77.0 and has not been
-rerun on the current pin. The [vendor matrix](../docs/reference/vendors.md#nokia-sr-linux--not-supported)
+the digest-pinned rustbgpd 0.88.0 image. It is a manual probe, not a CI leg.
+SR Linux does not support BGP FlowSpec. The dated 2026-10-18 result used
+rustbgpd 0.77.0 and has not been rerun on the current pin. The
+[vendor matrix](../docs/reference/vendors.md#nokia-sr-linux--not-supported)
 records the commands and output.
 
 **SR OS.** No lab is provided. The containerised SR OS (SR-SIM) needs an image

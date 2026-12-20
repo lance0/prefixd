@@ -93,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then test one ban end to end. prefixd shows an affected blackhole as
   `withheld` with reason `export_policy`. FlowSpec rules are not affected. See
   [RPKI filters](docs/reference/speaker-backends.md#router-and-speaker-requirements).
+- **rustbgpd v0.88.0 is required.** Older daemons are refused at startup.
+  Upgrade the speaker first while the controller keeps running. The database
+  migration runs before the version check. Follow the ordered steps in
+  [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300).
 
 ### Security
 
