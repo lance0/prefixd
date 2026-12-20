@@ -14,7 +14,7 @@ use std::time::Duration;
 use tower::ServiceExt;
 
 const MANUAL_APP: &str = "prefixd-manual-budget-test";
-const ADMISSION_LOCK: &str = "SELECT pg_advisory_xact_lock(1886545528, 1903522164)";
+pub(super) const ADMISSION_LOCK: &str = "SELECT pg_advisory_xact_lock(1886545528, 1903522164)";
 
 fn manual_settings() -> Settings {
     let mut settings: Settings =
@@ -73,7 +73,7 @@ fn manual_state(
     .unwrap()
 }
 
-async fn post(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+pub(super) async fn post(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(
@@ -118,7 +118,7 @@ fn saved_error(id: Uuid) -> String {
     )
 }
 
-fn public_database_error() -> String {
+pub(super) fn public_database_error() -> String {
     PrefixdError::DatabaseBudgetExceeded.public_message()
 }
 
@@ -403,7 +403,7 @@ async fn manual_creation_count_and_rate_reads_charge_the_lifecycle_budget() {
     original_pool_settings(&single).await;
 }
 
-async fn wait_backend_gone(pool: &PgPool, backend: i32) {
+pub(super) async fn wait_backend_gone(pool: &PgPool, backend: i32) {
     let gone = async {
         loop {
             let alive: bool =
@@ -423,7 +423,7 @@ async fn wait_backend_gone(pool: &PgPool, backend: i32) {
         .expect("terminated backend exits");
 }
 
-async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
+pub(super) async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
     let waiting = async {
         loop {
             let waiter: Option<i32> = sqlx::query_scalar(
@@ -447,7 +447,11 @@ async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
         .expect("COMMIT waits for the synchronous standby")
 }
 
-async fn configure_synchronous_standby(pool: &PgPool, sql: &'static str, expected: &str) {
+pub(super) async fn configure_synchronous_standby(
+    pool: &PgPool,
+    sql: &'static str,
+    expected: &str,
+) {
     sqlx::raw_sql(sql).execute(pool).await.unwrap();
     let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
         .fetch_one(pool)
@@ -1386,69 +1390,13 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
 }
 
 #[tokio::test]
-async fn detector_and_preview_keep_their_own_lifetimes() {
+async fn preview_keeps_its_own_lifetime() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_container, pool) = postgres().await;
     let single = lifecycle_pool(&pool, MANUAL_APP).await;
     let speaker = Arc::new(FaultyBlackholes::default());
-    let playbooks = Playbooks::from_yaml(
-        "playbooks:\n  - name: discard_udp\n    match:\n      vector: udp_flood\n    steps:\n      - action: discard\n        ttl_seconds: 300\n",
-    )
-    .unwrap();
-    let state = AppState::new(
-        manual_settings(),
-        manual_inventory(),
-        playbooks,
-        Arc::new(Repository::new(single.clone())),
-        speaker.clone(),
-        ".".into(),
-    )
-    .unwrap();
+    let state = manual_state(&single, speaker.clone(), manual_settings());
     let app = crate::api::create_test_router(state.clone());
-
-    // Detector creation is unbudgeted: a read blocked past five seconds still succeeds.
-    {
-        let mut blocker = pool.begin().await.unwrap();
-        let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *blocker)
-            .await
-            .unwrap();
-        sqlx::query("LOCK TABLE withdrawal_requests IN ACCESS EXCLUSIVE MODE")
-            .execute(&mut *blocker)
-            .await
-            .unwrap();
-        let event = json!({
-            "event_id": "manual-budget-detector",
-            "timestamp": chrono::Utc::now(),
-            "source": "manual-budget-test",
-            "victim_ip": "203.0.113.90",
-            "vector": "udp_flood",
-            "pps": 50000,
-            "top_dst_ports": [53],
-            "confidence": 0.9
-        });
-        let mut call = std::pin::pin!(post(&app, "/v1/events", event));
-        tokio::select! {
-            result = &mut call => panic!("detector read never blocked: {result:?}"),
-            _ = wait_on_lock(&pool, pid, MANUAL_APP, "%FROM withdrawal_requests%") => {}
-        }
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(6)).await;
-        let polled = futures_util::poll!(&mut call);
-        tokio::time::resume();
-        assert!(
-            polled.is_pending(),
-            "detector admission must not receive the lifecycle budget: {polled:?}"
-        );
-        blocker.rollback().await.unwrap();
-        let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
-            .await
-            .expect("detector finishes after blocker release");
-        assert!(status.is_success(), "{answer}");
-        assert!(answer["mitigation_id"].is_string(), "{answer}");
-        wait_app_idle(&pool, MANUAL_APP).await;
-        assert_eq!(speaker.all_adds(), 1);
-    }
 
     // Preview keeps its own five-second absolute deadline, not this budget.
     {

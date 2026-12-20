@@ -622,11 +622,9 @@ per attempt, with at most three attempts, on the repair path: each reconciliatio
 pass retries a failed announce or delete from the durable intent.
 
 While active, a one-second expiry tick withdraws this POP's due rules without a
-full pass. It skips rules with pending withdrawal intent, leaves a failed expiry
-attempt for the next normal pass, stops at the first failed or timed-out delete,
-and pauses after a failed read or delete until that pass; a failed save skips
-only that row. A ready pass runs before a due tick; standby does no expiry work.
-The tick does not change withdrawal retry or attribution.
+full pass; standby does no expiry work and the tick does not change withdrawal
+retry or attribution. A failed read or delete pauses the check until the next
+normal pass, while a failed save skips only that row.
 
 ### Scheduler database waits
 
@@ -638,20 +636,25 @@ for completion or a speaker audit. With the server cleanup margin, about
 
 A failed read does not authorize a repair or cleanup. Other candidates get
 independent turns. A saved withdrawal resumes with the delete checks on the
-next pass. If even those checks take too long every time, the route can
-remain installed and every pass can fail. Check
-`prefixd_reconciliation_runs_total{status="error"}` and the `operation`, `phase`,
-`elapsed_ms` and `cause` in `database work timed out before commit`. Look for
-pool contention, lock waits and slow active-owner scans. A failed safelist read
-while checking a present blackhole is a run error and does not increment
-`prefixd_reconciliation_repairs_total`: only a speaker mutation attempt counts
-as a repair. A missing commit reply is logged as `database commit outcome
-unknown` with the `operation` and the mitigation ID; check the stored state
-and audit. During expiry work (a pass or the on-time tick), the warning
-`withdrawal completion not confirmed` can follow it with the mitigation and
-operation IDs. An orphan
-delete can succeed without an audit if recording it fails; check the local RIB
-before intervening. An audit failure does not undo an accepted add.
+next pass. If even those checks take too long every time, the route can remain
+installed and every pass can fail. Check
+`prefixd_reconciliation_runs_total{status="error"}` and the `operation`,
+`phase`, `elapsed_ms` and `cause` in `database work timed out before commit`.
+Look for pool contention, lock waits and slow active-owner scans. A failed
+safelist read while checking a present blackhole is a run error and does not
+increment `prefixd_reconciliation_repairs_total`: only a speaker mutation
+attempt counts as a repair. A missing commit reply is logged as `database
+commit outcome unknown` with the `operation` and the mitigation, event or signal
+group ID; check the stored state and audit. During expiry work (a pass or the
+on-time tick), the warning `withdrawal completion not confirmed` can follow it
+with the mitigation and operation IDs. An orphan delete can succeed without an
+audit if recording it fails; check the local RIB before intervening. An audit
+failure does not undo an accepted add.
+
+A detector ban gets the same five seconds once for all of its rules, with the
+last second kept for a blackhole's add audit and the event outcome. See
+[Ingest attack event](api.md#ingest-attack-event) for what the detector
+receives when that time runs out.
 
 ### Interactive speaker deadline
 
