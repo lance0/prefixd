@@ -6,8 +6,16 @@ rule_files:
   - /etc/prometheus/prometheus-alerts.yml
 
 scrape_configs:
+  # fence_domain is trusted static scrape metadata, not an application label.
+  # Give each deployment/POP/speaker target one value; active and standby
+  # controllers for that same target share it. Rules group by (job,
+  # fence_domain) so unrelated POPs are never merged through the application
+  # pop label. A deployment that omits fence_domain keeps working as one legacy
+  # single-domain group.
   - job_name: prefixd
     metrics_path: /metrics
     static_configs:
       - targets:
           - prefixd:8080
+        labels:
+          fence_domain: default

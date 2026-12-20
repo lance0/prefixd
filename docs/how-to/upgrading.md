@@ -2,6 +2,36 @@
 
 ## After 0.30.0
 
+### Remove escalation filters
+
+For upgrades past 0.30.0, check the inline `alerting` section of `prefixd.yaml`
+and the separate `alerting.yaml` on every controller. The new version rejects
+`mitigation.escalated` in global and per-destination `events` lists. No
+controller emitted this event, including on a TTL extension.
+
+1. Remove it from mixed lists. If it was the only entry, select the lifecycle
+   events you want or remove the destination. For a global list, review every
+   destination that inherits it. **Do not just clear the list:** an empty
+   destination list inherits the global filter, and an empty global list
+   allows all events.
+2. Run `prefixd --check --config /etc/prefixd` with the new binary and the
+   service environment before restarting. Correct both files even if one
+   normally overrides the other.
+3. Stop sending this name in `PUT /v1/preferences`. Reads omit the obsolete
+   mute; saving the remaining preferences clears it from storage. No migration
+   is needed. Historical mitigation statuses are unchanged.
+
+### Update monitoring
+
+For multi-POP monitoring, assign one `fence_domain` scrape label per deployment,
+POP and speaker target, shared by its active and standby controllers. See
+[availability alerts](grafana.md#availability-alerts) before replacing the rules.
+Upgrade the controllers first. Then copy the new alert rules and operations
+dashboard into place and reload Prometheus. The new controller-based
+operational alerts stay silent against an old controller without the new gauges.
+
+### Check speaker support and blackhole playbooks
+
 Keep rustbgpd at 0.88.0 or later throughout the controller's lifetime, including
 on reconnect. Stop prefixd before changing speakers. The controller checks the
 minimum at startup and no longer probes VPN support on each operation.
@@ -41,6 +71,8 @@ same event ID. If some rules were created and another one failed on the
 database, the `202` answer has a new `warning` field, and the stored
 `outcome_reason` says the same. The missing rules are not created by a resend
 of the same event; create them by hand or send a new event ID.
+
+## Earlier releases
 
 Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). It requires
 rustbgpd v0.88.0; upgrade the speaker first. Migration 028 is one-way and needs

@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Replace `mitigation.escalated` filters before upgrading.** Check both
+  `prefixd.yaml` and `alerting.yaml`. If this was the only event, choose
+  specific events or remove the destination. Clearing the list can enable
+  delivery. [Upgrade steps](docs/how-to/upgrading.md#remove-escalation-filters).
+- **Group Prometheus targets by fence domain.** When monitoring several
+  POPs or speaker targets, set `fence_domain` on each scrape target before
+  loading the [availability rules](docs/how-to/grafana.md#availability-alerts).
 - **Check speaker monitoring.** VPN family and lease capabilities now report
   backend support, not successful RPCs. [Update log filters and health
   checks](docs/how-to/upgrading.md#after-0300).
@@ -33,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
   and [Log size](docs/how-to/deployment.md#log-size).
 
+### Added
+
+- **Monitor withdrawal delays and stalled reconciliation.** The
+  [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
+  wait for a sample after the first pass before paging on old withdrawals.
+  During shutdown, a separate alert reports a stalled drain. Slow failed
+  passes still count toward repeated failures. Export evidence errors alone
+  no longer count as failed passes.
+
 ### Changed
 
 - **Detector bans wait at most five seconds for the database.** The event
@@ -48,17 +64,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   membership are saved together. Audits of refused events are written after the
   lock is released and wait two seconds at most.
 - **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
-  the database.** Ownership, safelist, quota and rate reads and admission
-  preparation share one budget under the lifecycle lock. FlowSpec has no
-  reserve; blackholes keep one second for the post-add audit. Timeouts before
-  commit save and send nothing. After an admission is saved, a later database
-  failure returns `500` with the ID of the mitigation that was saved and may be
-  active; refresh it and its audit before retrying. A lost commit
-  acknowledgment is reported as unknown. The preview keeps its existing
-  deadline. In `prefixd_guardrail_rejections_total`, storage
-  errors during manual creation no longer count, and source-only refusals
-  answered with `400` count as `reason="InvalidSourceOnly"`; both were
-  `unknown`. Update alerts that match that label.
+  database reads and write preparation.** Blackholes keep one second of that
+  for the audit after the add. COMMIT is not limited and can hold the lifecycle
+  lock longer. A timeout before COMMIT saves and sends nothing; a lost COMMIT
+  reply is reported as unknown. If the speaker refuses the add over route
+  ownership and retiring the saved mitigation fails, the `500` names that
+  mitigation; refresh it and its audit before retrying. For blackholes, a failed
+  safelist read after admission returns `202`, and a failed audit after an
+  accepted add keeps `201`. The preview keeps its existing
+  deadline. In `prefixd_guardrail_rejections_total`, storage errors during
+  manual creation no longer count, and source-only refusals answered with `400`
+  count as `reason="InvalidSourceOnly"`; both were `unknown`. Update alerts that
+  match that label.
 - **Scheduler database waits are bounded per rule.** A slow lookup or write
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See

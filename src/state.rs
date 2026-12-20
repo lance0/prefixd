@@ -53,6 +53,7 @@ pub struct AppState {
     pub export_evidence: crate::domain::ExportEvidenceStore,
     /// FlowSpec uses the same epoch-fenced snapshot contract as blackholes.
     pub flowspec_export_evidence: crate::domain::ExportEvidenceStore,
+    pub(crate) observations: crate::scheduler::operations::Observations,
     pub scrubber: crate::scrubber::ScrubberController,
     /// Set only when directory sign-in is configured.
     pub issuer: Option<crate::auth::oidc::IssuerAccess>,
@@ -125,6 +126,7 @@ impl AppState {
             lease: None,
             export_evidence: Default::default(),
             flowspec_export_evidence: Default::default(),
+            observations: Default::default(),
             scrubber,
             issuer,
             sign_in_failures: Default::default(),

@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use super::{
     GlobalStats, ListParams, MitigationListParams, NotificationPreferences, PopInfo, PopStats,
-    RepositoryTrait, SafelistEntry, TimeseriesBucket,
+    RepositoryTrait, SafelistEntry, TimeseriesBucket, WithdrawalBacklog,
 };
 use crate::correlation::engine::{
     CorroboratingSignal, EventDimensions, SignalGroup, SignalGroupEvent, SignalGroupFilter,
@@ -1496,6 +1496,39 @@ impl RepositoryTrait for MockRepository {
             .iter()
             .find(|r| r.operation_id == operation_id && r.completed_at.is_none() && r.pop == pop)
             .cloned())
+    }
+
+    async fn withdrawal_backlog(
+        &self,
+        pop: &str,
+        target_id: Option<Uuid>,
+    ) -> Result<WithdrawalBacklog> {
+        let withdrawals = self.withdrawals.lock().unwrap();
+        let now = Utc::now();
+        let mut pending = 0i64;
+        let mut oldest: Option<chrono::Duration> = None;
+        let mut clock_skew = false;
+        for request in withdrawals
+            .iter()
+            .filter(|request| request.pop == pop && request.completed_at.is_none())
+        {
+            if request.target_id != target_id {
+                return Err(crate::domain::binding_mismatch());
+            }
+            pending += 1;
+            let age = now - request.requested_at;
+            oldest = Some(oldest.map_or(age, |current| current.max(age)));
+            clock_skew |= request.requested_at > now;
+        }
+        let oldest_seconds = oldest.map_or(0.0, |age| {
+            let microseconds = age.num_microseconds().unwrap_or(i64::MAX);
+            (microseconds.max(0) as f64) / 1_000_000.0
+        });
+        Ok(WithdrawalBacklog {
+            pending,
+            oldest_seconds,
+            clock_skew,
+        })
     }
 
     async fn finish_withdrawal(

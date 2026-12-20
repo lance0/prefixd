@@ -514,73 +514,23 @@ sudo gobgpd -f /etc/gobgp/gobgp.conf --api-hosts=127.0.0.1:50051 \
 
 ## Router Configuration
 
-### Juniper Junos (MX/PTX)
+Do not use accept-all FlowSpec import policies in production. Every receiving router session toward prefixd's speaker should:
 
-Tested with cJunosEvolved 25.4R1.13-EVO (PTX10002). Works with both classic Junos (MX) and Junos Evolved (PTX).
+- restrict imported FlowSpec destination prefixes to host routes (`/32` IPv4, `/128` IPv6) inside your own customer prefixes by default (widen only if you enable manual destination CIDRs, detector prefix rules, source-only rules or scrubber diversion return rules);
+- set BGP prefix/route limits slightly above `quotas.max_active_per_pop` (default `200`, for example `250`) and know what your router does at the limit: closing the session withdraws every active rule at once, and dropping later rules leaves prefixd reporting rules the router does not have;
+- exclude management and scrubber-return interfaces from FlowSpec enforcement;
+- disable [RFC 8955](https://www.rfc-editor.org/info/rfc8955) unicast validation **only** on the dedicated session to your trusted prefixd speaker ([RFC 9117](https://www.rfc-editor.org/info/rfc9117));
+- keep blackhole (RTBH) routes in separate import policies or terms, strictly host-only, matching `65535:666` ([RFC 7999](https://www.rfc-editor.org/info/rfc7999)).
 
-```junos
-# Import policy - must be configured first
-set policy-options policy-statement FLOWSPEC-IMPORT term accept-all then accept
+We publish configuration to paste only for a router we have tested. See [Router Import Recipes](../reference/vendors.md#router-import-recipes):
 
-# Enable FlowSpec forwarding
-set routing-options flow validation
-set routing-options flow term-order standard
+- [Juniper Junos](../reference/vendors.md#juniper-junos--guarded-recipe) — guarded recipe tested on virtual routers with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run; hardware unproven; historical GoBGP-only report in [Tested Environments](../reference/vendors.md#juniper--reported-gobgp-lab))
+- [Cisco IOS XR](../reference/vendors.md#cisco-ios-xr--import-checklist-no-tested-recipe) — checklist only, not tested
+- [Arista EOS](../reference/vendors.md#arista-eos--import-checklist-no-tested-recipe) — checklist only, not tested
+- [Nokia SR OS](../reference/vendors.md#nokia-sr-os--no-recipe-provided-untestable) — no recipe provided (untestable without SR-SIM); SR Linux does not support FlowSpec
+- [FRR (control-plane interop lab)](../reference/vendors.md#frr--verified-control-plane) — dated CI receipts for rustbgpd and GoBGP
 
-# BGP group for FlowSpec (eBGP example)
-set protocols bgp group FLOWSPEC type external
-set protocols bgp group FLOWSPEC import FLOWSPEC-IMPORT
-set protocols bgp group FLOWSPEC peer-as 65010
-set protocols bgp group FLOWSPEC neighbor 10.11.0.10 family inet flow no-validate FLOWSPEC-IMPORT
-```
-
-> **Important**: The GoBGP neighbor config must advertise **only** `ipv4-flowspec` AFI-SAFI.
-> If GoBGP also advertises `inet-unicast`, Junos will reject the session with
-> Open Message Error subcode 7 (unsupported capability). Configure the neighbor
-> in `gobgp.conf` with only the `ipv4-flowspec` address family.
-
-### Verify on Juniper
-
-```junos
-# BGP session
-show bgp neighbor 10.11.0.10
-
-# FlowSpec routes (this is where prefixd rules appear)
-show route table inetflow.0
-
-# Detailed FlowSpec with actions
-show route table inetflow.0 extensive
-
-# BGP summary
-show bgp summary
-```
-
-### Arista EOS (7xxx)
-
-```eos
-! BGP configuration
-router bgp 65000
-  neighbor 10.11.0.10 remote-as 65010
-  !
-  address-family flow-spec ipv4
-    neighbor 10.11.0.10 activate
-  !
-  address-family flow-spec ipv6
-    neighbor 10.11.0.10 activate
-```
-
-### Cisco IOS-XR (ASR 9000, NCS)
-
-```cisco
-router bgp 65000
-  neighbor 10.11.0.10
-    remote-as 65010
-    address-family ipv4 flowspec
-    address-family ipv6 flowspec
-  !
-  flowspec
-    address-family ipv4
-      service-policy type pbr FLOWSPEC-POLICY
-```
+> **Junos address-family matching note:** The address families configured on the router and on the speaker must match. Open Message Error subcode 7 was seen when a Junos neighbor configured only `family inet flow` peered with GoBGP advertising `inet-unicast`; with rustbgpd and all four families configured on the router (see the [guarded Junos recipe](../reference/vendors.md#juniper-junos--guarded-recipe)), this did not happen. When running GoBGP with a FlowSpec-only Junos neighbor, advertise only the configured FlowSpec families.
 
 ---
 

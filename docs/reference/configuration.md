@@ -1929,7 +1929,11 @@ controller's environment, such as `DATABASE_URL`, to a URL of their choosing.
 
 Startup, reload and the alerting configuration editor require HTTPS for
 Slack, Discord, Teams, PagerDuty `events_url` and generic webhook URLs.
-Event filters, test alerts and delivery behavior are described in the
+Startup, reload and the editor also refuse the removed `mitigation.escalated`
+event in the top-level `events` list or a destination's `events` list. The
+refusal names the key path and says to remove it and list the events to keep,
+because clearing a list can widen delivery. Event filters, test alerts and
+delivery behavior are described in the
 [alerting guide](../how-to/alerting.md#choose-events-per-destination).
 
 Startup and reload check `alerting.yaml` or, without it, the `alerting`

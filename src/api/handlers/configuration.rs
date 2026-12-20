@@ -368,6 +368,15 @@ pub async fn get_alerting_config(
     })))
 }
 
+/// Try the typed document first, including serde's duplicate-field checks.
+/// Invalid input is only used to identify removed filters, never to save.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub enum AlertingUpdate {
+    Valid(crate::alerting::AlertingConfig),
+    Invalid(serde_json::Value),
+}
+
 /// Update alerting configuration
 #[utoipa::path(
     put,
@@ -384,7 +393,7 @@ pub async fn get_alerting_config(
 pub async fn update_alerting_config(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    body: Result<Json<crate::alerting::AlertingConfig>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<AlertingUpdate>, axum::extract::rejection::JsonRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
     use crate::api::auth::require_role;
     use crate::domain::OperatorRole;
@@ -392,12 +401,24 @@ pub async fn update_alerting_config(
 
     let operator = require_role(&principal, OperatorRole::Admin)?;
 
-    let Json(mut new_config) = match body {
-        Ok(payload) => payload,
-        Err(rejection) => {
-            tracing::warn!(target: "prefixd::api::handlers", error = %rejection, "invalid alerting config payload");
-            return Err(StatusCode::BAD_REQUEST);
+    let invalid_payload = || {
+        tracing::warn!(target: "prefixd::api::handlers", "invalid alerting config payload");
+        StatusCode::BAD_REQUEST
+    };
+    let mut new_config = match body {
+        Ok(Json(AlertingUpdate::Valid(config))) => config,
+        Ok(Json(AlertingUpdate::Invalid(value))) => {
+            let errors = crate::alerting::AlertingConfig::removed_escalated_event_errors(&value);
+            if errors.is_empty() {
+                return Err(invalid_payload());
+            }
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "errors": errors })),
+            )
+                .into_response());
         }
+        Err(_) => return Err(invalid_payload()),
     };
 
     // Serialize concurrent updates and merge from the current in-memory config.

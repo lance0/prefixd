@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 use super::{
     ListParams, MitigationListParams, NotificationPreferences, RepositoryTrait, UnbanReplay,
+    WithdrawalBacklog,
 };
 use crate::config::{BlackholeConfig, QuotasConfig};
 use crate::correlation::engine::{
@@ -1602,6 +1603,14 @@ impl RepositoryTrait for Repository {
         .fetch_optional(&mut *connection)
         .await?)
         }).await
+    }
+
+    async fn withdrawal_backlog(
+        &self,
+        pop: &str,
+        target_id: Option<Uuid>,
+    ) -> Result<WithdrawalBacklog> {
+        super::withdrawal_backlog::query(&self.pool, pop, target_id).await
     }
 
     async fn finish_withdrawal(
