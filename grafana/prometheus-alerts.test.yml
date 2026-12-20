@@ -1971,3 +1971,18 @@ tests:
       - eval_time: 70m
         alertname: PrefixdAutomationPaused
         exp_alerts: []
+  # A failover and then a resume on the new controller: its fresh 0 wins over
+  # the old controller's last 1, so a pause shorter than 30 minutes stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a1",fence_domain="pop-a",pop="a"}'
+        values: '1x24 stale'
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a2",fence_domain="pop-a",pop="a"}'
+        values: '_x26 0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: PrefixdAutomationPaused
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: PrefixdAutomationPaused
+        exp_alerts: []

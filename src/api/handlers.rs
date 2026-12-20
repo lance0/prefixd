@@ -652,6 +652,12 @@ fn validate_withdrawal_reason(reason: &str) -> Result<(), PrefixdError> {
             "reason must contain text and be at most {MAX_STRING_LEN} UTF-8 bytes"
         )));
     }
+    // PostgreSQL text cannot hold NUL, so a resend would fail the same way.
+    if reason.contains('\0') {
+        return Err(PrefixdError::InvalidRequest(
+            "reason must not contain NUL".into(),
+        ));
+    }
     Ok(())
 }
 

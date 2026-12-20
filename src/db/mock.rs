@@ -1407,6 +1407,10 @@ impl RepositoryTrait for MockRepository {
             row.outcome = record;
             events.push(row);
         }
+        self.signal_group_events
+            .lock()
+            .unwrap()
+            .retain(|link| link.1 != event.event_id);
         self.paused_events
             .lock()
             .unwrap()
@@ -3145,7 +3149,9 @@ impl RepositoryTrait for MockRepository {
             if group.status == SignalGroupStatus::Resolved {
                 existing.status = SignalGroupStatus::Resolved;
             } else if existing.status == SignalGroupStatus::Open {
+                let met = existing.corroboration_met;
                 *existing = group.clone();
+                existing.corroboration_met |= met;
             }
         }
         Ok(())
@@ -3599,6 +3605,25 @@ mod unban_plan_tests {
         }
         assert_eq!(repo.count_open_groups().await.unwrap(), 1);
         assert!(repo.list_signal_group_events(id).await.unwrap().is_empty());
+    }
+
+    /// As in PostgreSQL, a stale write never clears `corroboration_met`.
+    #[tokio::test]
+    async fn corroboration_stays_met_like_postgres() {
+        let repo = MockRepository::new();
+        let mut group =
+            crate::correlation::CorrelationEngine::create_group("203.0.113.1", "v", 300);
+        repo.insert_signal_group(&group, None).await.unwrap();
+        group.corroboration_met = true;
+        repo.update_signal_group(&group, None).await.unwrap();
+        group.corroboration_met = false;
+        repo.update_signal_group(&group, None).await.unwrap();
+        let stored = repo
+            .get_signal_group(group.group_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.corroboration_met);
     }
 
     #[tokio::test]

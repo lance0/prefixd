@@ -437,9 +437,10 @@ The `prefixd-automation` group reports a forgotten
 
 | Alert | Fires when | Why it matters |
 | --- | --- | --- |
-| `PrefixdAutomationPaused` | `prefixd_automation_paused{pop}` was `1` in its last sample of the past 10 minutes, for 30 minutes | Detector bans are recorded and not acted on, and a pause never ends by itself |
+| `PrefixdAutomationPaused` | `prefixd_automation_paused{pop}` is `1` for 30 minutes. A current sample wins; without one, the last sample of the past 10 minutes counts | Detector bans are recorded and not acted on, and a pause never ends by itself |
 
-The rule also covers dry-run. A restart, a failover or a few failed reads do not
+A pause also stops new dry-run simulations, so the alert fires in dry-run mode
+too. A restart, a failover or a few failed reads do not
 restart the 30 minutes. The gauge is absent on standby and after a failed read:
 no series is unknown, never "not paused". When the state stays unreadable for
 10 minutes, the alert ends although the pause can still be in force; the

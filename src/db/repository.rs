@@ -381,7 +381,8 @@ impl Repository {
                                 derived_confidence = $2,
                                 source_count = $3,
                                 status = $4,
-                                corroboration_met = $5,
+                                -- Sticky (ADR 022): a stale write never clears it.
+                                corroboration_met = corroboration_met OR $5,
                                 primary_dimensions = $6,
                                 playbook_name = COALESCE($7, playbook_name)
                             WHERE group_id = $1 AND status = 'open'
@@ -1688,6 +1689,12 @@ impl RepositoryTrait for Repository {
                     if finished != 1 {
                         return Err(PrefixdError::BanAdmissionChanged);
                     }
+                    // It may have joined a group before the pause committed; a
+                    // paused event counts toward no corroboration.
+                    sqlx::query("DELETE FROM signal_group_events WHERE event_id = $1")
+                        .bind(event.event_id)
+                        .execute(&mut *tx)
+                        .await?;
                     sqlx::query(
                         "INSERT INTO automation_paused_events (pop, revision, event_id)
                          VALUES ($1, $2, $3)",

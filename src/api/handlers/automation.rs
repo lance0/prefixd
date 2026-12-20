@@ -227,9 +227,11 @@ pub async fn get_automation(
     request_body = PauseAutomationRequest,
     responses(
         (status = 200, description = "Paused and committed, or already paused", body = AutomationChangeResponse),
-        (status = 400, description = "Blank or overlong reason"),
+        (status = 400, description = "Blank or overlong reason, or a reason with NUL"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Admin role required"),
+        (status = 415, description = "The body is not JSON"),
+        (status = 422, description = "No reason, or an unknown field such as `pop`"),
         (status = 503, description = "Standby controller or lost fence, or the change could not be confirmed; read GET /v1/automation, then repeat")
     )
 )]
@@ -244,26 +246,29 @@ pub async fn pause_automation(
 /// Resume automatic mitigations
 ///
 /// New detector events act again. Events recorded as `paused` stay used up; read
-/// GET /v1/automation/review first.
+/// GET /v1/automation/review first. The body is optional.
 #[utoipa::path(
     post,
     path = "/v1/automation/resume",
     tag = "automation",
-    request_body = ResumeAutomationRequest,
+    request_body(content = ResumeAutomationRequest, description = "Optional; omit it, or send JSON with an optional reason"),
     responses(
         (status = 200, description = "Resumed and committed, or already active", body = AutomationChangeResponse),
-        (status = 400, description = "Blank or overlong reason"),
+        (status = 400, description = "Blank or overlong reason, or a reason with NUL"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Admin role required"),
+        (status = 415, description = "A body that is not JSON; omit the body or send JSON"),
+        (status = 422, description = "An unknown field"),
         (status = 503, description = "Standby controller or lost fence, or the change could not be confirmed; read GET /v1/automation, then repeat")
     )
 )]
 pub async fn resume_automation(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    Json(request): Json<ResumeAutomationRequest>,
+    request: Option<Json<ResumeAutomationRequest>>,
 ) -> Result<Response, StatusCode> {
-    change(&state, &principal, false, request.reason).await
+    let reason = request.and_then(|Json(request)| request.reason);
+    change(&state, &principal, false, reason).await
 }
 
 async fn change(

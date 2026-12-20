@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Migration 029 is one-way: 0.30.0 refuses this schema and `prefixdctl rollback`
   does not handle it. Restoring an older backup loses an active pause, the event
   IDs it used up and every token revocation since the backup.
+- **Upgrade every controller on a database together.** A running 0.30.0
+  controller that takes the fence ignores a pause.
 - **Accept the new ban status `paused`.** Scripts that read the status of a ban
   or the outcome of an event must treat it as received and not acted on, and must
   not resend it.
@@ -64,8 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reason, is in the audit log, holds across restarts and failovers and ends only
   with `POST /v1/automation/resume`. Read `GET /v1/automation/review` first: an
   attack that is still running under a paused event ID does not come back by
-  itself. Health detail, `prefixdctl status` and the Events page show the pause,
-  `prefixd_automation_paused` reports it, and a new alert fires after 30 minutes.
+  itself. Health detail and `prefixdctl status` show the pause, the Events page
+  shows paused bans and can filter them, `prefixd_automation_paused` reports it,
+  and a new alert fires after 30 minutes.
 - **Monitor withdrawal delays and stalled reconciliation.** The
   [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
   wait for a sample after the first pass before paging on old withdrawals.

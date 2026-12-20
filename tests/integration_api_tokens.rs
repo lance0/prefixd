@@ -1244,6 +1244,7 @@ async fn pause_needs_an_admin_of_this_pop_in_every_auth_mode() {
         (json!({}), "a pause needs a reason"),
         (json!({"reason": "  "}), "a blank reason"),
         (json!({"reason": "x".repeat(1025)}), "an overlong reason"),
+        (json!({"reason": "bad\u{0}data"}), "a reason with NUL"),
         (
             json!({"reason": "x", "pop": "other-pop"}),
             "another POP cannot be named",
@@ -1295,7 +1296,8 @@ async fn pause_needs_an_admin_of_this_pop_in_every_auth_mode() {
     assert!(health["automation"]["reason"].is_null(), "{health}");
 
     let resume = [("authorization", admin_token.as_str())];
-    let (status, _, body) = send(app, "POST", RESUME, &resume, Some(&json!({}))).await;
+    // A resume needs no body.
+    let (status, _, body) = send(app, "POST", RESUME, &resume, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let entry = last_audit(repo.clone()).await.unwrap();
     assert_eq!(

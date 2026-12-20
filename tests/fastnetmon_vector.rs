@@ -943,6 +943,16 @@ fn a_retried_ban_requires_a_recorded_admission_outcome() {
         assert!(run.log.contains("ERROR (409"), "{}", run.log);
         assert!(!run.log.contains("INTENT_RECORDED"));
     }
+    // A pause recorded the first attempt: final, with nothing to confirm.
+    let paused = r#"409|{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":{"outcome":"paused","outcome_mitigation_ids":[]}}"#;
+    let run = run_script("ban", "203.0.113.10", "", &["refused", paused], &[]);
+    assert!(run.ok, "{}", run.log);
+    assert!(run.log.contains("PAUSED (409)"), "{}", run.log);
+    let run = run_script("ban", "203.0.113.10", "", &[paused], &[]);
+    assert!(!run.ok, "a first-attempt 409 is not a retry");
+    let other = paused.replace("EVENTID", "someone-else");
+    let run = run_script("ban", "203.0.113.10", "", &["503", &other], &[]);
+    assert!(!run.ok, "another event's 409 is not this ban");
     for body in [
         r#"409|{"error":"duplicate event from fastnetmon: EVENTID"}"#,
         r#"409|{"error":"duplicate event from fastnetmon: EVENTID","event_outcome":{"outcome":"mitigated","outcome_mitigation_ids":[]}}"#,

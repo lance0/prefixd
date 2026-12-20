@@ -3620,6 +3620,56 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
         .await
         .unwrap();
     assert_eq!(membership_count, 1);
+
+    // A resend finishes an old failed event as paused while the prune waits for
+    // its row. The prune's snapshot cannot see the new link, so the event must
+    // stay because of its new outcome.
+    sqlx::raw_sql(
+        "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome)
+         VALUES ('00000000-0000-4000-8000-0000000000e3', 'old-racing-event', 'retention-test',
+                 now() - interval '20 days', now() - interval '20 days', '203.0.113.98',
+                 'udp_flood', 'ban', 'failed')",
+    )
+    .execute(&context.pool)
+    .await
+    .unwrap();
+    let mut resend = context.pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "UPDATE events SET outcome = 'paused' WHERE external_event_id = 'old-racing-event';
+         INSERT INTO automation_paused_events (pop, revision, event_id)
+         VALUES ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e3');",
+    )
+    .execute(&mut *resend)
+    .await
+    .unwrap();
+    let prune = tokio::spawn({
+        let pool = context.pool.clone();
+        async move { sqlx::raw_sql(sql).execute(&pool).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+                 AND wait_event_type = 'Lock' AND query LIKE '%DELETE FROM events%')",
+        )
+        .fetch_one(&context.pool)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the prune waits for the resend's row");
+    resend.commit().await.unwrap();
+    prune.await.unwrap().unwrap();
+    let kept: Option<String> = sqlx::query_scalar(
+        "SELECT outcome FROM events WHERE external_event_id = 'old-racing-event'",
+    )
+    .fetch_optional(&context.pool)
+    .await
+    .unwrap();
+    assert_eq!(kept.as_deref(), Some("paused"));
 }
 
 struct InventorySpeaker {

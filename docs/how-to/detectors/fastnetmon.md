@@ -346,7 +346,9 @@ its own event ID as `409` counts as recorded intent only when
 curl completes and the valid JSON identifies that event, `event_outcome` says
 `mitigated`, `extended` or `dry_run`, and every listed mitigation ID is a complete
 UUID. The list must not be empty. It logs `INTENT_RECORDED`, which does not prove
-current enforcement; refused or interrupted outcomes remain errors. It refuses
+current enforcement; refused or interrupted outcomes remain errors. A `409`
+whose outcome is `paused` is final too: it logs `PAUSED` and exits successfully,
+because a pause recorded the ban and a resend stays a duplicate. It refuses
 to run at all without a token, unless
 `PREFIXD_AUTH_MODE=none`. A `403` means the token
 is not bound to `fastnetmon`, or is bound to another POP. A `409` on a ban

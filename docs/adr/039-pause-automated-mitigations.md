@@ -191,5 +191,11 @@ differs.
 - **A ban that was interrupted before its outcome was stored** has no `paused`
   row, because nothing told its detector so. A resend during the pause is finished
   as `paused`; a resend after resume acts.
-- **A repeated pause** keeps the first time, actor and reason, and writes no audit
-  entry.
+- **A repeated pause or resume changes nothing and writes no audit entry.**
+  Section 1 asks for an audit row with every pause; a repeat is not a change, so
+  the row of the first pause stands, with its time, actor and reason.
+- **A paused event counts toward no group.** A ban can join its signal group
+  before a pause commits. Storing it as `paused` removes that membership in the
+  same transaction, so it does not count for corroboration after resume.
+- **`corroboration_met` is sticky in storage.** Every group update keeps a stored
+  `true`, so a write based on an older read never clears it.

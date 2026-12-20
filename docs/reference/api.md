@@ -1712,6 +1712,8 @@ Content-Type: application/json
 `reason` is required: non-whitespace text of at most 1,024 UTF-8 bytes. A blank
 or overlong reason returns `400` with
 `{"error": "invalid request: reason must contain text and be at most 1024 UTF-8 bytes"}`.
+A reason with a NUL character returns `400` with
+`{"error": "invalid request: reason must not contain NUL"}`.
 
 **Response (200 OK):**
 
@@ -3253,8 +3255,8 @@ Content-Type: application/json
 
 **While paused**, every detector ban is stored with the outcome `paused` and
 answers with the status `paused`: `202` on `/v1/events` and
-`/v1/signals/fastnetmon`, and a normal item in the `200` or `202` of the batch,
-Alertmanager and webhook routes. It creates no rule, extends no rule and clears
+`/v1/signals/fastnetmon`, and a normal result item on the batch route (`202` or
+`207`) and on the Alertmanager and webhook routes (`200`). It creates no rule, extends no rule and clears
 no deferred unban. This includes detector blackholes. Corroborating signals are
 still cached and joined to open groups, and count for bans after resume, but no
 group becomes corroborated during the pause.
@@ -3278,8 +3280,15 @@ still be announced, and reconciliation still repairs it.
 the answer is a partial result with a `warning`. A ban that read its state before
 a pause and a resume gets `503`; its resend is admitted.
 
+**The request.** A pause needs a JSON body with `reason`: without it the answer is
+`422`, and without a JSON content type `415`. A resume takes an optional `reason`
+and may have no body at all. A reason is nonblank text of at most 1,024 UTF-8
+bytes without NUL, or the answer is `400`. Any other field, such as `pop`, gets
+`422`.
+
 A change writes a `pause_automation` or `resume_automation` audit entry in the
-same transaction, with the POP as its target. `state` is `unknown`, with `503`
+same transaction, with the POP as its target. A repeat that changes nothing
+writes no entry. `state` is `unknown`, with `503`
 from `GET /v1/automation`, when the database cannot answer; detector bans then
 also get `503` and store nothing. `paused_by` and `reason` need the Operator
 role. There is no end time. The requests take no `pop`: each controller pauses

@@ -1036,6 +1036,16 @@ async fn pause_before_a_ban_corroborates_its_group_keeps_the_group_open() {
     assert_eq!(answer["status"], "paused", "{answer}");
     is_paused("flip", outcome(&ban, "flip").await);
     assert!(!corroborated(&ban).await.0);
+    // It had joined the group before the pause; as a paused event it counts for
+    // nothing after resume.
+    let members: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM signal_group_events m JOIN events e USING (event_id)
+         WHERE e.external_event_id = 'flip'",
+    )
+    .fetch_one(&ban.pool)
+    .await
+    .unwrap();
+    assert_eq!(members, 0);
     assert_eq!(row_counts(&ban.pool).await.1, 0);
     // A fresh signal counts for the next ban after resume.
     set(&ban, false).await;
@@ -1087,6 +1097,16 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
     repo.corroborate_signal_group(&group, &[gate(POP)], None)
         .await
         .unwrap();
+    let stored = repo
+        .get_signal_group(group.group_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.corroboration_met);
+    // A write based on an older read, such as the corroborator's fallback after
+    // a refused gate, never clears it.
+    group.corroboration_met = false;
+    repo.update_signal_group(&group, None).await.unwrap();
     let stored = repo
         .get_signal_group(group.group_id)
         .await
