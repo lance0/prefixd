@@ -379,13 +379,9 @@ pub async fn request_withdrawal_at(
 /// Persist the immutable withdrawal intent a deferred unban decided at defer
 /// time (ADR 036 §2). It reuses the deferral's operation ID and attribution,
 /// so the completion audit, metric and alert match an immediate unban.
-pub async fn request_deferred_withdrawal(
-    repo: &dyn RepositoryTrait,
+pub(crate) fn deferred_withdrawal_request(
     mitigation: &Mitigation,
     speaker_delete_required: bool,
-    binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
-    fence: Option<HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     let deferred = mitigation
         .deferred_by
@@ -401,6 +397,18 @@ pub async fn request_deferred_withdrawal(
     )?;
     request.operation_id = deferred.operation_id;
     request.detector_source = Some(deferred.source.clone());
+    Ok(request)
+}
+
+pub async fn request_deferred_withdrawal(
+    repo: &dyn RepositoryTrait,
+    mitigation: &Mitigation,
+    speaker_delete_required: bool,
+    binding: Option<&super::VerifiedSpeakerBinding>,
+    now: DateTime<Utc>,
+    fence: Option<HeldEpoch<'_>>,
+) -> Result<WithdrawalRequest> {
+    let request = deferred_withdrawal_request(mitigation, speaker_delete_required)?;
     // Shared-rule ownership protection must read the lifecycle clock that
     // selected this row for deletion, not wall time.
     persist_withdrawal_at(repo, request, Some(mitigation), binding, now, fence).await

@@ -62,6 +62,27 @@ macro_rules! api_token_columns {
 /// inside the source prefix `$2` at POP `$1` (ADR 030 R5).
 const PAIR_VICTIM_IN_SOURCE: &str = "SELECT EXISTS(SELECT 1 FROM scrubber_diversions WHERE pop=$1 AND victim <<= $2::inet AND snapshot_json::jsonb->'return_rule' IS NOT NULL AND status IN ('pending','active','withdrawing'))";
 
+/// Shared by the repository read and the PostgreSQL query-plan test.
+pub(crate) const DUE_MITIGATIONS_SQL: &str = r#"
+SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.victim_ip,
+       m.vector, m.match_json, m.action_type, m.action_params_json, m.status,
+       m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
+       m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
+       m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
+       m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+       m.deferred_unban_event_id, m.deferred_unban_source,
+       m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
+       m.deferred_unban_at
+FROM mitigations m
+WHERE m.status IN ('active', 'escalated')
+  AND m.expires_at <= $1
+  AND ($2::text IS NULL OR m.pop = $2)
+  AND NOT EXISTS (
+      SELECT 1 FROM withdrawal_requests w
+      WHERE w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
+  )
+"#;
+
 /// Window for `max_new_per_minute`: rows created at the POP, whatever their status now.
 pub(super) const NEW_MITIGATION_WINDOW: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
@@ -2489,6 +2510,23 @@ impl RepositoryTrait for Repository {
 
     async fn find_expired_mitigations(&self) -> Result<Vec<Mitigation>> {
         self.expired_mitigation_inventory(None, Utc::now()).await
+    }
+
+    async fn due_mitigations(
+        &self,
+        pop: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Mitigation>> {
+        self.read_phase("due_mitigations", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let rows = sqlx::query_as::<_, MitigationRow>(DUE_MITIGATIONS_SQL)
+                .bind(now)
+                .bind(pop)
+                .fetch_all(&mut *connection)
+                .await?;
+            rows.into_iter().map(Mitigation::from_row).collect()
+        })
+        .await
     }
 
     async fn expired_mitigation_inventory(
