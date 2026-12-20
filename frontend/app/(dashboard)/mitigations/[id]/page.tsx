@@ -337,6 +337,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
                     {siblings.map((sibling) => (
                       <li key={sibling.mitigation_id} className="flex flex-wrap items-center gap-2 text-sm">
                         <StatusBadge status={sibling.status} />
+                        <WithdrawalPendingPill pending={sibling.withdrawal_pending} now={now} />
                         <ActionBadge actionType={sibling.action_type} rateBps={sibling.rate_bps} dscp={sibling.dscp} />
                         <Link href={`/mitigations/${sibling.mitigation_id}`} className="min-w-0 break-words rounded-sm hover:underline">
                           {describeMatch(sibling)}

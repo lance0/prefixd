@@ -1529,13 +1529,16 @@ target.
 
 ## Pending withdrawals and rollback
 
-Migration 013 adds durable withdrawal requests. A failed or uncertain deletion
-is retried against the same speaker without waiting for the mitigation TTL.
-Restarting the controller preserves the original operation, actor and reason.
-Requests also retain whether they require a real speaker deletion. Switching to
-dry-run leaves enforced-mode requests pending; returning to enforced mode retries
-them. Requests originally made in dry-run remain local simulations. Existing
-queue rows conservatively require a real deletion.
+Migration 013 adds durable withdrawal requests. The request is saved before the
+first speaker attempt. A failed or uncertain deletion remains pending for the
+active controller to retry against the same speaker without waiting for the
+mitigation TTL; dry run, standby and rows of another POP are not retried by this
+controller. Restarting the controller preserves the original operation, actor
+and reason. Requests also retain whether they require a real speaker deletion.
+Switching to dry-run leaves enforced-mode requests pending; returning to
+enforced mode makes them eligible for retry. Requests originally made in dry-run
+remain local simulations. Existing queue rows conservatively require a real
+deletion.
 
 Run one controller per POP/speaker target. The in-process lifecycle mutex
 releases between scheduler rules so operator requests can proceed between
@@ -1548,12 +1551,14 @@ downgrading to a binary that does not understand this queue, drain pending
 requests on the original target. With the controller running, inspect the queue
 through its API instead of SQL: `GET /v1/mitigations?status=withdrawing` (or
 `prefixdctl mitigations list --status withdrawing`) lists each mitigation with a
-pending withdrawal and its `withdrawal_pending` object (`requested_at`, operation
-ID, actor and reason), and `GET /v1/health/detail` (or `prefixdctl status`)
-reports the current POP's pending count and oldest age. A failed ledger read is
-an API error and `withdrawal_backlog.status: unknown` in health, never an empty
-queue. When the controller is stopped or unavailable, or you need a
-database-only per-POP count, check PostgreSQL:
+pending withdrawal and its `withdrawal_pending` object (`requested_at` and
+operation ID to every role; actor and reason need Operator), and
+`GET /v1/health/detail` (or `prefixdctl status`) reports the current POP's
+pending count and oldest age. A failed ledger read is an API error and
+`withdrawal_backlog.status: unknown` in health, never an empty queue; the
+unknown backlog alone does not degrade overall health. When the controller is
+stopped or unavailable, or you need a database-only per-POP count, check
+PostgreSQL:
 
 ```sql
 SELECT pop, count(*) AS pending

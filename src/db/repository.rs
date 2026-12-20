@@ -1986,6 +1986,51 @@ impl RepositoryTrait for Repository {
         .await
     }
 
+    async fn get_mitigation_with_pending(&self, id: Uuid) -> Result<Option<MitigationListRow>> {
+        self.read_phase("get_mitigation_with_pending", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row = sqlx::query_as::<_, MitigationWithPendingRow>(
+                r#"
+            SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.victim_ip,
+                   m.vector, m.match_json, m.action_type, m.action_params_json, m.status,
+                   m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
+                   m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
+                   m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
+                   m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+                   m.deferred_unban_event_id, m.deferred_unban_source,
+                   m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
+                   m.deferred_unban_at,
+                   w.requested_at AS pending_requested_at,
+                   w.operation_id AS pending_operation_id,
+                   w.actor AS pending_actor,
+                   w.reason AS pending_reason
+            FROM mitigations m
+            LEFT JOIN withdrawal_requests w
+              ON w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
+            WHERE m.mitigation_id = $1
+            "#,
+            )
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            match row {
+                Some(row) => Mitigation::from_row(row.mitigation)
+                    .map(|mitigation| {
+                        Some(MitigationListRow {
+                            mitigation,
+                            withdrawal_pending: row.withdrawal_pending,
+                        })
+                    })
+                    .inspect_err(|error| {
+                        ROW_PARSE_ERRORS.with_label_values(&["mitigations"]).inc();
+                        tracing::error!(%error, "rejecting corrupted mitigation");
+                    }),
+                None => Ok(None),
+            }
+        })
+        .await
+    }
+
     async fn find_active_by_scope(
         &self,
         scope_hash: &str,

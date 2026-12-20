@@ -126,7 +126,8 @@ pub struct MitigationListParams {
     pub cursor: Option<MitigationCursor>,
     pub start: Option<DateTime<Utc>>,
     pub end: Option<DateTime<Utc>>,
-    /// Only rows with a still-pending withdrawal request; the API token `withdrawing`.
+    /// Include rows matching the stored statuses or having a pending withdrawal
+    /// request; the API token `withdrawing` is a union with the status filter.
     pub withdrawing: bool,
 }
 
@@ -410,6 +411,9 @@ pub trait RepositoryTrait: Send + Sync {
         ))
     }
     async fn get_mitigation(&self, id: Uuid) -> Result<Option<Mitigation>>;
+    /// One mitigation row and its incomplete withdrawal request, if any, in one
+    /// read so a completion between two reads cannot look like no pending request.
+    async fn get_mitigation_with_pending(&self, id: Uuid) -> Result<Option<MitigationListRow>>;
     async fn find_active_by_scope(&self, scope_hash: &str, pop: &str)
     -> Result<Option<Mitigation>>;
     /// Live mitigations for any spelling of `victim_ip` on `pop` whose triggering

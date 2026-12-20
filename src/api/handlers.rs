@@ -280,31 +280,43 @@ pub struct CorrelationContext {
     pub explanation: Option<String>,
 }
 
-/// A durable withdrawal request that has not completed yet. The controller
-/// keeps retrying the recorded deletion against the original speaker target.
-/// Failed-attempt text is not persisted in the ledger, so no `last_error`
-/// field is returned; its absence is not proof that every attempt succeeded.
+/// A durable withdrawal request that has not completed yet. The request is
+/// saved before the first speaker attempt; dry run, standby and rows of another
+/// POP are not retried by this controller. Failed-attempt text is not persisted
+/// in the ledger, so no `last_error` field is returned; its absence is not
+/// proof that every attempt succeeded. The requester and reason need Operator.
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct WithdrawalPendingResponse {
     /// When the operator, detector or scheduler first requested the deletion.
     pub requested_at: String,
     /// Immutable operation ID; the same ID survives every retry and restart.
     pub operation_id: Uuid,
-    /// Who requested it (operator ID, detector source or `scheduler`).
-    pub actor: String,
-    /// The reason recorded with the request.
-    pub reason: String,
+    /// Who requested it (operator ID, detector source or `scheduler`); absent
+    /// below the operator role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
+    /// The reason recorded with the request; absent below the operator role.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
-impl From<&crate::db::PendingWithdrawal> for WithdrawalPendingResponse {
-    fn from(pending: &crate::db::PendingWithdrawal) -> Self {
+impl WithdrawalPendingResponse {
+    fn for_principal(pending: &crate::db::PendingWithdrawal, include_details: bool) -> Self {
         Self {
             requested_at: pending.requested_at.to_rfc3339(),
             operation_id: pending.operation_id,
-            actor: pending.actor.clone(),
-            reason: pending.reason.clone(),
+            actor: include_details.then(|| pending.actor.clone()),
+            reason: include_details.then(|| pending.reason.clone()),
         }
     }
+}
+
+/// One shared list/detail shape for a checked pending-withdrawal ledger.
+fn withdrawal_pending_field(
+    pending: Option<&crate::db::PendingWithdrawal>,
+    include_details: bool,
+) -> Option<Option<WithdrawalPendingResponse>> {
+    Some(pending.map(|pending| WithdrawalPendingResponse::for_principal(pending, include_details)))
 }
 
 #[derive(Clone, Debug, Serialize, ToSchema)]
@@ -315,7 +327,7 @@ pub struct MitigationResponse {
     pub announcement_outcome: Option<AnnouncementOutcome>,
     /// Absent when the response did not read the withdrawal ledger (unknown),
     /// `null` when the ledger was read and nothing is pending for this row, or
-    /// the durable withdrawal that is still awaiting a retry. A failed ledger
+    /// the durable withdrawal that is still pending completion. A failed ledger
     /// read is an error, never `null`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<WithdrawalPendingResponse>)]
@@ -3242,6 +3254,7 @@ pub async fn list_mitigations(
         None
     };
     let count = mitigations.len();
+    let include_withdrawal_details = principal.has_role(crate::domain::OperatorRole::Operator);
 
     // Collect signal group IDs and fetch group data for correlation summaries
     let group_ids: Vec<Uuid> = mitigations
@@ -3261,10 +3274,9 @@ pub async fn list_mitigations(
         .map(|row| {
             let m = &row.mitigation;
             let mut resp = MitigationResponse::from(m);
-            resp.withdrawal_pending = Some(
-                row.withdrawal_pending
-                    .as_ref()
-                    .map(WithdrawalPendingResponse::from),
+            resp.withdrawal_pending = withdrawal_pending_field(
+                row.withdrawal_pending.as_ref(),
+                include_withdrawal_details,
             );
             // Add lightweight correlation summary for correlated mitigations
             if let Some(group_id) = m.signal_group_id {
@@ -3312,22 +3324,23 @@ pub async fn get_mitigation(
 ) -> Result<Json<MitigationResponse>, StatusCode> {
     require_auth(&principal)?;
 
-    let mitigation = state
+    let Some(row) = state
         .repo
-        .get_mitigation(id)
+        .get_mitigation_with_pending(id)
         .await
         .map_err(internal_error)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let crate::db::MitigationListRow {
+        mitigation,
+        withdrawal_pending,
+    } = row;
 
     let mut response = MitigationResponse::from(&mitigation);
-    response.withdrawal_pending = Some(
-        state
-            .repo
-            .pending_withdrawal_for_mitigation(mitigation.mitigation_id)
-            .await
-            .map_err(internal_error)?
-            .as_ref()
-            .map(WithdrawalPendingResponse::from),
+    response.withdrawal_pending = withdrawal_pending_field(
+        withdrawal_pending.as_ref(),
+        principal.has_role(crate::domain::OperatorRole::Operator),
     );
     if mitigation.is_active() && !mitigation.is_dry_run_origin() {
         use crate::domain::{BlackholeExportEvidence, ExportObservation};

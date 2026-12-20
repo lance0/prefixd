@@ -5,9 +5,14 @@ import { Field, FieldList } from "@/components/dashboard/field"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { StatusPill } from "./status-pill"
 
-/** The recorded requester and reason, for a hover title. */
+/** The recorded requester and reason, for a hover title; absent below Operator. */
 export function withdrawalPendingDetail(pending: WithdrawalPending): string {
-  return `Requested by ${pending.actor}: ${pending.reason}`
+  const { actor, reason } = pending
+
+  if (!actor || !reason) return "Requester details require the operator role"
+
+  // Operator withdrawal reasons already start with "<actor>: ".
+  return reason.startsWith(`${actor}: `) ? reason : `${actor}: ${reason}`
 }
 
 /**
@@ -38,7 +43,7 @@ export function WithdrawalPendingPill({ pending, now }: { pending?: WithdrawalPe
       className="whitespace-normal text-left"
     >
       <span title={withdrawalPendingDetail(pending)}>
-        Withdrawal retrying since <time dateTime={pending.requested_at}>{formatTime(pending.requested_at, now)}</time>
+        Withdrawal pending since <time dateTime={pending.requested_at}>{formatTime(pending.requested_at, now)}</time>
       </span>
     </StatusPill>
   )
@@ -53,27 +58,34 @@ export function WithdrawalPendingCard({ pending, now }: { pending?: WithdrawalPe
   return (
     <Card data-testid="withdrawal-pending-card">
       <CardHeader>
-        <CardTitle>Withdrawal retrying</CardTitle>
+        <CardTitle>Withdrawal pending</CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">
         <p className="text-sm text-muted-foreground text-pretty">
-          Withdrawal retrying since{" "}
+          Withdrawal pending since{" "}
           <time dateTime={pending.requested_at} className="font-medium text-foreground">
             {formatTime(pending.requested_at, now)}
           </time>
-          . The controller retries the recorded deletion against the original speaker; this row stays until the deletion is confirmed.
+          . The rule may still be active on the router until the deletion is confirmed.
         </p>
         <FieldList className="sm:grid-cols-1">
-          <Field label="Requested by">
-            <span className="break-all">{pending.actor}</span>
-          </Field>
-          <Field label="Reason">
-            <span className="text-pretty">{pending.reason}</span>
-          </Field>
+          {pending.actor ? (
+            <Field label="Requested by">
+              <span className="break-all">{pending.actor}</span>
+            </Field>
+          ) : null}
+          {pending.reason ? (
+            <Field label="Reason">
+              <span className="text-pretty">{pending.reason}</span>
+            </Field>
+          ) : null}
           <Field label="Operation">
             <span className="break-all font-mono text-xs">{pending.operation_id}</span>
           </Field>
         </FieldList>
+        {(!pending.actor || !pending.reason) && (
+          <p className="text-xs text-muted-foreground">Actor and reason require the operator role.</p>
+        )}
       </CardContent>
     </Card>
   )

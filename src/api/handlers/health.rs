@@ -435,7 +435,6 @@ pub async fn health_detail(
         || daemon.ready == Some(false)
         || export_degraded
         || lease_degraded
-        || withdrawal_backlog.status == "unknown"
     {
         "degraded"
     } else {

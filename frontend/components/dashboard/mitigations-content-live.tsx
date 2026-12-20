@@ -170,9 +170,17 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   }
 
   const toggleStatusFilter = (status: string) => {
-    setStatusFilters((prev) =>
-      prev.includes(status) ? prev.filter((s) => s !== status) : [...prev, status]
-    )
+    setStatusFilters((prev) => {
+      if (status === "withdrawing") {
+        return prev.length === 1 && prev[0] === "withdrawing" ? [] : ["withdrawing"]
+      }
+
+      const withoutWithdrawing = prev.filter((value) => value !== "withdrawing")
+
+      return withoutWithdrawing.includes(status)
+        ? withoutWithdrawing.filter((value) => value !== status)
+        : [...withoutWithdrawing, status]
+    })
     resetPage()
   }
 

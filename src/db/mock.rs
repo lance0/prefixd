@@ -2050,6 +2050,31 @@ impl RepositoryTrait for MockRepository {
         Ok(mitigations.iter().find(|m| m.mitigation_id == id).cloned())
     }
 
+    async fn get_mitigation_with_pending(&self, id: Uuid) -> Result<Option<MitigationListRow>> {
+        let mitigation = self
+            .mitigations
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.mitigation_id == id)
+            .cloned();
+        let Some(mitigation) = mitigation else {
+            return Ok(None);
+        };
+        self.pending_ledger_available()?;
+        let withdrawal_pending = self
+            .withdrawals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.mitigation_id == id && r.completed_at.is_none())
+            .map(PendingWithdrawal::from);
+        Ok(Some(MitigationListRow {
+            mitigation,
+            withdrawal_pending,
+        }))
+    }
+
     async fn find_active_by_scope(
         &self,
         scope_hash: &str,

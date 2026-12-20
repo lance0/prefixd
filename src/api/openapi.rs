@@ -549,6 +549,11 @@ mod tests {
         for field in ["requested_at", "operation_id", "actor", "reason"] {
             assert!(pending["properties"][field].is_object(), "{field}");
         }
+        let required = pending["required"].as_array().unwrap();
+        assert!(
+            !required.contains(&"actor".into()) && !required.contains(&"reason".into()),
+            "actor and reason need the operator role and are omitted below it"
+        );
         assert!(
             pending["properties"].get("last_error").is_none(),
             "attempt errors are not persisted, so there is no last_error field"

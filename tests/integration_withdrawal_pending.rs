@@ -107,6 +107,17 @@ fn by_id<'a>(body: &'a Value, id: &Uuid) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {id} in {body}"))
 }
 
+async fn explain_plan(connection: &mut sqlx::PgConnection, statement: &str) -> String {
+    let plan: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(statement))
+        .fetch_all(connection)
+        .await
+        .unwrap();
+    plan.iter()
+        .map(|(line,)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn ids(body: &Value) -> Vec<String> {
     body["mitigations"]
         .as_array()
@@ -127,7 +138,7 @@ async fn pending_withdrawal_shows_in_list_detail_health_and_completed_is_hidden(
         now - Duration::seconds(10),
         now - Duration::seconds(92),
         "alice",
-        "false positive",
+        "alice: false positive",
     )
     .await;
     let (completed, _) = seed_pending(
@@ -166,7 +177,7 @@ async fn pending_withdrawal_shows_in_list_detail_health_and_completed_is_hidden(
             "requested_at": pending_request.requested_at.to_rfc3339(),
             "operation_id": pending_request.operation_id,
             "actor": "alice",
-            "reason": "false positive"
+            "reason": "alice: false positive"
         }),
         "{shown}"
     );
@@ -462,7 +473,11 @@ async fn failed_ledger_read_is_api_error_and_health_unknown() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     let (status, health) = request(&app, "GET", "/v1/health/detail", None, None).await;
     assert_eq!(status, StatusCode::OK, "{health}");
-    assert_eq!(health["status"], "degraded", "{health}");
+    assert_eq!(
+        health["status"], "healthy",
+        "an unknown backlog is not a failed active count: {health}"
+    );
+    assert_eq!(health["active_mitigations"], 1, "{health}");
     assert_eq!(
         health["withdrawal_backlog"],
         json!({"status": "unknown"}),
@@ -494,14 +509,14 @@ async fn withdrawing_filter_works_for_every_role_and_pop_rule() {
 
     let ctx = TestContext::new().await;
     let now = Utc::now();
-    let (test_pop, _) = seed_pending(
+    let (test_pop, test_request) = seed_pending(
         &ctx,
         "test-pop",
         "203.0.113.70",
         now - Duration::seconds(5),
         now - Duration::seconds(30),
         "alice",
-        "test pop",
+        "alice: test pop",
     )
     .await;
     let (other_pop, _) = seed_pending(
@@ -511,7 +526,7 @@ async fn withdrawing_filter_works_for_every_role_and_pop_rule() {
         now - Duration::seconds(6),
         now - Duration::seconds(30),
         "alice",
-        "other pop",
+        "alice: other pop",
     )
     .await;
     let hash = Argon2::default()
@@ -601,6 +616,51 @@ async fn withdrawing_filter_works_for_every_role_and_pop_rule() {
             vec![test_pop.mitigation_id.to_string()],
             "{username}: {body}"
         );
+        let pending = &body["mitigations"][0]["withdrawal_pending"];
+        assert_eq!(
+            pending["requested_at"],
+            test_request.requested_at.to_rfc3339(),
+            "{username}: {body}"
+        );
+        assert_eq!(
+            pending["operation_id"],
+            test_request.operation_id.to_string(),
+            "{username}: {body}"
+        );
+        if username == "pending-viewer" {
+            assert!(pending.get("actor").is_none(), "{username}: {body}");
+            assert!(pending.get("reason").is_none(), "{username}: {body}");
+        } else {
+            assert_eq!(pending["actor"], "alice", "{username}: {body}");
+            assert_eq!(pending["reason"], "alice: test pop", "{username}: {body}");
+        }
+        let (status, detail) = request(
+            &app,
+            "GET",
+            &format!("/v1/mitigations/{}", test_pop.mitigation_id),
+            Some(&cookie),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{username}: {detail}");
+        let pending = &detail["withdrawal_pending"];
+        assert_eq!(
+            pending["requested_at"],
+            test_request.requested_at.to_rfc3339(),
+            "{username}: {detail}"
+        );
+        assert_eq!(
+            pending["operation_id"],
+            test_request.operation_id.to_string(),
+            "{username}: {detail}"
+        );
+        if username == "pending-viewer" {
+            assert!(pending.get("actor").is_none(), "{username}: {detail}");
+            assert!(pending.get("reason").is_none(), "{username}: {detail}");
+        } else {
+            assert_eq!(pending["actor"], "alice", "{username}: {detail}");
+            assert_eq!(pending["reason"], "alice: test pop", "{username}: {detail}");
+        }
         let (status, body) = request(
             &app,
             "GET",
@@ -709,7 +769,7 @@ async fn list_page_reads_pending_withdrawals_in_one_query() {
 }
 
 #[tokio::test]
-async fn list_withdrawing_query_plan_on_10000_mitigations() {
+async fn list_query_plan_on_million_terminal_rows_and_five_pending() {
     let ctx = TestContext::new().await;
     sqlx::raw_sql(
         r#"
@@ -717,21 +777,33 @@ async fn list_withdrawing_query_plan_on_10000_mitigations() {
             mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type,
             status, created_at, updated_at, expires_at, triggering_event_id, last_event_id, reason
         )
-        SELECT gen_random_uuid(), 'plan-' || lpad(g::text, 5, '0'), 'test-pop',
+        SELECT gen_random_uuid(), 'terminal-' || lpad(g::text, 7, '0'), 'test-pop',
+               '198.51.100.' || ((g % 250) + 1), 'udp_flood',
+               '{"dst_prefix":"198.51.100.1/32"}', 'discard', 'withdrawn',
+               now() - make_interval(secs => g), now(), now() - interval '1 hour',
+               gen_random_uuid(), gen_random_uuid(), 'terminal seed'
+        FROM generate_series(1, 1000000) g;
+        INSERT INTO mitigations (
+            mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type,
+            status, created_at, updated_at, expires_at, triggering_event_id, last_event_id, reason
+        )
+        SELECT gen_random_uuid(), 'active-' || lpad(g::text, 5, '0'), 'test-pop',
                '198.51.100.' || ((g % 250) + 1), 'udp_flood',
                '{"dst_prefix":"198.51.100.1/32"}', 'discard', 'active',
                now() - make_interval(secs => g), now(), now() + interval '1 hour',
-               gen_random_uuid(), gen_random_uuid(), 'plan seed'
-        FROM generate_series(1, 10000) g;
+               gen_random_uuid(), gen_random_uuid(), 'active seed'
+        FROM generate_series(1, 50) g;
         INSERT INTO withdrawal_requests (
             operation_id, mitigation_id, pop, nlri_hash, rule_json, mitigation_updated_at,
             terminal_status, actor_type, actor, reason, requested_at, speaker_delete_required
         )
         SELECT gen_random_uuid(), mitigation_id, pop, '', '{}', updated_at, 'withdrawn',
-               'operator', 'plan', 'plan seed',
+               'operator', 'alice', 'alice: plan seed',
                now() - make_interval(secs => 30), true
         FROM mitigations
-        WHERE scope_hash LIKE 'plan-%' AND right(scope_hash, 1) = '0';
+        WHERE scope_hash LIKE 'active-%'
+        ORDER BY scope_hash
+        LIMIT 5;
         "#,
     )
     .execute(&ctx.pool)
@@ -777,33 +849,106 @@ async fn list_withdrawing_query_plan_on_10000_mitigations() {
         ORDER BY m.created_at DESC, m.mitigation_id DESC
         LIMIT $8
     "#;
+    let main_sql = r#"
+        SELECT mitigation_id, scope_hash, pop, customer_id, service_id, victim_ip, vector,
+               match_json, action_type, action_params_json, status,
+               created_at, updated_at, expires_at, withdrawn_at,
+               triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
+               acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
+               unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
+               deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
+               deferred_unban_reason, deferred_unban_at
+        FROM mitigations
+        WHERE ($1::text[] IS NULL OR status = ANY($1))
+          AND ($2::text IS NULL OR customer_id = $2)
+          AND ($3::text IS NULL OR victim_ip = $3
+               OR prefixd_victim_inet(victim_ip) = ANY($12::inet[]))
+          AND ($10::text IS NULL OR pop = $10)
+          AND ($11::text IS NULL OR strpos(lower(victim_ip), lower($11)) > 0
+               OR strpos(lower(vector), lower($11)) > 0
+               OR strpos(lower(customer_id), lower($11)) > 0
+               OR strpos(mitigation_id::text, lower($11)) > 0)
+          AND ($4::timestamptz IS NULL OR (created_at, mitigation_id) < ($4, $9::uuid))
+          AND ($5::timestamptz IS NULL OR created_at >= $5)
+          AND ($6::timestamptz IS NULL OR created_at < $6)
+          AND ($7::bool IS NULL OR ($7 = true AND acknowledged_at IS NOT NULL) OR ($7 = false AND acknowledged_at IS NULL))
+        ORDER BY created_at DESC, mitigation_id DESC
+        LIMIT $8
+    "#;
     let mut connection = ctx.pool.acquire().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "PREPARE prefixd_list_plan AS {list_sql}"
+        "PREPARE prefixd_current_plan AS {list_sql}; PREPARE prefixd_main_plan AS {main_sql}"
     )))
     .execute(&mut *connection)
     .await
     .unwrap();
-    let plan: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(
-        "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) EXECUTE prefixd_list_plan(
+    let active = explain_plan(
+        &mut connection,
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) EXECUTE prefixd_current_plan(
+            ARRAY['active']::text[], NULL::text, NULL::text, NULL::timestamptz,
+            NULL::timestamptz, NULL::timestamptz, NULL::bool, 100::bigint,
+            NULL::uuid, 'test-pop'::text, NULL::text, ARRAY[]::inet[], false
+        )",
+    )
+    .await;
+    let withdrawing = explain_plan(
+        &mut connection,
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) EXECUTE prefixd_current_plan(
+            NULL::text[], NULL::text, NULL::text, NULL::timestamptz,
+            NULL::timestamptz, NULL::timestamptz, NULL::bool, 100::bigint,
+            NULL::uuid, 'test-pop'::text, NULL::text, ARRAY[]::inet[], true
+        )",
+    )
+    .await;
+    let union = explain_plan(
+        &mut connection,
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) EXECUTE prefixd_current_plan(
             ARRAY['active']::text[], NULL::text, NULL::text, NULL::timestamptz,
             NULL::timestamptz, NULL::timestamptz, NULL::bool, 100::bigint,
             NULL::uuid, 'test-pop'::text, NULL::text, ARRAY[]::inet[], true
         )",
-    ))
-    .fetch_all(&mut *connection)
-    .await
-    .unwrap();
-    let text = plan
-        .iter()
-        .map(|(line,)| line.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    println!("{text}");
-    assert!(text.contains("Limit"), "{text}");
-    assert!(text.contains("withdrawal_requests"), "{text}");
-    assert!(text.contains("Planning Time"), "{text}");
-    sqlx::raw_sql("DEALLOCATE prefixd_list_plan")
+    )
+    .await;
+    let main_active = explain_plan(
+        &mut connection,
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) EXECUTE prefixd_main_plan(
+            ARRAY['active']::text[], NULL::text, NULL::text, NULL::timestamptz,
+            NULL::timestamptz, NULL::timestamptz, NULL::bool, 100::bigint,
+            NULL::uuid, 'test-pop'::text, NULL::text, ARRAY[]::inet[]
+        )",
+    )
+    .await;
+    println!("CURRENT ACTIVE\n{active}");
+    println!("CURRENT WITHDRAWING\n{withdrawing}");
+    println!("CURRENT ACTIVE,WITHDRAWING\n{union}");
+    println!("MAIN ACTIVE\n{main_active}");
+    for (name, plan) in [
+        ("active", &active),
+        ("withdrawing", &withdrawing),
+        ("active,withdrawing", &union),
+        ("main active", &main_active),
+    ] {
+        assert!(plan.contains("Limit"), "{name}: {plan}");
+        assert!(plan.contains("Planning Time"), "{name}: {plan}");
+        assert!(plan.contains("Execution Time"), "{name}: {plan}");
+    }
+    assert!(
+        active.contains("idx_mitigations_expires"),
+        "active status must keep using the live expiry index, not scan terminal history: {active}"
+    );
+    assert!(
+        withdrawing.contains("mitigations_pkey"),
+        "withdrawing must start from the tiny pending set: {withdrawing}"
+    );
+    assert!(
+        main_active.contains("idx_mitigations_expires"),
+        "main active plan changed: {main_active}"
+    );
+    assert!(active.contains("rows=50"), "{active}");
+    assert!(withdrawing.contains("rows=5"), "{withdrawing}");
+    assert!(union.contains("rows=50"), "{union}");
+    assert!(main_active.contains("rows=50"), "{main_active}");
+    sqlx::raw_sql("DEALLOCATE prefixd_current_plan; DEALLOCATE prefixd_main_plan")
         .execute(&mut *connection)
         .await
         .unwrap();

@@ -175,8 +175,9 @@ Two more rules protect routing state:
   `mode: enforced`; a config that omits `mode` runs in dry-run.
 - **Immutable withdrawal intent:** an operator withdrawal, detector unban or
   TTL expiry saves its rule, actor and reason before the speaker call. A failed
-  or uncertain delete stays pending and retries against the same speaker; it
-  can't turn back into an announcement.
+  or uncertain delete stays pending for the active controller to retry against
+  the same speaker; dry run, standby and rows of another POP do not retry it,
+  and it can't turn back into an announcement.
 
 A `201` means prefixd saved intent and the speaker accepted the local request.
 It doesn't prove that a router installed the rule. The running controller

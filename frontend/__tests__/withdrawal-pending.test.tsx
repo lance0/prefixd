@@ -35,7 +35,7 @@ const pending: Mitigation = {
     requested_at: "2026-11-14T10:02:00Z",
     operation_id: "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f",
     actor: "alice",
-    reason: "false positive",
+    reason: "alice: false positive",
   },
 }
 
@@ -61,10 +61,17 @@ async function renderList(rows: Mitigation[] | Response) {
   renderApp(<MitigationsContentLive />, { url: "/mitigations" })
 }
 
-async function renderDetail(row: Mitigation | Response) {
-  signIn(controller, "none", null)
+async function renderDetail(row: Mitigation | Response, options: { viewer?: boolean; siblings?: Mitigation[] } = {}) {
+  signIn(controller, options.viewer ? "credentials" : "none", options.viewer ? operatorResponse("viewer") : null)
   controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
   controller.route("GET", "/v1/mitigations/mit-1", () => row instanceof Response ? row : json(row))
+  const siblings = options.siblings ?? []
+  controller.route("GET", "/v1/mitigations", () => json({
+    mitigations: siblings,
+    count: siblings.length,
+    next_cursor: null,
+    has_more: false,
+  }))
   await act(async () => {
     renderApp(
       <Suspense fallback={null}>
@@ -79,37 +86,47 @@ async function renderDetail(row: Mitigation | Response) {
 }
 
 describe("pending withdrawal state", () => {
-  it("shows the retrying time on the list with pending", async () => {
+  it("shows the pending time on the list without doubling the actor", async () => {
     await renderList([pending])
 
-    expect(await screen.findByText(/Withdrawal retrying since/)).toBeInTheDocument()
-    expect(screen.getByText("Withdrawal retrying since", { exact: false }).querySelector("time")).toHaveAttribute(
+    expect(await screen.findByText(/Withdrawal pending since/)).toBeInTheDocument()
+    expect(screen.getByText("Withdrawal pending since", { exact: false }).querySelector("time")).toHaveAttribute(
       "dateTime",
       pending.withdrawal_pending!.requested_at,
     )
+    expect(screen.getByTitle("alice: false positive")).toBeInTheDocument()
+    expect(screen.queryByTitle(/alice: alice/)).not.toBeInTheDocument()
   })
 
-  it("filters the list by withdrawing through a keyboard button", async () => {
+  it("makes the withdrawing dashboard filter exclusive from active", async () => {
     await renderList([pending])
 
-    const filter = await screen.findByRole("button", { name: "withdrawing" })
-    expect(filter).toHaveAttribute("aria-pressed", "false")
+    const active = await screen.findByRole("button", { name: "active" })
+    const withdrawing = screen.getByRole("button", { name: "withdrawing" })
+    expect(active).toHaveAttribute("aria-pressed", "true")
+    expect(withdrawing).toHaveAttribute("aria-pressed", "false")
     await act(async () => {
-      filter.focus()
-      filter.click()
+      withdrawing.focus()
+      withdrawing.click()
     })
     await waitFor(() => {
-      const status = controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("status")
-      expect(status?.split(",")).toContain("withdrawing")
+      expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("status")).toBe("withdrawing")
     })
-    expect(filter).toHaveAttribute("aria-pressed", "true")
+    expect(withdrawing).toHaveAttribute("aria-pressed", "true")
+    expect(active).toHaveAttribute("aria-pressed", "false")
+    await act(async () => active.click())
+    await waitFor(() => {
+      expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("status")).toBe("active")
+    })
+    expect(withdrawing).toHaveAttribute("aria-pressed", "false")
+    expect(active).toHaveAttribute("aria-pressed", "true")
   })
 
   it("shows no retry state on the list with none", async () => {
     await renderList([completed])
 
     expect(await screen.findByText(completed.victim_ip)).toBeInTheDocument()
-    expect(screen.queryByText(/Withdrawal retrying since/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Withdrawal pending since/)).not.toBeInTheDocument()
     expect(screen.queryByText("Withdrawal state unknown")).not.toBeInTheDocument()
   })
 
@@ -117,7 +134,7 @@ describe("pending withdrawal state", () => {
     await renderList([absent])
 
     expect(await screen.findByText("Withdrawal state unknown")).toBeInTheDocument()
-    expect(screen.queryByText(/Withdrawal retrying since/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Withdrawal pending since/)).not.toBeInTheDocument()
   })
 
   it("shows an error, not none, on the list when the ledger read fails", async () => {
@@ -126,18 +143,52 @@ describe("pending withdrawal state", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load mitigations")
     expect(screen.queryByText("No mitigations with these statuses")).not.toBeInTheDocument()
     expect(screen.queryByText("No mitigations yet")).not.toBeInTheDocument()
-    expect(screen.queryByText(/Withdrawal retrying since/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Withdrawal pending since/)).not.toBeInTheDocument()
   })
 
   it("shows the recorded request on the detail page with pending", async () => {
     await renderDetail(pending)
 
     const card = await screen.findByTestId("withdrawal-pending-card")
-    expect(within(card).getByText(/Withdrawal retrying since/)).toBeInTheDocument()
+    expect(within(card).getByText(/Withdrawal pending since/)).toBeInTheDocument()
+    expect(within(card).getByText(/The rule may still be active on the router until the deletion is confirmed\./)).toBeInTheDocument()
     expect(within(card).getByText("alice")).toBeInTheDocument()
-    expect(within(card).getByText("false positive")).toBeInTheDocument()
+    expect(within(card).getByText("alice: false positive")).toBeInTheDocument()
     expect(within(card).getByText(pending.withdrawal_pending!.operation_id)).toBeInTheDocument()
     expect(card.querySelector("time")).toHaveAttribute("dateTime", pending.withdrawal_pending!.requested_at)
+  })
+
+  it("shows the operator-role note when the card lacks actor and reason", async () => {
+    const viewerPending: Mitigation = {
+      ...pending,
+      withdrawal_pending: {
+        requested_at: pending.withdrawal_pending!.requested_at,
+        operation_id: pending.withdrawal_pending!.operation_id,
+      },
+    }
+
+    await renderDetail(viewerPending, { viewer: true })
+
+    const card = await screen.findByTestId("withdrawal-pending-card")
+    expect(within(card).getByText(/Withdrawal pending since/)).toBeInTheDocument()
+    expect(within(card).getByText("Actor and reason require the operator role.")).toBeInTheDocument()
+    expect(within(card).getByText(pending.withdrawal_pending!.operation_id)).toBeInTheDocument()
+    expect(within(card).queryByText("alice")).not.toBeInTheDocument()
+    expect(within(card).queryByText("alice: false positive")).not.toBeInTheDocument()
+  })
+
+  it("shows the pending pill on sibling rules from the same event", async () => {
+    const sibling: Mitigation = {
+      ...pending,
+      mitigation_id: "mit-2",
+      dst_prefix: "203.0.113.21/32",
+      victim_ip: "203.0.113.21",
+    }
+
+    await renderDetail(pending, { siblings: [sibling] })
+
+    const siblings = await screen.findByTestId("sibling-rules")
+    expect(within(siblings).getByText(/Withdrawal pending since/)).toBeInTheDocument()
   })
 
   it("shows no retry state on the detail page with none", async () => {
@@ -145,7 +196,7 @@ describe("pending withdrawal state", () => {
 
     expect(await screen.findByRole("heading", { level: 1, name: completed.victim_ip })).toBeInTheDocument()
     expect(screen.queryByTestId("withdrawal-pending-card")).not.toBeInTheDocument()
-    expect(screen.queryByText(/Withdrawal retrying since/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Withdrawal pending since/)).not.toBeInTheDocument()
     expect(screen.queryByText("Withdrawal state unknown")).not.toBeInTheDocument()
   })
 
@@ -155,7 +206,7 @@ describe("pending withdrawal state", () => {
     expect(await screen.findByRole("heading", { level: 1, name: absent.victim_ip })).toBeInTheDocument()
     expect(screen.getByText("Withdrawal state unknown")).toBeInTheDocument()
     expect(screen.queryByTestId("withdrawal-pending-card")).not.toBeInTheDocument()
-    expect(screen.queryByText(/Withdrawal retrying since/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Withdrawal pending since/)).not.toBeInTheDocument()
   })
 
   it("shows an error, not none, on the detail page when the ledger read fails", async () => {
@@ -163,6 +214,6 @@ describe("pending withdrawal state", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load this mitigation")
     expect(screen.queryByTestId("withdrawal-pending-card")).not.toBeInTheDocument()
-    expect(screen.queryByText(/Withdrawal retrying since/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Withdrawal pending since/)).not.toBeInTheDocument()
   })
 })

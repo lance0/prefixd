@@ -830,29 +830,34 @@ qualification remains open.
 
 `withdrawal_pending` has three states. It is absent from responses that did not
 read the withdrawal ledger, including mitigation create, extend and withdraw
-responses and WebSocket mitigation messages, and means the withdrawal state is
-unknown. It is `null` when the ledger was read and no durable withdrawal request
-is outstanding. When set, the controller has persisted the original deletion
-intent and is retrying it against the original speaker target:
+responses, WebSocket mitigation messages, IP history responses and dashboard
+CSV export; absence means the withdrawal state is unknown. It is `null` when the
+ledger was read and no durable withdrawal request is outstanding. When set, the
+controller has saved the original deletion intent before the first speaker
+attempt; dry run, standby and rows of another POP are not retried by this
+controller:
 
 ```json
 "withdrawal_pending": {
   "requested_at": "2026-01-18T10:31:20Z",
   "operation_id": "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f",
   "actor": "alice",
-  "reason": "false positive"
+  "reason": "alice: false positive"
 }
 ```
 
-The fields are the immutable values recorded on the first request and survive
-retries and restarts. The ledger does not persist failed-attempt text, so there
-is no `last_error` field; its absence is not evidence that every attempt
-succeeded. A stored row can remain `active` after its `expires_at` while this
-request is pending, so the object distinguishes a rule awaiting cleanup from one
-whose deletion is confirmed. A failure to read the withdrawal ledger fails the
-listing with `500`; it is never reported as `withdrawal_pending: null`. Each page
-reads its rows and pending requests in one query, not one query per row. The
-detail endpoint reads the ledger too and returns the same three-state field.
+`requested_at` and `operation_id` are returned to every authenticated role.
+`actor` and `reason` require the Operator role or above and are omitted below
+it, matching the audit-log permission. The fields are the immutable values
+recorded on the first request and survive restarts and repeated attempts. The
+ledger does not persist failed-attempt text, so there is no `last_error` field;
+its absence is not evidence that every attempt succeeded. A stored row can
+remain `active` after its `expires_at` while this request is pending, so the
+object distinguishes a rule awaiting cleanup from one whose deletion is
+confirmed. A failure to read the withdrawal ledger fails the listing with `500`;
+it is never reported as `withdrawal_pending: null`. Each page reads its rows and
+pending requests in one query, not one query per row. The detail endpoint reads
+the row and pending request in one query and returns the same three-state field.
 
 The search input checks UTF-8 bytes before submitting typed or deep-linked
 queries. An invalid draft stays visible with an accessible error while results
@@ -886,7 +891,9 @@ when all pages succeed. It retains the completed export in browser memory, so
 memory use grows with export size. This is a live traversal, not a point-in-time
 snapshot: status changes during export may change which rows match, and new rows
 above a visited cursor require a fresh listing. A failed page produces an error
-and no partial CSV. CSV timestamps remain UTC.
+and no partial CSV. CSV timestamps remain UTC. CSV output has fixed columns and
+does not include `withdrawal_pending`; use the list or detail response for that
+state.
 
 **Response:**
 
@@ -1571,7 +1578,7 @@ GET /v1/mitigations/{id}
 ```
 
 **Response:** Same as list item, including the `correlation` field when present and
-`withdrawal_pending` while a durable deletion is waiting for a retry. For correlated mitigations, the correlation object includes:
+`withdrawal_pending` while a durable deletion has not completed. For correlated mitigations, the correlation object includes:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -3251,16 +3258,16 @@ unchanged.
 | Status | Meaning |
 |--------|---------|
 | `healthy` | Database and supported observations succeeded; observed daemon is ready |
-| `degraded` | Database or supported observation failed, the withdrawal backlog could not be read, observed daemon is not ready, active export evidence is historical, an active route is committed to no Established peer, or FlowSpec export observation fails or finds no local rule |
+| `degraded` | Database or supported observation failed, observed daemon is not ready, active export evidence is historical, an active route is committed to no Established peer, or FlowSpec export observation fails or finds no local rule |
 | `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values) |
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog
 query as the scheduler's withdrawal sample. `status` is `observed` when the read
 succeeds, with `pending` requests and the age in seconds of the oldest pending
-request (`0` for an empty queue), and `unknown` when the ledger cannot be read.
-`unknown` omits `pending` and `oldest_age_seconds` and makes the overall status
-`degraded`; it is never reported as zero or null. Public `/v1/health` liveness is
-unchanged.
+request (`0` for an empty queue), and `unknown` when the ledger cannot be read
+(including when the pool has no spare capacity). `unknown` omits `pending` and
+`oldest_age_seconds` and does not by itself make the overall status `degraded`;
+it is never reported as zero or null. Public `/v1/health` liveness is unchanged.
 
 `speaker` is additive metadata: backend identity plus observation availability.
 Older daemons may omit it. Capabilities do not report recent read success or
@@ -3453,7 +3460,8 @@ included; the response's `ip` is the canonical form. Incident reports
 (`GET /v1/reports/incident`) match the same way. Each type is limited to the newest `limit` rows (default 100, maximum
 1000). An undecodable mitigation within that selection returns `500`; the response
 does not silently omit it. Rows for other IPs or outside the selected limit do not
-affect this history request.
+affect this history request. Embedded mitigation objects do not include
+`withdrawal_pending`; read the mitigation list or detail for that state.
 
 **Response:**
 

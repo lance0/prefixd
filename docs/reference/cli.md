@@ -172,21 +172,21 @@ prefixdctl status
 # Components:
 #   ● Database: connected
 #   ● Peer observation: connected
-#   Pending withdrawals: 1 (oldest: 92.0s ago)
+#   Pending withdrawals: 1 (oldest: 1m ago)
 #
 # BGP Sessions:
 #   ● 192.0.2.1 - established
 #   ● 192.0.2.2 - established
 ```
 
- `Mode` is the running operation mode, `enforced` or `dry-run`, read from
- `GET /v1/config/settings`; `--format json` adds it as `mode`. Status therefore
- makes two requests, both readable by any role. When the mode cannot be read,
- or takes more than 3 seconds, body included, status prints `Mode: unavailable`, leaves `mode` out of the JSON, warns on
- stderr, and still reports the health it read; the exit code follows the
- health request alone. When the controller's withdrawal backlog read fails,
- status prints `Pending withdrawals: unknown`, never zero; an observed empty
- queue prints `0 (oldest: none)`.
+`Mode` is the running operation mode, `enforced` or `dry-run`, read from
+`GET /v1/config/settings`; `--format json` adds it as `mode`. Status therefore
+makes two requests, both readable by any role. When the mode cannot be read,
+or takes more than 3 seconds, body included, status prints `Mode: unavailable`, leaves `mode` out of the JSON, warns on
+stderr, and still reports the health it read; the exit code follows the
+health request alone. When the controller's withdrawal backlog read fails,
+status prints `Pending withdrawals: unknown`, never zero; an observed empty
+queue prints `0 (oldest: none)`.
 
 If the active count is unknown, `status` prints `Active Mitigations: unavailable`
 and JSON reports `active_mitigations: null`.
@@ -292,7 +292,7 @@ prefixdctl mitigations list
 prefixdctl mitigations list --status active
 prefixdctl mitigations list --status expired
 
-# Rows whose durable withdrawal is still retrying
+# Rows with a durable withdrawal request that has not completed
 prefixdctl mitigations list --status withdrawing
 
 # Filter by customer
@@ -308,22 +308,26 @@ prefixdctl mitigations list --limit 50
 prefixdctl -f json mitigations list
 ```
 
- `--status` names the statuses this version writes: `active`, `expired` and
- `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and
- match stored rows, but this version produces none of them. `rejected` is no
- longer produced since 0.20.0; rows stored by 0.19 and earlier remain.
+`--status` names the statuses this version writes: `active`, `expired` and
+`withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and
+match stored rows, but this version produces none of them. `rejected` is no
+longer produced since 0.20.0; rows stored by 0.19 and earlier remain.
 `--status withdrawing` selects rows with a durable withdrawal request that has
 not completed, whatever their stored status. It is a union with stored statuses:
 `--status withdrawing` alone selects only rows with a pending request, and
 `--status active,withdrawing` selects active rows or rows with a pending request.
-`list` prints `withdrawal retrying since <time> (<actor>): <reason>` under each
-such row, and `get` prints its `Withdrawal:`, `Requested by:`, `Operation:` and
-`Reason:` lines. When the response omits `withdrawal_pending` (a controller that
-did not read the ledger), both print `withdrawal state unknown`. `-f json`
-preserves the same three-state `withdrawal_pending` field as the
-[API](api.md#list-mitigations): absent is unknown, `null` means checked and none
-is pending, and an object is pending. A failed ledger read fails the command
-instead.
+`list` prints `withdrawal pending since <time>` under each such row, with
+`(<actor>): <reason>` appended for Operator and above unless the reason already
+starts with the actor prefix. `get` prints its `Withdrawal: pending since`
+line, `Requested by:` and `Reason:` for Operator and above (or a note that they
+require that role), and `Operation:`. When the response omits `withdrawal_pending`
+(a controller that did not read the ledger), both print `withdrawal state
+unknown`. `-f json` preserves the same three-state `withdrawal_pending` field as
+the [API](api.md#list-mitigations): absent is unknown, `null` means checked and
+none is pending, and an object is pending; `actor` and `reason` are absent below
+Operator. A failed ledger read fails the command instead. `status` prints
+`unknown` when the backlog count is missing, and renders long oldest ages in
+days, hours and minutes.
 
 ### Get Mitigation
 
