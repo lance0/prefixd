@@ -801,6 +801,7 @@ impl ScrubberController {
         };
         rule.validate()?;
         let return_rule = derive_return(&rule, profile.return_leg.as_ref())?;
+        let now = state.clock.now();
         Ok(Diversion {
             id: Uuid::new_v4(),
             controller_incarnation: self.incarnation,
@@ -809,8 +810,8 @@ impl ScrubberController {
             customer_id: context.customer_id,
             profile: profile.snapshot(),
             rule,
-            created_at: Utc::now(),
-            expires_at: Utc::now() + chrono::Duration::seconds(req.ttl_seconds.into()),
+            created_at: now,
+            expires_at: now + chrono::Duration::seconds(req.ttl_seconds.into()),
             actor: actor.into(),
             reason: req.reason.clone(),
             dry_run: state.settings.mode == OperationMode::DryRun,
@@ -1068,7 +1069,7 @@ impl ScrubberController {
                 .profiles
                 .get(&row.profile.id)
                 .is_some_and(ProfileState::eligible)
-            && row.expires_at > Utc::now()
+            && row.expires_at > state.clock.now()
             && Self::profile(state, &row.profile.id).is_ok_and(|p| {
                 p.snapshot() == row.profile
                     && Self::scope_agrees(state, p, &row.rule).unwrap_or(false)
@@ -1092,8 +1093,10 @@ impl ScrubberController {
     /// `Standby` means that `turn` ended, and nothing more may be done in it. The
     /// caller checks `turn` before this, and again before it uses the result. In
     /// between it is checked after every wait for the database or the customer
-    /// inventory, before an owner's window is opened, and by every guarded add
-    /// and renewal, which also carry the row expiry to their probes and dispatch.
+    /// inventory, before an owner's window is opened, and after every guarded
+    /// add and renewal, including a failed one, before any read-back or export
+    /// read. A renewal that expires before dispatch is left for the next pass's
+    /// ordinary lifetime withdrawal without failing or latching the profile.
     /// Deletes name the exact rule and revision, windows are bounded authority
     /// spent only by checked calls, and reads change nothing.
     async fn reconcile(
@@ -1340,14 +1343,22 @@ impl ScrubberController {
                 .get(&profile)
                 .is_some_and(ProfileState::eligible);
             let now = state.clock.now();
-            for &index in adds.iter().chain(&renewals) {
-                if !eligible || rows[index].expires_at <= now {
+            if !eligible {
+                for &index in adds.iter().chain(&renewals) {
                     failures[index] = conflict(
                         "scrubber readiness or diversion lifetime expired before mutation",
                     );
                 }
+            } else {
+                for &index in &adds {
+                    if rows[index].expires_at <= now {
+                        failures[index] = conflict(
+                            "scrubber readiness or diversion lifetime expired before mutation",
+                        );
+                    }
+                }
             }
-            renewals.retain(|&index| failures[index].is_none());
+            renewals.retain(|&index| failures[index].is_none() && rows[index].expires_at > now);
             adds.retain(|&index| failures[index].is_none());
             // The owner's rules share one generation and one lease deadline.
             // A shared renewal stays authorized while any renewed row is live.
@@ -1372,6 +1383,7 @@ impl ScrubberController {
                         return Err(PrefixdError::Standby);
                     }
                     Err(error) => {
+                        Self::ensure_epoch(runtime, turn)?;
                         tracing::warn!(code = %error.status_code(), "scrubber renewal failed");
                         for &index in renewals.iter().chain(&adds) {
                             failures[index] = conflict("guarded renewal failed");
@@ -1406,6 +1418,7 @@ impl ScrubberController {
                             return Err(PrefixdError::Standby);
                         }
                         Err(error) => {
+                            Self::ensure_epoch(runtime, turn)?;
                             failure = Some(error);
                             break;
                         }
