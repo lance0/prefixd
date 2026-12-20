@@ -451,24 +451,6 @@ async fn no_wait_before_commit_outlives_its_limit() {
         .unwrap();
     let starved = Repository::new(single.clone());
     let occupied = single.acquire().await.unwrap();
-    for (write, message) in [
-        ("extend mitigation", "mitigation extension timed out"),
-        ("save diversion", "scrubber save timed out"),
-    ] {
-        // Only timers are left to wait for, so the paused clock runs to the first.
-        tokio::time::pause();
-        let started = tokio::time::Instant::now();
-        let outcome = prepared.write(&starved, write, None).await;
-        let waited = started.elapsed();
-        tokio::time::resume();
-        assert!(
-            matches!(&outcome, Err(PrefixdError::Internal(text)) if text == message),
-            "{write}: {outcome:?} after {waited:?}"
-        );
-    }
-    drop(occupied);
-    assert_eq!(stored(&pool).await, before);
-
     let request = crate::domain::request_withdrawal(
         &repo,
         &prepared.stored,
@@ -481,6 +463,28 @@ async fn no_wait_before_commit_outlives_its_limit() {
     )
     .await
     .unwrap();
+    for (write, message) in [
+        ("extend mitigation", "mitigation extension timed out"),
+        ("save diversion", "scrubber save timed out"),
+        ("finish withdrawal", "withdrawal completion timed out"),
+    ] {
+        // Only timers are left to wait for, so the paused clock runs to the first.
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        let outcome = match write {
+            "finish withdrawal" => starved.finish_withdrawal(&request, None).await.map(|_| ()),
+            _ => prepared.write(&starved, write, None).await,
+        };
+        let waited = started.elapsed();
+        tokio::time::resume();
+        assert!(
+            matches!(&outcome, Err(PrefixdError::Internal(text)) if text == message),
+            "{write}: {outcome:?} after {waited:?}"
+        );
+    }
+    drop(occupied);
+    assert_eq!(stored(&pool).await, before);
+
     let mut barrier = pool.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
         .bind(prepared.stored.mitigation_id)
@@ -492,12 +496,24 @@ async fn no_wait_before_commit_outlives_its_limit() {
         repo.finish_withdrawal(&request, None),
     )
     .await
-    .expect("the server ends the wait");
-    assert!(
-        matches!(&outcome, Err(PrefixdError::Database(sqlx::Error::Database(error)))
-            if matches!(error.code().as_deref(), Some("55P03" | "57014"))),
-        "{outcome:?}"
-    );
+    .expect("the wait is bounded");
+    assert!(outcome.is_err(), "{outcome:?}");
+    // The caller's limit and the server's are both five seconds. Whichever ended
+    // the wait, the server must not go on waiting for the row.
+    let waiting = async {
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .expect("the server ends its wait too");
     barrier.rollback().await.unwrap();
     assert_eq!(stored(&pool).await, before);
     let pending = repo.pending_withdrawals(Some(POP)).await.unwrap();

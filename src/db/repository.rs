@@ -1385,6 +1385,9 @@ impl RepositoryTrait for Repository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<Option<Mitigation>> {
+        // Bound preparation, but never cancel an in-flight COMMIT. Until then a
+        // dropped transaction keeps the request pending.
+        let prepared = tokio::time::timeout(Duration::from_secs(5), async {
         let mut transaction = self.write_transaction(5000, 5000).await?;
         let pending = sqlx::query_as::<_, WithdrawalRequest>(
             "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND mitigation_id = $2 AND completed_at IS NULL AND pop = $3 AND target_id IS NOT DISTINCT FROM $4 FOR UPDATE",
@@ -1432,7 +1435,13 @@ impl RepositoryTrait for Repository {
             .bind(serde_json::to_string(&entry.details)?)
             .execute(&mut *transaction)
             .await?;
-        // A dropped transaction keeps the request pending.
+            Ok::<_, PrefixdError>(Some((transaction, mitigation)))
+        })
+        .await
+        .map_err(|_| PrefixdError::Internal("withdrawal completion timed out".into()))??;
+        let Some((transaction, mitigation)) = prepared else {
+            return Ok(None);
+        };
         Self::commit_held(transaction, fence).await?;
         Ok(Some(mitigation))
     }
