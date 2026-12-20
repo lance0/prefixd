@@ -176,6 +176,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A new rule that the speaker refused no longer stays active.** When another
+  injection owner already held the same FlowSpec rule or blackhole, prefixd
+  answered `409` but left its own mitigation active, although it was never
+  installed. Reconciliation then reported an error on every pass until the
+  mitigation expired. prefixd now withdraws it at once and records the reason in
+  the audit log. The other owner's rule was never changed.
 - **Database details stay out of API answers.** Generic database errors now
   return `"The database could not complete the request; check the current state
   before retrying."` (including batch, Alertmanager, webhook and health

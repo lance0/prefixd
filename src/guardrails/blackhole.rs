@@ -497,9 +497,10 @@ pub async fn admit_blackhole(
     turn.ensure()?;
     intent.action_params.blackhole = Some(rule);
     // Sampled after the reads above, so a slow one does not shorten the TTL.
-    let mut mitigation = Mitigation::from_intent_at(intent, victim, vector, clock.now());
+    let now = clock.now();
+    let mut mitigation = Mitigation::from_intent_at(intent, victim, vector, now);
     mitigation.signal_group_id = signal_group_id;
-    mitigation.activate();
+    mitigation.activate_at(now);
     mitigation.origin_mode = Some(settings.mode);
     repo.admit_mitigation(
         &mitigation,
