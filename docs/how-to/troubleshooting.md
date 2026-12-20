@@ -258,24 +258,28 @@ This warning appears on cJunosEvolved but FlowSpec still works. It's cosmetic on
 # Check validation status
 show route table inetflow.0 extensive | match "validation"
 
-# Disable validation (required for eBGP FlowSpec)
-set protocols bgp group FLOWSPEC neighbor 10.10.0.10 family inet flow no-validate FLOWSPEC-IMPORT
+# Disable validation only on the dedicated session to prefixd's speaker
+set protocols bgp group PREFIXD-FS neighbor 198.51.100.10 family inet flow no-validate PREFIXD-FS-IN
 ```
 
-**No import policy:**
-```junos
-# Add FlowSpec import policy
-set policy-options policy-statement FLOWSPEC-IMPORT term accept-all then accept
-set protocols bgp group FLOWSPEC import FLOWSPEC-IMPORT
-```
+**Missing or overly broad import policy:**
 
-**FlowSpec not applied to forwarding:**
+Do not use `term accept-all then accept` in production. Use the host-only import policy, `prefix-limit drop-excess` cap, and `interface-group exclude` for `fxp0` in the [guarded Junos recipe](../reference/vendors.md#juniper-junos--junos-evolved--guarded-recipe-from-vendor-documentation-not-yet-tested).
+
+**Rule appears in `inetflow.0` ("installed") but counters stay at zero:**
 ```junos
-# Enable FlowSpec forwarding
-set routing-options flow validation
+# Inspect per-rule packet/byte counters in the dynamic PFE filter
+show firewall filter __flowspec_default_inet__
+
+# Ensure RFC 8955 term order is active
 set routing-options flow term-order standard
 commit
+
+# Check PFE filter programming on the affected FPC
+start shell pfe network fpc0
+show filter
 ```
+Common causes: failed unicast validation (`show route table inetflow.0 extensive`), the ingress interface is in an excluded `interface-group`, an earlier firewall filter or legacy term order matched first, or PFE TCAM exhaustion / `NOT CONSISTENT` filter state.
 
 #### cJunosEvolved Lab Issues
 
@@ -316,86 +320,106 @@ commit
 
 ### Arista (EOS)
 
+For the full guarded peering, interface opt-in, `maximum-routes warning-only` and RTBH import recipe (from vendor documentation, not yet tested), see [Arista EOS](../reference/vendors.md#arista-eos--guarded-recipe-from-vendor-documentation-not-yet-tested).
+
 #### Check FlowSpec Routes
 
 ```eos
-! Show FlowSpec table
-show bgp flow-spec ipv4
-
-! Detailed view
+! Show FlowSpec BGP table
+show bgp flow-spec ipv4 summary
 show bgp flow-spec ipv4 detail
 
-! Check counters
-show flow-spec ipv4 counters
+! Show installed rules, applied interfaces and counters
+show flow-spec ipv4
+show flow-spec ipv6
 ```
 
 #### Check BGP Session
 
 ```eos
 ! Session status
-show bgp neighbor 10.10.0.10
+show bgp neighbor 198.51.100.10
 
 ! FlowSpec capability
-show bgp neighbor 10.10.0.10 | include flow-spec
+show bgp neighbor 198.51.100.10 | include flow-spec
 ```
 
 #### Common Arista Issues
 
-**FlowSpec not enabled:**
-```eos
-router bgp 65000
-  address-family flow-spec ipv4
-    neighbor 10.10.0.10 activate
-```
+**FlowSpec received in BGP but not applied on traffic:**
+
+EOS activates FlowSpec per data-plane interface (`interface Ethernet1` -> `flow-spec ipv4 ipv6`); leaving `Management1` without it keeps management traffic unaffected.
+
+**BGP session resets when hitting `maximum-routes`:**
+
+By default, exceeding `maximum-routes` tears down the BGP session and removes every active FlowSpec rule. Set `maximum-routes` above `quotas.max_active_per_pop` with `warning-only` to log and drop excess routes without resetting the session.
 
 **TCAM exhausted:**
 ```eos
-! Check TCAM usage
+! Check Flowspec / TCAM Flowspec capacity
 show hardware capacity
 
-! May need to adjust TCAM profile
+! Adjust TCAM profile if Flowspec entries are exhausted
 ```
 
-### Cisco IOS-XR
+### Cisco IOS XR
 
-#### Check FlowSpec Routes
+For the full guarded ASR 9000 (7.7.x example) IPv4, IPv6, VPNv4 FlowSpec, VRF import and RTBH recipe (from vendor documentation, not yet tested), see [Cisco IOS XR](../reference/vendors.md#cisco-ios-xr-asr-9000-77x-example--from-vendor-documentation-not-yet-tested).
+
+#### Check FlowSpec Routes and Hardware State
 
 ```cisco
-! Show FlowSpec table
+! BGP control-plane table
 show bgp ipv4 flowspec
+show bgp vpnv4 flowspec
 
-! Detailed view
-show bgp ipv4 flowspec detail
-
-! Check applied rules
+! Installed rules and Matched / Dropped counters
 show flowspec summary
+show flowspec ipv4 detail
+show flowspec vrf CUSTOMER-A ipv4 detail
+
+! Dynamically generated transient PBR policies and interface targets
+show policy-map transient type pbr
+show policy-map transient targets type pbr
+
+! Internal FlowSpec manager and line-card sync state
+show flowspec ipv4 internal
+show flowspec client internal
 ```
 
 #### Check BGP Session
 
 ```cisco
 ! Session status
-show bgp ipv4 flowspec neighbor 10.10.0.10
+show bgp ipv4 flowspec neighbor 198.51.100.10
 
 ! Capability exchange
-show bgp ipv4 flowspec neighbor 10.10.0.10 | include capability
+show bgp ipv4 flowspec neighbor 198.51.100.10 | include capability
 ```
 
-#### Common IOS-XR Issues
+#### Common IOS XR Issues
 
-**FlowSpec not enabled:**
-```cisco
-router bgp 65000
-  neighbor 10.10.0.10
-    address-family ipv4 flowspec
-```
+**Routes received in BGP but not programmed into forwarding:**
 
-**No service policy:**
+A receiving client router activates FlowSpec programming with `local-install interface-all` under `flowspec` (globally and per VRF), **not** `service-policy type pbr` (which is used on an IOS XR controller originating FlowSpec from a local PBR policy):
 ```cisco
 flowspec
+  local-install interface-all
   address-family ipv4
-    service-policy type pbr FLOWSPEC-POLICY
+    local-install interface-all
+  !
+!
+interface MgmtEth0/RP0/CPU0/0
+  ipv4 flowspec disable
 ```
+
+**FlowSpec routes dropped by unicast validation or RPL:**
+
+Because prefixd's speaker does not originate customer unicast routes, set `validation disable` under the dedicated `neighbor ... address-family ipv4 flowspec` (and `ipv6` / `vpnv4`) session. In IOS XR RPL, filter FlowSpec prefixes with `destination-prefix in` (not `destination in`).
+
+**BGP session tears down at `maximum-prefix`:**
+
+Without `discard-extra-paths` or `warning-only`, hitting `maximum-prefix` resets the BGP session and withdraws all active rules. Set `maximum-prefix` above `quotas.max_active_per_pop` with `discard-extra-paths` (do not combine with `soft-reconfiguration inbound`).
 
 ---
 
