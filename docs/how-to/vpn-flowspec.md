@@ -13,6 +13,12 @@ has no VPN code and silently ignores `bgp.vpn_scopes`, so verify the controller
 image digest and that the running settings expose the scope before debugging
 the router.
 
+If you write your own `[[neighbors]]` entry, set `graceful_restart = false`
+as in the shipped example. rustbgpd 0.88.0 defaults to `true`. With Graceful
+Restart, the router may keep stale rules after the speaker stops. This is
+separate from lease expiry on a running speaker. Check the router's stale
+route policy too.
+
 The current implementation covers discard, police, manual destination DSCP
 marking and guarded target-IP or VRF route-target scrubber diversion.
 [The scrubber procedure](scrubber-diversion.md) distinguishes scope RTs from
@@ -113,6 +119,50 @@ prefixdctl mitigations create 203.0.113.10 --scope TRANSIT \
 Use an IPv6 scope and destination for VPNv6. Withdrawal and lifetime extension
 select the mitigation ID and retain the original wire identity. Local intent,
 RPC acceptance, peer export and receiver enforcement are separate evidence.
+
+## Check the rule on the speaker and router
+
+Plain `rbgp flowspec` lists global rules only. For the IPv4 example above,
+check the selected VPN rule on the shipped speaker:
+
+```bash
+docker compose exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock \
+  flowspec -a l3vpn_ipv4_flowspec
+```
+
+Use `-a l3vpn_ipv6_flowspec` for IPv6. Check the RD, RT, match and action.
+A local rule does not prove export. Check each receiving router separately.
+The IOS XR examples below come from Cisco. We have not tested them.
+
+1. **Received:** check the VPN BGP table for the rule from the expected
+   peer, RD `64500:40` and RT `64500:777`. On
+   [ASR 9000, IOS XR 7.8.2](https://www.cisco.com/c/en/us/support/docs/ios-nx-os-software/ios-xr-software/223122-configure-bgp-flowspec-vrf-to-vrf.html),
+   use `show bgp vpnv4 flowspec`. Inspect the route details for communities.
+2. **Installed:** confirm the rule reached the intended VRF and no unrelated
+   VRF. Check the discard action and the ingress interface. The
+   [ASR 9000 IOS XR 7.8.x guide](https://www.cisco.com/c/en/us/td/docs/routers/asr9000/software/asr9k-r7-8/routing/configuration/guide/b-routing-cg-asr9000-78x/implementing-bgp-flowspec.pdf)
+   uses `show policy-map transient targets type pbr` to list interfaces
+   with the policy applied. That alone does not prove a packet matched.
+3. **Matching:** in an isolated test, record counters before and after sending
+   UDP to `203.0.113.10`. On [ASR 9000, IOS XR 7.8.2](https://www.cisco.com/c/en/us/support/docs/ios-nx-os-software/ios-xr-software/223122-configure-bgp-flowspec-vrf-to-vrf.html),
+   use `show flowspec vrf TRANSIT ipv4 detail` with your actual VRF name.
+   Check that matched and dropped counts rise and the packets do not arrive.
+   Confirm unrelated traffic still passes.
+
+### Stop a bad rule
+
+Withdraw just the affected mitigation with
+`prefixdctl mitigations withdraw <id> --reason "false positive"`.
+Check that the rule disappears from BGP and the forwarding plane and traffic
+recovers. A pending withdrawal is not confirmation.
+
+If traffic is still blocked, use your emergency change procedure. On
+[ASR 9000, IOS XR 7.8.x](https://www.cisco.com/c/en/us/td/docs/routers/asr9000/software/asr9k-r7-8/routing/configuration/guide/b-routing-cg-asr9000-78x/implementing-bgp-flowspec.html)
+(untested by us), `ipv4 flowspec disable` or `ipv6 flowspec disable` under
+the affected interface, followed by `commit`, stops **all** FlowSpec filtering
+for that family on that interface, including other mitigations. It does not
+withdraw the rule. Check traffic again. Restore filtering only after you
+confirm the bad rule is gone, then verify the remaining protections.
 
 ## Mark DSCP on a VPN destination rule
 
