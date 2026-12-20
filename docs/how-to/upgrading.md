@@ -2192,7 +2192,12 @@ routine undo step for a speaker switch.
 
 ### Rollback 0.30.0 to 0.29.1
 
-This procedure hasn't been tested end to end with a live speaker yet.
+The test ran the controller binaries on the host with a local scrubber readiness stub and no dashboard.
+The live rollback test covered rustbgpd 0.88.0 and GoBGP 4.10.0. After
+`--commit`, neither speaker reannounced the withdrawn rule to the test peer.
+In separate runs without `--commit`, both speakers announced it again.
+This checks the control plane, not router enforcement. The access checks
+rejected a stale callback but did not test a fresh directory sign-in.
 
 `prefixdctl rollback` prepares a **restored copy** of the final 0.29.1 (schema
 027) backup for startup after 0.30.0 (schema 028). It compares the restored copy

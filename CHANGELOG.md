@@ -114,7 +114,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rollback.apply` audit-receipt changes atomically (repeating it is a no-op; a
   lost reply reports an unknown outcome). `rollback verify` checks convergence
   after old startup, keeping access failures visible while routes are pending.
-  This procedure hasn't been tested end to end with a live speaker yet. See
+  Live tests covered the control plane on rustbgpd 0.88.0 and GoBGP 4.10.0,
+  not router enforcement or fresh directory sign-in. See
   [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291).
 - **Detector unban holds (ADR 036).** `timers.unban_hold_seconds` (restart-only;
   in `restart_required`) and playbook `unban_hold_seconds` defer unbans until

@@ -596,8 +596,6 @@ prefixdctl migrations
 
 ### Roll back a database
 
-This procedure hasn't been tested end to end with a live speaker yet.
-
 `prefixdctl rollback` prepares a restored copy of the final 0.29.1 (schema 027)
 backup for startup after 0.30.0 (schema 028). The direct 028 → 027 pair is the
 only pair it handles. It never restores a backup, drops a database, runs
