@@ -579,3 +579,6 @@ async fn lifetime_read_pool_timeout_is_logged_once() {
     assert_timeout(&logs, "extend_flowspec_lifetime", "read", "pool_timeout");
     assert!(state.mitigation_lock.try_lock().is_ok());
 }
+
+#[path = "scheduler_receipt_tests.rs"]
+mod scheduler_receipt_tests;
