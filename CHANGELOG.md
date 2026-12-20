@@ -69,6 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself. Health detail and `prefixdctl status` show the pause, the Events page
   shows paused bans and can filter them, `prefixd_automation_paused` reports it,
   and a new alert fires after 30 minutes.
+- **Expire rules close to their TTL.** While active, a one-second expiry check
+  withdraws this POP's due rules from the speaker without a full
+  reconciliation. Normally they are withdrawn from the speaker within about two
+  seconds; a running pass, lock, database or speaker can delay it. A failed
+  read or delete pauses the check until the next pass, and standby does not
+  check. See [timers](docs/reference/configuration.md#timers).
 - **Monitor withdrawal delays and stalled reconciliation.** The
   [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
   wait for a sample after the first pass before paging on old withdrawals.
