@@ -526,13 +526,27 @@ async fn authenticated_controller_rpc_contract() {
         ] {
             let mut invalid = template.clone();
             invalid.actions = actions;
-            assert!(speaker.announce(&invalid).await.is_err());
+            assert!(
+                speaker
+                    .announce(&invalid, crate::fence::fixture::auth())
+                    .await
+                    .is_err()
+            );
             assert_eq!(fake.attempts.load(SeqCst), 0);
         }
     }
-    speaker.announce(&v4).await.unwrap();
-    speaker.announce(&v4).await.unwrap();
-    speaker.announce(&v6).await.unwrap();
+    speaker
+        .announce(&v4, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    speaker
+        .announce(&v4, crate::fence::fixture::auth())
+        .await
+        .unwrap();
+    speaker
+        .announce(&v6, crate::fence::fixture::auth())
+        .await
+        .unwrap();
     for expected in [&v4, &v6] {
         let active = speaker.list_active().await.unwrap();
         let actual = active
@@ -548,7 +562,10 @@ async fn authenticated_controller_rpc_contract() {
     assert!(fake.families.lock().unwrap().contains(&3));
     assert!(fake.families.lock().unwrap().contains(&4));
     let replacement = rule("192.0.2.231/32", 8_000);
-    speaker.announce(&replacement).await.unwrap();
+    speaker
+        .announce(&replacement, crate::fence::fixture::auth())
+        .await
+        .unwrap();
     let active = speaker.list_active().await.unwrap();
     assert_eq!(
         active
@@ -586,17 +603,33 @@ async fn authenticated_controller_rpc_contract() {
     for (mode, expected_attempts) in [(1, 3), (2, 1), (3, 1), (10, 3)] {
         fake.mode.store(mode, SeqCst);
         fake.attempts.store(0, SeqCst);
-        assert!(speaker.announce(&v4).await.is_err());
+        assert!(
+            speaker
+                .announce(&v4, crate::fence::fixture::auth())
+                .await
+                .is_err()
+        );
         assert_eq!(fake.attempts.load(SeqCst), expected_attempts);
     }
     fake.mode.store(9, SeqCst);
     fake.attempts.store(0, SeqCst);
-    speaker.announce(&v4).await.unwrap();
+    speaker
+        .announce(&v4, crate::fence::fixture::auth())
+        .await
+        .unwrap();
     assert_eq!(fake.attempts.load(SeqCst), 2);
     fake.mode.store(4, SeqCst);
-    speaker.withdraw(&v4).await.unwrap();
+    speaker
+        .withdraw(&v4, crate::fence::fixture::turn())
+        .await
+        .unwrap();
     fake.mode.store(5, SeqCst);
-    assert!(speaker.withdraw(&v4).await.is_err());
+    assert!(
+        speaker
+            .withdraw(&v4, crate::fence::fixture::turn())
+            .await
+            .is_err()
+    );
     fake.mode.store(6, SeqCst);
     assert!(speaker.list_active().await.is_err());
     fake.mode.store(7, SeqCst);
@@ -605,21 +638,37 @@ async fn authenticated_controller_rpc_contract() {
     assert!(speaker.list_active().await.is_err());
     fake.mode.store(0, SeqCst);
     for rule in [&v4, &v6] {
-        speaker.withdraw(rule).await.unwrap();
-        speaker.withdraw(rule).await.unwrap();
+        speaker
+            .withdraw(rule, crate::fence::fixture::turn())
+            .await
+            .unwrap();
+        speaker
+            .withdraw(rule, crate::fence::fixture::turn())
+            .await
+            .unwrap();
     }
     assert!(speaker.list_active().await.unwrap().is_empty());
     let wrong_token = RustBgpdAnnouncer::connect_with_token(&config, "incorrect")
         .await
         .unwrap();
     fake.attempts.store(0, SeqCst);
-    assert!(wrong_token.announce(&v4).await.is_err());
+    assert!(
+        wrong_token
+            .announce(&v4, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     assert_eq!(fake.attempts.load(SeqCst), 1);
     fake.mode.store(11, SeqCst);
     fake.attempts.store(0, SeqCst);
     tokio::time::pause();
     let start = tokio::time::Instant::now();
-    assert!(speaker.announce(&v4).await.is_err());
+    assert!(
+        speaker
+            .announce(&v4, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     assert!(start.elapsed() >= Duration::from_secs(30));
     assert!(start.elapsed() <= Duration::from_secs(95));
     assert!((1..=3).contains(&fake.attempts.load(SeqCst)));
@@ -712,7 +761,9 @@ async fn complete_rpc_deadline_bounds_stalled_response_body() {
             if daemon {
                 speaker.daemon_health().await.map(|_| ())
             } else {
-                speaker.announce(&rule("192.0.2.231/32", 0)).await
+                speaker
+                    .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+                    .await
             }
         })
         .await
@@ -1051,7 +1102,10 @@ async fn tls_verifies_the_server_certificate() {
     let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
         .await
         .unwrap();
-    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    speaker
+        .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+        .await
+        .unwrap();
 }
 
 /// The rustls error behind a refused `TlsDial` connection.
@@ -1187,14 +1241,22 @@ async fn native_mtls_presents_the_client_certificate() {
     };
     let _server = TlsServer::start(tls, listener, Fake::default());
     if let Ok(client) = RustBgpdAnnouncer::connect_with_token(&config, "test-secret").await {
-        assert!(client.announce(&rule("192.0.2.231/32", 0)).await.is_err());
+        assert!(
+            client
+                .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+                .await
+                .is_err()
+        );
     }
     config.client_cert_path = Some(testdata("transport-client-cert.pem"));
     config.client_key_path = Some(testdata("transport-client-key.pem"));
     let client = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
         .await
         .unwrap();
-    client.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    client
+        .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1230,7 +1292,10 @@ async fn tls_client_negotiates_p384_with_a_classical_speaker() {
     let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
         .await
         .unwrap();
-    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    speaker
+        .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+        .await
+        .unwrap();
     // The first key share is X25519MLKEM768, so the server asks for P-384.
     assert_eq!(
         server
@@ -1258,7 +1323,10 @@ async fn tls_client_negotiates_x25519mlkem768_with_a_post_quantum_speaker() {
     let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
         .await
         .unwrap();
-    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    speaker
+        .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+        .await
+        .unwrap();
     assert_eq!(
         server
             .handshakes
@@ -1325,7 +1393,10 @@ async fn tls_requests_carry_the_configured_origin() {
     let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
         .await
         .unwrap();
-    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    speaker
+        .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+        .await
+        .unwrap();
     let configured: tonic::codegen::http::Uri = config.endpoint.parse().unwrap();
     let uris = server.uris.lock().unwrap().clone();
     assert!(!uris.is_empty());
@@ -1358,7 +1429,10 @@ async fn tls_client_verifies_a_dns_name_and_sends_it_as_sni() {
     let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
         .await
         .unwrap();
-    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    speaker
+        .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+        .await
+        .unwrap();
     assert_eq!(
         server
             .handshakes
@@ -1400,7 +1474,10 @@ async fn tls_client_connects_to_an_ipv6_literal() {
     let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
         .await
         .unwrap();
-    speaker.announce(&rule("192.0.2.231/32", 0)).await.unwrap();
+    speaker
+        .announce(&rule("192.0.2.231/32", 0), crate::fence::fixture::auth())
+        .await
+        .unwrap();
     // An IP address is verified against the certificate, never sent as SNI.
     assert_eq!(server.handshakes.recv().await.unwrap().unwrap().sni, None);
 }
@@ -2437,7 +2514,10 @@ async fn seed_blackholes(speaker: &RustBgpdAnnouncer) -> Vec<BlackholeRoute> {
         blackhole("2001:db8::3/128", "2001:db8::66", 1),
     ];
     for route in &routes {
-        speaker.announce_blackhole(route).await.unwrap();
+        speaker
+            .announce_blackhole(route, crate::fence::fixture::auth())
+            .await
+            .unwrap();
     }
     routes
 }
@@ -2451,7 +2531,10 @@ async fn blackhole_read_back_pages_to_completion_in_both_families() {
     assert_eq!(fake.pages.load(SeqCst), 5, "one route per page");
     // Upsert replaces the attributes of the same host key.
     let replacement = blackhole("192.0.2.1/32", "192.0.2.67", 2);
-    speaker.announce_blackhole(&replacement).await.unwrap();
+    speaker
+        .announce_blackhole(&replacement, crate::fence::fixture::auth())
+        .await
+        .unwrap();
     expected.remove(0);
     expected.insert(1, replacement);
     assert_eq!(speaker.list_blackholes().await.unwrap().routes, expected);
@@ -2644,7 +2727,10 @@ async fn blackhole_delete_is_idempotent_and_not_found_is_an_error() {
     let routes = seed_blackholes(&speaker).await;
     let v4 = routes[0].prefix();
     // DELETED removes the route.
-    speaker.withdraw_blackhole(&v4, "").await.unwrap();
+    speaker
+        .withdraw_blackhole(&v4, "", crate::fence::fixture::turn())
+        .await
+        .unwrap();
     assert!(
         !speaker
             .list_blackholes()
@@ -2655,7 +2741,10 @@ async fn blackhole_delete_is_idempotent_and_not_found_is_an_error() {
             .any(|route| route.prefix() == v4)
     );
     // NOT_PRESENT for the same key, as after a retry or a daemon restart, is absent.
-    speaker.withdraw_blackhole(&v4, "").await.unwrap();
+    speaker
+        .withdraw_blackhole(&v4, "", crate::fence::fixture::turn())
+        .await
+        .unwrap();
     assert!(
         fake.deletes_seen
             .lock()
@@ -2674,7 +2763,10 @@ async fn blackhole_delete_is_idempotent_and_not_found_is_an_error() {
     ] {
         fake.mode.store(mode, SeqCst);
         assert!(
-            speaker.withdraw_blackhole(&v6, "").await.is_err(),
+            speaker
+                .withdraw_blackhole(&v6, "", crate::fence::fixture::turn())
+                .await
+                .is_err(),
             "mode {mode}"
         );
     }
@@ -2682,7 +2774,11 @@ async fn blackhole_delete_is_idempotent_and_not_found_is_an_error() {
     assert_eq!(speaker.list_blackholes().await.unwrap().routes.len(), 3);
     assert!(
         speaker
-            .withdraw_blackhole(&"2001:db8::/64".parse().unwrap(), "")
+            .withdraw_blackhole(
+                &"2001:db8::/64".parse().unwrap(),
+                "",
+                crate::fence::fixture::turn()
+            )
             .await
             .is_err()
     );
@@ -2700,13 +2796,19 @@ async fn blackhole_adds_report_the_daemon_outcome() {
         (&route, AddOutcome::Unchanged),
         (&replaced, AddOutcome::Replaced),
     ] {
-        assert_eq!(speaker.announce_blackhole(route).await.unwrap(), outcome);
+        assert_eq!(
+            speaker
+                .announce_blackhole(route, crate::fence::fixture::auth())
+                .await
+                .unwrap(),
+            outcome
+        );
     }
     let leased = blackhole("192.0.2.2/32", "192.0.2.66", 1).with_owner(LEASE_OWNER);
     for outcome in [AddOutcome::Created, AddOutcome::Unchanged] {
         assert_eq!(
             speaker
-                .announce_leased_blackhole(&leased, 60)
+                .announce_leased_blackhole(&leased, 60, crate::fence::fixture::auth())
                 .await
                 .unwrap(),
             (live(), outcome)
@@ -2715,21 +2817,29 @@ async fn blackhole_adds_report_the_daemon_outcome() {
     // No outcome is still an accepted add; an undefined value is an error.
     fake.mode.store(ADD_UNSPECIFIED, SeqCst);
     assert_eq!(
-        speaker.announce_blackhole(&route).await.unwrap(),
+        speaker
+            .announce_blackhole(&route, crate::fence::fixture::auth())
+            .await
+            .unwrap(),
         AddOutcome::Unknown
     );
     assert_eq!(
         speaker
-            .announce_leased_blackhole(&leased, 60)
+            .announce_leased_blackhole(&leased, 60, crate::fence::fixture::auth())
             .await
             .unwrap(),
         (live(), AddOutcome::Unknown)
     );
     fake.mode.store(ADD_UNKNOWN_VALUE, SeqCst);
-    assert!(speaker.announce_blackhole(&route).await.is_err());
     assert!(
         speaker
-            .announce_leased_blackhole(&leased, 60)
+            .announce_blackhole(&route, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
+    assert!(
+        speaker
+            .announce_leased_blackhole(&leased, 60, crate::fence::fixture::auth())
             .await
             .is_err()
     );
@@ -2784,7 +2894,10 @@ async fn amplification_components_inject_read_back_and_delete_through_rpc() {
         rules.extend([ports, length, fragment]);
     }
     for rule in &rules {
-        speaker.announce(rule).await.unwrap();
+        speaker
+            .announce(rule, crate::fence::fixture::auth())
+            .await
+            .unwrap();
     }
     let sent: Vec<Vec<(u32, String)>> = fake
         .rules
@@ -2815,7 +2928,10 @@ async fn amplification_components_inject_read_back_and_delete_through_rpc() {
         assert!(speaker.matches_nlri(&rule.nlri, &observed.nlri).unwrap());
     }
     for rule in &rules {
-        speaker.withdraw(rule).await.unwrap();
+        speaker
+            .withdraw(rule, crate::fence::fixture::turn())
+            .await
+            .unwrap();
     }
     assert!(speaker.list_active().await.unwrap().is_empty());
     assert_eq!(fake.deletes.load(SeqCst), rules.len());
@@ -2836,18 +2952,23 @@ async fn leased_blackhole_add_read_renew_and_delete_carry_the_owner() {
     let (speaker, fake, server) = unicast_speaker().await;
     let route = blackhole("192.0.2.1/32", "192.0.2.66", 1).with_owner(LEASE_OWNER);
     // Each add refuses the other kind before any RPC.
-    assert!(speaker.announce_blackhole(&route).await.is_err());
+    assert!(
+        speaker
+            .announce_blackhole(&route, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     let unowned = blackhole("192.0.2.2/32", "192.0.2.66", 1);
     assert!(
         speaker
-            .announce_leased_blackhole(&unowned, 60)
+            .announce_leased_blackhole(&unowned, 60, crate::fence::fixture::auth())
             .await
             .is_err()
     );
     assert!(fake.paths.lock().unwrap().is_empty());
 
     let generation = speaker
-        .announce_leased_blackhole(&route, 45)
+        .announce_leased_blackhole(&route, 45, crate::fence::fixture::auth())
         .await
         .unwrap()
         .0;
@@ -2883,7 +3004,7 @@ async fn leased_blackhole_add_read_renew_and_delete_carry_the_owner() {
     );
 
     speaker
-        .withdraw_blackhole(&route.prefix(), LEASE_OWNER)
+        .withdraw_blackhole(&route.prefix(), LEASE_OWNER, crate::fence::fixture::turn())
         .await
         .unwrap();
     let delete = fake.deletes_seen.lock().unwrap()[0].clone();
@@ -2909,7 +3030,12 @@ async fn older_daemon_leased_rpcs_create_nothing_and_never_fall_back() {
     update_speaker_metrics(&speaker);
     assert_eq!(lease_capability.get(), 1.0);
     fake.mode.store(LEASE_UNIMPLEMENTED, SeqCst);
-    assert!(speaker.announce_leased_blackhole(&route, 60).await.is_err());
+    assert!(
+        speaker
+            .announce_leased_blackhole(&route, 60, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     assert!(
         !speaker.lease_confirmed(),
         "UNIMPLEMENTED withdraws the capability"
@@ -2930,15 +3056,18 @@ async fn ownership_refusals_and_dead_generations_map_by_status_code() {
     fake.mode.store(PRECONDITION, SeqCst);
     for error in [
         speaker
-            .announce_leased_blackhole(&route, 60)
+            .announce_leased_blackhole(&route, 60, crate::fence::fixture::auth())
             .await
             .unwrap_err(),
         speaker
-            .announce_blackhole(&blackhole("192.0.2.2/32", "192.0.2.66", 1))
+            .announce_blackhole(
+                &blackhole("192.0.2.2/32", "192.0.2.66", 1),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap_err(),
         speaker
-            .withdraw_blackhole(&route.prefix(), LEASE_OWNER)
+            .withdraw_blackhole(&route.prefix(), LEASE_OWNER, crate::fence::fixture::turn())
             .await
             .unwrap_err(),
     ] {
@@ -3086,23 +3215,32 @@ async fn typed_refusals_round_trip_over_grpc_without_mutating_routes() {
         *flow_fake.refusal.lock().unwrap() = Some(status);
         for error in [
             speaker
-                .announce_leased_blackhole(&route, 60)
+                .announce_leased_blackhole(&route, 60, crate::fence::fixture::auth())
                 .await
                 .unwrap_err(),
             speaker
-                .announce_blackhole(&blackhole("192.0.2.2/32", "192.0.2.66", 1))
+                .announce_blackhole(
+                    &blackhole("192.0.2.2/32", "192.0.2.66", 1),
+                    crate::fence::fixture::auth(),
+                )
                 .await
                 .unwrap_err(),
             speaker
-                .withdraw_blackhole(&route.prefix(), LEASE_OWNER)
+                .withdraw_blackhole(&route.prefix(), LEASE_OWNER, crate::fence::fixture::turn())
                 .await
                 .unwrap_err(),
-            flowspec.announce_leased(&flow, 60).await.unwrap_err(),
             flowspec
-                .announce(&rule("192.0.2.2/32", 0))
+                .announce_leased(&flow, 60, crate::fence::fixture::auth())
                 .await
                 .unwrap_err(),
-            flowspec.withdraw(&flow).await.unwrap_err(),
+            flowspec
+                .announce(&rule("192.0.2.2/32", 0), crate::fence::fixture::auth())
+                .await
+                .unwrap_err(),
+            flowspec
+                .withdraw(&flow, crate::fence::fixture::turn())
+                .await
+                .unwrap_err(),
         ] {
             assert!(
                 matches!(error, PrefixdError::InjectionOwnerMismatch { reason, .. } if reason == expected),
@@ -3126,7 +3264,10 @@ async fn typed_refusals_round_trip_over_grpc_without_mutating_routes() {
 async fn leased_read_back_reports_expired_rows_and_rejects_partial_lease_fields() {
     let (speaker, fake, server) = unicast_speaker().await;
     let route = blackhole("192.0.2.1/32", "192.0.2.66", 1).with_owner(LEASE_OWNER);
-    speaker.announce_leased_blackhole(&route, 60).await.unwrap();
+    speaker
+        .announce_leased_blackhole(&route, 60, crate::fence::fixture::auth())
+        .await
+        .unwrap();
     fake.mode.store(LEASE_EXPIRED, SeqCst);
     let inventory = speaker.list_blackholes().await.unwrap();
     assert!(inventory.routes.is_empty());
@@ -3175,7 +3316,12 @@ async fn mute_daemon_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     tokio::time::pause();
     let before = service.attempts.load(SeqCst);
     let started = tokio::time::Instant::now();
-    assert!(speaker.announce_bounded(&rule).await.is_err());
+    assert!(
+        speaker
+            .announce_bounded(&rule, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     let bounded = started.elapsed();
     // Tokio documents at most 1 ms of upward rounding on paused timers.
     assert!(
@@ -3191,7 +3337,10 @@ async fn mute_daemon_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     // attempt deadline, ten times what the mutex-held caller may spend.
     let before = service.attempts.load(SeqCst);
     let started = tokio::time::Instant::now();
-    let error = speaker.announce(&rule).await.unwrap_err();
+    let error = speaker
+        .announce(&rule, crate::fence::fixture::auth())
+        .await
+        .unwrap_err();
     let repair = started.elapsed();
     assert!(
         repair >= Duration::from_secs(30),
@@ -3203,24 +3352,44 @@ async fn mute_daemon_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     // there, one under the mutex.
     service.mode.store(1, SeqCst);
     let before = service.attempts.load(SeqCst);
-    assert!(speaker.announce(&rule).await.is_err());
+    assert!(
+        speaker
+            .announce(&rule, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     assert_eq!(
         service.attempts.load(SeqCst) - before,
         3,
         "the reconciliation path retries"
     );
     let before = service.attempts.load(SeqCst);
-    assert!(speaker.announce_bounded(&rule).await.is_err());
+    assert!(
+        speaker
+            .announce_bounded(&rule, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     assert_eq!(service.attempts.load(SeqCst) - before, 1);
 
     // The delete path spends the same budget: a retryable failure costs three
     // attempts on the reconciliation path and one under the mutex.
     *service.refusal.lock().unwrap() = Some(Status::unavailable("mute"));
     let before = service.deletes.load(SeqCst);
-    assert!(speaker.withdraw(&rule).await.is_err());
+    assert!(
+        speaker
+            .withdraw(&rule, crate::fence::fixture::turn())
+            .await
+            .is_err()
+    );
     assert_eq!(service.deletes.load(SeqCst) - before, 3);
     let before = service.deletes.load(SeqCst);
-    assert!(speaker.withdraw_bounded(&rule).await.is_err());
+    assert!(
+        speaker
+            .withdraw_bounded(&rule, crate::fence::fixture::turn())
+            .await
+            .is_err()
+    );
     assert_eq!(service.deletes.load(SeqCst) - before, 1);
     tokio::time::resume();
     server.abort();
@@ -3253,8 +3422,14 @@ async fn source_prefix_rpc_identity_delete_and_whole_inventory_failure() {
         for source in sources {
             let mut rule = rule(destination, 0);
             rule.nlri.src_prefix = source.map(str::to_owned);
-            speaker.announce(&rule).await.unwrap();
-            speaker.announce(&rule).await.unwrap();
+            speaker
+                .announce(&rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            speaker
+                .announce(&rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             rules.push(rule);
         }
     }
@@ -3279,8 +3454,14 @@ async fn source_prefix_rpc_identity_delete_and_whole_inventory_failure() {
     assert!(speaker.list_active().await.is_err());
     fake.rules.lock().unwrap()[index].components[1].offset = 0;
     for (index, rule) in rules.iter().enumerate() {
-        speaker.withdraw(rule).await.unwrap();
-        speaker.withdraw(rule).await.unwrap();
+        speaker
+            .withdraw(rule, crate::fence::fixture::turn())
+            .await
+            .unwrap();
+        speaker
+            .withdraw(rule, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         let active = speaker.list_active().await.unwrap();
         assert_eq!(active.len(), rules.len() - index - 1);
         for remaining in &rules[index + 1..] {
@@ -3299,16 +3480,24 @@ async fn leased_flowspec_adds_reads_and_deletes_under_the_recorded_owner() {
     let (speaker, fake, server) = flowspec_speaker().await;
     let leased = rule("192.0.2.1/32", 0).with_owner(LEASE_OWNER);
     // Each add refuses the other kind before any RPC.
-    assert!(speaker.announce(&leased).await.is_err());
     assert!(
         speaker
-            .announce_leased(&rule("192.0.2.2/32", 0), 60)
+            .announce(&leased, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
+    assert!(
+        speaker
+            .announce_leased(&rule("192.0.2.2/32", 0), 60, crate::fence::fixture::auth())
             .await
             .is_err()
     );
     assert_eq!(fake.attempts.load(SeqCst), 0);
 
-    let generation = speaker.announce_leased(&leased, 45).await.unwrap();
+    let generation = speaker
+        .announce_leased(&leased, 45, crate::fence::fixture::auth())
+        .await
+        .unwrap();
     assert_eq!(generation, live());
     let sent = fake.leased.lock().unwrap()[0].clone();
     let lease = sent.lease.unwrap();
@@ -3320,7 +3509,10 @@ async fn leased_flowspec_adds_reads_and_deletes_under_the_recorded_owner() {
     assert_eq!(fake.attempts.load(SeqCst), 0, "no AddFlowSpec");
     // An unleased rule beside it keeps the plain RPC and an empty owner.
     let unleased = rule("192.0.2.3/32", 0);
-    speaker.announce(&unleased).await.unwrap();
+    speaker
+        .announce(&unleased, crate::fence::fixture::auth())
+        .await
+        .unwrap();
     let mut owners: Vec<_> = speaker
         .list_active()
         .await
@@ -3344,11 +3536,19 @@ async fn leased_flowspec_adds_reads_and_deletes_under_the_recorded_owner() {
     fake.mode.store(0, SeqCst);
     // Deletes pass the recorded owner; a mismatch is the daemon's refusal.
     assert!(matches!(
-        speaker.withdraw(&rule("192.0.2.1/32", 0)).await,
+        speaker
+            .withdraw(&rule("192.0.2.1/32", 0), crate::fence::fixture::turn())
+            .await,
         Err(PrefixdError::InjectionOwnerMismatch { .. })
     ));
-    speaker.withdraw(&leased).await.unwrap();
-    speaker.withdraw(&unleased).await.unwrap();
+    speaker
+        .withdraw(&leased, crate::fence::fixture::turn())
+        .await
+        .unwrap();
+    speaker
+        .withdraw(&unleased, crate::fence::fixture::turn())
+        .await
+        .unwrap();
     assert_eq!(*fake.delete_owners.lock().unwrap(), ["", LEASE_OWNER, ""]);
     server.abort();
 }
@@ -3358,7 +3558,12 @@ async fn older_daemon_leased_flowspec_creates_nothing_and_never_falls_back() {
     let (speaker, fake, server) = flowspec_speaker().await;
     fake.mode.store(FLOWSPEC_LEASE_UNIMPLEMENTED, SeqCst);
     let leased = rule("192.0.2.1/32", 0).with_owner(LEASE_OWNER);
-    assert!(speaker.announce_leased(&leased, 60).await.is_err());
+    assert!(
+        speaker
+            .announce_leased(&leased, 60, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     assert_eq!(fake.attempts.load(SeqCst), 0, "no AddFlowSpec fallback");
     assert!(fake.rules.lock().unwrap().is_empty());
     server.abort();
@@ -3886,7 +4091,10 @@ async fn foreign_guarded_rules_are_occupied_keys_never_read_failures() {
     use crate::bgp::GuardedFlowSpecSpeaker;
     let (speaker, fake, server) = flowspec_speaker().await;
     let ordinary = rule("192.0.2.231/32", 8_000);
-    speaker.announce(&ordinary).await.unwrap();
+    speaker
+        .announce(&ordinary, crate::fence::fixture::auth())
+        .await
+        .unwrap();
     // Another tool's CIDR copy diversion, and another owner's host diversion
     // carrying attributes prefixd never writes.
     let mut foreign_v6 = guarded_row("other.tool", "2001:db8::5/128", "2001:db8::99", false);
@@ -3997,7 +4205,7 @@ async fn historical_mark_scope_policy_never_blocks_exact_key_delete_rpc() {
             unleased.owner.clear();
             assert!(
                 speaker
-                    .announce(&unleased)
+                    .announce(&unleased, crate::fence::fixture::auth())
                     .await
                     .unwrap_err()
                     .to_string()
@@ -4005,7 +4213,7 @@ async fn historical_mark_scope_policy_never_blocks_exact_key_delete_rpc() {
             );
             assert!(
                 speaker
-                    .announce_leased(&historical, 60)
+                    .announce_leased(&historical, 60, crate::fence::fixture::auth())
                     .await
                     .unwrap_err()
                     .to_string()
@@ -4015,7 +4223,10 @@ async fn historical_mark_scope_policy_never_blocks_exact_key_delete_rpc() {
             assert!(fake.leased.lock().unwrap().is_empty());
             historical.actions[0].dscp = None;
             historical.actions[0].rate_bps = Some(8);
-            speaker.withdraw(&historical).await.unwrap();
+            speaker
+                .withdraw(&historical, crate::fence::fixture::turn())
+                .await
+                .unwrap();
             assert_eq!(fake.deletes.load(SeqCst), 1);
             let request = fake.delete_requests.lock().unwrap().pop().unwrap();
             assert_eq!(request.afi_safi, expected.afi_safi);

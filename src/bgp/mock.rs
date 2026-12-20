@@ -209,7 +209,7 @@ impl FlowSpecWriter for MockAnnouncer {
         }
     }
 
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
         self.validate_flowspec_key(&rule.nlri)?;
         super::announcer::validate_add_scope(rule)?;
         for action in &rule.actions {
@@ -218,6 +218,7 @@ impl FlowSpecWriter for MockAnnouncer {
                 .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
         }
         let mut rules = self.rules.write().await;
+        auth.ensure()?;
         let hash = rule.nlri_hash();
         if !rule.owner.is_empty()
             || rules
@@ -244,6 +245,7 @@ impl FlowSpecWriter for MockAnnouncer {
         &self,
         rule: &FlowSpecRule,
         _lease_seconds: u32,
+        auth: crate::bgp::AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
         self.validate_flowspec_key(&rule.nlri)?;
         super::announcer::validate_add_scope(rule)?;
@@ -253,6 +255,7 @@ impl FlowSpecWriter for MockAnnouncer {
                 .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
         }
         let mut rules = self.rules.write().await;
+        auth.ensure()?;
         let hash = rule.nlri_hash();
         if rule.owner.is_empty()
             || rules
@@ -272,9 +275,10 @@ impl FlowSpecWriter for MockAnnouncer {
         rules.push(rule.clone());
         Ok(generation)
     }
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
         self.validate_flowspec_key(&rule.nlri)?;
         let mut rules = self.rules.write().await;
+        turn.ensure()?;
         let hash = rule.nlri_hash();
         if rules
             .iter()
@@ -317,8 +321,13 @@ fn upsert_blackhole(routes: &mut Vec<BlackholeRoute>, route: &BlackholeRoute) ->
 
 #[async_trait]
 impl BlackholeSpeaker for MockAnnouncer {
-    async fn announce_blackhole(&self, route: &BlackholeRoute) -> Result<AddOutcome> {
+    async fn announce_blackhole(
+        &self,
+        route: &BlackholeRoute,
+        auth: crate::bgp::AddAuth<'_>,
+    ) -> Result<AddOutcome> {
         let mut routes = self.blackholes.write().await;
+        auth.ensure()?;
         if !route.owner().is_empty()
             || routes
                 .iter()
@@ -338,8 +347,10 @@ impl BlackholeSpeaker for MockAnnouncer {
         &self,
         route: &BlackholeRoute,
         _lease_seconds: u32,
+        auth: crate::bgp::AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
         let mut routes = self.blackholes.write().await;
+        auth.ensure()?;
         if route.owner().is_empty()
             || routes
                 .iter()
@@ -356,9 +367,15 @@ impl BlackholeSpeaker for MockAnnouncer {
         let generation = self.join_lease(route.owner());
         Ok((generation, upsert_blackhole(&mut routes, route)))
     }
-    async fn withdraw_blackhole(&self, prefix: &ipnet::IpNet, owner: &str) -> Result<()> {
+    async fn withdraw_blackhole(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &crate::fence::Turn,
+    ) -> Result<()> {
         super::require_host_route(prefix)?;
         let mut routes = self.blackholes.write().await;
+        turn.ensure()?;
         if routes
             .iter()
             .any(|r| r.prefix() == *prefix && r.owner() != owner)
@@ -546,10 +563,40 @@ pub struct FaultyBlackholes {
     pub leased_flowspec_adds: std::sync::atomic::AtomicUsize,
     /// The owner every FlowSpec delete passed, in order.
     pub flowspec_delete_owners: std::sync::Mutex<Vec<String>>,
+    /// Lost and taken back once the next mutation applied, before its reply.
+    pub flicker_before_reply:
+        std::sync::Mutex<Option<std::sync::Arc<crate::fence::ControllerFence>>>,
 }
 
 #[cfg(test)]
 impl FaultyBlackholes {
+    fn reply<T>(&self, result: Result<T>) -> Result<T> {
+        if let Some(fence) = self.flicker_before_reply.lock().unwrap().take() {
+            fence.set(false);
+            fence.set(true);
+        }
+        result
+    }
+
+    /// Every FlowSpec and blackhole add this fake was asked for, of any kind.
+    pub fn all_adds(&self) -> usize {
+        use std::sync::atomic::Ordering::SeqCst;
+        [
+            &self.adds,
+            &self.leased_adds,
+            &self.flowspec_adds,
+            &self.leased_flowspec_adds,
+        ]
+        .iter()
+        .map(|count| count.load(SeqCst))
+        .sum()
+    }
+
+    pub fn all_deletes(&self) -> usize {
+        self.deletes.load(std::sync::atomic::Ordering::SeqCst)
+            + self.flowspec_delete_owners.lock().unwrap().len()
+    }
+
     async fn inject_before_add(&self) {
         let route = self.before_add.lock().unwrap().take();
         if let Some(route) = route {
@@ -579,6 +626,9 @@ impl FlowSpecAnnouncer for FaultyBlackholes {
     }
     fn export_observer(&self) -> Option<&dyn ExportObserver> {
         self.inner.export_observer()
+    }
+    fn match_support(&self) -> FlowSpecMatchSupport {
+        self.inner.match_support()
     }
 }
 
@@ -627,19 +677,22 @@ impl FlowSpecWriter for FaultyBlackholes {
         self.inner.register_scope(scope)
     }
 
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+        auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.flowspec_adds.fetch_add(1, SeqCst);
         if self.fail_adds.load(SeqCst) {
             return Err(PrefixdError::BgpAnnouncementFailed("add failed".into()));
         }
-        self.inner.announce(rule).await
+        self.reply(self.inner.announce(rule, auth).await)
     }
     async fn announce_leased(
         &self,
         rule: &FlowSpecRule,
         lease_seconds: u32,
+        auth: crate::bgp::AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
+        auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.leased_flowspec_adds.fetch_add(1, SeqCst);
         self.lease_seconds.lock().unwrap().push(lease_seconds);
@@ -649,9 +702,10 @@ impl FlowSpecWriter for FaultyBlackholes {
                 "AddLeasedFlowSpec RPC failed: Unimplemented".into(),
             ));
         }
-        self.inner.announce_leased(rule, lease_seconds).await
+        self.reply(self.inner.announce_leased(rule, lease_seconds, auth).await)
     }
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
+        turn.ensure()?;
         self.flowspec_delete_owners
             .lock()
             .unwrap()
@@ -662,7 +716,7 @@ impl FlowSpecWriter for FaultyBlackholes {
         {
             return Err(PrefixdError::BgpWithdrawalFailed("delete failed".into()));
         }
-        self.inner.withdraw(rule).await
+        self.reply(self.inner.withdraw(rule, turn).await)
     }
 }
 
@@ -685,7 +739,12 @@ impl FlowSpecReader for FaultyBlackholes {
 #[cfg(test)]
 #[async_trait]
 impl BlackholeSpeaker for FaultyBlackholes {
-    async fn announce_blackhole(&self, route: &BlackholeRoute) -> Result<AddOutcome> {
+    async fn announce_blackhole(
+        &self,
+        route: &BlackholeRoute,
+        auth: crate::bgp::AddAuth<'_>,
+    ) -> Result<AddOutcome> {
+        auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.adds.fetch_add(1, SeqCst);
         if self.fail_adds.load(SeqCst) {
@@ -694,13 +753,15 @@ impl BlackholeSpeaker for FaultyBlackholes {
             ));
         }
         self.inject_before_add().await;
-        self.inner.announce_blackhole(route).await
+        self.reply(self.inner.announce_blackhole(route, auth).await)
     }
     async fn announce_leased_blackhole(
         &self,
         route: &BlackholeRoute,
         lease_seconds: u32,
+        auth: crate::bgp::AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
+        auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.leased_adds.fetch_add(1, SeqCst);
         self.lease_seconds.lock().unwrap().push(lease_seconds);
@@ -711,24 +772,32 @@ impl BlackholeSpeaker for FaultyBlackholes {
             ));
         }
         self.inject_before_add().await;
-        self.inner
-            .announce_leased_blackhole(route, lease_seconds)
-            .await
+        self.reply(
+            self.inner
+                .announce_leased_blackhole(route, lease_seconds, auth)
+                .await,
+        )
     }
-    async fn withdraw_blackhole(&self, prefix: &ipnet::IpNet, owner: &str) -> Result<()> {
+    async fn withdraw_blackhole(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &crate::fence::Turn,
+    ) -> Result<()> {
+        turn.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.deletes.fetch_add(1, SeqCst);
         self.delete_owners.lock().unwrap().push(owner.into());
         let fault = self.withdraw_fault.load(SeqCst);
         if fault == 2 {
-            self.inner.withdraw_blackhole(prefix, owner).await?;
+            self.inner.withdraw_blackhole(prefix, owner, turn).await?;
         }
         if fault != 0 {
             return Err(crate::error::PrefixdError::BgpWithdrawalFailed(
                 "delete outcome unknown".into(),
             ));
         }
-        self.inner.withdraw_blackhole(prefix, owner).await
+        self.reply(self.inner.withdraw_blackhole(prefix, owner, turn).await)
     }
     async fn list_blackholes(&self) -> Result<BlackholeInventory> {
         if self.mute_reads.load(std::sync::atomic::Ordering::SeqCst) {
@@ -777,13 +846,15 @@ impl MuteFlowSpec {
 #[cfg(test)]
 #[async_trait]
 impl crate::bgp::FlowSpecWriter for MuteFlowSpec {
-    async fn announce(&self, _rule: &FlowSpecRule) -> Result<()> {
+    async fn announce(&self, _rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+        auth.ensure()?;
         self.mute(&self.adds).await?;
         Err(crate::error::PrefixdError::BgpAnnouncementFailed(
             "no answer".into(),
         ))
     }
-    async fn withdraw(&self, _rule: &FlowSpecRule) -> Result<()> {
+    async fn withdraw(&self, _rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
+        turn.ensure()?;
         self.mute(&self.deletes).await?;
         Err(crate::error::PrefixdError::BgpWithdrawalFailed(
             "no answer".into(),
@@ -815,6 +886,38 @@ mod tests {
     use super::*;
     use crate::domain::{FlowSpecAction, FlowSpecNlri};
 
+    /// The silent speaker refuses an ended turn or lifetime before it counts an
+    /// attempt, as every other fake does.
+    #[tokio::test(start_paused = true)]
+    async fn a_mute_speaker_still_checks_its_authority() {
+        use crate::bgp::{AddAuth, FlowSpecWriter};
+        let rule = FlowSpecRule::new(FlowSpecNlri::default(), FlowSpecAction::discard());
+        let speaker = MuteFlowSpec::default();
+        let fence = std::sync::Arc::new(crate::fence::ControllerFence::new(true));
+        let turn = fence.begin_turn().unwrap();
+        let now = chrono::Utc::now();
+        let clock = crate::clock::ManualClock::new(now);
+        let expired = speaker.announce(&rule, AddAuth::new(&turn, now, &clock));
+        assert!(expired.await.unwrap_err().to_string().contains("not sent"));
+        fence.set(false);
+        fence.set(true);
+        let expires_at = now + chrono::TimeDelta::hours(1);
+        let stale = speaker.announce(&rule, AddAuth::new(&turn, expires_at, &clock));
+        assert!(matches!(
+            stale.await,
+            Err(crate::error::PrefixdError::Standby)
+        ));
+        let stale = speaker.withdraw(&rule, &turn);
+        assert!(matches!(
+            stale.await,
+            Err(crate::error::PrefixdError::Standby)
+        ));
+        let count = |calls: &std::sync::atomic::AtomicUsize| {
+            calls.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(count(&speaker.adds) + count(&speaker.deletes), 0);
+    }
+
     #[tokio::test]
     async fn synthetic_historical_mark_cleanup_keeps_scope_owner_and_withdrawal_metadata() {
         use crate::db::{MockRepository, RepositoryTrait};
@@ -844,7 +947,10 @@ mod tests {
                     },
                     FlowSpecAction::discard(),
                 );
-                speaker.announce(&global).await.unwrap();
+                speaker
+                    .announce(&global, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
                 let mut siblings = Vec::new();
                 for rd in ["64500:40", "64500:41"] {
                     let mut sibling = global.clone();
@@ -853,7 +959,10 @@ mod tests {
                     if source_only {
                         sibling.nlri.dst_prefix.clear();
                     }
-                    speaker.announce(&sibling).await.unwrap();
+                    speaker
+                        .announce(&sibling, crate::fence::fixture::auth())
+                        .await
+                        .unwrap();
                     siblings.push(sibling);
                 }
                 let key = if source_only { &siblings[0] } else { &global };
@@ -893,7 +1002,7 @@ mod tests {
                 let payload = mitigation_rule(&historical).unwrap();
                 assert!(
                     speaker
-                        .announce(&payload)
+                        .announce(&payload, crate::fence::fixture::auth())
                         .await
                         .unwrap_err()
                         .to_string()
@@ -903,7 +1012,7 @@ mod tests {
                 leased.owner = "historical-owner".into();
                 assert!(
                     speaker
-                        .announce_leased(&leased, 60)
+                        .announce_leased(&leased, 60, crate::fence::fixture::auth())
                         .await
                         .unwrap_err()
                         .to_string()
@@ -923,7 +1032,12 @@ mod tests {
                     .actions = payload.actions.clone();
                 let mut wrong_owner = payload.clone();
                 wrong_owner.owner = "foreign-owner".into();
-                assert!(speaker.withdraw(&wrong_owner).await.is_err());
+                assert!(
+                    speaker
+                        .withdraw(&wrong_owner, crate::fence::fixture::turn())
+                        .await
+                        .is_err()
+                );
                 assert_eq!(speaker.list_active().await.unwrap().len(), 3);
                 repo.insert_mitigation(&historical).await.unwrap();
                 let request = request_withdrawal(
@@ -961,6 +1075,7 @@ mod tests {
                     &retried,
                     None,
                     crate::bgp::RetryPolicy::Durable,
+                    crate::fence::fixture::turn(),
                 )
                 .await
                 .unwrap();
@@ -997,7 +1112,10 @@ mod tests {
             },
             FlowSpecAction::discard(),
         );
-        speaker.announce(&global).await.unwrap();
+        speaker
+            .announce(&global, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let mut scoped = global.clone();
         scoped.nlri.scope = Some(
             crate::domain::VpnFlowSpecIdentity::new(
@@ -1008,11 +1126,22 @@ mod tests {
         );
         scoped.route_targets = vec!["64500:777".into()];
         scoped.actions = vec![FlowSpecAction::mark(46)];
-        speaker.announce(&scoped).await.unwrap();
+        speaker
+            .announce(&scoped, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         scoped.actions[0].dscp = None;
-        assert!(speaker.announce(&scoped).await.is_err());
+        assert!(
+            speaker
+                .announce(&scoped, crate::fence::fixture::auth())
+                .await
+                .is_err()
+        );
         assert_eq!(speaker.list_active().await.unwrap().len(), 2);
-        speaker.withdraw(&scoped).await.unwrap();
+        speaker
+            .withdraw(&scoped, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         let retained = speaker.list_active().await.unwrap();
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].nlri_hash(), global.nlri_hash());
@@ -1029,22 +1158,34 @@ mod tests {
             },
             FlowSpecAction::discard(),
         );
-        speaker.announce(&global).await.unwrap();
+        speaker
+            .announce(&global, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let mut scoped = Vec::new();
         for rd in ["64500:40", "64500:41"] {
             let mut rule = global.clone();
             rule.nlri.scope = Some(VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv4, rd).unwrap());
             rule.route_targets = vec!["64500:777".into()];
             assert!(!speaker.matches_nlri(&global.nlri, &rule.nlri).unwrap());
-            speaker.announce(&rule).await.unwrap();
+            speaker
+                .announce(&rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             scoped.push(rule);
         }
         assert_eq!(speaker.list_active().await.unwrap().len(), 3);
         let mut replacement = scoped[0].clone();
         replacement.route_targets = vec!["64500:778".into()];
-        speaker.announce(&replacement).await.unwrap();
+        speaker
+            .announce(&replacement, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         assert_eq!(speaker.list_active().await.unwrap().len(), 3);
-        speaker.withdraw(&replacement).await.unwrap();
+        speaker
+            .withdraw(&replacement, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         let remaining = speaker.list_active().await.unwrap();
         assert_eq!(remaining.len(), 2);
         assert!(
@@ -1059,13 +1200,20 @@ mod tests {
         );
         let unsupported = MockAnnouncer::without_vpn_support();
         assert!(matches!(
-            unsupported.announce(&scoped[0]).await,
+            unsupported
+                .announce(&scoped[0], crate::fence::fixture::auth())
+                .await,
             Err(PrefixdError::UnsupportedFlowSpecScope { .. })
         ));
         assert!(unsupported.list_active().await.unwrap().is_empty());
         let mut invalid = scoped[0].clone();
         invalid.route_targets.clear();
-        assert!(speaker.announce(&invalid).await.is_err());
+        assert!(
+            speaker
+                .announce(&invalid, crate::fence::fixture::auth())
+                .await
+                .is_err()
+        );
         assert_eq!(speaker.list_active().await.unwrap().len(), 2);
     }
 
@@ -1083,10 +1231,16 @@ mod tests {
             FlowSpecAction::police(5_000_000),
         );
 
-        announcer.announce(&rule).await.unwrap();
+        announcer
+            .announce(&rule, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         assert_eq!(announcer.announced_count().await, 1);
 
-        announcer.withdraw(&rule).await.unwrap();
+        announcer
+            .withdraw(&rule, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         assert_eq!(announcer.announced_count().await, 0);
     }
 
@@ -1098,16 +1252,26 @@ mod tests {
         let next_hop = "2001:db8::66".parse().unwrap();
         for extra in [vec![], vec![64512 << 16 | 1]] {
             let route = BlackholeRoute::new(prefix, next_hop, extra, vec![]).unwrap();
-            speaker.announce_blackhole(&route).await.unwrap();
+            speaker
+                .announce_blackhole(&route, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             assert_eq!(speaker.list_blackholes().await.unwrap().routes, [route]);
         }
         for _ in 0..2 {
-            speaker.withdraw_blackhole(&prefix, "").await.unwrap();
+            speaker
+                .withdraw_blackhole(&prefix, "", crate::fence::fixture::turn())
+                .await
+                .unwrap();
         }
         assert!(speaker.list_blackholes().await.unwrap() == BlackholeInventory::default());
         assert!(
             speaker
-                .withdraw_blackhole(&"2001:db8::/64".parse().unwrap(), "")
+                .withdraw_blackhole(
+                    &"2001:db8::/64".parse().unwrap(),
+                    "",
+                    crate::fence::fixture::turn()
+                )
                 .await
                 .is_err()
         );

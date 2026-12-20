@@ -630,6 +630,52 @@ enabled. The owner name is derived as above in every deployment.
   credential" field in `ListInjectionLeases` is not requested now; it remains
   possible future diagnostics.
 
+#### Amendment 2026-12-19: Fence each mitigation attempt
+
+An active controller can read a rule, lose the advisory lock and take it back
+before it calls the speaker. In between, another controller may have withdrawn
+the rule or admitted a replacement at the same key. Checking only that the
+first controller is active lets it restore the withdrawn rule or delete the
+replacement. A capability probe or retry can also outlast the rule's TTL.
+
+Bind each FlowSpec or blackhole mitigation decision to the fence and its loss
+epoch before the first read that selects the work. Keep that epoch through
+admission, replay, repair and withdrawal. Taking the lock back does not
+validate old reads. Start again from current state, not from the old plan.
+
+- Check the epoch immediately before each call to the generated speaker
+  client, after probes, client acquisition and retry delays. This includes
+  leased adds, forced re-adds and deletion of a verified orphan.
+- An add carries the expiry of the revision being announced. At or after that
+  instant, do not start it. Limit the attempt to the shorter of the remaining
+  call budget and the remaining lifetime. A retry gets no new lifetime.
+  Deletes have no TTL check: an expired rule still needs withdrawing.
+- Cancel either kind of attempt on observed fence loss. A canceled call may
+  already have changed the speaker. Do not report success, infer absence or
+  retry from that turn. An add whose intent committed remains unconfirmed.
+- Check the same epoch before committing withdrawal intent and before
+  committing completion, including the audit entry. Keep an unfinished
+  request with its original operation ID, target, rule, actor and reason.
+  The next active controller checks ownership again and completes that
+  request. It does not re-announce the rule or admit a replacement over it.
+
+Cancellation can discard a successful reply. A queued delete that would have
+succeeded can leave a rule installed until the next active pass. Prefer that
+cost to sending a delete from a controller that no longer owns the decision.
+Ordinary renewal of a held lease remains independent of the controller fence
+and subject to the [leased TTL bound](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
+
+**Limit.** The client call can queue work while the channel reconnects.
+Dropping the call lets the worker skip a canceled request still waiting for
+readiness. It cannot recall a request the worker has taken past its last
+cancellation check. Loss detection, dispatch and the speaker's decision are
+not atomic. A request can still land after takeover or expiry, even after a
+newer operation at the same key. Neither rustbgpd 0.83.0 nor GoBGP compares
+this PostgreSQL fence epoch. An injection owner shared across controllers
+cannot distinguish their turns. A database COMMIT already sent can also
+succeed. Re-read durable state and reconcile; a local timeout proves neither
+withdrawal nor router enforcement.
+
 ### Amendment: leased FlowSpec
 
 Amended 2026-10-20 to exercise the lease for FlowSpec

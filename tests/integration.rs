@@ -4,6 +4,9 @@
     reason = "Exercise individual settings without duplicating fixture defaults in each test"
 )]
 
+#[path = "common/authority.rs"]
+mod authority;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use prefixd::bgp::{FlowSpecReader, FlowSpecWriter, PeerObserver};
@@ -41,17 +44,25 @@ impl prefixd::bgp::FlowSpecAnnouncer for RecoveringWithdrawal {
 
 #[async_trait::async_trait]
 impl prefixd::bgp::FlowSpecWriter for RecoveringWithdrawal {
-    async fn announce(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
-        self.inner.announce(rule).await
+    async fn announce(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn withdraw(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
         if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
-            self.inner.withdraw(rule).await?;
+            self.inner.withdraw(rule, turn).await?;
             return Err(prefixd::error::PrefixdError::BgpWithdrawalFailed(
                 "temporary".into(),
             ));
         }
-        self.inner.withdraw(rule).await
+        self.inner.withdraw(rule, turn).await
     }
 }
 #[async_trait::async_trait]
@@ -192,9 +203,10 @@ async fn test_ambiguous_withdrawals_retry_without_reannouncement_or_consuming_ne
         );
 
         // A controller tick occurs before any caller retries the withdrawal.
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state.clone())
-            .with_ws_broadcast(state.ws_broadcast.clone());
+        let reconciler =
+            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
+                .with_app_state(state.clone())
+                .with_ws_broadcast(state.ws_broadcast.clone());
         assert!(reconciler.reconcile().await.is_err());
         assert_eq!(speaker.inner.announced_count().await, 0);
         assert!(updates.try_recv().is_err());
@@ -334,17 +346,21 @@ async fn test_repair_yields_to_operator_and_rechecks_stale_candidate() {
 
     #[async_trait::async_trait]
     impl FlowSpecWriter for GatedRepair {
-        async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
+        async fn announce(
+            &self,
+            rule: &FlowSpecRule,
+            auth: prefixd::bgp::AddAuth<'_>,
+        ) -> Result<()> {
             self.repairs
                 .lock()
                 .unwrap()
                 .push(rule.nlri.dst_prefix.clone());
             self.started.notify_one();
             self.release.notified().await;
-            self.inner.announce(rule).await
+            self.inner.announce(rule, auth).await
         }
-        async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
-            self.inner.withdraw(rule).await
+        async fn withdraw(&self, rule: &FlowSpecRule, turn: &prefixd::fence::Turn) -> Result<()> {
+            self.inner.withdraw(rule, turn).await
         }
     }
     #[async_trait::async_trait]
@@ -406,9 +422,14 @@ async fn test_repair_yields_to_operator_and_rechecks_stale_candidate() {
     )
     .unwrap();
     let app = create_test_router(state.clone());
-    let reconciler =
-        prefixd::scheduler::ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state);
+    let reconciler = prefixd::scheduler::ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        authority::fence(),
+    )
+    .with_app_state(state);
     let task = tokio::spawn(async move { reconciler.reconcile().await });
     tokio::time::timeout(
         std::time::Duration::from_secs(2),
@@ -589,6 +610,7 @@ async fn test_authenticated_single_and_bulk_withdrawals_record_session_actor() {
         prefixd::bgp::FlowSpecWriter::announce(
             speaker.as_ref(),
             &mitigation_rule(&mitigation).unwrap(),
+            authority::auth(),
         )
         .await
         .unwrap();
@@ -751,7 +773,7 @@ async fn test_foreign_pop_cannot_delete_local_rule_or_receive_local_repair() {
     local.activate();
     repo.insert_mitigation(&local).await.unwrap();
     speaker
-        .announce(&mitigation_rule(&local).unwrap())
+        .announce(&mitigation_rule(&local).unwrap(), authority::auth())
         .await
         .unwrap();
     let mut foreign = local.clone();
@@ -844,7 +866,7 @@ async fn test_foreign_pop_cannot_delete_local_rule_or_receive_local_repair() {
     )
     .await
     .unwrap();
-    ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
+    ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
         .with_app_state(state)
         .reconcile()
         .await
@@ -882,12 +904,20 @@ async fn test_disjoint_detector_ports_reject_without_mutating_mitigations_or_spe
 
     #[async_trait::async_trait]
     impl FlowSpecWriter for MutationCounter {
-        async fn announce(&self, _: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+        async fn announce(
+            &self,
+            _: &prefixd::domain::FlowSpecRule,
+            _auth: prefixd::bgp::AddAuth<'_>,
+        ) -> prefixd::error::Result<()> {
             self.announces.fetch_add(1, SeqCst);
             Ok(())
         }
 
-        async fn withdraw(&self, _: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+        async fn withdraw(
+            &self,
+            _: &prefixd::domain::FlowSpecRule,
+            _turn: &prefixd::fence::Turn,
+        ) -> prefixd::error::Result<()> {
             self.withdraws.fetch_add(1, SeqCst);
             Ok(())
         }
@@ -1037,7 +1067,7 @@ async fn test_canonical_owner_preflight_preserves_existing_rule_and_reuses_detec
     existing.scope_hash = "historical raw scope hash".into();
     repo.insert_mitigation(&existing).await.unwrap();
     speaker
-        .announce(&mitigation_rule(&existing).unwrap())
+        .announce(&mitigation_rule(&existing).unwrap(), authority::auth())
         .await
         .unwrap();
     let mut settings = test_settings();
@@ -1527,7 +1557,7 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 keeper.observe_add(
                     speaker
                         .inner
-                        .announce_leased_blackhole(&route, 60)
+                        .announce_leased_blackhole(&route, 60, authority::auth())
                         .await
                         .unwrap()
                         .0,
@@ -1654,7 +1684,7 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                     keeper.observe_add(
                         speaker
                             .inner
-                            .announce_leased_blackhole(&route, 60)
+                            .announce_leased_blackhole(&route, 60, authority::auth())
                             .await
                             .unwrap()
                             .0,
@@ -1728,10 +1758,18 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
     }
     #[async_trait::async_trait]
     impl FlowSpecWriter for HealthSpeaker {
-        async fn announce(&self, _: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+        async fn announce(
+            &self,
+            _: &prefixd::domain::FlowSpecRule,
+            _auth: prefixd::bgp::AddAuth<'_>,
+        ) -> prefixd::error::Result<()> {
             panic!("health must not mutate rules")
         }
-        async fn withdraw(&self, _: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+        async fn withdraw(
+            &self,
+            _: &prefixd::domain::FlowSpecRule,
+            _turn: &prefixd::fence::Turn,
+        ) -> prefixd::error::Result<()> {
             panic!("health must not mutate rules")
         }
     }
@@ -9827,8 +9865,14 @@ async fn test_decay_refresh_lowers_derived_confidence() {
     )
     .expect("state");
 
-    let reconciler = ReconciliationLoop::new(repo.clone(), announcer.clone(), 30, true)
-        .with_app_state(state.clone());
+    let reconciler = ReconciliationLoop::new(
+        repo.clone(),
+        announcer.clone(),
+        30,
+        true,
+        authority::fence(),
+    )
+    .with_app_state(state.clone());
     reconciler.reconcile().await.expect("reconcile");
 
     let after = repo.get_signal_group(group_id).await.unwrap().unwrap();
@@ -9953,8 +9997,14 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
     )
     .expect("state");
 
-    let reconciler = ReconciliationLoop::new(repo.clone(), announcer.clone(), 30, true)
-        .with_app_state(state.clone());
+    let reconciler = ReconciliationLoop::new(
+        repo.clone(),
+        announcer.clone(),
+        30,
+        true,
+        authority::fence(),
+    )
+    .with_app_state(state.clone());
     reconciler.reconcile().await.expect("reconcile");
 
     let after = repo.get_signal_group(group_id).await.unwrap().unwrap();
@@ -10040,8 +10090,14 @@ async fn test_decay_disabled_does_not_touch_groups() {
     )
     .expect("state");
 
-    let reconciler = ReconciliationLoop::new(repo.clone(), announcer.clone(), 30, true)
-        .with_app_state(state.clone());
+    let reconciler = ReconciliationLoop::new(
+        repo.clone(),
+        announcer.clone(),
+        30,
+        true,
+        authority::fence(),
+    )
+    .with_app_state(state.clone());
     reconciler.reconcile().await.expect("reconcile");
 
     let after = repo.get_signal_group(group_id).await.unwrap().unwrap();
@@ -10767,16 +10823,18 @@ mod manual_protocol {
         async fn announce(
             &self,
             rule: &prefixd::domain::FlowSpecRule,
+            auth: prefixd::bgp::AddAuth<'_>,
         ) -> prefixd::error::Result<()> {
             self.mutations.fetch_add(1, SeqCst);
-            self.inner.announce(rule).await
+            self.inner.announce(rule, auth).await
         }
         async fn withdraw(
             &self,
             rule: &prefixd::domain::FlowSpecRule,
+            turn: &prefixd::fence::Turn,
         ) -> prefixd::error::Result<()> {
             self.mutations.fetch_add(1, SeqCst);
-            self.inner.withdraw(rule).await
+            self.inner.withdraw(rule, turn).await
         }
     }
 
@@ -14958,7 +15016,7 @@ mod reason_and_bulk_validation {
                 row.activate();
                 self.repo.insert_mitigation(&row).await.unwrap();
                 self.speaker
-                    .announce(&mitigation_rule(&row).unwrap())
+                    .announce(&mitigation_rule(&row).unwrap(), authority::auth())
                     .await
                     .unwrap();
                 targets.push(row);
@@ -16358,11 +16416,17 @@ async fn test_dry_run_mitigation_is_not_announced_after_switch_to_enforced() {
     )
     .unwrap();
     assert!(!enforced.is_dry_run());
-    prefixd::scheduler::ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(enforced)
-        .reconcile()
-        .await
-        .unwrap();
+    prefixd::scheduler::ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        authority::fence(),
+    )
+    .with_app_state(enforced)
+    .reconcile()
+    .await
+    .unwrap();
 
     assert_eq!(
         speaker.announced_count().await,
@@ -16424,15 +16488,21 @@ async fn test_enforced_expiry_of_dry_run_row_never_deletes_speaker_state() {
     repo.insert_mitigation(&simulated).await.unwrap();
     // A rule with the same NLRI that prefixd never announced must survive the expiry.
     speaker
-        .announce(&mitigation_rule(&simulated).unwrap())
+        .announce(&mitigation_rule(&simulated).unwrap(), authority::auth())
         .await
         .unwrap();
     let state = enforced_state(repo.clone(), speaker.clone());
-    prefixd::scheduler::ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(state)
-        .reconcile()
-        .await
-        .unwrap();
+    prefixd::scheduler::ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        authority::fence(),
+    )
+    .with_app_state(state)
+    .reconcile()
+    .await
+    .unwrap();
     let expired = repo
         .get_mitigation(simulated.mitigation_id)
         .await
@@ -16527,11 +16597,17 @@ async fn test_retiring_dry_run_intent_is_local_audited_and_unblocks_enforced_sta
 
     // Zero speaker calls: retirement had no speaker, and enforced repair skips it.
     let state = enforced_state(repo.clone(), speaker.clone());
-    prefixd::scheduler::ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(state)
-        .reconcile()
-        .await
-        .unwrap();
+    prefixd::scheduler::ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        authority::fence(),
+    )
+    .with_app_state(state)
+    .reconcile()
+    .await
+    .unwrap();
     let announced = speaker.list_active().await.unwrap();
     assert_eq!(announced.len(), 1, "only enforced intent is repaired");
     assert_eq!(announced[0].nlri.dst_prefix, "203.0.113.11/32");
@@ -16694,6 +16770,7 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
         None,
         None,
         &prefixd::clock::SystemClock,
+        authority::turn(),
     )
     .await
     .unwrap()

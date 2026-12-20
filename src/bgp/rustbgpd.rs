@@ -1,9 +1,11 @@
 use super::{
-    AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, DaemonHealth,
+    AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, DaemonHealth,
     DaemonHealthObserver, ExportDisposition, ExportObserver, FlowSpecAnnouncer,
     FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, GUARDED_RPC_DEADLINE, InjectionLeases,
     LeaseGeneration, PeerExport, PeerObserver, PeerStatus, RetryPolicy, SessionState,
-    UnrecognizedRoute, rustbgpd_pb as pb,
+    UnrecognizedRoute,
+    announcer::{Attempts, Mutation, Stop},
+    rustbgpd_pb as pb,
 };
 use crate::{
     config::RustBgpdConfig,
@@ -13,6 +15,7 @@ use crate::{
         route_target_bytes,
     },
     error::{InjectionRefusalReason, PrefixdError, Result},
+    fence::Turn,
 };
 use async_trait::async_trait;
 use prost::Message as _;
@@ -225,45 +228,20 @@ impl RustBgpdAnnouncer {
         acknowledge_local_intent(&response)
     }
 
-    /// Each durable retry probes again before dispatch; reconnects may change
-    /// capability. A bounded policy makes one attempt whose probes and mutation
-    /// share one deadline, so a caller holding the lifecycle mutex waits once.
-    async fn call_with_probes<T, F, Fut>(
+    /// Lease renewal only. It extends what this owner already holds, so it needs
+    /// no controller turn; every add and delete goes through `mutation_call`.
+    /// Each retry probes again before dispatch; reconnects may change capability.
+    async fn renewal_call<T, F, Fut>(
         &self,
         operation: &str,
         families: &[i32],
-        policy: RetryPolicy,
         mut call: F,
     ) -> std::result::Result<T, ScopedRpcError>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     {
-        if policy.is_bounded() {
-            // Probes and the mutation share the caller's single interactive wait.
-            let deadline = tokio::time::Instant::now() + policy.attempt_deadline();
-            for family in families {
-                match tokio::time::timeout_at(deadline, self.probe_vpn_family(*family)).await {
-                    Ok(result) => result.map_err(ScopedRpcError::Probe)?,
-                    Err(_) => {
-                        return Err(ScopedRpcError::Probe(invalid(
-                            "capability probe deadline elapsed",
-                        )));
-                    }
-                }
-            }
-            let result = tokio::time::timeout_at(deadline, call())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(tonic::Status::deadline_exceeded(
-                        "interactive mutation deadline elapsed",
-                    ))
-                });
-            return match result {
-                Ok(response) => Ok(response.into_inner()),
-                Err(status) => Err(ScopedRpcError::Mutation(status)),
-            };
-        }
+        let policy = RetryPolicy::Durable;
         if families.is_empty() {
             return self
                 .call_with_policy(operation, policy, call)
@@ -281,10 +259,7 @@ impl RustBgpdAnnouncer {
                 .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("RPC deadline elapsed")));
             match result {
                 Ok(response) => return Ok(response.into_inner()),
-                Err(status)
-                    if attempt + 1 < policy.attempts()
-                        && matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded) =>
-                {
+                Err(status) if attempt + 1 < policy.attempts() && transient(&status) => {
                     warn_retry(operation, attempt, &status);
                     tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
                 }
@@ -294,23 +269,79 @@ impl RustBgpdAnnouncer {
         unreachable!()
     }
 
+    /// Every FlowSpec and blackhole add and delete. The turn, and an add's
+    /// expiry, are checked before any work and again right before each send.
+    ///
+    /// Each durable retry probes again before dispatch; reconnects may change
+    /// capability. A bounded policy makes one attempt whose probes and mutation
+    /// share one deadline, so a caller holding the lifecycle mutex waits once.
     async fn mutation_call<T, F, Fut>(
         &self,
         operation: &str,
         families: &[i32],
         policy: RetryPolicy,
-        call: F,
+        mutation: Mutation<'_>,
+        mut call: F,
     ) -> Result<T>
     where
-        F: FnMut() -> Fut,
+        F: FnMut(Duration) -> Fut,
         Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     {
-        self.call_with_probes(operation, families, policy, call)
-            .await
-            .map_err(|error| match error {
-                ScopedRpcError::Probe(error) => error,
-                ScopedRpcError::Mutation(status) => self.mutation_error(operation, &status),
-            })
+        let now = tokio::time::Instant::now;
+        let bounded_end = policy
+            .is_bounded()
+            .then(|| now() + policy.attempt_deadline());
+        let end = || bounded_end.unwrap_or_else(|| now() + policy.attempt_deadline());
+        let mut attempts = Attempts::new(mutation);
+        // The last reply or timeout that left the speaker's state unknown.
+        // Nothing later in this call may hide it behind a cleaner error.
+        let mut ambiguous: Option<tonic::Status> = None;
+        let failed_by = |ambiguous: Option<tonic::Status>, error: PrefixdError| match ambiguous {
+            Some(status) => self.mutation_error(operation, &status),
+            None => error,
+        };
+        for attempt in 0..policy.attempts() {
+            for family in families {
+                let error = match attempts
+                    .prepare(end(), self.probe_vpn_family(*family))
+                    .await
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error,
+                    Err(Stop::Budget) => invalid("capability probe deadline elapsed"),
+                    Err(stop) => attempts.stopped(stop, operation),
+                };
+                return Err(failed_by(ambiguous, error));
+            }
+            let status = match attempts.send(end(), &mut call).await {
+                Ok(Ok(response)) => return Ok(response.into_inner()),
+                Ok(Err(status)) => status,
+                Err(Stop::Budget) => tonic::Status::deadline_exceeded("RPC deadline elapsed"),
+                Err(stop) => return Err(failed_by(ambiguous, attempts.stopped(stop, operation))),
+            };
+            if !transient(&status) {
+                // An ownership refusal says that this attempt changed nothing.
+                // It cannot say that about an earlier one with an unknown outcome.
+                let refused = status.code() == Code::FailedPrecondition;
+                return Err(match ambiguous.filter(|_| refused) {
+                    Some(earlier) => self.mutation_error(operation, &earlier),
+                    None => self.mutation_error(operation, &status),
+                });
+            }
+            let last = attempt + 1 == policy.attempts();
+            if !last {
+                warn_retry(operation, attempt, &status);
+            }
+            ambiguous = Some(status);
+            if last {
+                break;
+            }
+            let backoff = tokio::time::sleep(Duration::from_millis(100 << attempt));
+            if let Err(stop) = attempts.prepare(end(), backoff).await {
+                return Err(failed_by(ambiguous, attempts.stopped(stop, operation)));
+            }
+        }
+        Err(failed_by(ambiguous, invalid("no attempt was made")))
     }
 
     fn inventory_families(&self) -> Vec<i32> {
@@ -397,10 +428,7 @@ impl RustBgpdAnnouncer {
                 .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("RPC deadline elapsed")));
             match result {
                 Ok(value) => return Ok(value.into_inner()),
-                Err(status)
-                    if attempt + 1 < policy.attempts()
-                        && matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded) =>
-                {
+                Err(status) if attempt + 1 < policy.attempts() && transient(&status) => {
                     warn_retry(operation, attempt, &status);
                     tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
                 }
@@ -439,6 +467,11 @@ impl RustBgpdAnnouncer {
             failed(operation, status)
         }
     }
+}
+
+/// Worth another attempt. The outcome of this one is unknown.
+fn transient(status: &tonic::Status) -> bool {
+    matches!(status.code(), Code::Unavailable | Code::DeadlineExceeded)
 }
 
 fn failed(operation: &str, status: &tonic::Status) -> PrefixdError {
@@ -1630,7 +1663,12 @@ impl FlowSpecAnnouncer for RustBgpdAnnouncer {
 impl RustBgpdAnnouncer {
     /// One logical FlowSpec add under `policy`: the reconciler retries durable
     /// intent, a caller holding the lifecycle mutex spends one bounded attempt.
-    async fn add_flowspec(&self, rule: &FlowSpecRule, policy: RetryPolicy) -> Result<()> {
+    async fn add_flowspec(
+        &self,
+        rule: &FlowSpecRule,
+        policy: RetryPolicy,
+        auth: AddAuth<'_>,
+    ) -> Result<()> {
         if !rule.owner.is_empty() {
             return Err(invalid("a leased rule needs AddLeasedFlowSpec"));
         }
@@ -1644,12 +1682,16 @@ impl RustBgpdAnnouncer {
                     .map(|scope| scope.family.afi_safi())
                     .as_slice(),
                 policy,
-                || async {
-                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
-                        .add_flow_spec(
-                            self.request_within(payload.clone(), policy.attempt_deadline()),
+                Mutation::Add(auth),
+                |left| {
+                    let request = self.request_within(payload.clone(), left);
+                    async move {
+                        pb::injection_service_client::InjectionServiceClient::new(
+                            self.channel.clone(),
                         )
+                        .add_flow_spec(request)
                         .await
+                    }
                 },
             )
             .await?;
@@ -1671,6 +1713,7 @@ impl RustBgpdAnnouncer {
         rule: &FlowSpecRule,
         lease_seconds: u32,
         policy: RetryPolicy,
+        auth: AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
         // Never AddFlowSpec: a rejected leased add creates nothing and never falls back.
         if rule.owner.is_empty() {
@@ -1693,12 +1736,16 @@ impl RustBgpdAnnouncer {
                     .map(|scope| scope.family.afi_safi())
                     .as_slice(),
                 policy,
-                || async {
-                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
-                        .add_leased_flow_spec(
-                            self.request_within(payload.clone(), policy.attempt_deadline()),
+                Mutation::Add(auth),
+                |left| {
+                    let request = self.request_within(payload.clone(), left);
+                    async move {
+                        pb::injection_service_client::InjectionServiceClient::new(
+                            self.channel.clone(),
                         )
+                        .add_leased_flow_spec(request)
                         .await
+                    }
                 },
             )
             .await?;
@@ -1719,7 +1766,12 @@ impl RustBgpdAnnouncer {
         }
     }
 
-    async fn delete_flowspec(&self, rule: &FlowSpecRule, policy: RetryPolicy) -> Result<()> {
+    async fn delete_flowspec(
+        &self,
+        rule: &FlowSpecRule,
+        policy: RetryPolicy,
+        turn: &Turn,
+    ) -> Result<()> {
         let (afi_safi, components) = encode_match(&rule.nlri)?;
         // The recorded owner and never override_owner: a mismatch is FAILED_PRECONDITION.
         let payload = pb::DeleteFlowSpecRequest {
@@ -1743,11 +1795,12 @@ impl RustBgpdAnnouncer {
                     .map(|scope| scope.family.afi_safi())
                     .as_slice(),
                 policy,
-                || {
+                Mutation::Delete(turn),
+                |left| {
                     let mut client = pb::injection_service_client::InjectionServiceClient::new(
                         self.channel.clone(),
                     );
-                    let request = self.request_within(payload.clone(), policy.attempt_deadline());
+                    let request = self.request_within(payload.clone(), left);
                     async move {
                         match client.delete_flow_spec(request).await {
                             Err(status) if status.code() == Code::NotFound => {
@@ -1797,20 +1850,21 @@ impl FlowSpecWriter for RustBgpdAnnouncer {
         Ok(left.scope == right.scope && encode_match(left)? == encode_match(right)?)
     }
 
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.add_flowspec(rule, RetryPolicy::Durable).await
+    async fn announce(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()> {
+        self.add_flowspec(rule, RetryPolicy::Durable, auth).await
     }
 
-    async fn announce_bounded(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.add_flowspec(rule, RetryPolicy::Bounded).await
+    async fn announce_bounded(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()> {
+        self.add_flowspec(rule, RetryPolicy::Bounded, auth).await
     }
 
     async fn announce_leased(
         &self,
         rule: &FlowSpecRule,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
-        self.add_leased_flowspec(rule, lease_seconds, RetryPolicy::Durable)
+        self.add_leased_flowspec(rule, lease_seconds, RetryPolicy::Durable, auth)
             .await
     }
 
@@ -1818,17 +1872,18 @@ impl FlowSpecWriter for RustBgpdAnnouncer {
         &self,
         rule: &FlowSpecRule,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
-        self.add_leased_flowspec(rule, lease_seconds, RetryPolicy::Bounded)
+        self.add_leased_flowspec(rule, lease_seconds, RetryPolicy::Bounded, auth)
             .await
     }
 
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.delete_flowspec(rule, RetryPolicy::Durable).await
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()> {
+        self.delete_flowspec(rule, RetryPolicy::Durable, turn).await
     }
 
-    async fn withdraw_bounded(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.delete_flowspec(rule, RetryPolicy::Bounded).await
+    async fn withdraw_bounded(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()> {
+        self.delete_flowspec(rule, RetryPolicy::Bounded, turn).await
     }
 }
 #[async_trait]
@@ -1886,6 +1941,7 @@ impl RustBgpdAnnouncer {
         &self,
         route: &BlackholeRoute,
         policy: RetryPolicy,
+        auth: AddAuth<'_>,
     ) -> Result<AddOutcome> {
         if !route.owner().is_empty() {
             return Err(invalid("a leased route needs AddLeasedPath"));
@@ -1893,13 +1949,15 @@ impl RustBgpdAnnouncer {
         let payload = encode_blackhole(route);
         // OK is local Adj-RIB-In acceptance only.
         let response = self
-            .call_with_policy("AddPath", policy, || async {
-                pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
-                    .add_path(self.request_within(payload.clone(), policy.attempt_deadline()))
-                    .await
+            .mutation_call("AddPath", &[], policy, Mutation::Add(auth), |left| {
+                let request = self.request_within(payload.clone(), left);
+                async move {
+                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
+                        .add_path(request)
+                        .await
+                }
             })
-            .await
-            .map_err(|status| self.mutation_error("AddPath", &status))?;
+            .await?;
         path_add_outcome("AddPath", Some(response))
     }
 
@@ -1908,6 +1966,7 @@ impl RustBgpdAnnouncer {
         route: &BlackholeRoute,
         lease_seconds: u32,
         policy: RetryPolicy,
+        auth: AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
         // Never AddPath: a rejected leased add creates nothing and never falls back.
         if route.owner().is_empty() {
@@ -1921,15 +1980,15 @@ impl RustBgpdAnnouncer {
             }),
         };
         let response = self
-            .call_with_policy("AddLeasedPath", policy, || async {
-                pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
-                    .add_leased_path(
-                        self.request_within(payload.clone(), policy.attempt_deadline()),
-                    )
-                    .await
+            .mutation_call("AddLeasedPath", &[], policy, Mutation::Add(auth), |left| {
+                let request = self.request_within(payload.clone(), left);
+                async move {
+                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
+                        .add_leased_path(request)
+                        .await
+                }
             })
-            .await
-            .map_err(|status| self.mutation_error("AddLeasedPath", &status))?;
+            .await?;
         let outcome = path_add_outcome("AddLeasedPath", response.result)?;
         Ok((generation(response.generation)?, outcome))
     }
@@ -1939,6 +1998,7 @@ impl RustBgpdAnnouncer {
         prefix: &ipnet::IpNet,
         owner: &str,
         policy: RetryPolicy,
+        turn: &Turn,
     ) -> Result<()> {
         super::require_host_route(prefix)?;
         // The recorded owner and never override_owner: a mismatch is FAILED_PRECONDITION.
@@ -1951,13 +2011,15 @@ impl RustBgpdAnnouncer {
             ..Default::default()
         };
         let response = self
-            .call_with_policy("DeletePath", policy, || async {
-                pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
-                    .delete_path(self.request_within(payload.clone(), policy.attempt_deadline()))
-                    .await
+            .mutation_call("DeletePath", &[], policy, Mutation::Delete(turn), |left| {
+                let request = self.request_within(payload.clone(), left);
+                async move {
+                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
+                        .delete_path(request)
+                        .await
+                }
             })
-            .await
-            .map_err(|status| self.mutation_error("DeletePath", &status))?;
+            .await?;
         // allow_missing makes an absent route OK with NOT_PRESENT, so a retry or a
         // withdrawal after a daemon restart completes; NOT_FOUND is now an error.
         match pb::PathDeleteOutcome::try_from(response.outcome) {
@@ -1973,20 +2035,29 @@ impl RustBgpdAnnouncer {
 
 #[async_trait]
 impl BlackholeSpeaker for RustBgpdAnnouncer {
-    async fn announce_blackhole(&self, route: &BlackholeRoute) -> Result<AddOutcome> {
-        self.add_blackhole(route, RetryPolicy::Durable).await
+    async fn announce_blackhole(
+        &self,
+        route: &BlackholeRoute,
+        auth: AddAuth<'_>,
+    ) -> Result<AddOutcome> {
+        self.add_blackhole(route, RetryPolicy::Durable, auth).await
     }
 
-    async fn announce_blackhole_bounded(&self, route: &BlackholeRoute) -> Result<AddOutcome> {
-        self.add_blackhole(route, RetryPolicy::Bounded).await
+    async fn announce_blackhole_bounded(
+        &self,
+        route: &BlackholeRoute,
+        auth: AddAuth<'_>,
+    ) -> Result<AddOutcome> {
+        self.add_blackhole(route, RetryPolicy::Bounded, auth).await
     }
 
     async fn announce_leased_blackhole(
         &self,
         route: &BlackholeRoute,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
-        self.add_leased_blackhole(route, lease_seconds, RetryPolicy::Durable)
+        self.add_leased_blackhole(route, lease_seconds, RetryPolicy::Durable, auth)
             .await
     }
 
@@ -1994,18 +2065,29 @@ impl BlackholeSpeaker for RustBgpdAnnouncer {
         &self,
         route: &BlackholeRoute,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
-        self.add_leased_blackhole(route, lease_seconds, RetryPolicy::Bounded)
+        self.add_leased_blackhole(route, lease_seconds, RetryPolicy::Bounded, auth)
             .await
     }
 
-    async fn withdraw_blackhole(&self, prefix: &ipnet::IpNet, owner: &str) -> Result<()> {
-        self.delete_blackhole(prefix, owner, RetryPolicy::Durable)
+    async fn withdraw_blackhole(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &Turn,
+    ) -> Result<()> {
+        self.delete_blackhole(prefix, owner, RetryPolicy::Durable, turn)
             .await
     }
 
-    async fn withdraw_blackhole_bounded(&self, prefix: &ipnet::IpNet, owner: &str) -> Result<()> {
-        self.delete_blackhole(prefix, owner, RetryPolicy::Bounded)
+    async fn withdraw_blackhole_bounded(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &Turn,
+    ) -> Result<()> {
+        self.delete_blackhole(prefix, owner, RetryPolicy::Bounded, turn)
             .await
     }
 
@@ -2134,7 +2216,7 @@ impl InjectionLeases for RustBgpdAnnouncer {
             .filter(|family| *family > 4)
             .collect();
         match self
-            .call_with_probes("RenewLease", &families, RetryPolicy::Durable, || async {
+            .renewal_call("RenewLease", &families, || async {
                 pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
                     .renew_lease(self.request(request.clone()))
                     .await
@@ -2959,7 +3041,10 @@ mod tests {
             FlowSpecAction::discard(),
         );
         assert_eq!(speaker.inventory_families(), [3, 4]);
-        speaker.announce(&global).await.unwrap();
+        speaker
+            .announce(&global, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         assert_eq!(service.probes.load(SeqCst), 0);
         for family in [VpnFlowSpecFamily::Ipv4, VpnFlowSpecFamily::Ipv6] {
             let rule = FlowSpecRule::new(
@@ -2978,18 +3063,36 @@ mod tests {
             .with_route_targets(vec!["64500:777".into()]);
             service.mode.store(0, SeqCst);
             let before = service.probes.load(SeqCst);
-            speaker.announce(&rule).await.unwrap();
+            speaker
+                .announce(&rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             let leased = rule.clone().with_owner("prefixd.test");
-            speaker.announce_leased(&leased, 30).await.unwrap();
-            speaker.withdraw(&leased).await.unwrap();
+            speaker
+                .announce_leased(&leased, 30, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            speaker
+                .withdraw(&leased, crate::fence::fixture::turn())
+                .await
+                .unwrap();
             assert_eq!(service.probes.load(SeqCst), before + 3);
             let held = service.mutations.load(SeqCst);
             for mode in [1, 2, 3] {
                 service.mode.store(mode, SeqCst);
                 let errors = [
-                    speaker.announce(&rule).await.unwrap_err(),
-                    speaker.announce_leased(&leased, 30).await.unwrap_err(),
-                    speaker.withdraw(&leased).await.unwrap_err(),
+                    speaker
+                        .announce(&rule, crate::fence::fixture::auth())
+                        .await
+                        .unwrap_err(),
+                    speaker
+                        .announce_leased(&leased, 30, crate::fence::fixture::auth())
+                        .await
+                        .unwrap_err(),
+                    speaker
+                        .withdraw(&leased, crate::fence::fixture::turn())
+                        .await
+                        .unwrap_err(),
                 ];
                 for error in errors {
                     assert_eq!(
@@ -3005,10 +3108,14 @@ mod tests {
             }
             service.mode.store(4, SeqCst);
             let probes = service.probes.load(SeqCst);
-            assert!(matches!(
-                speaker.announce(&rule).await,
-                Err(PrefixdError::UnsupportedFlowSpecScope { .. })
-            ));
+            // The first attempt may have landed, so the second probe's refusal
+            // must not report that nothing was sent.
+            let error = speaker
+                .announce(&rule, crate::fence::fixture::auth())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("Unavailable"), "{error}");
             assert_eq!(service.probes.load(SeqCst), probes + 2);
             assert_eq!(
                 service.mutations.load(SeqCst),
@@ -3566,6 +3673,10 @@ mod tests {
 #[cfg(all(test, feature = "test-utils"))]
 #[path = "rustbgpd_tests.rs"]
 mod rpc_tests;
+
+#[cfg(test)]
+#[path = "rustbgpd_turn_tests.rs"]
+mod turn_tests;
 
 #[cfg(test)]
 #[path = "rustbgpd_v080_tests.rs"]

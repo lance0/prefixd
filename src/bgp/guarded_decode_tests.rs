@@ -852,13 +852,16 @@ mod deadlines {
                 // Network I/O resumes on real time after the paused deadline assertion.
                 resume_dispatch.notified().await;
                 unrelated_speaker
-                    .withdraw(&FlowSpecRule::new(
-                        FlowSpecNlri {
-                            dst_prefix: "192.0.2.2/32".into(),
-                            ..Default::default()
-                        },
-                        FlowSpecAction::discard(),
-                    ))
+                    .withdraw(
+                        &FlowSpecRule::new(
+                            FlowSpecNlri {
+                                dst_prefix: "192.0.2.2/32".into(),
+                                ..Default::default()
+                            },
+                            FlowSpecAction::discard(),
+                        ),
+                        crate::fence::fixture::turn(),
+                    )
                     .await
             });
             tokio::time::pause();

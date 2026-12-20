@@ -53,6 +53,30 @@ pub struct MockRepository {
     /// Runs after a withdrawal's checks, before its last fence check.
     #[cfg(test)]
     pub before_withdrawal_commit: MockHook,
+    /// Runs right before a withdrawal completion's last fence check.
+    #[cfg(test)]
+    pub before_withdrawal_finish: MockHook,
+    /// Runs once the next withdrawal completion committed, before it returns.
+    #[cfg(test)]
+    pub after_withdrawal_finish: MockHook,
+    /// Runs inside the next read of a POP's FlowSpec count.
+    #[cfg(test)]
+    pub on_quota_read: MockHook,
+    /// Runs as the next read of one pending withdrawal starts.
+    #[cfg(test)]
+    pub on_pending_read: MockHook,
+    /// Runs as the next admission starts, before its checks.
+    #[cfg(test)]
+    pub before_admission: MockHook,
+    /// Runs once the next admission committed, before it returns.
+    #[cfg(test)]
+    pub after_admission: MockHook,
+    /// Runs inside the next read of one address's mitigations.
+    #[cfg(test)]
+    pub on_history_read: MockHook,
+    /// Runs inside the next ban lookup by external ID.
+    #[cfg(test)]
+    pub on_ban_lookup: MockHook,
     /// Runs inside the next direct audit write.
     #[cfg(test)]
     pub on_audit: MockHook,
@@ -62,7 +86,7 @@ pub struct MockRepository {
     /// Runs inside the next safelist lookup, as time or the fence moves on.
     #[cfg(test)]
     pub on_safelist_read: MockHook,
-    /// Runs inside the next read of a POP's owners for a withdrawal.
+    /// Runs after the next read of a POP's owners, before it returns.
     #[cfg(test)]
     pub on_owner_read: MockHook,
     /// An unban plan commits, but its acknowledgement is lost.
@@ -344,6 +368,22 @@ impl MockRepository {
             fail_unban_commit: Default::default(),
             #[cfg(test)]
             on_safelist_read: Default::default(),
+            #[cfg(test)]
+            before_withdrawal_finish: Default::default(),
+            #[cfg(test)]
+            after_withdrawal_finish: Default::default(),
+            #[cfg(test)]
+            on_quota_read: Default::default(),
+            #[cfg(test)]
+            on_pending_read: Default::default(),
+            #[cfg(test)]
+            before_admission: Default::default(),
+            #[cfg(test)]
+            after_admission: Default::default(),
+            #[cfg(test)]
+            on_history_read: Default::default(),
+            #[cfg(test)]
+            on_ban_lookup: Default::default(),
             #[cfg(test)]
             on_owner_read: Default::default(),
             #[cfg(test)]
@@ -1145,6 +1185,8 @@ impl RepositoryTrait for MockRepository {
         {
             return Err(PrefixdError::Internal("seeded ban read failure".into()));
         }
+        #[cfg(test)]
+        run_once(&self.on_ban_lookup);
         let events = self.events.lock().unwrap();
         // Find the most recent ban event with matching source and external_id
         Ok(events
@@ -1250,9 +1292,10 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn active_mitigations_for_pop(&self, pop: &str) -> Result<Vec<Mitigation>> {
+        let owners = self.active_mitigation_inventory(Some(pop)).await;
         #[cfg(test)]
         run_once(&self.on_owner_read);
-        self.active_mitigation_inventory(Some(pop)).await
+        owners
     }
 
     async fn active_mitigation_inventory(&self, pop: Option<&str>) -> Result<Vec<Mitigation>> {
@@ -1346,6 +1389,8 @@ impl RepositoryTrait for MockRepository {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>> {
+        #[cfg(test)]
+        run_once(&self.on_pending_read);
         Ok(self
             .withdrawals
             .lock()
@@ -1355,7 +1400,11 @@ impl RepositoryTrait for MockRepository {
             .cloned())
     }
 
-    async fn finish_withdrawal(&self, request: &WithdrawalRequest) -> Result<Option<Mitigation>> {
+    async fn finish_withdrawal(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Option<Mitigation>> {
         let mut mitigations = self.mitigations.lock().unwrap();
         let mut withdrawals = self.withdrawals.lock().unwrap();
         let Some(pending) = withdrawals.iter_mut().find(|r| {
@@ -1375,16 +1424,21 @@ impl RepositoryTrait for MockRepository {
         }) else {
             return Ok(None);
         };
+        let mut audit = self.audit.lock().unwrap();
+        #[cfg(test)]
+        run_once(&self.before_withdrawal_finish);
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         if pending.is_expiry() {
             mitigation.expire();
         } else {
             mitigation.withdraw(Some(pending.reason.clone()));
         }
-        self.audit
-            .lock()
-            .unwrap()
-            .push(pending.audit_entry(mitigation));
+        audit.push(pending.audit_entry(mitigation));
         pending.completed_at = Some(Utc::now());
+        #[cfg(test)]
+        run_once(&self.after_withdrawal_finish);
         Ok(Some(mitigation.clone()))
     }
 
@@ -1431,6 +1485,8 @@ impl RepositoryTrait for MockRepository {
                 m.status
             )));
         }
+        #[cfg(test)]
+        run_once(&self.before_admission);
         // Snapshot before the admission locks, as PostgreSQL reads events inside its lock.
         let detector_events = self.detector_event_ids();
         let mut mitigations = self.mitigations.lock().unwrap();
@@ -1651,6 +1707,8 @@ impl RepositoryTrait for MockRepository {
             .lock()
             .unwrap()
             .push(AuditEntry::mitigation_created(m, actor));
+        #[cfg(test)]
+        run_once(&self.after_admission);
         Ok(())
     }
 
@@ -2003,6 +2061,8 @@ impl RepositoryTrait for MockRepository {
 
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32> {
         #[cfg(test)]
+        run_once(&self.on_quota_read);
+        #[cfg(test)]
         if self
             .fail_quota_reads
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2230,6 +2290,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn list_mitigations_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<Mitigation>> {
+        #[cfg(test)]
+        run_once(&self.on_history_read);
         let mitigations = self.mitigations.lock().unwrap();
         Ok(mitigations
             .iter()
@@ -3036,7 +3098,7 @@ mod unban_plan_tests {
         assert_eq!(row.unban_hold_until, target.unban_hold_until);
         // The pending request still completes under its stored version token.
         let completed = repo
-            .finish_withdrawal(&commit.requests[0])
+            .finish_withdrawal(&commit.requests[0], None)
             .await
             .unwrap()
             .expect("pending intent must still complete");

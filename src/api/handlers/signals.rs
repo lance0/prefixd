@@ -596,9 +596,12 @@ async fn process_alertmanager_alert(
     // Delegate to the existing event ingestion pipeline
     match input.action.as_str() {
         "unban" => {
-            match handle_unban_with_selection(state.clone(), grant, input, UnbanSelection::Episode)
-                .await
-            {
+            let unban = async {
+                let turn = state.fence.begin_turn().map_err(AppError)?;
+                let episode = UnbanSelection::Episode;
+                handle_unban_with_selection(state.clone(), grant, input, episode, turn).await
+            };
+            match unban.await {
                 // `withdrawn`, `unban_deferred` or `no_active_mitigation`, as the unban answered.
                 Ok((_status, Json(resp))) => Ok(AlertmanagerAlertResult {
                     announcement_outcome: resp.announcement_outcome,
@@ -1121,7 +1124,10 @@ async fn ingest_fastnetmon_hostgroup(
         }
         "unban" => {
             let external_id = input.event_id.clone().unwrap_or_default();
-            // Look the ban up in its own lifecycle turn. A ban in admission
+            // Begun before the lookup, so a ban another controller has since
+            // replaced never selects this unban's victim.
+            let turn = state.fence.begin_turn().map_err(AppError)?;
+            // Look the ban up in its own lifecycle lock. A ban in admission
             // holds the lock until its event is stored, so this waits for it
             // instead of missing it. The shared unban path takes the lock
             // again; a ban seen here is already committed.
@@ -1131,8 +1137,9 @@ async fn ingest_fastnetmon_hostgroup(
                     .repo
                     .find_ban_event_by_external_id(grant.source(), &external_id)
                     .await
-            }
-            .map_err(|error| {
+            };
+            turn.ensure().map_err(AppError)?;
+            let ban = ban.map_err(|error| {
                 tracing::warn!(%error, source = %grant.source(), "hostgroup unban ban lookup failed");
                 AppError(PrefixdError::UnbanStorageUnavailable)
             })?;
@@ -1151,7 +1158,7 @@ async fn ingest_fastnetmon_hostgroup(
                 ));
             };
             input.victim_ip = ban.victim_ip;
-            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode).await
+            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode, turn).await
         }
         _ => Err(invalid(
             "a total-hostgroup alert's action must be \"ban\" or \"unban\"",

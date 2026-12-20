@@ -1380,7 +1380,11 @@ impl RepositoryTrait for Repository {
         .await?)
     }
 
-    async fn finish_withdrawal(&self, request: &WithdrawalRequest) -> Result<Option<Mitigation>> {
+    async fn finish_withdrawal(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Option<Mitigation>> {
         let mut transaction = self.pool.begin().await?;
         let pending = sqlx::query_as::<_, WithdrawalRequest>(
             "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND mitigation_id = $2 AND completed_at IS NULL AND pop = $3 AND target_id IS NOT DISTINCT FROM $4 FOR UPDATE",
@@ -1428,6 +1432,11 @@ impl RepositoryTrait for Repository {
             .bind(serde_json::to_string(&entry.details)?)
             .execute(&mut *transaction)
             .await?;
+        // Last, after every lock wait: dropping the transaction keeps the
+        // request pending. COMMIT itself cannot be recalled.
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         transaction.commit().await?;
         Ok(Some(mitigation))
     }
@@ -4142,7 +4151,7 @@ mod unban_plan_under_lock {
         assert_eq!(row.unban_hold_until, target.unban_hold_until);
         // The retried intent still completes under its stored version token.
         let completed = repo
-            .finish_withdrawal(&commit.requests[0])
+            .finish_withdrawal(&commit.requests[0], None)
             .await
             .unwrap()
             .expect("pending intent must still complete");
@@ -4257,15 +4266,15 @@ mod unban_plan_under_lock {
         ] {
             let target = mitigation(now, victim);
             repo.insert_mitigation(&target).await.unwrap();
-            let fence = ControllerFence::new(true);
-            let epoch = fence.epoch().unwrap();
-            let persist = |epoch| {
-                let (repo, target, fence) = (&repo, &target, &fence);
+            let fence = std::sync::Arc::new(ControllerFence::new(true));
+            let turn = fence.begin_turn().unwrap();
+            let persist = |turn: crate::fence::Turn| {
+                let (repo, target) = (&repo, &target);
                 async move {
-                    let held = Some((fence, epoch));
+                    let held = Some(turn.held());
                     if safelisted {
                         crate::domain::request_safelisted_withdrawal(
-                            repo, false, target, None, held,
+                            repo, false, target, None, &turn,
                         )
                         .await
                     } else {
@@ -4294,7 +4303,7 @@ mod unban_plan_under_lock {
             let outcome = while_waiting(
                 &pool,
                 "SELECT mitigation_id FROM mitigations%FOR UPDATE%",
-                persist(epoch),
+                persist(turn),
                 async {
                     fence.set(false);
                     fence.set(regained);
@@ -4314,7 +4323,7 @@ mod unban_plan_under_lock {
             // Losing it during the owner read refuses before the row lock,
             // which the barrier still holds: only its table lock is released.
             fence.set(true);
-            let epoch = fence.epoch().unwrap();
+            let turn = fence.begin_turn().unwrap();
             let mut barrier = pool.begin().await.unwrap();
             sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
                 .bind(target.mitigation_id)
@@ -4325,7 +4334,7 @@ mod unban_plan_under_lock {
                 .execute(&mut *barrier)
                 .await
                 .unwrap();
-            let outcome = while_waiting(&pool, "%FROM mitigations%", persist(epoch), async {
+            let outcome = while_waiting(&pool, "%FROM mitigations%", persist(turn), async {
                 fence.set(false);
                 fence.set(regained);
                 sqlx::raw_sql("ROLLBACK TO SAVEPOINT reads")
@@ -4339,8 +4348,114 @@ mod unban_plan_under_lock {
             barrier.rollback().await.unwrap();
 
             fence.set(true);
-            persist(fence.epoch().unwrap()).await.unwrap();
+            persist(fence.begin_turn().unwrap()).await.unwrap();
             assert!(pending().await, "{victim}");
+        }
+
+        // Completion checks the fence after its last lock wait. A controller
+        // that lost it there, whether its delete applied or the row was
+        // local-only, leaves the row active and the same request pending, and
+        // its next turn completes it once.
+        for (index, (remote, held, regained)) in [
+            (true, "withdrawal_requests", true),
+            (true, "mitigations", false),
+            (false, "withdrawal_requests", false),
+            (false, "mitigations", true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let case = format!("remote {remote}, waiting for {held}, regained {regained}");
+            let target = mitigation(now, &format!("203.0.113.{}", 30 + index));
+            repo.insert_mitigation(&target).await.unwrap();
+            let request = crate::domain::request_withdrawal(
+                &repo,
+                &target,
+                false,
+                "operator",
+                "alice",
+                "investigated".into(),
+                remote,
+                None,
+            )
+            .await
+            .unwrap();
+            let speaker = crate::bgp::MockAnnouncer::new();
+            let rule = crate::domain::mitigation_rule(&target).unwrap();
+            crate::bgp::FlowSpecWriter::announce(&speaker, &rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            let complete = async |turn: crate::fence::Turn| {
+                if remote {
+                    let policy = crate::bgp::RetryPolicy::Durable;
+                    crate::domain::execute_withdrawal(
+                        &repo, &speaker, false, &request, None, policy, &turn,
+                    )
+                    .await
+                } else {
+                    let held = Some(turn.held());
+                    crate::domain::complete_local_withdrawal(&repo, &request, None, held).await
+                }
+            };
+            let audited = async || {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM audit_log WHERE target_id = $1 AND action = 'withdraw'",
+                )
+                .bind(target.mitigation_id.to_string())
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+            };
+            let fence = std::sync::Arc::new(ControllerFence::new(true));
+            let mut barrier = pool.begin().await.unwrap();
+            sqlx::query(AssertSqlSafe(format!(
+                "SELECT 1 FROM {held} WHERE mitigation_id = $1 FOR UPDATE"
+            )))
+            .bind(target.mitigation_id)
+            .execute(&mut *barrier)
+            .await
+            .unwrap();
+            let waiting = if held == "mitigations" {
+                "UPDATE mitigations SET status%"
+            } else {
+                "SELECT * FROM withdrawal_requests%FOR UPDATE%"
+            };
+            let outcome = while_waiting(
+                &pool,
+                waiting,
+                complete(fence.begin_turn().unwrap()),
+                async {
+                    fence.set(false);
+                    fence.set(regained);
+                    barrier.rollback().await.unwrap();
+                },
+            )
+            .await;
+            assert!(
+                matches!(outcome, Err(PrefixdError::Standby)),
+                "{case}: {outcome:?}"
+            );
+            let stored = repo.get_mitigation(target.mitigation_id).await.unwrap();
+            let stored = stored.unwrap();
+            assert!(stored.is_active(), "{case}");
+            assert_eq!(stored.updated_at, target.updated_at, "{case}");
+            let pending = repo.pending_withdrawals(Some(POP)).await.unwrap();
+            let pending: Vec<_> = pending
+                .iter()
+                .filter(|pending| pending.mitigation_id == target.mitigation_id)
+                .collect();
+            assert_eq!(pending.len(), 1, "{case}");
+            assert_eq!(pending[0].operation_id, request.operation_id, "{case}");
+            assert_eq!(audited().await, 0, "{case}");
+
+            fence.set(true);
+            let fresh = fence.begin_turn().unwrap();
+            assert!(
+                !complete(fresh.clone()).await.unwrap().is_active(),
+                "{case}"
+            );
+            assert_eq!(audited().await, 1, "{case}");
+            assert_eq!(speaker.announced_count().await, usize::from(!remote));
         }
 
         // A controller that lost the fence after its first write, and took it

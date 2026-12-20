@@ -62,10 +62,10 @@ impl FlowSpecWriter for Fake {
     async fn validate_scope(&self, _: Option<&VpnFlowSpecIdentity>) -> Result<()> {
         Ok(())
     }
-    async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+    async fn announce(&self, _: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {
         panic!("no ordinary add fallback")
     }
-    async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+    async fn withdraw(&self, _: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
         panic!("no ordinary delete fallback")
     }
 }

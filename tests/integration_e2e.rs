@@ -219,6 +219,7 @@ async fn test_e2e_withdrawal_removes_from_rib() {
                 .iter()
                 .find(|rule| rule.nlri.dst_prefix == "203.0.113.11/32")
                 .unwrap(),
+            common::authority::turn(),
         )
         .await
         .expect("retrying deletion of an absent rule must succeed");

@@ -599,17 +599,26 @@ mod tests {
         ) -> crate::error::Result<()> {
             Ok(())
         }
-        async fn announce(&self, _rule: &FlowSpecRule) -> crate::error::Result<()> {
+        async fn announce(
+            &self,
+            _rule: &FlowSpecRule,
+            _auth: crate::bgp::AddAuth<'_>,
+        ) -> crate::error::Result<()> {
             self.rpc()
         }
         async fn announce_leased(
             &self,
             _rule: &FlowSpecRule,
             _lease_seconds: u32,
+            _auth: crate::bgp::AddAuth<'_>,
         ) -> crate::error::Result<LeaseGeneration> {
             self.rpc()
         }
-        async fn withdraw(&self, _rule: &FlowSpecRule) -> crate::error::Result<()> {
+        async fn withdraw(
+            &self,
+            _rule: &FlowSpecRule,
+            _turn: &crate::fence::Turn,
+        ) -> crate::error::Result<()> {
             self.rpc()
         }
     }
@@ -1388,6 +1397,8 @@ mod tests {
         fixture.assert_no_mutations().await;
         let mut settings = Fixture::settings();
         settings.mode = OperationMode::Enforced;
+        // Its own POP label: tests without the metrics lock also create rules.
+        settings.pop = "preview-metrics".into();
         let fixture = Fixture::new(settings, FlowSpecMatchSupport::ALL);
         let created = crate::observability::metrics::MITIGATIONS_CREATED
             .with_label_values(&["discard", &fixture.state.settings.pop]);

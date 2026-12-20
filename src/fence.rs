@@ -16,9 +16,9 @@ use sqlx::postgres::{PgConnectOptions, PgConnection};
 use tokio::sync::watch;
 
 use crate::bgp::{
-    AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, DaemonHealthObserver,
-    ExportObserver, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter,
-    InjectionLeases, LeaseGeneration, PeerObserver,
+    AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker,
+    DaemonHealthObserver, ExportObserver, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader,
+    FlowSpecWriter, InjectionLeases, LeaseGeneration, PeerObserver,
 };
 use crate::domain::{FlowSpecNlri, FlowSpecRule};
 use crate::error::{PrefixdError, Result};
@@ -134,6 +134,100 @@ impl ControllerFence {
     }
 }
 
+/// One ownership of the controller fence, taken before the first read that
+/// selects a mutation and carried to every speaker call and commit it leads to.
+/// Losing the fence ends it for good: a controller that takes the fence back
+/// must begin a new turn and read again. Clone it only to move the same turn
+/// into detached work.
+#[derive(Clone)]
+pub struct Turn {
+    fence: Arc<ControllerFence>,
+    epoch: u64,
+}
+
+impl ControllerFence {
+    /// `Standby` without the fence.
+    pub fn begin_turn(self: &Arc<Self>) -> Result<Turn> {
+        Ok(Turn {
+            epoch: self.epoch()?,
+            fence: self.clone(),
+        })
+    }
+}
+
+impl Turn {
+    /// `Standby` once the fence was lost, even if this controller holds it again.
+    pub fn ensure(&self) -> Result<()> {
+        self.fence.ensure_epoch(self.epoch)
+    }
+
+    /// Also refuses a turn of another fence, whose equal epoch proves nothing.
+    pub fn ensure_for(&self, expected: &Arc<ControllerFence>) -> Result<()> {
+        if !Arc::ptr_eq(&self.fence, expected) {
+            return Err(PrefixdError::Standby);
+        }
+        self.ensure()
+    }
+
+    /// What to answer for a failed decision. A refusal read in a turn that
+    /// ended is not this controller's to give, so it becomes `Standby`. A
+    /// committed retirement, and an error that decided nothing, are kept.
+    pub fn refuse(&self, error: PrefixdError) -> PrefixdError {
+        if matches!(error, PrefixdError::RetiredAtAdmission(_))
+            || crate::domain::EventOutcome::of_refusal(&error).is_none()
+        {
+            return error;
+        }
+        self.ensure().err().unwrap_or(error)
+    }
+
+    /// The same turn for a repository check before COMMIT.
+    pub(crate) fn held(&self) -> HeldEpoch<'_> {
+        (&self.fence, self.epoch)
+    }
+
+    /// Resolves once this turn has ended. It compares epochs, so a loss and
+    /// regain between two polls still ends the turn.
+    pub async fn lost(&self) {
+        // Subscribe first: a loss after the check below wakes `changed`.
+        let mut changes = self.fence.subscribe();
+        while self.ensure().is_ok() {
+            if changes.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// A standalone fence nothing takes away, for tests that are not about it.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::{ControllerFence, Turn};
+    use crate::bgp::AddAuth;
+    use std::sync::{Arc, LazyLock};
+
+    static TURN: LazyLock<Turn> =
+        LazyLock::new(|| Arc::new(ControllerFence::new(true)).begin_turn().unwrap());
+
+    pub(crate) fn turn() -> &'static Turn {
+        &TURN
+    }
+
+    pub(crate) fn fence() -> Arc<ControllerFence> {
+        TURN.fence.clone()
+    }
+
+    /// An add whose mitigation has an hour left.
+    pub(crate) fn auth() -> AddAuth<'static> {
+        auth_in(turn())
+    }
+
+    pub(crate) fn auth_in(turn: &Turn) -> AddAuth<'_> {
+        let expires_at = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+        AddAuth::new(turn, expires_at, &crate::clock::SystemClock)
+    }
+}
+
 /// Open a dedicated fence session outside the pool and try the lock once.
 /// `None` means another session holds it.
 pub async fn try_acquire(options: &PgConnectOptions, key: i64) -> Result<Option<PgConnection>> {
@@ -209,7 +303,8 @@ pub async fn maintain(
     }
 }
 
-/// The one speaker-mutation choke point: no RPC starts without the fence.
+/// Refuses a mutation whose turn ended, or belongs to another fence, before any
+/// preparatory work. The backend checks the turn again at each attempt.
 /// Reads and observations pass through, so standby health stays observable.
 pub struct FencedAnnouncer {
     inner: Arc<dyn FlowSpecAnnouncer>,
@@ -239,46 +334,48 @@ impl FlowSpecWriter for FencedAnnouncer {
         self.inner.matches_nlri(left, right)
     }
 
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.fence.ensure_active()?;
-        self.inner.announce(rule).await
+    async fn announce(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()> {
+        auth.turn().ensure_for(&self.fence)?;
+        self.inner.announce(rule, auth).await
     }
 
     async fn announce_leased(
         &self,
         rule: &FlowSpecRule,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
-        self.fence.ensure_active()?;
-        self.inner.announce_leased(rule, lease_seconds).await
+        auth.turn().ensure_for(&self.fence)?;
+        self.inner.announce_leased(rule, lease_seconds, auth).await
     }
 
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.fence.ensure_active()?;
-        self.inner.withdraw(rule).await
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()> {
+        turn.ensure_for(&self.fence)?;
+        self.inner.withdraw(rule, turn).await
     }
 
     // The bounded variants forward to the inner speaker's own overrides; the
     // trait defaults would wrap the inner retrying path instead.
-    async fn announce_bounded(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.fence.ensure_active()?;
-        self.inner.announce_bounded(rule).await
+    async fn announce_bounded(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()> {
+        auth.turn().ensure_for(&self.fence)?;
+        self.inner.announce_bounded(rule, auth).await
     }
 
     async fn announce_leased_bounded(
         &self,
         rule: &FlowSpecRule,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
-        self.fence.ensure_active()?;
+        auth.turn().ensure_for(&self.fence)?;
         self.inner
-            .announce_leased_bounded(rule, lease_seconds)
+            .announce_leased_bounded(rule, lease_seconds, auth)
             .await
     }
 
-    async fn withdraw_bounded(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.fence.ensure_active()?;
-        self.inner.withdraw_bounded(rule).await
+    async fn withdraw_bounded(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()> {
+        turn.ensure_for(&self.fence)?;
+        self.inner.withdraw_bounded(rule, turn).await
     }
 }
 
@@ -437,33 +534,49 @@ impl InjectionLeases for FencedAnnouncer {
 
 #[async_trait]
 impl BlackholeSpeaker for FencedAnnouncer {
-    async fn announce_blackhole(&self, route: &BlackholeRoute) -> Result<AddOutcome> {
-        self.fence.ensure_active()?;
-        self.inner_blackhole()?.announce_blackhole(route).await
+    async fn announce_blackhole(
+        &self,
+        route: &BlackholeRoute,
+        auth: AddAuth<'_>,
+    ) -> Result<AddOutcome> {
+        auth.turn().ensure_for(&self.fence)?;
+        self.inner_blackhole()?
+            .announce_blackhole(route, auth)
+            .await
     }
 
     async fn announce_leased_blackhole(
         &self,
         route: &BlackholeRoute,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
-        self.fence.ensure_active()?;
+        auth.turn().ensure_for(&self.fence)?;
         self.inner_blackhole()?
-            .announce_leased_blackhole(route, lease_seconds)
+            .announce_leased_blackhole(route, lease_seconds, auth)
             .await
     }
 
-    async fn withdraw_blackhole(&self, prefix: &ipnet::IpNet, owner: &str) -> Result<()> {
-        self.fence.ensure_active()?;
+    async fn withdraw_blackhole(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &Turn,
+    ) -> Result<()> {
+        turn.ensure_for(&self.fence)?;
         self.inner_blackhole()?
-            .withdraw_blackhole(prefix, owner)
+            .withdraw_blackhole(prefix, owner, turn)
             .await
     }
 
-    async fn announce_blackhole_bounded(&self, route: &BlackholeRoute) -> Result<AddOutcome> {
-        self.fence.ensure_active()?;
+    async fn announce_blackhole_bounded(
+        &self,
+        route: &BlackholeRoute,
+        auth: AddAuth<'_>,
+    ) -> Result<AddOutcome> {
+        auth.turn().ensure_for(&self.fence)?;
         self.inner_blackhole()?
-            .announce_blackhole_bounded(route)
+            .announce_blackhole_bounded(route, auth)
             .await
     }
 
@@ -471,17 +584,23 @@ impl BlackholeSpeaker for FencedAnnouncer {
         &self,
         route: &BlackholeRoute,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
-        self.fence.ensure_active()?;
+        auth.turn().ensure_for(&self.fence)?;
         self.inner_blackhole()?
-            .announce_leased_blackhole_bounded(route, lease_seconds)
+            .announce_leased_blackhole_bounded(route, lease_seconds, auth)
             .await
     }
 
-    async fn withdraw_blackhole_bounded(&self, prefix: &ipnet::IpNet, owner: &str) -> Result<()> {
-        self.fence.ensure_active()?;
+    async fn withdraw_blackhole_bounded(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &Turn,
+    ) -> Result<()> {
+        turn.ensure_for(&self.fence)?;
         self.inner_blackhole()?
-            .withdraw_blackhole_bounded(prefix, owner)
+            .withdraw_blackhole_bounded(prefix, owner, turn)
             .await
     }
 
@@ -511,6 +630,41 @@ mod tests {
         assert_eq!(fence.with_observation_epoch(|epoch| epoch), Some(1));
     }
 
+    /// A turn ends with the fence it was begun on and never comes back, whether
+    /// the loss came before anyone waited, during the wait, or was already over
+    /// when the waiter looked.
+    #[tokio::test]
+    async fn a_turn_ends_at_the_first_loss_whenever_it_is_seen() {
+        use futures_util::FutureExt as _;
+        for regained in [false, true] {
+            let fence = Arc::new(ControllerFence::new(true));
+            let turn = fence.begin_turn().unwrap();
+            let mut waiting = Box::pin(turn.lost());
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            // Taking a held fence again is no loss.
+            fence.set(true);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            turn.ensure().unwrap();
+            turn.ensure_for(&fence).unwrap();
+
+            fence.set(false);
+            fence.set(regained);
+            assert!(futures_util::poll!(&mut waiting).is_ready());
+            assert!(matches!(turn.ensure(), Err(PrefixdError::Standby)));
+            assert!(matches!(
+                turn.ensure_for(&fence),
+                Err(PrefixdError::Standby)
+            ));
+            // Nothing changes any more, so only the check itself can end this.
+            assert!(turn.lost().now_or_never().is_some());
+            assert!(turn.clone().lost().now_or_never().is_some());
+            assert_eq!(fence.begin_turn().is_ok(), regained);
+            if regained {
+                fence.begin_turn().unwrap().ensure().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn fence_lock_key_is_pinned() {
         assert_eq!(
@@ -526,7 +680,9 @@ mod tests {
     #[tokio::test]
     async fn standby_writer_sends_no_rpc_but_still_reads() {
         let inner = Arc::new(crate::bgp::MockAnnouncer::new());
-        let fence = Arc::new(ControllerFence::new(false));
+        let fence = Arc::new(ControllerFence::new(true));
+        let old = fence.begin_turn().unwrap();
+        fence.set(false);
         let writer = FencedAnnouncer::new(inner.clone(), fence.clone());
         let rule = FlowSpecRule::new(
             FlowSpecNlri {
@@ -538,25 +694,37 @@ mod tests {
             crate::domain::FlowSpecAction::discard(),
         );
         assert!(matches!(
-            writer.announce(&rule).await,
+            writer.announce(&rule, fixture::auth_in(&old)).await,
             Err(PrefixdError::Standby)
         ));
         assert!(matches!(
-            writer.withdraw(&rule).await,
+            writer.withdraw(&rule, &old).await,
             Err(PrefixdError::Standby)
         ));
         assert_eq!(inner.announced_count().await, 0);
         assert!(writer.reader().is_some() && writer.peer_observer().is_some());
         assert_eq!(writer.match_support(), FlowSpecMatchSupport::ALL);
         fence.set(true);
-        writer.announce(&rule).await.unwrap();
+        // Holding the fence again does not revive work from before the loss.
+        assert!(matches!(
+            writer.announce(&rule, fixture::auth_in(&old)).await,
+            Err(PrefixdError::Standby)
+        ));
+        assert_eq!(inner.announced_count().await, 0);
+        let fresh = fence.begin_turn().unwrap();
+        writer
+            .announce(&rule, fixture::auth_in(&fresh))
+            .await
+            .unwrap();
         assert_eq!(inner.announced_count().await, 1);
     }
 
     #[tokio::test]
     async fn standby_blackhole_writes_send_no_rpc_but_still_read() {
         let inner = Arc::new(crate::bgp::MockAnnouncer::new());
-        let fence = Arc::new(ControllerFence::new(false));
+        let fence = Arc::new(ControllerFence::new(true));
+        let turn = fence.begin_turn().unwrap();
+        fence.set(false);
         let writer = FencedAnnouncer::new(inner.clone(), fence.clone());
         let fenced = writer.blackhole().expect("capability passes through");
         assert!((&writer as &dyn FlowSpecAnnouncer).capabilities().blackhole);
@@ -574,16 +742,22 @@ mod tests {
         .unwrap();
         let stored = || async { inner.list_blackholes().await.unwrap().routes.len() };
         assert!(matches!(
-            fenced.announce_blackhole(&route).await,
+            fenced
+                .announce_blackhole(&route, fixture::auth_in(&turn))
+                .await,
             Err(PrefixdError::Standby)
         ));
         assert_eq!(stored().await, 0, "standby announce reached the speaker");
         fence.set(true);
-        fenced.announce_blackhole(&route).await.unwrap();
+        let turn = fence.begin_turn().unwrap();
+        fenced
+            .announce_blackhole(&route, fixture::auth_in(&turn))
+            .await
+            .unwrap();
         assert_eq!(stored().await, 1);
         fence.set(false);
         assert!(matches!(
-            fenced.withdraw_blackhole(&route.prefix(), "").await,
+            fenced.withdraw_blackhole(&route.prefix(), "", &turn).await,
             Err(PrefixdError::Standby)
         ));
         assert_eq!(stored().await, 1, "standby withdraw reached the speaker");
@@ -599,7 +773,9 @@ mod tests {
         .unwrap()
         .with_owner("prefixd.test.0000000000000000");
         assert!(matches!(
-            fenced.announce_leased_blackhole(&leased, 60).await,
+            fenced
+                .announce_leased_blackhole(&leased, 60, fixture::auth_in(&turn))
+                .await,
             Err(PrefixdError::Standby)
         ));
         let leases = writer
@@ -612,8 +788,9 @@ mod tests {
                 .blackhole_lease
         );
         fence.set(true);
+        let turn = fence.begin_turn().unwrap();
         let generation = fenced
-            .announce_leased_blackhole(&leased, 60)
+            .announce_leased_blackhole(&leased, 60, fixture::auth_in(&turn))
             .await
             .unwrap()
             .0;
@@ -661,42 +838,65 @@ mod tests {
 
     #[async_trait]
     impl FlowSpecWriter for PathRecorder {
-        async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn announce(&self, _: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {
             Err(self.durable().await)
         }
-        async fn announce_bounded(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn announce_bounded(
+            &self,
+            _: &FlowSpecRule,
+            _auth: crate::bgp::AddAuth<'_>,
+        ) -> Result<()> {
             Err(self.bounded().await)
         }
-        async fn announce_leased(&self, _: &FlowSpecRule, _: u32) -> Result<LeaseGeneration> {
+        async fn announce_leased(
+            &self,
+            _: &FlowSpecRule,
+            _: u32,
+            _auth: crate::bgp::AddAuth<'_>,
+        ) -> Result<LeaseGeneration> {
             Err(self.durable().await)
         }
         async fn announce_leased_bounded(
             &self,
             _: &FlowSpecRule,
             _: u32,
+            _auth: crate::bgp::AddAuth<'_>,
         ) -> Result<LeaseGeneration> {
             Err(self.bounded().await)
         }
-        async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, _: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
             Err(self.durable().await)
         }
-        async fn withdraw_bounded(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn withdraw_bounded(
+            &self,
+            _: &FlowSpecRule,
+            _turn: &crate::fence::Turn,
+        ) -> Result<()> {
             Err(self.bounded().await)
         }
     }
 
     #[async_trait]
     impl BlackholeSpeaker for PathRecorder {
-        async fn announce_blackhole(&self, _: &BlackholeRoute) -> Result<AddOutcome> {
+        async fn announce_blackhole(
+            &self,
+            _: &BlackholeRoute,
+            _auth: crate::bgp::AddAuth<'_>,
+        ) -> Result<AddOutcome> {
             Err(self.durable().await)
         }
-        async fn announce_blackhole_bounded(&self, _: &BlackholeRoute) -> Result<AddOutcome> {
+        async fn announce_blackhole_bounded(
+            &self,
+            _: &BlackholeRoute,
+            _auth: crate::bgp::AddAuth<'_>,
+        ) -> Result<AddOutcome> {
             Err(self.bounded().await)
         }
         async fn announce_leased_blackhole(
             &self,
             _: &BlackholeRoute,
             _: u32,
+            _auth: crate::bgp::AddAuth<'_>,
         ) -> Result<(LeaseGeneration, AddOutcome)> {
             Err(self.durable().await)
         }
@@ -704,13 +904,24 @@ mod tests {
             &self,
             _: &BlackholeRoute,
             _: u32,
+            _auth: crate::bgp::AddAuth<'_>,
         ) -> Result<(LeaseGeneration, AddOutcome)> {
             Err(self.bounded().await)
         }
-        async fn withdraw_blackhole(&self, _: &ipnet::IpNet, _: &str) -> Result<()> {
+        async fn withdraw_blackhole(
+            &self,
+            _: &ipnet::IpNet,
+            _: &str,
+            _turn: &crate::fence::Turn,
+        ) -> Result<()> {
             Err(self.durable().await)
         }
-        async fn withdraw_blackhole_bounded(&self, _: &ipnet::IpNet, _: &str) -> Result<()> {
+        async fn withdraw_blackhole_bounded(
+            &self,
+            _: &ipnet::IpNet,
+            _: &str,
+            _turn: &crate::fence::Turn,
+        ) -> Result<()> {
             Err(self.bounded().await)
         }
         async fn list_blackholes(&self) -> Result<BlackholeInventory> {
@@ -734,7 +945,9 @@ mod tests {
     async fn bounded_mutations_reach_the_inner_bounded_path_behind_the_fence() {
         use std::sync::atomic::Ordering::SeqCst;
         let inner = Arc::new(PathRecorder::default());
-        let fence = Arc::new(ControllerFence::new(false));
+        let fence = Arc::new(ControllerFence::new(true));
+        let old = fence.begin_turn().unwrap();
+        fence.set(false);
         let writer = FencedAnnouncer::new(inner.clone(), fence.clone());
         let rule = FlowSpecRule::new(
             FlowSpecNlri {
@@ -755,29 +968,64 @@ mod tests {
         let prefix = route.prefix();
         let blackhole = writer.blackhole().unwrap();
         macro_rules! each_bounded {
-            () => {
+            ($turn:expr) => {
                 vec![
-                    writer.announce_bounded(&rule).await.map(drop),
-                    writer.announce_leased_bounded(&rule, 60).await.map(drop),
-                    writer.withdraw_bounded(&rule).await,
-                    blackhole.announce_blackhole_bounded(&route).await.map(drop),
-                    blackhole
-                        .announce_leased_blackhole_bounded(&route, 60)
+                    writer
+                        .announce_bounded(&rule, fixture::auth_in($turn))
                         .await
                         .map(drop),
-                    blackhole.withdraw_blackhole_bounded(&prefix, "").await,
+                    writer
+                        .announce_leased_bounded(&rule, 60, fixture::auth_in($turn))
+                        .await
+                        .map(drop),
+                    writer.withdraw_bounded(&rule, $turn).await,
+                    blackhole
+                        .announce_blackhole_bounded(&route, fixture::auth_in($turn))
+                        .await
+                        .map(drop),
+                    blackhole
+                        .announce_leased_blackhole_bounded(&route, 60, fixture::auth_in($turn))
+                        .await
+                        .map(drop),
+                    blackhole
+                        .withdraw_blackhole_bounded(&prefix, "", $turn)
+                        .await,
                 ]
             };
         }
 
-        for result in each_bounded!() {
+        for result in each_bounded!(&old) {
+            assert!(matches!(result, Err(PrefixdError::Standby)), "{result:?}");
+        }
+        fence.set(true);
+        let fresh = fence.begin_turn().unwrap();
+        // Another fence's live turn has no say here, not even at this epoch.
+        let unrelated = Arc::new(ControllerFence::new(true));
+        unrelated.set(false);
+        unrelated.set(true);
+        let unrelated = unrelated.begin_turn().unwrap();
+        assert_eq!(unrelated.epoch, fresh.epoch);
+        let mut refused = each_bounded!(&unrelated);
+        let auth = || fixture::auth_in(&unrelated);
+        refused.extend([
+            writer.announce(&rule, auth()).await,
+            writer.announce_leased(&rule, 60, auth()).await.map(drop),
+            writer.withdraw(&rule, &unrelated).await,
+            blackhole.announce_blackhole(&route, auth()).await.map(drop),
+            blackhole
+                .announce_leased_blackhole(&route, 60, auth())
+                .await
+                .map(drop),
+            blackhole.withdraw_blackhole(&prefix, "", &unrelated).await,
+        ]);
+        assert_eq!(refused.len(), 12);
+        for result in refused {
             assert!(matches!(result, Err(PrefixdError::Standby)), "{result:?}");
         }
         assert_eq!(inner.durable.load(SeqCst) + inner.bounded.load(SeqCst), 0);
 
-        fence.set(true);
         let started = tokio::time::Instant::now();
-        let results = each_bounded!();
+        let results = each_bounded!(&fresh);
         assert_eq!(results.len(), 6);
         assert!(results.iter().all(Result::is_err));
         assert_eq!(inner.bounded.load(SeqCst), 6, "one bounded attempt each");

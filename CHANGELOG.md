@@ -200,9 +200,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   progress,** even if the same controller has taken the fence back. They save no
   new withdrawal, and a stale unban answers `503` without completing a
   withdrawal or recording an event outcome.
-- **A rule is never announced at or after its deadline.** New rules and repairs,
-  for FlowSpec and blackholes, check the expiry again after the last read before
-  the add.
+- **A controller that loses the fence and takes it back no longer acts on what it
+  read before.** It could restore a blackhole that another controller had
+  withdrawn, or delete a newer rule with the same match. Every FlowSpec and
+  blackhole add and delete, and every withdrawal's completion, now checks that
+  the fence was held without a break since the change was decided. A call in
+  flight is canceled when the fence is lost. A request already handed to the
+  connection can still reach the speaker, and the next pass corrects it.
+- **No add is started at or after its mitigation's expiry.** New rules and
+  repairs, for FlowSpec and blackholes, check it after the last read and again
+  before every attempt, so a capability probe, a wait for the connection or a
+  retry can no longer carry an add past its TTL.
 - **A stalled database can no longer hold up mitigation behind an unban for
   long.** All of an unban's reads share one five-second deadline.
 - **Alert destinations no longer delay or drop each other.** Each configured

@@ -543,6 +543,25 @@ Active status and creation notifications describe desired state, while successfu
 announcement metrics describe local RPC acceptance. This is not the full durable
 desired/acknowledged revision ledger or write-only recovery contract.
 
+Both backends check every FlowSpec and blackhole attempt right before they send
+it, after any VPN probe, client wait or retry delay:
+
+- The controller must still hold the fence it held when it read the state behind
+  the change. Losing the fence and taking it back does not count.
+- An add must be before its mitigation's expiry. An attempt gets the shorter of
+  its own deadline and the remaining lifetime. A delete has no expiry check.
+
+A call that loses either while it waits is canceled and is not retried. Before
+anything was sent, a lost fence is reported as standby, and an expiry or a
+timeout as not sent. A call that may have been sent is reported as unconfirmed.
+If an earlier attempt had an unknown outcome, its error is the one reported.
+
+Canceling is not proof that the speaker did nothing: a request the connection
+has already taken can still be applied after a takeover or an expiry. Neither
+speaker checks prefixd's fence, so the next pass reads the speaker and corrects
+it. Lease renewal does not need the fence. See
+[ADR 027](../adr/027-blackhole-mitigations.md#amendment-2026-12-19-fence-each-mitigation-attempt).
+
 Reconciliation reads the complete desired owner inventory for its POP. Malformed
 persisted rows fail the pass before repairs begin. Pending creation rows are
 excluded from repairs and status-active counts; expired and pending-withdrawal

@@ -395,10 +395,18 @@ async fn health_detail_probes_each_vpn_family_once_per_window() {
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             Ok(())
         }
-        async fn announce(&self, _: &FlowSpecRule) -> prefixd::error::Result<()> {
+        async fn announce(
+            &self,
+            _: &FlowSpecRule,
+            _auth: prefixd::bgp::AddAuth<'_>,
+        ) -> prefixd::error::Result<()> {
             panic!("health must not mutate")
         }
-        async fn withdraw(&self, _: &FlowSpecRule) -> prefixd::error::Result<()> {
+        async fn withdraw(
+            &self,
+            _: &FlowSpecRule,
+            _turn: &prefixd::fence::Turn,
+        ) -> prefixd::error::Result<()> {
             panic!("health must not mutate")
         }
     }
@@ -688,8 +696,14 @@ async fn reconciliation_and_withdrawal_reuse_the_saved_prefix_scope_snapshot() {
     let mut changed = prefix_settings();
     changed.bgp.default_scope = "NEXT4".into();
     let restarted = prefix_state(changed, repo.clone(), speaker.clone());
-    let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(restarted.clone());
+    let reconciler = ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(restarted.clone());
     reconciler.reconcile().await.unwrap();
 
     let repaired = speaker.list_active().await.unwrap();

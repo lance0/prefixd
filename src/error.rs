@@ -36,6 +36,12 @@ pub enum PrefixdError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// The speaker refused an admitted row's add, and the row was retired
+    /// locally. Unlike the other conflicts this reports committed work, so it
+    /// stays the answer after the controller's turn ended.
+    #[error("conflict: {0}")]
+    RetiredAtAdmission(String),
+
     /// Ownership is unavailable until immutable withdrawal intent completes.
     /// Manual operations retain 409; detector admission maps this to retryable 503.
     #[error("conflict: {route} has a pending withdrawal")]
@@ -293,6 +299,7 @@ impl PrefixdError {
             | Self::BanAdmissionChanged => StatusCode::SERVICE_UNAVAILABLE,
             Self::DuplicateEvent { .. }
             | Self::Conflict(_)
+            | Self::RetiredAtAdmission(_)
             | Self::PendingWithdrawal { .. }
             | Self::InjectionOwnerMismatch { .. } => StatusCode::CONFLICT,
             Self::GuardrailViolation(_) | Self::UnsupportedFlowSpecScope { .. } => {

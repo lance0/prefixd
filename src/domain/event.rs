@@ -250,6 +250,7 @@ impl EventOutcome {
                 Some(Self::GuardrailRejected)
             }
             PrefixdError::Conflict(_)
+            | PrefixdError::RetiredAtAdmission(_)
             | PrefixdError::PendingWithdrawal { .. }
             | PrefixdError::InjectionOwnerMismatch { .. } => Some(Self::Conflict),
             _ => None,

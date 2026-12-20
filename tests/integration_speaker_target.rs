@@ -139,13 +139,13 @@ impl FlowSpecAnnouncer for CountingSpeaker {
 }
 #[async_trait::async_trait]
 impl FlowSpecWriter for CountingSpeaker {
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn announce(&self, rule: &FlowSpecRule, auth: prefixd::bgp::AddAuth<'_>) -> Result<()> {
         self.adds.fetch_add(1, SeqCst);
-        self.inner.announce(rule).await
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &prefixd::fence::Turn) -> Result<()> {
         self.deletes.fetch_add(1, SeqCst);
-        self.inner.withdraw(rule).await
+        self.inner.withdraw(rule, turn).await
     }
 }
 #[async_trait::async_trait]
@@ -320,6 +320,7 @@ async fn legacy_adoption_preserves_requests_and_survives_repeated_migrations() {
         &completed,
         None,
         RetryPolicy::Durable,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -534,11 +535,17 @@ async fn bound_lifecycle_is_scoped_to_each_pop_and_reload_does_not_retarget() {
         .unwrap();
         assert_eq!(request.target_id, Some(binding.target_id()));
     }
-    ReconciliationLoop::new(ctx.repo.clone(), a.clone(), 30, false)
-        .with_app_state(a_state.clone())
-        .reconcile()
-        .await
-        .unwrap();
+    ReconciliationLoop::new(
+        ctx.repo.clone(),
+        a.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(a_state.clone())
+    .reconcile()
+    .await
+    .unwrap();
     assert_eq!(a.adds.load(SeqCst), 1);
     assert_eq!(a.deletes.load(SeqCst), 2);
     assert_eq!(b.calls(), 0);
@@ -577,11 +584,17 @@ async fn bound_lifecycle_is_scoped_to_each_pop_and_reload_does_not_retarget() {
             .len(),
         1
     );
-    ReconciliationLoop::new(ctx.repo.clone(), b.clone(), 30, false)
-        .with_app_state(b_state)
-        .reconcile()
-        .await
-        .unwrap();
+    ReconciliationLoop::new(
+        ctx.repo.clone(),
+        b.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(b_state)
+    .reconcile()
+    .await
+    .unwrap();
     assert_eq!(b.adds.load(SeqCst), 1);
     assert_eq!(b.deletes.load(SeqCst), 2);
     assert!(ctx.repo.pending_withdrawals(None).await.unwrap().is_empty());
@@ -681,11 +694,17 @@ async fn assert_lifecycle_rejected(
         assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
     }
     assert!(
-        ReconciliationLoop::new(state.repo.clone(), state.announcer.clone(), 30, false)
-            .with_app_state(state)
-            .reconcile()
-            .await
-            .is_err()
+        ReconciliationLoop::new(
+            state.repo.clone(),
+            state.announcer.clone(),
+            30,
+            false,
+            common::authority::fence()
+        )
+        .with_app_state(state)
+        .reconcile()
+        .await
+        .is_err()
     );
     assert_eq!(
         speaker.calls(),
@@ -730,10 +749,16 @@ async fn real_backend_without_matching_verified_state_never_reaches_rpc() {
     .unwrap();
     assert_lifecycle_rejected(state, &speaker, &row).await;
     assert!(
-        ReconciliationLoop::new(ctx.repo.clone(), speaker.clone(), 30, false)
-            .reconcile()
-            .await
-            .is_err()
+        ReconciliationLoop::new(
+            ctx.repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            common::authority::fence()
+        )
+        .reconcile()
+        .await
+        .is_err()
     );
     assert_eq!(
         speaker.calls(),
@@ -873,6 +898,7 @@ async fn fresh_queue_target_is_checked_before_rpc_and_finalization_even_during_a
             &request,
             Some(&a),
             RetryPolicy::Durable,
+            common::authority::turn()
         )
         .await
         .is_err()
@@ -885,6 +911,7 @@ async fn fresh_queue_target_is_checked_before_rpc_and_finalization_even_during_a
             &request,
             None,
             RetryPolicy::Durable,
+            common::authority::turn()
         )
         .await
         .is_err()
@@ -897,6 +924,7 @@ async fn fresh_queue_target_is_checked_before_rpc_and_finalization_even_during_a
             &request,
             Some(&b),
             RetryPolicy::Durable,
+            common::authority::turn()
         )
         .await
         .is_err()
@@ -909,6 +937,7 @@ async fn fresh_queue_target_is_checked_before_rpc_and_finalization_even_during_a
             &request,
             Some(&a),
             RetryPolicy::Durable,
+            common::authority::turn()
         )
         .await
         .is_err()
@@ -916,7 +945,7 @@ async fn fresh_queue_target_is_checked_before_rpc_and_finalization_even_during_a
     assert_eq!(speaker.calls(), 0);
     assert!(
         ctx.repo
-            .finish_withdrawal(&request)
+            .finish_withdrawal(&request, None)
             .await
             .unwrap()
             .is_none()
@@ -1020,6 +1049,7 @@ async fn documented_drained_transfer_preserves_completed_history_and_allows_rest
         &request,
         Some(&binding),
         RetryPolicy::Durable,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -1446,7 +1476,10 @@ async fn unknown_origin_tagging_is_audited_once_and_survives_migration_replay() 
     assert!(pending_after[0].speaker_delete_required);
     let speaker = MockAnnouncer::new();
     speaker
-        .announce(&prefixd::domain::mitigation_rule(&legacy).unwrap())
+        .announce(
+            &prefixd::domain::mitigation_rule(&legacy).unwrap(),
+            common::authority::auth(),
+        )
         .await
         .unwrap();
     let done = execute_withdrawal(
@@ -1456,6 +1489,7 @@ async fn unknown_origin_tagging_is_audited_once_and_survives_migration_replay() 
         &pending,
         None,
         RetryPolicy::Durable,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -1472,7 +1506,10 @@ async fn withdrawal_rule_kind_replay_keeps_every_request_flowspec() {
     for row in [&pending, &completed] {
         ctx.repo.insert_mitigation(row).await.unwrap();
         speaker
-            .announce(&prefixd::domain::mitigation_rule(row).unwrap())
+            .announce(
+                &prefixd::domain::mitigation_rule(row).unwrap(),
+                common::authority::auth(),
+            )
             .await
             .unwrap();
         requests.push(
@@ -1497,6 +1534,7 @@ async fn withdrawal_rule_kind_replay_keeps_every_request_flowspec() {
         &requests[1],
         None,
         RetryPolicy::Durable,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -1560,6 +1598,7 @@ async fn withdrawal_rule_kind_replay_keeps_every_request_flowspec() {
         &pending_after[0],
         None,
         RetryPolicy::Durable,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -1574,7 +1613,10 @@ async fn event_top_src_ports_replay_leaves_existing_events_null() {
     let row = mitigation("srcports", "203.0.113.30");
     ctx.repo.insert_mitigation(&row).await.unwrap();
     speaker
-        .announce(&prefixd::domain::mitigation_rule(&row).unwrap())
+        .announce(
+            &prefixd::domain::mitigation_rule(&row).unwrap(),
+            common::authority::auth(),
+        )
         .await
         .unwrap();
     // Simulate a database from before migration 017, with populated events.

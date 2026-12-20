@@ -58,18 +58,26 @@ impl prefixd::bgp::FlowSpecAnnouncer for Speaker {
 
 #[async_trait::async_trait]
 impl prefixd::bgp::FlowSpecWriter for Speaker {
-    async fn announce(&self, rule: &FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn announce(
+        &self,
+        rule: &FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
         self.added.lock().unwrap().push(rule.clone());
-        self.inner.announce(rule).await
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn withdraw(
+        &self,
+        rule: &FlowSpecRule,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
         self.deleted.lock().unwrap().push(rule.clone());
         if self.fail_deletes.load(SeqCst) {
             return Err(prefixd::error::PrefixdError::Internal(
                 "rustbgpd: DeleteFlowSpec RPC failed: DeadlineExceeded".into(),
             ));
         }
-        self.inner.withdraw(rule).await
+        self.inner.withdraw(rule, turn).await
     }
 }
 

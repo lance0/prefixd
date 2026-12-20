@@ -1,6 +1,9 @@
 //! Qualification against an owned, immutable GoBGP 4.10.0 fixture on Linux.
 //! Run `scripts/test-gobgp.sh`; no ambient speaker endpoint is accepted.
 #![cfg(target_os = "linux")]
+#[path = "common/authority.rs"]
+mod authority;
+
 #[path = "common/speaker_contract.rs"]
 mod contract;
 #[path = "common/gobgp.rs"]
@@ -31,8 +34,8 @@ async fn injected_paths_have_recent_age_across_reannouncement_and_withdrawal() {
     for _ in 0..2 {
         let before = chrono::Utc::now().timestamp();
         for rule in &rules {
-            speaker.announce(rule).await.unwrap();
-            speaker.announce(rule).await.unwrap();
+            speaker.announce(rule, authority::auth()).await.unwrap();
+            speaker.announce(rule, authority::auth()).await.unwrap();
         }
         contract::wait_inventory(&speaker, &rules).await.unwrap();
         for afi in [1, 2] {
@@ -47,7 +50,7 @@ async fn injected_paths_have_recent_age_across_reannouncement_and_withdrawal() {
             assert!((before..=after).contains(&age.seconds));
         }
         for (index, rule) in rules.iter().enumerate() {
-            speaker.withdraw(rule).await.unwrap();
+            speaker.withdraw(rule, authority::turn()).await.unwrap();
             contract::wait_inventory(&speaker, &rules[index + 1..])
                 .await
                 .unwrap();
@@ -63,7 +66,7 @@ async fn source_prefix_components_are_retained_in_both_families() {
     let speaker = fixture.connect().await;
     let rules = contract::source_prefix_rules();
     for rule in &rules {
-        speaker.announce(rule).await.unwrap();
+        speaker.announce(rule, authority::auth()).await.unwrap();
     }
     contract::wait_inventory(&speaker, &rules).await.unwrap();
     for afi in [1, 2] {
@@ -90,7 +93,7 @@ async fn source_prefix_components_are_retained_in_both_families() {
         assert_eq!(sources, expected);
     }
     for (index, rule) in rules.iter().enumerate() {
-        speaker.withdraw(rule).await.unwrap();
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
         contract::wait_inventory(&speaker, &rules[index + 1..])
             .await
             .unwrap();
@@ -106,7 +109,7 @@ async fn amplification_components_inject_read_and_delete() {
     // GoBGP's accepted local RIB after its own normalization (ADR 028 table).
     let rules = contract::amplification_rules();
     for rule in &rules {
-        speaker.announce(rule).await.unwrap();
+        speaker.announce(rule, authority::auth()).await.unwrap();
     }
     for afi in [1, 2] {
         // Per path: component type and its (operator, value) items after the prefix.
@@ -151,12 +154,12 @@ async fn amplification_components_inject_read_and_delete() {
         );
     }
     for rule in &rules {
-        speaker.withdraw(rule).await.unwrap();
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
     }
     // GoBGP's accepted TCP flags (type 9) terms, after the prefixes.
     let rules = contract::tcp_flags_rules();
     for rule in &rules {
-        speaker.announce(rule).await.unwrap();
+        speaker.announce(rule, authority::auth()).await.unwrap();
     }
     for afi in [1, 2] {
         type Components = Vec<(u32, Vec<(u32, u64)>)>;
@@ -195,7 +198,7 @@ async fn amplification_components_inject_read_and_delete() {
         );
     }
     for rule in &rules {
-        speaker.withdraw(rule).await.unwrap();
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
     }
     contract::run_amplification_contract(&speaker)
         .await
@@ -277,8 +280,9 @@ async fn action_reconciliation_rejects_port_order_alias_without_mutation() {
             .register_speaker_target(pop, &SpeakerTarget::from_config(&config).unwrap(), false)
             .await
             .unwrap();
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-            .with_speaker_binding(binding);
+        let reconciler =
+            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
+                .with_speaker_binding(binding);
         let mut expected = Vec::new();
         for prefix in ["192.0.2.247/32", "2001:db8::247/128"] {
             let mut owner = Mitigation::from_intent(
@@ -311,11 +315,11 @@ async fn action_reconciliation_rejects_port_order_alias_without_mutation() {
             alias.actions = vec![observed_action.clone()];
             assert_eq!(desired.nlri_hash(), alias.nlri_hash());
             assert!(!speaker.matches_nlri(&desired.nlri, &alias.nlri).unwrap());
-            speaker.announce(&alias).await.unwrap();
+            speaker.announce(&alias, authority::auth()).await.unwrap();
             let mut unknown = desired;
             unknown.nlri.dst_ports = vec![54];
             unknown.actions = vec![FlowSpecAction::police(1)];
-            speaker.announce(&unknown).await.unwrap();
+            speaker.announce(&unknown, authority::auth()).await.unwrap();
             expected.extend([alias, unknown]);
         }
         contract::wait_inventory(speaker.as_ref(), &expected)
@@ -334,7 +338,7 @@ async fn action_reconciliation_rejects_port_order_alias_without_mutation() {
         }
         // These aliases are fixture-owned external rows, not the saved mitigation match.
         for rule in &expected {
-            speaker.withdraw(rule).await.unwrap();
+            speaker.withdraw(rule, authority::turn()).await.unwrap();
         }
         contract::wait_inventory(speaker.as_ref(), &[])
             .await
@@ -366,7 +370,7 @@ async fn test_local_provenance_and_unsupported_local_rule() {
         },
         FlowSpecAction::discard(),
     );
-    announcer.announce(&rule).await.unwrap();
+    announcer.announce(&rule, authority::auth()).await.unwrap();
     let mut client = fixture.client().await;
     let family = apipb::Family { afi: 1, safi: 133 };
     let local_path = fixture
@@ -417,7 +421,7 @@ async fn test_local_provenance_and_unsupported_local_rule() {
         })
         .await
         .unwrap();
-    announcer.withdraw(&rule).await.unwrap();
+    announcer.withdraw(&rule, authority::turn()).await.unwrap();
     assert!(observed.unwrap_err().to_string().contains("unsupported"));
     announcer
         .list_active()
@@ -486,8 +490,9 @@ async fn restart_recovers_through_the_same_client_and_reconciler() {
         mitigation.activate();
         repo.insert_mitigation(&mitigation).await.unwrap();
     }
-    let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_speaker_binding(binding);
+    let reconciler =
+        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
+            .with_speaker_binding(binding);
     reconciler.reconcile().await.unwrap();
     contract::wait_inventory(speaker.as_ref(), &desired)
         .await
@@ -504,7 +509,7 @@ async fn restart_recovers_through_the_same_client_and_reconciler() {
         .unwrap();
     let mut foreign = desired[0].clone();
     foreign.nlri.dst_prefix = "198.51.100.240/32".into();
-    speaker.announce(&foreign).await.unwrap();
+    speaker.announce(&foreign, authority::auth()).await.unwrap();
     let before = prefixd::observability::metrics::RECONCILIATION_REPAIRS
         .with_label_values(&["success"])
         .get();
@@ -636,8 +641,14 @@ async fn real_peers_receive_exact_actions_and_do_not_hide_nonselected_local_path
     let mut local = remote.clone();
     for (remote, local) in remote.iter().zip(&mut local) {
         local.actions = vec![FlowSpecAction::police(32_000_000)];
-        receiver_client.announce(local).await.unwrap();
-        sender_client.announce(remote).await.unwrap();
+        receiver_client
+            .announce(local, authority::auth())
+            .await
+            .unwrap();
+        sender_client
+            .announce(remote, authority::auth())
+            .await
+            .unwrap();
         set_local_preference(&receiver, &receiver_client, local, 50).await;
         set_local_preference(&sender, &sender_client, remote, 200).await;
     }
@@ -682,7 +693,10 @@ async fn real_peers_receive_exact_actions_and_do_not_hide_nonselected_local_path
         .await
         .unwrap();
     for rule in &remote {
-        sender_client.withdraw(rule).await.unwrap();
+        sender_client
+            .withdraw(rule, authority::turn())
+            .await
+            .unwrap();
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -719,7 +733,10 @@ async fn real_peers_receive_exact_actions_and_do_not_hide_nonselected_local_path
         .unwrap();
     contract::wait_inventory(&sender_client, &[]).await.unwrap();
     for rule in &remote {
-        sender_client.announce(rule).await.unwrap();
+        sender_client
+            .announce(rule, authority::auth())
+            .await
+            .unwrap();
     }
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {

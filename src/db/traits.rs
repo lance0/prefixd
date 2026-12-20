@@ -420,8 +420,14 @@ pub trait RepositoryTrait: Send + Sync {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
-    /// Atomically complete this exact operation and its unchanged mitigation revision.
-    async fn finish_withdrawal(&self, request: &WithdrawalRequest) -> Result<Option<Mitigation>>;
+    /// Atomically complete this exact operation and its unchanged mitigation
+    /// revision. `fence` is checked last, as in `begin_withdrawal`: a lost one
+    /// leaves the request pending and the row active.
+    async fn finish_withdrawal(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Option<Mitigation>>;
 
     // Safelist
     async fn insert_safelist(

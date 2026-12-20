@@ -1,7 +1,7 @@
 //! Shared contract for complete local observation; this is not router enforcement.
 use anyhow::{Context, Result, ensure};
 use prefixd::{
-    bgp::FlowSpecAnnouncer,
+    bgp::{AddAuth, FlowSpecAnnouncer},
     domain::{FlowSpecAction, FlowSpecNlri, FlowSpecRule},
 };
 use std::time::Duration;
@@ -287,12 +287,12 @@ pub async fn run_action_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()> 
         })
         .collect();
     for rule in &foreign {
-        speaker.announce(rule).await?;
+        speaker.announce(rule, super::authority::auth()).await?;
     }
     for rate in [1, 7, 8, 9, 1_000_000] {
         for rule in &mut wanted {
             rule.actions = vec![FlowSpecAction::police(rate)];
-            speaker.announce(rule).await?;
+            speaker.announce(rule, super::authority::auth()).await?;
         }
         let mut expected = foreign.clone();
         expected.extend(wanted.clone());
@@ -318,7 +318,7 @@ pub async fn run_action_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()> 
         }],
     ] {
         for rule in &wanted {
-            speaker.announce(rule).await?;
+            speaker.announce(rule, super::authority::auth()).await?;
         }
         let mut expected = foreign.clone();
         expected.extend(wanted.clone());
@@ -327,7 +327,10 @@ pub async fn run_action_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()> 
             let mut historical = rule.clone();
             historical.actions = actions.clone();
             ensure!(
-                speaker.announce(&historical).await.is_err(),
+                speaker
+                    .announce(&historical, super::authority::auth())
+                    .await
+                    .is_err(),
                 "invalid action must not announce"
             );
         }
@@ -338,7 +341,7 @@ pub async fn run_action_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()> 
             let mut historical = rule.clone();
             historical.actions = actions.clone();
             speaker
-                .withdraw(&historical)
+                .withdraw(&historical, super::authority::turn())
                 .await
                 .context("withdraw historical invalid action")?;
             expected.retain(|expected| expected.nlri_hash() != rule.nlri_hash());
@@ -348,7 +351,7 @@ pub async fn run_action_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()> 
         }
     }
     for rule in &foreign {
-        speaker.withdraw(rule).await?;
+        speaker.withdraw(rule, super::authority::turn()).await?;
     }
     wait_inventory(speaker, &[]).await
 }
@@ -484,15 +487,24 @@ pub async fn run_amplification_contract(speaker: &dyn FlowSpecAnnouncer) -> Resu
     let rules = [amplification_rules(), tcp_flags_rules()].concat();
     let mut expected = rules.clone();
     for rule in &expected {
-        speaker.announce(rule).await.context("announce")?;
-        speaker.announce(rule).await.context("duplicate announce")?;
+        speaker
+            .announce(rule, super::authority::auth())
+            .await
+            .context("announce")?;
+        speaker
+            .announce(rule, super::authority::auth())
+            .await
+            .context("duplicate announce")?;
     }
     wait_inventory(speaker, &expected)
         .await
         .context("extended rules read back as matching")?;
     // Delete one rule at a time; its siblings on the same victim must survive.
     for rule in rules.iter().rev() {
-        speaker.withdraw(rule).await.context("withdraw")?;
+        speaker
+            .withdraw(rule, super::authority::turn())
+            .await
+            .context("withdraw")?;
         expected.retain(|other| other.nlri_hash() != rule.nlri_hash());
         wait_inventory(speaker, &expected)
             .await
@@ -506,9 +518,33 @@ pub async fn run_readable_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()
         .await
         .context("isolated initial inventory")?;
     let mut rules = contract_rules();
+    // An add at its mitigation's expiry never reaches the speaker.
+    let expired = AddAuth::new(
+        super::authority::turn(),
+        chrono::Utc::now(),
+        &prefixd::clock::SystemClock,
+    );
+    for (rule, result) in [
+        (&rules[0], speaker.announce(&rules[0], expired).await),
+        (
+            &rules[1],
+            speaker.announce_bounded(&rules[1], expired).await,
+        ),
+    ] {
+        ensure!(result.is_err(), "expired add of {:?} succeeded", rule.nlri);
+    }
+    wait_inventory(speaker, &[])
+        .await
+        .context("expired adds install nothing")?;
     for rule in &rules {
-        speaker.announce(rule).await.context("announce")?;
-        speaker.announce(rule).await.context("duplicate announce")?;
+        speaker
+            .announce(rule, super::authority::auth())
+            .await
+            .context("announce")?;
+        speaker
+            .announce(rule, super::authority::auth())
+            .await
+            .context("duplicate announce")?;
     }
     wait_inventory(speaker, &rules)
         .await
@@ -518,9 +554,12 @@ pub async fn run_readable_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()
             prefixd::domain::ActionType::Discard => vec![FlowSpecAction::police(16_000_000)],
             _ => vec![FlowSpecAction::discard()],
         };
-        speaker.announce(rule).await.context("replace action")?;
         speaker
-            .announce(rule)
+            .announce(rule, super::authority::auth())
+            .await
+            .context("replace action")?;
+        speaker
+            .announce(rule, super::authority::auth())
             .await
             .context("duplicate replacement")?;
     }
@@ -534,8 +573,14 @@ pub async fn run_readable_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()
             .context("available peer observation")?;
     }
     for (index, rule) in rules.iter().enumerate() {
-        speaker.withdraw(rule).await.context("withdraw")?;
-        speaker.withdraw(rule).await.context("duplicate withdraw")?;
+        speaker
+            .withdraw(rule, super::authority::turn())
+            .await
+            .context("withdraw")?;
+        speaker
+            .withdraw(rule, super::authority::turn())
+            .await
+            .context("duplicate withdraw")?;
         wait_inventory(speaker, &rules[index + 1..])
             .await
             .context("withdraw only the exact source and destination match")?;
@@ -545,7 +590,7 @@ pub async fn run_readable_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()
         .context("idempotent withdrawal")?;
     for rule in &rules {
         speaker
-            .announce(rule)
+            .announce(rule, super::authority::auth())
             .await
             .context("re-announce after withdrawal")?;
     }
@@ -553,7 +598,7 @@ pub async fn run_readable_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()
         .await
         .context("re-announcement")?;
     for rule in &rules {
-        speaker.withdraw(rule).await?;
+        speaker.withdraw(rule, super::authority::turn()).await?;
     }
     wait_inventory(speaker, &[])
         .await
@@ -582,8 +627,14 @@ pub async fn run_action_reconciliation_contract(
     let binding = repo
         .register_speaker_target(pop, &SpeakerTarget::from_config(config)?, false)
         .await?;
-    let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_speaker_binding(binding.clone());
+    let reconciler = ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        super::authority::fence(),
+    )
+    .with_speaker_binding(binding.clone());
     let mut owners = Vec::new();
     let mut unknown = Vec::new();
     wait_inventory(speaker.as_ref(), &[]).await?;
@@ -621,12 +672,14 @@ pub async fn run_action_reconciliation_contract(
         let mut control = mitigation_rule(&owner).unwrap();
         control.nlri.dst_ports = vec![54];
         control.actions = vec![FlowSpecAction::police(1)];
-        speaker.announce(&control).await?;
+        speaker.announce(&control, super::authority::auth()).await?;
         unknown.push(control);
         let mut duplicate_term_control = mitigation_rule(&owner).unwrap();
         duplicate_term_control.nlri.dst_ports = vec![443, 53, 53];
         duplicate_term_control.actions = vec![FlowSpecAction::police(7)];
-        speaker.announce(&duplicate_term_control).await?;
+        speaker
+            .announce(&duplicate_term_control, super::authority::auth())
+            .await?;
         unknown.push(duplicate_term_control);
         owners.push(owner);
     }
@@ -646,7 +699,7 @@ pub async fn run_action_reconciliation_contract(
             let rule = mitigation_rule(owner).unwrap();
             let mut changed = rule.clone();
             changed.actions = vec![drifted_action.clone()];
-            speaker.announce(&changed).await?;
+            speaker.announce(&changed, super::authority::auth()).await?;
             drifted.push(changed);
             desired.push(rule);
         }
@@ -704,6 +757,7 @@ pub async fn run_action_reconciliation_contract(
             &request,
             Some(&binding),
             prefixd::bgp::RetryPolicy::Durable,
+            super::authority::turn(),
         )
         .await?;
         remaining.retain(|rule| rule.nlri_hash() != mitigation_rule(owner).unwrap().nlri_hash());
@@ -716,7 +770,7 @@ pub async fn run_action_reconciliation_contract(
         .await
         .context("withdrawn rules stay absent and unknown controls survive")?;
     for rule in &unknown {
-        speaker.withdraw(rule).await?;
+        speaker.withdraw(rule, super::authority::turn()).await?;
     }
     wait_inventory(speaker.as_ref(), &[]).await
 }
