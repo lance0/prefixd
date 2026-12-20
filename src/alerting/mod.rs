@@ -1531,6 +1531,14 @@ impl AlertingService {
     /// destination that has capacity). A full destination drops only its own
     /// delivery, never another destination's.
     pub fn notify(self: &Arc<Self>, alert: Alert) {
+        let resolve = is_resolve_alert(&alert);
+        if resolve {
+            for (index, dest) in self.config.destinations.iter().enumerate() {
+                if let Some(key) = incident_order_key(dest, &alert) {
+                    self.mark_incident_resolved(index, &key);
+                }
+            }
+        }
         if self.config.destinations.is_empty() || !self.has_any_recipient(&alert.event_type) {
             return;
         }
@@ -1538,17 +1546,11 @@ impl AlertingService {
         // A request that starts the alert keeps its ID on each delivery's log
         // lines. The span covers only the spawned future.
         let span = tracing::Span::current();
-        let resolve = is_resolve_alert(&alert);
         for (index, dest) in self.config.destinations.iter().enumerate() {
             if !self.should_send(dest, &alert.event_type) {
                 continue;
             }
             let order_key = incident_order_key(dest, &alert);
-            if resolve {
-                if let Some(key) = &order_key {
-                    self.mark_incident_resolved(index, key);
-                }
-            }
             let Some(permit) = self.reserve_delivery(index, &alert.event_type) else {
                 continue;
             };
@@ -3851,21 +3853,31 @@ mod tests {
         }
     }
 
-    fn provider_destination(provider: MockProvider, base: &str) -> DestinationConfig {
-        match provider {
-            MockProvider::PagerDuty => pagerduty_destination(format!("{base}/events")),
+    fn provider_service(provider: MockProvider, base: &str) -> Arc<AlertingService> {
+        provider_service_with_events(provider, base, vec![])
+    }
+
+    fn provider_service_with_events(
+        provider: MockProvider,
+        base: &str,
+        events: Vec<AlertEventType>,
+    ) -> Arc<AlertingService> {
+        let destination = match provider {
+            MockProvider::PagerDuty => DestinationConfig::Pagerduty {
+                routing_key: "routing-key".into(),
+                routing_key_env: None,
+                events_url: format!("{base}/events"),
+                events,
+            },
             MockProvider::Opsgenie => DestinationConfig::Opsgenie {
                 api_key: "api-key".into(),
                 api_key_env: None,
                 region: "us".into(),
-                events: vec![],
+                events,
             },
-        }
-    }
-
-    fn provider_service(provider: MockProvider, base: &str) -> Arc<AlertingService> {
+        };
         let mut service = AlertingService::new(AlertingConfig {
-            destinations: vec![provider_destination(provider, base)],
+            destinations: vec![destination],
             events: vec![],
         });
         if provider == MockProvider::Opsgenie {
@@ -3943,6 +3955,51 @@ mod tests {
             assert!(
                 hits.try_recv().is_err(),
                 "{provider:?}: trigger retried after resolve"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn created_only_destination_stops_trigger_retry_after_withdraw() {
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, _release, server) =
+                mock_server(provider, MockMode::Trigger503).await;
+            let service = provider_service_with_events(
+                provider,
+                &base,
+                vec![AlertEventType::MitigationCreated],
+            );
+            let start = tokio::time::Instant::now();
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationCreated,
+                "mit-created-only",
+            ));
+            let first = recv_hit(&mut hits).await;
+            assert!(
+                !first.resolve,
+                "{provider:?}: first request was not a trigger"
+            );
+            assert_eq!(first.incident, "mit-created-only");
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+            service.notify(lifecycle_alert(
+                AlertEventType::MitigationWithdrawn,
+                "mit-created-only",
+            ));
+            wait_orders_empty(&service).await;
+            assert_eq!(
+                tokio::time::Instant::now(),
+                start,
+                "{provider:?}: backoff was not woken by filtered resolve"
+            );
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                hits.try_recv().is_err(),
+                "{provider:?}: created-only destination retried trigger or sent filtered resolve"
             );
             server.abort();
             let _ = server.await;
@@ -4050,6 +4107,7 @@ mod tests {
             let subscriber = tracing_subscriber::fmt()
                 .with_writer(logs.clone())
                 .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
                 .finish();
             let guard = tracing::subscriber::set_default(subscriber);
             service.notify(lifecycle_alert(
