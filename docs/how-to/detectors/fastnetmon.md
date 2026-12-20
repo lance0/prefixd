@@ -541,19 +541,14 @@ shows both. prefixd refuses `0.0.0.0` and `::` as next hops, which speakers
 commonly read as next-hop-self: RTBH needs the discard next hop that the edge
 routers map to null.
 
-**RPKI filters.** A blackhole `/32` or `/128` under a covering ROA is
-usually longer than maxLength, so from rustbgpd 0.87.0 the speaker validates
-prefixd's injected empty-AS_PATH route against its own AS and an export
-filter that drops Invalid can withhold it (prefixd shows it as withheld with
-reason `export_policy`; if no peer gets it, `PrefixdBlackholeNotExported`
-fires after five minutes), while earlier versions pass it. Receiving
-routers validate with the speaker's AS as origin, so a policy that drops
-Invalid before it accepts BLACKHOLE drops every blackhole silently and
-nothing reaches the edge. Match BLACKHOLE (`65535:666`) ahead of any filter
-that drops Invalid, or exempt the RTBH sessions, on every validating hop,
-then test one ban end to end. FlowSpec rules are not affected. See
-[RPKI filters](../../reference/speaker-backends.md#router-and-speaker-requirements)
-for details and the export-chain rule.
+**RPKI filters.** A blackhole `/32` or `/128` is usually longer than its
+covering ROA's maxLength, so it is RPKI-Invalid where it is validated. A policy
+that drops Invalid routes before it accepts BLACKHOLE then drops every
+blackhole. This applies to receiving routers and, from rustbgpd 0.87.0, to the
+speaker's own export policy. Permit BLACKHOLE (`65535:666`) before any such
+filter on every validating hop, or exempt the RTBH sessions, then test one ban
+end to end. [RPKI filters](../../reference/speaker-backends.md#router-and-speaker-requirements)
+has the details and an example for rustbgpd.
 
 #### Blackhole TTL
 
