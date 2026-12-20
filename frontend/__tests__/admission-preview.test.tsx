@@ -53,6 +53,8 @@ async function openForm(onOpenChange = vi.fn()) {
 describe("admission response boundary", () => {
   it("accepts a complete canonical result and refuses contradictory HTTP outcomes", () => {
     expect(parseFlowSpecAdmissionPreview(result, 200)).toMatchObject({ outcome: "admissible", candidate: result.candidate })
+    expect(parseFlowSpecAdmissionPreview({ ...result, warning: "Address belongs to no customer" }, 200)).toMatchObject({ warning: "Address belongs to no customer" })
+    expect(parseFlowSpecAdmissionPreview({ ...result, warning: 7 }, 200)).toBeNull()
     expect(parseFlowSpecAdmissionPreview(result, 503)).toBeNull()
     expect(parseFlowSpecAdmissionPreview({ ...result, outcome: "unavailable", failed_check: "safelist", reason: "Cannot read safelist" }, 200)).toBeNull()
   })
@@ -132,6 +134,22 @@ describe("optional controller admission check", () => {
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations/preview")[0].body ?? "")).toEqual(request)
     fill(/^Destination ports/, "53")
     expect(screen.queryByText("Controller checks passed")).not.toBeInTheDocument()
+  })
+
+  it("shows an unowned-address warning in the form before creation", async () => {
+    const warning = "Address 198.51.100.10 belongs to no customer in the inventory; the rule can still be created."
+    controller.route("POST", "/v1/mitigations/preview", () => json({
+      ...result, warning,
+      candidate: { ...result.candidate, victim_ip: "198.51.100.10", customer_id: null, scope: { ...result.candidate.scope, dst_prefix: "198.51.100.10/32" } },
+    }))
+    await openForm()
+    fill(/^Destination IP or CIDR/, "198.51.100.10")
+    fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
+    const region = screen.getByRole("region", { name: "Controller admission" })
+    expect(await within(region).findByRole("alert")).toHaveTextContent(warning)
+    expect(within(region).getByText("Controller checks passed")).toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+    expect(screen.getByRole("button", { name: "Create rule" })).toBeEnabled()
   })
 
   it("ignores an in-flight result after any form edit", async () => {

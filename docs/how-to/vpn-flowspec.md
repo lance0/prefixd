@@ -96,9 +96,12 @@ controllers refuse the endpoint instead of ignoring a scope selector.
 Submit the same body to `POST /v1/vpn/mitigations` after an admissible preview
 acknowledges the requested scope. CLI create and dashboard submission repeat
 that scope-aware preview before creation and never retry through a global
-endpoint. Destination ownership, safelist, prefix, port, TTL and quota controls
-still apply. A source-plus-destination match also requires
-`guardrails.allow_src_prefix_match: true`.
+endpoint. Destination scope follows inventory rules: a destination CIDR must
+fit within one customer prefix and is refused when no customer owns it, while a
+single destination address that belongs to no customer is accepted with a
+preview warning that the address belongs to no customer. Safelist, prefix, port,
+TTL and quota controls apply to both. A source-plus-destination match also
+requires `guardrails.allow_src_prefix_match: true`.
 
 ```bash
 prefixdctl mitigations preview 203.0.113.10 --scope TRANSIT \
@@ -114,9 +117,10 @@ RPC acceptance, peer export and receiver enforcement are separate evidence.
 ## Mark DSCP on a VPN destination rule
 
 Select action `mark` with an integer `dscp` from 0 to 63. DSCP zero is valid;
-`rate_bps` must be absent. Marking uses the same destination ownership,
-safelist, TTL and quota checks as discard/police and snapshots its exact DSCP
-for repair, restart recovery and immutable withdrawal.
+`rate_bps` must be absent. Marking uses the same destination rules as
+discard/police (an unowned CIDR is refused, an unowned single address warns but
+is accepted) and the same safelist, TTL and quota checks, and snapshots its exact
+DSCP for repair, restart recovery and immutable withdrawal.
 
 ```bash
 prefixdctl mitigations preview 203.0.113.10 --scope TRANSIT \
@@ -166,6 +170,7 @@ envelopes or missing scope acknowledgments; it does not fall back to global.
 ## Source-only rules
 
 Source-only is a distinct manual VPN operation with no destination component.
+Destination inventory ownership does not apply because there is no destination.
 Preview is available to Operators; creation requires the Administrator role.
 An explicit destination `/0` remains a different wire identity. Enabling
 `allow_source_only: true` accepts that the rule affects traffic to every

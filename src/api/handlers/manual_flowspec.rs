@@ -85,6 +85,10 @@ pub struct FlowSpecAdmissionPreview {
     pub failed_check: Option<FlowSpecAdmissionCheck>,
     /// Safe refusal detail or a bounded unavailable message; never database diagnostics.
     pub reason: Option<String>,
+    /// Present when a single destination address belongs to no inventory customer.
+    /// Creation remains allowed; unowned CIDRs are still refused.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 pub(super) struct AdmissionFailure {
@@ -102,6 +106,7 @@ pub(super) struct PreparedManualFlowSpec {
     intent: MitigationIntent,
     target: String,
     expires_at_cap: Option<DateTime<Utc>>,
+    unowned_address: bool,
 }
 
 impl PreparedManualFlowSpec {
@@ -133,6 +138,15 @@ impl PreparedManualFlowSpec {
             ttl_seconds: self.intent.ttl_seconds,
             expires_at_cap: self.expires_at_cap,
         }
+    }
+
+    fn warning(&self) -> Option<String> {
+        self.unowned_address.then(|| {
+            format!(
+                "Address {} belongs to no customer in the inventory; the rule can still be created.",
+                self.target
+            )
+        })
     }
 }
 
@@ -273,6 +287,7 @@ pub(super) async fn prepare_manual_flowspec(
     } else {
         inventory.lookup_ip(&target)
     };
+    let unowned_address = !req.source_only && !is_subnet && context.is_none();
     let customer_id = context.map(|context| context.customer_id);
     drop(inventory);
     let src_prefix = req
@@ -287,6 +302,7 @@ pub(super) async fn prepare_manual_flowspec(
     Ok(PreparedManualFlowSpec {
         target,
         expires_at_cap: req.expires_at_cap,
+        unowned_address,
         intent: MitigationIntent {
             event_id: Uuid::new_v4(),
             customer_id,
@@ -474,6 +490,7 @@ pub async fn preview_manual_flowspec(
 ) -> Result<Response, StatusCode> {
     let operator = require_role(&principal, OperatorRole::Operator)?;
     let mut candidate = None;
+    let mut warning = None;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     // A read-only snapshot needs no lifecycle mutex: it mutates nothing, and
     // creation rechecks everything under the mutex. Not taking it keeps preview
@@ -484,6 +501,7 @@ pub async fn preview_manual_flowspec(
     let result = tokio::time::timeout_at(deadline, async {
         let prepared = prepare_manual_flowspec(&state, req, &operator.username).await?;
         candidate = Some(prepared.candidate());
+        warning = prepared.warning();
         let repo = state
             .repo
             .clone()
@@ -537,6 +555,7 @@ pub async fn preview_manual_flowspec(
             candidate,
             failed_check,
             reason,
+            warning,
         }),
     )
         .into_response())
@@ -1820,5 +1839,110 @@ mod tests {
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
         fixture.assert_no_mutations().await;
+    }
+
+    #[tokio::test]
+    async fn preview_warns_for_unowned_single_address_and_refuses_unowned_cidr() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let fixture = Fixture::new(Fixture::settings(), FlowSpecMatchSupport::ALL);
+
+        let (status, owned) = fixture
+            .post("/v1/mitigations/preview", &request("203.0.112.10"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{owned}");
+        assert_eq!(owned["outcome"], "admissible");
+        assert_eq!(owned["candidate"]["customer_id"], "allocation");
+        assert!(owned.get("warning").is_none(), "{owned}");
+
+        let (status, unowned) = fixture
+            .post("/v1/mitigations/preview", &request("198.51.100.10"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{unowned}");
+        assert_eq!(unowned["outcome"], "admissible");
+        assert_eq!(unowned["candidate"]["customer_id"], serde_json::Value::Null);
+        assert!(
+            unowned["warning"]
+                .as_str()
+                .unwrap()
+                .contains("belongs to no customer"),
+            "{unowned}"
+        );
+
+        let (status, cidr) = fixture
+            .post("/v1/mitigations/preview", &request("198.51.100.0/24"))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{cidr}");
+        assert_eq!(cidr["outcome"], "refused");
+        assert_eq!(cidr["failed_check"], "ownership");
+        assert!(cidr["candidate"].is_null());
+        fixture.assert_no_mutations().await;
+
+        let (status, created) = fixture
+            .post("/v1/mitigations", &request("198.51.100.10"))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["customer_id"], serde_json::Value::Null);
+        let audit = fixture.repo.list_audit(&all()).await.unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "create")
+            .expect("creation audit entry");
+        assert_eq!(entry.details["customer_id"], serde_json::Value::Null);
+        assert_eq!(entry.details["destination_owned"], false);
+    }
+
+    #[tokio::test]
+    async fn vpn_preview_warns_for_unowned_single_address_and_refuses_unowned_cidr() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let fixture = Fixture::new(vpn_settings(), FlowSpecMatchSupport::ALL);
+        for (target, warning, expected_status, check) in [
+            ("203.0.112.10", false, StatusCode::OK, None),
+            ("198.51.100.10", true, StatusCode::OK, None),
+            (
+                "198.51.100.0/24",
+                false,
+                StatusCode::BAD_REQUEST,
+                Some("ownership"),
+            ),
+        ] {
+            let body = json!({"scope":"TRANSIT", "rule": request(target)});
+            let (status, preview) = fixture.post("/v1/vpn/mitigations/preview", &body).await;
+            assert_eq!(status, expected_status, "{target}: {preview}");
+            match check {
+                Some(check) => {
+                    assert_eq!(preview["outcome"], "refused", "{target}: {preview}");
+                    assert_eq!(preview["failed_check"], check, "{target}: {preview}");
+                }
+                None => {
+                    assert_eq!(preview["outcome"], "admissible", "{target}: {preview}");
+                    assert_eq!(
+                        preview.get("warning").is_some(),
+                        warning,
+                        "{target}: {preview}"
+                    );
+                    if warning {
+                        assert!(
+                            preview["warning"]
+                                .as_str()
+                                .unwrap()
+                                .contains("belongs to no customer"),
+                            "{preview}"
+                        );
+                    }
+                }
+            }
+        }
+        fixture.assert_no_mutations().await;
+        let (status, created) = fixture
+            .post(
+                "/v1/vpn/mitigations",
+                &json!({"scope":"TRANSIT", "rule": request("198.51.100.10")}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
     }
 }

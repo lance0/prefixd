@@ -878,6 +878,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                   <StatusPill tone={admission.outcome === "admissible" ? "success" : admission.outcome === "refused" ? "danger" : "warning"}>
                     {admission.outcome === "admissible" ? "Controller checks passed" : admission.outcome === "refused" ? "Admission refused" : "Checks unavailable"}
                   </StatusPill>
+                  {admission.warning && <div role="alert" className="break-words rounded-md border border-warning/50 bg-warning/10 p-2 text-xs text-warning">{admission.warning}</div>}
                   {admission.reason && <p className="break-words">{admission.reason}</p>}
                   {admission.candidate && (
                     <>

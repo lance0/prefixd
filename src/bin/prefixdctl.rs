@@ -1586,6 +1586,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
     Ok(())
 }
 
+fn manual_preview_warning(preview: &serde_json::Value) -> Option<&str> {
+    preview.get("warning").and_then(serde_json::Value::as_str)
+}
+
 fn require_manual_preview(
     rule: &ManualMitigationArgs,
     preview: &serde_json::Value,
@@ -1665,6 +1669,9 @@ async fn cmd_manual_mitigation(
     let preview: serde_json::Value = client.post(&format!("{path}/preview"), &body).await?;
     let value = if create {
         require_manual_preview(&rule, &preview)?;
+        if let Some(warning) = manual_preview_warning(&preview) {
+            eprintln!("warning: {warning}");
+        }
         client.post(path, &body).await?
     } else {
         preview
@@ -2899,6 +2906,21 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn manual_preview_warning_is_optional_text() {
+        assert_eq!(
+            manual_preview_warning(
+                &serde_json::json!({"warning": "Address belongs to no customer"})
+            ),
+            Some("Address belongs to no customer")
+        );
+        assert_eq!(manual_preview_warning(&serde_json::json!({})), None);
+        assert_eq!(
+            manual_preview_warning(&serde_json::json!({"warning": 7})),
+            None
+        );
     }
 
     #[test]

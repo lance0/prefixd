@@ -49,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Warn when a manual rule protects an unowned address.** Manual FlowSpec
+  previews, global and VPN-scoped, add an optional `warning` when a single
+  destination address belongs to no customer; creation still succeeds and its
+  `create` audit entry records `destination_owned: false`. Unmanaged CIDRs
+  remain refused. `prefixdctl mitigations create` prints the warning before
+  creating, and the manual form shows it before submission.
 - **Expire rules close to their TTL.** While active, a one-second expiry check
   withdraws this POP's due rules from the speaker without a full
   reconciliation. Normally they are withdrawn from the speaker within about two

@@ -856,6 +856,7 @@ export interface FlowSpecAdmissionPreview {
   } | null
   failed_check: "input" | "target" | "ownership" | "safelist" | "guardrails" | "creation_rate" | "capability" | "lifetime" | "timeout" | null
   reason: string | null
+  warning?: string | null
 }
 
 export function isRecord(value: JsonValue | undefined): value is { [key: string]: JsonValue } {
@@ -979,7 +980,8 @@ function admissionCandidate(value: JsonValue | undefined): FlowSpecAdmissionPrev
 export function parseFlowSpecAdmissionPreview(value: JsonValue, status: number): FlowSpecAdmissionPreview | null {
   if (!isRecord(value) || !isText(value.checked_at) || !Number.isFinite(Date.parse(value.checked_at)) ||
     (value.mode !== "dry-run" && value.mode !== "enforced") || value.speaker_state !== "unobserved" ||
-    (value.reason !== null && !isText(value.reason))) return null
+    (value.reason !== null && !isText(value.reason)) ||
+    (value.warning !== undefined && value.warning !== null && !isText(value.warning))) return null
 
   const outcome = value.outcome
 
@@ -998,7 +1000,13 @@ export function parseFlowSpecAdmissionPreview(value: JsonValue, status: number):
   if (candidate === undefined || (outcome === "admissible" && (candidate === null || failedCheck !== null || value.reason !== null)) ||
     (outcome !== "admissible" && (failedCheck === null || !value.reason))) return null
 
-  return { outcome, checked_at: value.checked_at, mode: value.mode, speaker_state: "unobserved", candidate, failed_check: failedCheck, reason: value.reason }
+  const parsed: FlowSpecAdmissionPreview = {
+    outcome, checked_at: value.checked_at, mode: value.mode, speaker_state: "unobserved", candidate, failed_check: failedCheck, reason: value.reason,
+  }
+
+  if (isText(value.warning)) parsed.warning = value.warning
+
+  return parsed
 }
 
 /** Read-only snapshot. Creation always repeats admission; a preview reserves nothing. */
