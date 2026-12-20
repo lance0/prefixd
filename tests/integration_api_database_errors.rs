@@ -453,11 +453,20 @@ async fn budget_timeout_on_http_route_logs_one_line() {
     hold.rollback().await.unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let text = logs.text();
-    assert_eq!(
-        text.matches("database work timed out before commit")
-            .count(),
-        1,
+    let budget_lines: Vec<_> = text
+        .lines()
+        .filter(|line| {
+            line.contains("database work timed out before commit") && line.contains("cause=")
+        })
+        .collect();
+    assert_eq!(budget_lines.len(), 1, "{text}");
+    let failed_lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("withdrawal failed"))
+        .collect();
+    assert_eq!(failed_lines.len(), 1, "{text}");
+    assert!(
+        failed_lines[0].contains(&format!("mitigation_id={}", mitigation.mitigation_id)),
         "{text}"
     );
-    assert!(!text.contains("withdrawal failed"), "{text}");
 }

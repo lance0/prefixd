@@ -3684,12 +3684,7 @@ pub async fn withdraw_mitigation(
     let _mitigation_guard = state.mitigation_lock.lock().await;
     let failure = |error: PrefixdError| {
         let status = error.status_code();
-        if status.is_server_error()
-            && !matches!(
-                error,
-                PrefixdError::Standby | PrefixdError::DatabaseBudgetExceeded
-            )
-        {
+        if status.is_server_error() && !matches!(error, PrefixdError::Standby) {
             tracing::error!(mitigation_id = %id, %status, %error, "withdrawal failed");
         }
         status
@@ -3801,9 +3796,7 @@ async fn bulk_withdraw_one(
     .map(drop)
     .map_err(|error| {
         let error = turn.ensure().err().unwrap_or(error);
-        if !matches!(error, PrefixdError::DatabaseBudgetExceeded) {
-            tracing::error!(%error, mitigation_id = %id, "bulk withdrawal failed");
-        }
+        tracing::error!(%error, mitigation_id = %id, "bulk withdrawal failed");
         match error {
             PrefixdError::Conflict(message) => message,
             PrefixdError::BgpWithdrawalFailed(_) => "speaker withdrawal failed".into(),
