@@ -369,30 +369,38 @@ async fn automatic_family_map_can_select_global_for_one_family_explicitly() {
     }));
 }
 
-/// Health detail used to probe each VPN family on every request; a dashboard or
-/// Viewer could drive one speaker RIB read per request per family.
-#[tokio::test(start_paused = true)]
-async fn health_detail_probes_each_vpn_family_once_per_window() {
+/// Health reports backend VPN family support from a local check per request;
+/// it sends no speaker read or mutation and keeps `observed_at` as that check time.
+#[tokio::test]
+async fn health_detail_reports_local_vpn_family_support_without_speaker_reads() {
     use prefixd::bgp::{FlowSpecAnnouncer, FlowSpecWriter};
     use prefixd::domain::{FlowSpecRule, VpnFlowSpecIdentity};
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    struct Probes(AtomicUsize);
-    impl FlowSpecAnnouncer for Probes {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    struct LocalOnly {
+        supported: AtomicBool,
+        checks: AtomicUsize,
+        calls: AtomicUsize,
+    }
+    impl FlowSpecAnnouncer for LocalOnly {
         fn backend(&self) -> &'static str {
-            "probe-test"
+            "mock"
         }
     }
     #[async_trait::async_trait]
-    impl FlowSpecWriter for Probes {
-        fn register_scope(&self, _: Option<&VpnFlowSpecIdentity>) -> prefixd::error::Result<()> {
-            Ok(())
-        }
-        async fn validate_scope(
+    impl FlowSpecWriter for LocalOnly {
+        fn register_scope(
             &self,
-            _: Option<&VpnFlowSpecIdentity>,
+            scope: Option<&VpnFlowSpecIdentity>,
         ) -> prefixd::error::Result<()> {
-            self.0.fetch_add(1, SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            self.checks.fetch_add(1, SeqCst);
+            if let Some(scope) = scope
+                && !self.supported.load(SeqCst)
+            {
+                return Err(prefixd::error::PrefixdError::UnsupportedFlowSpecScope {
+                    backend: "mock",
+                    family: scope.family.afi_safi(),
+                });
+            }
             Ok(())
         }
         async fn announce(
@@ -400,66 +408,78 @@ async fn health_detail_probes_each_vpn_family_once_per_window() {
             _: &FlowSpecRule,
             _auth: prefixd::bgp::AddAuth<'_>,
         ) -> prefixd::error::Result<()> {
-            panic!("health must not mutate")
+            self.calls.fetch_add(1, SeqCst);
+            Ok(())
         }
         async fn withdraw(
             &self,
             _: &FlowSpecRule,
             _turn: &prefixd::fence::Turn,
         ) -> prefixd::error::Result<()> {
-            panic!("health must not mutate")
+            self.calls.fetch_add(1, SeqCst);
+            Ok(())
         }
     }
-    let speaker = Arc::new(Probes(AtomicUsize::new(0)));
-    let app = create_test_router(
-        AppState::new(
-            settings(),
-            common::test_inventory(),
-            common::test_playbooks(),
-            Arc::new(MockRepository::new()),
-            speaker.clone(),
-            ".".into(),
-        )
-        .unwrap(),
-    );
-    let health = || async {
-        let response = app
-            .clone()
-            .oneshot(
-                Request::get("/v1/health/detail")
-                    .body(Body::empty())
+    for (supported, expected) in [(true, "supported"), (false, "unsupported")] {
+        let speaker = Arc::new(LocalOnly {
+            supported: AtomicBool::new(supported),
+            checks: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+        });
+        let app = create_test_router(
+            AppState::new(
+                settings(),
+                common::test_inventory(),
+                common::test_playbooks(),
+                Arc::new(MockRepository::new()),
+                speaker.clone(),
+                ".".into(),
+            )
+            .unwrap(),
+        );
+        let health = || async {
+            let before = chrono::Utc::now();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::get("/v1/health/detail")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let after = chrono::Utc::now();
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
                     .unwrap(),
             )
-            .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value = serde_json::from_slice(
-            &axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap(),
-        )
-        .unwrap();
-        body["speaker"]["vpn_families"].clone()
-    };
-    // Five concurrent requests, then five more inside the same window.
-    let concurrent = futures_util::future::join_all((0..5).map(|_| health())).await;
-    for _ in 0..5 {
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            (body["speaker"]["vpn_families"].clone(), before, after)
+        };
+        let (families, before, after) = health().await;
+        let families = families.as_array().unwrap();
+        assert_eq!(families.len(), 2);
+        for family in families {
+            assert_eq!(family["status"], expected);
+            let observed: chrono::DateTime<chrono::Utc> =
+                family["observed_at"].as_str().unwrap().parse().unwrap();
+            assert!(
+                observed >= before && observed <= after,
+                "observed_at is the local check time"
+            );
+        }
+        assert_eq!(speaker.checks.load(SeqCst), 2);
+        assert_eq!(speaker.calls.load(SeqCst), 0, "health sends no RPC");
         health().await;
-    }
-    assert_eq!(speaker.0.load(SeqCst), 2, "one probe per family per window");
-    let families = concurrent[0].as_array().unwrap();
-    assert_eq!(families.len(), 2);
-    for family in families {
-        assert_eq!(family["status"], "supported");
-        assert!(
-            family["observed_at"].is_string(),
-            "a cached result is dated"
+        assert_eq!(
+            speaker.checks.load(SeqCst),
+            4,
+            "each request checks locally instead of reusing a cached result"
         );
+        assert_eq!(speaker.calls.load(SeqCst), 0, "health sends no RPC");
     }
-    tokio::time::advance(std::time::Duration::from_secs(6)).await;
-    health().await;
-    assert_eq!(speaker.0.load(SeqCst), 4, "an expired window probes again");
 }
 
 /// ADR 033: a detector prefix event inherits the automatic VPN default scope
