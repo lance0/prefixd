@@ -427,6 +427,78 @@ pub async fn admit_blackhole(
     repo: &dyn RepositoryTrait,
     settings: &Settings,
     inventory: &Inventory,
+    intent: MitigationIntent,
+    vector: AttackVector,
+    signal_group_id: Option<Uuid>,
+    actor: &CreationActor,
+    announcer: &dyn FlowSpecAnnouncer,
+    binding: Option<&VerifiedSpeakerBinding>,
+    lease: Option<&LeaseKeeper>,
+    clock: &dyn crate::clock::Clock,
+    turn: &Turn,
+) -> Result<BlackholeAdmission> {
+    admit_blackhole_with(
+        repo,
+        settings,
+        inventory,
+        intent,
+        vector,
+        signal_group_id,
+        actor,
+        announcer,
+        binding,
+        lease,
+        clock,
+        turn,
+        None,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Manual admission records the event vector and signal group with the row"
+)]
+pub(crate) async fn admit_manual_blackhole(
+    repo: &dyn RepositoryTrait,
+    settings: &Settings,
+    inventory: &Inventory,
+    intent: MitigationIntent,
+    vector: AttackVector,
+    signal_group_id: Option<Uuid>,
+    actor: &CreationActor,
+    announcer: &dyn FlowSpecAnnouncer,
+    binding: Option<&VerifiedSpeakerBinding>,
+    lease: Option<&LeaseKeeper>,
+    clock: &dyn crate::clock::Clock,
+    turn: &Turn,
+) -> Result<BlackholeAdmission> {
+    admit_blackhole_with(
+        repo,
+        settings,
+        inventory,
+        intent,
+        vector,
+        signal_group_id,
+        actor,
+        announcer,
+        binding,
+        lease,
+        clock,
+        turn,
+        Some(crate::error::MANUAL_SAVED_UNCONFIRMED),
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Shared blackhole admission implementation"
+)]
+async fn admit_blackhole_with(
+    repo: &dyn RepositoryTrait,
+    settings: &Settings,
+    inventory: &Inventory,
     mut intent: MitigationIntent,
     vector: AttackVector,
     signal_group_id: Option<Uuid>,
@@ -436,6 +508,7 @@ pub async fn admit_blackhole(
     lease: Option<&LeaseKeeper>,
     clock: &dyn crate::clock::Clock,
     turn: &Turn,
+    saved_error: Option<&'static str>,
 ) -> Result<BlackholeAdmission> {
     let config = &settings.blackhole;
     if !config.enabled {
@@ -565,9 +638,17 @@ pub async fn admit_blackhole(
                 tracing::warn!(mitigation_id = %mitigation.mitigation_id, reason = reason.as_str(),
                     "untracked local route at the blackhole prefix; retiring the new row");
                 let retired = async {
+                    let stored = repo
+                        .get_mitigation(mitigation.mitigation_id)
+                        .await?
+                        .ok_or_else(|| {
+                            PrefixdError::Internal(
+                                "admitted blackhole disappeared before retirement".into(),
+                            )
+                        })?;
                     let request = request_withdrawal_at(
                         repo,
-                        &mitigation,
+                        &stored,
                         false,
                         "system",
                         "admission",
@@ -592,7 +673,12 @@ pub async fn admit_blackhole(
                                 unconfirmed: true,
                             });
                         }
-                        error => return Err(error),
+                        error => {
+                            tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
+                                "local blackhole retirement after admission failed");
+                            return Err(saved_error
+                                .map_or(error, |message| PrefixdError::Internal(message.into())));
+                        }
                     },
                 }
                 return Err(PrefixdError::RetiredAtAdmission(format!(

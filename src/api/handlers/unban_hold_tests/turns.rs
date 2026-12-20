@@ -982,9 +982,16 @@ async fn a_late_check_is_not_answered_by_an_ended_turn() {
             lose(&f, true)();
         }
         let actor = CreationActor::Operator("admin".into());
-        let error = persist_new_mitigation(&f.state, &mut scoped, &actor, &turn)
-            .await
-            .unwrap_err();
+        let error = persist_new_mitigation(
+            &f.state,
+            f.state.repo.as_ref(),
+            &mut scoped,
+            &actor,
+            &turn,
+            None,
+        )
+        .await
+        .unwrap_err();
         let refused = matches!(error, PrefixdError::UnsupportedFlowSpecScope { .. });
         assert_eq!(refused, !lost, "{error}");
         assert_eq!(matches!(error, PrefixdError::Standby), lost, "{error}");

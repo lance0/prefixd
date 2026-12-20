@@ -322,17 +322,11 @@ pub(super) async fn prepare_manual_flowspec(
 
 /// Shared controller-side admission. It neither reserves capacity nor reads or
 /// mutates speaker routes. Atomic persistence and owner-protected RPC remain later.
-pub(super) async fn validate_manual_flowspec(
-    state: &AppState,
-    prepared: PreparedManualFlowSpec,
-) -> Result<Mitigation, AdmissionFailure> {
-    validate_manual_flowspec_on(state, prepared, state.repo.as_ref()).await
-}
-
-async fn validate_manual_flowspec_on(
+pub(super) async fn validate_manual_flowspec_on(
     state: &AppState,
     prepared: PreparedManualFlowSpec,
     repo: &dyn crate::db::RepositoryTrait,
+    turn: Option<&crate::fence::Turn>,
 ) -> Result<Mitigation, AdmissionFailure> {
     use FlowSpecAdmissionCheck::{
         Capability, CreationRate, Guardrails as Safety, Lifetime, Ownership, Safelist,
@@ -445,6 +439,9 @@ async fn validate_manual_flowspec_on(
     .map_err(AdmissionFailure::at(Lifetime))?;
     let rule = super::flowspec_rule_for_admission(state, &mut mitigation)
         .map_err(AdmissionFailure::at(Capability))?;
+    if let Some(turn) = turn {
+        turn.ensure().map_err(AdmissionFailure::at(Capability))?;
+    }
     state
         .precheck_scope(rule.nlri.scope.as_ref())
         .await
@@ -491,7 +488,7 @@ pub async fn preview_manual_flowspec(
             .clone()
             .for_bounded_reads(deadline)
             .map_err(AdmissionFailure::at(FlowSpecAdmissionCheck::Ownership))?;
-        validate_manual_flowspec_on(&state, prepared, repo.as_ref())
+        validate_manual_flowspec_on(&state, prepared, repo.as_ref(), None)
             .await
             .map(|_| ())
     })
@@ -1161,10 +1158,15 @@ mod tests {
                 .await
                 .ok()
                 .unwrap();
-                let mut mitigation = validate_manual_flowspec(&fixture.state, prepared)
-                    .await
-                    .ok()
-                    .unwrap();
+                let mut mitigation = validate_manual_flowspec_on(
+                    &fixture.state,
+                    prepared,
+                    fixture.state.repo.as_ref(),
+                    None,
+                )
+                .await
+                .ok()
+                .unwrap();
                 mitigation.activate();
                 fixture.repo.insert_mitigation(&mitigation).await.unwrap();
             }
@@ -1193,10 +1195,15 @@ mod tests {
         .await
         .ok()
         .unwrap();
-        let mut historical = validate_manual_flowspec(&fixture.state, prepared)
-            .await
-            .ok()
-            .unwrap();
+        let mut historical = validate_manual_flowspec_on(
+            &fixture.state,
+            prepared,
+            fixture.state.repo.as_ref(),
+            None,
+        )
+        .await
+        .ok()
+        .unwrap();
         historical.action_type = ActionType::Blackhole;
         historical.status = MitigationStatus::Withdrawn;
         fixture.repo.insert_mitigation(&historical).await.unwrap();
@@ -1228,10 +1235,15 @@ mod tests {
         .await
         .ok()
         .unwrap();
-        let mut mitigation = validate_manual_flowspec(&fixture.state, prepared)
-            .await
-            .ok()
-            .unwrap();
+        let mut mitigation = validate_manual_flowspec_on(
+            &fixture.state,
+            prepared,
+            fixture.state.repo.as_ref(),
+            None,
+        )
+        .await
+        .ok()
+        .unwrap();
         mitigation.activate();
         fixture.repo.insert_mitigation(&mitigation).await.unwrap();
         crate::domain::request_withdrawal(
@@ -1435,7 +1447,7 @@ mod tests {
             })
         };
         for (failure, expected_label) in [
-            ("guardrail_read", Some("unknown")),
+            ("guardrail_read", None),
             ("ttl", Some("TtlOutOfBounds")),
             ("cap", Some("TtlOutOfBounds")),
             ("rate", Some("NewMitigationRateExceeded")),

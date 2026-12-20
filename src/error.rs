@@ -1,6 +1,16 @@
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Fixed answer when manual creation cannot confirm whether the database saved
+/// its change. It never exposes driver text or claims that nothing was saved.
+pub(crate) const MANUAL_STORAGE_UNCONFIRMED: &str =
+    "The database could not complete the request; check the current state before retrying.";
+
+/// Fixed answer when a manual admission committed before a later database
+/// timeout. The mitigation row exists and must be refreshed before retrying.
+pub(crate) const MANUAL_SAVED_UNCONFIRMED: &str =
+    "The mitigation was saved and may be active; refresh the mitigation and audit before retrying.";
+
 /// Bounded reasons for a speaker's refusal to mutate an injection key or lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InjectionRefusalReason {

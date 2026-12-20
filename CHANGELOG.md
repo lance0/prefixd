@@ -163,6 +163,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
+  the database.** Ownership, safelist, quota and rate reads and admission
+  preparation share one budget under the lifecycle lock. FlowSpec has no
+  reserve; blackholes keep one second for the post-add audit. Timeouts before
+  commit save and send nothing and never count as guardrail refusals. After an
+  admission is saved, a later database failure says the mitigation was saved
+  and may be active; refresh the mitigation and audit before retrying. A lost
+  commit acknowledgment is reported as unknown. Detector creation and preview
+  keep their existing deadlines.
 - **Scheduler database waits are bounded per rule.** A slow lookup or write
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See

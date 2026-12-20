@@ -462,9 +462,9 @@ fn assert_timeout(
     cause: &str,
 ) {
     let text = logs.text();
-    let mut lines = text
-        .lines()
-        .filter(|line| line.contains("database work timed out before commit"));
+    let mut lines = text.lines().filter(|line| {
+        line.contains("database work timed out before commit") && line.contains("cause=")
+    });
     let line = lines
         .next()
         .unwrap_or_else(|| panic!("missing timeout: {text}"));
@@ -580,5 +580,7 @@ async fn lifetime_read_pool_timeout_is_logged_once() {
     assert!(state.mitigation_lock.try_lock().is_ok());
 }
 
+#[path = "manual_budget_tests.rs"]
+mod manual_budget_tests;
 #[path = "scheduler_receipt_tests.rs"]
 mod scheduler_receipt_tests;
