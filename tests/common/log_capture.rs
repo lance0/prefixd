@@ -1,5 +1,5 @@
-//! A captured log writer and a dispatcher setup that keeps its callsites
-//! interest independent of which test thread reached them first.
+//! A captured log writer and a dispatcher setup that keeps a callsite enabled
+//! for a capture when a thread without a subscriber reaches it first.
 
 #![allow(
     dead_code,
@@ -13,14 +13,24 @@ use tracing::{Dispatch, Subscriber};
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::util::SubscriberInitExt;
 
-/// A permanent no-op dispatcher. `tracing-core` only consults every live
-/// dispatcher when at least two are registered. Keeping this one alive makes
-/// each capture `Dispatch` register as a second live dispatcher, so a callsite
-/// first reached on an uninstrumented thread is never cached as disabled.
-static REGISTRATION: OnceLock<Dispatch> = OnceLock::new();
+/// Two permanent no-op dispatchers. `tracing-core` keeps `has_just_one` true
+/// until a second live dispatcher registers. While it is true, a thread without
+/// a subscriber that registers a callsite caches it as disabled for the whole
+/// process. Registering both here makes it false before any capture is created,
+/// and keeping both alive means it stays false.
+///
+/// One limit remains: a thread that read `has_just_one` as true before the
+/// second registration here, then stalled, can still disable its callsite after
+/// a capture is installed. Only the first use of this helper has that window.
+static REGISTRATION: OnceLock<[Dispatch; 2]> = OnceLock::new();
 
 fn keep_registration_live() {
-    let _ = REGISTRATION.get_or_init(|| Dispatch::new(NoSubscriber::default()));
+    let _ = REGISTRATION.get_or_init(|| {
+        [
+            Dispatch::new(NoSubscriber::default()),
+            Dispatch::new(NoSubscriber::default()),
+        ]
+    });
 }
 
 /// Bytes written by a subscriber, shared by clone.
@@ -56,8 +66,8 @@ impl<'a> MakeWriter<'a> for CapturedLogs {
     }
 }
 
-/// Builds a live `Dispatch` for `subscriber` after the permanent registration
-/// dispatcher, so registrations from any thread consult every capture.
+/// Builds a live `Dispatch` for `subscriber` after the permanent dispatchers
+/// are registered. See `REGISTRATION` for what that guarantees.
 pub fn dispatch<S>(subscriber: S) -> Dispatch
 where
     S: Subscriber + Send + Sync + 'static,
