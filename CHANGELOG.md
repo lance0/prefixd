@@ -138,6 +138,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Bulk withdraw shows its targets and results.** `Withdraw selected (N)`
+  lists each target's scope, action and expiry when the dialog opens and marks
+  changes after a refresh. You can retry failed or unanswered targets with the
+  original reason. The dashboard skips targets that are no longer active and
+  reports them separately from local completions after the dialog closes.
+  Local completion does not verify router convergence or traffic filtering.
 - **An unban event ID is decided once.** The stored decision is checked again
   inside the commit transaction. A resend that overlaps a commit still landing
   now answers from that decision instead of making a second one, which could
