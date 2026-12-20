@@ -3,8 +3,8 @@ import { act, fireEvent, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
-import type { BulkWithdrawResponse, Mitigation } from "@/lib/api"
-import { deferred, json, operatorResponse, renderApp, settle, signIn, useFakeController, type ApiHandler } from "./support/fake-controller"
+import { API_REQUEST_TIMEOUT_MS, type BulkWithdrawResponse, type Mitigation } from "@/lib/api"
+import { deferred, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController, type ApiHandler } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -223,6 +223,36 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1)
   })
 
+  it("times out a pending withdrawal as unknown, re-enables the dialog and closes on retry", async () => {
+    const timeout = timeoutWithTestClock()
+
+    try {
+      const pending = deferred<void>()
+      withdrawals(() => pending.promise.then(() => completed()), completed)
+      await renderView(view)
+      const { dialog } = await openSingle(view)
+      const reason = within(dialog).getByLabelText("Withdrawal reason")
+      fireEvent.change(reason, { target: { value: "attack resolved" } })
+      fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+      await waitFor(() => expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1))
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+
+      await act(() => vi.advanceTimersByTimeAsync(API_REQUEST_TIMEOUT_MS))
+      const alert = await waitFor(() => within(dialog).getByRole("alert"))
+      expect(alert).toHaveTextContent("No response arrived from the controller. The outcome is unknown for 1 target in this attempt.")
+      expect(alert).not.toHaveTextContent(/failed|withdrawn/i)
+      expect(reason).toBeEnabled()
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled()
+      const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+      expect(submit).toBeEnabled()
+      fireEvent.click(submit)
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+      expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(2)
+    } finally {
+      timeout.mockRestore()
+    }
+  })
+
   it("announces rejection and preserves the reason for a retry", async () => {
     const pending = deferred<void>()
     withdrawals(() => pending.promise.then(() => completed()), completed)
@@ -231,7 +261,7 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     const reason = within(dialog).getByLabelText("Withdrawal reason")
     fireEvent.change(reason, { target: { value: "false positive" } })
     fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
-    await act(async () => pending.reject(new Error("Speaker reply lost")))
+    await act(async () => pending.reject(new Error("API error 400: Speaker reply lost")))
     expect(dialog).toBeVisible()
     expect(within(dialog).getByRole("alert")).toHaveTextContent("Speaker reply lost")
     expect(within(dialog).getByRole("alert")).toHaveTextContent("Cleanup may still be pending")
@@ -562,6 +592,35 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     expect(withdrawnRow).toHaveTextContent("discard")
     expect(withdrawnRow).not.toHaveTextContent(/Ended or no longer listed|Ended while this dialog was open|Changed while this dialog was open/)
     expect(rowFor(list, second.mitigation_id)).toHaveTextContent("action is now mark DSCP 26")
+  })
+
+  it("times out a pending bulk withdrawal as unknown and retries only the unknown targets", async () => {
+    const timeout = timeoutWithTestClock()
+
+    try {
+      const pending = deferred<Response>()
+      bulkWithdrawals(() => pending.promise, () => json(bulkSuccess(targets.map((target) => target.mitigation_id))))
+      await renderView("list")
+      const { dialog } = await openBulk()
+      fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
+      fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw 2" }))
+      await waitFor(() => expect(bodies("POST", "/v1/mitigations/withdraw")).toHaveLength(1))
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+
+      await act(() => vi.advanceTimersByTimeAsync(API_REQUEST_TIMEOUT_MS))
+      const alert = await waitFor(() => within(dialog).getByRole("alert"))
+      expect(alert).toHaveTextContent("No response arrived from the controller. The outcome is unknown for 2 targets in this attempt.")
+      expect(alert).not.toHaveTextContent(/failed|withdrawn/i)
+      const results = within(dialog).getByRole("list", { name: "Withdrawal results" })
+      expect(results).toHaveTextContent("Outcome unknown")
+      expect(results).not.toHaveTextContent(/Failed:|Completed locally|withdrawn/i)
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled()
+      fireEvent.click(within(dialog).getByRole("button", { name: "Retry unknown (2)" }))
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+      expect(bodies("POST", "/v1/mitigations/withdraw")).toHaveLength(2)
+    } finally {
+      timeout.mockRestore()
+    }
   })
 
   it("reports an unknown outcome when the controller gives no response and does not label it failed or withdrawn", async () => {

@@ -8,8 +8,8 @@ import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowsp
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
-import { createMitigation, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
-import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { API_REQUEST_TIMEOUT_MS, createMitigation, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -226,6 +226,37 @@ describe("manual rule dialog", () => {
   function fill(label: RegExp, value: string) {
     fireEvent.change(screen.getByLabelText(label), { target: { value } })
   }
+
+  it("reports an unanswered create as unknown and lets the operator close the dialog", async () => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
+    const pending = deferred<Response>()
+    controller.route("POST", "/v1/mitigations", () => pending.promise)
+    const close = vi.fn()
+    renderApp(<FlowSpecRuleDialog open onOpenChange={close} />, { withoutAuth: true })
+    await settle()
+    vi.useFakeTimers()
+    const timeout = timeoutWithTestClock()
+
+    try {
+      fill(/^Destination IP or CIDR/, "203.0.113.10")
+      fill(/^Reason/, "unanswered create")
+      fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+      await act(async () => {})
+      expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled()
+
+      await act(() => vi.advanceTimersByTimeAsync(API_REQUEST_TIMEOUT_MS))
+      const alert = screen.getByRole("alert")
+      expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled()
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+      expect(close).toHaveBeenCalledWith(false)
+    } finally {
+      timeout.mockRestore()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
 
   it("completes from the keyboard and posts the source ports", async () => {
     controller.route("GET", "/v1/health/detail", () => json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: true } } } }))

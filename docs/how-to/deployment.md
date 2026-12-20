@@ -938,7 +938,7 @@ server {
     set $dashboard dashboard:3000;
     set $api prefixd:8080;
 
-    location /v1/ {
+    location = /v1/ws/feed {
         proxy_pass http://$api;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -949,6 +949,30 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_read_timeout 86400s;
+    }
+
+    # Slowest legitimate request: 100 sequential bulk-withdrawal targets, each
+    # bounded to a 3-second speaker call (300 seconds), with database headroom.
+    location /v1/ {
+        proxy_pass http://$api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_read_timeout 600s;
+    }
+
+    location /api/prefixd/ {
+        proxy_pass http://$dashboard;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_read_timeout 600s;
     }
 
     location / {
@@ -969,6 +993,14 @@ server {
     return 301 https://$host$request_uri;
 }
 ```
+
+The WebSocket route keeps the long read timeout for the live event feed. API
+routes use a 600-second read timeout because the slowest legitimate request is a
+100-target bulk withdrawal, whose 100 sequential targets each have a 3-second
+bounded speaker call; the remaining time covers database work. The
+`/api/prefixd/` location applies the same bounded timeout to the dashboard's
+Next.js API proxy. If you keep your own nginx configuration, make the matching
+split there.
 
 With nginx built against OpenSSL 3.5 or later, this matches the native
 listener: TLS 1.3 only, the same key exchange groups, and OpenSSL's default

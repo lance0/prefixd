@@ -5,6 +5,18 @@ import { recordApiResponse } from "./freshness"
 // This allows the dashboard to work on any host without hardcoded URLs
 const API_BASE = "/api/prefixd"
 
+/**
+ * Slowest legitimate controller request is a 100-target bulk withdrawal: each
+ * sequential target's speaker call is bounded to 3 s (300 s total), leaving
+ * room for database work below the shipped nginx 600 s read timeout.
+ */
+export const API_REQUEST_TIMEOUT_MS = 10 * 60 * 1000
+
+const REQUEST_TIMEOUT_READ = "The controller did not answer before the request deadline."
+
+const REQUEST_TIMEOUT_MUTATION =
+  "The controller did not answer before the request deadline. The outcome is unknown; refresh before retrying."
+
 export interface VpnScopeIdentity {
   family: "ipv4" | "ipv6"
   rd: string
@@ -483,6 +495,7 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
 
   const url = `${API_BASE}${endpoint}`
   const method = options?.method || "GET"
+  const signal = options?.signal ?? AbortSignal.timeout(API_REQUEST_TIMEOUT_MS)
   
   // Only cache GET requests (client-swr-dedup pattern)
   if (method === "GET") {
@@ -494,7 +507,7 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
       return cached as Promise<T>
     }
     
-    const request = doFetch<T>(url, { ...options, headers })
+    const request = doFetch<T>(url, { ...options, headers, signal })
     request.then(() => recordApiResponse(true), () => recordApiResponse(false))
 
     const promise = request.finally(() => {
@@ -506,7 +519,7 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
     return promise
   }
 
-  return doFetch<T>(url, { ...options, headers })
+  return doFetch<T>(url, { ...options, headers, signal })
 }
 
 /** HTTP errors use the existing API error prefix; transport errors have no status. */
@@ -516,31 +529,53 @@ export function apiErrorStatus(error: Error): number | null {
   return match ? Number(match[1]) : null
 }
 
+/** A withdrawal with no status, proxy failure or timeout may have reached the controller. */
+export function withdrawalOutcomeUnknown(error: Error): boolean {
+  const status = apiErrorStatus(error)
+
+  return status === null || status === 502 || status === 504
+}
+
+/** One wording for single and bulk withdrawals whose outcome is unknown. */
+export function withdrawalUnknownOutcomeMessage(count: number): string {
+  return `No response arrived from the controller. The outcome is unknown for ${count} target${count === 1 ? "" : "s"} in this attempt.`
+}
+
 /** True only for a 404 from the API, so a failed request is never shown as "not found". */
 export function isNotFound(error: Error): boolean {
   return error.message.startsWith("API error 404:")
 }
 
 async function doFetch<T>(url: string, options: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...options,
-    credentials: "include", // Send session cookies for hybrid auth
-  })
+  try {
+    const res = await fetch(url, {
+      ...options,
+      credentials: "include", // Send session cookies for hybrid auth
+    })
 
-  if (!res.ok) {
-    if (res.status === 401 && typeof window !== "undefined") {
-      dispatchAuthExpired()
+    if (!res.ok) {
+      if (res.status === 401 && typeof window !== "undefined") {
+        dispatchAuthExpired()
+      }
+
+      const error = await res.text()
+      throw new Error(`API error ${res.status}: ${error}`)
     }
 
-    const error = await res.text()
-    throw new Error(`API error ${res.status}: ${error}`)
+    const text = await res.text()
+
+    // SAFETY: T is the controller's documented response type for this endpoint. The
+    // dashboard trusts its own controller and does not re-validate responses.
+    return (text.trim() ? JSON.parse(text) : null) as T
+  } catch (error) {
+    if (options.signal?.aborted === true) {
+      const method = options.method || "GET"
+
+      throw new Error(method === "GET" || method === "HEAD" ? REQUEST_TIMEOUT_READ : REQUEST_TIMEOUT_MUTATION)
+    }
+
+    throw error
   }
-
-  const text = await res.text()
-
-  // SAFETY: T is the controller's documented response type for this endpoint. The
-  // dashboard trusts its own controller and does not re-validate responses.
-  return (text.trim() ? JSON.parse(text) : null) as T
 }
 
 export async function getHealth(): Promise<PublicHealthResponse> {
@@ -666,6 +701,7 @@ export async function withdrawMitigation(id: string, reason: string): Promise<vo
   await fetchApi(`/v1/mitigations/${id}/withdraw`, {
     method: "POST",
     body: JSON.stringify({ reason }),
+    signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
   })
 }
 
@@ -998,6 +1034,7 @@ export async function bulkWithdrawMitigations(ids: string[], reason: string): Pr
   return fetchApi<BulkWithdrawResponse>("/v1/mitigations/withdraw", {
     method: "POST",
     body: JSON.stringify({ mitigation_ids: ids, reason }),
+    signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
   })
 }
 
@@ -1622,6 +1659,7 @@ export async function getIncidentReport(params: { mitigation_id?: string; ip?: s
 
   const res = await fetch(`${API_BASE}/v1/reports/incident?${searchParams}`, {
     credentials: "include",
+    signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
   })
 
   if (!res.ok) {

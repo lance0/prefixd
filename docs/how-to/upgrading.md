@@ -75,6 +75,14 @@ These changes apply to every deployment, with or without SSO:
   first reads it. After that, the request gets `408` and nothing is accepted. Give
   any custom detector a retry for `408` that sends the same event ID. Reinstall the
   bundled FastNetMon script to get this.
+- **Bound API reads at your proxy.** The shipped nginx configuration now gives the
+  WebSocket `/v1/ws/feed` route its own location and long timeout, while other
+  `/v1/` routes and the dashboard's `/api/prefixd/` proxy use a 600-second read
+  timeout. If you keep your own nginx or other proxy configuration, split the
+  WebSocket route from ordinary API requests and set the same bounded timeout;
+  otherwise an unanswered request can wait for the WebSocket timeout or a short
+  proxy default. See
+  [HTTPS via nginx](deployment.md#https-via-nginx-recommended-for-production).
 - A new connection must send its first complete request head within 10 seconds
   of the TLS handshake, or of connecting over plain HTTP. An HTTP/1 connection
   that idles 120 seconds between requests, or takes that long to send a request
