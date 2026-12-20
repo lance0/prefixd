@@ -33,6 +33,7 @@ const mitigation: Mitigation = {
   updated_at: extendedAt,
   expires_at: expiry,
   withdrawn_at: null,
+  withdrawal_pending: null,
   triggering_event_id: "evt-001",
   last_event_id: "evt-001",
   reason: "UDP flood detected",
@@ -232,7 +233,7 @@ describe("Mitigation timeline", () => {
     controller.route("POST", `${mitigationPath}/withdraw`, () => {
       withdrawn = true
 
-      return new Response("", { status: 200 })
+      return json({ ...mitigation, status: "withdrawn", withdrawn_at: withdrawnAt })
     })
     const timeline = await renderPage()
     await waitFor(() => expect(within(timeline).getByText("Lifetime extended")).toBeInTheDocument())

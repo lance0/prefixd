@@ -998,6 +998,19 @@ async fn response_json<T: for<'de> Deserialize<'de>>(
         .map_err(|error| CliError::failure(format!("parse error: {error}")))
 }
 
+fn preview_refusal(preview: &serde_json::Value) -> String {
+    let outcome = if preview["outcome"] == "unavailable" {
+        "unavailable"
+    } else {
+        "refused"
+    };
+    let check = preview["failed_check"].as_str().unwrap_or("unknown");
+    let reason = preview["reason"].as_str().unwrap_or("no reason supplied");
+    human_text(&format!(
+        "admission preview {outcome} at check {check}: {reason}"
+    ))
+}
+
 /// The most specific cause. reqwest's own message leaves it out.
 fn cause(error: &dyn std::error::Error) -> String {
     std::iter::successors(Some(error), |error| error.source())
@@ -1100,37 +1113,35 @@ impl Client {
         response_json(resp).await
     }
 
+    async fn post_response(
+        &self,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<reqwest::Response, CliError> {
+        self.request(reqwest::Method::POST, path)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| self.request_failed(e))
+    }
+
     async fn post<T: for<'de> Deserialize<'de>>(
         &self,
         path: &str,
         body: &impl Serialize,
     ) -> Result<T, CliError> {
-        let resp = self
-            .request(reqwest::Method::POST, path)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| self.request_failed(e))?;
-
+        let resp = self.post_response(path, body).await?;
         if !resp.status().is_success() {
             return Err(response_error(resp, self.credential()).await);
         }
-
         response_json(resp).await
     }
 
     async fn post_empty(&self, path: &str, body: &impl Serialize) -> Result<(), CliError> {
-        let resp = self
-            .request(reqwest::Method::POST, path)
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| self.request_failed(e))?;
-
+        let resp = self.post_response(path, body).await?;
         if !resp.status().is_success() {
             return Err(response_error(resp, self.credential()).await);
         }
-
         Ok(())
     }
 
@@ -1663,10 +1674,7 @@ fn require_manual_preview(
     preview: &serde_json::Value,
 ) -> Result<(), String> {
     if preview["outcome"] != "admissible" {
-        return Err(format!(
-            "admission preview refused: {}",
-            preview["reason"].as_str().unwrap_or("unavailable")
-        ));
+        return Err(preview_refusal(preview));
     }
     if rule.action == "mark"
         && (preview["candidate"]["action"]["action_type"] != "mark"
@@ -1734,12 +1742,38 @@ async fn cmd_manual_mitigation(
         return Err("source-only creation requires --confirm-destination-any".into());
     }
     let (path, body) = rule.request(confirmed)?;
-    let preview: serde_json::Value = client.post(&format!("{path}/preview"), &body).await?;
+    let preview_resp = client
+        .post_response(&format!("{path}/preview"), &body)
+        .await?;
+    let preview_status = preview_resp.status();
+    if !preview_status.is_success() {
+        let message = preview_resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                if body["failed_check"].is_string()
+                    || matches!(body["outcome"].as_str(), Some("refused" | "unavailable"))
+                {
+                    Some(preview_refusal(&body))
+                } else {
+                    body["error"].as_str().map(human_text)
+                }
+            });
+        return Err(format_http_error(
+            preview_status,
+            message,
+            client.credential(),
+        ));
+    }
+    let preview: serde_json::Value = response_json(preview_resp).await?;
     let value = if create {
         require_manual_preview(&rule, &preview)?;
         client.post(path, &body).await?
-    } else {
+    } else if preview["outcome"] == "admissible" {
         preview
+    } else {
+        return Err(preview_refusal(&preview).into());
     };
     println!(
         "{}",
@@ -1924,15 +1958,106 @@ async fn cmd_mitigations(
         }
 
         MitigationCommands::Withdraw { id, reason, .. } => {
-            let path = format!("/v1/mitigations/{}/withdraw", id);
-            let body = serde_json::json!({ "reason": reason });
-
-            let m: MitigationResponse = client.post(&path, &body).await?;
-            println!("Withdrawn mitigation {}", m.mitigation_id);
+            cmd_withdraw_mitigation(client, &id, reason).await?;
         }
     }
 
     Ok(())
+}
+
+fn same_mitigation_id(returned: &str, requested: &str) -> bool {
+    match (
+        uuid::Uuid::parse_str(returned),
+        uuid::Uuid::parse_str(requested),
+    ) {
+        (Ok(returned), Ok(requested)) => returned == requested,
+        _ => false,
+    }
+}
+
+fn unreadable_withdrawal_answer(status: Option<reqwest::StatusCode>, error: CliError) -> CliError {
+    if status.is_none() && error.category != ExitCategory::Connection {
+        return error;
+    }
+    let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
+    CliError::new(
+        error.category,
+        format!(
+            "withdrawal outcome unknown{status}: {error}. Check pending withdrawals and audit before retrying; do not recreate the rule."
+        ),
+    )
+}
+
+async fn cmd_withdraw_mitigation(
+    client: &Client,
+    id: &str,
+    reason: String,
+) -> Result<(), CliError> {
+    let path = format!("/v1/mitigations/{id}/withdraw");
+    let body = serde_json::json!({ "reason": reason });
+    let resp = client
+        .post_response(&path, &body)
+        .await
+        .map_err(|error| unreadable_withdrawal_answer(None, error))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+        let detail = body["error"].as_str().map(human_text);
+        let message = match body["withdrawal"].as_str() {
+            Some("not_saved")
+                if body["code"].is_string() && body["code"] != "withdrawal_unknown" =>
+            {
+                Some(format!(
+                    "withdrawal not saved: {} This attempt saved nothing and sent no delete.",
+                    detail.as_deref().unwrap_or_default()
+                ))
+            }
+            None if matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ) =>
+            {
+                detail
+            }
+            _ => Some(format!(
+                "withdrawal outcome unknown: {} Check pending withdrawals and audit before retrying; do not recreate the rule.",
+                detail.as_deref().unwrap_or_default()
+            )),
+        };
+        return Err(format_http_error(status, message, client.credential()));
+    }
+    let answer: serde_json::Value = response_json(resp)
+        .await
+        .map_err(|error| unreadable_withdrawal_answer(Some(status), error))?;
+    if answer["mitigation_id"]
+        .as_str()
+        .is_some_and(|returned| same_mitigation_id(returned, id))
+    {
+        match (
+            status,
+            answer["status"].as_str(),
+            answer["operation_id"].as_str(),
+        ) {
+            (reqwest::StatusCode::OK, Some("withdrawn" | "expired"), None) => {
+                println!("Withdrawn mitigation {}", human_text(id));
+                return Ok(());
+            }
+            (
+                reqwest::StatusCode::ACCEPTED,
+                Some(last @ ("active" | "escalated")),
+                Some(operation),
+            ) if answer["withdrawal"] == "pending" && uuid::Uuid::parse_str(operation).is_ok() => {
+                return Err(CliError::failure(format!(
+                    "withdrawal pending for {} (operation_id {operation}). Saved; prefixd retries until completion. Don't create the rule again. Last known status: {last}.",
+                    human_text(id)
+                )));
+            }
+            _ => {}
+        }
+    }
+    Err(CliError::failure(format!(
+        "unexpected withdrawal response ({status}); check the mitigation and audit before retrying"
+    )))
 }
 
 async fn cmd_safelist(
@@ -3428,6 +3553,37 @@ mod tests {
         assert_eq!(CliError::failure("local validation refusal").code(), 1);
     }
 
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let header_end = loop {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed before sending request headers");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let request_headers = String::from_utf8_lossy(&request[..header_end]);
+        let request_content_length = request_headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + request_content_length {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed before sending request body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+    }
+
     async fn body_response_server(
         status: u16,
         reason: &'static str,
@@ -3438,36 +3594,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::io::AsyncWriteExt;
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            let header_end = loop {
-                let read = socket.read(&mut buffer).await.unwrap();
-                assert!(read > 0, "client closed before sending request headers");
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    break position + 4;
-                }
-            };
-            let request_headers = String::from_utf8_lossy(&request[..header_end]);
-            let request_content_length = request_headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    if name.eq_ignore_ascii_case("content-length") {
-                        value.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0);
-            while request.len() < header_end + request_content_length {
-                let read = socket.read(&mut buffer).await.unwrap();
-                assert!(read > 0, "client closed before sending request body");
-                request.extend_from_slice(&buffer[..read]);
-            }
+            read_request(&mut socket).await;
             let headers = format!(
                 "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\n\r\n"
             );
@@ -3960,6 +4089,300 @@ mod tests {
                 .chain(invalid.iter().copied())
                 .chain(["--ttl-seconds", "30", "--reason", "x"]);
             assert!(Cli::try_parse_from(args).is_err(), "{invalid:?}");
+        }
+    }
+
+    const WITHDRAW_ID: &str = "7f72a903-63d1-4a4a-a5db-0517e0a7df1d";
+    const SHAPES: [(&str, &str); 3] = [
+        (
+            "203.0.113.10 --ttl-seconds 60 --reason test",
+            "/v1/mitigations/preview",
+        ),
+        (
+            "203.0.113.10 --scope TRANSIT --ttl-seconds 60 --reason test",
+            "/v1/vpn/mitigations/preview",
+        ),
+        (
+            "--source-only --scope TRANSIT --src-prefix 198.51.100.0/24 \
+             --ttl-seconds 30 --reason test",
+            "/v1/vpn/source-rules/preview",
+        ),
+    ];
+
+    fn mitigation_fixture(id: &str, status: &str) -> serde_json::Value {
+        serde_json::json!({
+            "mitigation_id": id, "status": status, "customer_id": null,
+            "victim_ip": "203.0.113.10", "vector": "manual", "action_type": "discard",
+            "rate_bps": null, "created_at": "2026-01-18T10:30:00Z",
+            "expires_at": "2026-01-18T11:30:00Z", "scope_hash": "scope"
+        })
+    }
+
+    async fn one_response_server(
+        status: reqwest::StatusCode,
+        body: serde_json::Value,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let app = axum::Router::new().fallback(
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let (recorded, body) = (recorded.clone(), body.clone());
+                async move {
+                    recorded
+                        .lock()
+                        .unwrap()
+                        .push(format!("{method} {}", uri.path()));
+                    (status, axum::Json(body))
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, requests, server)
+    }
+
+    async fn run_mitigation_withdraw(
+        status: reqwest::StatusCode,
+        body: serde_json::Value,
+    ) -> (Result<(), CliError>, Vec<String>) {
+        run_mitigation_withdraw_as(WITHDRAW_ID, status, body).await
+    }
+
+    async fn run_mitigation_withdraw_as(
+        id: &str,
+        status: reqwest::StatusCode,
+        body: serde_json::Value,
+    ) -> (Result<(), CliError>, Vec<String>) {
+        let (base, requests, server) = one_response_server(status, body).await;
+        let client = Client::new(base, None).unwrap();
+        let result = cmd_withdraw_mitigation(&client, id, "false positive".into()).await;
+        server.abort();
+        let _ = server.await;
+        (result, requests.lock().unwrap().clone())
+    }
+
+    fn cli_error(result: Result<(), CliError>, code: u8) -> String {
+        let error = result.unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
+        error.to_string()
+    }
+
+    #[tokio::test]
+    async fn manual_preview_refusals_show_check_and_reason_without_creating() {
+        use reqwest::StatusCode;
+        for (shape, path) in SHAPES {
+            for create in [false, true] {
+                for (status, code, check, reason) in [
+                    (StatusCode::BAD_REQUEST, 6, "guardrails", "TTL too short"),
+                    (
+                        StatusCode::CONFLICT,
+                        1,
+                        "ownership",
+                        "destination already owned",
+                    ),
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        1,
+                        "timeout",
+                        "check timed out",
+                    ),
+                    (StatusCode::OK, 1, "capability", "unsupported scope"),
+                ] {
+                    let body = serde_json::json!({
+                        "outcome": if status == StatusCode::SERVICE_UNAVAILABLE {"unavailable"} else {"refused"},
+                        "failed_check": check, "reason": reason, "error": "private diagnostics"
+                    });
+                    let (base, requests, server) = one_response_server(status, body).await;
+                    let client = Client::new(base, None).unwrap();
+                    let rule = manual_args(&shape.split_whitespace().collect::<Vec<_>>());
+                    let result = cmd_manual_mitigation(&client, rule, create, create).await;
+                    server.abort();
+                    let message = cli_error(result, code);
+                    assert!(
+                        message.contains(check) && message.contains(reason),
+                        "{message}"
+                    );
+                    assert!(!message.contains("private diagnostics"));
+                    assert_eq!(*requests.lock().unwrap(), [format!("POST {path}")]);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cli_requires_matching_terminal_200_and_reports_pending() {
+        use reqwest::StatusCode;
+        let done = mitigation_fixture(WITHDRAW_ID, "withdrawn");
+        let (result, requests) = run_mitigation_withdraw(StatusCode::OK, done.clone()).await;
+        result.unwrap();
+        assert_eq!(
+            requests,
+            [format!("POST /v1/mitigations/{WITHDRAW_ID}/withdraw")]
+        );
+        let operation = "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f";
+        let mut pending = serde_json::json!({
+            "mitigation_id": WITHDRAW_ID, "status": "active", "withdrawal": "pending",
+            "operation_id": operation, "requested_at": "2026-01-18T10:31:00Z",
+            "actor": "alice", "reason": "false positive"
+        });
+        let (result, _) = run_mitigation_withdraw(StatusCode::ACCEPTED, pending.clone()).await;
+        let message = cli_error(result, 1);
+        for text in [
+            operation,
+            "Saved; prefixd retries",
+            "Don't create the rule again",
+            "Last known status: active",
+        ] {
+            assert!(message.contains(text), "{message}");
+        }
+        pending["operation_id"] = serde_json::Value::Null;
+        for (status, body) in [
+            (StatusCode::OK, mitigation_fixture(operation, "withdrawn")),
+            (StatusCode::OK, mitigation_fixture(WITHDRAW_ID, "active")),
+            (StatusCode::ACCEPTED, pending),
+            (StatusCode::ACCEPTED, done.clone()),
+            (StatusCode::CREATED, done),
+        ] {
+            let message = cli_error(run_mitigation_withdraw(status, body).await.0, 1);
+            assert!(
+                message.contains("unexpected withdrawal response"),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cli_accepts_hyphenless_ids_for_terminal_and_pending_answers() {
+        use reqwest::StatusCode;
+        let short = WITHDRAW_ID.replace('-', "");
+        let done = mitigation_fixture(WITHDRAW_ID, "withdrawn");
+        let (result, requests) = run_mitigation_withdraw_as(&short, StatusCode::OK, done).await;
+        result.unwrap();
+        assert_eq!(requests, [format!("POST /v1/mitigations/{short}/withdraw")]);
+        let operation = "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f";
+        let pending = serde_json::json!({
+            "mitigation_id": WITHDRAW_ID, "status": "escalated", "withdrawal": "pending",
+            "operation_id": operation, "requested_at": "2026-01-18T10:31:00Z",
+            "actor": "alice", "reason": "false positive"
+        });
+        let (result, _) = run_mitigation_withdraw_as(&short, StatusCode::ACCEPTED, pending).await;
+        let message = cli_error(result, 1);
+        for text in [
+            operation,
+            "withdrawal pending for",
+            "Saved; prefixd retries",
+            "Last known status: escalated",
+        ] {
+            assert!(message.contains(text), "{message}");
+        }
+        let compact_returned = mitigation_fixture(&short, "withdrawn");
+        let (result, _) = run_mitigation_withdraw(StatusCode::OK, compact_returned).await;
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cli_reports_unknown_outcome_when_connection_closes_before_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            // The entire POST arrived, but the client receives no response.
+        });
+        let client = Client::new(format!("http://{addr}"), None).unwrap();
+        let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+        server.await.unwrap();
+        let message = cli_error(result, 3);
+        assert!(message.contains("request failed"), "{message}");
+        assert!(message.contains("withdrawal outcome unknown"), "{message}");
+        assert!(
+            message.contains("Check pending withdrawals and audit before retrying"),
+            "{message}"
+        );
+        assert!(message.contains("do not recreate the rule"), "{message}");
+        assert!(!message.contains("not saved"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cli_reports_unknown_outcome_for_unreadable_and_non_json_answers() {
+        let raw = b"raw-server-detail";
+        for (status, expected_exit, reason) in [
+            (200u16, 3u8, "OK"),
+            (202, 3, "Accepted"),
+            (200, 1, "OK"),
+            (202, 1, "Accepted"),
+        ] {
+            let content_length = if expected_exit == 3 { 100 } else { raw.len() };
+            let (base, server) =
+                body_response_server(status, reason, raw, content_length, false).await;
+            let client = Client::new(base, None).unwrap();
+            let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+            server.abort();
+            let _ = server.await;
+            let message = cli_error(result, expected_exit);
+            for text in [
+                "withdrawal outcome unknown",
+                "Check pending withdrawals and audit before retrying",
+                "do not recreate the rule",
+            ] {
+                assert!(message.contains(text), "{status}: {message}");
+            }
+            if expected_exit == 3 {
+                assert!(message.contains("request failed"), "{message}");
+            } else {
+                assert!(message.contains("parse error"), "{message}");
+            }
+            assert!(!message.contains("raw-server-detail"), "{message}");
+            assert!(!message.contains("not saved"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cli_distinguishes_errors_and_refuses_unreadable_answers() {
+        use reqwest::StatusCode;
+        for (status, outcome, code, exit, label) in [
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unknown",
+                "withdrawal_unknown",
+                1,
+                "withdrawal outcome unknown",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_saved",
+                "withdrawal_not_saved",
+                1,
+                "withdrawal not saved",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "not_saved",
+                "not_active",
+                6,
+                "withdrawal not saved",
+            ),
+        ] {
+            let body = serde_json::json!({"withdrawal": outcome, "code": code, "error": "operator detail"});
+            let message = cli_error(run_mitigation_withdraw(status, body).await.0, exit);
+            assert!(
+                message.contains(label) && message.contains("operator detail"),
+                "{message}"
+            );
+        }
+        for (status, reason, exit) in [(202, "Accepted", 3), (503, "Service Unavailable", 1)] {
+            let (base, server) =
+                body_response_server(status, reason, b"raw-server-detail", 100, false).await;
+            let client = Client::new(base, None).unwrap();
+            let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+            server.abort();
+            let message = cli_error(result, exit);
+            assert!(!message.contains("raw-server-detail") && !message.contains("not saved"));
         }
     }
 }

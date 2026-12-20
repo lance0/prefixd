@@ -532,7 +532,10 @@ impl Repository {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         Self::commit_held(tx, fence).await.inspect_err(|error| {
-            if self.budget.is_some() && matches!(error, PrefixdError::Database(_)) {
+            if let PrefixdError::Database(driver) = error {
+                // Preserve the server's SQLSTATE before begin_withdrawal maps
+                // the error. Never put connection details in the public error.
+                let sqlstate = driver.as_database_error().and_then(|e| e.code());
                 match context {
                     CommitContext::Mitigation {
                         mitigation_id,
@@ -540,22 +543,22 @@ impl Repository {
                         audit_id,
                     } => {
                         if let Some(audit_id) = audit_id {
-                            tracing::error!(operation, phase = "commit", %mitigation_id, %audit_id, "database commit outcome unknown");
+                            tracing::error!(operation, phase = "commit", %mitigation_id, %audit_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                         } else {
-                            tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, "database commit outcome unknown");
+                            tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                         }
                     }
                     CommitContext::Event(event_id) => {
-                        tracing::error!(operation, phase = "commit", %event_id, "database commit outcome unknown");
+                        tracing::error!(operation, phase = "commit", %event_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                     }
                     CommitContext::SignalGroup(group_id) => {
-                        tracing::error!(operation, phase = "commit", %group_id, "database commit outcome unknown");
+                        tracing::error!(operation, phase = "commit", %group_id, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                     }
                     CommitContext::Prefix(prefix) => {
-                        tracing::error!(operation, phase = "commit", %prefix, "database commit outcome unknown");
+                        tracing::error!(operation, phase = "commit", %prefix, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                     }
                     CommitContext::Batch { count } => {
-                        tracing::error!(operation, phase = "commit", count, "database commit outcome unknown");
+                        tracing::error!(operation, phase = "commit", count, sqlstate = sqlstate.as_deref(), %error, "database commit outcome unknown");
                     }
                 }
             }
@@ -1652,6 +1655,11 @@ impl RepositoryTrait for Repository {
                 },
             )
             .await?;
+        // A conflicting insert returned an already committed request. No write
+        // to confirm, and a lost reply must not turn known intent into unknown.
+        if stored.operation_id != request.operation_id {
+            return Ok(stored);
+        }
         self.commit_prepared(
             "begin_withdrawal",
             CommitContext::Mitigation {
@@ -1662,7 +1670,13 @@ impl RepositoryTrait for Repository {
             tx,
             fence,
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // commit_held checks the epoch before dispatch. Only the subsequent
+            // transaction commit can return a driver error here.
+            PrefixdError::Database(source) => PrefixdError::WithdrawalCommitUnknown(source),
+            other => other,
+        })?;
         Ok(stored)
     }
 

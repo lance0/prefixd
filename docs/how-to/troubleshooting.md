@@ -195,14 +195,22 @@ reconciliation repairs it from the saved intent. If every create returns this,
 the speaker is slow or not answering. Check its health and logs, then confirm the
 rule appears in the local inventory above after the next reconciliation pass.
 
-### Withdrawal Returns 500 and Stays Pending
+### Withdrawal Returns 202 Pending or 503 Unknown
 
-A withdrawal `500` after the intent was saved leaves the delete pending. The
-mitigation keeps its status, re-announcement is blocked, and reconciliation
-retries the same operation with the original actor and reason. A speaker that
-does not answer within three seconds produces this every time. Re-read the
-mitigation rather than withdrawing again, and fix the speaker; the request
-completes on the first reconciliation pass after the speaker answers.
+A withdrawal `202` means the intent was saved but completion is unconfirmed.
+The body gives the last known `status` (which can be out of date), the
+`operation_id`, `requested_at`, `actor` and `reason`. The mitigation keeps its
+status, re-announcement is blocked, and reconciliation retries the same
+operation with the original actor and reason. A speaker that does not answer
+within three seconds produces this every time. Re-read the mitigation rather
+than withdrawing again, and fix the speaker; the request completes on the first
+reconciliation pass after the speaker answers. Do not recreate the rule.
+
+A `503` with `"withdrawal": "unknown"` and code `withdrawal_unknown` means the
+initial withdrawal COMMIT reply was lost. Check the mitigation's
+`withdrawal_pending`, terminal status and audit before retrying. A `503` with
+`"withdrawal": "not_saved"` means that attempt saved nothing and sent no
+delete. Stored-data decode failures keep `500`; check the controller logs.
 
 ---
 

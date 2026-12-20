@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import useSWR from "swr"
+import useSWR, { useSWRConfig } from "swr"
 import useSWRInfinite from "swr/infinite"
 import * as api from "@/lib/api"
 
@@ -94,6 +94,31 @@ export function useMitigation(id: string | null) {
       refreshInterval: REFRESH_INTERVAL,
     }
   )
+}
+
+type WithdrawalPatch = (row: api.Mitigation) => api.Mitigation
+
+// A cached detail, another filter or a previous page can outlive its view.
+// Keep the same retry guard on all of them until a fresh read replaces it.
+export function useWithdrawalCache() {
+  const { mutate } = useSWRConfig()
+
+  return (patches: Map<string, WithdrawalPatch>, revalidate: boolean) => {
+    const patch = (row: api.Mitigation) => patches.get(row.mitigation_id)?.(row) ?? row
+
+    return Promise.allSettled([
+      mutate<api.MitigationsResponse>(
+        (key) => key === "mitigations" || (Array.isArray(key) && key[0] === "mitigations"),
+        (page) => page && { ...page, mitigations: page.mitigations.map(patch) },
+        { revalidate },
+      ),
+      mutate<api.Mitigation>(
+        (key) => Array.isArray(key) && key[0] === "mitigation" && patches.has(key[1]),
+        (row) => row && patch(row),
+        { revalidate },
+      ),
+    ])
+  }
 }
 
 export function useSafelist() {

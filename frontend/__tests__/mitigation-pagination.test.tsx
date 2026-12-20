@@ -14,7 +14,7 @@ const rows: Mitigation[] = Array.from({ length: 121 }, (_, index) => ({
   victim_ip: `203.0.113.${index + 1}`, vector: "udp_flood", action_type: "discard", rate_bps: null,
   dst_prefix: `203.0.113.${index + 1}/32`, protocol: 17, dst_ports: [],
   created_at: "2026-10-27T10:00:00Z", updated_at: "2026-10-27T10:00:00Z", expires_at: "2026-10-27T11:00:00Z",
-  withdrawn_at: null, triggering_event_id: "event-1", last_event_id: "event-1", reason: "flood",
+  withdrawn_at: null, withdrawal_pending: null, triggering_event_id: "event-1", last_event_id: "event-1", reason: "flood",
   acknowledged_at: null, acknowledged_by: null,
 }))
 

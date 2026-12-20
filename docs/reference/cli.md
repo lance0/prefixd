@@ -408,6 +408,25 @@ evidence that a router enforces it. `-f json` output includes the same
 `blackhole` object as the API. The CLI cannot create a blackhole: creation
 requires the Admin role, and an operator token acts as Operator.
 
+### Preview or Create Manual FlowSpec
+
+```bash
+prefixdctl mitigations preview 203.0.113.10 --protocol udp --dst-ports 53 \
+  --action police --rate-bps 8000000 --ttl-seconds 300 --reason "manual drill"
+prefixdctl mitigations create 203.0.113.10 --protocol udp --dst-ports 53 \
+  --action police --rate-bps 8000000 --ttl-seconds 300 --reason "manual drill"
+```
+
+`create` sends the same request to the admission preview first and POSTs
+creation only after the preview reports `admissible`. For global, VPN
+destination and source-only requests, `preview` and `create` print the
+controller's `failed_check` and public `reason` on a refused or unavailable
+preview; `create` does not send the creation request after that refusal. The
+exit code follows the preview response's HTTP status (see
+[Exit Codes](#exit-codes)); a `200` preview body that is not `admissible` also
+exits 1. Creation after a passed preview still repeats all admission checks on
+the server.
+
 ### Extend Mitigation Lifetime
 
 ```bash
@@ -446,6 +465,19 @@ prefixdctl mitigations withdraw <id> --reason "false positive"
 The CLI refuses a blank reason before sending the request. The authenticated
 API identity supplies the actor. `--operator` is optional, accepted for older
 scripts and ignored; the CLI does not send it.
+
+The command exits 0 only when the controller answers `200`, meaning deletion
+completion was committed. A `202` means the withdrawal was saved but completion
+is unconfirmed: the command prints to stderr that it is pending, names the
+`operation_id` and says that prefixd retries until completion, then exits 1. A
+`503` with `withdrawal: "unknown"` exits 1 with text saying the outcome is
+unknown; check the mitigation and audit before retrying. Other errors follow
+the [Exit Codes](#exit-codes) mapping for their response status (for example
+`400` and `422` use 6, `401` and `403` use 4, and `404` uses 5), a `not_saved`
+error says this attempt saved nothing and sent no delete, and a transport
+failure or unreadable required body stays exit 3. See the
+[withdrawal API](api.md#withdraw-mitigation) for the four outcomes and the
+original immutable actor and reason.
 
 ---
 
@@ -859,6 +891,10 @@ in a body that did arrive uses code 1. A command that makes more than one
 request uses the exit code of the request that failed. `status` is the
 exception: its `GET /v1/config/settings` read only supplies the mode, so a
 failure or timeout there warns and leaves the exit code to the health request.
+
+`mitigations withdraw` is also an exception for a `202`: that response is
+saved work still pending, not completion, so the command exits 1 and its text
+distinguishes the pending answer from an unknown `503` and from other failures.
 
 `prefixdctl rollback` uses only exit codes 0, 1 and 2. It exits 0 only for a
 successful safe preview, `rollback applied`, `already applied; 0 changes`, or

@@ -617,8 +617,10 @@ controller availability and restore reconciliation after failure.
 ## Withdrawal recovery
 
 Detector unban, operator single/bulk withdrawal and TTL expiry persist immutable
-deletion intent before RPC. An error keeps that intent pending, suppresses repair
-of its rule and retries cleanup on the same target. State, original-actor audit
+deletion intent before RPC. Once saved, an uncertain speaker reply, fence loss
+or failed completion keeps that intent pending, suppresses repair of its rule
+and retries cleanup on the same target; an operator withdrawal answers `202`
+with the last known status and original metadata. State, original-actor audit
 and operation completion commit atomically after confirmed deletion. Conflicting
 owners and foreign POPs cannot authorize deletion; stale local requests are
 rejected before sending a new RPC.
@@ -684,9 +686,11 @@ a retry storm that would freeze ingest, withdrawals and expiry for minutes.
 - A timed-out add keeps the persisted row and returns `202` with
   `"announcement_outcome": "unconfirmed"`. Reconciliation repairs it from the
   durable intent. It is never reported or counted as a successful install.
-- A timed-out delete returns the documented withdrawal `500` and stays pending
-  with its recorded actor, reason and operation ID. The pending request blocks
-  re-announcement, and reconciliation completes that original operation.
+- A timed-out delete stays pending with its recorded actor, reason and operation
+  ID. An operator withdrawal answers `202` pending with its last known status;
+  detector unban and safelist withdrawal keep their existing error contracts.
+  The pending request blocks re-announcement, and reconciliation completes that
+  original operation.
 - The unleased blackhole admission pre-read shares the same deadline. A read
   that errors or does not answer in time refuses the admission and adds nothing;
   it is never treated as an empty inventory.
