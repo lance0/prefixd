@@ -801,6 +801,14 @@ impl RepositoryTrait for MockRepository {
         run_save_hook(&self.after_diversion_commit, action)?;
         Ok(())
     }
+    // The covered operations on this in-memory store have no database waits.
+    fn for_lifecycle(
+        self: std::sync::Arc<Self>,
+        _budget: super::DbBudget,
+    ) -> Result<std::sync::Arc<dyn RepositoryTrait>> {
+        Ok(self)
+    }
+
     fn for_bounded_reads(
         self: std::sync::Arc<Self>,
         _deadline: tokio::time::Instant,

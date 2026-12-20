@@ -1507,12 +1507,12 @@ unchanged. A successful response is saved desired intent, not proof of speaker
 retention, export or router enforcement. Expiry still requires a running
 controller. See the [operator workflow](../how-to/extending-mitigations.md).
 
-Read-only lifetime preparation has a five-second budget covering lifecycle-lock
-and pool acquisition. Each database read uses a server statement deadline within
-that remaining budget, preserving any shorter server limit. Each read runs in a
-read-only transaction that rolls back when it finishes or is interrupted, so
-retries cannot strand blocked queries or shared pool slots. The atomic expiry/audit update and COMMIT use the
-ordinary repository outside this cancellable read-only preparation.
+Lifetime extension has five seconds from queuing for the lifecycle lock through
+preparing the atomic expiry and audit update. Pool acquisition and reads count
+against the same budget. Each read uses a read-only transaction with a server
+statement deadline that preserves any shorter server limit. If time runs out
+before commit, the transaction rolls back. The controller waits for the commit
+reply outside this budget. A lost reply does not prove that the update failed.
 
 ### Get Mitigation
 
@@ -1612,15 +1612,20 @@ or overlong reason returns `400` with
 }
 ```
 
-Withdrawal intent is saved before calling the speaker. An uncertain speaker
-reply, including no answer within the three-second
+After acquiring the lifecycle lock, the controller allows five seconds for
+database reads and write preparation per mitigation, including each bulk item.
+It reserves the last second for recording completion. This is not a response
+deadline: speaker calls and commit acknowledgments do not count against it.
+
+The controller saves withdrawal intent before calling the speaker. A `500`
+before that write can leave no request to retry. Once saved, an uncertain
+speaker reply, including no answer within the three-second
 [interactive deadline](speaker-backends.md#interactive-speaker-deadline), or a
-database completion failure leaves cleanup pending; reconciliation
-retries it, including after a controller restart. The mitigation keeps its
-previous status until deletion and the terminal-state/audit transaction succeed.
-A `500` can also come before intent is saved, when the mitigation lookup or the
-intent write fails; then nothing is pending. After a `500`, re-read the
-mitigation for its status.
+timeout preparing completion leaves the original request for reconciliation,
+even after restart. The mitigation keeps its previous status until deletion
+and the terminal-state/audit transaction succeed. A lost commit reply can
+also produce a `500` even if the write succeeded. Check the mitigation and
+audit before retrying. Bulk withdrawal reports failures per item under `200`.
 Pending cleanup is excluded from announcement repair. The original principal
 and reason are retained when the scheduler completes the request; the legacy
 `operator_id` request field does not override the authenticated principal.

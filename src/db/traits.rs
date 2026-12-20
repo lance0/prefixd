@@ -167,6 +167,18 @@ pub trait RepositoryTrait: Send + Sync {
             "scrubber persistence unsupported".into(),
         ))
     }
+    /// One lifecycle acquisition. Bounds get_mitigation, active inventory,
+    /// pending_withdrawal and preparation of begin/finish withdrawal and
+    /// lifetime extension. A COMMIT is never part of a cancellable phase.
+    fn for_lifecycle(
+        self: Arc<Self>,
+        _budget: super::DbBudget,
+    ) -> Result<Arc<dyn RepositoryTrait>> {
+        Err(crate::error::PrefixdError::Config(
+            "lifecycle database budgets are unsupported by this repository".into(),
+        ))
+    }
+
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
     /// live victim/source selection, unban replay lookup, pending-withdrawal,
     /// safelist and FlowSpec quota/rate reads by an absolute deadline. The implementation must bound server work and must not hand

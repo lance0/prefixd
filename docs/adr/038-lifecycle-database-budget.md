@@ -1,0 +1,95 @@
+# ADR 038: Share one database budget across a lifecycle turn
+
+## Status
+
+Accepted 2026-12-20. The first implementation covers operator withdrawals
+and lifetime extensions. The other lifecycle paths remain design only.
+
+## Context
+
+The controller holds `AppState::mitigation_lock` while it checks ownership,
+records intent and changes speaker state. An operator withdrawing one rule can
+wait behind a detector event, a reconciliation repair or a scrubber operation.
+A pool acquisition timeout stops counting when the caller gets a connection.
+It does nothing for a query waiting on a table lock.
+
+Several writes already limit preparation to five seconds. An operator
+withdrawal prepares two writes, with fresh ownership reads before each phase
+and a speaker call between them. Giving each write five seconds leaves the
+reads unbounded. Giving each read another five seconds makes the wait grow
+with the number of queries and, on a sweep, the number of rows.
+
+## Decision
+
+Allow five seconds of database work per acquisition of the lifecycle mutex.
+**This limits database waiting, not how long the controller holds the lock.**
+A bulk withdrawal takes the mutex once per item. A detector ban takes it once
+for all the rules of that event. The unit is neither the HTTP request nor the
+controller fence epoch.
+
+Charge reads and write preparation against the same remainder. Count pool
+acquisition, transaction setup, lock waits, statements and fetching results.
+Pass the scoped repository through nested calls. Never restart the allowance
+on a retry or the next row. A failed read cannot establish that a rule has no
+owner, that a withdrawal is absent or that a quota has room.
+
+Keep stricter deadlines. Lifetime extension has five seconds from before it
+queues for the mutex through preparation. The scrubber's four-second pass
+still covers the entire pass. Neither gets extra time from this budget.
+
+Use the bounded read path and transaction-local PostgreSQL limits. Bound the
+whole read on the client too. For a write, stop on exhaustion before sending
+`COMMIT`. Drop the transaction, including any tentative audit. Check the
+original fence epoch immediately before committing. Keep the transaction-local
+settings until the transaction ends.
+
+Do not charge speaker calls or `COMMIT`. Do not put a new timeout around a
+handler or an in-flight commit. A lost acknowledgment does not prove a
+rollback. Keep the existing safeguards for uncertain detector unban commits,
+including the conservative lease bound in ADR 036.
+
+### Withdrawal and partial progress
+
+Record the immutable request before deleting anything. Read it back and
+check the target and current owner again. Keep one second of the five for
+completion. After the delete, use that second and any other time left to
+complete the exact operation and write its audit together. A slow speaker
+cannot spend the time set aside for this transaction. This gives completion
+a chance to run, not a guarantee: checking out a connection may use the
+whole second. Preparation gets the larger share because the operator must
+repeat a request that never reached storage.
+
+If completion cannot proceed, leave the durable request for reconciliation.
+Do not announce the rule again, replace the request or report a successful
+withdrawal on the strength of the speaker reply. If the commit result is
+unknown, the operator or reconciliation checks the stored state. The request
+handler does not issue another read after losing the commit reply.
+
+When adding a safelist entry, save all covered withdrawal requests before
+starting any deletes. If recording them stops partway, report the incomplete
+sweep. Only recorded requests are pending. When attaching a cached signal to
+a group, commit the membership and its back-reference together. Otherwise a
+retry can find the membership and skip the missing back-reference.
+
+## Consequences
+
+A blocked query can now fail before the pool or server would have given up.
+Operators may see a storage error sooner. They should refresh the mitigation
+and audit before retrying an uncertain write. A failure does not undo an
+earlier commit in the same turn. Keep per-item results and distinguish a
+preparation timeout from a missing commit acknowledgment in logs.
+
+A slow commit can still delay another writer. Speaker deadlines, retry policy,
+queue time and work outside the database also affect response time. No new
+operator setting changes those limits.
+
+## Rejected alternatives
+
+- **Limit each query or lower the pool timeout.** Neither limits the total
+  wait across a sequence of reads and writes.
+- **Run one wall clock across the handler.** A slow delete could leave no
+  time to record success, even on the next attempt. Cancelling a commit
+  could also make a durable change look like a refusal.
+- **Release the mutex around a wait.** Another writer could change the owner
+  between the check and the mutation. A database timeout does not replace
+  lifecycle serialization or the controller fence.

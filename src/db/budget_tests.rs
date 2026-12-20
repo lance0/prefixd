@@ -1,0 +1,427 @@
+//! Lifecycle database budgets against PostgreSQL: client bounds, server
+//! cleanup, pooled settings and the absolute lifetime deadline.
+use super::turn_tests::postgres;
+use super::*;
+use crate::AppState;
+use crate::bgp::MockAnnouncer;
+use crate::config::{AuthMode, BgpMode, Inventory, OperationMode, Playbooks, Settings};
+use crate::domain::{
+    ActionParams, ActionType, AttackVector, MatchCriteria, Mitigation, MitigationIntent,
+    WithdrawalRequest,
+};
+use crate::error::PrefixdError;
+use sqlx::PgPool;
+use std::sync::Arc;
+use std::time::Duration;
+use uuid::Uuid;
+
+const APP: &str = "prefixd-budget-test";
+const LIFETIME_APP: &str = "prefixd-budget-lifetime-test";
+const POP: &str = "budget-pop";
+const ORIGINAL_STATEMENT_TIMEOUT_MS: i64 = 4321;
+const ORIGINAL_LOCK_TIMEOUT_MS: i64 = 5432;
+
+async fn lifecycle_pool(main: &PgPool, application: &str) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(30))
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET statement_timeout = '4321ms'")
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query("SET lock_timeout = '5432ms'")
+                    .execute(&mut *connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(
+            main.connect_options()
+                .as_ref()
+                .clone()
+                .application_name(application),
+        )
+        .await
+        .unwrap()
+}
+
+fn scoped(pool: &PgPool, budget: DbBudget) -> Arc<dyn RepositoryTrait> {
+    let repo = Arc::new(Repository::new(pool.clone()));
+    repo.for_lifecycle(budget).unwrap()
+}
+
+fn mitigation(pop: &str, host: u8) -> Mitigation {
+    let mut mitigation = Mitigation::from_intent(
+        MitigationIntent {
+            event_id: Uuid::new_v4(),
+            customer_id: Some("owner".into()),
+            service_id: None,
+            pop: pop.into(),
+            match_criteria: MatchCriteria {
+                dst_prefix: format!("203.0.113.{host}/32"),
+                protocol: Some(17),
+                dst_ports: vec![53],
+                ..Default::default()
+            },
+            action_type: ActionType::Discard,
+            action_params: ActionParams::default(),
+            ttl_seconds: 120,
+            reason: "budget test".into(),
+            unban_hold_seconds: 0,
+        },
+        format!("203.0.113.{host}"),
+        AttackVector::UdpFlood,
+    );
+    mitigation.origin_mode = Some(OperationMode::Enforced);
+    mitigation.activate();
+    mitigation
+}
+
+async fn original_pool_settings(pool: &PgPool) {
+    let query = sqlx::query_as::<_, (i32, i64, i64)>(
+        "SELECT 1,
+                (SELECT setting::bigint FROM pg_settings WHERE name = 'statement_timeout'),
+                (SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout')",
+    )
+    .fetch_one(pool);
+    let (probe, statement_timeout, lock_timeout) =
+        tokio::time::timeout(Duration::from_secs(5), query)
+            .await
+            .expect("the lifecycle pool must remain usable")
+            .unwrap();
+    assert_eq!(probe, 1);
+    assert_eq!(statement_timeout, ORIGINAL_STATEMENT_TIMEOUT_MS);
+    assert_eq!(lock_timeout, ORIGINAL_LOCK_TIMEOUT_MS);
+}
+
+async fn wait_on_lock(pool: &PgPool, blocker: i32, application: &str, pattern: &str) {
+    let waiting = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE $1 = ANY(pg_blocking_pids(pid))
+                   AND application_name = $2 AND query LIKE $3)",
+            )
+            .bind(blocker)
+            .bind(application)
+            .bind(pattern)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap_or_else(|_| panic!("no statement blocked by {blocker} matched {pattern}"));
+}
+
+async fn wait_app_idle(pool: &PgPool, application: &str) {
+    let waiting = async {
+        loop {
+            let busy: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                 WHERE application_name = $1 AND state IS DISTINCT FROM 'idle')",
+            )
+            .bind(application)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if !busy {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(8), waiting)
+        .await
+        .unwrap_or_else(|_| panic!("server work for {application} was not cleaned up"));
+}
+
+async fn extend_audits(pool: &PgPool, mitigation_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE action = 'extend' AND target_id = $1")
+        .bind(mitigation_id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+// Exercise both sides of checkout. The lock case needs a client error even
+// though PostgreSQL would eventually stop the same statement on its own.
+async fn blocked_operation(occupied: bool, write: bool) {
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, APP).await;
+    let observer = Repository::new(pool.clone());
+    let seed = mitigation(POP, 10);
+    observer.insert_mitigation(&seed).await.unwrap();
+    let id = seed.mitigation_id;
+    let stored = observer.get_mitigation(id).await.unwrap().unwrap();
+    let request = WithdrawalRequest::new(
+        &stored,
+        false,
+        "operator",
+        "alice",
+        "withdraw".into(),
+        false,
+    )
+    .unwrap();
+    let mut blocker = if occupied {
+        single.begin().await.unwrap()
+    } else {
+        pool.begin().await.unwrap()
+    };
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    if !occupied {
+        sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+    }
+    let view = scoped(&single, DbBudget::new(None, Duration::from_secs(1)));
+    let mut call = std::pin::pin!(async {
+        if write {
+            view.begin_withdrawal(&request, None).await.map(|_| ())
+        } else {
+            view.get_mitigation(id).await.map(|_| ())
+        }
+    });
+    if occupied {
+        assert!(futures_util::poll!(&mut call).is_pending());
+    } else {
+        let pattern = if write {
+            "SELECT mitigation_id FROM mitigations%FOR UPDATE"
+        } else {
+            "%FROM mitigations WHERE mitigation_id = $1%"
+        };
+        tokio::select! {
+            result = &mut call => panic!("operation never blocked: {result:?}"),
+            _ = wait_on_lock(&pool,pid,APP,pattern) => {}
+        }
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(4500)).await;
+    let polled = futures_util::poll!(&mut call);
+    tokio::time::resume();
+    assert!(
+        matches!(
+            polled,
+            std::task::Poll::Ready(Err(PrefixdError::DatabaseBudgetExceeded))
+        ),
+        "write={write}, occupied={occupied}: {polled:?}"
+    );
+    blocker.rollback().await.unwrap();
+    wait_app_idle(&pool, APP).await;
+    original_pool_settings(&single).await;
+    assert!(
+        observer
+            .pending_withdrawal(request.operation_id, POP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let fresh = scoped(&single, DbBudget::new(None, Duration::from_secs(1)));
+    if write {
+        let saved = fresh.begin_withdrawal(&request, None).await.unwrap();
+        assert_eq!(saved.operation_id, request.operation_id);
+    } else {
+        let read = fresh.get_mitigation(id).await.unwrap().unwrap();
+        assert_eq!(read.mitigation_id, id);
+    }
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn lifecycle_pool_starvation_ends_at_client_deadline_and_keeps_original_gucs() {
+    for write in [false, true] {
+        blocked_operation(true, write).await;
+    }
+}
+
+#[tokio::test]
+async fn blocked_lifecycle_read_ends_at_client_deadline_and_resets_pool() {
+    blocked_operation(false, false).await;
+}
+
+#[tokio::test]
+async fn blocked_lifecycle_begin_ends_at_client_deadline_without_intent() {
+    blocked_operation(false, true).await;
+}
+
+fn lifetime_state(pool: &PgPool) -> Arc<AppState> {
+    let mut settings: Settings =
+        crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+    settings.pop = POP.into();
+    settings.safelist.prefixes.clear();
+    settings.mode = OperationMode::Enforced;
+    settings.http.auth.mode = AuthMode::None;
+    settings.bgp.mode = BgpMode::Mock;
+    settings.bgp.rustbgpd = None;
+    let inventory: Inventory = serde_json::from_value(serde_json::json!({
+        "customers": [{
+            "customer_id": "owner",
+            "name": "Owner",
+            "prefixes": ["203.0.113.0/24"],
+            "services": []
+        }]
+    }))
+    .unwrap();
+    AppState::new(
+        settings,
+        inventory,
+        Playbooks { playbooks: vec![] },
+        Arc::new(Repository::new(pool.clone())),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap()
+}
+
+async fn install_write_holds(pool: &PgPool) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION budget_hold_write() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN
+             IF TG_TABLE_NAME = 'mitigations' THEN
+               PERFORM pg_advisory_xact_lock(742, 1);
+             ELSIF TG_TABLE_NAME = 'audit_log' THEN
+               PERFORM pg_advisory_xact_lock(742, 2);
+             END IF;
+             RETURN NEW;
+           END $$;
+         CREATE TRIGGER budget_hold_update BEFORE UPDATE ON mitigations
+           FOR EACH ROW EXECUTE FUNCTION budget_hold_write();
+         CREATE TRIGGER budget_hold_audit BEFORE INSERT ON audit_log
+           FOR EACH ROW EXECUTE FUNCTION budget_hold_write();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn lifetime_queue_and_reads_expire_at_the_absolute_deadline_without_writes() {
+    let (_container, pool) = postgres().await;
+    install_write_holds(&pool).await;
+    let observer = Repository::new(pool.clone());
+    let lifecycle = lifecycle_pool(&pool, LIFETIME_APP).await;
+    let state = lifetime_state(&lifecycle);
+
+    for (host, block) in [(40u8, "update"), (41u8, "audit")] {
+        let seed = mitigation(POP, host);
+        observer.insert_mitigation(&seed).await.unwrap();
+        let id = seed.mitigation_id;
+        let before = observer.get_mitigation(id).await.unwrap().unwrap();
+
+        let mut read_blocker = pool.begin().await.unwrap();
+        let read_blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *read_blocker)
+            .await
+            .unwrap();
+        sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *read_blocker)
+            .await
+            .unwrap();
+
+        let mut write_blocker = pool.begin().await.unwrap();
+        let write_blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *write_blocker)
+            .await
+            .unwrap();
+        let key: i32 = if block == "update" { 1 } else { 2 };
+        sqlx::query("SELECT pg_advisory_xact_lock(742, $1)")
+            .bind(key)
+            .execute(&mut *write_blocker)
+            .await
+            .unwrap();
+
+        let guard = state.mitigation_lock.lock().await;
+        let mut run = Box::pin(crate::domain::extend_flowspec_lifetime(
+            &state,
+            id,
+            600,
+            "alice".into(),
+            "ongoing".into(),
+        ));
+        assert!(
+            futures_util::poll!(&mut run).is_pending(),
+            "{block}: lifetime must queue behind the lifecycle mutex"
+        );
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(
+            futures_util::poll!(&mut run).is_pending(),
+            "{block}: lifetime escaped the queue at 2s"
+        );
+        tokio::time::resume();
+        drop(guard);
+        tokio::select! {
+            result = &mut run => panic!("{block}: lifetime escaped the read blocker: {result:?}"),
+            _ = wait_on_lock(&pool, read_blocker_pid, LIFETIME_APP, "%FROM mitigations WHERE mitigation_id = $1%") => {}
+        }
+
+        // The queued 2s and blocked read 2s must both count toward the 5s cap.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let polled = futures_util::poll!(&mut run);
+        tokio::time::resume();
+        assert!(
+            polled.is_pending(),
+            "{block}: lifetime expired during the read phase instead of at D"
+        );
+        read_blocker.rollback().await.unwrap();
+
+        let write_pattern = if block == "update" {
+            "%UPDATE mitigations%"
+        } else {
+            "%INSERT INTO audit_log%"
+        };
+        tokio::select! {
+            result = &mut run => panic!("{block}: lifetime escaped the write blocker: {result:?}"),
+            _ = wait_on_lock(&pool, write_blocker_pid, LIFETIME_APP, write_pattern) => {}
+        }
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let polled = futures_util::poll!(&mut run);
+        tokio::time::resume();
+        let outcome = match polled {
+            std::task::Poll::Ready(result) => result,
+            std::task::Poll::Pending => panic!("{block}: write outlived the absolute deadline"),
+        };
+        assert!(
+            matches!(outcome, Err(PrefixdError::DatabaseBudgetExceeded)),
+            "{block}: {outcome:?}"
+        );
+        assert!(state.mitigation_lock.try_lock().is_ok());
+        write_blocker.rollback().await.unwrap();
+        wait_app_idle(&pool, LIFETIME_APP).await;
+
+        let saved = observer.get_mitigation(id).await.unwrap().unwrap();
+        assert_eq!(saved.expires_at, before.expires_at, "{block}");
+        assert_eq!(saved.updated_at, before.updated_at, "{block}");
+        assert_eq!(
+            extend_audits(&pool, id).await,
+            0,
+            "{block}: timeout wrote an audit entry"
+        );
+
+        let outcome = crate::domain::extend_flowspec_lifetime(
+            &state,
+            id,
+            600,
+            "alice".into(),
+            "fresh retry".into(),
+        )
+        .await
+        .unwrap();
+        assert!(outcome.extended, "{block}");
+        assert_eq!(extend_audits(&pool, id).await, 1, "{block}");
+    }
+    lifecycle.close().await;
+}

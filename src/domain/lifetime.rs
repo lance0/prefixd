@@ -103,11 +103,16 @@ pub async fn extend_flowspec_lifetime(
             "reason must contain text and be at most 1024 UTF-8 bytes".into(),
         ));
     }
-    // Only read-only preparation is cancellable. Return the guard with the
-    // checked request so the repository mutation and COMMIT remain serialized.
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    let (_guard, request) = tokio::time::timeout_at(deadline, async {
+    // The queue, reads and write preparation share one cutoff. Keep the guard
+    // through COMMIT, which is outside the cancellable work.
+    let start = tokio::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(5);
+    let (_guard, request, writer) = tokio::time::timeout_at(deadline, async {
         let guard = state.mitigation_lock.lock().await;
+        let writer = state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
+            Some(deadline),
+            std::time::Duration::ZERO,
+        ))?;
         let fence_epoch = state.fence.epoch()?;
         if state.settings.mode != OperationMode::Enforced {
             return Err(PrefixdError::Conflict(
@@ -143,33 +148,38 @@ pub async fn extend_flowspec_lifetime(
         }
         let source_only = expected.match_criteria.dst_prefix.is_empty();
         let protected_prefix = if source_only {
-            expected.match_criteria.src_prefix.as_deref().ok_or_else(||
-                PrefixdError::InvalidRequest("source-only rule has no source".into()))?
+            expected
+                .match_criteria
+                .src_prefix
+                .as_deref()
+                .ok_or_else(|| {
+                    PrefixdError::InvalidRequest("source-only rule has no source".into())
+                })?
         } else {
             &expected.match_criteria.dst_prefix
         };
         let destination = super::parse_flowspec_destination(protected_prefix)
             .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
         if !source_only {
-        let inventory = state.inventory.read().await;
-        let context = if destination.prefix_len() == destination.max_prefix_len() {
-            inventory.lookup_ip(&expected.victim_ip)
-        } else {
-            // An invalid inventory refuses the extension, never an unowned prefix.
-            inventory.lookup_prefix(&destination)?
-        };
-        if context.is_none_or(|context| {
-            expected.customer_id.as_deref() != Some(context.customer_id.as_str())
-                || expected
-                    .service_id
-                    .as_deref()
-                    .is_some_and(|service| context.service_id.as_deref() != Some(service))
-        }) {
-            return Err(PrefixdError::Conflict(
-                "destination inventory ownership changed or is unavailable".into(),
-            ));
-        }
-        drop(inventory);
+            let inventory = state.inventory.read().await;
+            let context = if destination.prefix_len() == destination.max_prefix_len() {
+                inventory.lookup_ip(&expected.victim_ip)
+            } else {
+                // An invalid inventory refuses the extension, never an unowned prefix.
+                inventory.lookup_prefix(&destination)?
+            };
+            if context.is_none_or(|context| {
+                expected.customer_id.as_deref() != Some(context.customer_id.as_str())
+                    || expected
+                        .service_id
+                        .as_deref()
+                        .is_some_and(|service| context.service_id.as_deref() != Some(service))
+            }) {
+                return Err(PrefixdError::Conflict(
+                    "destination inventory ownership changed or is unavailable".into(),
+                ));
+            }
+            drop(inventory);
         }
         let configured_safelisted =
             state
@@ -205,13 +215,16 @@ pub async fn extend_flowspec_lifetime(
             ttl_seconds,
             reason: expected.reason.clone(),
 
-            unban_hold_seconds: 0,};
+            unban_hold_seconds: 0,
+        };
         let guardrails = crate::guardrails::Guardrails::with_timers(
             state.settings.guardrails.clone(),
             state.settings.quotas.clone(),
             &state.settings.timers,
         );
-        if source_only { crate::guardrails::validate_source_only(state, &intent).await?; }
+        if source_only {
+            crate::guardrails::validate_source_only(state, &intent).await?;
+        }
         // Extension is database-only; the next mutation probes before dispatch.
         guardrails.validate_rule(&intent, safelisted)?;
         guardrails.validate_remaining_ttl(chrono::Duration::seconds(ttl_seconds.into()))?;
@@ -220,13 +233,29 @@ pub async fn extend_flowspec_lifetime(
         validate_live(&expected, &state.settings.pop, Utc::now())?;
         state.verified_speaker_binding()?;
         let max_lifetime_seconds = if source_only {
-                let scope = expected.match_criteria.scope.as_ref().ok_or_else(||
-                    PrefixdError::InvalidRequest("source-only requires VPN scope".into()))?;
-                let policy = state.settings.bgp.vpn_scopes.get(&scope.name).ok_or_else(||
-                    PrefixdError::Config("source-only scope is no longer configured".into()))?;
-                Some(state.settings.guardrails.max_lifetime_seconds
-                    .map_or(policy.max_source_only_ttl_seconds, |limit| limit.min(policy.max_source_only_ttl_seconds)))
-            } else { state.settings.guardrails.max_lifetime_seconds };
+            let scope = expected.match_criteria.scope.as_ref().ok_or_else(|| {
+                PrefixdError::InvalidRequest("source-only requires VPN scope".into())
+            })?;
+            let policy = state
+                .settings
+                .bgp
+                .vpn_scopes
+                .get(&scope.name)
+                .ok_or_else(|| {
+                    PrefixdError::Config("source-only scope is no longer configured".into())
+                })?;
+            Some(
+                state
+                    .settings
+                    .guardrails
+                    .max_lifetime_seconds
+                    .map_or(policy.max_source_only_ttl_seconds, |limit| {
+                        limit.min(policy.max_source_only_ttl_seconds)
+                    }),
+            )
+        } else {
+            state.settings.guardrails.max_lifetime_seconds
+        };
         let request = LifetimeExtension {
             expected,
             ttl_seconds,
@@ -237,12 +266,13 @@ pub async fn extend_flowspec_lifetime(
             fence_epoch,
         };
         request.ensure_fence(&state.fence)?;
-        Ok::<_, PrefixdError>((guard, request))
-    }).await.map_err(|_| PrefixdError::Internal(
-        "lifetime read-only preparation timed out; refresh mitigation and audit before retrying".into(),
-    ))??;
-    let outcome = state
-        .repo
+        Ok::<_, PrefixdError>((guard, request, writer))
+    })
+    .await
+    .map_err(|_| {
+        crate::db::DbBudget::exceeded("extend_flowspec_lifetime", "read", start.elapsed())
+    })??;
+    let outcome = writer
         .extend_flowspec_lifetime(&request, &state.fence)
         .await?;
     if outcome.extended
@@ -1125,9 +1155,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            matches!(outcome, Err(PrefixdError::Internal(message)) if message.contains("preparation timed out"))
-        );
+        assert!(matches!(outcome, Err(PrefixdError::DatabaseBudgetExceeded)));
         // Inventory remains blocked: only the preparation deadline can release
         // the lifecycle guard, allowing withdrawal/expiry work to proceed.
         assert!(state.mitigation_lock.try_lock().is_ok());

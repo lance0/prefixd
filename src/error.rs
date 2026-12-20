@@ -157,6 +157,9 @@ pub enum PrefixdError {
     BgpSessionError { peer: String, error: String },
 
     // Storage errors
+    #[error("database budget exhausted before commit")]
+    DatabaseBudgetExceeded,
+
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
