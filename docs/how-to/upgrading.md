@@ -34,6 +34,14 @@ Check enforced blackhole playbooks before upgrading:
   `speaker.detector_unleased: true` and `prefixd_blackhole_detector_unleased`
   equal to `1`. These routes can outlive their TTL while prefixd is down.
 
+Detector bans now share five seconds of database work across all of their rules,
+including correlation. A slow database can fail a ban sooner with `500`, or
+`503` from the Alertmanager and webhook routes. Detectors should resend the
+same event ID. If some rules were created and another one failed on the
+database, the `202` answer has a new `warning` field, and the stored
+`outcome_reason` says the same. The missing rules are not created by a resend
+of the same event; create them by hand or send a new event ID.
+
 Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). It requires
 rustbgpd v0.88.0; upgrade the speaker first. Migration 028 is one-way and needs
 every controller on the database stopped, and the controller refuses

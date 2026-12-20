@@ -350,6 +350,28 @@ each rule a ban evaluated, in admission priority order, with `outcome` `created`
 `extended` or `rejected` (with a `reason`); it is omitted when no rule was
 evaluated, for example on the unban path or with no playbook.
 
+`warning` is present when a ban created or extended at least one rule and
+another one failed on the database. It gives the number of rules that were not
+confirmed. The missing rules are not created by a resend of the same event;
+create them by hand or send a new event ID. A rule counted there may still
+exist, for example when only the commit acknowledgment was lost, so check the
+active mitigations first. The stored `outcome_reason` and a server warning say
+the same. `POST /v1/events/batch`, `POST /v1/signals/alertmanager` and
+`POST /v1/signals/webhook/{name}` return `warning` on each result.
+
+**Database limit:** all rules of one ban share five seconds of database work
+under the lifecycle lock: the lookup by event ID, ownership, safelist and quota
+reads, the event insert, correlation, and creating or extending the rules. The
+last second is kept for the audit of a blackhole's add and for the event
+outcome. Authentication, waiting for the lifecycle lock, `COMMIT` and speaker
+calls are outside this limit. A ban that runs out of time before it created or
+extended a rule returns `500` (`503` from the Alertmanager and webhook routes)
+and announces nothing; send the same event ID again. If the answer is then
+`409`, the event already has a mitigation. A controller that loses its fence
+before the event is stored returns `503` and stores nothing. Audit entries for
+refused events and rules are written after the lock is released and together
+wait at most two seconds; a server warning reports any that were not confirmed.
+
 #### UDP amplification
 
 A `udp_amplification` event carries the reflected service in `top_src_ports`:
@@ -1372,8 +1394,9 @@ may be active. Refresh that mitigation and its audit before retrying; do not
 assume nothing was saved.
 A lost commit acknowledgment returns `500` without claiming whether the row
 was kept. Waiting for the lifecycle lock, COMMIT and speaker calls are outside
-this budget. Detector creation and the read-only preview keep their existing
-deadlines.
+this budget. The read-only preview keeps its own five-second deadline; detector
+bans share the five-second lifecycle budget described under
+[`POST /v1/events`](#ingest-attack-event).
 
 Canonical ownership ignores equivalent IPv6 spelling and duplicate destination
 ports. A duplicate manual request is rejected before speaker mutation, preserving

@@ -598,6 +598,8 @@ async fn lifetime_read_pool_timeout_is_logged_once() {
     assert!(state.mitigation_lock.try_lock().is_ok());
 }
 
+#[path = "ban_budget_tests.rs"]
+mod ban_budget_tests;
 #[path = "manual_budget_tests.rs"]
 mod manual_budget_tests;
 #[path = "scheduler_receipt_tests.rs"]

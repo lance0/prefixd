@@ -931,6 +931,17 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn insert_event(&self, event: &AttackEvent) -> Result<()> {
+        self.insert_event_fenced(event, None).await
+    }
+
+    async fn insert_event_fenced(
+        &self,
+        event: &AttackEvent,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         self.events.lock().unwrap().push(event.clone());
         #[cfg(test)]
         pause_once(&self.after_event_insert).await;
@@ -1211,8 +1222,17 @@ impl RepositoryTrait for MockRepository {
         record: &crate::domain::EventOutcomeRecord,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        // Stands in for PostgreSQL's limit on preparing this write.
         #[cfg(test)]
-        pause_once(&self.before_event_outcome).await;
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pause_once(&self.before_event_outcome),
+        )
+        .await
+        .is_err()
+        {
+            return Err(PrefixdError::DatabaseBudgetExceeded);
+        }
         if self
             .fail_event_outcomes
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2935,6 +2955,42 @@ impl RepositoryTrait for MockRepository {
         Ok(true)
     }
 
+    async fn attach_corroborator_to_group(
+        &self,
+        group_id: Uuid,
+        signal: &CorroboratingSignal,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<bool> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut links = self.signal_group_events.lock().unwrap();
+        let mut cache = self.corroborating_signals.lock().unwrap();
+        let attached = if links
+            .iter()
+            .any(|(gid, eid, _, _, _, _, _)| *gid == group_id && *eid == signal.signal_id)
+        {
+            false
+        } else {
+            links.push((
+                group_id,
+                signal.signal_id,
+                signal.weight,
+                true,
+                Some(signal.source.clone()),
+                signal.confidence,
+                Some(signal.ingested_at),
+            ));
+            true
+        };
+        if let Some(s) = cache.iter_mut().find(|s| s.signal_id == signal.signal_id)
+            && !s.attached_group_ids.contains(&group_id)
+        {
+            s.attached_group_ids.push(group_id);
+        }
+        Ok(attached)
+    }
+
     async fn group_has_primary_event(&self, group_id: Uuid) -> Result<bool> {
         let links = self.signal_group_events.lock().unwrap();
         Ok(links
@@ -2975,16 +3031,6 @@ impl RepositoryTrait for MockRepository {
             })
             .cloned()
             .collect())
-    }
-
-    async fn mark_corroborator_attached(&self, signal_id: Uuid, group_id: Uuid) -> Result<()> {
-        let mut cache = self.corroborating_signals.lock().unwrap();
-        if let Some(s) = cache.iter_mut().find(|s| s.signal_id == signal_id)
-            && !s.attached_group_ids.contains(&group_id)
-        {
-            s.attached_group_ids.push(group_id);
-        }
-        Ok(())
     }
 
     async fn delete_expired_corroborating_signals(

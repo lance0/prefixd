@@ -238,6 +238,14 @@ pub trait RepositoryTrait: Send + Sync {
 
     // Events
     async fn insert_event(&self, event: &AttackEvent) -> Result<()>;
+    /// Persist an attack event with an optional fence epoch checked immediately
+    /// before COMMIT. Under a lifecycle budget, preparation shares the turn's
+    /// allowance and COMMIT stays outside the deadline.
+    async fn insert_event_fenced(
+        &self,
+        event: &AttackEvent,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
     /// Find the most recent ban event by external_event_id.
     /// Used for duplicate detection (ban) and correlation (unban).
     /// external_event_id should be unique per ban occurrence. This method returns
@@ -685,6 +693,16 @@ pub trait RepositoryTrait: Send + Sync {
         group_id: Uuid,
         signal: &crate::correlation::CorroboratingSignal,
     ) -> Result<bool>;
+    /// Atomically attach a cached corroborating signal to a signal group and
+    /// record `group_id` in the signal's `attached_group_ids` back-reference
+    /// in one transaction (ADR 038). Returns true when a new membership row
+    /// was inserted; the back-reference is always kept consistent on retry.
+    async fn attach_corroborator_to_group(
+        &self,
+        group_id: Uuid,
+        signal: &crate::correlation::CorroboratingSignal,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<bool>;
     /// Returns true if the group has at least one `is_corroborating=false`
     /// event (a primary event). Used to enforce the ADR 021 invariant that
     /// groups of only corroborators cannot trigger mitigations.
@@ -704,9 +722,6 @@ pub trait RepositoryTrait: Send + Sync {
         dims: &crate::correlation::EventDimensions,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<crate::correlation::CorroboratingSignal>>;
-    /// Record that a cached corroborating signal has been attached to a
-    /// signal group. Appends `group_id` to the signal's `attached_group_ids`.
-    async fn mark_corroborator_attached(&self, signal_id: Uuid, group_id: Uuid) -> Result<()>;
     /// Delete corroborating signals whose `expires_at` is in the past.
     /// Returns `CorroboratorSweepStats` so the scheduler can attribute
     /// `CORROBORATOR_EXPIRED_TOTAL` to signals that expired *without* ever

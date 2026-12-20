@@ -275,6 +275,34 @@ impl Repository {
         Ok(())
     }
 
+    /// Returns whether the membership is new.
+    async fn insert_corroborator_on(
+        connection: &mut PgConnection,
+        group_id: Uuid,
+        signal: &CorroboratingSignal,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            r#"
+            INSERT INTO signal_group_events (
+                group_id, event_id, source_weight, is_corroborating,
+                corroborator_signal_id, corroborator_source, corroborator_confidence,
+                corroborator_ingested_at
+            )
+            VALUES ($1, $2, $3, true, $2, $4, $5, $6)
+            ON CONFLICT (group_id, event_id) DO NOTHING
+            "#,
+        )
+        .bind(group_id)
+        .bind(signal.signal_id)
+        .bind(signal.weight)
+        .bind(&signal.source)
+        .bind(signal.confidence)
+        .bind(signal.ingested_at)
+        .execute(connection)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn begin_withdrawal_on(
         connection: &mut PgConnection,
         request: &WithdrawalRequest,
@@ -460,6 +488,21 @@ impl Repository {
                 } else {
                     tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, "database commit outcome unknown");
                 }
+            }
+        })
+    }
+
+    /// `commit_prepared` for a write whose target is not a mitigation.
+    async fn commit_prepared_target(
+        &self,
+        operation: &str,
+        target_id: Uuid,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        Self::commit_held(tx, fence).await.inspect_err(|error| {
+            if self.budget.is_some() && matches!(error, PrefixdError::Database(_)) {
+                tracing::error!(operation, phase = "commit", %target_id, "database commit outcome unknown");
             }
         })
     }
@@ -990,6 +1033,27 @@ impl RepositoryTrait for Repository {
         Self::insert_event_on(&mut *self.pool.acquire().await?, event, None).await
     }
 
+    async fn insert_event_fenced(
+        &self,
+        event: &AttackEvent,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        let tx = self
+            .prepare_write(
+                "insert_event",
+                false,
+                "event insert timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    Self::insert_event_on(&mut tx, event, None).await?;
+                    Ok(tx)
+                },
+            )
+            .await?;
+        self.commit_prepared_target("insert_event", event.event_id, tx, fence)
+            .await
+    }
+
     #[cfg(any(test, feature = "test-utils"))]
     async fn insert_legacy_unban_for_test(
         &self,
@@ -1262,31 +1326,40 @@ impl RepositoryTrait for Repository {
         source: &str,
         external_id: &str,
     ) -> Result<Option<AttackEvent>> {
-        // Row locking linearizes a retry with an earlier admission's COMMIT.
-        // Bound this new wait, including pool acquisition.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.write_transaction(3000, 4000).await?;
-            let event = sqlx::query_as::<_, AttackEvent>(
-            r#"
-            SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
-                   victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
-            FROM events
-            WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
-            ORDER BY ingested_at DESC, event_id DESC
-            LIMIT 1
-            FOR UPDATE
-            "#,
-        )
-        .bind(source)
-        .bind(external_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-            tx.commit().await?;
-            Ok::<_, PrefixdError>(event)
-        })
-        .await
-        .map_err(|_| sqlx::Error::PoolTimedOut)?
+        // Row locking linearizes a retry with an earlier admission's COMMIT. Nothing
+        // is written, so dropping the transaction releases the lock: no COMMIT.
+        let lookup = async |db: &Self| -> Result<Option<AttackEvent>> {
+            let mut tx = db.write_transaction(3000, 4000).await?;
+            Ok(sqlx::query_as::<_, AttackEvent>(
+                r#"
+                SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
+                       victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
+                       action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
+                FROM events
+                WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
+                ORDER BY ingested_at DESC, event_id DESC
+                LIMIT 1
+                FOR UPDATE
+                "#,
+            )
+            .bind(source)
+            .bind(external_id)
+            .fetch_optional(&mut *tx)
+            .await?)
+        };
+        if self.budget.is_some() {
+            return self
+                .prepare_write(
+                    "find_ban_event_by_external_id",
+                    false,
+                    "ban lookup timed out",
+                    lookup,
+                )
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), lookup(self))
+            .await
+            .map_err(|_| sqlx::Error::PoolTimedOut)?
     }
 
     async fn list_events_filtered(
@@ -1339,24 +1412,34 @@ impl RepositoryTrait for Repository {
         record: &crate::domain::EventOutcomeRecord,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        // The handler's five-second limit also covers this COMMIT. A write it
-        // cancels there may still land; it is evidence only, and write-once.
-        let mut tx = self.write_transaction(3000, 4000).await?;
-        // A failed ban may recover; no final outcome or committed ID is erased.
-        sqlx::query(
-            "UPDATE events SET outcome = $2, outcome_reason = $3,
-                 outcome_mitigation_ids = outcome_mitigation_ids || ARRAY(
-                     SELECT id FROM unnest($4::uuid[]) AS id
-                     WHERE NOT (id = ANY(outcome_mitigation_ids)))
-             WHERE event_id = $1 AND (outcome IS NULL OR (action = 'ban' AND outcome = 'failed'))",
-        )
-        .bind(event_id)
-        .bind(record.outcome.as_str())
-        .bind(&record.outcome_reason)
-        .bind(&record.outcome_mitigation_ids)
-        .execute(&mut *tx)
-        .await?;
-        Self::commit_held(tx, fence).await
+        // Preparation uses the turn's finishing reserve; COMMIT is never cut off.
+        let tx = self
+            .prepare_write(
+                "record_event_outcome",
+                true,
+                "event outcome recording timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(3000, 4000).await?;
+                    // A failed ban may recover; no final outcome or committed ID is erased.
+                    sqlx::query(
+                        "UPDATE events SET outcome = $2, outcome_reason = $3,
+                             outcome_mitigation_ids = outcome_mitigation_ids || ARRAY(
+                                 SELECT id FROM unnest($4::uuid[]) AS id
+                                 WHERE NOT (id = ANY(outcome_mitigation_ids)))
+                         WHERE event_id = $1 AND (outcome IS NULL OR (action = 'ban' AND outcome = 'failed'))",
+                    )
+                    .bind(event_id)
+                    .bind(record.outcome.as_str())
+                    .bind(&record.outcome_reason)
+                    .bind(&record.outcome_mitigation_ids)
+                    .execute(&mut *tx)
+                    .await?;
+                    Ok(tx)
+                },
+            )
+            .await?;
+        self.commit_prepared_target("record_event_outcome", event_id, tx, fence)
+            .await
     }
 
     async fn insert_speaker_audit(
@@ -1388,7 +1471,22 @@ impl RepositoryTrait for Repository {
     }
 
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
-        Self::insert_audit_on(&mut *self.pool.acquire().await?, entry).await
+        if self.budget.is_none() {
+            return Self::insert_audit_on(&mut *self.pool.acquire().await?, entry).await;
+        }
+        let tx = self
+            .prepare_write(
+                "insert_audit",
+                false,
+                "audit insert timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    Self::insert_audit_on(&mut tx, entry).await?;
+                    Ok(tx)
+                },
+            )
+            .await?;
+        Self::commit_held(tx, None).await
     }
 
     async fn list_audit_filtered(
@@ -1705,60 +1803,76 @@ impl RepositoryTrait for Repository {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         // Bound preparation, but never cancel an in-flight COMMIT.
-        let tx = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.write_transaction(5000, 5000).await?;
-            let row = sqlx::query_as::<_, MitigationRow>(
-                "SELECT * FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+        let tx = self
+            .prepare_write(
+                "extend_mitigation_for_event",
+                false,
+                "mitigation extension timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    let row = sqlx::query_as::<_, MitigationRow>(
+                        "SELECT * FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+                    )
+                    .bind(expected.mitigation_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(PrefixdError::MitigationNotFound(expected.mitigation_id))?;
+                    let current = Mitigation::from_row(row)?;
+                    if &current != expected || !current.is_active() {
+                        return Err(PrefixdError::BanAdmissionChanged);
+                    }
+                    // A dropped unban future can leave COMMIT running after the process
+                    // mutex releases. Its transaction locks this row before inserting its
+                    // intent; a new statement sees that intent after our lock wait ends.
+                    let withdrawing: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (SELECT 1 FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL)",
+                    )
+                    .bind(current.mitigation_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if withdrawing {
+                        return Err(PrefixdError::BanAdmissionChanged);
+                    }
+                    Self::update_mitigation_on(&mut tx, m).await?;
+                    Self::record_ban_mitigation_on(&mut tx, m).await?;
+                    // A detector ban that clears a deferral audits it in the same
+                    // transaction (ADR 036 §3).
+                    if let Some(deferred) = &current.deferred_by {
+                        let (actor_type, actor_id) = match actor {
+                            CreationActor::Operator(id) => (ActorType::Operator, id.clone()),
+                            CreationActor::Detector {
+                                actor_type,
+                                actor_id,
+                                ..
+                            } => (*actor_type, actor_id.clone()),
+                        };
+                        let entry = crate::observability::AuditEntry::unban_deferral_cleared(
+                            m, deferred, actor_type, &actor_id, "ban",
+                        );
+                        Self::insert_audit_on(&mut tx, &entry).await?;
+                    }
+                    Ok::<_, PrefixdError>(tx)
+                },
             )
-            .bind(expected.mitigation_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(PrefixdError::MitigationNotFound(expected.mitigation_id))?;
-            let current = Mitigation::from_row(row)?;
-            if &current != expected || !current.is_active() {
-                return Err(PrefixdError::BanAdmissionChanged);
-            }
-            // A dropped unban future can leave COMMIT running after the process
-            // mutex releases. Its transaction locks this row before inserting its
-            // intent; a new statement sees that intent after our lock wait ends.
-            let withdrawing: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL)",
-            )
-            .bind(current.mitigation_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if withdrawing {
-                return Err(PrefixdError::BanAdmissionChanged);
-            }
-            Self::update_mitigation_on(&mut tx, m).await?;
-            Self::record_ban_mitigation_on(&mut tx, m).await?;
-            // A detector ban that clears a deferral audits it in the same
-            // transaction (ADR 036 §3).
-            if let Some(deferred) = &current.deferred_by {
-                let (actor_type, actor_id) = match actor {
-                    CreationActor::Operator(id) => (ActorType::Operator, id.clone()),
-                    CreationActor::Detector {
-                        actor_type,
-                        actor_id,
-                        ..
-                    } => (*actor_type, actor_id.clone()),
-                };
-                let entry = crate::observability::AuditEntry::unban_deferral_cleared(
-                    m, deferred, actor_type, &actor_id, "ban",
-                );
-                Self::insert_audit_on(&mut tx, &entry).await?;
-            }
-            Ok::<_, PrefixdError>(tx)
-        })
+            .await
+            .map_err(|error| {
+                if self.budget.is_none() && matches!(error, PrefixdError::Internal(_)) {
+                    tracing::error!(
+                        mitigation_id = %expected.mitigation_id,
+                        "mitigation extension timed out"
+                    );
+                }
+                error
+            })?;
+        self.commit_prepared(
+            "extend_mitigation_for_event",
+            expected.mitigation_id,
+            None,
+            None,
+            tx,
+            fence,
+        )
         .await
-        .map_err(|_| {
-            tracing::error!(
-                mitigation_id = %expected.mitigation_id,
-                "mitigation extension timed out"
-            );
-            PrefixdError::Internal("mitigation extension timed out".into())
-        })??;
-        Self::commit_held(tx, fence).await
     }
 
     async fn extend_flowspec_lifetime(
@@ -2139,12 +2253,15 @@ impl RepositoryTrait for Repository {
     }
 
     async fn count_active_detector_prefix_by_customer(&self, customer_id: &str) -> Result<u32> {
-        let mut connection = self.bounded_read_connection().await?;
-        let row: (i64,) = sqlx::query_as(ACTIVE_DETECTOR_PREFIX_BY_CUSTOMER)
-            .bind(customer_id)
-            .fetch_one(&mut *connection)
-            .await?;
-        Ok(row.0 as u32)
+        self.read_phase("count_active_detector_prefix_by_customer", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row: (i64,) = sqlx::query_as(ACTIVE_DETECTOR_PREFIX_BY_CUSTOMER)
+                .bind(customer_id)
+                .fetch_one(&mut *connection)
+                .await?;
+            Ok(row.0 as u32)
+        })
+        .await
     }
 
     async fn find_expired_mitigations(&self) -> Result<Vec<Mitigation>> {
@@ -3061,7 +3178,8 @@ impl RepositoryTrait for Repository {
                 },
             )
             .await?;
-        tx.commit().await?;
+        self.commit_prepared_target("insert_signal_group", current.group_id, tx, None)
+            .await?;
         if let Some(group) = expired {
             super::record_group_timeout(&group);
         }
@@ -3069,55 +3187,74 @@ impl RepositoryTrait for Repository {
     }
 
     async fn update_signal_group(&self, group: &SignalGroup) -> Result<()> {
-        if group.status == crate::correlation::SignalGroupStatus::Resolved {
-            // A mitigation can finish after expiry. Its snapshot isn't authoritative
-            // for evidence refreshed since the handler read the group.
-            sqlx::query(
-                "UPDATE signal_groups SET status = 'resolved'
-                 WHERE group_id = $1 AND status IN ('open', 'expired')",
+        let tx = self
+            .prepare_write(
+                "update_signal_group",
+                false,
+                "signal group update timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(3000, 4000).await?;
+                    if group.status == crate::correlation::SignalGroupStatus::Resolved {
+                        // A mitigation can finish after expiry. Its snapshot isn't authoritative
+                        // for evidence refreshed since the handler read the group.
+                        sqlx::query(
+                            "UPDATE signal_groups SET status = 'resolved'
+                             WHERE group_id = $1 AND status IN ('open', 'expired')",
+                        )
+                        .bind(group.group_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            r#"
+                            UPDATE signal_groups SET
+                                derived_confidence = $2,
+                                source_count = $3,
+                                status = $4,
+                                corroboration_met = $5,
+                                primary_dimensions = $6,
+                                playbook_name = COALESCE($7, playbook_name)
+                            WHERE group_id = $1 AND status = 'open'
+                            "#,
+                        )
+                        .bind(group.group_id)
+                        .bind(group.derived_confidence)
+                        .bind(group.source_count)
+                        .bind(group.status.as_str())
+                        .bind(group.corroboration_met)
+                        .bind(
+                            serde_json::to_value(&group.primary_dimensions)
+                                .unwrap_or(serde_json::json!({})),
+                        )
+                        .bind(group.playbook_name.as_deref())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    Ok(tx)
+                },
             )
-            .bind(group.group_id)
-            .execute(&self.pool)
             .await?;
-            return Ok(());
-        }
-        sqlx::query(
-            r#"
-            UPDATE signal_groups SET
-                derived_confidence = $2,
-                source_count = $3,
-                status = $4,
-                corroboration_met = $5,
-                primary_dimensions = $6,
-                playbook_name = COALESCE($7, playbook_name)
-            WHERE group_id = $1 AND status = 'open'
-            "#,
-        )
-        .bind(group.group_id)
-        .bind(group.derived_confidence)
-        .bind(group.source_count)
-        .bind(group.status.as_str())
-        .bind(group.corroboration_met)
-        .bind(serde_json::to_value(&group.primary_dimensions).unwrap_or(serde_json::json!({})))
-        .bind(group.playbook_name.as_deref())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.commit_prepared_target("update_signal_group", group.group_id, tx, None)
+            .await
     }
 
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>> {
-        let row = sqlx::query_as::<_, SignalGroupRow>(
-            r#"
-            SELECT group_id, victim_ip, vector, created_at, window_expires_at,
-                   derived_confidence, source_count, status, corroboration_met,
-                   primary_dimensions, playbook_name
-            FROM signal_groups WHERE group_id = $1
-            "#,
-        )
-        .bind(group_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        row.map(TryInto::try_into).transpose()
+        self.read_phase("get_signal_group", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row = sqlx::query_as::<_, SignalGroupRow>(
+                r#"
+                SELECT group_id, victim_ip, vector, created_at, window_expires_at,
+                       derived_confidence, source_count, status, corroboration_met,
+                       primary_dimensions, playbook_name
+                FROM signal_groups WHERE group_id = $1
+                "#,
+            )
+            .bind(group_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            row.map(TryInto::try_into).transpose()
+        })
+        .await
     }
 
     async fn find_open_group(&self, victim_ip: &str, vector: &str) -> Result<Option<SignalGroup>> {
@@ -3145,54 +3282,71 @@ impl RepositoryTrait for Repository {
         event_id: Uuid,
         source_weight: f32,
     ) -> Result<bool> {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO signal_group_events (group_id, event_id, source_weight, is_corroborating)
-            VALUES ($1, $2, $3, false)
-            ON CONFLICT (group_id, event_id) DO NOTHING
-            "#,
-        )
-        .bind(group_id)
-        .bind(event_id)
-        .bind(source_weight)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+        let (tx, inserted) = self
+            .prepare_write(
+                "add_event_to_group",
+                false,
+                "signal group membership update timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(3000, 4000).await?;
+                    let result = sqlx::query(
+                        r#"
+                        INSERT INTO signal_group_events (group_id, event_id, source_weight, is_corroborating)
+                        VALUES ($1, $2, $3, false)
+                        ON CONFLICT (group_id, event_id) DO NOTHING
+                        "#,
+                    )
+                    .bind(group_id)
+                    .bind(event_id)
+                    .bind(source_weight)
+                    .execute(&mut *tx)
+                    .await?;
+                    Ok((tx, result.rows_affected() > 0))
+                },
+            )
+            .await?;
+        self.commit_prepared_target("add_event_to_group", group_id, tx, None)
+            .await?;
+        Ok(inserted)
     }
 
     async fn list_signal_group_events(&self, group_id: Uuid) -> Result<Vec<SignalGroupEvent>> {
         // For primary rows, source/confidence/ingested_at come from the events table.
         // For corroborator rows (is_corroborating=true), event_id is the corroborator's
         // signal_id and the denormalized columns on signal_group_events provide the data.
-        let rows = sqlx::query_as::<_, SignalGroupEventRow>(
-            r#"
-            SELECT sge.group_id, sge.event_id, sge.source_weight, sge.is_corroborating,
-                   CASE
-                       WHEN sge.is_corroborating THEN sge.corroborator_source
-                       ELSE e.source
-                   END AS source,
-                   CASE
-                       WHEN sge.is_corroborating THEN sge.corroborator_confidence
-                       ELSE e.confidence
-                   END AS confidence,
-                   CASE
-                       WHEN sge.is_corroborating THEN sge.corroborator_ingested_at
-                       ELSE e.ingested_at
-                   END AS ingested_at
-            FROM signal_group_events sge
-            LEFT JOIN events e ON e.event_id = sge.event_id
-            WHERE sge.group_id = $1
-            ORDER BY
-                CASE
-                    WHEN sge.is_corroborating THEN sge.corroborator_ingested_at
-                    ELSE e.ingested_at
-                END ASC NULLS LAST
-            "#,
-        )
-        .bind(group_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(Into::into).collect())
+        self.read_phase("list_signal_group_events", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let rows = sqlx::query_as::<_, SignalGroupEventRow>(
+                r#"
+                SELECT sge.group_id, sge.event_id, sge.source_weight, sge.is_corroborating,
+                       CASE
+                           WHEN sge.is_corroborating THEN sge.corroborator_source
+                           ELSE e.source
+                       END AS source,
+                       CASE
+                           WHEN sge.is_corroborating THEN sge.corroborator_confidence
+                           ELSE e.confidence
+                       END AS confidence,
+                       CASE
+                           WHEN sge.is_corroborating THEN sge.corroborator_ingested_at
+                           ELSE e.ingested_at
+                       END AS ingested_at
+                FROM signal_group_events sge
+                LEFT JOIN events e ON e.event_id = sge.event_id
+                WHERE sge.group_id = $1
+                ORDER BY
+                    CASE
+                        WHEN sge.is_corroborating THEN sge.corroborator_ingested_at
+                        ELSE e.ingested_at
+                    END ASC NULLS LAST
+                "#,
+            )
+            .bind(group_id)
+            .fetch_all(&mut *connection)
+            .await?;
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+        .await
     }
 
     async fn list_signal_groups(
@@ -3321,26 +3475,43 @@ impl RepositoryTrait for Repository {
         group_id: Uuid,
         signal: &CorroboratingSignal,
     ) -> Result<bool> {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO signal_group_events (
-                group_id, event_id, source_weight, is_corroborating,
-                corroborator_signal_id, corroborator_source, corroborator_confidence,
-                corroborator_ingested_at
+        Self::insert_corroborator_on(&mut *self.pool.acquire().await?, group_id, signal).await
+    }
+
+    async fn attach_corroborator_to_group(
+        &self,
+        group_id: Uuid,
+        signal: &CorroboratingSignal,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<bool> {
+        let (tx, attached) = self
+            .prepare_write(
+                "attach_corroborator_to_group",
+                false,
+                "corroborator attachment timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(3000, 4000).await?;
+                    let attached = Self::insert_corroborator_on(&mut tx, group_id, signal).await?;
+                    // Also when the membership exists, so a retry repairs a
+                    // back-reference that an earlier version left out.
+                    sqlx::query(
+                        r#"
+                        UPDATE corroborating_signals
+                        SET attached_group_ids = array_append(attached_group_ids, $2)
+                        WHERE signal_id = $1 AND NOT ($2 = ANY(attached_group_ids))
+                        "#,
+                    )
+                    .bind(signal.signal_id)
+                    .bind(group_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    Ok((tx, attached))
+                },
             )
-            VALUES ($1, $2, $3, true, $2, $4, $5, $6)
-            ON CONFLICT (group_id, event_id) DO NOTHING
-            "#,
-        )
-        .bind(group_id)
-        .bind(signal.signal_id)
-        .bind(signal.weight)
-        .bind(&signal.source)
-        .bind(signal.confidence)
-        .bind(signal.ingested_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(result.rows_affected() > 0)
+            .await?;
+        self.commit_prepared_target("attach_corroborator_to_group", group_id, tx, fence)
+            .await?;
+        Ok(attached)
     }
 
     async fn group_has_primary_event(&self, group_id: Uuid) -> Result<bool> {
@@ -3399,47 +3570,34 @@ impl RepositoryTrait for Repository {
         let services: Vec<String> = dims.service_ids.iter().cloned().collect();
         let interfaces: Vec<String> = dims.interfaces.iter().cloned().collect();
 
-        let rows: Vec<CorroboratingSignalRow> = sqlx::query_as(
-            r#"
-            SELECT signal_id, source, vector, customer_id, pop, service_id, interface,
-                   confidence, weight, ingested_at, expires_at, raw_details, attached_group_ids
-            FROM corroborating_signals
-            WHERE expires_at > $1
-              AND (vector IS NULL OR vector = $2)
-              AND (
-                   (customer_id IS NOT NULL AND customer_id = ANY($3))
-                OR (pop IS NOT NULL AND pop = ANY($4))
-                OR (service_id IS NOT NULL AND service_id = ANY($5))
-                OR (interface IS NOT NULL AND interface = ANY($6))
-              )
-            "#,
-        )
-        .bind(now)
-        .bind(vector)
-        .bind(&customers)
-        .bind(&pops)
-        .bind(&services)
-        .bind(&interfaces)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(Into::into).collect())
-    }
-
-    async fn mark_corroborator_attached(&self, signal_id: Uuid, group_id: Uuid) -> Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE corroborating_signals
-            SET attached_group_ids =
-                CASE WHEN $2 = ANY(attached_group_ids) THEN attached_group_ids
-                     ELSE array_append(attached_group_ids, $2) END
-            WHERE signal_id = $1
-            "#,
-        )
-        .bind(signal_id)
-        .bind(group_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        self.read_phase("find_matching_corroborators", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let rows: Vec<CorroboratingSignalRow> = sqlx::query_as(
+                r#"
+                SELECT signal_id, source, vector, customer_id, pop, service_id, interface,
+                       confidence, weight, ingested_at, expires_at, raw_details, attached_group_ids
+                FROM corroborating_signals
+                WHERE expires_at > $1
+                  AND (vector IS NULL OR vector = $2)
+                  AND (
+                       (customer_id IS NOT NULL AND customer_id = ANY($3))
+                    OR (pop IS NOT NULL AND pop = ANY($4))
+                    OR (service_id IS NOT NULL AND service_id = ANY($5))
+                    OR (interface IS NOT NULL AND interface = ANY($6))
+                  )
+                "#,
+            )
+            .bind(now)
+            .bind(vector)
+            .bind(&customers)
+            .bind(&pops)
+            .bind(&services)
+            .bind(&interfaces)
+            .fetch_all(&mut *connection)
+            .await?;
+            Ok(rows.into_iter().map(Into::into).collect())
+        })
+        .await
     }
 
     async fn delete_expired_corroborating_signals(

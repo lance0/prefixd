@@ -35,6 +35,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Detector bans wait at most five seconds for the database.** The event
+  lookup, ownership, safelist and quota reads, the event insert, correlation and
+  all rules of a ban share one budget under the lifecycle lock. The last second
+  is kept for a blackhole's add audit and the event outcome. A ban that runs out
+  of time before it creates or extends a rule announces nothing and can be sent
+  again with the same event ID. When only some rules succeed, the `202` answer
+  has a new `warning` field, also kept in `outcome_reason` and the server log:
+  the missing rules are not created by a resend of the same event; create them
+  by hand or send a new event ID. A lost controller fence at the event insert
+  returns `503` and stores nothing. A cached corroborating signal and its group
+  membership are saved together. Audits of refused events are written after the
+  lock is released and wait two seconds at most.
 - **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
   the database.** Ownership, safelist, quota and rate reads and admission
   preparation share one budget under the lifecycle lock. FlowSpec has no
@@ -42,8 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commit save and send nothing. After an admission is saved, a later database
   failure returns `500` with the ID of the mitigation that was saved and may be
   active; refresh it and its audit before retrying. A lost commit
-  acknowledgment is reported as unknown. Detector creation and preview keep
-  their existing deadlines. In `prefixd_guardrail_rejections_total`, storage
+  acknowledgment is reported as unknown. The preview keeps its existing
+  deadline. In `prefixd_guardrail_rejections_total`, storage
   errors during manual creation no longer count, and source-only refusals
   answered with `400` count as `reason="InvalidSourceOnly"`; both were
   `unknown`. Update alerts that match that label.

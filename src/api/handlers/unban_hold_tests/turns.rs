@@ -932,7 +932,14 @@ async fn a_prefix_ownership_refusal_is_not_counted_by_an_ended_turn() {
         let turn = f.state.fence.begin_turn().unwrap();
         let mut trace = BanTrace::default();
         let inventory = f.state.inventory.write().await;
-        let mut request = Box::pin(admit_ban(f.state.clone(), &grant, input, &mut trace, &turn));
+        let mut request = Box::pin(admit_ban(
+            f.state.clone(),
+            f.state.repo.as_ref(),
+            &grant,
+            input,
+            &mut trace,
+            &turn,
+        ));
         // Past the event lookup, only the inventory is left to wait for.
         while !looked_up.load(SeqCst) {
             assert!(futures_util::poll!(&mut request).is_pending(), "{lost}");
