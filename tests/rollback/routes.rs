@@ -567,10 +567,158 @@ async fn terminal_and_absent(f: &Fixture) {
     insert_source(&f.s, &matched_s).await;
     insert_withdrawal(&f.s, &matched_request).await;
     insert_target(&f.t, &matched_s).await;
+    insert_withdrawal(&f.t, &matched_request).await;
 
     let value = f.preview(0).await;
     assert_counts(&value, 0, 0, 0, 0, 3);
     assert_clear(&value);
+    assert_eq!(value["counts"]["withdrawals_absent_on_restore"], 2);
+    sqlx::query("DELETE FROM public.withdrawal_requests WHERE operation_id=$1")
+        .bind(matched_request.operation_id)
+        .execute(&f.t)
+        .await
+        .unwrap();
+    let report = blocked_for(f, HISTORY, matched_s.mitigation_id).await;
+    assert_eq!(report["counts"]["withdrawals_absent_on_restore"], 2);
+}
+
+pub(super) async fn live_admission(f: &Fixture) {
+    let at = now();
+    let row = live(
+        id(207),
+        "edge",
+        "203.0.113.27/32",
+        at,
+        at + Duration::hours(1),
+    );
+    insert_target(&f.t, &row).await;
+    insert_source(&f.s, &row).await;
+    sqlx::query(
+        "INSERT INTO public.signal_groups (group_id, victim_ip, vector, window_expires_at)
+        VALUES ($1, '203.0.113.27', 'udp_flood', $2)",
+    )
+    .bind(id(208))
+    .bind(at)
+    .execute(&f.s)
+    .await
+    .unwrap();
+    assert_clear(&f.preview(0).await);
+    for change in [
+        "UPDATE public.mitigations SET customer_id='other'",
+        "UPDATE public.mitigations SET service_id='other'",
+        "UPDATE public.mitigations SET schema_version=schema_version+1",
+        "UPDATE public.mitigations SET triggering_event_id=gen_random_uuid()",
+        "UPDATE public.mitigations SET escalated_from_id=gen_random_uuid()",
+        "UPDATE public.mitigations SET signal_group_id=(SELECT group_id FROM public.signal_groups)",
+        "UPDATE public.mitigations SET rejection_reason='other'",
+        "UPDATE public.mitigations SET withdrawn_at=created_at",
+        "UPDATE public.mitigations SET reason='other'",
+    ] {
+        sqlx::query(change).execute(&f.s).await.unwrap();
+        blocked_for(f, HISTORY, row.mitigation_id).await;
+        sqlx::query("DELETE FROM public.mitigations")
+            .execute(&f.s)
+            .await
+            .unwrap();
+        insert_source(&f.s, &row).await;
+    }
+    sqlx::query("UPDATE public.mitigations SET reason=NULL")
+        .execute(&f.t)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE public.mitigations SET reason='', updated_at=updated_at+interval '1 minute',
+        expires_at=expires_at+interval '1 hour', last_event_id=gen_random_uuid()",
+    )
+    .execute(&f.s)
+    .await
+    .unwrap();
+    let report = f.preview(0).await;
+    assert_eq!(warning_pairs(&report), [("edge".into(), row.mitigation_id)]);
+}
+
+pub(super) async fn acknowledgments(f: &Fixture) {
+    let at = now();
+    let actor = "CANARY-acknowledger";
+    for status in [
+        MitigationStatus::Withdrawn,
+        MitigationStatus::Expired,
+        MitigationStatus::Active,
+    ] {
+        f.reset().await;
+        let mut row = live(
+            id(205),
+            "edge",
+            "203.0.113.25/32",
+            at,
+            at + Duration::hours(1),
+        );
+        row.status = status;
+        if !status.is_active() {
+            row.updated_at = at - Duration::minutes(1);
+            row.withdrawn_at = Some(row.updated_at);
+        }
+        insert_target(&f.t, &row).await;
+        insert_source(&f.s, &row).await;
+
+        sqlx::query("UPDATE public.mitigations SET acknowledged_by=$1")
+            .bind(actor)
+            .execute(&f.s)
+            .await
+            .unwrap();
+        blocked_for(f, HISTORY, row.mitigation_id).await;
+
+        for (db, lost) in [(&f.s, 1), (&f.t, 0)] {
+            sqlx::query("UPDATE public.mitigations SET acknowledged_at=$1, acknowledged_by=$2")
+                .bind(at)
+                .bind(actor)
+                .execute(db)
+                .await
+                .unwrap();
+            let report = f.preview(0).await;
+            assert_eq!(report["counts"]["acknowledgments_lost"], lost, "{status}");
+            assert!(!report.to_string().contains(actor));
+            let (code, table, errors) = f.preview_table().await;
+            assert_eq!(code, 0);
+            let expected = lost.to_string();
+            assert!(table.lines().any(|line| {
+                line.split_whitespace()
+                    .eq(["acknowledgments_lost", expected.as_str()])
+            }));
+            assert!(!table.contains(actor) && !errors.contains(actor));
+        }
+
+        for (time, by) in [
+            (Some(at), Some("changed")),
+            (Some(at + Duration::microseconds(1)), Some(actor)),
+            (None, None),
+        ] {
+            sqlx::query("UPDATE public.mitigations SET acknowledged_at=$1, acknowledged_by=$2")
+                .bind(time)
+                .bind(by)
+                .execute(&f.s)
+                .await
+                .unwrap();
+            let report = blocked_for(f, HISTORY, row.mitigation_id).await;
+            assert!(!report.to_string().contains(actor));
+        }
+    }
+
+    f.reset().await;
+    let mut row = live(id(206), "edge", "203.0.113.26/32", at, at);
+    row.status = MitigationStatus::Expired;
+    row.acknowledged_at = Some(at);
+    row.acknowledged_by = Some(actor.into());
+    insert_source(&f.s, &row).await;
+    assert_eq!(f.preview(0).await["counts"]["acknowledgments_lost"], 1);
+
+    f.reset().await;
+    row.status = MitigationStatus::Rejected;
+    insert_source(&f.s, &row).await;
+    row.acknowledged_at = None;
+    row.acknowledged_by = None;
+    insert_target(&f.t, &row).await;
+    blocked_for(f, HISTORY, row.mitigation_id).await;
 }
 
 pub(super) async fn finished_history(f: &Fixture) {
@@ -607,12 +755,13 @@ pub(super) async fn finished_history(f: &Fixture) {
         }
         assert_clear(&f.preview(0).await);
 
-        sqlx::query("UPDATE public.mitigations SET acknowledged_by='changed'")
+        sqlx::query("UPDATE public.mitigations SET reason='changed'")
             .execute(&f.t)
             .await
             .unwrap();
         blocked_for(f, HISTORY, id(n)).await;
-        sqlx::query("UPDATE public.mitigations SET acknowledged_by=NULL")
+        sqlx::query("UPDATE public.mitigations SET reason=$1")
+            .bind(&row.reason)
             .execute(&f.t)
             .await
             .unwrap();

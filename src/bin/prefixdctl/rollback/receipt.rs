@@ -64,10 +64,11 @@ impl Details {
                 .any(|key| self.sequence_floors.get(*key).is_none_or(|n| *n < 2))
             || forced.checked_add(shortened) != Some(self.deadlines.len() as u64)
             || self.counts.get("pending") != Some(&(self.pending_operations.len() as u64))
-            || self
-                .pending_operations
-                .keys()
-                .any(|id| !self.deadlines.contains_key(id))
+            || self.pending_operations.keys().any(|id| {
+                self.deadlines
+                    .get(id)
+                    .is_none_or(|d| *d >= self.comparison_time)
+            })
             || forced_count != forced
             || latest != self.latest_forced_deadline
         {
@@ -133,6 +134,25 @@ mod tests {
             })
             .to_string(),
         }
+    }
+
+    #[test]
+    fn pending_operations_require_forced_deadlines() {
+        let mut details: Details = serde_json::from_str(&row("unused").details_json).unwrap();
+        let forced = Uuid::from_u128(2);
+        let shortened = Uuid::from_u128(3);
+        let operation = Uuid::from_u128(4);
+        details.deadlines.insert(
+            shortened,
+            details.comparison_time + chrono::Duration::minutes(1),
+        );
+        details.counts.insert("pending".into(), 1);
+        details.counts.insert("shortened".into(), 1);
+        details.pending_operations.insert(forced, operation);
+        assert_eq!(details.validate(), Ok(()));
+        details.pending_operations.remove(&forced);
+        details.pending_operations.insert(shortened, operation);
+        assert_eq!(details.validate(), Err(INVALID));
     }
 
     #[test]

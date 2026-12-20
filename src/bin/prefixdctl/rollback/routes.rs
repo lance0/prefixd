@@ -109,8 +109,30 @@ struct MitigationRow {
 }
 
 impl MitigationRow {
+    // Check the write-once pair separately before comparing stored history.
+    fn take_acknowledgment(&mut self) -> (Option<Time>, Option<String>) {
+        (self.acknowledged_at.take(), self.acknowledged_by.take())
+    }
+
     fn finished(&self) -> bool {
         matches!(self.status.as_str(), "withdrawn" | "expired" | "rejected")
+    }
+
+    // Compare admission metadata before projecting the rows onto route intent.
+    // Completion sets withdrawn_at and can replace the reason. A detector
+    // extension writes a legacy NULL reason back as the empty string.
+    fn same_admission(&self, restored: &Self) -> bool {
+        self.customer_id == restored.customer_id
+            && self.service_id == restored.service_id
+            && self.schema_version == restored.schema_version
+            && self.triggering_event_id == restored.triggering_event_id
+            && self.escalated_from_id == restored.escalated_from_id
+            && self.signal_group_id == restored.signal_group_id
+            && self.rejection_reason == restored.rejection_reason
+            && (self.finished() || self.withdrawn_at == restored.withdrawn_at)
+            && (self.status == "withdrawn"
+                || self.reason == restored.reason
+                || (restored.reason.is_none() && self.reason.as_deref() == Some("")))
     }
 
     fn parse(self) -> Option<Mitigation> {
@@ -523,8 +545,28 @@ pub(super) async fn compare(
         out.count(key, 0);
     }
     let mut absent_requests = 0;
-    for (id, new) in source.mitigations {
-        let old = target.mitigations.remove(&id);
+    let mut acknowledgments_lost = 0;
+    for (id, mut new) in source.mitigations {
+        let mut old = target.mitigations.remove(&id);
+        // A first acknowledgment can land even after withdrawal or expiry.
+        // Neither an extension nor completion can change an existing pair.
+        let acknowledgment = new.take_acknowledgment();
+        if let Some(row) = &mut old {
+            let restored = row.take_acknowledgment();
+            if acknowledgment != restored {
+                if restored == (None, None)
+                    && matches!(acknowledgment, (Some(_), Some(_)))
+                    && row.status != "rejected"
+                    && new.status != "rejected"
+                {
+                    acknowledgments_lost += 1;
+                } else {
+                    out.block(HISTORY_INCONSISTENT, Some(id));
+                }
+            }
+        } else if acknowledgment.0.is_some() {
+            acknowledgments_lost += 1;
+        }
         let request = source.requests.get(&id);
         let restored = target.requests.get(&id);
         // A finished pair is evidence, not intent to replay. A pending
@@ -534,12 +576,12 @@ pub(super) async fn compare(
             && request.is_none_or(|w| w.completed_at.is_some())
             && restored.is_none_or(|w| w.completed_at.is_some())
         {
-            absent_requests += usize::from(request.is_some() && restored.is_none());
             if let Some(old) = old {
-                if new != old || (restored.is_some() && request != restored) {
+                if new != old || request != restored {
                     out.block(HISTORY_INCONSISTENT, Some(id));
                 }
             } else {
+                absent_requests += usize::from(request.is_some());
                 // Never echo an unchecked historical POP from a retired binding.
                 let pop = if bindings.contains_key(&new.pop) {
                     &new.pop
@@ -557,6 +599,9 @@ pub(super) async fn compare(
                     && (old.completed_at.is_none() || old.completed_at == new.completed_at)
             })
         }) {
+            out.block(HISTORY_INCONSISTENT, Some(id));
+        }
+        if old.as_ref().is_some_and(|row| !new.same_admission(row)) {
             out.block(HISTORY_INCONSISTENT, Some(id));
         }
         let new = validate(new, request, bindings, out);
@@ -608,6 +653,7 @@ pub(super) async fn compare(
         }
     }
     out.count("withdrawals_absent_on_restore", absent_requests);
+    out.count("acknowledgments_lost", acknowledgments_lost);
     for (id, row) in target.mitigations {
         out.block(HISTORY_INCONSISTENT, Some(id));
         let request = target.requests.get(&id);

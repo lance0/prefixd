@@ -634,7 +634,10 @@ usage. Keep both databases stopped for writes while investigating any refusal.
   a surviving local Admin can sign in on the source before shutting it down.
 - The preview compares finished mitigations, withdrawals and diversions by
   their stored fields, even if a POP has moved or retired. It counts finished
-  records found only on the source. If either side still has live intent or
+  records found only on the source. `acknowledgments_lost` counts mitigation
+  acknowledgments missing from the restore, including those made after
+  withdrawal or expiry. Changing or removing an existing acknowledgment
+  blocks the preview. If either side still has live intent or
   pending work, the preview also checks the rules and speaker bindings.
 - **May be withdrawn early** lists surviving rules whose last detector event
   changed after the backup, except when the restored event came from the

@@ -1224,6 +1224,26 @@ async fn rollback_diversion_snapshots() {
 }
 
 #[tokio::test]
+async fn rollback_live_admission() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let f = Fixture::start().await;
+        routes::live_admission(&f).await;
+    })
+    .await
+    .expect("rollback fixture deadline");
+}
+
+#[tokio::test]
+async fn rollback_acknowledgments() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let f = Fixture::start().await;
+        routes::acknowledgments(&f).await;
+    })
+    .await
+    .expect("rollback fixture deadline");
+}
+
+#[tokio::test]
 async fn rollback_finished_history() {
     tokio::time::timeout(Duration::from_secs(240), async {
         let f = Fixture::start().await;
