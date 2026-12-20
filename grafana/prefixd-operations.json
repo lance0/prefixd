@@ -70,7 +70,7 @@
       },
       "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
       "id": 2,
-      "description": "Only fresh successful peer observations: a supported observation succeeded within F on the active controller. Stale retained values from failed, stalled or unsupported reads are hidden; see Speaker Observation for freshness and failures. Peer state does not confirm rule installation.",
+      "description": "Only fresh successful peer observations: a supported observation completed within F with zero consecutive failures on the active controller. Stale retained values from failed, stalled or unsupported reads are hidden; see Speaker Observation panels for completion age, failure streak and failure span. Peer state does not confirm rule installation.",
       "options": {
         "colorMode": "background",
         "graphMode": "none",
@@ -83,7 +83,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain, backend, peer) (prefixd_bgp_session_up and on (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures == 0) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_speaker_observation_last_success_timestamp_seconds <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "expr": "max by (job, instance, fence_domain, backend, peer) (prefixd_bgp_session_up and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures == 0) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_speaker_observation_last_completed_timestamp_seconds <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
           "instant": true,
           "range": false,
           "legendFormat": "{{fence_domain}} {{instance}} {{backend}} {{peer}}",
@@ -483,7 +483,7 @@
           "refId": "A"
         }
       ],
-      "description": "Cumulative reconciliation run outcomes. See Reconciliation Freshness for last completion, failure streak and freshness; series are active-controller only.",
+      "description": "Cumulative reconciliation run outcomes. See Reconciliation Freshness and Reconciliation Failures for last completion age, failure streak and failure span; series are active-controller only.",
       "title": "Reconciliation Runs",
       "type": "timeseries"
     },
@@ -597,7 +597,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "description": "F = max(120 s, 3 x configured reconciliation interval), reported by scraped controllers. Supported speaker observations and reconciliation passes older than this are stale; missing series is unknown, not zero, and operational rules require an active controller.",
+      "description": "F = max(120 s, 3 x configured reconciliation interval), reported by scraped controllers. Supported speaker observations and reconciliation passes whose last completion is older than this are stalled. Failure thresholds do not depend on completion freshness; failures keep accumulating across slow completions. Missing series is unknown, not zero, and operational rules require an active controller.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "thresholds" },
@@ -632,7 +632,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "description": "Pending and overdue counts and the clock skew flag (1 when any pending request is dated after the database sample), shown only from a fresh successful DB sample (sample_success 1, last success <= 60 s) on the active controller. sample_success shows 0 after a failed sample while retained values stay hidden. Counts and flags are unitless.",
+      "description": "Pending withdrawal count and sample success on the active controller. Pending is shown only from a fresh successful DB sample (sample_success 1, last success <= 60 s); sample_success shows 0 after a failed sample while the retained count stays hidden. Overdue is derived from the oldest pending age in Withdrawal Ages (120 s or more); clock skew logs a rate-limited warning instead of exporting a gauge. Counts are unitless.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -676,21 +676,9 @@
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain) (prefixd_withdrawals_overdue and on (job, instance, fence_domain) (prefixd_withdrawal_sample_success == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60))",
-          "legendFormat": "{{fence_domain}} {{instance}} overdue",
-          "refId": "B"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${datasource}" },
           "expr": "max by (job, instance, fence_domain) (prefixd_withdrawal_sample_success and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
           "legendFormat": "{{fence_domain}} {{instance}} sample success",
           "refId": "C"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain) (prefixd_withdrawal_clock_skew and on (job, instance, fence_domain) (prefixd_withdrawal_sample_success == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60))",
-          "legendFormat": "{{fence_domain}} {{instance}} clock skew flag",
-          "refId": "D"
         }
       ],
       "title": "Withdrawal Backlog",
@@ -698,7 +686,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "description": "Withdrawal ages in seconds on the active controller. Oldest pending age is shown only on a fresh successful DB sample; age since last success keeps growing while a sample fails or stalls so staleness is visible. Absent on standby and before first sample.",
+      "description": "Withdrawal ages in seconds on the active controller. Oldest pending age is shown only on a fresh successful DB sample; 120 seconds or more is the overdue threshold. PrefixdWithdrawalsOverdue also requires a completed reconciliation pass in this active tenure and holds for 30 seconds, so a pre-pass backlog during an upgrade or failover does not page. Age since last success keeps growing while a sample fails or stalls so staleness is visible. Absent on standby and before first sample.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -752,7 +740,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "description": "Active controller speaker observation ages in seconds. Failure span is shown only for supported fresh completions within F; last completed and last success ages keep growing when observation fails or stalls. Retained peer values are hidden in BGP Sessions unless fresh.",
+      "description": "Active controller speaker observation ages in seconds. Failure span is shown for supported observations on the active controller and persists across slow failures; it is not hidden when last completion is older than F. Last completed age keeps growing when observation fails or stalls, so compare it with F; the stalled alert is independent of the failure streak. Retained peer values are hidden in BGP Sessions unless fresh.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -790,7 +778,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain) (prefixd_speaker_observation_failure_span_seconds and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "expr": "max by (job, instance, fence_domain) (prefixd_speaker_observation_failure_span_seconds and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
           "legendFormat": "{{fence_domain}} {{instance}} failure span",
           "refId": "A"
         },
@@ -799,12 +787,6 @@
           "expr": "max by (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_completed_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
           "legendFormat": "{{fence_domain}} {{instance}} last completed age",
           "refId": "B"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_success_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
-          "legendFormat": "{{fence_domain}} {{instance}} last success age",
-          "refId": "C"
         }
       ],
       "title": "Speaker Observation Ages",
@@ -812,7 +794,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "description": "Active controller reconciliation ages in seconds. Failure span is shown only for fresh completions within F; last completed and last success ages keep growing when passes stall. Missing series is unknown (standby or no first completion yet), not a healthy pass.",
+      "description": "Active controller reconciliation ages in seconds. Failure span is shown for the active controller and persists across slow failing passes; it is not hidden when last completion is older than F. Last completed age keeps growing when passes stall, so compare it with F; the stalled alert is independent of the failure streak. Missing series is unknown (standby or no first completion yet), not a healthy pass.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -850,7 +832,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain) (prefixd_reconciliation_failure_span_seconds and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "expr": "max by (job, instance, fence_domain) (prefixd_reconciliation_failure_span_seconds and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
           "legendFormat": "{{fence_domain}} {{instance}} failure span",
           "refId": "A"
         },
@@ -859,12 +841,6 @@
           "expr": "max by (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_completed_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
           "legendFormat": "{{fence_domain}} {{instance}} last completed age",
           "refId": "B"
-        },
-        {
-          "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_success_timestamp_seconds) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
-          "legendFormat": "{{fence_domain}} {{instance}} last success age",
-          "refId": "C"
         }
       ],
       "title": "Reconciliation Freshness",
@@ -872,7 +848,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "description": "Active controller speaker observation counts and supported flag. supported=0 is unsupported, not healthy, and has no failure streak. Consecutive failures are shown only for supported fresh completions within F; counts are unitless.",
+      "description": "Active controller speaker observation counts and supported flag. supported=0 is unsupported, not healthy, and has no failure streak. Consecutive failures are shown for supported observations on the active controller; only a successful observation in the same active tenure resets the streak, which remains visible between slow failures. Last completed age in Speaker Observation Ages shows freshness. Counts are unitless.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -916,7 +892,7 @@
         },
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "expr": "max by (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
           "legendFormat": "{{fence_domain}} {{instance}} consecutive failures",
           "refId": "B"
         }
@@ -926,7 +902,7 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "description": "Active controller failed reconciliation streak, shown only for fresh completions within F. Failed passes count once per pass regardless of failed stages; stale counters are hidden and last completion age grows in Reconciliation Freshness. Unitless count.",
+      "description": "Active controller failed reconciliation streak, shown for the active controller. Only a successful pass in the same active tenure resets the streak, so repeated slow failing passes remain visible between completions; last completion age grows in Reconciliation Freshness. Failed passes count once per pass regardless of failed stages. Unitless count.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" },
@@ -964,7 +940,7 @@
       "targets": [
         {
           "datasource": { "type": "prometheus", "uid": "${datasource}" },
-          "expr": "max by (job, instance, fence_domain) (prefixd_reconciliation_consecutive_failures and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))",
+          "expr": "max by (job, instance, fence_domain) (prefixd_reconciliation_consecutive_failures and on (job, instance, fence_domain) (up{job=\"prefixd\"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))",
           "legendFormat": "{{fence_domain}} {{instance}} consecutive failures",
           "refId": "A"
         }

@@ -4123,15 +4123,18 @@ Scrapes and health requests do not run the observations.
 | `prefixd_withdrawal_sample_success` | Latest pending-request read succeeded (`1`) or failed (`0`), including timeout, unavailable spare connection or target mismatch. |
 | `prefixd_withdrawal_last_success_timestamp_seconds` | Unix time of the last successful read. |
 | `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
-| `prefixd_withdrawals_overdue` | Pending requests at least 120 seconds old. |
 | `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. |
-| `prefixd_withdrawal_clock_skew` | `1` if any request was dated after the database observation time. Synchronize controller and database clocks. |
 | `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |
 
-An independent task samples withdrawals every 15 seconds. The count, age and
-skew retain the last successful sample on error. Check the success flag and
-timestamp before using them. A pending request does not prove a route remains
-installed.
+An independent task samples withdrawals every 15 seconds. It uses an idle
+connection first. With spare capacity it can spend up to 500 ms opening a
+connection within the 3-second sample limit. On error, count and age retain
+the last successful sample. Check the success flag and timestamp before using
+them. A pending request does not prove a route remains installed.
+
+If a request is dated after the database observation time, prefixd warns at
+most once every five minutes per active tenure. Check clock synchronization
+between the controller and database.
 
 Both `prefixd_speaker_observation` and `prefixd_reconciliation` have these
 suffixes:
@@ -4139,11 +4142,10 @@ suffixes:
 | Suffix | Meaning |
 |---|---|
 | `_last_completed_timestamp_seconds` | Unix time of the latest completed attempt or unsupported capability check. |
-| `_last_success_timestamp_seconds` | Unix time of the latest success, absent before one succeeds. |
-| `_consecutive_failures` | Failed completions since success or a gap longer than the freshness limit. |
+| `_consecutive_failures` | Failed completions since the last success or fence acquisition. Slow passes do not reset the count. |
 | `_failure_span_seconds` | Monotonic seconds between the first and latest failure in that run, not time since the last scrape. |
 
-Unsupported peer observation omits the last three gauges. A complete read
+Unsupported peer observation omits the last two gauges. A complete read
 succeeds even with no peers or only Idle peers. Peer read failures do not
 themselves fail reconciliation. `prefixd_reconciliation_runs_total{status}`
 counts each finished pass once (`success` or `error`), including maintenance

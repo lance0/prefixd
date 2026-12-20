@@ -7,12 +7,9 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WithdrawalBacklog {
     pub pending: i64,
-    pub overdue: i64,
     pub oldest_seconds: f64,
     pub clock_skew: bool,
 }
-
-pub(super) const OVERDUE_SECONDS: i64 = 120;
 
 // One database instant, even if a lock delays the SELECT. A WHERE on target_id
 // would silently turn a registration mismatch into a smaller or empty queue.
@@ -21,26 +18,22 @@ async fn aggregate(
     pop: &str,
     target: Option<Uuid>,
 ) -> Result<WithdrawalBacklog> {
-    let (pending, overdue, oldest_seconds, clock_skew, mismatches): (i64, i64, f64, bool, i64) =
-        sqlx::query_as(
-            r#"SELECT count(*),
-                  count(*) FILTER (WHERE requested_at <= now() - make_interval(secs => $3)),
+    let (pending, oldest_seconds, clock_skew, mismatches): (i64, f64, bool, i64) = sqlx::query_as(
+        r#"SELECT count(*),
                   greatest(extract(epoch FROM now() - min(requested_at)), 0)::float8,
                   coalesce(bool_or(requested_at > now()), false),
                   count(*) FILTER (WHERE target_id IS DISTINCT FROM $2)
            FROM withdrawal_requests WHERE pop = $1 AND completed_at IS NULL"#,
-        )
-        .bind(pop)
-        .bind(target)
-        .bind(OVERDUE_SECONDS as f64)
-        .fetch_one(connection)
-        .await?;
+    )
+    .bind(pop)
+    .bind(target)
+    .fetch_one(connection)
+    .await?;
     if mismatches != 0 {
         return Err(crate::domain::binding_mismatch());
     }
     Ok(WithdrawalBacklog {
         pending,
-        overdue,
         oldest_seconds,
         clock_skew,
     })
@@ -51,18 +44,37 @@ pub(super) async fn query(
     pop: &str,
     target: Option<Uuid>,
 ) -> Result<WithdrawalBacklog> {
-    // Only take an idle connection. Leave headroom for a writer, checking
-    // again after checkout because pool counters are not a reservation.
-    let in_use = || pool.size().saturating_sub(pool.num_idle() as u32);
-    let max = pool.options().get_max_connections();
-    if in_use() + 1 >= max {
-        return Err(sqlx::Error::PoolTimedOut.into());
-    }
-    let mut connection = pool.try_acquire().ok_or(sqlx::Error::PoolTimedOut)?;
-    if in_use() >= max {
-        return Err(sqlx::Error::PoolTimedOut.into());
-    }
     tokio::time::timeout(Duration::from_secs(3), async {
+        // Leave a slot for a writer. Pool counters aren't reservations, so
+        // check again after checkout, before starting any SQL.
+        let in_use = || pool.size().saturating_sub(pool.num_idle() as u32);
+        let max = pool.options().get_max_connections();
+        if in_use() + 1 >= max {
+            return Err(sqlx::Error::PoolTimedOut.into());
+        }
+        let mut connection = match pool.try_acquire() {
+            Some(idle) => idle,
+            None if pool.size() + 1 < max => {
+                // Poll once to claim a free permit. Don't wait for a busy
+                // pool if another checkout won the race to spare capacity.
+                let mut opening = std::pin::pin!(pool.acquire());
+                match futures_util::poll!(&mut opening) {
+                    std::task::Poll::Ready(result) => result?,
+                    std::task::Poll::Pending if in_use() >= max => {
+                        return Err(sqlx::Error::PoolTimedOut.into());
+                    }
+                    std::task::Poll::Pending => {
+                        tokio::time::timeout(Duration::from_millis(500), opening)
+                            .await
+                            .map_err(|_| sqlx::Error::PoolTimedOut)??
+                    }
+                }
+            }
+            None => return Err(sqlx::Error::PoolTimedOut.into()),
+        };
+        if in_use() >= max {
+            return Err(sqlx::Error::PoolTimedOut.into());
+        }
         let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
         // Both pg_settings values are milliseconds. Keep stricter server limits.
         sqlx::query(
@@ -88,15 +100,14 @@ mod tests {
     use sqlx::postgres::PgPoolOptions;
 
     #[tokio::test]
-    async fn pending_only_at_the_exact_database_cutoff() {
+    async fn pending_count_and_oldest_age_use_database_time() {
         let (_container, pool) = postgres().await;
         let mut tx = pool.begin().await.unwrap();
         let target = Uuid::new_v4();
         let other = Uuid::new_v4();
         sqlx::query("INSERT INTO speaker_targets (target_id, backend, endpoint, routing_namespace) VALUES ($1, 'mock', 'first', 'GLOBAL'), ($2, 'mock', 'other', 'GLOBAL')")
             .bind(target).bind(other).execute(&mut *tx).await.unwrap();
-        // Transaction time is fixed across the seed and all aggregates. No
-        // tolerance for a strict rather than inclusive threshold or slow CI.
+        // Transaction time is fixed across the seed and all aggregates.
         for (pop, age, binding, completed, local_only) in [
             ("a", 119, Some(target), false, false),
             ("a", 120, Some(target), false, true),
@@ -147,7 +158,6 @@ mod tests {
             aggregate(&mut tx, "a", Some(target)).await.unwrap(),
             WithdrawalBacklog {
                 pending: 2,
-                overdue: 1,
                 oldest_seconds: 120.0,
                 clock_skew: false,
             }
@@ -156,7 +166,6 @@ mod tests {
             aggregate(&mut tx, "c", None).await.unwrap(),
             WithdrawalBacklog {
                 pending: 1,
-                overdue: 0,
                 oldest_seconds: 0.0,
                 clock_skew: true,
             }
@@ -178,6 +187,25 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn observation_opens_spare_connections_when_none_are_idle() {
+        let (_container, pool) = postgres().await;
+        let sparse = PgPoolOptions::new()
+            .max_connections(3)
+            .connect_lazy_with(pool.connect_options().as_ref().clone());
+        assert_eq!(sparse.size(), 0);
+        assert_eq!(query(&sparse, "pop", None).await.unwrap().pending, 0);
+        idle(&sparse).await;
+        let _writer = sparse.acquire().await.unwrap();
+        assert_eq!((sparse.size(), sparse.num_idle()), (1, 0));
+        assert_eq!(query(&sparse, "pop", None).await.unwrap().pending, 0);
+        let _second = sparse.acquire().await.unwrap();
+        assert!(matches!(
+            futures_util::poll!(Box::pin(query(&sparse, "pop", None))),
+            std::task::Poll::Ready(Err(PrefixdError::Database(sqlx::Error::PoolTimedOut)))
+        ));
     }
 
     #[tokio::test]
@@ -254,7 +282,6 @@ mod tests {
             result,
             WithdrawalBacklog {
                 pending: 0,
-                overdue: 0,
                 oldest_seconds: 0.0,
                 clock_skew: false
             }

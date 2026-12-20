@@ -679,19 +679,9 @@ pub(crate) fn gather_controller_metrics(
             backlog.pending as f64,
         );
         gauge(
-            "prefixd_withdrawals_overdue",
-            "Pending requests at least 120 seconds old at the last successful read",
-            backlog.overdue as f64,
-        );
-        gauge(
             "prefixd_withdrawal_oldest_age_seconds",
             "Oldest pending request age at the last successful read, zero if empty",
             backlog.oldest_seconds,
-        );
-        gauge(
-            "prefixd_withdrawal_clock_skew",
-            "1 if any pending request was dated after the database sample time",
-            f64::from(backlog.clock_skew),
         );
     }
     macro_rules! stream {
@@ -702,16 +692,9 @@ pub(crate) fn gather_controller_metrics(
                 "Unix time of latest completion",
                 stream.completed as f64,
             );
-            if let Some(timestamp) = stream.last_success {
-                gauge(
-                    concat!($prefix, "_last_success_timestamp_seconds"),
-                    "Unix time of latest success",
-                    timestamp as f64,
-                );
-            }
             gauge(
                 concat!($prefix, "_consecutive_failures"),
-                "Consecutive failed completions within the freshness limit",
+                "Consecutive failed completions since success or fence acquisition",
                 stream.failures as f64,
             );
             gauge(

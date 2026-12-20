@@ -1485,9 +1485,7 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<WithdrawalBacklog> {
         let withdrawals = self.withdrawals.lock().unwrap();
         let now = Utc::now();
-        let overdue_at = chrono::Duration::seconds(super::withdrawal_backlog::OVERDUE_SECONDS);
         let mut pending = 0i64;
-        let mut overdue = 0i64;
         let mut oldest: Option<chrono::Duration> = None;
         let mut clock_skew = false;
         for request in withdrawals
@@ -1499,9 +1497,6 @@ impl RepositoryTrait for MockRepository {
             }
             pending += 1;
             let age = now - request.requested_at;
-            if age >= overdue_at {
-                overdue += 1;
-            }
             oldest = Some(oldest.map_or(age, |current| current.max(age)));
             clock_skew |= request.requested_at > now;
         }
@@ -1511,7 +1506,6 @@ impl RepositoryTrait for MockRepository {
         });
         Ok(WithdrawalBacklog {
             pending,
-            overdue,
             oldest_seconds,
             clock_skew,
         })

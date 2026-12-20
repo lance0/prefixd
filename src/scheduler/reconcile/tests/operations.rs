@@ -64,7 +64,14 @@ async fn withdrawal_samples_are_independent_keep_last_good_and_reset_on_takeover
     tick();
     let good = scrape(&state);
     has(&good, "prefixd_withdrawals_pending 1");
-    has(&good, "prefixd_withdrawals_overdue 1");
+    assert!(
+        good.lines()
+            .find_map(|line| line.strip_prefix("prefixd_withdrawal_oldest_age_seconds "))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            >= 120.0
+    );
     assert!(!good.contains("private-marker"));
     let last_good = good
         .lines()
@@ -95,22 +102,51 @@ async fn withdrawal_samples_are_independent_keep_last_good_and_reset_on_takeover
 }
 
 #[tokio::test(start_paused = true)]
+async fn future_withdrawals_warn_at_most_once_per_five_minutes() {
+    let logs = CapturedLogs::default();
+    let _capture = capture(tracing_subscriber::fmt().with_writer(logs.clone()).finish());
+    let repo = Arc::new(MockRepository::new());
+    let state = action_state(repo.clone(), Arc::new(WriteOnly::default()));
+    let mut request = WithdrawalRequest::new(
+        &expired_mitigation("192.0.2.1"),
+        false,
+        "operator",
+        "test",
+        "private".into(),
+        false,
+    )
+    .unwrap();
+    request.requested_at += chrono::TimeDelta::hours(1);
+    repo.insert_withdrawal_for_test(request);
+    let mut observer = tokio_test::task::spawn(run_withdrawal_observer(state.clone()));
+    assert!(observer.poll().is_pending());
+    for (millis, expected) in [(1, 1), (285_000, 1), (15_000, 2)] {
+        advance(Duration::from_millis(millis)).await;
+        assert!(observer.poll().is_pending());
+        assert_eq!(
+            logs.text().matches("ahead of the database clock").count(),
+            expected
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn observation_failures_measure_distinct_completions_and_not_scrapes() {
     let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
     let speaker = action_speaker(5);
     let state = action_state(Arc::new(MockRepository::new()), speaker.clone());
     let scheduler = scheduler(state.clone());
     assert!(!scrape(&state).contains("prefixd_reconciliation_last_completed_timestamp_seconds"));
-    for elapsed in [0, 59, 1, 120, 121] {
+    for (elapsed, count, span) in [
+        (0, 1, 0),
+        (59, 2, 59),
+        (1, 3, 60),
+        (120, 4, 180),
+        (130, 5, 310),
+    ] {
         advance(Duration::from_secs(elapsed)).await;
         scheduler.record_run().await;
         let text = scrape(&state);
-        let (count, span) = match elapsed {
-            59 => (2, 59),
-            1 => (3, 60),
-            120 => (4, 180),
-            _ => (1, 0),
-        };
         has(&text, "prefixd_observation_freshness_seconds 120");
         has(&text, "prefixd_speaker_observation_supported 1");
         has(
@@ -121,19 +157,17 @@ async fn observation_failures_measure_distinct_completions_and_not_scrapes() {
             &scrape(&state),
             &format!("prefixd_speaker_observation_failure_span_seconds {span}"),
         );
-        assert!(!text.contains("prefixd_speaker_observation_last_success_timestamp_seconds"));
         has(&text, "prefixd_reconciliation_consecutive_failures 0");
     }
     speaker.mode.store(4, SeqCst);
     for _ in 0..3 {
-        advance(Duration::from_secs(30)).await;
+        advance(Duration::from_secs(130)).await;
         scheduler.record_run().await;
     }
     let text = scrape(&state);
     has(&text, "prefixd_speaker_observation_consecutive_failures 0");
     has(&text, "prefixd_reconciliation_consecutive_failures 3");
-    has(&text, "prefixd_reconciliation_failure_span_seconds 60");
-    assert!(text.contains("prefixd_reconciliation_last_success_timestamp_seconds"));
+    has(&text, "prefixd_reconciliation_failure_span_seconds 260");
     state.fence.set(false);
     state.fence.set(true);
     let text = scrape(&state);
@@ -206,7 +240,7 @@ async fn empty_and_idle_are_successes_and_export_inventory_is_not_a_pass_failure
         let text = scrape(&state);
         has(&text, "prefixd_speaker_observation_supported 1");
         has(&text, "prefixd_speaker_observation_consecutive_failures 0");
-        assert!(text.contains("prefixd_speaker_observation_last_success_timestamp_seconds"));
+        assert!(text.contains("prefixd_speaker_observation_last_completed_timestamp_seconds"));
         has(&text, "prefixd_reconciliation_consecutive_failures 0");
         has(&text, "prefixd_flowspec_export_read_errors 1");
         assert_eq!(probe.calls.load(SeqCst), 1);
@@ -229,5 +263,4 @@ async fn unsupported_dry_run_is_not_a_successful_empty_observation() {
     has(&text, "prefixd_observation_freshness_seconds 270");
     has(&text, "prefixd_speaker_observation_supported 0");
     assert!(!text.contains("prefixd_speaker_observation_consecutive_failures"));
-    assert!(!text.contains("prefixd_speaker_observation_last_success_timestamp_seconds"));
 }

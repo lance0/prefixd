@@ -2090,22 +2090,39 @@ A refused configuration is not a slow failure. Leased FlowSpec is on in the
 shipped rustbgpd configuration, so a controller that refuses to start leaves the
 speaker to withdraw the rules when the last lease lapses, about
 `blackhole.lease_seconds` (60 by default) after the restart began. With Compose,
-check the new image against the deployment's config volume before replacing the
-controller. Export the image once so the check and the restart use the same one:
+check the image against the deployment's config volume. The parentheses keep
+`PREFIXD_IMAGE` set only for this check:
 
 ```bash
-export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.29.1
-docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
-docker compose --profile rustbgpd up -d --no-build
+(
+  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.30.0
+  docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
+)
 ```
 
-The `gobgp` profile uses `prefixd-gobgp` in the same commands. That service
-shares the `gobgp` container's network (`network_mode: service:gobgp`), so the
-`gobgp` container must be running for the check, though the check does not
-connect to it. `--no-deps` keeps the check from starting PostgreSQL, the speaker
-or the config-volume init step, and `docker compose run` supplies the service
-environment, so `DATABASE_URL` and the token variables are the ones the
-controller sees.
+The check changes nothing. To upgrade, continue with the steps for your target
+release in the [upgrade guide](../how-to/upgrading.md#v0291--0300).
+Do not start the new image early. Startup applies database migrations.
+For 0.30.0, upgrade rustbgpd to v0.88.0 first if you use it. Then stop every
+controller that shares the database and take a final backup. Migration 028
+is one-way.
+
+For a configuration change on the **running release only**, keep
+`PREFIXD_IMAGE` set to that release. Use the same Compose files and image
+pins as the running stack. This recreates only the controller to read the
+edited file, leaving the speaker and database running:
+
+```bash
+docker compose --profile rustbgpd up -d --no-build --force-recreate --no-deps prefixd-rustbgpd
+```
+
+For GoBGP, use `--profile gobgp` and `prefixd-gobgp` in both commands.
+That service mounts `configs/prefixd-gobgp.yaml` instead of `configs/prefixd.yaml`.
+It shares the `gobgp` container's network (`network_mode: service:gobgp`), so
+`gobgp` must be running for both commands, even though `--check` does not
+connect to it. Both commands use `--no-deps` to skip PostgreSQL, the speaker
+and the config-volume init step. `docker compose run` supplies the service
+environment, including `DATABASE_URL`.
 
 Errors name the file and the key they refuse, for example:
 
@@ -2127,7 +2144,7 @@ from another release, is ignored outside the strict sections listed below.
 /etc/prefixd/prefixd.yaml: unknown key `guardrails.max_port`; ignored
 ```
 
-Startup and [reload](#hot-reload) log a warning for each, `unknown
+Startup and [reload](#hot-reload-1) log a warning for each, `unknown
 configuration key ignored`, with the file's full
 path in the `file` field and the key path in the `key` field.
 
@@ -2157,7 +2174,7 @@ TTLs must be 1–86,400 seconds.
 A startup failure names the file, such as `failed to load
 /etc/prefixd/inventory.yaml`, followed by the reason, one line per error. YAML
 parse errors give the key path, line and column, as described under
-[Hot Reload](#hot-reload). Checks that run after parsing name the key they
+[Hot Reload](#hot-reload-1). Checks that run after parsing name the key they
 refuse, as in the examples above.
 
 ## Scrubber profiles

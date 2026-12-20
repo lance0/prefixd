@@ -8,25 +8,17 @@ use crate::{db::WithdrawalBacklog, fence::Turn, state::AppState};
 #[derive(Clone, Copy)]
 pub(crate) struct Stream {
     pub completed: i64,
-    pub last_success: Option<i64>,
     pub failures: u64,
     observed: Instant,
     failure_start: Instant,
 }
 
 impl Stream {
-    fn next(previous: Option<Self>, success: bool, timestamp: i64, freshness: Duration) -> Self {
+    fn next(previous: Option<Self>, success: bool, timestamp: i64) -> Self {
         let observed = Instant::now();
-        let continuing = previous.filter(|last| {
-            !success && last.failures > 0 && observed.duration_since(last.observed) <= freshness
-        });
+        let continuing = previous.filter(|last| !success && last.failures > 0);
         Self {
             completed: timestamp,
-            last_success: if success {
-                Some(timestamp)
-            } else {
-                previous.and_then(|last| last.last_success)
-            },
             failures: continuing.map_or(u64::from(!success), |last| last.failures + 1),
             failure_start: continuing.map_or(observed, |last| last.failure_start),
             observed,
@@ -104,23 +96,18 @@ pub(super) fn speaker(state: &AppState, turn: &Turn, result: Option<bool>) {
         };
         snapshot.speaker = Some(match result {
             None => SpeakerSample::Unsupported(now),
-            Some(ok) => SpeakerSample::Observed(Stream::next(last, ok, now, freshness(state))),
+            Some(ok) => SpeakerSample::Observed(Stream::next(last, ok, now)),
         });
     });
 }
 
 pub(super) fn reconciliation(state: &AppState, turn: &Turn, success: bool) {
     publish(state, turn, |snapshot, now| {
-        snapshot.reconciliation = Some(Stream::next(
-            snapshot.reconciliation,
-            success,
-            now,
-            freshness(state),
-        ));
+        snapshot.reconciliation = Some(Stream::next(snapshot.reconciliation, success, now));
     });
 }
 
-async fn sample(state: &AppState, turn: &Turn) {
+async fn sample(state: &AppState, turn: &Turn, last_warning: &mut Option<Instant>) {
     let read = async {
         let target = state
             .verified_speaker_binding()?
@@ -130,9 +117,17 @@ async fn sample(state: &AppState, turn: &Turn) {
             .withdrawal_backlog(&state.settings.pop, target)
             .await
     };
-    let result = tokio::time::timeout(Duration::from_secs(3), read).await;
+    let sample = tokio::time::timeout(Duration::from_secs(3), read)
+        .await
+        .ok()
+        .and_then(Result::ok);
+    if sample.is_some_and(|backlog| backlog.clock_skew)
+        && last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(300))
+    {
+        *last_warning = Some(Instant::now());
+        tracing::warn!("pending withdrawal timestamp is ahead of the database clock");
+    }
     publish(state, turn, |snapshot, now| {
-        let sample = result.ok().and_then(Result::ok);
         snapshot.sample_success = Some(sample.is_some());
         if let Some(backlog) = sample {
             snapshot.backlog = Some((now, backlog));
@@ -156,6 +151,7 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
         };
         let mut ticks = tokio::time::interval(Duration::from_secs(15));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut last_warning = None;
         let lost = turn.lost();
         tokio::pin!(lost);
         loop {
@@ -165,7 +161,7 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
                 _ = &mut lost => break,
                 _ = async {
                     ticks.tick().await;
-                    sample(&state, &turn).await;
+                    sample(&state, &turn, &mut last_warning).await;
                 } => {}
             }
         }

@@ -49,7 +49,7 @@ Monitor system health and performance:
 | Panel | Description |
 |-------|-------------|
 | Active Mitigations | Current count with threshold colors |
-| BGP Sessions by Backend | Fresh successful peer observation only: supported observation within `F` on the active controller; stale retained values are hidden |
+| BGP Sessions by Backend | Fresh successful peer observation only: supported observation with zero failure streak and completion within `F` on the active controller; stale retained values are hidden |
 | HTTP Request Rate | Requests per second |
 | In-Flight Requests | Concurrent request count |
 | Active Mitigations by POP | Time series breakdown |
@@ -62,12 +62,12 @@ Monitor system health and performance:
 | Fence by Domain | Active or standby state grouped by the trusted `fence_domain` scrape label |
 | Operational Monitoring | Enforced or dry-run state from `prefixd_operational_monitoring_enabled` |
 | Observation Freshness Limit | Configured `F = max(120 s, 3 x reconciliation interval)` |
-| Withdrawal Backlog | Pending and overdue counts, sample success and clock skew flag; backlog values only appear on a fresh successful sample |
-| Withdrawal Ages | Oldest pending age (fresh sample only) and age since last success, in seconds |
-| Speaker Observation Ages | Failure span (fresh supported completion only), last completed age and last success age, in seconds |
-| Speaker Observation Counts | Supported flag and consecutive failure count (fresh supported completion only) |
-| Reconciliation Freshness | Failure span (fresh completion only) and ages since last completion and success, in seconds |
-| Reconciliation Failures | Consecutive failed pass count (fresh completion only) |
+| Withdrawal Backlog | Pending count and sample success; pending only appears on a fresh successful sample, and overdue is the oldest pending age in Withdrawal Ages |
+| Withdrawal Ages | Oldest pending age (fresh sample only; 120 s or more is overdue) and age since last success, in seconds |
+| Speaker Observation Ages | Failure span (supported observations, kept across slow failures) and last completed age, in seconds |
+| Speaker Observation Counts | Supported flag and consecutive failure count (supported observations; reset only by a successful observation in the same tenure) |
+| Reconciliation Freshness | Failure span (kept across slow failing passes) and last completed age, in seconds |
+| Reconciliation Failures | Consecutive failed pass count (reset only by a successful pass in the same tenure) |
 
 ### Security Dashboard
 
@@ -248,13 +248,13 @@ sample or observation are unknown, never zero.
 | Alert | Fires when | Why it matters |
 | --- | --- | --- |
 | `PrefixdTargetMissing` | An expected `prefixd_expected_controller{job,fence_domain}` series has no matching `up{job="prefixd"}` series for 2 minutes | A target removed from discovery is not a failed scrape and sends no `up=0`; its controller and TTL cleanup may have stopped |
-| `PrefixdWithdrawalsOverdue` | `prefixd_withdrawals_overdue >= 1` and `prefixd_withdrawal_oldest_age_seconds >= 120`, on a fresh successful sample (`sample_success == 1`, last success at most 60 seconds old) | Pending withdrawals past the threshold may leave routes installed until retried |
-| `PrefixdWithdrawalSampleStale` | The last successful withdrawal database sample is older than 60 seconds | Last-good backlog counts may be retained but are stale after a failed sample, database outage or stalled aggregate task |
+| `PrefixdWithdrawalsOverdue` | `prefixd_withdrawal_oldest_age_seconds >= 120` on a fresh successful sample (`sample_success == 1`, last success at most 60 seconds old), after at least one completed reconciliation pass in the current active tenure, for 30 seconds | Pending withdrawals past the threshold may leave routes installed until retried; the pass gate and 30-second hold let the first pass after an upgrade or failover drain pre-existing overdue requests without paging, while a missing first pass still fires `PrefixdReconciliationMissing` |
+| `PrefixdWithdrawalSampleStale` | The last successful withdrawal database sample is older than 60 seconds | Last-good backlog counts may be retained but are stale after a failed sample, database outage, saturated pool or stalled aggregate task |
 | `PrefixdWithdrawalSampleMissing` | An active enforced controller has `prefixd_operational_active_seconds > 60` and no successful withdrawal sample since this active epoch started | The withdrawal backlog has no usable evidence; a retained older success is reported by the stale rule instead |
-| `PrefixdSpeakerObservationFailing` | A supported observation has at least 2 consecutive errors with `prefixd_speaker_observation_failure_span_seconds >= 60` and a fresh completion within `F` | Speaker observation is failing; this can be a bad response, auth error or malformed peer, not proof the daemon or peers are down; stale failure counters are reported by the stalled rule instead |
+| `PrefixdSpeakerObservationFailing` | A supported observation has at least 2 consecutive errors with `prefixd_speaker_observation_failure_span_seconds >= 60` | Speaker observation is failing; this can be a bad response, auth error or malformed peer, not proof the daemon or peers are down. The streak is kept across slow failures and reset only by a success in the same tenure; `PrefixdSpeakerObservationStalled` independently reports a stalled completion |
 | `PrefixdSpeakerObservationMissing` | An active enforced controller has `prefixd_operational_active_seconds > F` and no completed speaker observation | Observation never completed after the active start; missing is unknown, not healthy or unsupported |
 | `PrefixdSpeakerObservationStalled` | A supported observation's last completion is older than `F` | The observation task or RPC stalled, and retained peer values may be stale |
-| `PrefixdReconciliationFailing` | `prefixd_reconciliation_consecutive_failures >= 3` and `prefixd_reconciliation_failure_span_seconds >= 60` and a fresh completion within `F` | Repeated failed passes; expiry, withdrawals or repairs may be failing even when the speaker responds; stale failure counters are reported by the stalled rule instead |
+| `PrefixdReconciliationFailing` | `prefixd_reconciliation_consecutive_failures >= 3` and `prefixd_reconciliation_failure_span_seconds >= 60` | Repeated failed passes; expiry, withdrawals or repairs may be failing even when the speaker responds. The streak is kept across slow failing passes and reset only by a success in the same tenure; `PrefixdReconciliationStalled` independently reports a stalled completion |
 | `PrefixdReconciliationMissing` | An active enforced controller has `prefixd_operational_active_seconds > F` and no completed reconciliation pass | No first pass after the active start; a missing completion is not a healthy pass |
 | `PrefixdReconciliationStalled` | The last completed reconciliation pass is older than `F` | Passes stopped completing; liveness alone does not prove progress |
 
@@ -263,39 +263,52 @@ reconciliation interval)`. `prefixd_operational_active_seconds` is active-only
 monotonic seconds since the current active fence epoch began; it resets on
 takeover or restart and is absent on standby. Missing first-sample rules wait
 until it exceeds 60 seconds for the database sample or `F` for speaker
-observation and reconciliation. Failure rules require the count, the span and
-a fresh completion within `F`: at least 2 speaker observation errors or 3
-failed reconciliation passes, spanning at least 60 seconds. A supported
-successful observation, including an empty peer list or idle peers, resets the
-observation streak; a completed successful pass resets the pass streak.
-Unsupported speaker observation is inapplicable: it reports
+observation and reconciliation. Failure rules require only the consecutive
+count and span: at least 2 speaker observation errors or 3 failed reconciliation
+passes, spanning at least 60 seconds. They do not require a fresh completion
+within `F`. Within one active tenure, only a supported successful observation,
+including an empty peer list or idle peers, resets the observation streak, and
+only a completed successful pass resets the pass streak; slow failures keep
+accumulating instead of going quiet between completions. The stalled rules are
+independent: a supported observation or reconciliation pass whose last
+completion is older than `F` fires its stalled rule even while a failing streak
+continues, so failing and stalled can both fire. Fence loss or regain and
+restart start a new tenure and reset the streak and span. Unsupported speaker
+observation is inapplicable: it reports
 `prefixd_speaker_observation_supported == 0`, emits
 `prefixd_speaker_observation_last_completed_timestamp_seconds` on a completed
-unsupported attempt, and has no success, failure-streak or failure-span gauges.
+unsupported attempt, and has no failure-streak or failure-span gauges.
 The speaker missing, failure and stalled rules stay quiet for it.
 
 Withdrawal and stream gauges are sparse: they are absent on standby and before
 the first sample or observation, so a missing series is unknown and never
 zero. Withdrawal gauges (`prefixd_withdrawals_pending`,
-`prefixd_withdrawal_oldest_age_seconds`, `prefixd_withdrawals_overdue`,
-`prefixd_withdrawal_clock_skew` and
+`prefixd_withdrawal_oldest_age_seconds` and
 `prefixd_withdrawal_last_success_timestamp_seconds`) keep last-good values when
 a database sample errors, while `prefixd_withdrawal_sample_success` becomes
-`0`. `prefixd_withdrawal_clock_skew` is `1` when any pending request is dated
-after the database sample time, not a duration. Overdue alerts therefore
-require a fresh successful sample; stale and failed samples raise
-`PrefixdWithdrawalSampleStale` instead. Timestamps are wall-clock epoch
-seconds, so keep controller hosts synchronized. The Withdrawal Backlog and
-Withdrawal Ages panels show the retained values only while fresh, plus sample
-success, ages and the clock skew flag.
+`0`. There is no separate overdue count gauge: the oldest pending age at or
+above 120 seconds is the overdue condition. The observer uses an idle database
+connection if one is available; otherwise, with spare pool capacity, it opens
+one within 500 ms and never takes the last slot or queues behind mitigation
+work, with the whole sample bounded by 3 seconds. Any pending request dated
+after the database sample time logs a rate-limited warning (at most once per 5
+minutes in an active tenure) instead of exporting a gauge; keep controller
+hosts and the database synchronized. Overdue alerts therefore require a fresh
+successful sample and one completed pass in the active tenure; stale and
+failed samples raise `PrefixdWithdrawalSampleStale` instead. Timestamps are
+wall-clock epoch seconds. The Withdrawal Backlog and Withdrawal Ages panels
+show retained counts and oldest pending age only while fresh, plus sample
+success and the growing age since last success.
 
 Speaker observation publishes `prefixd_speaker_observation_supported`,
 `prefixd_speaker_observation_last_completed_timestamp_seconds`,
-`prefixd_speaker_observation_last_success_timestamp_seconds`,
 `prefixd_speaker_observation_consecutive_failures` and
 `prefixd_speaker_observation_failure_span_seconds` (last observation time minus
 the streak start). Reconciliation publishes the same stream gauges with the
-`prefixd_reconciliation_` prefix.
+`prefixd_reconciliation_` prefix. Neither stream exports a last-success
+timestamp: with a zero failure streak the latest completion was successful, so
+BGP session panels and examples gate on a fresh `last_completed` time and a
+zero streak.
 
 #### Expected targets
 
@@ -329,14 +342,18 @@ alert. Route it independently so a controller, database or observation fault
 cannot suppress a separate lease-expiry risk.
 
 The dashboard hides stale values instead of showing retained samples as
-current. BGP Sessions queries only supported successful peer observations
-within `F` on the active controller. Withdrawal Backlog counts, the clock skew
-flag and oldest pending age require `sample_success == 1` and a successful
-sample no more than 60 seconds old; failed samples leave only the sample
-success and age-since-success series visible. Speaker and reconciliation
-failure counts and spans likewise require fresh completions within `F`, while
-age panels keep growing so staleness is visible. Ages use seconds and counts
-and flags use unitless short values.
+current where freshness changes their meaning. BGP Sessions queries only
+supported successful peer observations on the active controller: zero
+consecutive failures and a fresh completion within `F`. Withdrawal Backlog
+shows the pending count only while `sample_success == 1` and the last success
+is no more than 60 seconds old, and always shows the sample success flag;
+Withdrawal Ages shows the oldest pending age under the same fresh-sample gate
+and the age since last success, which keeps growing after a failed or stalled
+sample. Speaker and reconciliation panels keep their failure span and failure
+streak visible for the active controller across slow failures, reset only by a
+successful completion in the same tenure; their last completed age grows past
+`F` so staleness stays visible. Ages use seconds and counts use unitless short
+values.
 
 ### Export alerts
 
@@ -383,9 +400,11 @@ Session samples carry `backend` and `peer`. A successful complete observation
 removes deleted peers. Failed, stalled or unsupported reads retain the last
 complete samples, so peer values can be stale; a retained `UP` is not proof of
 a fresh observation. The BGP Sessions panel shows a peer sample only after a
-supported successful observation within `F` on the active controller. The
-Speaker Observation panels and speaker observation alerts show supported state,
-completion age, failure streak and failure span. The dashboard also shows
+supported observation completed successfully within `F` (fresh completion and
+zero failure streak) on the active controller. The Speaker Observation panels
+and speaker observation alerts show supported state, completion age, failure
+streak and failure span; the streak and span stay visible between slow
+failures. The dashboard also shows
 `prefixd_speaker_capability{backend,capability}`. Availability is separate
 from health: lease capability remains unconfirmed until the runtime probe
 succeeds. See [speaker series](../reference/api.md#speaker-series).
@@ -398,9 +417,10 @@ groups:
         expr: |
           (prefixd_bgp_session_up == 0)
           and on (job, instance, fence_domain) prefixd:operational_active
+          and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1)
           and on (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures == 0)
           and on (job, instance, fence_domain) (
-            time() - prefixd_speaker_observation_last_success_timestamp_seconds
+            time() - prefixd_speaker_observation_last_completed_timestamp_seconds
             <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds
           )
         for: 1m

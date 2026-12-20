@@ -122,7 +122,9 @@ groups:
   # applies in every mode. Withdrawal and stream gauges are sparse, absent on
   # standby and before the first sample/observation; missing is unknown, never
   # zero. A database error retains last-good withdrawal values with
-  # sample_success == 0, so overdue fires only on a fresh success.
+  # sample_success == 0, so overdue fires only on a fresh success after a
+  # completed reconciliation pass in this tenure; a short hold stops a sample
+  # taken just before pass 1 ended from paging.
   - name: prefixd-operations
     rules:
       - alert: PrefixdTargetMissing
@@ -153,13 +155,14 @@ groups:
         expr: |
           prefixd:operational_active
           and on (job, instance, fence_domain)
-          (prefixd_withdrawals_overdue >= 1)
-          and on (job, instance, fence_domain)
           (prefixd_withdrawal_oldest_age_seconds >= 120)
           and on (job, instance, fence_domain)
           (prefixd_withdrawal_sample_success == 1)
           and on (job, instance, fence_domain)
           (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60)
+          and on (job, instance, fence_domain)
+          (prefixd_reconciliation_last_completed_timestamp_seconds > 0)
+        for: 30s
         labels:
           severity: critical
         annotations:
@@ -218,12 +221,6 @@ groups:
           (prefixd_speaker_observation_consecutive_failures >= 2)
           and on (job, instance, fence_domain)
           (prefixd_speaker_observation_failure_span_seconds >= 60)
-          and on (job, instance, fence_domain)
-          (
-            (time() - prefixd_speaker_observation_last_completed_timestamp_seconds)
-            <= on (job, instance, fence_domain)
-            prefixd_observation_freshness_seconds
-          )
         labels:
           severity: critical
         annotations:
@@ -287,12 +284,6 @@ groups:
           (prefixd_reconciliation_consecutive_failures >= 3)
           and on (job, instance, fence_domain)
           (prefixd_reconciliation_failure_span_seconds >= 60)
-          and on (job, instance, fence_domain)
-          (
-            (time() - prefixd_reconciliation_last_completed_timestamp_seconds)
-            <= on (job, instance, fence_domain)
-            prefixd_observation_freshness_seconds
-          )
         labels:
           severity: critical
         annotations:

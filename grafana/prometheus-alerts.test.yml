@@ -1,6 +1,7 @@
 rule_files:
   - prometheus-alerts.yml
-evaluation_interval: 15s
+# Resolve the 10-second stale window between 130-second failures.
+evaluation_interval: 5s
 tests:
   # Blackholes active, then prefixd goes down: all three relevant alerts fire.
   - interval: 1m
@@ -535,10 +536,10 @@ tests:
         values: '1x15'
       - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '120x15'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '60+60x15'
       - series: 'prefixd_operational_active_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '0+60x15'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="a",fence_domain="pop-a"}'
-        values: '2x15'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '130x15'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="a",fence_domain="pop-a"}'
@@ -561,10 +562,10 @@ tests:
         values: '0x15'
       - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
         values: '120x15'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '60+60x15'
       - series: 'prefixd_operational_active_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
         values: '0+60x15'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="d",fence_domain="pop-d"}'
-        values: '2x15'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
         values: '130x15'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="d",fence_domain="pop-d"}'
@@ -579,10 +580,10 @@ tests:
         values: '1x15'
       - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="e",fence_domain="pop-e"}'
         values: '120x15'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="e",fence_domain="pop-e"}'
+        values: '60+60x15'
       - series: 'prefixd_operational_active_seconds{job="prefixd",instance="e",fence_domain="pop-e"}'
         values: '0+60x15'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="e",fence_domain="pop-e"}'
-        values: '4x15'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="e",fence_domain="pop-e"}'
         values: '300x15'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="e",fence_domain="pop-e"}'
@@ -597,10 +598,10 @@ tests:
         values: '1x15'
       - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="f",fence_domain="pop-f"}'
         values: '120x15'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="f",fence_domain="pop-f"}'
+        values: '60+60x15'
       - series: 'prefixd_operational_active_seconds{job="prefixd",instance="f",fence_domain="pop-f"}'
         values: '0+60x15'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="f",fence_domain="pop-f"}'
-        values: '1x15'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="f",fence_domain="pop-f"}'
         values: '200x15'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="f",fence_domain="pop-f"}'
@@ -615,10 +616,10 @@ tests:
         values: '1x15'
       - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="g",fence_domain="pop-g"}'
         values: '120x15'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="g",fence_domain="pop-g"}'
+        values: '60+60x15'
       - series: 'prefixd_operational_active_seconds{job="prefixd",instance="g",fence_domain="pop-g"}'
         values: '0+60x15'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="g",fence_domain="pop-g"}'
-        values: '1x15'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="g",fence_domain="pop-g"}'
         values: '119x15'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="g",fence_domain="pop-g"}'
@@ -633,10 +634,10 @@ tests:
         values: '1x15'
       - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="h",fence_domain="pop-h"}'
         values: '120x15'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="h",fence_domain="pop-h"}'
+        values: '60+60x15'
       - series: 'prefixd_operational_active_seconds{job="prefixd",instance="h",fence_domain="pop-h"}'
         values: '0+60x15'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="h",fence_domain="pop-h"}'
-        values: '1x15'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="h",fence_domain="pop-h"}'
         values: '120x15'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="h",fence_domain="pop-h"}'
@@ -665,6 +666,100 @@ tests:
       - eval_time: 5m
         alertname: PrefixdWithdrawalSampleMissing
         exp_alerts: []
+
+  # An upgrade/failover must not page for pre-existing withdrawals before the
+  # first reconciliation pass finishes, and a sample taken just before that
+  # pass ended cannot fire after it. Instance a's old request is drained by
+  # pass 1 and stays quiet across its pre-pass sample; b's outlives pass 1 and
+  # fires only after the 30 s hold; c never completes a pass, so only the
+  # missing-pass alert fires. Seed: remove the pass gate or the 30 s hold and
+  # a or b fires earlier than these checks.
+  - name: withdrawal overdue waits for first completed pass
+    interval: 15s
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x10'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x10'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x10'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '120x10'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0+15x10'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x3 60x6'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '150 165 180 195 195 0x5'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x10'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0 15 30 45 45 75 90 105 120 135 150'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x10'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x10'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x10'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '120x10'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+15x10'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x3 60x6'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '150+15x10'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x10'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+15x10'
+      - series: 'up{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x10'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x10'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x10'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '120x10'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '0+15x10'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '150+15x10'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x10'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '0+15x10'
+    alert_rule_test:
+      - eval_time: 45s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts: []
+      - eval_time: 60s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts: []
+      - eval_time: 75s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts: []
+      - eval_time: 90s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: b, fence_domain: pop-b}
+            exp_annotations:
+              summary: "Withdrawals are overdue on an active controller"
+              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a fresh successful database sample, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+      - eval_time: 150s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: b, fence_domain: pop-b}
+            exp_annotations:
+              summary: "Withdrawals are overdue on an active controller"
+              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a fresh successful database sample, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+      - eval_time: 150s
+        alertname: PrefixdReconciliationMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: c, fence_domain: pop-c}
+            exp_annotations:
+              summary: "No reconciliation pass since start"
+              description: "Active enforced prefixd on c has completed no reconciliation pass after running active longer than the observation freshness limit. Mitigation expiry, withdrawals and repairs may not have run; missing passes are unknown, not zero."
 
   # Stream evidence is sparse: absent on standby and before first sample, and
   # unsupported speaker observation has last_completed but no failures. Missing
@@ -824,7 +919,9 @@ tests:
 
   # Supported speaker observation needs >= 2 consecutive errors and a >= 60 s
   # span. Retained UP peer values do not suppress the alert; span and count
-  # below threshold stay quiet, unsupported and dry run stay quiet.
+  # below threshold stay quiet, unsupported and dry run stay quiet. A stale
+  # last_completed does not hide a recorded failure streak; the stalled rule is
+  # independent.
   - name: speaker observation failure thresholds
     interval: 1m
     input_series:
@@ -933,7 +1030,11 @@ tests:
     alert_rule_test:
       - eval_time: 4m
         alertname: PrefixdSpeakerObservationFailing
-        exp_alerts: []
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: f, fence_domain: pop-f}
+            exp_annotations:
+              summary: "Speaker observation failing"
+              description: "Supported speaker observation on f failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
       - eval_time: 5m
         alertname: PrefixdSpeakerObservationFailing
         exp_alerts:
@@ -941,6 +1042,10 @@ tests:
             exp_annotations:
               summary: "Speaker observation failing"
               description: "Supported speaker observation on a failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
+          - exp_labels: {severity: critical, job: prefixd, instance: f, fence_domain: pop-f}
+            exp_annotations:
+              summary: "Speaker observation failing"
+              description: "Supported speaker observation on f failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
       - eval_time: 6m
         alertname: PrefixdSpeakerObservationFailing
         exp_alerts:
@@ -952,6 +1057,10 @@ tests:
             exp_annotations:
               summary: "Speaker observation failing"
               description: "Supported speaker observation on b failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
+          - exp_labels: {severity: critical, job: prefixd, instance: f, fence_domain: pop-f}
+            exp_annotations:
+              summary: "Speaker observation failing"
+              description: "Supported speaker observation on f failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
 
   # Reconciliation needs >= 3 consecutive failed passes and a >= 60 s span.
   # Rapid re-add wakeups cannot page below the elapsed threshold; unsupported
@@ -1044,7 +1153,11 @@ tests:
     alert_rule_test:
       - eval_time: 4m
         alertname: PrefixdReconciliationFailing
-        exp_alerts: []
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: f, fence_domain: pop-f}
+            exp_annotations:
+              summary: "Reconciliation failing repeatedly"
+              description: "Active enforced prefixd on f completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
       - eval_time: 5m
         alertname: PrefixdReconciliationFailing
         exp_alerts:
@@ -1052,6 +1165,10 @@ tests:
             exp_annotations:
               summary: "Reconciliation failing repeatedly"
               description: "Active enforced prefixd on a completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
+          - exp_labels: {severity: critical, job: prefixd, instance: f, fence_domain: pop-f}
+            exp_annotations:
+              summary: "Reconciliation failing repeatedly"
+              description: "Active enforced prefixd on f completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
       - eval_time: 6m
         alertname: PrefixdReconciliationFailing
         exp_alerts:
@@ -1063,6 +1180,194 @@ tests:
             exp_annotations:
               summary: "Reconciliation failing repeatedly"
               description: "Active enforced prefixd on b completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
+          - exp_labels: {severity: critical, job: prefixd, instance: f, fence_domain: pop-f}
+            exp_annotations:
+              summary: "Reconciliation failing repeatedly"
+              description: "Active enforced prefixd on f completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
+
+  # Slow failing speaker observations 130 s apart (> F = 120 s). Before the
+  # first completion the missing alert fires; between completions the streak
+  # and span stay visible when the stalled rule is quiet or firing, and the
+  # next failure does not reset the streak. Seed: reinstate the freshness gate
+  # on PrefixdSpeakerObservationFailing or reset the streak after a gap > F.
+  - name: slow failing speaker observation streak
+    interval: 5s
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x80'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x80'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x80'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '120x80'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0+5x80'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x80'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x25 130x25 260x25 390x2'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x25 1x25 2x25 3x2'
+      - series: 'prefixd_speaker_observation_failure_span_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x51 130x25 260x2'
+    alert_rule_test:
+      - eval_time: 125s
+        alertname: PrefixdSpeakerObservationMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "No speaker observation since start"
+              description: "Active enforced prefixd on a has completed no speaker observation after running active longer than the observation freshness limit. Observation status is unknown; missing evidence is not a healthy or unsupported result."
+      - eval_time: 125s
+        alertname: PrefixdSpeakerObservationFailing
+        exp_alerts: []
+      - eval_time: 130s
+        alertname: PrefixdSpeakerObservationFailing
+        exp_alerts: []
+      - eval_time: 255s
+        alertname: PrefixdSpeakerObservationFailing
+        exp_alerts: []
+      - eval_time: 255s
+        alertname: PrefixdSpeakerObservationStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Speaker observation stalled"
+              description: "Last completed speaker observation on a is older than the observation freshness limit. Supported observations have stalled; retained peer session gauges may be stale and observation status is unknown."
+      - eval_time: 260s
+        alertname: PrefixdSpeakerObservationFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Speaker observation failing"
+              description: "Supported speaker observation on a failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
+      - eval_time: 260s
+        alertname: PrefixdSpeakerObservationStalled
+        exp_alerts: []
+      - eval_time: 300s
+        alertname: PrefixdSpeakerObservationFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Speaker observation failing"
+              description: "Supported speaker observation on a failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
+      - eval_time: 385s
+        alertname: PrefixdSpeakerObservationFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Speaker observation failing"
+              description: "Supported speaker observation on a failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
+      - eval_time: 385s
+        alertname: PrefixdSpeakerObservationStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Speaker observation stalled"
+              description: "Last completed speaker observation on a is older than the observation freshness limit. Supported observations have stalled; retained peer session gauges may be stale and observation status is unknown."
+      - eval_time: 390s
+        alertname: PrefixdSpeakerObservationFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Speaker observation failing"
+              description: "Supported speaker observation on a failed at least 2 consecutive times spanning 60 seconds or more. Retained peer session gauges may be stale; this does not prove the speaker daemon is down, peers are down or forwarding failed."
+      - eval_time: 390s
+        alertname: PrefixdSpeakerObservationStalled
+        exp_alerts: []
+
+  # Slow failing reconciliation passes 130 s apart (> F = 120 s). The failing
+  # rule starts at the third failure, stays visible through the stalled gap,
+  # and keeps its streak when the fourth failure completes. Seed: reinstate the
+  # freshness gate or reset the streak after a gap > F and these checks fail.
+  - name: slow failing reconciliation streak
+    interval: 5s
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x105'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x105'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x105'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '120x105'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0+5x105'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x25 130x25 260x25 390x25 520x1'
+      - series: 'prefixd_reconciliation_consecutive_failures{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x25 1x25 2x25 3x25 4x1'
+      - series: 'prefixd_reconciliation_failure_span_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x51 130x25 260x25 390x1'
+    alert_rule_test:
+      - eval_time: 125s
+        alertname: PrefixdReconciliationMissing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "No reconciliation pass since start"
+              description: "Active enforced prefixd on a has completed no reconciliation pass after running active longer than the observation freshness limit. Mitigation expiry, withdrawals and repairs may not have run; missing passes are unknown, not zero."
+      - eval_time: 130s
+        alertname: PrefixdReconciliationFailing
+        exp_alerts: []
+      - eval_time: 255s
+        alertname: PrefixdReconciliationFailing
+        exp_alerts: []
+      - eval_time: 255s
+        alertname: PrefixdReconciliationStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Reconciliation pass stalled"
+              description: "Last completed reconciliation pass on a is older than the observation freshness limit. TTL expiry, withdrawals or repairs may be stalled; health liveness alone does not prove progress."
+      - eval_time: 260s
+        alertname: PrefixdReconciliationFailing
+        exp_alerts: []
+      - eval_time: 260s
+        alertname: PrefixdReconciliationStalled
+        exp_alerts: []
+      - eval_time: 300s
+        alertname: PrefixdReconciliationFailing
+        exp_alerts: []
+      - eval_time: 390s
+        alertname: PrefixdReconciliationFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Reconciliation failing repeatedly"
+              description: "Active enforced prefixd on a completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
+      - eval_time: 400s
+        alertname: PrefixdReconciliationFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Reconciliation failing repeatedly"
+              description: "Active enforced prefixd on a completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
+      - eval_time: 515s
+        alertname: PrefixdReconciliationFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Reconciliation failing repeatedly"
+              description: "Active enforced prefixd on a completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
+      - eval_time: 515s
+        alertname: PrefixdReconciliationStalled
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Reconciliation pass stalled"
+              description: "Last completed reconciliation pass on a is older than the observation freshness limit. TTL expiry, withdrawals or repairs may be stalled; health liveness alone does not prove progress."
+      - eval_time: 520s
+        alertname: PrefixdReconciliationFailing
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Reconciliation failing repeatedly"
+              description: "Active enforced prefixd on a completed at least 3 consecutive reconciliation passes with errors spanning 60 seconds or more. TTL expiry, withdrawals or repairs may be failing; inspect logs and speaker connectivity."
+      - eval_time: 520s
+        alertname: PrefixdReconciliationStalled
+        exp_alerts: []
 
   # A legacy job without fence_domain remains one single domain: new rules still
   # fire using job, instance and the trusted grouping fallback.
@@ -1077,8 +1382,8 @@ tests:
         values: '1x15'
       - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a"}'
         values: '120x15'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="a"}'
-        values: '1x15'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a"}'
+        values: '60+60x15'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a"}'
         values: '130x15'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="a"}'
@@ -1097,7 +1402,10 @@ tests:
   # Self-contained operational dashboard queries keep target identity and
   # fence_domain grouping, hide stale retained peer and backlog values, and
   # keep seconds ages visible. Instance a is fresh; b is stale with retained
-  # peer, backlog and failure values.
+  # peer, backlog, failure streak and failure span (streak and span stay
+  # visible while completion is stale); c has a fresh failing completion with
+  # retained peer sessions from an earlier success; d has a stale successful
+  # completion with retained peer sessions. Neither c nor d may display peers.
   - name: operational panel queries
     interval: 1m
     input_series:
@@ -1111,15 +1419,11 @@ tests:
         values: '1x10'
       - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '0+60x10'
-      - series: 'prefixd_speaker_observation_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
-        values: '0+60x10'
       - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '0x10'
       - series: 'prefixd_speaker_observation_failure_span_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '0x10'
       - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
-        values: '0+60x10'
-      - series: 'prefixd_reconciliation_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '0+60x10'
       - series: 'prefixd_reconciliation_consecutive_failures{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '0x10'
@@ -1131,12 +1435,8 @@ tests:
         values: '0+60x10'
       - series: 'prefixd_withdrawals_pending{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '3x10'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="a",fence_domain="pop-a"}'
-        values: '1x10'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '130x10'
-      - series: 'prefixd_withdrawal_clock_skew{job="prefixd",instance="a",fence_domain="pop-a"}'
-        values: '0x10'
       - series: 'prefixd_bgp_session_up{job="prefixd",instance="a",fence_domain="pop-a",backend="rustbgpd",peer="192.0.2.1"}'
         values: '1x10'
       - series: 'up{job="prefixd",instance="b",fence_domain="pop-b"}'
@@ -1149,16 +1449,11 @@ tests:
         values: '1x10'
       - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '100x10'
-      # A recent success must not mask a subsequent error in the sessions panel.
-      - series: 'prefixd_speaker_observation_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
-        values: '240x10'
       - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '2x10'
       - series: 'prefixd_speaker_observation_failure_span_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '60x10'
       - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
-        values: '100x10'
-      - series: 'prefixd_reconciliation_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '100x10'
       - series: 'prefixd_reconciliation_consecutive_failures{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '3x10'
@@ -1170,16 +1465,44 @@ tests:
         values: '100x10'
       - series: 'prefixd_withdrawals_pending{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '7x10'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="b",fence_domain="pop-b"}'
-        values: '4x10'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '300x10'
-      - series: 'prefixd_withdrawal_clock_skew{job="prefixd",instance="b",fence_domain="pop-b"}'
-        values: '1x10'
       - series: 'prefixd_bgp_session_up{job="prefixd",instance="b",fence_domain="pop-b",backend="rustbgpd",peer="192.0.2.1"}'
         values: '1x10'
+      - series: 'up{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x10'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x10'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '120x10'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '1x10'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '0+60x10'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '2x10'
+      - series: 'prefixd_speaker_observation_failure_span_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '60x10'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="c",fence_domain="pop-c",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '1x10'
+      - series: 'up{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x10'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x10'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '120x10'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '1x10'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '100x10'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '0x10'
+      - series: 'prefixd_speaker_observation_failure_span_seconds{job="prefixd",instance="d",fence_domain="pop-d"}'
+        values: '0x10'
+      - series: 'prefixd_bgp_session_up{job="prefixd",instance="d",fence_domain="pop-d",backend="rustbgpd",peer="192.0.2.1"}'
+        values: '1x10'
     promql_expr_test:
-      - expr: max by (job, instance, fence_domain, backend, peer) (prefixd_bgp_session_up and on (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures == 0) and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_speaker_observation_last_success_timestamp_seconds <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))
+      - expr: max by (job, instance, fence_domain, backend, peer) (prefixd_bgp_session_up and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures == 0) and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) (time() - prefixd_speaker_observation_last_completed_timestamp_seconds <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))
         eval_time: 5m
         exp_samples:
           - labels: '{job="prefixd",instance="a",fence_domain="pop-a",backend="rustbgpd",peer="192.0.2.1"}'
@@ -1201,16 +1524,42 @@ tests:
             value: 0
           - labels: '{job="prefixd",instance="b",fence_domain="pop-b"}'
             value: 200
-      - expr: max by (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_speaker_observation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))
+      - expr: max by (job, instance, fence_domain) (prefixd_speaker_observation_failure_span_seconds and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))
         eval_time: 5m
         exp_samples:
           - labels: '{job="prefixd",instance="a",fence_domain="pop-a"}'
             value: 0
-      - expr: max by (job, instance, fence_domain) (prefixd_reconciliation_consecutive_failures and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1) and on (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_completed_timestamp_seconds) <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds))
+          - labels: '{job="prefixd",instance="b",fence_domain="pop-b"}'
+            value: 60
+          - labels: '{job="prefixd",instance="c",fence_domain="pop-c"}'
+            value: 60
+          - labels: '{job="prefixd",instance="d",fence_domain="pop-d"}'
+            value: 0
+      - expr: max by (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1) and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))
         eval_time: 5m
         exp_samples:
           - labels: '{job="prefixd",instance="a",fence_domain="pop-a"}'
             value: 0
+          - labels: '{job="prefixd",instance="b",fence_domain="pop-b"}'
+            value: 2
+          - labels: '{job="prefixd",instance="c",fence_domain="pop-c"}'
+            value: 2
+          - labels: '{job="prefixd",instance="d",fence_domain="pop-d"}'
+            value: 0
+      - expr: max by (job, instance, fence_domain) (prefixd_reconciliation_failure_span_seconds and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))
+        eval_time: 5m
+        exp_samples:
+          - labels: '{job="prefixd",instance="a",fence_domain="pop-a"}'
+            value: 0
+          - labels: '{job="prefixd",instance="b",fence_domain="pop-b"}'
+            value: 60
+      - expr: max by (job, instance, fence_domain) (prefixd_reconciliation_consecutive_failures and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))
+        eval_time: 5m
+        exp_samples:
+          - labels: '{job="prefixd",instance="a",fence_domain="pop-a"}'
+            value: 0
+          - labels: '{job="prefixd",instance="b",fence_domain="pop-b"}'
+            value: 3
       - expr: max by (job, instance, fence_domain) ((time() - prefixd_reconciliation_last_completed_timestamp_seconds) and on (job, instance, fence_domain) (up{job="prefixd"} == 1) and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1))
         eval_time: 5m
         exp_samples:
@@ -1241,25 +1590,17 @@ tests:
         values: '0+60x10'
       - series: 'prefixd_withdrawals_pending{job="prefixd",instance="a1",fence_domain="pop-a"}'
         values: '0x10'
-      - series: 'prefixd_withdrawals_overdue{job="prefixd",instance="a1",fence_domain="pop-a"}'
-        values: '0x10'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a1",fence_domain="pop-a"}'
-        values: '0x10'
-      - series: 'prefixd_withdrawal_clock_skew{job="prefixd",instance="a1",fence_domain="pop-a"}'
         values: '0x10'
       - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="a1",fence_domain="pop-a"}'
         values: '1x10'
       - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="a1",fence_domain="pop-a"}'
-        values: '0+60x10'
-      - series: 'prefixd_speaker_observation_last_success_timestamp_seconds{job="prefixd",instance="a1",fence_domain="pop-a"}'
         values: '0+60x10'
       - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="a1",fence_domain="pop-a"}'
         values: '0x10'
       - series: 'prefixd_speaker_observation_failure_span_seconds{job="prefixd",instance="a1",fence_domain="pop-a"}'
         values: '0x10'
       - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a1",fence_domain="pop-a"}'
-        values: '0+60x10'
-      - series: 'prefixd_reconciliation_last_success_timestamp_seconds{job="prefixd",instance="a1",fence_domain="pop-a"}'
         values: '0+60x10'
       - series: 'prefixd_reconciliation_consecutive_failures{job="prefixd",instance="a1",fence_domain="pop-a"}'
         values: '0x10'

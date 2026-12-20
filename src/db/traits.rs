@@ -456,7 +456,7 @@ pub trait RepositoryTrait: Send + Sync {
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
     /// Pending withdrawal backlog for one POP on PostgreSQL's clock: total
-    /// pending, pending at least 120 s old, oldest age clamped at zero, and
+    /// pending, oldest age clamped at zero, and
     /// whether any request time is ahead of the database clock. Fails on any
     /// null-safe target mismatch rather than returning partial evidence.
     /// Uses only spare pool capacity and never queues.
