@@ -13,12 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
   Map each port list to a single array of JSON integers before upgrading.
-- **Handle `awaiting_corroboration` in detector clients.** A ban recorded below
-  its signal group's source-count or confidence threshold now returns
-  `status: "awaiting_corroboration"` with an optional `reason` instead of
-  `accepted`. Clients matching `accepted` must treat it as recorded without
-  action, check IDs and rule results for intent, and not retry the same event ID.
-  [Upgrade steps](docs/how-to/upgrading.md#handle-awaiting_corroboration-in-detector-clients).
+- **[Update detector clients](docs/how-to/upgrading.md#handle-awaiting_corroboration-in-detector-clients).**
+  Handle `awaiting_corroboration` instead of `accepted` when a ban falls
+  short of the group's confidence or source minimum.
+- **Update withdrawal scripts and separately installed `prefixdctl`.**
+  A withdrawal now answers `200` only when completion committed, `202` when
+  intent is saved but completion is unconfirmed, and `503`
+  `withdrawal_unknown` when the initial withdrawal COMMIT reply was lost. Bulk
+  `failed` now counts only `not_saved` items, and result statuses replace
+  `error` with `not_saved` or `unknown`. Old clients treat any `2xx` as done;
+  accept only `200` and inspect every bulk item. See
+  [Withdrawal answers](docs/how-to/upgrading.md#withdrawal-answers).
 - **Allow an unknown active count.** Update `prefixdctl` and
   [health checks](docs/how-to/upgrading.md#after-0300) to accept
   `active_mitigations: null` when PostgreSQL cannot answer.
@@ -76,19 +81,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Record why a ban awaits corroboration.** A ban in a signal group below its
-  effective source count or confidence threshold now returns
-  `status: "awaiting_corroboration"` on `/v1/events`, `/v1/events/batch`,
-  `/v1/signals/fastnetmon`, `/v1/signals/alertmanager` and generic webhook
-  results, with `mitigation_id: null`, no rules and no mitigation. A new
-  optional `reason` field, present only for that status and stored as
-  `outcome_reason`, names the failed comparisons using the weighted,
-  decay-adjusted group confidence and effective playbook minimum; missing or
-  null confidence adds `confidence not sent, counts as 0.0;`. The status is
-  final for its event ID; a later qualifying event has its own outcome. Shipped
-  defaults remain `min_sources: 1` and `confidence_threshold: 0.5`. FastNetMon
-  scripts need no retry change. See [ingest attack event](docs/reference/api.md#ingest-attack-event)
-  and [correlation settings](docs/reference/configuration.md#correlation).
+- **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
+  The new `reason` gives the group's value and minimum for each unmet threshold
+  and says when the detector sent no confidence. HTTP codes have not changed.
+- **Withdrawal answers distinguish saved work, completion and unknown outcomes.**
+  A single withdrawal returns `202` with the original immutable
+  `operation_id`, `requested_at`, `actor` and `reason` and the last known
+  `status` (which can be out of date) when intent is saved but completion is
+  unconfirmed, including a repeat request while that withdrawal is already
+  pending; reconciliation retries and that request sends no second speaker RPC.
+  Errors carry an allowlisted `error`, a stable `code` and `withdrawal` set to
+  `not_saved` or `unknown`: pre-save failures and storage outages are
+  `not_saved`, a lost initial withdrawal COMMIT reply is `503` with code
+  `withdrawal_unknown`, and a non-active mitigation uses code `not_active`.
+  Stored-data decode errors keep `500`. Bulk withdrawal keeps HTTP `200` with
+  `withdrawn`, `pending`, `failed` (now only `not_saved`) and `unknown` counts,
+  and per-item results carry `status` `withdrawn`, `pending`, `not_saved` or
+  `unknown`, with `mitigation_status`, the original metadata, allowlisted
+  `error` and stable `code` as applicable. `prefixdctl mitigations withdraw`
+  exits 1 for `202` and unknown `503`. See
+  [Withdraw Mitigation](docs/reference/api.md#withdraw-mitigation).
+- **Manual preview refusals keep their check and reason.** Global, VPN
+  destination and source-only previews retain `failed_check` and `reason`, and
+  `prefixdctl mitigations create` prints them and sends no creation request
+  after a refused or unavailable preview.
 - **Detector bans wait at most five seconds for database reads and write
   preparation.** The event lookup, ownership, safelist and quota reads, the event
   insert, correlation and all rules of a ban share this budget under the
@@ -169,9 +185,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
   covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
   [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
-- **Detector examples send confidence.** The quickstart, dry-run cookbook and
-  Juniper guide explain the score they send, and the API, configuration and
-  detector guides describe `awaiting_corroboration` and its reason.
 
 ## [0.30.0] - 2026-12-20
 

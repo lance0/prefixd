@@ -1,4 +1,10 @@
 mod lifetime;
+mod withdrawal;
+use withdrawal::withdraw_one;
+pub(super) use withdrawal::withdrawal_errors;
+pub use withdrawal::{
+    BulkWithdrawResponse, BulkWithdrawResult, PendingWithdrawalAnswer, WithdrawalError,
+};
 #[cfg(all(test, feature = "test-utils"))]
 mod withdraw_budget_tests;
 pub use lifetime::{
@@ -641,13 +647,8 @@ fn validate_string_len(value: &str, field: &str, max: usize) -> Result<(), Prefi
 }
 
 /// A withdrawal records why the operator acted, so its reason must contain text.
-fn validate_withdrawal_reason(reason: &str) -> Result<(), PrefixdError> {
-    if reason.trim().is_empty() || reason.len() > MAX_STRING_LEN {
-        return Err(PrefixdError::InvalidRequest(format!(
-            "reason must contain text and be at most {MAX_STRING_LEN} UTF-8 bytes"
-        )));
-    }
-    Ok(())
+fn valid_withdrawal_reason(reason: &str) -> bool {
+    !reason.trim().is_empty() && reason.len() <= MAX_STRING_LEN
 }
 
 fn validate_ip(ip: &str) -> Result<IpAddr, PrefixdError> {
@@ -1113,40 +1114,6 @@ fn withdrawal_repo(state: &AppState) -> crate::error::Result<Arc<dyn crate::db::
         None,
         std::time::Duration::from_secs(1),
     ))
-}
-
-/// Caller holds the lifecycle mutex. The delete makes one bounded attempt, so a
-/// wedged speaker cannot freeze ingest: a timeout leaves the withdrawal pending
-/// with its recorded intent for reconciliation to complete.
-async fn withdraw_and_notify(
-    state: &AppState,
-    repo: &dyn crate::db::RepositoryTrait,
-    mitigation: &Mitigation,
-    actor_type: &str,
-    actor: &str,
-    reason: String,
-    turn: &Turn,
-) -> crate::error::Result<Mitigation> {
-    let binding = state.verified_speaker_binding()?;
-    if mitigation.pop != state.settings.pop {
-        return Err(PrefixdError::Conflict(
-            "mitigation belongs to another POP".into(),
-        ));
-    }
-    let request = crate::domain::request_withdrawal_at(
-        repo,
-        mitigation,
-        false,
-        actor_type,
-        actor,
-        reason,
-        !state.is_dry_run(),
-        binding,
-        state.clock.now(),
-        Some(turn.held()),
-    )
-    .await?;
-    complete_withdrawal(state, repo, &request, turn).await
 }
 
 /// Caller holds the lifecycle mutex. Make one bounded delete attempt for a
@@ -1923,18 +1890,20 @@ pub(crate) async fn handle_ban(
     result
 }
 
-/// Detectors resend on `503` but may treat `500` as final, so a ban that fails
-/// on the database leaves here as `503`. A stored row that cannot be decoded
-/// will not decode on a resend either and keeps `500`. The driver error is
-/// logged here, once, because every answer hides it.
 fn ban_storage_error(error: PrefixdError) -> PrefixdError {
-    log_database_error(&error, "detector ban");
+    storage_error(error, "detector ban")
+}
+
+/// Transient storage failures use 503 on ban and operator withdrawal. A row
+/// that could not be decoded will not decode on retry.
+fn storage_error(error: PrefixdError, context: &'static str) -> PrefixdError {
+    log_database_error(&error, context);
     match error {
         PrefixdError::Database(sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
             PrefixdError::Internal("a stored row could not be decoded; see controller logs".into())
         }
         PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded => {
-            PrefixdError::BanStorageUnavailable
+            PrefixdError::StorageUnavailable
         }
         error => error,
     }
@@ -3913,13 +3882,16 @@ fn blackhole_rejection_reason(violation: &GuardrailError) -> &'static str {
     request_body = WithdrawRequest,
     responses(
         (status = 200, description = "Withdrawal processed; `status` shows the terminal state", body = MitigationResponse),
-        (status = 400, description = "Malformed JSON, blank or overlong reason, or mitigation is not active"),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Operator role required"),
-        (status = 404, description = "Mitigation not found"),
-        (status = 409, description = "Mitigation belongs to another POP or owner, or would revive a pending deletion"),
-        (status = 422, description = "Request body does not match the schema, such as a missing `reason`"),
-        (status = 500, description = "Withdrawal failed or its outcome is uncertain. If withdrawal intent was recorded, reconciliation retries it. Re-read the mitigation for its status.")
+        (status = 202, description = "Saved, completion unconfirmed. Last known status can be stale. Repeated requests return the original operation without another delete.", body = PendingWithdrawalAnswer),
+        (status = 400, description = "Invalid request or inactive mitigation", body = WithdrawalError),
+        (status = 401, description = "Not authenticated", body = WithdrawalError),
+        (status = 403, description = "Operator role required", body = WithdrawalError),
+        (status = 404, description = "Mitigation not found", body = WithdrawalError),
+        (status = 409, description = "Ownership conflict", body = WithdrawalError),
+        (status = 422, description = "Invalid request body", body = WithdrawalError),
+        (status = 429, description = "Rate limited; retry_after_seconds gives the delay", body = WithdrawalError),
+        (status = 500, description = "Internal error; check withdrawal before retrying", body = WithdrawalError),
+        (status = 503, description = "Storage unavailable, commit outcome unknown or standby", body = WithdrawalError)
     )
 )]
 pub async fn withdraw_mitigation(
@@ -3943,51 +3915,16 @@ pub async fn withdraw_mitigation(
     if validate_string_len(&operator_id, "operator_id", MAX_USERNAME_LEN).is_err() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if let Err(error) = validate_withdrawal_reason(&req.reason) {
-        return Ok(AppError(error).into_response());
+    if !valid_withdrawal_reason(&req.reason) {
+        return Ok(WithdrawalError::reason().into_response());
     }
-
-    let _mitigation_guard = state.mitigation_lock.lock().await;
-    let failure = |error: PrefixdError| {
-        let status = error.status_code();
-        if status.is_server_error() && !matches!(error, PrefixdError::Standby) {
-            tracing::error!(mitigation_id = %id, %status, %error, "withdrawal failed");
-        }
-        status
-    };
-    let repo = withdrawal_repo(&state).map_err(failure)?;
-    let found = repo.get_mitigation(id).await;
-    turn.ensure().map_err(|error| error.status_code())?;
-    let mitigation = found
-        .map_err(|error| {
-            failure(error);
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    if !mitigation.is_active() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let mitigation = withdraw_and_notify(
-        &state,
-        repo.as_ref(),
-        &mitigation,
-        "operator",
-        &operator_id,
-        format!("{}: {}", operator_id, req.reason),
-        &turn,
+    Ok(
+        match withdraw_one(&state, id, &operator_id, &req.reason, &turn).await {
+            Ok((row, None)) => Json(MitigationResponse::from(&row)).into_response(),
+            Ok((row, Some(pending))) => PendingWithdrawalAnswer::response(&row, pending),
+            Err(error) => error.into_response(),
+        },
     )
-    .await
-    .map_err(|error| failure(turn.refuse(error)))?;
-
-    tracing::info!(
-        mitigation_id = %mitigation.mitigation_id,
-        operator = %operator_id,
-        "mitigation withdrawn"
-    );
-
-    Ok(Json(MitigationResponse::from(&mitigation)).into_response())
 }
 
 const MAX_BULK_WITHDRAW: usize = 100;
@@ -4005,83 +3942,20 @@ pub struct BulkWithdrawRequest {
     reason: String,
 }
 
-#[derive(Serialize, ToSchema)]
-pub struct BulkWithdrawResult {
-    mitigation_id: Uuid,
-    status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    error: Option<String>,
-}
-
-#[derive(Serialize, ToSchema)]
-pub struct BulkWithdrawResponse {
-    withdrawn: u32,
-    failed: u32,
-    results: Vec<BulkWithdrawResult>,
-}
-
-/// One item of a bulk withdrawal, or its public error. Once `turn` has ended
-/// this and every later item fail without another read or write, even if this
-/// controller holds the fence again.
-async fn bulk_withdraw_one(
-    state: &AppState,
-    id: Uuid,
-    operator_id: &str,
-    reason: &str,
-    turn: &Turn,
-) -> Result<(), String> {
-    let stopped = |_| "withdrawal failed".to_string();
-    turn.ensure().map_err(stopped)?;
-    let _mitigation_guard = state.mitigation_lock.lock().await;
-    turn.ensure().map_err(stopped)?;
-    let repo = withdrawal_repo(state).map_err(|error| {
-        tracing::error!(mitigation_id = %id, %error, "bulk withdrawal storage unavailable");
-        "internal error".to_string()
-    })?;
-    let found = repo.get_mitigation(id).await;
-    turn.ensure().map_err(stopped)?;
-    let mitigation = found
-        .map_err(|error| {
-            tracing::error!(%error, mitigation_id = %id, "bulk_withdraw: get_mitigation failed");
-            "internal error".to_string()
-        })?
-        .ok_or("not found")?;
-    if !mitigation.is_active() {
-        return Err("not active".into());
-    }
-    withdraw_and_notify(
-        state,
-        repo.as_ref(),
-        &mitigation,
-        "operator",
-        operator_id,
-        format!("{operator_id}: {reason}"),
-        turn,
-    )
-    .await
-    .map(drop)
-    .map_err(|error| {
-        let error = turn.ensure().err().unwrap_or(error);
-        tracing::error!(%error, mitigation_id = %id, "bulk withdrawal failed");
-        match error {
-            PrefixdError::Conflict(message) => message,
-            PrefixdError::BgpWithdrawalFailed(_) => "speaker withdrawal failed".into(),
-            _ => "withdrawal failed".into(),
-        }
-    })
-}
-
 #[utoipa::path(
     post,
     path = "/v1/mitigations/withdraw",
     tag = "mitigations",
     request_body = BulkWithdrawRequest,
     responses(
-        (status = 200, description = "Bulk withdraw results", body = BulkWithdrawResponse),
-        (status = 400, description = "No or more than 100 IDs, or a blank or overlong reason"),
-        (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Operator role required"),
-        (status = 422, description = "Request body does not match the schema, such as a missing `reason`")
+        (status = 200, description = "Inspect every item; only withdrawn confirms completion", body = BulkWithdrawResponse),
+        (status = 400, description = "Invalid count or reason", body = WithdrawalError),
+        (status = 401, description = "Not authenticated", body = WithdrawalError),
+        (status = 403, description = "Operator role required", body = WithdrawalError),
+        (status = 422, description = "Invalid request body", body = WithdrawalError),
+        (status = 429, description = "Rate limited; retry_after_seconds gives the delay", body = WithdrawalError),
+        (status = 500, description = "Session failure; check withdrawal before retrying", body = WithdrawalError),
+        (status = 503, description = "Unavailable before processing the batch", body = WithdrawalError)
     )
 )]
 pub async fn bulk_withdraw_mitigations(
@@ -4107,46 +3981,28 @@ pub async fn bulk_withdraw_mitigations(
     if validate_string_len(&operator_id, "operator_id", MAX_USERNAME_LEN).is_err() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if let Err(error) = validate_withdrawal_reason(&req.reason) {
-        return Ok(AppError(error).into_response());
+    if !valid_withdrawal_reason(&req.reason) {
+        return Ok(WithdrawalError::reason().into_response());
     }
 
-    let mut results = Vec::with_capacity(req.mitigation_ids.len());
-    let mut withdrawn = 0u32;
-    let mut failed = 0u32;
-
-    for id in &req.mitigation_ids {
-        let error = bulk_withdraw_one(&state, *id, &operator_id, &req.reason, &turn)
-            .await
-            .err();
-        let status = if error.is_some() {
-            failed += 1;
-            "error"
-        } else {
-            withdrawn += 1;
-            "withdrawn"
-        };
-        results.push(BulkWithdrawResult {
-            mitigation_id: *id,
-            status: status.into(),
-            error,
-        });
+    let mut response = BulkWithdrawResponse {
+        results: Vec::with_capacity(req.mitigation_ids.len()),
+        ..Default::default()
+    };
+    for id in req.mitigation_ids {
+        let result = withdraw_one(&state, id, &operator_id, &req.reason, &turn).await;
+        response.record(id, result);
     }
-
     tracing::info!(
         operator = %operator_id,
-        withdrawn = withdrawn,
-        failed = failed,
-        total = req.mitigation_ids.len(),
+        withdrawn = response.withdrawn,
+        failed = response.failed,
+        pending = response.pending,
+        unknown = response.unknown,
+        total = response.results.len(),
         "bulk withdraw completed"
     );
-
-    Ok(Json(BulkWithdrawResponse {
-        withdrawn,
-        failed,
-        results,
-    })
-    .into_response())
+    Ok(Json(response).into_response())
 }
 
 const MAX_BULK_ACKNOWLEDGE: usize = 100;
@@ -5158,7 +5014,7 @@ mod tests {
                 json!({"reason": "attack over"}),
             )
             .await;
-            assert!(!status.is_success(), "{status}");
+            assert_eq!(status, StatusCode::ACCEPTED);
             let (status, conflict) = post("203.0.113.11").await;
             assert_eq!(status, StatusCode::CONFLICT);
             assert!(
@@ -7233,13 +7089,11 @@ playbooks:
         assert_eq!(get(&f, ids[0]).await.status, MitigationStatus::Expired);
 
         // An operator withdrawal removes the other 8-port rule.
-        let operator = super::withdraw_and_notify(
+        let (operator, _) = super::withdraw_one(
             &f.state,
-            f.state.repo.as_ref(),
-            &get(&f, ids[1]).await,
-            "operator",
+            ids[1],
             "op",
-            "op: upgrade".into(),
+            "upgrade",
             &f.state.fence.begin_turn().unwrap(),
         )
         .await
@@ -8314,13 +8168,11 @@ mod unban_hold_tests {
         assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
         let row = only_row(&f).await;
         let operation_id = row.deferred_by.clone().unwrap().operation_id;
-        let withdrawn = super::withdraw_and_notify(
+        let (withdrawn, _) = super::withdraw_one(
             &f.state,
-            f.state.repo.as_ref(),
-            &row,
-            "operator",
+            row.mitigation_id,
             "alice",
-            "operator review".into(),
+            "operator review",
             &f.state.fence.begin_turn().unwrap(),
         )
         .await

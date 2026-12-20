@@ -28,48 +28,61 @@ instead of losing the port restriction. Check `results[].error` even on HTTP
 
 ### Handle awaiting_corroboration in detector clients
 
-A ban recorded in a signal group below its effective source count or confidence
-threshold now answers `status: "awaiting_corroboration"` instead of
-`"accepted"`. `/v1/events` and `/v1/signals/fastnetmon` return `202`;
-`/v1/events/batch` counts the item as accepted for ingestion (`202` or `207`);
-and Alertmanager and generic webhook adapters return it as a processed item on
-`200`. It has a null `mitigation_id`, an empty `mitigation_ids` and no rules,
-announcement outcome, `error` or `warning`, and records the `awaiting_corroboration`
-event outcome. The optional `reason` field is present only for this status and
-is stored as the event's `outcome_reason`.
+If your client matches `accepted`, handle `awaiting_corroboration` separately.
+The controller recorded the event but created or extended no mitigation.
+Read `reason` for the unmet thresholds. Check each batch or adapter result:
+the HTTP codes and ingestion counts have not changed. A new observation needs
+a new event ID. Replaying a recorded event does not trigger mitigation.
 
-Clients that match `"accepted"` must handle `awaiting_corroboration` as a
-recorded event with no action. Do not retry the same event ID to force a
-mitigation: the outcome is final, a resend returns a `409` duplicate, and a
-later event that meets the thresholds has its own outcome. Check mitigation IDs
-and rule outcomes for local intent; never infer speaker export or router
-enforcement from a `2xx` response.
+Keep the shipped `min_sources: 1` and `confidence_threshold: 0.5` for one
+trusted detector. It can qualify alone with a score of at least 0.5 on its
+first event. Lowering the minimum to zero would also let an omitted, null or
+explicit zero score qualify alone. The bundled FastNetMon script sends 0.9
+and already logs the [response](../reference/api.md#ingest-attack-event)
+as `NO_MITIGATION` when no mitigation ID comes back.
 
-The `reason` names each failed comparison using the decay-adjusted, weighted
-group confidence and the effective playbook minimum or override, or the group's
-distinct source count and minimum. When the event sent no confidence (missing
-or null), it includes `confidence not sent, counts as 0.0;`; an explicit `0.0`
-does not add that clause. Numbers use the shortest form that round-trips the
-stored `f32`. Examples:
+### Withdrawal answers
 
-- `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.`
-- `No mitigation: group confidence 0.0 is below the minimum 0.5.`
-- `No mitigation: 1 distinct source; minimum 2.`
-- `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5; 1 distinct source; minimum 2.`
+Operator withdrawals now report whether completion was confirmed. A `200` is
+the terminal mitigation response and the only answer that means done. A `202`
+means the intent was saved but completion is unconfirmed; its top-level fields
+give the original `operation_id`, `requested_at`, `actor` and `reason`, and the
+last known `status`, which can be out of date. A `503` with
+`"withdrawal": "unknown"` and code `withdrawal_unknown` means the initial
+withdrawal COMMIT reply was lost; check the mitigation's `withdrawal_pending`,
+terminal status and audit before retrying, and never recreate the rule. Errors
+with `"withdrawal": "not_saved"` mean this attempt saved nothing and sent no
+delete; they do not prove the rule is still installed or that no earlier
+request exists. A repeat request while a withdrawal is pending returns `202`
+with the original ID, actor and reason and sends no second speaker RPC from
+that request. Stored-data decode failures still return `500`; storage outages
+return `503` with `not_saved`. See
+[Withdraw Mitigation](../reference/api.md#withdraw-mitigation).
 
-The shipped `min_sources: 1` and `confidence_threshold: 0.5` are unchanged.
-One trusted detector can qualify alone, while missing or null confidence counts
-as 0.0 and does not mitigate. `min_sources` must be at least 1, and lowering
-`confidence_threshold` to 0.0 would let omitted, null or explicit zero scores
-trigger mitigation; raise either globally or per playbook if you require
-corroboration or a higher score.
+The dashboard ships with the controller release. Upgrade any separately
+installed `prefixdctl` with the controller: an older CLI treats any `2xx` as
+complete, so it reports a saved `202` withdrawal as done. The new CLI exits 0
+only for `200` and exits 1 for both `202` and `503` unknown, with text that
+tells them apart.
 
-The bundled FastNetMon script already sends `confidence: 0.9` and needs no
-retry change; it logs `awaiting_corroboration` as `NO_MITIGATION` with the
-response body, including `reason`. Older scripts that omit confidence produce
-this status instead of `accepted`; reinstall the current script. See
-[ingest attack event](../reference/api.md#ingest-attack-event) and the
-[correlation settings](../reference/configuration.md#correlation).
+Scripts must treat only `200` as done and check every bulk result, not just
+`failed == 0`. Bulk withdrawal keeps HTTP `200` and its existing count fields,
+but their meanings changed:
+
+- `failed` now counts only `not_saved` items. It previously counted every
+  per-item error.
+- New `pending` and `unknown` counts carry saved-but-unconfirmed and unknown
+  outcomes.
+- Per-item `status` is now `withdrawn`, `pending`, `not_saved` or `unknown`
+  instead of `error` for failures. Pending items carry `mitigation_status`,
+  `operation_id`, `requested_at`, `actor` and `reason`; failure items carry
+  `error` and a stable `code` (`not_active` for a non-active mitigation,
+  `withdrawal_unknown` for an unknown outcome). See
+  [Bulk Withdraw Mitigations](../reference/api.md#bulk-withdraw-mitigations).
+
+Preview refusals for global, VPN destination and source-only requests keep
+`failed_check` and `reason`. `prefixdctl mitigations create` prints them and
+does not send the creation request after a refused or unavailable preview.
 
 ### Remove escalation filters
 

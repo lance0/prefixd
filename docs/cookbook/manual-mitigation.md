@@ -173,14 +173,20 @@ second shows as `rate=1000000` or `rate: 1000000.000000`.
 curl -sS -b cookies.txt -X POST \
   "http://localhost/v1/mitigations/$MITIGATION_ID/withdraw" \
   -H 'Content-Type: application/json' \
-  -d '{"reason":"drill complete"}' | jq '{mitigation_id, status, withdrawn_at}'
+  -d '{"reason":"drill complete"}' \
+  | jq '{mitigation_id, status, withdrawal, operation_id, withdrawn_at}'
 ```
 
 prefixd saves the withdrawal intent, actor and reason before it calls the
-speaker. A successful delete returns `"status": "withdrawn"`. If the speaker
-call fails, the request returns an error, the mitigation keeps its status, and
-reconciliation retries the same deletion with the original actor and reason.
-It never re-announces a rule with pending withdrawal.
+speaker. A `200` means deletion completion was committed and returns
+`"status": "withdrawn"`. Repeating a request while withdrawal is pending
+returns `202` without another delete. A `202` means the intent was saved but completion is unconfirmed: it
+returns `"withdrawal": "pending"`, the last known `status` (which can be out of
+date) and the original operation metadata, and reconciliation retries the same
+deletion with the original actor and reason. It never re-announces a rule with
+pending withdrawal. On an error, scripts must read `withdrawal`, not just
+the HTTP status. `not_saved` applies only to this attempt. For `unknown`,
+check the mitigation and audit before retrying. Do not recreate the rule.
 
 In the dashboard, **Withdraw** on a mitigation's detail page opens a
 confirmation dialog that requires a reason, then sends the same request.
@@ -205,7 +211,15 @@ Repeat the step 4 command: the rule for `203.0.113.10/32` is gone.
 - **`401`:** the cookie expired or the login failed. Repeat step 1.
 - **`403`:** your account has the `viewer` role; this recipe needs `operator`
   or `admin`.
-- **`500` on withdrawal:** check `docker compose logs prefixd-rustbgpd rustbgpd`.
-  The withdrawal stays pending and retries; see
+- **`202` on withdrawal:** the intent is saved and completion is unconfirmed;
+  reconciliation retries it. Re-read the mitigation rather than withdrawing
+  again. If it stays pending, check
+  `docker compose logs prefixd-rustbgpd rustbgpd`; see
   [withdrawal recovery](../reference/speaker-backends.md#withdrawal-recovery).
+- **`503` with `withdrawal: "unknown"`:** the initial COMMIT reply was lost.
+  Check the mitigation's pending withdrawal, terminal status and audit before
+  retrying; never recreate the rule.
+- **`500` on withdrawal:** a session failure can replace the answer after the
+  request ran (`unknown`). Check the mitigation and audit before retrying.
+  A stored row that could not be decoded gives `not_saved`. Check the logs.
 - **Anything else:** see [troubleshooting](../how-to/troubleshooting.md).

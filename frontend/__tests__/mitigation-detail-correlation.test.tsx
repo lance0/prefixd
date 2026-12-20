@@ -28,6 +28,7 @@ const baseMitigation: Mitigation = {
   updated_at: new Date(Date.now() - 120000).toISOString(),
   expires_at: new Date(Date.now() + 180000).toISOString(),
   withdrawn_at: null,
+  withdrawal_pending: null,
   triggering_event_id: "evt-001",
   last_event_id: "evt-001",
   reason: "UDP flood detected",
