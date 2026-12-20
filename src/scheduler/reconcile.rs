@@ -762,7 +762,6 @@ impl ReconciliationLoop {
             ExpiryRun::Tick { failed_attempts } => (true, Some(failed_attempts)),
         };
         let mut pause_ticks = false;
-        let mut delete_failed_id = None;
         for (id, request) in candidates {
             let _guard = match &self.state {
                 Some(state) => Some(state.mitigation_lock.lock().await),
@@ -888,12 +887,11 @@ impl ReconciliationLoop {
                 Err(error @ crate::error::PrefixdError::Standby) => return Err(error.into()),
                 Err(error) => {
                     turn.ensure()?;
+                    tracing::warn!(mitigation_id = %request.mitigation_id, operation_id = %request.operation_id, error = %error, "withdrawal completion not confirmed");
                     if is_tick {
-                        delete_failed_id = Some(request.mitigation_id);
                         pause_ticks = true;
                         break;
                     }
-                    tracing::warn!(mitigation_id = %request.mitigation_id, operation_id = %request.operation_id, error = %error, "withdrawal completion not confirmed");
                     failure = Some(error.into());
                     continue;
                 }
@@ -934,12 +932,6 @@ impl ReconciliationLoop {
             }
         }
         turn.ensure()?;
-        if let Some(mitigation_id) = delete_failed_id {
-            tracing::warn!(
-                mitigation_id = %mitigation_id,
-                "expiry tick: withdrawal request saved but delete unconfirmed; pausing on-time expiry until the next pass"
-            );
-        }
         Ok(ExpiryRunOutcome {
             failure,
             pause_ticks,
@@ -9267,6 +9259,13 @@ mod tests {
         for rule in &rules {
             repo.insert_mitigation(rule).await.unwrap();
         }
+        let logs = CapturedLogs::default();
+        let _capture = capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
         let harness = start_expiry_harness(
             repo.clone(),
             speaker.clone(),
@@ -9277,6 +9276,20 @@ mod tests {
         .await;
         harness.step().await;
         assert_eq!(speaker.deletes.load(SeqCst), 1);
+        let pending = repo.pending_withdrawals(None).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        let pending = &pending[0];
+        assert_eq!(
+            logs.text()
+                .matches("withdrawal completion not confirmed")
+                .count(),
+            1,
+            "{}",
+            logs.text()
+        );
+        assert!(logs.text().contains(&pending.operation_id.to_string()));
+        assert!(logs.text().contains(&pending.mitigation_id.to_string()));
+        assert!(logs.text().contains("seeded delete failure"));
         harness.seconds(28).await;
         assert_eq!(
             speaker.deletes.load(SeqCst),
