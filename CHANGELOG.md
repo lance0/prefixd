@@ -231,6 +231,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   every scrubber diversion change are checked again right before they are
   saved, so one that waited in the database past the loss is not stored and
   the request answers `503`.
+- **A scrubber diversion that expires during a pass no longer disarms its
+  profile.** It was counted as a failure, which stopped the profile and
+  withdrew healthy diversions on it. The expired diversion now leaves through
+  its own withdrawal and the rest keep running.
 - **No add is started at or after its mitigation's expiry.** New rules and
   repairs, for FlowSpec and blackholes, check it after the last read and again
   before every attempt, so a capability probe, a wait for the connection or a

@@ -1095,8 +1095,10 @@ impl ScrubberController {
     /// between it is checked after every wait for the database or the customer
     /// inventory, before an owner's window is opened, and after every guarded
     /// add and renewal, including a failed one, before any read-back or export
-    /// read. A renewal that expires before dispatch is left for the next pass's
-    /// ordinary lifetime withdrawal without failing or latching the profile.
+    /// read. A renewal that expires at the owner filter or up to the end of the
+    /// renewal call is left for the next pass's ordinary lifetime withdrawal
+    /// without failing or latching the profile; a failure while any renewed row
+    /// is still live fails its rows and adds as before.
     /// Deletes name the exact rule and revision, windows are bounded authority
     /// spent only by checked calls, and reads change nothing.
     async fn reconcile(
@@ -1384,11 +1386,17 @@ impl ScrubberController {
                     }
                     Err(error) => {
                         Self::ensure_epoch(runtime, turn)?;
-                        tracing::warn!(code = %error.status_code(), "scrubber renewal failed");
-                        for &index in renewals.iter().chain(&adds) {
-                            failures[index] = conflict("guarded renewal failed");
+                        let now = state.clock.now();
+                        if renewals.iter().all(|&index| rows[index].expires_at <= now) {
+                            // No renewed row is live. The next pass deletes these
+                            // rows by exact rule and revision; adds may still run.
+                        } else {
+                            tracing::warn!(code = %error.status_code(), "scrubber renewal failed");
+                            for &index in renewals.iter().chain(&adds) {
+                                failures[index] = conflict("guarded renewal failed");
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
             } else if !renewals.is_empty() {

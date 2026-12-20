@@ -1222,6 +1222,209 @@ async fn shared_guarded_renewal_uses_the_latest_row_expiry() {
 }
 
 #[tokio::test]
+async fn shared_guarded_renewal_that_expires_during_the_call_latches_nothing() {
+    let (state, repo, fake, clock, ids) = two_active_rows_with_ttl([30, 60]).await;
+    let advance = clock.clone();
+    *fake.before_renew_auth.lock().unwrap() = Some(Box::new(move || {
+        advance.advance(chrono::Duration::seconds(120));
+    }));
+    let writes = fake.writes.load(SeqCst);
+    let audits_before = audits(&repo).await;
+    pass(&state).await.unwrap();
+    assert_eq!(fake.writes.load(SeqCst), writes, "no row was renewed");
+    assert_eq!(audits(&repo).await, audits_before, "no row was saved");
+    assert!(
+        state.scrubber.profiles().await["a"].armed,
+        "ordinary expiry does not latch the profile"
+    );
+    for &id in &ids {
+        assert_eq!(
+            repo.get_diversion(id).await.unwrap().unwrap().status,
+            DiversionStatus::Active,
+            "the expired rows wait for the next pass"
+        );
+    }
+    pass(&state).await.unwrap();
+    assert!(state.scrubber.profiles().await["a"].armed);
+    let mut keys = vec![];
+    for id in ids {
+        let row = repo.get_diversion(id).await.unwrap().unwrap();
+        assert_eq!(row.status, DiversionStatus::Withdrawing);
+        keys.push(row.rule.nlri.compute_hash());
+    }
+    let deleted = fake.deleted.lock().unwrap();
+    for key in keys {
+        assert!(
+            deleted.contains(&key),
+            "the next pass deletes the expired row"
+        );
+    }
+}
+
+async fn mixed_renewal_and_pending_add() -> (
+    Arc<AppState>,
+    Arc<MockRepository>,
+    Arc<Fake>,
+    Arc<ManualClock>,
+    [Uuid; 2],
+) {
+    let repo = Arc::new(MockRepository::new());
+    let fake = Arc::new(Fake::new(repo.clone()));
+    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let state = state_on_with_clock(
+        OperationMode::Enforced,
+        repo.clone(),
+        fake.clone(),
+        Some(clock.clone()),
+    )
+    .await;
+    ready(&state).await;
+    let mut active_request = request("a", 20);
+    active_request.ttl_seconds = 60;
+    let candidate = state
+        .scrubber
+        .prepare(
+            &state,
+            &active_request,
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
+        .await
+        .unwrap();
+    active_request.confirmation = Some(ScrubberController::confirmation(&candidate).unwrap());
+    let active = state
+        .scrubber
+        .create(&state, &active_request, "admin")
+        .await
+        .unwrap();
+    let stamp = {
+        let runtime = state.scrubber.runtime.lock().await;
+        runtime.windows["a"].0
+    };
+    let mut pending_request = request("a", 21);
+    pending_request.ttl_seconds = 300;
+    let turn = state.fence.begin_turn().unwrap();
+    let mut pending = state
+        .scrubber
+        .prepare(&state, &pending_request, "admin", &turn)
+        .await
+        .unwrap();
+    pending.windows.push(stamp);
+    let pending = repo
+        .admit_diversion(&pending, &profile("a"), &state.settings.quotas, None)
+        .await
+        .unwrap();
+    (state, repo, fake, clock, [active.id, pending.id])
+}
+
+#[tokio::test]
+async fn an_expired_renewal_does_not_block_a_live_add_at_the_check() {
+    let (state, repo, fake, clock, [expired_id, pending_id]) =
+        mixed_renewal_and_pending_add().await;
+    let advance = clock.clone();
+    *fake.on_call.lock().unwrap() = Some((
+        0,
+        Box::new(move || {
+            advance.advance(chrono::Duration::seconds(120));
+            Ok(())
+        }),
+    ));
+    pass(&state).await.unwrap();
+    assert!(
+        state.scrubber.profiles().await["a"].armed,
+        "the expired renewal does not latch the profile"
+    );
+    let pending = repo.get_diversion(pending_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, DiversionStatus::Active);
+    assert!(pending.generation.is_some());
+    let pending_key = pending.rule.nlri.compute_hash();
+    assert!(fake.added.lock().unwrap().contains(&pending_key));
+    assert_eq!(
+        repo.get_diversion(expired_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DiversionStatus::Active
+    );
+    pass(&state).await.unwrap();
+    assert!(state.scrubber.profiles().await["a"].armed);
+    let expired = repo.get_diversion(expired_id).await.unwrap().unwrap();
+    assert_eq!(expired.status, DiversionStatus::Withdrawing);
+    let expired_key = expired.rule.nlri.compute_hash();
+    assert_ne!(expired_key, pending_key);
+    let pending = repo.get_diversion(pending_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, DiversionStatus::Active);
+    let deleted = fake.deleted.lock().unwrap();
+    assert!(deleted.contains(&expired_key));
+    assert!(!deleted.contains(&pending_key));
+}
+
+#[tokio::test]
+async fn an_expired_renewal_does_not_block_a_live_add_during_the_call() {
+    let (state, repo, fake, clock, [expired_id, pending_id]) =
+        mixed_renewal_and_pending_add().await;
+    let advance = clock.clone();
+    *fake.before_renew_auth.lock().unwrap() = Some(Box::new(move || {
+        advance.advance(chrono::Duration::seconds(120));
+    }));
+    pass(&state).await.unwrap();
+    assert!(
+        state.scrubber.profiles().await["a"].armed,
+        "the expired renewal does not latch the profile"
+    );
+    let pending = repo.get_diversion(pending_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, DiversionStatus::Active);
+    assert!(pending.generation.is_some());
+    let pending_key = pending.rule.nlri.compute_hash();
+    assert!(fake.added.lock().unwrap().contains(&pending_key));
+    assert_eq!(
+        repo.get_diversion(expired_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        DiversionStatus::Active
+    );
+    pass(&state).await.unwrap();
+    assert!(state.scrubber.profiles().await["a"].armed);
+    let expired = repo.get_diversion(expired_id).await.unwrap().unwrap();
+    assert_eq!(expired.status, DiversionStatus::Withdrawing);
+    let expired_key = expired.rule.nlri.compute_hash();
+    assert_ne!(expired_key, pending_key);
+    let pending = repo.get_diversion(pending_id).await.unwrap().unwrap();
+    assert_eq!(pending.status, DiversionStatus::Active);
+    let deleted = fake.deleted.lock().unwrap();
+    assert!(deleted.contains(&expired_key));
+    assert!(!deleted.contains(&pending_key));
+}
+
+#[tokio::test]
+async fn a_renewal_failure_with_a_live_row_still_latches_the_profile() {
+    let (state, repo, fake, _clock, ids) = two_active_rows_with_ttl([300, 300]).await;
+    // Calls: guarded inventory, then the renewal.
+    *fake.on_call.lock().unwrap() = Some((
+        1,
+        Box::new(|| Err(PrefixdError::Internal("speaker reply failed".into()))),
+    ));
+    pass(&state).await.unwrap();
+    assert!(
+        !state.scrubber.profiles().await["a"].armed,
+        "a real renewal failure still latches"
+    );
+    assert_eq!(
+        latched(&state).await.as_deref(),
+        Some("diversion lifecycle failed; explicit re-arm required")
+    );
+    for id in ids {
+        assert_eq!(
+            repo.get_diversion(id).await.unwrap().unwrap().status,
+            DiversionStatus::Withdrawing
+        );
+    }
+}
+
+#[tokio::test]
 async fn shared_guarded_renewal_is_refused_when_every_row_expires() {
     let (state, repo, fake, clock, ids) = two_active_rows_with_ttl([30, 60]).await;
     let advance = clock.clone();
