@@ -10,21 +10,44 @@ interface ControllerHealthBannerProps {
 }
 
 function routerDownWarning(health: HealthResponse): string | null {
-  const down = health.router_sessions?.down ?? []
+  const router = health.router_sessions
+  const down = router?.down ?? []
 
   if (health.status !== "degraded" || !health.reasons?.some(reason => reason.code === "router_session_down") || down.length === 0) {
     return null
   }
 
+  const hidden = Math.max(0, (router?.configured ?? 0) - (router?.disabled ?? 0) - (router?.established ?? 0) - 32)
   const names = down.map(peer => peer.description?.trim() || peer.peer)
-  const subject = names.length === 1 ? "Router" : "Routers"
-  const verb = names.length === 1 ? "is" : "are"
+  const listed = hidden > 0 ? [...names, `${hidden} more`] : names
+  const subject = listed.length === 1 ? "Router" : "Routers"
+  const verb = listed.length === 1 ? "is" : "are"
 
-  return `${subject} ${names.join(", ")} ${verb} not connected. Active rules are not applied there.`
+  return `${subject} ${listed.join(", ")} ${verb} not connected. Active rules are not applied there.`
+}
+
+const degradedText = {
+  database_unavailable: "Active mitigation count could not be read.",
+  scrubbers_unavailable: "Enabled scrubber profiles could not be read.",
+  peer_observation_failed: "Router peer observation failed.",
+  daemon_observation_failed: "Speaker daemon metadata could not be read.",
+  daemon_not_ready: "The speaker daemon reported not ready.",
+  blackhole_export_historical: "Blackhole export evidence is stale.",
+  blackhole_export_unexported: "An active blackhole is not exported to any Established router.",
+  flowspec_export_historical: "FlowSpec export evidence is stale.",
+  flowspec_export_error: "FlowSpec export evidence is incomplete or failed.",
+  flowspec_export_no_local_route: "The speaker holds no local FlowSpec route for an active rule.",
+  flowspec_export_unexported: "An active FlowSpec rule is not exported to any Established router.",
+  lease_renewal_failing: "Injection lease renewal is failing.",
+  lease_expired: "Injection lease expired.",
+  lease_renewal_overdue: "Injection lease renewal is overdue.",
+  router_session_down: "An enabled router session is not connected.",
 }
 
 function degradedWarning(health: HealthResponse): string | null {
-  return health.status === "degraded" && health.reasons?.length ? health.reasons[0].message : null
+  if (health.status !== "degraded" || !health.reasons?.length) return null
+
+  return Object.entries(degradedText).find(([code]) => code === health.reasons![0].code)?.[1] ?? "Controller health is degraded."
 }
 
 function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerProps): string | null {
@@ -40,42 +63,44 @@ function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerP
 
   if (health.mode !== "enforced") return "Controller operation mode is unknown. Refresh health before acting."
 
+  const lease = health.speaker?.lease
+
+  if (lease && lease.has_leased_intent !== false) {
+    if (lease.state === "renewal_failing" || (lease.state === "live" && lease.renewal_overdue === true)) {
+      const remaining = lease.remaining_seconds
+      const label = lease.state === "renewal_failing" ? "Lease renewal failing" : "Lease renewal overdue"
+
+      if (remaining === null || !Number.isFinite(remaining) || remaining < 0) {
+        return `${label}. Time remaining is unavailable.`
+      }
+
+      return `${label} (about ${Math.max(0, Math.floor(remaining - receiptAge / 1000))} s left). Leased mitigations may lapse.`
+    }
+
+    switch (lease.state) {
+      case "none":
+      case "live":
+        break
+
+      case "expired":
+        return "Injection lease expired. Leased mitigations may no longer be active."
+
+      case "standby":
+        return "Lease state unknown in standby. Another controller may be renewing it."
+
+      case "not_renewing":
+        return "Injection lease is not renewing. Leased mitigations may lapse."
+
+      default:
+        return "Injection lease state is unknown. Refresh health before acting."
+    }
+  }
+
   const routerDown = routerDownWarning(health)
 
   if (routerDown) return routerDown
 
-  const lease = health.speaker?.lease
-
-  if (!lease || lease.has_leased_intent === false) return degradedWarning(health)
-
-  if (lease.state === "renewal_failing" || (lease.state === "live" && lease.renewal_overdue === true)) {
-    const remaining = lease.remaining_seconds
-    const label = lease.state === "renewal_failing" ? "Lease renewal failing" : "Lease renewal overdue"
-
-    if (remaining === null || !Number.isFinite(remaining) || remaining < 0) {
-      return `${label}. Time remaining is unavailable.`
-    }
-
-    return `${label} (about ${Math.max(0, Math.floor(remaining - receiptAge / 1000))} s left). Leased mitigations may lapse.`
-  }
-
-  switch (lease.state) {
-    case "none":
-    case "live":
-      return degradedWarning(health)
-
-    case "expired":
-      return "Injection lease expired. Leased mitigations may no longer be active."
-
-    case "standby":
-      return "Lease state unknown in standby. Another controller may be renewing it."
-
-    case "not_renewing":
-      return "Injection lease is not renewing. Leased mitigations may lapse."
-
-    default:
-      return "Injection lease state is unknown. Refresh health before acting."
-  }
+  return degradedWarning(health)
 }
 
 export function ControllerHealthBanner(props: ControllerHealthBannerProps) {

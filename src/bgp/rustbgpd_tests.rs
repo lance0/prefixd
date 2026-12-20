@@ -488,13 +488,27 @@ fn peer_status_decodes_description_admin_state_and_uptime() {
         (3, PeerAdminState::AdminDisabled),
         (4, PeerAdminState::MaxPrefixLatched),
         (5, PeerAdminState::SessionCrashLatched),
+        (6, PeerAdminState::AdminStateUnknown),
     ] {
         assert_eq!(
             decode_peer_status(neighbor(raw, None)).unwrap().admin_state,
             expected
         );
     }
-    assert!(decode_peer_status(neighbor(6, None)).is_err());
+    let unknown = decode_peer_status(neighbor(6, None)).unwrap();
+    assert!(!unknown.is_admin_disabled());
+    assert_eq!(unknown.down_state(), "admin_state_unknown");
+    let mut long = neighbor(1, None);
+    long.config.as_mut().unwrap().description = "é".repeat(70);
+    assert_eq!(
+        decode_peer_status(long)
+            .unwrap()
+            .description
+            .unwrap()
+            .chars()
+            .count(),
+        64
+    );
     let peers = decode_peer_statuses(vec![neighbor(1, Some(true)), neighbor(1, None)]).unwrap();
     assert_eq!(peers.len(), 1);
 }

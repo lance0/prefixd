@@ -78,6 +78,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Retention-only peers no longer affect `prefixd_bgp_session_up`.** The
+  scheduler excludes retention-only neighbor rows from its peer observation,
+  matching health.
 - **Detector bans wait at most five seconds for database reads and write
   preparation.** The event lookup, ownership, safelist and quota reads, the event
   insert, correlation and all rules of a ban share this budget under the

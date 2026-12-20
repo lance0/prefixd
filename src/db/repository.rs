@@ -2434,13 +2434,14 @@ impl RepositoryTrait for Repository {
         Ok(row.0 as u32)
     }
 
-    async fn count_active_health(&self) -> Result<super::ActiveMitigationCounts> {
+    async fn count_active_health(&self, pop: &str) -> Result<super::ActiveMitigationCounts> {
         self.read_phase("count_active_health", async |db| {
             let mut connection = db.bounded_read_connection().await?;
             let (total, non_dry_run): (i64, i64) = sqlx::query_as(
-                "SELECT COUNT(*), COUNT(*) FILTER (WHERE origin_mode IS DISTINCT FROM 'dry-run') \
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE pop = $1 AND origin_mode IS DISTINCT FROM 'dry-run') \
                  FROM mitigations WHERE status IN ('active', 'escalated')",
             )
+            .bind(pop)
             .fetch_one(&mut *connection)
             .await?;
             Ok(super::ActiveMitigationCounts {

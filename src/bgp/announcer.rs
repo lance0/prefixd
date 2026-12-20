@@ -320,6 +320,13 @@ pub enum PeerAdminState {
     SessionCrashLatched,
     /// GoBGP prefix-count limit hold-down (`ADMIN_STATE_PFX_CT`).
     PrefixCountLimit,
+    /// The backend reported an admin state this controller does not know.
+    AdminStateUnknown,
+}
+
+/// Bound a speaker-provided peer description for health responses.
+pub(crate) fn bounded_peer_description(description: &str) -> Option<String> {
+    (!description.is_empty()).then(|| description.chars().take(64).collect())
 }
 
 impl PeerAdminState {
@@ -332,6 +339,7 @@ impl PeerAdminState {
             Self::MaxPrefixLatched => Some("max_prefix_latched"),
             Self::SessionCrashLatched => Some("session_crash_latched"),
             Self::PrefixCountLimit => Some("pfx_ct"),
+            Self::AdminStateUnknown => Some("admin_state_unknown"),
             Self::Enabled | Self::Unspecified | Self::AdminDisabled => None,
         }
     }

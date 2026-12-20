@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
-use super::announcer::{Attempts, Mutation, Stop};
+use super::announcer::{Attempts, Mutation, Stop, bounded_peer_description};
 use super::apipb::{
     AddPathRequest, Attribute, DeletePathRequest, ExtendedCommunitiesAttribute, ExtendedCommunity,
     Family, FlowSpecComponent, FlowSpecComponentItem, FlowSpecIpPrefix,
@@ -723,16 +723,14 @@ impl PeerObserver for GoBgpAnnouncer {
                         1 => PeerAdminState::Enabled,
                         2 => PeerAdminState::AdminDisabled,
                         3 => PeerAdminState::PrefixCountLimit,
-                        _ => {
-                            return Err(PrefixdError::Internal(
-                                "GoBGP unknown peer admin state".into(),
-                            ));
-                        }
+                        _ => PeerAdminState::AdminStateUnknown,
                     }
                 };
-                let description = (!peer_state.description.is_empty())
-                    .then(|| peer_state.description.clone())
-                    .or_else(|| (!conf.description.is_empty()).then(|| conf.description.clone()));
+                let description = bounded_peer_description(if !peer_state.description.is_empty() {
+                    &peer_state.description
+                } else {
+                    &conf.description
+                });
                 let session_age_seconds = peer
                     .timers
                     .as_ref()

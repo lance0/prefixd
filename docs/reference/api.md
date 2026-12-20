@@ -3333,16 +3333,16 @@ unchanged.
       "ready": true,
       "observed_at": "2026-10-18T12:00:00Z"
     }
-   },
-   "router_sessions": {
-     "status": "observed",
-     "configured": 2,
-     "disabled": 0,
-     "established": 2,
-     "down": []
-   },
-   "reasons": [],
-   "auth_mode": "credentials"
+  },
+  "router_sessions": {
+    "status": "observed",
+    "configured": 2,
+    "disabled": 0,
+    "established": 2,
+    "down": []
+  },
+  "reasons": [],
+  "auth_mode": "credentials"
 }
 ```
 

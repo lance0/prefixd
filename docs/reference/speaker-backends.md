@@ -78,8 +78,10 @@ Health detail adds `speaker.backend` and availability booleans under
 object (`source_prefix`, `source_ports`, `fragment`, `packet_length`, `tcp_flags`). The export
 booleans are true when the adapter reads per-peer [export evidence](#export-evidence)
 for that kind, which only rustbgpd does. `blackhole_lease` reports backend
-support, even when leases are disabled. It is false for GoBGP. The legacy `gobgp` component reports `unsupported` without an error when peer observation is absent,
-`error` when it fails, and `connected` when it succeeds (even with zero peers).
+support, even when leases are disabled. It is false for GoBGP. The legacy
+`gobgp` component reports `unsupported` without an error when peer observation
+is absent, `error` when it fails, and `connected` when it succeeds (even with
+zero peers).
 `bgp_sessions` remains the same peer-name/state map. Health detail also adds
 `router_sessions` from that same fresh bounded peer read (`GUARDED_RPC_DEADLINE`
 = 3 s, concurrent with the other post-auth reads inside the 5 s request

@@ -4,7 +4,7 @@ use super::{
     FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, GUARDED_RPC_DEADLINE, InjectionLeases,
     LeaseGeneration, PeerAdminState, PeerExport, PeerObserver, PeerStatus, RetryPolicy,
     SessionState, UnrecognizedRoute,
-    announcer::{Attempts, Mutation, Stop},
+    announcer::{Attempts, Mutation, Stop, bounded_peer_description},
     rustbgpd_pb as pb,
 };
 use crate::{
@@ -2120,14 +2120,14 @@ fn decode_peer_status(peer: pb::NeighborState) -> Result<PeerStatus> {
     let config = peer
         .config
         .ok_or_else(|| invalid("missing peer configuration"))?;
-    let description = (!config.description.is_empty()).then(|| config.description.clone());
+    let description = bounded_peer_description(&config.description);
     let admin_state = match peer.admin_state {
         0 => PeerAdminState::Unspecified,
         1 => PeerAdminState::Enabled,
         2 | 3 => PeerAdminState::AdminDisabled,
         4 => PeerAdminState::MaxPrefixLatched,
         5 => PeerAdminState::SessionCrashLatched,
-        _ => return Err(invalid("unknown peer admin state")),
+        _ => PeerAdminState::AdminStateUnknown,
     };
     let state = match peer.state {
         1 => SessionState::Idle,

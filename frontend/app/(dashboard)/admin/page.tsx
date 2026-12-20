@@ -336,18 +336,22 @@ export default function AdminPage() {
                       <p className="text-sm text-muted-foreground">BGP peer observation is unsupported by this speaker</p>
                     ) : health.gobgp.status !== "connected" ? (
                       <p className="text-sm text-destructive" role="alert">BGP peer observation failed{health.gobgp.error ? `: ${health.gobgp.error}` : ""}</p>
-                    ) : Object.keys(health.bgp_sessions).length > 0 ? (
+                    ) : Object.entries(health.bgp_sessions).filter(([peer]) =>
+                      !(health.router_sessions?.down ?? []).some(down => down.peer === peer)
+                    ).length > 0 ? (
                       <dl className="space-y-2">
-                        {Object.entries(health.bgp_sessions).map(([peer, state]) => (
+                        {Object.entries(health.bgp_sessions).filter(([peer]) =>
+                          !(health.router_sessions?.down ?? []).some(down => down.peer === peer)
+                        ).map(([peer, state]) => (
                           <div key={peer} className="flex items-center justify-between gap-3 text-sm">
                             <dt className="font-mono">{peer}</dt>
                             <dd><StatusPill tone={healthTone(state)}>{state}</StatusPill></dd>
                           </div>
                         ))}
                       </dl>
-                    ) : (
+                    ) : (health.router_sessions?.down ?? []).length === 0 ? (
                       <p className="text-sm text-muted-foreground">No BGP peers configured</p>
-                    )}
+                    ) : null}
                     {health.router_sessions?.status === "observed"
                       && Math.max(0, (health.router_sessions.configured ?? 0) - (health.router_sessions.disabled ?? 0)) > 0
                       && (health.router_sessions.established ?? 0) === 0 && (

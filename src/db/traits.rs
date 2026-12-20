@@ -475,8 +475,9 @@ pub trait RepositoryTrait: Send + Sync {
     async fn count_active_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_by_pop(&self, pop: &str) -> Result<u32>;
     async fn count_active_global(&self) -> Result<u32>;
-    /// One bounded read for health: active rows and active non-dry-run rows.
-    async fn count_active_health(&self) -> Result<ActiveMitigationCounts> {
+    /// One bounded read for health: active rows and active non-dry-run rows
+    /// for this POP.
+    async fn count_active_health(&self, _pop: &str) -> Result<ActiveMitigationCounts> {
         let total = self.count_active_global().await?;
         Ok(ActiveMitigationCounts {
             total,

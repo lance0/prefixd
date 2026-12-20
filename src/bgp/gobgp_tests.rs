@@ -922,12 +922,13 @@ async fn peer_rows_decode_description_admin_state_and_session_age() {
             row("192.0.2.2", true, 1, 2, None, "configured edge"),
             row("192.0.2.3", false, 1, 3, None, ""),
             row("192.0.2.4", false, 6, 1, None, "state edge"),
+            row("192.0.2.5", false, 1, 99, None, &"é".repeat(70)),
         ],
         ..Default::default()
     };
     let (speaker, _server) = serve(fake).await;
     let peers = speaker.session_status().await.unwrap();
-    assert_eq!(peers.len(), 4);
+    assert_eq!(peers.len(), 5);
     let first = &peers[0];
     assert_eq!(first.description.as_deref(), Some("conf edge"));
     assert_eq!(first.admin_state, PeerAdminState::Enabled);
@@ -938,6 +939,10 @@ async fn peer_rows_decode_description_admin_state_and_session_age() {
     assert_eq!(peers[2].down_state(), "pfx_ct");
     assert_eq!(peers[3].description.as_deref(), Some("state edge"));
     assert_eq!(peers[3].session_age_seconds, None);
+    assert_eq!(peers[4].admin_state, PeerAdminState::AdminStateUnknown);
+    assert!(!peers[4].is_admin_disabled());
+    assert_eq!(peers[4].down_state(), "admin_state_unknown");
+    assert_eq!(peers[4].description.as_ref().unwrap().chars().count(), 64);
 }
 
 #[tokio::test]

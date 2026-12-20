@@ -5382,7 +5382,7 @@ mod tests {
                     event_id: uuid::Uuid::new_v4(),
                     customer_id: None,
                     service_id: None,
-                    pop: "test1".into(),
+                    pop: "iad1".into(),
                     match_criteria: crate::domain::MatchCriteria {
                         dst_prefix: format!("{ip}/32"),
                         protocol: Some(17),
@@ -5635,6 +5635,138 @@ mod tests {
             assert_eq!(down.len(), 32);
             assert_eq!(down[0]["peer"], "peer-01");
             assert_eq!(down[31]["peer"], "peer-32");
+        }
+
+        #[tokio::test]
+        async fn health_router_session_degrade_scopes_non_dry_run_to_controller_pop() {
+            use crate::bgp::{MockAnnouncer, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.20".into(),
+                address: "192.0.2.20".into(),
+                state: SessionState::Active,
+                ..PeerStatus::default()
+            }]));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker,
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state);
+            let mut foreign = active_mitigation("203.0.113.10", Some(OperationMode::Enforced));
+            foreign.pop = "other-pop".into();
+            repo.insert_mitigation(&foreign).await.unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["active_mitigations"], 1);
+            assert_eq!(health["reasons"], json!([]));
+
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.11",
+                Some(OperationMode::Enforced),
+            ))
+            .await
+            .unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            assert_eq!(health["active_mitigations"], 2);
+            assert_eq!(health["reasons"][0]["code"], "router_session_down");
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_name_unknown_admin_state_and_bound_description() {
+            use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.30".into(),
+                address: "192.0.2.30".into(),
+                state: SessionState::Idle,
+                description: Some("x".repeat(80)),
+                admin_state: PeerAdminState::AdminStateUnknown,
+                session_age_seconds: None,
+            }]));
+            let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None);
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            let down = &health["router_sessions"]["down"][0];
+            assert_eq!(down["peer"], "192.0.2.30");
+            assert_eq!(down["state"], "admin_state_unknown");
+            assert_eq!(down["description"].as_str().unwrap().chars().count(), 64);
+        }
+
+        #[tokio::test]
+        async fn health_detail_reads_fence_once_for_status_and_reasons() {
+            use crate::bgp::MockAnnouncer;
+            use std::sync::atomic::Ordering;
+            let repo = Arc::new(MockRepository::new());
+            let state = state(
+                OperationMode::Enforced,
+                repo,
+                Arc::new(MockAnnouncer::new()),
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state.clone());
+            let before = state.fence.active_reads.load(Ordering::Relaxed);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            let after = state.fence.active_reads.load(Ordering::Relaxed);
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(
+                after - before,
+                1,
+                "health detail read the fence more than once"
+            );
+        }
+
+        #[tokio::test]
+        async fn health_compares_export_evidence_with_peer_read_time() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(98.3),
+                ..PeerStatus::default()
+            }]));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker,
+                AuthMode::None,
+            );
+            let observed_at = chrono::Utc::now() - chrono::Duration::seconds(100);
+            let evidence = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(
+                    uuid::Uuid::new_v4(),
+                    ("203.0.113.10/32".to_string(), evidence),
+                )]),
+            );
+            *repo.health_count_delay.lock().unwrap() = std::time::Duration::from_millis(600);
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(
+                health["speaker"]["blackhole_exports"]["historical"], false,
+                "{health}"
+            );
         }
 
         #[tokio::test]

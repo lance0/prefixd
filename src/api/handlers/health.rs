@@ -111,7 +111,11 @@ impl RouterSessionsHealth {
             .map(|peer| RouterDownPeer {
                 peer: peer.name.clone(),
                 state: peer.down_state().to_string(),
-                description: peer.description.clone(),
+                description: peer
+                    .description
+                    .as_deref()
+                    .filter(|description| !description.is_empty())
+                    .map(|description| description.chars().take(64).collect()),
             })
             .collect();
         down.sort_by(|left, right| left.peer.cmp(&right.peer));
@@ -310,6 +314,7 @@ struct PeerObservation {
     gobgp: ComponentHealth,
     router_sessions: RouterSessionsHealth,
     fresh: Option<Vec<crate::bgp::PeerStatus>>,
+    observed_at: chrono::DateTime<chrono::Utc>,
 }
 
 async fn observe_peers(state: &AppState) -> PeerObservation {
@@ -327,6 +332,7 @@ async fn observe_peers(state: &AppState) -> PeerObservation {
         ),
         None => None,
     };
+    let observed_at = chrono::Utc::now();
     match observation {
         None => PeerObservation {
             bgp_map: std::collections::HashMap::new(),
@@ -336,6 +342,7 @@ async fn observe_peers(state: &AppState) -> PeerObservation {
             },
             router_sessions: RouterSessionsHealth::unavailable("unknown"),
             fresh: None,
+            observed_at,
         },
         Some(Ok(sessions)) => {
             let router_sessions = RouterSessionsHealth::from_peers(&sessions);
@@ -351,6 +358,7 @@ async fn observe_peers(state: &AppState) -> PeerObservation {
                 },
                 router_sessions,
                 fresh: Some(sessions),
+                observed_at,
             }
         }
         Some(Err(error)) => {
@@ -363,6 +371,7 @@ async fn observe_peers(state: &AppState) -> PeerObservation {
                 },
                 router_sessions: RouterSessionsHealth::unavailable("error"),
                 fresh: None,
+                observed_at,
             }
         }
     }
@@ -449,6 +458,7 @@ pub async fn health_detail(
     require_auth(&principal)?;
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
+    let health_pop = state.settings.pop.clone();
     let (peers, daemon, count, scrubbers, withdrawal_backlog) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
@@ -456,7 +466,7 @@ pub async fn health_detail(
             // Bound server work too: dropping the SQLx future alone can
             // leave the pool's release ping waiting for a blocked COUNT.
             let repo = state.repo.clone().for_bounded_reads(deadline)?;
-            repo.count_active_health().await
+            repo.count_active_health(&health_pop).await
         }),
         async {
             if state.settings.scrubber.enabled {
@@ -481,13 +491,13 @@ pub async fn health_detail(
             None
         }
     };
-    let active = active_counts.map(|counts| counts.total);
+    let active_mitigations = active_counts.map(|counts| counts.total);
     let withdrawal_backlog = withdrawal_backlog.unwrap_or_else(|_| {
         tracing::warn!("withdrawal backlog health check timed out");
         WithdrawalBacklogHealth::unknown()
     });
     let vpn_families = observe_vpn_families(&state);
-    let now = chrono::Utc::now();
+    let now = peers.observed_at;
     let fresh_sessions = peers.fresh.as_deref();
     // Read from the reconciler's snapshot: health never reads export itself.
     // Compare listed peers with the fresh session read so stale export is not
@@ -510,8 +520,9 @@ pub async fn health_detail(
     });
     let lease = state.lease.as_ref().map(|lease| lease.health());
     let mut reasons = Vec::new();
-    if state.fence.is_active() {
-        if active.is_none() {
+    let fence_active = state.fence.is_active();
+    if fence_active {
+        if active_mitigations.is_none() {
             reasons.push(HealthReason {
                 code: "database_unavailable".into(),
                 message: "Active mitigation count could not be read; see database and the controller log.".into(),
@@ -614,7 +625,7 @@ pub async fn health_detail(
             });
         }
     }
-    let status = if !state.fence.is_active() {
+    let status = if !fence_active {
         "standby"
     } else if reasons.is_empty() {
         "healthy"
@@ -629,8 +640,8 @@ pub async fn health_detail(
         pop: state.settings.pop.clone(),
         uptime_seconds: state.start_time.elapsed().as_secs(),
         bgp_sessions: peers.bgp_map,
-        active_mitigations: active,
-        database: if active.is_some() {
+        active_mitigations,
+        database: if active_mitigations.is_some() {
             "connected"
         } else {
             "error: unavailable"
@@ -763,17 +774,18 @@ async fn health_count_query_plan_uses_live_expiry_index_with_finished_rows() {
     .await
     .unwrap();
     let repo = crate::db::Repository::new(pool.clone());
-    let counts = repo.count_active_health().await.unwrap();
+    let counts = repo.count_active_health("test-pop").await.unwrap();
     assert_eq!(counts.total, 200);
     assert_eq!(counts.non_dry_run, 190);
     let plan: Vec<(String,)> = sqlx::query_as(
         r#"
         EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
-        SELECT COUNT(*), COUNT(*) FILTER (WHERE origin_mode IS DISTINCT FROM 'dry-run')
+        SELECT COUNT(*), COUNT(*) FILTER (WHERE pop = $1 AND origin_mode IS DISTINCT FROM 'dry-run')
         FROM mitigations
         WHERE status IN ('active', 'escalated')
         "#,
     )
+    .bind("test-pop")
     .fetch_all(&pool)
     .await
     .unwrap();

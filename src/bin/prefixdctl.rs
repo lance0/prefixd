@@ -1631,6 +1631,10 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                                 human_text(&down.state)
                             );
                         }
+                        let more = enabled.saturating_sub(established).saturating_sub(32);
+                        if more > 0 {
+                            println!("  and {more} more");
+                        }
                     }
                     "no_peers" => println!("  No BGP peers configured"),
                     "unknown" => println!("  Router session state unknown"),

@@ -6,6 +6,8 @@
 //! sends no speaker mutation and refuses mutation requests.
 
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -59,6 +61,8 @@ pub struct ControllerFence {
     loss_epoch: AtomicU64,
     /// Monotonic start of this tenure, for first-sample monitoring grace.
     active_since: std::sync::Mutex<tokio::time::Instant>,
+    #[cfg(test)]
+    pub(crate) active_reads: AtomicUsize,
 }
 
 impl ControllerFence {
@@ -68,10 +72,14 @@ impl ControllerFence {
             active: watch::Sender::new(active),
             loss_epoch: AtomicU64::new(0),
             active_since: std::sync::Mutex::new(tokio::time::Instant::now()),
+            #[cfg(test)]
+            active_reads: AtomicUsize::new(0),
         }
     }
 
     pub fn is_active(&self) -> bool {
+        #[cfg(test)]
+        self.active_reads.fetch_add(1, Ordering::Relaxed);
         *self.active.borrow()
     }
 
