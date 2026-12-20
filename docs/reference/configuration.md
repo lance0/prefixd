@@ -818,10 +818,11 @@ victims are matched as IPv4 and it would never protect the host.
 
 ### Correlation
 
-At startup and reload, a present `correlation.yaml` takes precedence over the
-inline `correlation` section in `prefixd.yaml`. Startup still validates the main
-settings file first. Only a missing standalone file falls back to the inline
-section; malformed, invalid or unreadable standalone configuration fails loading.
+Startup, reload and `prefixd --check` use `correlation.yaml` when present.
+They still check the fields of inline `correlation` in `prefixd.yaml`, but
+only the active adapters need their secrets in the environment. Only an
+absent `correlation.yaml` selects inline settings. A dangling symlink,
+unreadable file or invalid configuration stops loading.
 The authenticated correlation editor saves to this standalone file, so saved
 changes also survive a daemon restart.
 
@@ -1033,8 +1034,8 @@ correlation:
 | `fields.bps` / `fields.pps` | no | JSONPath | Numbers |
 | `fields.confidence` | no | JSONPath | Number; scaled via `confidence_scale`, clamped to `[0,1]` |
 | `fields.source_id` | no | JSONPath | String/number; becomes `event_id` with optional prefix |
-| `fields.top_dst_ports` | no | JSONPath | Array of port numbers |
-| `fields.top_src_ports` | no | JSONPath | Array of UDP source ports (0–65535, at most 64), ranked by the detector. Read on bans only; any other value is a per-event error. Policy keeps ports in the [reflector-port library](#amplification) |
+| `fields.top_dst_ports` | no | JSONPath | On bans, select one array of integer destination ports (0–65535). Missing, `null` or `[]` means no ports reported. A bad entry or multiple matches reject the event. Ignored on unban. |
+| `fields.top_src_ports` | no | JSONPath | Same format and ban-only checks as `top_dst_ports`. Report at most 64 UDP source ports in detector rank order. Policy keeps ports in the [reflector-port library](#amplification) |
 | `fields.action` | no | JSONPath | `ban` (default) or `unban` |
 | `vector_map` | no | map | Raw detector string → prefixd vector name (`udp_flood`, `udp_amplification`, `syn_flood`, `ack_flood`, `icmp_flood`, `unknown`) |
 | `default_vector` | no | string | Fallback when vector missing or not in map |
@@ -1978,9 +1979,12 @@ bgp:
     bearer_token_env: "PREFIXD_RUSTBGPD_TOKEN"
 ```
 
-Startup and reload refuse any `prefixd.yaml` or `alerting.yaml` string value
-written entirely as `${...}`, naming its key, because it would otherwise be used
-literally. A value that only contains `${`, such as `pa${ss`, loads as written.
+Startup, reload and `prefixd --check` reject a string written entirely as
+`${...}` in `prefixd.yaml` or `alerting.yaml`, naming its key. A value that
+only contains `${`, such as `pa${ss`, loads as written. When `alerting.yaml`
+replaces inline alerting, only the replacement gets destination, placeholder
+and environment-variable checks. The whole `prefixd.yaml` must still parse
+and must not contain removed keys or events.
 
 ---
 
@@ -1994,8 +1998,12 @@ literally. A value that only contains `${`, such as `pa${ss`, loads as written.
   section of `prefixd.yaml`
 - alerting, from `alerting.yaml` only
 
-Every present file, including `prefixd.yaml`, is loaded and validated before any
-section is published. A failed reload leaves all of them unchanged. Every other
+Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`, just
+like startup. Only `alerting.yaml` and `correlation.yaml` may be absent.
+A missing directory, dangling symlink or unreadable file stops reload.
+The error names the file and every running section stays
+unchanged. When `correlation.yaml` replaces inline correlation, reload checks
+inline fields but does not look up unused adapter secrets. Every other
 `prefixd.yaml` key, including `alerting` when there is no `alerting.yaml`, is
 read only at startup; the response's `restart_required` lists the ones that
 differ from the running settings. Reload still refuses inline `alerting` that

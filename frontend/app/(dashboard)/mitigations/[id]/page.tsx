@@ -12,6 +12,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Check, Copy, FileText, AlertTriangle, Terminal, CheckCircle2, Info } from "lucide-react"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
+import { WithdrawalPendingCard, WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { OriginTag, StatusPill, Tag } from "@/components/dashboard/status-pill"
 import { Field, FieldList } from "@/components/dashboard/field"
@@ -73,6 +74,14 @@ function BlackholeRouteCard({ mitigation }: { mitigation: Mitigation }) {
   )
 }
 
+function RefreshFailureNotice() {
+  return (
+    <p role="alert" className="text-sm text-destructive">
+      Could not refresh. This information may be out of date.
+    </p>
+  )
+}
+
 export default function MitigationDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { formatTime } = useTimeFormat()
   const { id } = use(params)
@@ -89,7 +98,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
   const { data: inventory } = useConfigInventory()
 
   // Rules one event produced share triggering_event_id (ADR 028); list them as siblings.
-  const { data: victimMitigations } = useMitigations(mitigation ? { victim_ip: mitigation.victim_ip, limit: 100 } : null)
+  const { data: victimMitigations, error: victimMitigationsError } = useMitigations(mitigation ? { victim_ip: mitigation.victim_ip, limit: 100 } : null)
 
   const siblings = (victimMitigations?.mitigations ?? []).filter(
     (other) => mitigation && other.triggering_event_id === mitigation.triggering_event_id && other.mitigation_id !== mitigation.mitigation_id,
@@ -213,6 +222,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
           meta={
             <>
               <StatusBadge status={mitigation.status} />
+              <WithdrawalPendingPill pending={mitigation.withdrawal_pending} now={now} />
               <OriginTag origin={mitigation.origin_mode} showUnknown />
               <DivertedIndicator host={mitigation.victim_ip} scope={mitigation.vpn_scope?.identity ?? null} pop={mitigation.pop} showUnknown />
               <ActionBadge actionType={mitigation.action_type} rateBps={mitigation.rate_bps} dscp={mitigation.dscp} />
@@ -253,6 +263,8 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
             </>
           }
         />
+
+        {mitigationError && mitigation && <RefreshFailureNotice />}
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           <div className="space-y-6 lg:col-span-2">
@@ -325,16 +337,22 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
             </Card>
             )}
 
-            {siblings.length > 0 && (
+            {(siblings.length > 0 || (victimMitigationsError && victimMitigations)) && (
               <Card data-testid="sibling-rules">
                 <CardHeader>
                   <CardTitle>Other rules from this event</CardTitle>
                 </CardHeader>
                 <CardContent>
+                  {victimMitigationsError && victimMitigations && (
+                    <div className="mb-3">
+                      <RefreshFailureNotice />
+                    </div>
+                  )}
                   <ul className="space-y-2">
                     {siblings.map((sibling) => (
                       <li key={sibling.mitigation_id} className="flex flex-wrap items-center gap-2 text-sm">
                         <StatusBadge status={sibling.status} />
+                        <WithdrawalPendingPill pending={sibling.withdrawal_pending} now={now} />
                         <ActionBadge actionType={sibling.action_type} rateBps={sibling.rate_bps} dscp={sibling.dscp} />
                         <Link href={`/mitigations/${sibling.mitigation_id}`} className="min-w-0 break-words rounded-sm hover:underline">
                           {describeMatch(sibling)}
@@ -440,6 +458,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
           </div>
 
           <div className="space-y-6">
+            <WithdrawalPendingCard pending={mitigation.withdrawal_pending} now={now} />
             <Card>
               <CardHeader>
                 <CardTitle>Customer</CardTitle>

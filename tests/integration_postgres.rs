@@ -1807,6 +1807,7 @@ playbooks:
 
     // Create context with our config dir
     let ctx = TestContext::with_config_dir(temp_dir.path()).await;
+    common::reload::complete(temp_dir.path(), &ctx.state.settings);
 
     // Verify initial state
     {

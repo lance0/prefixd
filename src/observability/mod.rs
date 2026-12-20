@@ -4,6 +4,24 @@ pub mod metrics;
 pub use audit::*;
 pub use metrics::*;
 
+/// Human-readable duration in days, hours and minutes.
+pub fn format_duration(seconds: i64) -> String {
+    if seconds <= 0 {
+        return "0m".to_string();
+    }
+    let days = seconds / 86400;
+    let hours = (seconds % 86400) / 3600;
+    let minutes = (seconds % 3600) / 60;
+
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
 use tracing::Metadata;
 use tracing_subscriber::{
     EnvFilter,

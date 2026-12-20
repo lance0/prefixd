@@ -74,7 +74,7 @@ describe("list states", () => {
 
     const group = screen.getByRole("group", { name: "Status" })
     expect(within(group).getAllByRole("button").map((button) => button.textContent?.trim().toLowerCase()))
-      .toEqual(["active", "expired", "withdrawn"])
+      .toEqual(["active", "expired", "withdrawn", "withdrawing"])
     expect(within(group).queryByRole("button", { name: "pending" })).not.toBeInTheDocument()
     expect(within(group).queryByRole("button", { name: "rejected" })).not.toBeInTheDocument()
     expect(within(group).queryByRole("button", { name: "escalated" })).not.toBeInTheDocument()

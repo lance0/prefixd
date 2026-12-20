@@ -744,7 +744,7 @@ pub async fn generate_incident_report(
                 m.match_criteria.dst_prefix,
                 report_match(&m.match_criteria),
                 m.expires_at.to_rfc3339(),
-                format_duration(duration_secs),
+                crate::observability::format_duration(duration_secs),
             ));
         }
         md.push('\n');
@@ -883,23 +883,6 @@ fn format_pps(pps: i64) -> String {
         format!("{}K pps", pps / 1_000)
     } else {
         format!("{} pps", pps)
-    }
-}
-
-fn format_duration(seconds: i64) -> String {
-    if seconds <= 0 {
-        return "0m".to_string();
-    }
-    let days = seconds / 86400;
-    let hours = (seconds % 86400) / 3600;
-    let minutes = (seconds % 3600) / 60;
-
-    if days > 0 {
-        format!("{}d {}h", days, hours)
-    } else if hours > 0 {
-        format!("{}h {}m", hours, minutes)
-    } else {
-        format!("{}m", minutes)
     }
 }
 

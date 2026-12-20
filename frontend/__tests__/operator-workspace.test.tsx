@@ -74,6 +74,19 @@ describe("active mitigation worklist", () => {
     expect(screen.getByRole("link", { name: "198.51.100.0/24 → any" })).toHaveAttribute("href", "/mitigations/rule-1")
   })
 
+  it("shows the pending withdrawal state on the overview worklist", () => {
+    render(<ActiveMitigationsMini mitigations={[{
+      ...mitigation,
+      withdrawal_pending: {
+        requested_at: "2026-10-18T11:59:30Z",
+        operation_id: "op-overview",
+        actor: "alice",
+        reason: "alice: false positive",
+      },
+    }]} />)
+    expect(screen.getByText(/Withdrawal pending since/)).toBeInTheDocument()
+  })
+
   it("does not infer confidence or one source from a mitigation without correlation", () => {
     render(<ActiveMitigationsMini mitigations={[mitigation]} />)
     expect(screen.getByText(/Sources unavailable · Confidence: Unavailable/)).toBeInTheDocument()

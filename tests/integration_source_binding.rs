@@ -1453,8 +1453,7 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
             serde_json::to_string(&running).unwrap(),
         )
         .unwrap();
-        std::fs::write(dir.path().join("inventory.yaml"), r#"{"customers":[]}"#).unwrap();
-        std::fs::write(dir.path().join("playbooks.yaml"), r#"{"playbooks":[]}"#).unwrap();
+        common::reload::complete(dir.path(), &running);
         std::fs::write(dir.path().join("correlation.yaml"), &document).unwrap();
         let startup = prefixd::config::AppConfig::load(dir.path())
             .err()
@@ -1471,15 +1470,11 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
             assert!(!text.contains(LONG_SECRET) && !text.contains("short-secret-value"));
         }
 
-        // Reload: a running controller with the same prefixd.yaml, reading
-        // only correlation.yaml.
+        // Reload against the same settings and standalone correlation.
         let f = fixture_with(running.clone(), Arc::new(MockRepository::new())).await;
         let mut state = f.state.clone();
         drop(f);
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
-        for file in ["prefixd.yaml", "inventory.yaml", "playbooks.yaml"] {
-            std::fs::remove_file(dir.path().join(file)).unwrap();
-        }
         let reload = state.reload_config().await.unwrap_err().to_string();
         assert!(reload.contains(wanted), "{label} reload: {reload}");
         assert!(
@@ -2158,6 +2153,7 @@ async fn reload_checks_the_correlation_against_the_next_prefixd_yaml() {
             serde_json::to_string(&next).unwrap(),
         )
         .unwrap();
+        common::reload::complete(dir.path(), &next);
         std::fs::write(dir.path().join("correlation.yaml"), &document).unwrap();
         let f = fixture_with(running, Arc::new(MockRepository::new())).await;
         let mut state = f.state.clone();

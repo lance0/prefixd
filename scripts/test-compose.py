@@ -2,6 +2,8 @@
 """Check profile isolation and missing-only initialization using the built image.
 
 PREFIXD_TEST_QUICKSTART=1 also starts the rustbgpd stack in a disposable project.
+PREFIXD_TEST_ROUTER=1 also peers that stack with a directly connected FRR router,
+inside a disposable Docker host (privileged Docker-in-Docker).
 """
 
 import json
@@ -53,10 +55,10 @@ def docker(*args, check=True, env=None):
 
 
 class Profiles(unittest.TestCase):
-    def model(self, profile, *, host_inventory=False, env=None):
+    def model(self, profile, *, overlay=None, env=None):
         files = ["-f", "docker-compose.yml"]
-        if host_inventory:
-            files += ["-f", "docker-compose.inventory.yml"]
+        if overlay:
+            files += ["-f", overlay]
         run_env = None if env is None else {**env, "POSTGRES_PASSWORD": DB_PASSWORD}
         return json.loads(
             docker(
@@ -265,7 +267,7 @@ class Profiles(unittest.TestCase):
         for profile in ("rustbgpd", "gobgp"):
             with self.subTest(profile=profile):
                 base = self.model(profile)["services"]
-                services = self.model(profile, host_inventory=True)["services"]
+                services = self.model(profile, overlay="docker-compose.inventory.yml")["services"]
                 self.assertEqual(services.keys(), base.keys())
                 selected = f"prefixd-{profile}"
                 for name, service in services.items():
@@ -278,6 +280,22 @@ class Profiles(unittest.TestCase):
                 self.assertTrue(inventory["read_only"])
                 self.assertFalse(inventory["bind"].get("create_host_path", False))
                 self.assertEqual(mounts, {v["target"]: v for v in base[selected]["volumes"]})
+
+    def test_router_overlay_changes_only_the_rustbgpd_speaker(self):
+        for profile in ("rustbgpd", "gobgp"):
+            with self.subTest(profile=profile):
+                base = self.model(profile)["services"]
+                services = self.model(profile, overlay="docker-compose.router.yml")["services"]
+                speaker = services.pop("rustbgpd", None)
+                if profile == "gobgp":
+                    self.assertIsNone(speaker)
+                else:
+                    before = base.pop("rustbgpd")
+                    self.assertEqual(speaker["network_mode"], "host")
+                    self.assertFalse(speaker.get("ports"))
+                    for key in ("image", "command", "volumes", "healthcheck"):
+                        self.assertEqual(speaker[key], before[key])
+                self.assertEqual(services, base)
 
     def test_every_service_has_bounded_logging(self):
         seen = set()
@@ -633,6 +651,253 @@ class Quickstart(unittest.TestCase):
             raise
         finally:
             compose("down", "--volumes")
+
+
+# A Docker host of its own, so that host networking and port 179 never touch the
+# machine that runs the test. FRR matches the interop labs' pin.
+HOST_IMAGE = (
+    "docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c"
+)
+FRR_IMAGE = (
+    "quay.io/frrouting/frr:10.7.1"
+    "@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2"
+)
+
+
+@unittest.skipUnless(
+    os.environ.get("PREFIXD_TEST_ROUTER") == "1", "starts a privileged Docker host"
+)
+class DirectRouter(unittest.TestCase):
+    """An eBGP router on the host's own subnet: no session through the published
+    port, and one per address family with docker-compose.router.yml."""
+
+    SERVICES = ("init", "postgres", "rustbgpd", "prefixd-rustbgpd")
+    HOST = ("198.51.100.10", "2001:db8:0:10::10")
+    ROUTER = ("198.51.100.9", "2001:db8:0:10::9")
+
+    def until(self, what, probe, seconds=60):
+        deadline = time.monotonic() + seconds
+        while not (value := probe()):
+            if time.monotonic() > deadline:
+                self.fail(f"{what} did not happen within {seconds}s")
+            time.sleep(0.5)
+        return value
+
+    def compose(self, *args, files=None, stdin=None, check=True):
+        env = self.env if files is None else {**self.env, "COMPOSE_FILE": ":".join(files)}
+        result = subprocess.run(
+            ["docker", "compose", *args],
+            cwd=self.root,
+            env=env,
+            input=stdin,
+            text=True,
+            capture_output=True,
+            timeout=180,
+        )
+        if check and result.returncode:
+            self.fail(f"docker compose {args}: {result.stdout}\n{result.stderr}")
+        return result.stdout
+
+    def vtysh(self, command):
+        """FRR's JSON answer. A failed read raises; it is never an empty table."""
+        return json.loads(docker("exec", self.router, "vtysh", "-c", command).stdout)
+
+    def router_started(self):
+        """Only this wait accepts a failed read: bgpd is still starting."""
+        command = ("vtysh", "-c", "show bgp neighbors json")
+        result = docker("exec", self.router, *command, check=False)
+        return result.returncode == 0 and set(self.HOST) <= json.loads(result.stdout).keys()
+
+    def established(self):
+        """The host addresses that FRR holds an Established session with."""
+        neighbors = self.vtysh("show bgp neighbors json")
+        return {a for a in self.HOST if neighbors[a]["bgpState"] == "Established"}
+
+    def time_exceeded(self):
+        """ICMP time-exceeded messages the router has received."""
+        lines = docker("exec", self.router, "cat", "/proc/net/snmp").stdout.splitlines()
+        names, values = (line.split() for line in lines if line.startswith("Icmp:"))
+        return int(values[names.index("InTimeExcds")])
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        name = f"pfx-ebgp-{uuid.uuid4().hex[:12]}"
+        self.host, self.router = f"{name}-host", f"{name}-router"
+        shutil.copytree(ROOT / "configs", self.root / "configs")
+        (self.root / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/compose-bootstrap.sh", self.root / "scripts")
+        for file in ("docker-compose.yml", "docker-compose.router.yml"):
+            shutil.copy(ROOT / file, self.root)
+
+        speaker = self.root / "configs/rustbgpd.toml"
+        text = speaker.read_text()
+        start = text.index("[[neighbors]]")
+        peers = [text[start:].replace("192.0.2.1", address) for address in self.ROUTER]
+        speaker.write_text(text[:start] + "\n".join(peers))
+        router = ["router bgp 65001", "no bgp ebgp-requires-policy", "no bgp default ipv4-unicast"]
+        for address in self.HOST:
+            # No ebgp-multihop: FRR sends TTL 1, like a router's default.
+            router += [
+                f"neighbor {address} remote-as 65010",
+                f"neighbor {address} timers connect 2",
+            ]
+        for family in ("ipv4", "ipv6"):
+            router += [f"address-family {family} flowspec"]
+            router += [f"neighbor {address} activate" for address in self.HOST]
+            router += ["exit-address-family"]
+        (self.root / "frr.conf").write_text("\n".join(router) + "\n")
+
+        # docker save drops digests, so the inner host uses plain tags.
+        model = json.loads(
+            docker("compose", "--profile", "rustbgpd", "config", "--format", "json").stdout
+        )["services"]
+        images = {service: f"{name}/{service}:test" for service in self.SERVICES}
+        for service, tag in images.items():
+            source = model[service]["image"]
+            if docker("image", "inspect", source, check=False).returncode:
+                docker("pull", "--quiet", source)
+            docker("tag", source, tag)
+            self.addCleanup(docker, "rmi", tag, check=False)
+        (self.root / "images.yml").write_text(
+            json.dumps({"services": {s: {"image": tag} for s, tag in images.items()}})
+        )
+
+        docker(
+            *("network", "create", "--ipv6"),
+            *("--subnet", "198.51.100.0/28", "--gateway", "198.51.100.14"),
+            *("--subnet", "2001:db8:0:10::/64", "--gateway", "2001:db8:0:10::e"),
+            name,
+        )
+        self.addCleanup(docker, "network", "rm", name, check=False)
+        # Containers start with ip_unprivileged_port_start=0; a real host has 1024.
+        self.addCleanup(docker, "rm", "--force", "--volumes", self.host, check=False)
+        docker(
+            *("run", "--detach", "--privileged", "--name", self.host, "--network", name),
+            *("--ip", self.HOST[0], "--ip6", self.HOST[1]),
+            *("--sysctl", "net.ipv4.ip_unprivileged_port_start=1024"),
+            # Its entrypoint would mount /tmp over the shared directory below.
+            *("--tmpfs", "/tmp", "--volume", f"{self.root}:{self.root}"),
+            *(HOST_IMAGE, "dockerd", f"--group={os.getgid()}"),
+            f"--host=unix://{self.root}/docker.sock",
+        )
+        self.env = {
+            k: v for k, v in os.environ.items() if not k.startswith(("COMPOSE_", "POSTGRES_"))
+        }
+        self.env["DOCKER_HOST"] = f"unix://{self.root}/docker.sock"
+        self.until(
+            "the Docker host", lambda: not docker("info", check=False, env=self.env).returncode
+        )
+        with subprocess.Popen(
+            ["docker", "save", *images.values()], stdout=subprocess.PIPE
+        ) as saved:
+            subprocess.run(
+                ["docker", "load", "--quiet"],
+                stdin=saved.stdout,
+                env=self.env,
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+        self.assertEqual(saved.returncode, 0)
+
+        self.addCleanup(docker, "rm", "--force", "--volumes", self.router, check=False)
+        docker(
+            *("run", "--detach", "--name", self.router, "--network", name),
+            *("--ip", self.ROUTER[0], "--ip6", self.ROUTER[1]),
+            *("--cap-add", "NET_ADMIN", "--cap-add", "SYS_ADMIN"),
+            *("--volume", f"{self.root}/frr.conf:/etc/frr/frr.conf:ro"),
+            *("--volume", f"{ROOT}/lab/interop/configs/frr-daemons:/etc/frr/daemons:ro"),
+            FRR_IMAGE,
+        )
+        self.until("the router", self.router_started)
+
+    def test_router_overlay_peers_where_the_published_port_cannot(self):
+        # The bootstrap accepts the overlay through COMPOSE_FILE in .env.
+        (self.root / ".env").write_text(
+            "COMPOSE_FILE=docker-compose.yml:images.yml:docker-compose.router.yml\n"
+        )
+        subprocess.run(
+            ["scripts/compose-bootstrap.sh", "env", "rustbgpd"],
+            cwd=self.root,
+            env=self.env,
+            check=True,
+        )
+        try:
+            self.peer_and_mitigate()
+        except BaseException:
+            print(self.compose("logs", "--tail", "40", check=False))
+            raise
+
+    def peer_and_mitigate(self):
+        # Negative control: the default install, until both failures have shown.
+        default = ("docker-compose.yml", "images.yml")
+        self.compose("up", "-d", "--no-build", "prefixd-rustbgpd", files=default)
+        self.until("ICMP time exceeded at the router", lambda: self.time_exceeded() >= 5)
+        # Docker's proxy carries IPv6 to the IPv4-only container from the bridge.
+        self.until(
+            "an IPv6 connection from the wrong address",
+            lambda: "inbound connection from unknown peer" in self.compose("logs", "rustbgpd"),
+        )
+        self.assertEqual(self.established(), set())
+
+        # Adding the overlay to the running install fixes both sessions.
+        self.compose("up", "-d", "--no-build", "prefixd-rustbgpd")
+        self.until("both sessions", lambda: self.established() == set(self.HOST))
+
+        # rustbgpd is UID 999 with CAP_NET_BIND_SERVICE alone, and adds no
+        # management listener outside loopback.
+        status = self.compose("exec", "-T", "rustbgpd", "cat", "/proc/1/status")
+        self.assertRegex(status, r"(?m)^Uid:\t999\t999\t999\t999$")
+        for capabilities in ("CapEff", "CapPrm", "CapBnd"):
+            self.assertRegex(status, rf"(?m)^{capabilities}:\t0000000000000400$")
+        listeners = docker("exec", self.host, "netstat", "-ltn").stdout
+        self.assertEqual(
+            {a for a in re.findall(r"(?m)^tcp\s+\d+\s+\d+\s+(\S+)", listeners)}
+            - set(re.findall(r"127\.0\.0\.11:\d+", listeners)),
+            {"0.0.0.0:179", ":::179", "127.0.0.1:9179"},
+        )
+        neighbors = self.compose(
+            *("exec", "-T", "rustbgpd", "rbgp"),
+            *("--addr", "unix:///run/rustbgpd/grpc.sock", "neighbor"),
+        )
+        self.assertEqual(neighbors.count("Established"), 2, neighbors)
+
+        # prefixd still reaches the speaker over the socket volume.
+        controller = ("exec", "-T", "prefixd-rustbgpd", "prefixdctl")
+        self.until("a ready controller", lambda: self.ready())
+        token = self.compose(
+            *controller, "tokens", "create", "--name", "test", "--scope", "operator"
+        )
+
+        def ctl(*args):
+            return self.compose(
+                *("exec", "-T", "-e", "PREFIXD_TOKEN_FILE=/dev/stdin", "prefixd-rustbgpd"),
+                *("prefixdctl", "--format", "json", *args),
+                stdin=token,
+            )
+
+        def rules():
+            # FRR sends both keys for an empty table too.
+            table = self.vtysh("show bgp ipv4 flowspec json")
+            self.assertEqual(table["totalRoutes"], len(table["routes"]), table)
+            return set(table["routes"])
+
+        self.assertEqual(rules(), set())
+        created = ctl(
+            *("mitigations", "create", "203.0.113.10", "--protocol", "udp", "--dst-ports", "53"),
+            *("--ttl-seconds", "300", "--reason", "router overlay test"),
+        )
+        mitigation = re.search(r'"mitigation_id":\s*"([0-9a-f-]{36})"', created)
+        self.assertTrue(mitigation, created)
+        installed = self.until("the rule at the router", rules)
+        self.assertEqual(len(installed), 1, installed)
+        self.assertIn("203.0.113.10/32", installed.pop())
+        ctl("mitigations", "withdraw", mitigation[1], "--reason", "router overlay test")
+        self.until("the withdrawal at the router", lambda: not rules())
+        self.assertEqual(self.established(), set(self.HOST))
+
+    def ready(self):
+        status = self.compose("ps", "--format", "{{.Health}}", "prefixd-rustbgpd")
+        return status.strip() == "healthy"
 
 
 if __name__ == "__main__":
