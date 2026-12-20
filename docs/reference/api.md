@@ -1352,7 +1352,7 @@ while the controller is stopped.
 | 403 | A blackhole was requested without the Admin role, including by an operator or ingest token |
 | 409 | Scope already has an active canonical owner or pending withdrawal, or an untracked local route holds a blackhole's prefix, or another injection owner, or none, holds a FlowSpec rule's match |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, amplification match invariants and opt-ins, blackhole disabled, victim, TTL and quota checks, etc.) |
-| 500 | Database work timed out before commit (nothing was saved or sent), its outcome is unknown, or a later database operation failed after the admission was saved; refresh the mitigation and audit before retrying |
+| 500 | Database work timed out before commit (nothing was saved or sent), its outcome is unknown, or retiring a saved mitigation failed after an ownership refusal (the error names it); refresh the mitigation and audit before retrying |
 
 A rustbgpd ownership refusal includes `owner_mismatch`, `key_unowned` or
 `unspecified` in the `409` error text and the new row's local retirement audit
