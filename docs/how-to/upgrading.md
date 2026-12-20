@@ -670,14 +670,15 @@ with `max-size: "50m"` and `max-file: "4"` on every service (at most about
   [Log size](deployment.md#log-size) using `logging: !reset null` (requires
   Docker Compose v2.24.4 or newer) so both `driver: json-file` and its
   `max-size` / `max-file` options are removed (drivers such as `journald`
-  refuse `max-size` and fail to start containers). Verify with
-  `docker compose --profile rustbgpd config | grep -n -E 'logging:|max-size|max-file'`
-  (or `--profile gobgp`) that no output is printed.
+  refuse `max-size` and fail to start containers). Run the check in
+  [Log size](deployment.md#log-size) (it needs `jq`); it must print no
+  service names.
 
 Existing containers receive the new log configuration only when recreated. The
 next plain `docker compose up -d` after updating the checkout recreates every
-service, including PostgreSQL and the speaker, so BGP sessions drop, unleased
-rules leave routers' tables until announced again, and each recreated
+service, including PostgreSQL and the speaker, so BGP sessions drop, routers
+lose all of the speaker's rules, leased or not, until prefixd announces them
+again, and each recreated
 container's old logs are cleared. Plan a maintenance window.
 
 ## Source-bound ingest tokens

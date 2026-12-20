@@ -1403,14 +1403,16 @@ Then set `COMPOSE_FILE` in `.env` (append `:docker-compose.logging.yml` if
 COMPOSE_FILE=docker-compose.yml:docker-compose.logging.yml
 ```
 
-Verify that both `driver` and `options` (`max-size` / `max-file`) are gone for
-your profile (`rustbgpd` or `gobgp`):
+Verify that no service of your profile (`rustbgpd` or `gobgp`) still has a
+`logging` key. This needs `jq`. Do not grep the whole `config` output: it also
+prints the top-level `x-logging` block, which stays.
 
 ```bash
-docker compose --profile rustbgpd config | grep -n -E 'logging:|max-size|max-file'
+docker compose --profile rustbgpd config --format json | jq -r '.services | to_entries[] | select(.value.logging) | .key'
 ```
 
-Expect no output (exit status `1`). Manage log retention in your host driver or
+Expect no output. A service name in the output still has the shipped limits;
+add it to the override file. Manage log retention in your host driver or
 log collector instead.
 
 With `json-file` rotation enabled, Docker deletes the oldest lines when a
