@@ -1,3 +1,5 @@
+import { DEFAULT_REQUEST_TIMEOUT_MS } from "./api"
+
 // Use relative URL to proxy through Next.js API route
 const API_BASE = "/api/prefixd"
 
@@ -36,6 +38,7 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
     headers: { "Content-Type": "application/json" },
     credentials: "include", // Send cookies
     body: JSON.stringify(credentials),
+    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
   })
 
   if (!res.ok) {
@@ -56,6 +59,7 @@ export async function logout(): Promise<void> {
   await fetch(`${API_BASE}/v1/auth/logout`, {
     method: "POST",
     credentials: "include",
+    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
   })
 }
 
@@ -63,6 +67,7 @@ export async function getCurrentUser(): Promise<Operator | null> {
   try {
     const res = await fetch(`${API_BASE}/v1/auth/me`, {
       credentials: "include",
+      signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
     })
 
     if (!res.ok) {

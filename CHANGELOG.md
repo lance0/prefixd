@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Give dashboard API requests and nginx matching timeouts.** The dashboard
+  now ends API requests after 60 seconds by default, after 60 seconds plus 3
+  seconds per target, up to 290 seconds, for a bulk withdrawal, and after 70
+  seconds for an alert destination test. The shipped
+  `configs/nginx.conf` gives `/api/prefixd/` and `/v1/` a 600-second read
+  timeout and keeps `/v1/ws/feed` in its own long-lived location. If you keep
+  your own nginx or proxy configuration, add the `/api/prefixd/` location with
+  a 600-second read timeout; otherwise large bulk withdrawals are cut off after
+  the proxy's 60-second default and shown as unknown. Splitting the WebSocket
+  route is optional for your own configuration. See
+  [HTTPS via nginx](docs/how-to/deployment.md#https-via-nginx-recommended-for-production).
 - **Detector unban holds are opt-in.** `timers.unban_hold_seconds` and a
   playbook `unban_hold_seconds` hold a detector ban for at least that long
   after the latest ban, for routers that run FlowSpec before sampling
@@ -145,6 +156,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   both messages unchanged. A timed-out trigger request may still arrive at the
   provider after the resolve, and a configuration reload starts fresh ordering;
   see [current limits](docs/how-to/alerting.md#current-limits).
+- **Dashboard dialogs recover when a request gets no answer.** Dashboard API
+  requests use a 60-second default deadline, 60 seconds plus 3 seconds per
+  target, up to 290 seconds, for bulk withdrawal, and 70 seconds for alert
+  destination tests. A single or bulk withdrawal that passes its deadline
+  reports an unknown outcome instead of failed or withdrawn, re-enables Cancel
+  and retry, and lets the operator close the dialog. A create or extend that
+  times out or gets a 502/504 from a proxy prints an unknown outcome because
+  the rule may already have been changed; other dialogs that block closing
+  while saving also recover.
 - **Bulk withdraw shows its targets and results.** `Withdraw selected (N)`
   lists each target's scope, action and expiry when the dialog opens and marks
   changes after a refresh. You can retry failed or unanswered targets with the

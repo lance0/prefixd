@@ -8,8 +8,8 @@ import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowsp
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
-import { createMitigation, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
-import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { createMitigation, DEFAULT_REQUEST_TIMEOUT_MS, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -226,6 +226,91 @@ describe("manual rule dialog", () => {
   function fill(label: RegExp, value: string) {
     fireEvent.change(screen.getByLabelText(label), { target: { value } })
   }
+
+  it("shows an unsupported source prefix reason and sends no create", async () => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8, allow_src_prefix_match: true } }, loaded_at: createdAt }))
+    controller.route("GET", "/v1/health/detail", () => json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: false } } } }))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Source prefix/, "198.51.100.0/24")
+    fill(/^Reason/, "source filtered")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("This controller does not support source prefix matching.")
+    expect(alert).not.toHaveTextContent("The outcome is unknown")
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it("reports a network failure on the create itself as unknown", async () => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
+    controller.route("POST", "/v1/mitigations", () => Promise.reject(new TypeError("network offline")))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Reason/, "network lost")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent("network offline")
+  })
+
+  it("reports an unanswered create as unknown and lets the operator close the dialog", async () => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
+    const pending = deferred<Response>()
+    controller.route("POST", "/v1/mitigations", () => pending.promise)
+    const close = vi.fn()
+    renderApp(<FlowSpecRuleDialog open onOpenChange={close} />, { withoutAuth: true })
+    await settle()
+    vi.useFakeTimers()
+    const timeout = timeoutWithTestClock()
+
+    try {
+      fill(/^Destination IP or CIDR/, "203.0.113.10")
+      fill(/^Reason/, "unanswered create")
+      fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+      await act(async () => {})
+      expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled()
+
+      await act(() => vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS))
+      const alert = screen.getByRole("alert")
+      expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled()
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+      expect(close).toHaveBeenCalledWith(false)
+    } finally {
+      timeout.mockRestore()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([502, 504])("reports HTTP %i on create as unknown", async (status) => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
+    controller.route("POST", "/v1/mitigations", () => new Response("gateway error", { status }))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Reason/, "proxy failure")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error/)
+  })
+
+  it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s create response as unknown", async (_label, body) => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
+    controller.route("POST", "/v1/mitigations", () => new Response(body, { status: 200 }))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Reason/, "incomplete response")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error|Cannot read/)
+  })
 
   it("completes from the keyboard and posts the source ports", async () => {
     controller.route("GET", "/v1/health/detail", () => json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: true } } } }))
