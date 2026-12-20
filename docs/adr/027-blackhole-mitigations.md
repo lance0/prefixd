@@ -2,6 +2,14 @@
 
 ## Status
 
+**Amendment, 2026-12-20.** With rustbgpd 0.88.0 required, `blackhole_lease`
+reports backend support, not a successful lease listing. Configured leases
+still require successful owner recovery at startup. Gate detector blackholes
+on `blackhole.leased` as well as backend support unless the operator explicitly
+allows unleased detectors. An absent add outcome is unconfirmed, never success.
+Count all received rows against the fenced total for each unicast family
+before treating an inventory as complete.
+
 Accepted 2026-10-19, with the decisions recorded below. Nothing in this
 ADR is implemented yet. Extends
 [ADR 004](004-destination-prefix-32-only.md),

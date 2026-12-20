@@ -311,15 +311,18 @@ longer produced since 0.20.0; rows stored by 0.19 and earlier remain.
 prefixdctl mitigations get <id>
 
 # Example output:
-# ID:          abc123
-# Status:      Active
-# Customer:    acme
-# Destination: 203.0.113.10/32
-# Protocol:    UDP
-# Ports:       !53
-# Action:      police (10 Mbps)
-# TTL:         120s (expires in 45s)
-# Created:     2026-01-18T10:30:00Z
+# Mitigation ID:  01936b8e-7c4d-7000-8000-000000000001
+# Status:         active
+# Victim IP:      203.0.113.10/32
+# Vector:         udp_flood
+# Action:         police
+# Match:          udp dst 53
+# Scope:          global
+# Rate (bps):     10000000
+# Customer:       acme
+# Created:        2026-01-18T10:30:00Z
+# Expires:        2026-01-18T10:32:00Z
+# Scope Hash:     a1b2c3d4e5f67890
 ```
 
 `list` ends each row with a `MATCH` column, and `get` prints the same summary

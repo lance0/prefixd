@@ -114,7 +114,7 @@ impl Fake {
 }
 #[async_trait]
 impl FlowSpecWriter for Fake {
-    async fn validate_scope(&self, _: Option<&VpnFlowSpecIdentity>) -> Result<()> {
+    fn register_scope(&self, _: Option<&VpnFlowSpecIdentity>) -> Result<()> {
         Ok(())
     }
     async fn announce(&self, _: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {

@@ -91,8 +91,8 @@ command palette still need complete pagination.
 
 ## Later work
 
-[Directory sign-in](docs/adr/035-directory-group-mapping.md) for the dashboard is
-implemented but not released yet. It uses one OIDC issuer per installation. Live
+[Directory sign-in](docs/adr/035-directory-group-mapping.md) for the dashboard shipped
+in 0.29.0. It uses one OIDC issuer per installation. Live
 Entra, AD FS, production HTTPS and a full sign-in through nginx
 and the dashboard still need testing. Accepting a single string as the role claim
 also depends on what those issuers send. See the [setup guide](docs/how-to/oidc.md).

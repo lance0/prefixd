@@ -1049,6 +1049,92 @@ mod tests {
         );
     }
 
+    /// The removed escalation event is refused in `alerting.yaml` and in the
+    /// inline `alerting` section, globally and per destination, at startup and
+    /// by `prefixd --check`. The refusal names the key path and never a
+    /// neighboring secret.
+    #[test]
+    fn removed_escalated_event_is_rejected_by_check_and_startup() {
+        const CANARY: &str = "hunter2-canary";
+        let directory = fixture();
+        let alerting_path = directory.path().join("alerting.yaml");
+        let prefixd_path = directory.path().join("prefixd.yaml");
+
+        let assert_refusal = |check: &ConfigCheck, error: String, expected: &str| {
+            let joined = check.errors.join("\n");
+            assert!(joined.contains(expected), "{expected}: {joined}");
+            assert!(
+                joined.contains("`mitigation.escalated` was removed"),
+                "{joined}"
+            );
+            assert!(
+                joined.contains("empty global list matches all events"),
+                "{joined}"
+            );
+            assert!(!joined.contains(CANARY), "{joined}");
+            assert!(error.contains(expected), "{error}");
+            assert!(
+                error.contains("`mitigation.escalated` was removed"),
+                "{error}"
+            );
+            assert!(
+                error.contains("empty global list matches all events"),
+                "{error}"
+            );
+            assert!(!error.contains(CANARY), "{error}");
+        };
+
+        for (yaml, expected) in [
+            (
+                "events:\n  - mitigation.escalated\n".to_string(),
+                "alerting.yaml: events[0]:",
+            ),
+            (
+                format!(
+                    "destinations:\n  - type: generic\n    url: https://example.invalid/hook\n    \
+                     secret: {CANARY}\n    events:\n      - mitigation.created\n      \
+                     - mitigation.escalated\n"
+                ),
+                "alerting.yaml: destinations[0].events[1]:",
+            ),
+        ] {
+            std::fs::write(&alerting_path, &yaml).unwrap();
+            let check = AppConfig::check(directory.path());
+            assert!(!check.is_ok());
+            let error = format!("{:#}", AppConfig::load(directory.path()).unwrap_err());
+            assert_refusal(&check, error, expected);
+        }
+        std::fs::remove_file(&alerting_path).unwrap();
+
+        let base: serde_json::Value =
+            parse_yaml(&std::fs::read_to_string(&prefixd_path).unwrap()).unwrap();
+        for (alerting, expected) in [
+            (
+                serde_json::json!({"events": ["mitigation.escalated"]}),
+                "prefixd.yaml: alerting.events[0]:",
+            ),
+            (
+                serde_json::json!({
+                    "destinations": [{
+                        "type": "generic",
+                        "url": "https://example.invalid/hook",
+                        "secret": CANARY,
+                        "events": ["mitigation.created", "mitigation.escalated"],
+                    }],
+                }),
+                "prefixd.yaml: alerting.destinations[0].events[1]:",
+            ),
+        ] {
+            let mut document = base.clone();
+            document["alerting"] = alerting;
+            std::fs::write(&prefixd_path, serde_saphyr::to_string(&document).unwrap()).unwrap();
+            let check = AppConfig::check(directory.path());
+            assert!(!check.is_ok());
+            let error = format!("{:#}", AppConfig::load(directory.path()).unwrap_err());
+            assert_refusal(&check, error, expected);
+        }
+    }
+
     /// A file that fails to load does not hide the settings checks: an
     /// invalid inventory and the removed `bearer` mode are both reported.
     #[test]

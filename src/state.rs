@@ -53,14 +53,13 @@ pub struct AppState {
     pub export_evidence: crate::domain::ExportEvidenceStore,
     /// FlowSpec uses the same epoch-fenced snapshot contract as blackholes.
     pub flowspec_export_evidence: crate::domain::ExportEvidenceStore,
+    pub(crate) observations: crate::scheduler::operations::Observations,
     pub scrubber: crate::scrubber::ScrubberController,
     /// Set only when directory sign-in is configured.
     pub issuer: Option<crate::auth::oidc::IssuerAccess>,
     /// Bounded, per-category warnings for sign-in failures a client can
     /// repeat. Local to this controller; never keyed by client or input.
     pub sign_in_failures: Arc<crate::auth::SignInFailures>,
-    /// Bounded VPN family probes shared by health and admission pre-checks.
-    pub vpn_probes: crate::bgp::VpnProbeCache,
     /// Lifecycle clock (ADR 036). Production uses the system clock; tests
     /// install a manual one before sharing state.
     pub clock: Arc<dyn crate::clock::Clock>,
@@ -127,13 +126,13 @@ impl AppState {
             lease: None,
             export_evidence: Default::default(),
             flowspec_export_evidence: Default::default(),
+            observations: Default::default(),
             scrubber,
             issuer,
             sign_in_failures: Default::default(),
             db_pool,
             clock: Arc::new(crate::clock::SystemClock),
             config_dir,
-            vpn_probes: Default::default(),
             shutting_down: AtomicBool::new(false),
             speaker_binding: None,
         }))
@@ -230,18 +229,6 @@ impl AppState {
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
-    }
-
-    /// Admission pre-check through the shared probe cache. The writer still
-    /// probes fresh before each VPN mutation, so a cached result never
-    /// authorizes one (ADR 032).
-    pub async fn precheck_scope(
-        &self,
-        scope: Option<&crate::domain::VpnFlowSpecIdentity>,
-    ) -> Result<()> {
-        self.vpn_probes
-            .validate(self.announcer.as_ref(), scope)
-            .await
     }
 
     pub fn is_dry_run(&self) -> bool {

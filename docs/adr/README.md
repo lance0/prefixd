@@ -46,5 +46,6 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [036](036-unban-hold.md) | Hold detector unbans that FlowSpec blinds | Accepted | 2026-12-11 |
 | [037](037-sqlx-09-session-store-upgrade.md) | Upgrade to sqlx 0.9 and the matching session stack | Accepted | 2026-12-11 |
 | [038](038-lifecycle-database-budget.md) | Share one database budget across a lifecycle turn | Accepted (partially implemented) | 2026-12-20 |
+| [039](039-pause-automated-mitigations.md) | Pause automated mitigations per POP | Accepted (design only) | 2026-12-20 |
 
 ADRs are numbered sequentially as written. Retroactive ADRs (009-013) were documented on 2026-02-18 but dated to when the decision was originally made.

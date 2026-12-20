@@ -999,8 +999,7 @@ spelling is retained. `ttl_seconds` is the requested lifetime, not a reserved
 expiry; the optional `expires_at_cap` remains an absolute ceiling. `mode` is the
 configured controller mode. A global preview never saves an event, mitigation, audit
 entry or withdrawal, and never sends a speaker RPC or updates mutation counters.
-A scoped VPN preview runs at most one read-only family capability probe, and
-none when the family has a `supported` result from the last 10 s (see
+A scoped VPN preview also checks family support locally without a speaker RPC (see
 [VPN FlowSpec admission](#vpn-flowspec-admission)).
 It neither consumes nor reserves a quota/rate slot. Ordinary HTTP request
 metrics and rate limiting still apply.
@@ -3092,8 +3091,8 @@ paths return `404` without loading a session.
 The controller waits at most **5 seconds** for health detail, including
 authentication and session storage. If that deadline expires it returns `503`
 without operational details. After authentication, peer, database and scrubber
-reads run concurrently with a three-second limit alongside the shorter
-speaker probes. A timed-out observation degrades an active controller.
+reads run concurrently with a three-second limit alongside the two-second
+daemon probe. A timed-out observation degrades an active controller.
 `active_mitigations` is `null` if the database read fails or times out. Only
 a successful count can report zero. GoBGP RPC failures report the operation
 and gRPC code, not the remote message.
@@ -3138,7 +3137,7 @@ unchanged.
       "peer_observer": true,
       "daemon_health": true,
       "blackhole": true,
-      "blackhole_lease": false,
+      "blackhole_lease": true,
       "blackhole_export": true,
       "flowspec_export": true,
       "flowspec_match": {
@@ -3208,8 +3207,9 @@ prefixes and the [amplification matches](../adr/028-amplification-matches.md).
 Each is false when absent. Manual requests can select all these components;
 playbooks select amplification components only. `detector_unleased` is true
 when enforced detector blackholes run without the injection lease
-(`blackhole.enabled`, a nonempty `blackhole.detector_sources` and
-`blackhole_lease` false): if prefixd stops while the speaker runs, they stay
+(`blackhole.enabled`, a nonempty `blackhole.detector_sources` and either
+`blackhole.leased` off or `blackhole_lease` false). Leasing FlowSpec alone
+does not change this. If prefixd stops while the speaker runs, they stay
 announced until prefixd returns or an operator withdraws them. `lease` is
 present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
@@ -3592,7 +3592,7 @@ variable name in its `*_env` key, such as `routing_key_env`. Variable names are
 not secret; their values are never returned. See
 [alert destination secrets](configuration.md#alert-destination-secrets).
 
-**Per-destination events:** Each destination may include an optional `events` array to override the global event filter. If present, only those event types are sent to that destination. If absent or empty, the destination inherits the global `events` list. The `test` alert from the test endpoint ignores every filter and reaches each destination; `test` is not a filter value, and a save that lists it is refused. See ADR 017.
+**Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
 
 ### Update Alerting Config
 
@@ -3626,6 +3626,7 @@ Content-Type: application/json
 - URL host protections: `localhost`, `.localhost`, and literal private/local IPs (including `169.254.169.254`) are rejected
 - A `*_env` key must name a set, nonempty variable; URL checks apply to its value
 - A string value written entirely as `${...}` is rejected, naming its key; prefixd does not expand placeholders
+- For `mitigation.escalated`, the error identifies the filter path. List the events to keep or remove the destination. Clearing the list can widen delivery.
 
 **Error response (400):**
 
@@ -4093,7 +4094,7 @@ Update queries that depend on the previous label sets when upgrading.
 | `prefixd_announcements_total` | `backend`, `status` | Successful local add (`announced`) or completed withdrawal (`withdrawn`), for FlowSpec and blackholes |
 | `prefixd_announcements_latency_seconds` | `backend` (plus histogram `le`) | Latency recorded by the successful add and withdrawal paths |
 | `prefixd_bgp_session_up` | `backend`, `peer` | Last complete peer observation: `1` for Established, `0` for another known state |
-| `prefixd_speaker_capability` | `backend`, `capability` | `1` for an available capability, `0` for unavailable or unconfirmed |
+| `prefixd_speaker_capability` | `backend`, `capability` | `1` if the backend supports the capability, `0` otherwise |
 
 The selected backend's announcement counters and histogram start at zero.
 Every metrics scrape refreshes capabilities from local adapter state without a
@@ -4101,9 +4102,8 @@ speaker RPC. Capability values match health detail's `speaker.capabilities`:
 `rule_reader`, `peer_observer`, `daemon_health`, `blackhole`, `blackhole_lease`,
 `blackhole_export`, `flowspec_export`, `flowspec_source_prefix`, `flowspec_source_ports`,
 `flowspec_fragment`, `flowspec_packet_length` and `flowspec_tcp_flags` (the last five
-correspond to `flowspec_match` fields). Lease capability is `0` until a successful runtime
-probe confirms it, and returns to `0` if a lease RPC reports unsupported after
-a speaker rollback. Zero alone cannot distinguish unprobed from unsupported.
+correspond to `flowspec_match` fields). Lease capability identifies backend
+support even when leases are disabled. GoBGP reports `0`.
 Capability is availability, not current health, a live lease, export or router
 installation; use the separate lease-state and export series for those stages.
 
@@ -4117,7 +4117,53 @@ supported observer. The Grafana session panel uses an instant query so retired
 peers are not displayed from historical samples.
 
 `prefixd_controller_fence_active` is `1` while this controller holds its POP's
-fence and `0` in standby. Alert when no controller for a POP reports `1`.
+fence and `0` in standby. Alert when no controller for a fence domain reports
+`1`. Use a trusted scrape label `fence_domain` shared only by replicas for
+the same deployment, POP and speaker target.
+
+The following gauges have no application labels. `prefixd_operational_monitoring_enabled`
+is `1` in enforced mode and `0` in dry run or during shutdown.
+`prefixd_controller_draining` changes from `0` to `1` on shutdown, while
+the controller still holds its fence. `prefixd_observation_freshness_seconds`
+is the larger of 120 seconds and three reconciliation intervals. Other gauges
+below are absent on standby and until observed in the current fence tenure.
+Scrapes and health requests do not run the observations.
+
+| Metric | Meaning |
+|---|---|
+| `prefixd_operational_active_seconds` | Monotonic time since this controller acquired the fence. Resets on takeover, even if no scrape saw the intervening standby. |
+| `prefixd_withdrawal_sample_success` | Latest pending-request read succeeded (`1`) or failed (`0`), including timeout, unavailable spare connection or target mismatch. |
+| `prefixd_withdrawal_last_success_timestamp_seconds` | Unix time of the last successful read. |
+| `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
+| `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. Absent until a successful read starts after the first completed reconciliation pass of this tenure. |
+| `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |
+
+An independent task samples withdrawals every 15 seconds. It uses an idle
+connection first. With spare capacity it can spend up to 500 ms opening a
+connection within the 3-second sample limit. On error, count and age retain
+the last successful sample. Check the success flag and timestamp before using
+them. A pending request does not prove a route remains installed.
+
+If a request is dated after the database observation time, prefixd warns at
+most once every five minutes per active tenure. Check clock synchronization
+between the controller, database and Prometheus.
+
+Both `prefixd_speaker_observation` and `prefixd_reconciliation` have these
+suffixes:
+
+| Suffix | Meaning |
+|---|---|
+| `_last_completed_timestamp_seconds` | Unix time of the latest completed attempt or unsupported capability check. |
+| `_consecutive_failures` | Failed completions since the last success or fence acquisition. Slow passes do not reset the count. |
+| `_failure_span_seconds` | Monotonic seconds between the first and latest failure in that run, not time since the last scrape. |
+
+Unsupported peer observation omits the last two gauges. A complete read
+succeeds even with no peers or only Idle peers. Peer read failures do not
+themselves fail reconciliation. `prefixd_reconciliation_runs_total{status}`
+counts each finished pass once (`success` or `error`), including maintenance
+stages. Errors limited to collecting export evidence appear in the export
+metrics, not as pass failures.
+
 `prefixd_blackhole_detector_unleased` is `1` when enforced detector blackholes
 run without the rustbgpd injection lease, matching health detail's
 `speaker.detector_unleased`. The shipped
@@ -4444,7 +4490,7 @@ Authorization: Bearer <token>
 
 Returns the current operator's notification preferences. Preferences belong to
 an operator account, so both preference routes need a signed-in session; a
-token, an mTLS client and `none` mode get `403`. Defaults to all toasts enabled, no quiet hours. `quiet_hours_start` and `quiet_hours_end` are always present (as integers or `null`).
+token, an mTLS client and `none` mode get `403`. Defaults to all toasts enabled, no quiet hours. `quiet_hours_start` and `quiet_hours_end` are always present (as integers or `null`). Stored legacy `mitigation.escalated` mutes are omitted from `muted_events`; other mutes and quiet hours are preserved.
 
 **Response (operator with preferences):**
 
@@ -4487,7 +4533,7 @@ Updates the current operator's notification preferences. `muted_events` contains
 **Validation:**
 - `quiet_hours_start` and `quiet_hours_end` must both be present or both be `null` (no half-configured state)
 - `quiet_hours_start`/`quiet_hours_end` must be 0-23 if present
-- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `config.reloaded`, `guardrail.rejected`). Legacy `mitigation.escalated` is still accepted so saved preferences load. `mitigation.escalated` and `guardrail.rejected` never fire and the dashboard offers neither; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
+- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `config.reloaded`, `guardrail.rejected`). `mitigation.escalated` was removed and is refused, alone or mixed, with `400` and `{"errors": ["..."]}` guidance to remove it from `muted_events` while keeping the other mutes and settings. `guardrail.rejected` never fires and the dashboard does not offer it; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
 
 ---
 
@@ -4636,20 +4682,10 @@ Operators; creation requires Administrator. See the
 
 Authenticated `speaker.vpn_families` health entries report `family`, a
 `supported`, `unsupported` or `error` result, and `observed_at`, when the
-read-only probe behind it finished. Health probes each configured family at most
-once per 10 s window and returns that result, including an error, until the
-window ends; concurrent requests share one in-flight probe, bounded at 2 s.
-The probe runs to completion even if the request that started it disconnects.
-A transport/auth error or timeout remains an error, never `unsupported` or an
-empty result. Admission pre-checks reuse a `supported` result from the same
-window; any other result is probed again, and the speaker still probes before
-every VPN mutation. So within 10 s of a cached `supported`, a speaker that has
-just gone down no longer refuses a VPN mitigation before its intent is saved:
-the intent is saved, the speaker's own probe fails, and creation reports
-`"announcement_outcome": "unconfirmed"` with the intent retained. A scoped
-scrubber diversion is admitted and then latched as failed. A failed VPN
-announcement or diversion clears that family's cached result, so the next
-health request or pre-check probes again. Raw local inventory rules carry optional NLRI `scope` and rule
+controller checked local support for that configured family. This is not a
+daemon health check. If the speaker cannot accept a VPN announcement after
+admission, creation reports `"announcement_outcome": "unconfirmed"` and
+retains the intent. Raw local inventory rules carry optional NLRI `scope` and rule
 `route_targets`; these are local intent evidence, not router installation.
 
 Guarded VPN preview and creation use `POST /v1/vpn/diversions/preview` and

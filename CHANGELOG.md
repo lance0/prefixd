@@ -12,6 +12,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Allow an unknown active count.** Update `prefixdctl` and
   [health checks](docs/how-to/upgrading.md#after-0300) to accept
   `active_mitigations: null` when PostgreSQL cannot answer.
+- **Replace `mitigation.escalated` filters before upgrading.** Check both
+  `prefixd.yaml` and `alerting.yaml`. If this was the only event, choose
+  specific events or remove the destination. Clearing the list can enable
+  delivery. [Upgrade steps](docs/how-to/upgrading.md#remove-escalation-filters).
+- **Group Prometheus targets by fence domain.** When monitoring several
+  POPs or speaker targets, set `fence_domain` on each scrape target before
+  loading the [availability rules](docs/how-to/grafana.md#availability-alerts).
+- **Check speaker monitoring.** VPN family and lease capabilities now report
+  backend support, not successful RPCs. [Update log filters and health
+  checks](docs/how-to/upgrading.md#after-0300).
+- **Check enforced blackhole playbooks.** With no detector sources, a
+  blackhole step now passes startup validation on rustbgpd with
+  `blackhole.leased: true`, but save and reload refuse it with only FlowSpec
+  leased. With unleased blackholes enabled and detectors listed, startup
+  warns and `prefixd_blackhole_detector_unleased` reports `1` even when
+  FlowSpec is leased.
+- **Do not retry accepted VPN requests.** Preview can pass with the speaker
+  offline. Creation can save intent and return `202` for later reconciliation.
+- **Compose limits container logs with `json-file` by default.** Every service
+  in `docker-compose.yml` now sets `driver: json-file` (`max-size: "50m"`,
+  `max-file: "4"`; ~200 MB per service, ~1.6 GB per profile). The next plain
+  `docker compose up -d` after updating the checkout recreates every service,
+  including PostgreSQL and the speaker, so BGP sessions drop and routers lose
+  all of the speaker's rules, leased or not, until prefixd announces them
+  again; plan a maintenance window. If
+  `docker info --format '{{.LoggingDriver}}'` is not `json-file`, add the
+  `logging: !reset null` override (Docker Compose v2.24.4+) before recreating
+  containers. See
+  [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
+  and [Log size](docs/how-to/deployment.md#log-size).
+
+### Added
+
+- **Monitor withdrawal delays and stalled reconciliation.** The
+  [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
+  wait for a sample after the first pass before paging on old withdrawals.
+  During shutdown, a separate alert reports a stalled drain. Slow failed
+  passes still count toward repeated failures. Export evidence errors alone
+  no longer count as failed passes.
 
 ### Changed
 
@@ -19,6 +58,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See
   [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
+- **rustbgpd replies must confirm the result.** Blackhole adds without an
+  outcome remain unconfirmed. A missing page version or inconsistent row
+  count fails the entire blackhole inventory read.
 
 ### Fixed
 

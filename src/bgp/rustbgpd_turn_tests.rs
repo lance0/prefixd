@@ -53,8 +53,6 @@ struct Daemon {
     errors: Arc<Mutex<VecDeque<Status>>>,
     replied: Arc<AtomicUsize>,
     reply: Gate,
-    probe: Gate,
-    probes: Arc<AtomicUsize>,
 }
 
 impl Daemon {
@@ -148,21 +146,6 @@ fn generation() -> Option<pb::LeaseGeneration> {
     })
 }
 
-#[tonic::async_trait]
-impl pb::rib_service_server::RibService for Daemon {
-    async fn list_flow_spec_routes(
-        &self,
-        _: Request<pb::ListFlowSpecRequest>,
-    ) -> std::result::Result<Response<pb::ListFlowSpecResponse>, Status> {
-        self.probes.fetch_add(1, SeqCst);
-        self.probe.pass().await;
-        Ok(Response::new(pb::ListFlowSpecResponse {
-            received_view: true,
-            ..Default::default()
-        }))
-    }
-}
-
 struct Server(tokio::task::JoinHandle<()>);
 
 impl Drop for Server {
@@ -181,9 +164,6 @@ fn listen(daemon: &Daemon) -> (Connections, Server) {
     let incoming = futures_util::stream::poll_fn(move |context| accepted.poll_recv(context));
     let server = tonic::transport::Server::builder()
         .add_service(pb::injection_service_server::InjectionServiceServer::new(
-            daemon.clone(),
-        ))
-        .add_service(pb::rib_service_server::RibServiceServer::new(
             daemon.clone(),
         ))
         .serve_with_incoming(incoming);
@@ -377,8 +357,7 @@ async fn within<T>(work: impl Future<Output = T>) -> T {
         .expect("the handshake did not finish")
 }
 
-/// The turn or the mitigation ends before any work starts: no probe, no
-/// mutation, for every RPC under both policies.
+/// No mutation can start without authority, under either policy.
 #[tokio::test]
 async fn no_mutation_starts_without_a_live_turn_and_lifetime() {
     let daemon = Daemon::default();
@@ -401,57 +380,28 @@ async fn no_mutation_starts_without_a_live_turn_and_lifetime() {
     }
 }
 
-/// A VPN probe is slow. Whatever ends meanwhile is seen before the mutation.
-#[tokio::test]
-async fn nothing_is_sent_after_a_probe_that_outlived_its_authority() {
+/// Connection setup costs two seconds. The slow VPN add gets only the remainder.
+#[tokio::test(start_paused = true)]
+async fn a_bounded_mutation_shares_one_deadline_with_connection_setup() {
     let daemon = Daemon::default();
-    let (speaker, _server) = speaker(&daemon).await;
-    let scope = vpn();
-    for op in [Op::Add, Op::AddLeased, Op::Delete] {
-        for bounded in [false, true] {
-            for end in ENDS {
-                let case = format!("{op:?}, bounded {bounded}, {end:?}");
-                let scene = Scene::new(Duration::from_secs(600));
-                daemon.sent.lock().unwrap().clear();
-                daemon.probe.close();
-                let call = scene.run(&speaker, op, bounded, Some(&scope));
-                let end_during_probe = async {
-                    daemon.probe.entered.notified().await;
-                    end.apply(&scene);
-                    daemon.probe.open();
-                };
-                let (result, ()) = within(async { tokio::join!(call, end_during_probe) }).await;
-                assert_eq!(result.is_err(), end.stops(op), "{case}: {result:?}");
-                assert_eq!(daemon.sent().len(), usize::from(!end.stops(op)), "{case}");
-            }
-        }
-    }
-}
-
-/// A bounded call has one 3 s budget: a probe that used two of them leaves one
-/// for the mutation, not three.
-#[tokio::test]
-async fn a_bounded_mutation_shares_one_deadline_with_its_probe() {
-    let daemon = Daemon::default();
-    let (speaker, _server) = speaker(&daemon).await;
+    let (speaker, entered, open, _server) = queued_channel(&daemon).await;
     let scope = vpn();
     let scene = Scene::new(Duration::from_secs(600));
-    daemon.probe.close();
     daemon.reply.close();
-    tokio::time::pause();
     let started = tokio::time::Instant::now();
     let call = scene.run(&speaker, Op::Add, true, Some(&scope));
-    let slow_probe = async {
-        daemon.probe.entered.notified().await;
+    let connect = async {
+        entered.notified().await;
         tokio::time::advance(Duration::from_secs(2)).await;
-        daemon.probe.open();
+        open.send(()).unwrap();
+        daemon.reply.entered.notified().await;
     };
-    let (result, ()) = within(async { tokio::join!(call, slow_probe) }).await;
+    let (result, ()) = within(async { tokio::join!(call, connect) }).await;
     assert!(result.is_err());
     assert_eq!(daemon.sent().len(), 1, "the mutation was sent and held");
     let elapsed = started.elapsed();
     assert!(
-        elapsed >= Duration::from_secs(2)
+        elapsed >= GUARDED_RPC_DEADLINE
             && elapsed <= GUARDED_RPC_DEADLINE + Duration::from_millis(2),
         "{elapsed:?}"
     );
@@ -558,7 +508,7 @@ async fn a_later_owner_mismatch_never_hides_an_ambiguous_attempt() {
 }
 
 /// With a live turn and lifetime the policies are unchanged: three attempts
-/// 100 and 200 ms apart with a fresh probe each, one under a bounded policy,
+/// 100 and 200 ms apart, one under a bounded policy,
 /// and no retry of a status that says why it refused.
 #[tokio::test]
 async fn live_authority_keeps_the_retry_policy() {
@@ -596,8 +546,6 @@ async fn live_authority_keeps_the_retry_policy() {
         let elapsed = started.elapsed();
         tokio::time::resume();
         assert_eq!(daemon.sent().len(), attempts, "{case}");
-        let probes = if scope.is_some() { attempts } else { 0 };
-        assert_eq!(daemon.probes.load(SeqCst), probes, "{case}");
         let waited = Duration::from_millis(waited);
         assert!(
             elapsed >= waited && elapsed <= waited + Duration::from_millis(5),

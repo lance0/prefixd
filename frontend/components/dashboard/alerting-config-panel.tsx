@@ -12,7 +12,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, Send, CheckCircle2, XCircle, AlertCircle, Plus, Trash2, Pencil, Save, Undo2 } from "lucide-react"
 import { useAlertingConfig } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
+import { serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
 import { toast } from "sonner"
 import { cn } from "@/lib/utils"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
@@ -21,9 +21,10 @@ const DEST_TYPES = ["slack", "discord", "teams", "telegram", "pagerduty", "opsge
 
 type DestType = (typeof DEST_TYPES)[number]
 
-// mitigation.escalated, config.reloaded and guardrail.rejected are never sent
-// as alerts, so they are not offered. Stored filters that still list them are
-// kept on save and shown as badges.
+// config.reloaded and guardrail.rejected are never sent as alerts, so they
+// are not offered. Stored filters that still list them are kept on save and
+// shown as badges. mitigation.escalated was removed and is refused on load or
+// save with guidance, so it cannot appear in a loaded configuration.
 const EVENT_TYPES = [
   "mitigation.created",
   "mitigation.withdrawn",
@@ -378,7 +379,9 @@ export function AlertingConfigPanel() {
       discardDraft()
       toast.success("Alerting config saved and reloaded")
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Failed to save alerting config")
+      const message = e instanceof Error ? e.message : "Failed to save alerting config"
+
+      toast.error(serverErrors(message).join("; "))
     } finally {
       setSaving(false)
     }

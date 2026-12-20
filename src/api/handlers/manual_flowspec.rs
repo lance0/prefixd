@@ -76,8 +76,9 @@ pub struct FlowSpecAdmissionPreview {
     pub checked_at: DateTime<Utc>,
     /// The controller's configured operation mode, not evidence of enforcement.
     pub mode: String,
-    /// Candidate state remains unobserved. VPN preview probes family capability,
-    /// but cannot establish candidate ownership, acceptance, export or enforcement.
+    /// Candidate state remains unobserved. VPN preview checks backend scope
+    /// support locally, but cannot establish candidate ownership, acceptance,
+    /// export or enforcement.
     pub speaker_state: String,
     /// Present after input and inventory preparation, even if admission is refused.
     pub candidate: Option<FlowSpecAdmissionCandidate>,
@@ -446,8 +447,8 @@ async fn validate_manual_flowspec_on(
     let rule = super::flowspec_rule_for_admission(state, &mut mitigation)
         .map_err(AdmissionFailure::at(Capability))?;
     state
-        .precheck_scope(rule.nlri.scope.as_ref())
-        .await
+        .announcer
+        .register_scope(rule.nlri.scope.as_ref())
         .map_err(AdmissionFailure::at(Capability))?;
     Ok(mitigation)
 }
@@ -457,7 +458,7 @@ async fn validate_manual_flowspec_on(
     post,
     path = "/v1/mitigations/preview",
     tag = "mitigations",
-    description = "Side-effect-free manual discard/police admission snapshot. Requires Operator. Uses creation's preparation and safety checks. No capacity reservation, saved intent, audit or event. A global preview sends no speaker RPC; a VPN-scoped preview runs at most one read-only family capability probe, skipped while a supported result from the last 10 s is cached. Creation rechecks. This is not speaker acceptance, export or router enforcement. Like creation, requires the active controller.",
+    description = "Side-effect-free manual discard/police admission snapshot. Requires Operator. Uses creation's preparation and safety checks. No capacity reservation, saved intent, audit or event. A preview sends no speaker RPC; a VPN scope is checked locally for backend scope support. Creation rechecks. This is not speaker acceptance, export or router enforcement. Like creation, requires the active controller.",
     request_body = CreateMitigationRequest,
     responses(
         (status = 200, description = "Controller-side checks passed at checked_at; nothing was saved", body = FlowSpecAdmissionPreview),
@@ -597,12 +598,6 @@ mod tests {
         ) -> crate::error::Result<()> {
             Ok(())
         }
-        async fn validate_scope(
-            &self,
-            _scope: Option<&crate::domain::VpnFlowSpecIdentity>,
-        ) -> crate::error::Result<()> {
-            Ok(())
-        }
         async fn announce(
             &self,
             _rule: &FlowSpecRule,
@@ -634,10 +629,10 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl InjectionLeases for NoRpcSpeaker {
-        async fn live_lease(
-            &self,
-            _owner: &str,
-        ) -> crate::error::Result<Option<Option<LeaseGeneration>>> {
+        async fn incarnation(&self) -> crate::error::Result<u64> {
+            self.rpc()
+        }
+        async fn live_lease(&self, _owner: &str) -> crate::error::Result<Option<LeaseGeneration>> {
             self.rpc()
         }
         async fn renew_lease(
@@ -647,9 +642,6 @@ mod tests {
             _lease_seconds: u32,
         ) -> crate::error::Result<bool> {
             self.rpc()
-        }
-        fn lease_confirmed(&self) -> bool {
-            false
         }
     }
 

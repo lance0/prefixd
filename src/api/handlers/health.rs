@@ -49,12 +49,13 @@ pub struct HealthResponse {
 #[derive(Serialize, ToSchema)]
 pub struct SpeakerHealth {
     backend: &'static str,
-    /// Read-only VPN family probes for configured scopes, at most one per
-    /// family per 10 s window; `observed_at` dates each result.
+    /// Configured VPN families and local backend scope support;
+    /// `observed_at` is when health checked it, not a daemon read.
     vpn_families: Vec<VpnFamilyCapability>,
     capabilities: crate::bgp::SpeakerCapabilities,
-    /// Enforced detector blackholes run without the rustbgpd injection lease, so
-    /// they stay announced if prefixd stops while the speaker runs.
+    /// Enforced detector blackholes run without the rustbgpd injection lease
+    /// because `blackhole.leased` is off or the backend lacks support, so they
+    /// stay announced if prefixd stops while the speaker runs.
     detector_unleased: bool,
     /// The controller's injection lease, present with `blackhole.leased` or
     /// `bgp.rustbgpd.leased_flowspec`: its state, the last renewal, and the TTL
@@ -79,39 +80,40 @@ pub struct SpeakerHealth {
 #[derive(Serialize, ToSchema)]
 pub struct VpnFamilyCapability {
     family: crate::domain::VpnFlowSpecFamily,
-    /// supported, unsupported, or error; a transport failure or timeout is not unsupported.
+    /// supported, unsupported, or error from the local backend scope check.
     status: &'static str,
-    /// When the probe behind `status` finished; health reuses it for up to 10 s.
+    /// When health performed the local check; it performs a fresh check per request.
     observed_at: chrono::DateTime<chrono::Utc>,
 }
 
-async fn observe_vpn_families(state: &AppState) -> Vec<VpnFamilyCapability> {
+fn observe_vpn_families(state: &AppState) -> Vec<VpnFamilyCapability> {
     use crate::domain::VpnFlowSpecFamily::{Ipv4, Ipv6};
-    let probes = [Ipv4, Ipv6].into_iter().filter_map(|family| {
-        let (name, policy) = state
-            .settings
-            .bgp
-            .vpn_scopes
-            .iter()
-            .find(|(_, policy)| policy.family == family)?;
-        Some(async move {
-            let probe = match policy.snapshot(name) {
-                Ok(snapshot) => {
-                    state
-                        .vpn_probes
-                        .observe(state.announcer.clone(), &snapshot.identity)
-                        .await
-                }
-                Err(_) => crate::bgp::VpnProbe::error(),
+    [Ipv4, Ipv6]
+        .into_iter()
+        .filter_map(|family| {
+            let (name, policy) = state
+                .settings
+                .bgp
+                .vpn_scopes
+                .iter()
+                .find(|(_, policy)| policy.family == family)?;
+            let status = match policy.snapshot(name) {
+                Ok(snapshot) => match state.announcer.register_scope(Some(&snapshot.identity)) {
+                    Ok(()) => "supported",
+                    Err(crate::error::PrefixdError::UnsupportedFlowSpecScope { .. }) => {
+                        "unsupported"
+                    }
+                    Err(_) => "error",
+                },
+                Err(_) => "error",
             };
-            VpnFamilyCapability {
+            Some(VpnFamilyCapability {
                 family,
-                status: probe.status,
-                observed_at: probe.observed_at,
-            }
+                status,
+                observed_at: chrono::Utc::now(),
+            })
         })
-    });
-    futures_util::future::join_all(probes).await
+        .collect()
 }
 
 #[derive(Serialize, ToSchema)]
@@ -304,10 +306,9 @@ pub async fn health_detail(
     require_auth(&principal)?;
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
-    let ((bgp_map, gobgp_health), daemon, vpn_families, count, scrubbers) = tokio::join!(
+    let ((bgp_map, gobgp_health), daemon, count, scrubbers) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
-        observe_vpn_families(&state),
         tokio::time::timeout_at(deadline, state.repo.count_active_global()),
         async {
             if state.settings.scrubber.enabled {
@@ -331,6 +332,7 @@ pub async fn health_detail(
             None
         }
     };
+    let vpn_families = observe_vpn_families(&state);
     // Read from the reconciler's snapshot: health never reads export itself.
     let blackhole_exports = state.announcer.export_observer().map(|_| {
         state
@@ -369,7 +371,6 @@ pub async fn health_detail(
         || gobgp_health.status == "error"
         || daemon.status == "error"
         || daemon.ready == Some(false)
-        || vpn_families.iter().any(|family| family.status == "error")
         || export_degraded
         || lease_degraded
     {

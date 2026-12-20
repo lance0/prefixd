@@ -514,73 +514,23 @@ sudo gobgpd -f /etc/gobgp/gobgp.conf --api-hosts=127.0.0.1:50051 \
 
 ## Router Configuration
 
-### Juniper Junos (MX/PTX)
+Do not use accept-all FlowSpec import policies in production. Every receiving router session toward prefixd's speaker should:
 
-Tested with cJunosEvolved 25.4R1.13-EVO (PTX10002). Works with both classic Junos (MX) and Junos Evolved (PTX).
+- restrict imported FlowSpec destination prefixes to host routes (`/32` IPv4, `/128` IPv6) inside your own customer prefixes by default (widen only if you enable manual destination CIDRs, detector prefix rules, source-only rules or scrubber diversion return rules);
+- set BGP prefix/route limits slightly above `quotas.max_active_per_pop` (default `200`, for example `250`) and know what your router does at the limit: closing the session withdraws every active rule at once, and dropping later rules leaves prefixd reporting rules the router does not have;
+- exclude management and scrubber-return interfaces from FlowSpec enforcement;
+- disable [RFC 8955](https://www.rfc-editor.org/info/rfc8955) unicast validation **only** on the dedicated session to your trusted prefixd speaker ([RFC 9117](https://www.rfc-editor.org/info/rfc9117));
+- keep blackhole (RTBH) routes in separate import policies or terms, strictly host-only, matching `65535:666` ([RFC 7999](https://www.rfc-editor.org/info/rfc7999)).
 
-```junos
-# Import policy - must be configured first
-set policy-options policy-statement FLOWSPEC-IMPORT term accept-all then accept
+We publish configuration to paste only for a router we have tested. See [Router Import Recipes](../reference/vendors.md#router-import-recipes):
 
-# Enable FlowSpec forwarding
-set routing-options flow validation
-set routing-options flow term-order standard
+- [Juniper Junos](../reference/vendors.md#juniper-junos--guarded-recipe) — guarded recipe tested on virtual routers with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run; hardware unproven; historical GoBGP-only report in [Tested Environments](../reference/vendors.md#juniper--reported-gobgp-lab))
+- [Cisco IOS XR](../reference/vendors.md#cisco-ios-xr--import-checklist-no-tested-recipe) — checklist only, not tested
+- [Arista EOS](../reference/vendors.md#arista-eos--import-checklist-no-tested-recipe) — checklist only, not tested
+- [Nokia SR OS](../reference/vendors.md#nokia-sr-os--no-recipe-provided-untestable) — no recipe provided (untestable without SR-SIM); SR Linux does not support FlowSpec
+- [FRR (control-plane interop lab)](../reference/vendors.md#frr--verified-control-plane) — dated CI receipts for rustbgpd and GoBGP
 
-# BGP group for FlowSpec (eBGP example)
-set protocols bgp group FLOWSPEC type external
-set protocols bgp group FLOWSPEC import FLOWSPEC-IMPORT
-set protocols bgp group FLOWSPEC peer-as 65010
-set protocols bgp group FLOWSPEC neighbor 10.11.0.10 family inet flow no-validate FLOWSPEC-IMPORT
-```
-
-> **Important**: The GoBGP neighbor config must advertise **only** `ipv4-flowspec` AFI-SAFI.
-> If GoBGP also advertises `inet-unicast`, Junos will reject the session with
-> Open Message Error subcode 7 (unsupported capability). Configure the neighbor
-> in `gobgp.conf` with only the `ipv4-flowspec` address family.
-
-### Verify on Juniper
-
-```junos
-# BGP session
-show bgp neighbor 10.11.0.10
-
-# FlowSpec routes (this is where prefixd rules appear)
-show route table inetflow.0
-
-# Detailed FlowSpec with actions
-show route table inetflow.0 extensive
-
-# BGP summary
-show bgp summary
-```
-
-### Arista EOS (7xxx)
-
-```eos
-! BGP configuration
-router bgp 65000
-  neighbor 10.11.0.10 remote-as 65010
-  !
-  address-family flow-spec ipv4
-    neighbor 10.11.0.10 activate
-  !
-  address-family flow-spec ipv6
-    neighbor 10.11.0.10 activate
-```
-
-### Cisco IOS-XR (ASR 9000, NCS)
-
-```cisco
-router bgp 65000
-  neighbor 10.11.0.10
-    remote-as 65010
-    address-family ipv4 flowspec
-    address-family ipv6 flowspec
-  !
-  flowspec
-    address-family ipv4
-      service-policy type pbr FLOWSPEC-POLICY
-```
+> **Junos address-family matching note:** The address families configured on the router and on the speaker must match. Open Message Error subcode 7 was seen when a Junos neighbor configured only `family inet flow` peered with GoBGP advertising `inet-unicast`; with rustbgpd and all four families configured on the router (see the [guarded Junos recipe](../reference/vendors.md#juniper-junos--guarded-recipe)), this did not happen. When running GoBGP with a FlowSpec-only Junos neighbor, advertise only the configured FlowSpec families.
 
 ---
 
@@ -1337,88 +1287,90 @@ Keep logs from filling the disk that PostgreSQL uses. prefixd limits its own
 too. For example, the shipped nginx logs every request, including those from
 clients without credentials.
 
-**Compose.** The shipped `docker-compose.yml` sets no log options, so each
-container uses the Docker host's logging driver. Docker's default, `json-file`,
-has no size limit. The `max-size` option works only with a driver that supports
-it, such as `json-file`. Docker refuses to create a container that passes it to
-`journald`. The overlay below therefore names `json-file`, which replaces any
-other driver that you configured for the host. Check yours first:
+**Compose.** The shipped `docker-compose.yml` configures Docker's `json-file`
+log rotation on every service (including the one-shot `init` container) with
+`max-size: "50m"` and `max-file: "4"`. That caps each service at about 200 MB
+of logs — at most about 1.6 GB across all 8 services in a profile (1.4 GB
+across the 7 long-running services; `init` exits after startup) — while keeping
+enough history for an incident review.
+
+Docker applies logging settings only when it creates a container. Existing
+containers from an earlier checkout keep their old logging configuration until
+recreated. The next `docker compose up -d` recreates every service whose log
+configuration changed, including PostgreSQL and the speaker (whose BGP sessions
+drop), and removes each recreated container's old log. Plan that recreation for
+a maintenance window or your next upgrade.
+
+Because `docker-compose.yml` names `driver: json-file`, it replaces a different
+logging driver configured for the Docker host (such as `journald`, `fluentd` or
+`syslog`). Check your host driver before recreating containers:
 
 ```bash
 docker info --format '{{.LoggingDriver}}'
 ```
 
-If it prints `json-file`, save this as `docker-compose.logging.yml` beside
-`docker-compose.yml`. It keeps at most about 200 MB for each service. For any
-other driver, set the limit in that driver or where it sends the logs.
+- **Host driver is `json-file`:** rotation works out of the box with no overlay.
+  To change the limits (for example `100m` and `5` files), add a small Compose
+  override file that sets `logging.options` for the services you want to adjust.
+- **Host driver is anything else (for example `journald` or `fluentd`):** keep
+  your host driver by clearing `logging` with `!reset null` (requires Docker
+  Compose v2.24.4 or newer). Plainly overriding `driver` without clearing
+  `options` can leave `max-size` or `max-file` attached, which drivers such as
+  `journald` reject at container creation. Save this as
+  `docker-compose.logging.yml` beside `docker-compose.yml` (or use
+  `logging: !override` with your chosen `driver` and `options` instead of
+  `!reset null` if you want to specify a driver in Compose):
 
 ```yaml
-x-logging: &logging
-  driver: json-file
-  options:
-    max-size: "50m"
-    max-file: "4"
-
 services:
   nginx:
-    logging: *logging
+    logging: !reset null
   init:
-    logging: *logging
+    logging: !reset null
   prefixd-rustbgpd:
-    logging: *logging
+    logging: !reset null
   prefixd-gobgp:
-    logging: *logging
+    logging: !reset null
   dashboard:
-    logging: *logging
+    logging: !reset null
   postgres:
-    logging: *logging
+    logging: !reset null
   rustbgpd:
-    logging: *logging
+    logging: !reset null
   gobgp:
-    logging: *logging
+    logging: !reset null
   prometheus:
-    logging: *logging
+    logging: !reset null
   grafana:
-    logging: *logging
+    logging: !reset null
 ```
 
-Then set `COMPOSE_FILE` in `.env`. If it is already set, append
-`:docker-compose.logging.yml` to its value. Do not replace the value: without
-`docker-compose.inventory.yml`, for example, the controller loses its
-[host-managed inventory](../tutorials/quickstart.md#host-managed-inventory).
-
-Without another overlay:
+Then set `COMPOSE_FILE` in `.env` (append `:docker-compose.logging.yml` if
+`COMPOSE_FILE` is already set, for example alongside
+`docker-compose.inventory.yml` — do not replace an existing value):
 
 ```dotenv
 COMPOSE_FILE=docker-compose.yml:docker-compose.logging.yml
 ```
 
-With the inventory overlay:
-
-```dotenv
-COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml:docker-compose.logging.yml
-```
-
-Check the result for your profile:
+Verify that no service of your profile (`rustbgpd` or `gobgp`) still has the
+shipped `max-size: "50m"` limit. This needs `jq`. Do not grep the whole `config`
+output: it also prints the top-level `x-logging` block, which stays.
 
 ```bash
-docker compose --profile rustbgpd config --quiet
+docker compose --profile rustbgpd config --format json | jq -r '.services | to_entries[] | select(.value.logging.options["max-size"] == "50m") | .key'
 ```
 
-Docker applies log options only when it creates a container. The next
-`docker compose up -d` therefore recreates every service, including PostgreSQL
-and the speaker, whose BGP sessions drop. Do this before the first start or in a
-maintenance window. Recreating a container also deletes its old log.
+Expect no output, for both `!reset null` and a `!override` with your own
+driver. A service name in the output still has the shipped limits; add it to the
+override file. Manage log retention in your host driver or
+log collector instead.
 
-The same options can go in `log-opts` in `/etc/docker/daemon.json`. There they
-are defaults for new containers that use the daemon's default driver and set no
-log options of their own. Docker must restart to read them, which stops the
-speaker unless the host uses live restore.
-
-With a limit, Docker deletes the oldest lines. `docker compose logs` still works
-and reads all the files that remain. Upgrade checks that search the whole log
-can miss a line that was already deleted, so run them soon after the start, and
-send logs elsewhere if you need a longer history.
+With `json-file` rotation enabled, Docker deletes the oldest lines when a
+service reaches its cap. `docker compose logs` still works and reads all the
+files that remain. Upgrade checks that search the whole log can miss a line that
+was already deleted, so run them soon after the start, and send logs elsewhere
+if you need a longer history.
 
 **systemd.** The shipped unit logs to the journal, which has its own limits. By
 default, systemd limits the persistent journal to 10% of its file system, and no

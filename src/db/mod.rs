@@ -1,5 +1,7 @@
 mod budget;
 pub use budget::DbBudget;
+mod withdrawal_backlog;
+pub use withdrawal_backlog::WithdrawalBacklog;
 #[cfg(all(test, feature = "test-utils"))]
 mod budget_tests;
 pub mod migrate;

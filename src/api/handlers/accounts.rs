@@ -2,6 +2,7 @@ use axum::{
     Json,
     extract::{ConnectInfo, Path, State},
     http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -562,12 +563,17 @@ pub async fn get_notification_preferences(
         crate::api::auth::require_session(&principal, crate::domain::OperatorRole::Viewer)
             .map_err(|error| error.status_code())?;
 
-    let prefs = state
+    let mut prefs = state
         .repo
         .get_notification_preferences(operator.operator_id)
         .await
         .map_err(super::internal_error)?
         .unwrap_or_default();
+    // The removed escalation event is ignored rather than offered or resent;
+    // other mutes and quiet hours stay as stored.
+    prefs
+        .muted_events
+        .retain(|event| event != crate::alerting::REMOVED_ESCALATED_EVENT);
 
     Ok(Json(prefs))
 }
@@ -588,7 +594,7 @@ pub async fn update_notification_preferences(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
     Json(prefs): Json<NotificationPreferences>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<Response, StatusCode> {
     // Preferences belong to an operator account, so only a signed-in session
     // has them: a token, mTLS client or `none` mode gets 403.
     let (operator, _) =
@@ -610,6 +616,15 @@ pub async fn update_notification_preferences(
         }
     }
     for evt in &prefs.muted_events {
+        if evt.as_str() == crate::alerting::REMOVED_ESCALATED_EVENT {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "errors": [crate::alerting::REMOVED_ESCALATED_MUTE_ERROR],
+                })),
+            )
+                .into_response());
+        }
         if !crate::alerting::AlertEventType::ALL_STRINGS.contains(&evt.as_str()) {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -621,7 +636,7 @@ pub async fn update_notification_preferences(
         .await
         .map_err(super::internal_error)?;
 
-    Ok(StatusCode::OK)
+    Ok(StatusCode::OK.into_response())
 }
 
 #[cfg(test)]

@@ -2,10 +2,72 @@
 
 ## After 0.30.0
 
+### Remove escalation filters
+
+For upgrades past 0.30.0, check the inline `alerting` section of `prefixd.yaml`
+and the separate `alerting.yaml` on every controller. The new version rejects
+`mitigation.escalated` in global and per-destination `events` lists. No
+controller emitted this event, including on a TTL extension.
+
+1. Remove it from mixed lists. If it was the only entry, select the lifecycle
+   events you want or remove the destination. For a global list, review every
+   destination that inherits it. **Do not just clear the list:** an empty
+   destination list inherits the global filter, and an empty global list
+   allows all events.
+2. Run `prefixd --check --config /etc/prefixd` with the new binary and the
+   service environment before restarting. Correct both files even if one
+   normally overrides the other.
+3. Stop sending this name in `PUT /v1/preferences`. Reads omit the obsolete
+   mute; saving the remaining preferences clears it from storage. No migration
+   is needed. Historical mitigation statuses are unchanged.
+
+### Update monitoring
+
 Update health checks and `prefixdctl` before upgrading the controller.
 A failed database read returns `active_mitigations: null` rather than zero.
 Treat `speaker.scrubbers_unavailable: true` as unknown, not disabled.
 See [health detail](../reference/api.md#health-detail-authenticated).
+
+For multi-POP monitoring, assign one `fence_domain` scrape label per deployment,
+POP and speaker target, shared by its active and standby controllers. See
+[availability alerts](grafana.md#availability-alerts) before replacing the rules.
+Upgrade the controllers first. Then copy the new alert rules and operations
+dashboard into place and reload Prometheus. The new controller-based
+operational alerts stay silent against an old controller without the new gauges.
+
+### Check speaker support and blackhole playbooks
+
+Keep rustbgpd at 0.88.0 or later throughout the controller's lifetime, including
+on reconnect. Stop prefixd before changing speakers. The controller checks the
+minimum at startup and no longer probes VPN support on each operation.
+
+If you monitor `speaker.vpn_families` or the `blackhole_lease` capability,
+treat them as backend support only. Check `speaker.lease` for the actual
+lease state. With leases configured, startup requires a successful lease
+listing. Update log filters to match `injection lease recovered` and
+`injection lease recovery failed`.
+
+VPN FlowSpec preview can now pass while rustbgpd is unreachable. Previously
+a failed scope probe stopped creation before saving intent. Now an enforced
+request that passes admission can return `202` with a mitigation ID and
+`announcement_outcome: "unconfirmed"`. Reconciliation can announce the rule
+when the speaker returns if the intent is still eligible. Treat `202` as
+accepted. Check the saved mitigation and speaker inventory instead of
+resubmitting. If the response was lost, look up the intent before retrying.
+
+Check enforced blackhole playbooks before upgrading:
+
+- `bgp.rustbgpd.leased_flowspec: true` does not lease blackholes. With
+  `blackhole.leased: false` and empty `blackhole.detector_sources`, saving
+  or reloading a blackhole step now fails even after FlowSpec lease recovery.
+  Enable blackhole leasing or explicitly allow the unleased detector sources.
+- With `blackhole.leased: true` and rustbgpd, a blackhole step can now pass
+  startup validation with an empty source list. Lease recovery must still
+  succeed. An empty list authorizes no detector.
+- With blackholes enabled, leasing off for blackholes and a nonempty source
+  list, startup now warns even if FlowSpec is leased. Expect
+  `speaker.detector_unleased: true` and `prefixd_blackhole_detector_unleased`
+  equal to `1`. These routes can outlive their TTL while prefixd is down.
 
 ## Earlier releases
 
@@ -354,8 +416,15 @@ Releases that publish `prefixd-release-manifest.json` also publish
 `prefixd-release-manifest.sigstore.json`. The manifest binds the version, tag
 and source commit to the controller and dashboard image index digests, the
 supported platforms, the tarball and SBOM digests, the rustbgpd minimum and
-each qualified upgrade path. Verify the signature and the exact `X.Y.Z` image
-digests before installing anything:
+each qualified upgrade path.
+
+Run the check from a trusted checkout (not a script downloaded alongside the
+candidate release). Required host tools: **Python 3.11 or newer**,
+**`gh`** (GitHub CLI), **`cosign` 3.1.6** (see the official
+[Sigstore cosign installation guide](https://docs.sigstore.dev/cosign/system_config/installation/)),
+and **Docker Buildx** (plus `jq` if you extract the verified image digests from
+the manifest). Verify the signature and the exact `X.Y.Z` image digests before
+installing anything:
 
 ```bash
 set -eu
@@ -372,6 +441,12 @@ scripts/release-manifest.py verify-release \
   --tag "$tag" --version "$version" --commit "$commit" \
   --assets "$work" --check-registry --from-version "$installed"
 ```
+
+For a fresh install with no prior version, omit `--from-version "$installed"`.
+The command must print `signature ok`, `registry ok` for both images, and
+`release manifest verified for <tag> at <commit>`, exiting `0`. If any tool is
+missing (for example `could not run cosign: No such file or directory`), install
+the missing tool and rerun; never bypass verification.
 
 The check refuses a missing manifest, a signature from another repository or
 workflow, a tag that resolves to another commit, a changed image digest, a
@@ -660,6 +735,35 @@ digest. Override them in a Compose override file when a deployment needs another
 build.
 Use matching version tags or digests for the controller and dashboard in a
 controlled deployment.
+
+## Compose container log limits
+
+After 0.30.0, `docker-compose.yml` sets Docker's `json-file` logging driver
+with `max-size: "50m"` and `max-file: "4"` on every service (at most about
+200 MB per service, or about 1.6 GB across all 8 services in a profile).
+
+- **Who is affected:** Compose deployments whose Docker daemon uses a logging
+  driver other than `json-file` (for example `journald`, `fluentd` or `syslog`).
+  Naming `driver: json-file` in `docker-compose.yml` overrides the host daemon's
+  default driver when containers are recreated.
+- **How to check:** run `docker info --format '{{.LoggingDriver}}'`. If it
+  prints `json-file`, no override is needed (and you can retire any custom
+  `docker-compose.logging.yml` that only added those limits).
+- **How to keep another host logging driver:** before recreating containers,
+  add the `docker-compose.logging.yml` override file in
+  [Log size](deployment.md#log-size) using `logging: !reset null` (requires
+  Docker Compose v2.24.4 or newer) so both `driver: json-file` and its
+  `max-size` / `max-file` options are removed (drivers such as `journald`
+  refuse `max-size` and fail to start containers). Run the check in
+  [Log size](deployment.md#log-size) (it needs `jq`); it must print no
+  service names (`!reset null` and your own `!override` both pass).
+
+Existing containers receive the new log configuration only when recreated. The
+next plain `docker compose up -d` after updating the checkout recreates every
+service, including PostgreSQL and the speaker, so BGP sessions drop, routers
+lose all of the speaker's rules, leased or not, until prefixd announces them
+again, and each recreated
+container's old logs are cleared. Plan a maintenance window.
 
 ## Source-bound ingest tokens
 
@@ -2473,7 +2577,75 @@ exits, and 0.29.1 refuses the migrated database. Recovery is to upgrade the
 speaker to 0.88.0 and start 0.30.0 again, not to go back. Until then no
 controller runs, so leased rules lapse and unleased rules outlive their TTL.
 
+#### Verify v0.30.0 before changing anything
+
+Run this before pulling or replacing any container, in the shell you will use
+for the upgrade. It requires **Python 3.11+**, **`gh`**, **`cosign` 3.1.6**
+([Sigstore cosign installation guide](https://docs.sigstore.dev/cosign/system_config/installation/)),
+**Docker Buildx**, and **`jq`**. A `v0.29.1` checkout does not have the
+verification script, so the block clones `v0.30.0` into a temporary directory.
+Your deployment checkout is not touched:
+
+```bash
+work=$(mktemp -d)
+(
+  set -eu
+  tag=v0.30.0
+  gh release download "$tag" --repo lance0/prefixd --dir "$work"
+  commit=$(gh api "repos/lance0/prefixd/commits/refs/tags/$tag" --jq .sha)
+  cosign verify-blob \
+    --bundle "$work/prefixd-release-manifest.sigstore.json" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    --certificate-identity https://github.com/lance0/prefixd/.github/workflows/release.yml@refs/heads/main \
+    --certificate-github-workflow-trigger workflow_run \
+    --certificate-github-workflow-sha "$commit" \
+    "$work/prefixd-release-manifest.json"
+  git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" \
+    https://github.com/lance0/prefixd.git "$work/src"
+  test "$(git -C "$work/src" rev-parse HEAD)" = "$commit"
+  python3 "$work/src/scripts/release-manifest.py" verify-release \
+    --manifest "$work/prefixd-release-manifest.json" \
+    --bundle "$work/prefixd-release-manifest.sigstore.json" \
+    --tag "$tag" --version "${tag#v}" --commit "$commit" \
+    --assets "$work" --check-registry --from-version 0.29.1
+)
+```
+
+The `cosign` command does not depend on the release's own code. It proves that
+prefixd's release workflow on `main` signed this manifest, which holds the image
+digests, at the commit the tag names. The script comes from the release it
+checks, so its result is not independent proof: a compromised release could ship
+a script that always passes. It catches a damaged download, a registry digest
+that differs from the manifest and an upgrade path the manifest does not list.
+
+Expect `Verified OK` from `cosign`, then `signature ok`, `registry ok` for
+`ghcr.io/lance0/prefixd:0.30.0` and `ghcr.io/lance0/prefixd-dashboard:0.30.0`, and
+`release manifest verified for v0.30.0 at ...`. If this fails, stop — do not
+fall back to an unsigned tag or `SHA256SUMS`. Once it succeeds, read the
+verified digest references from `$work/prefixd-release-manifest.json` into shell
+variables for the steps below, then remove `$work`:
+
+```bash
+NEW_PREFIXD_IMAGE=$(jq -er '.images.controller | .repository + "@" + .index_digest' "$work/prefixd-release-manifest.json")
+NEW_DASHBOARD_IMAGE=$(jq -er '.images.dashboard | .repository + "@" + .index_digest' "$work/prefixd-release-manifest.json")
+printf 'controller: %s\ndashboard:  %s\n' "$NEW_PREFIXD_IMAGE" "$NEW_DASHBOARD_IMAGE"
+rm -rf "$work"
+```
+
+Both lines must show `repository@sha256:...`. If either is empty, stop and
+re-run verification.
+
 #### Upgrade the speaker
+
+GoBGP deployments skip this section: the pinned GoBGP image digest in
+`docker-compose.yml` is unchanged between `v0.29.1` and `v0.30.0`. Do not
+recreate `gobgp` alone — `prefixd-gobgp` shares its network namespace
+(`network_mode: service:gobgp`), so recreating `gobgp` detaches
+`prefixd-gobgp` from the network until `prefixd-gobgp` is recreated too (if
+you ever recreate `gobgp`, recreate both `gobgp` and `prefixd-gobgp` together;
+see [Controller restart](#controller-restart)).
+
+For rustbgpd deployments:
 
 1. Finish any pending confirmed transaction first. `--check` does not read its
    saved configuration.
@@ -2497,6 +2669,21 @@ controller runs, so leased rules lapse and unleased rules outlive their TTL.
    `rib_status` and skip the sample rather than recording zero. Review the
    [rustbgpd changelog](https://github.com/lance0/rustbgpd/blob/v0.88.0/CHANGELOG.md)
    for each release since your installed version.
+
+   With Compose (`rustbgpd` profile), pull the v0.88.0 digest that `v0.30.0`
+   pins and check `./configs/rustbgpd.toml` while 0.29.1 and 0.83.0 keep
+   running:
+
+   ```bash
+   RUSTBGPD_088=ghcr.io/lance0/rustbgpd:0.88.0@sha256:2b89d0e71678d4d951f3aeca89b5de1ade7b6eba7b631a6d257dcf8121376231
+   docker pull "$RUSTBGPD_088"
+   docker run --rm --user 999:999 \
+     -v "$PWD/configs/rustbgpd.toml:/etc/rustbgpd/config.toml:ro" \
+     "$RUSTBGPD_088" rustbgpd --check --strict /etc/rustbgpd/config.toml
+   ```
+
+   Expect `config OK`. If it exits nonzero, fix every key it names and rerun
+   before touching the running speaker.
 4. With Linux FIB tables configured, read the version of `fib-owned.json` if
    present: run `jq '.version' <runtime_state_dir>/fib-owned.json`. Do not
    restart anything yet. At version 5, or if the file is absent, you will skip
@@ -2534,6 +2721,30 @@ controller runs, so leased rules lapse and unleased rules outlive their TTL.
    (`timers.reconciliation_interval_seconds`, 30 by default). Do not stop the
    controller with the speaker; TTL expiry and repair need it. See
    [Controller restart](#controller-restart).
+
+   With Compose, pin `PREFIXD_RUSTBGPD_IMAGE` in `.env` (replacing any existing
+   line) and replace only the `rustbgpd` container. Pinning it in `.env` ensures
+   a later `docker compose up -d` cannot downgrade `rustbgpd` back to `0.83.0`
+   if you pause between upgrading the speaker and upgrading prefixd while still
+   on `v0.29.1` (step 2 of [Upgrade prefixd](#upgrade-prefixd) removes the line
+   once `v0.30.0`'s `docker-compose.yml` takes over):
+
+   ```bash
+   (
+     set -eu
+     mkdir -p .prefixd
+     chmod 700 .prefixd
+     tmp=$(mktemp .prefixd/env.XXXXXX)
+     trap 'rm -f "$tmp"' EXIT
+     awk '/^[ \t]*(export[ \t]+)?PREFIXD_RUSTBGPD_IMAGE[ \t]*[=:]/ { next } { print }' .env > "$tmp"
+     printf 'PREFIXD_RUSTBGPD_IMAGE=%s\n' "$RUSTBGPD_088" >> "$tmp"
+     chmod 600 "$tmp"
+     mv -f "$tmp" .env
+   )
+   docker compose --profile rustbgpd up -d --no-deps --no-build rustbgpd
+   ```
+
+   Expect `rustbgpd` to start and become `healthy` in `docker compose --profile rustbgpd ps rustbgpd` while `prefixd-rustbgpd` stays running. If `rustbgpd` exits or fails health, read `docker compose --profile rustbgpd logs rustbgpd` before going on.
 9. Wait for reconciliation to finish. Confirm the controller is ready. Expect
    `prefixd_reconciliation_repairs_total{status="success"}` to rise only if a
    rule or blackhole was active. Once each session is Established,
@@ -2543,6 +2754,23 @@ controller runs, so leased rules lapse and unleased rules outlive their TTL.
    live mitigation was active, confirm it is present again before continuing.
    A lease covers a controller stop only while the speaker stays up.
    See [Controller restart](#controller-restart).
+
+   With Compose:
+
+   ```bash
+   docker compose --profile rustbgpd exec -T rustbgpd \
+     rbgp --addr unix:///run/rustbgpd/grpc.sock health
+   curl -fsS http://localhost/v1/ready
+   docker compose --profile rustbgpd exec -T rustbgpd \
+     rbgp --addr unix:///run/rustbgpd/grpc.sock flowspec -a ipv4_flowspec
+   ```
+
+   Expect `Version: 0.88.0` and ready from `rbgp health`, `{"status":"ready"}`
+   from `/v1/ready`, and any active mitigations restored in `rbgp flowspec`
+   (check `-a ipv6_flowspec` and unicast blackholes too if used). If an active
+   rule has not returned after one reconciliation interval, inspect
+   `docker compose --profile rustbgpd logs prefixd-rustbgpd` and resolve it
+   before upgrading prefixd.
 
 #### Upgrade prefixd
 
@@ -2554,14 +2782,260 @@ A rolling upgrade is not safe. An older controller ignores a deferred unban and
 would withdraw the rule as an ordinary TTL expiry, without the detector's
 identity.
 
-1. Remove `timers.quiet_period_after_withdraw_seconds` from `prefixd.yaml` if
-   it is there. It was parsed but never read, and 0.30.0 refuses it at startup,
-   reload and `prefixd --check`. Then run the new binary's
-   [`--check`](../reference/configuration.md#validation).
-2. Stop every controller that shares the database. Leave the speaker running.
-3. Back up the database. This is your only way back.
-4. Start the new controller and wait for it to be ready before you start any
-   standby.
+On **bare metal**, follow [Bare Metal Upgrade](#bare-metal-upgrade) (and
+[Install 0.29.1 on bare metal](#install-0291-on-bare-metal) for the backup,
+stop, replace and unit steps), removing
+`timers.quiet_period_after_withdraw_seconds` and running `prefixd --check` with
+the new binary before stopping the running service.
+
+With **Compose**, run the blocks below from the deployment's checkout. Set your
+profile and define the readiness wait once in this shell (`rustbgpd` is shown;
+for GoBGP set `PREFIXD_PROFILE=gobgp` and `PREFIXD_SERVICE=prefixd-gobgp`):
+
+```bash
+PREFIXD_PROFILE=rustbgpd
+PREFIXD_SERVICE=prefixd-rustbgpd
+wait_ready() {
+  local ready='' end=$((SECONDS + 120))
+  while [ "$SECONDS" -lt "$end" ]; do
+    ready=$(curl -sS --max-time 5 http://localhost/v1/ready 2>&1)
+    case $ready in *'"status":"ready"'*) echo "$ready"; return 0 ;; esac
+    sleep 2
+  done
+  echo "FAIL: controller not ready after 2 minutes. Last answer: $ready" >&2
+  return 1
+}
+```
+
+1. **Get the `v0.30.0` files without losing local changes.** Untracked files
+   (`.env`, `.prefixd/`, `docker-compose.override.yml`,
+   `docker-compose.inventory.yml`) are left alone by Git. If you edited tracked
+   files (such as `configs/prefixd.yaml`, `configs/rustbgpd.toml` or
+   `configs/nginx.conf`), stash only tracked changes before checking out
+   `v0.30.0`, then re-apply them:
+
+   ```bash
+   git status --short
+   ```
+
+   If `git status --short` lists modified tracked files (`M`), run:
+
+   ```bash
+   (
+     set -eu
+     git stash push -m "pre-0.30.0 local config"
+     git fetch --tags origin
+     git checkout --detach v0.30.0
+     git stash pop
+   )
+   ```
+
+   With no modified tracked files, run only `git fetch --tags origin && git checkout --detach v0.30.0`.
+   Expect `HEAD is now at ...` on `v0.30.0` and no conflict markers in
+   `git status --short`. If `git stash pop` reports a merge conflict (for
+   example in `configs/nginx.conf`, which adds the 600 s `/api/prefixd/` route
+   in 0.30.0), resolve it, then run `git add` on the file and `git stash drop`,
+   because a conflicted pop keeps your edits in the stash. `0.29.1` is still
+   running untouched. Do not run `docker compose up` until step 3. To cancel
+   here, use the cancel commands at the end of step 2 without the `cp`; `.env`
+   has not changed yet.
+
+2. **Pin the verified `v0.30.0` image digests in `.env`, pull the new images,
+   and run `prefixd --check` while `0.29.1` still runs.** Version pins live in
+   `.env` (mode `0600`), not in shell exports — keeping `PREFIXD_IMAGE`,
+   `PREFIXD_DASHBOARD_IMAGE` and `PREFIXD_RUSTBGPD_IMAGE` unset in your shell
+   ensures that any later plain `docker compose up -d` from a new shell uses
+   the exact digests recorded in `.env` (and `v0.30.0`'s pinned `rustbgpd`
+   0.88.0 digest) instead of silently downgrading or moving to a tag. First
+   remove `timers.quiet_period_after_withdraw_seconds` from
+   `configs/prefixd.yaml` (or `configs/prefixd-gobgp.yaml`) if present; 0.30.0
+   refuses it at startup, reload and `--check`.
+
+   > **Warning:** From here until step 3 finishes, **do not run
+   > `docker compose up`**. Once the checkout and `.env` point at `0.30.0`,
+   > `docker compose up` recreates `$PREFIXD_SERVICE` as `0.30.0` and runs
+   > one-way migration 028 without a backup.
+
+   The block below saves a private `0600` copy of your current `.env` at
+   `.prefixd/env.pre-0.30.0` (the first time only, so reruns do not overwrite
+   it) before writing the `0.30.0` digests:
+
+   ```bash
+   (
+     set -eu
+     : "${NEW_PREFIXD_IMAGE:?verify v0.30.0 first}" "${NEW_DASHBOARD_IMAGE:?verify v0.30.0 first}"
+     mkdir -p .prefixd
+     chmod 700 .prefixd
+     if [ ! -e .prefixd/env.pre-0.30.0 ]; then
+       ( umask 077; cp .env .prefixd/env.pre-0.30.0 )
+       chmod 600 .prefixd/env.pre-0.30.0
+     fi
+     tmp=$(mktemp .prefixd/env.XXXXXX)
+     trap 'rm -f "$tmp"' EXIT
+     awk '/^[ \t]*(export[ \t]+)?PREFIXD_(DASHBOARD_|RUSTBGPD_)?IMAGE[ \t]*[=:]/ { next } { print }' .env > "$tmp"
+     printf '%s\n' \
+       "PREFIXD_IMAGE=$NEW_PREFIXD_IMAGE" \
+       "PREFIXD_DASHBOARD_IMAGE=$NEW_DASHBOARD_IMAGE" >> "$tmp"
+     chmod 600 "$tmp"
+     mv -f "$tmp" .env
+   )
+   unset PREFIXD_IMAGE PREFIXD_DASHBOARD_IMAGE PREFIXD_RUSTBGPD_IMAGE
+   docker compose --profile "$PREFIXD_PROFILE" config --images | grep -E '/(prefixd|rustbgpd)' | sort -u
+   ```
+
+   Expect one line each for the verified dashboard and controller digests, plus
+   the pinned `rustbgpd:0.88.0` digest on the `rustbgpd` profile. Now pull the
+   new images and validate your configuration with the `0.30.0` binary while
+   `0.29.1` keeps running:
+
+   ```bash
+   (
+     set -eu
+     docker compose --profile "$PREFIXD_PROFILE" pull "$PREFIXD_SERVICE" dashboard init nginx postgres prometheus grafana
+     docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check
+   )
+   ```
+
+   Expect `configuration OK: ... validated`. If `--check` exits nonzero, fix
+   what it names and rerun this block before stopping any controller; `0.29.1`
+   is still running.
+
+   To cancel before step 3, restore the saved `.env` and the `v0.29.1` checkout.
+   Do not run `docker compose up` until both are back. Run the `grep` only on the
+   `rustbgpd` profile:
+
+   ```bash
+   cp -p .prefixd/env.pre-0.30.0 .env
+   git checkout --detach v0.29.1
+   grep '^PREFIXD_RUSTBGPD_IMAGE=.*rustbgpd:0\.88\.0@sha256:' .env
+   ```
+
+   The `grep` must print the `0.88.0` pin. If it prints nothing, set
+   `RUSTBGPD_088` and repeat only the parenthesized block that writes the pin,
+   from steps 3 and 8 of [Upgrade the speaker](#upgrade-the-speaker). Do this
+   before any `docker compose up`, which would otherwise downgrade `rustbgpd` to
+   `0.83.0`.
+
+   `git checkout` keeps local edits to files that are the same in both releases,
+   such as `configs/prefixd.yaml`. It refuses, and changes nothing, if you edited
+   a file that differs, such as `configs/nginx.conf` or `configs/rustbgpd.toml`.
+   In that case run:
+
+   ```bash
+   git stash push -m "cancel 0.30.0" &&
+     git checkout --detach v0.29.1 &&
+     git stash pop
+   git stash list
+   ```
+
+   If `git stash pop` reports a conflict, resolve it, then run `git add` on the
+   file and `git stash drop`. Do not go on while `git stash list` still shows
+   `cancel 0.30.0`: your edits are then not in the checkout.
+
+3. **Stop every controller, take and verify the final backup, and start the
+   new `0.30.0` controller.** Stop any standby controllers on other hosts first.
+   On the `gobgp` profile, `stop prefixd-gobgp` leaves `gobgp` (and its shared
+   network namespace) running; do not stop or recreate `gobgp` here. The block
+   below stops the controller, takes a private SQL backup, checks that the dump
+   is non-empty and completed cleanly, and starts `0.30.0` **only if the backup
+   succeeds**:
+
+   ```bash
+   (
+     set -euo pipefail
+     docker compose --profile "$PREFIXD_PROFILE" stop "$PREFIXD_SERVICE"
+     if [ -n "$(docker compose --profile "$PREFIXD_PROFILE" ps --status running --quiet "$PREFIXD_SERVICE")" ]; then
+       echo "FAIL: $PREFIXD_SERVICE is still running; nothing was changed" >&2
+       exit 1
+     fi
+     mkdir -p .prefixd
+     chmod 700 .prefixd
+     backup=".prefixd/prefixd-pre-0.30.0-$(date -u +%Y%m%dT%H%M%SZ).sql"
+     ( umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd > "$backup" ) &&
+       test -s "$backup" &&
+       grep -Fq 'PostgreSQL database dump' "$backup" &&
+       tail -n 20 "$backup" | grep -F 'PostgreSQL database dump complete' >/dev/null || {
+         echo "FAIL: backup missing or incomplete ($backup); 0.30.0 was NOT started" >&2
+         exit 1
+       }
+     echo "Backup verified: $backup ($(wc -c < "$backup") bytes)"
+     docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build "$PREFIXD_SERVICE"
+   )
+   ```
+
+   Expect `Backup verified: .prefixd/prefixd-pre-0.30.0-....sql (... bytes)`
+   followed by `$PREFIXD_SERVICE` starting. If it prints `FAIL: backup missing
+   or incomplete`, `0.30.0` was **not** started and the database is still at
+   schema 27 — check disk space and `docker compose logs postgres`, fix the
+   cause, and rerun this block. To resume the existing stopped `0.29.1`
+   container first (before any lease lapses, or if canceling the upgrade), use
+   `start` — **never `up`**, because `up` reads `.env`, recreates the container
+   as `0.30.0`, and runs migration 028 without a backup:
+
+   ```bash
+   docker compose --profile "$PREFIXD_PROFILE" start "$PREFIXD_SERVICE"
+   wait_ready && curl -fsS http://localhost/v1/health
+   ```
+
+   Expect `{"status":"ready"}` and `"version":"0.29.1"`. If you are canceling
+   rather than retrying, then run the cancel commands and the pin check at the
+   end of step 2. Keep the verified backup once step 3 succeeds; it is your only
+   way back.
+
+4. **Wait for `/v1/ready` and verify version, schema 28, digest, and health**
+   before replacing any other container, and before starting any standby:
+
+   ```bash
+   wait_ready
+   curl -fsS http://localhost/v1/health
+   docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" prefixdctl migrations
+   docker inspect --format '{{.Name}}: {{.Config.Image}} -> {{.Image}}' \
+     "$(docker compose --profile "$PREFIXD_PROFILE" ps -q "$PREFIXD_SERVICE")"
+   ```
+
+   Expect `{"status":"ready"}`, `"version":"0.30.0"`, `prefixdctl migrations`
+   ending at `28 unban_hold`, and the controller running your verified `0.30.0`
+   digest. Then run the authenticated `/v1/health/detail` check in
+   [step 3 of the direct upgrade](#3-check-after-the-upgrade) (expect `PASS:`;
+   `degraded` solely for `no_established_peer` on the placeholder `192.0.2.1`
+   peer is expected where no router peers yet). If `/v1/ready` times out or
+   health fails, read `docker compose --profile "$PREFIXD_PROFILE" logs "$PREFIXD_SERVICE"`
+   before touching anything else — do **not** start 0.29.1 against schema 28;
+   follow [rollback 0.30.0 to 0.29.1](#rollback-0300-to-0291) if you must revert.
+
+5. **Replace the other containers, then start any standbys.** The `v0.30.0`
+   Compose file also pins new images for `postgres`, `nginx`, `prometheus` and
+   `grafana`, and `init` uses the controller image. Replace them now by name, so
+   that a later plain `docker compose up -d` recreates nothing. Leave out any
+   service you do not run, and never add `rustbgpd` or `gobgp`.
+
+   PostgreSQL restarts briefly. The controller loses its
+   [fence](#controller-fence-and-rolling-deploys), refuses changes with `503`,
+   and takes the fence back when the database answers. Keep `--wait`: just after
+   the restart, `/v1/ready` can still give its old answer.
+
+   ```bash
+   docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build --wait postgres &&
+     wait_ready &&
+     docker compose --profile "$PREFIXD_PROFILE" up -d --no-deps --no-build dashboard nginx prometheus grafana init
+   docker compose --profile "$PREFIXD_PROFILE" ps "$PREFIXD_SERVICE" postgres dashboard nginx prometheus grafana
+   docker inspect --format '{{.Name}}: {{.Config.Image}}' \
+     "$(docker compose --profile "$PREFIXD_PROFILE" ps -q "$PREFIXD_SERVICE")" \
+     "$(docker compose --profile "$PREFIXD_PROFILE" ps -q dashboard)"
+   ```
+
+   Expect `{"status":"ready"}`, all six services `Up` (`prefixd` and `postgres`
+   `healthy`), `prefixd` and `prefixd-dashboard` showing their verified
+   `sha256:` digests, and the dashboard loading at `http://localhost` (or your
+   HTTPS ingress). `init` runs once and exits. If `postgres` or the controller
+   does not come back, the block stops there; read
+   `docker compose logs postgres` and the controller's log. If `nginx` restarts
+   or answers `502`, check `docker compose logs nginx dashboard` (the controller
+   stays up while you fix proxy config).
+
+   Upgrade and start any standby controllers only after `wait_ready` has printed
+   `{"status":"ready"}` in this step. A standby that runs earlier can take the
+   fence first when PostgreSQL comes back.
 
 **The migration blocks the `mitigations` table.** It adds nullable columns to
 `mitigations` and `events`, which rewrites no row. It also adds a `CHECK` on the
