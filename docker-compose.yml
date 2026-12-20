@@ -2,7 +2,7 @@
 # To manage it on the host, also enable docker-compose.inventory.yml as documented in
 # docs/tutorials/quickstart.md#host-managed-inventory.
 x-controller: &controller
-  image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.29.1}
+  image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.30.0}
   build: .
   container_name: prefixd
   user: "999:999"
@@ -42,7 +42,7 @@ services:
     restart: unless-stopped
 
   init:
-    image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.29.1}
+    image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.30.0}
     build: .
     profiles: [rustbgpd, gobgp]
     user: "0:0"
@@ -123,7 +123,7 @@ services:
         condition: service_healthy
 
   dashboard:
-    image: ${PREFIXD_DASHBOARD_IMAGE:-ghcr.io/lance0/prefixd-dashboard:0.29.1}
+    image: ${PREFIXD_DASHBOARD_IMAGE:-ghcr.io/lance0/prefixd-dashboard:0.30.0}
     build: ./frontend
     container_name: prefixd-dashboard
     expose: ["3000"]
