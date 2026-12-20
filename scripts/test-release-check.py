@@ -428,8 +428,8 @@ class InstallContractTests(FakeDockerTests):
             "artifacts": artifacts,
             "speaker": {
                 "rustbgpd": {
-                    "minimum_version": "0.83.0",
-                    "qualified_versions": ["0.83.0"],
+                    "minimum_version": "0.88.0",
+                    "qualified_versions": ["0.88.0"],
                 }
             },
             "upgrades": [],

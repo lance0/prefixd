@@ -85,8 +85,8 @@ shape; its digests and version pair do not identify a release:
   },
   "speaker": {
     "rustbgpd": {
-      "minimum_version": "0.83.0",
-      "qualified_versions": ["0.83.0", "0.86.0", "0.87.0"]
+      "minimum_version": "0.88.0",
+      "qualified_versions": ["0.88.0"]
     }
   },
   "upgrades": [
@@ -94,9 +94,9 @@ shape; its digests and version pair do not identify a release:
       "from": "0.29.1",
       "guide": "https://github.com/lance0/prefixd/blob/v0.30.0/docs/how-to/upgrading.md#v0291--0300",
       "migration": {
-        "kind": "none",
+        "kind": "one_way",
         "schema_before": 27,
-        "schema_after": 27
+        "schema_after": 28
       }
     }
   ]

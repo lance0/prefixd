@@ -1,4 +1,4 @@
-use prefixd::bgp::{FlowSpecReader, FlowSpecWriter, PeerObserver};
+use prefixd::bgp::{BlackholeSpeaker, FlowSpecReader, FlowSpecWriter, PeerObserver};
 mod common;
 
 use axum::body::Body;
@@ -1908,6 +1908,296 @@ playbooks:
 // Signal Group Tests (Postgres-backed)
 // =============================================================================
 
+async fn expired_ban_window(ctx: &TestContext) -> (axum::Router, uuid::Uuid) {
+    {
+        let mut config = ctx.state.correlation_config.write().await;
+        config.enabled = true;
+        config.min_sources = 2;
+        config.confidence_threshold = 0.5;
+    }
+    let app = ctx.router().await;
+    let first = app
+        .clone()
+        .oneshot(creation_request(
+            "detector",
+            "203.0.113.10",
+            "before-window",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    assert!(creation_json(first).await["mitigation_id"].is_null());
+    let old = sqlx::query_scalar(
+        "UPDATE signal_groups SET window_expires_at = NOW() WHERE status = 'open' RETURNING group_id",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    (app, old)
+}
+
+#[tokio::test]
+async fn ban_after_signal_group_window_mitigates_without_a_sweep() {
+    let ctx = TestContext::new().await;
+    let (app, old) = expired_ban_window(&ctx).await;
+    ctx.state.correlation_config.write().await.min_sources = 1;
+    let response = app
+        .oneshot(creation_request("detector", "203.0.113.10", "after-window"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = creation_json(response).await;
+    let id: uuid::Uuid = body["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let current: uuid::Uuid =
+        sqlx::query_scalar("SELECT signal_group_id FROM mitigations WHERE mitigation_id = $1")
+            .bind(id)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_ne!(current, old);
+    assert_eq!(
+        ctx.repo
+            .get_signal_group(old)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        prefixd::correlation::SignalGroupStatus::Expired
+    );
+}
+
+async fn wait_for_group_writers(ctx: &TestContext, count: i64) {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+                 AND wait_event_type = 'Lock' AND query LIKE '%signal_groups%'",
+            )
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+            if waiting == count {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("writers reached the locked signal group");
+}
+
+#[tokio::test]
+async fn concurrent_bans_share_the_replacement_signal_group() {
+    let ctx = TestContext::new().await;
+    let (first, old) = expired_ban_window(&ctx).await;
+    // Independent lifecycle locks force the database, not the controller mutex,
+    // to arbitrate. One source cannot resolve the new group between requests.
+    let other = TestContext::connect(ctx.state.settings.storage.connection_string.clone()).await;
+    *other.state.correlation_config.write().await =
+        ctx.state.correlation_config.read().await.clone();
+    let second = other.router().await;
+    let mut lock = ctx.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM signal_groups WHERE group_id = $1 FOR UPDATE")
+        .bind(old)
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let send = |app: axum::Router, id| {
+        tokio::spawn(app.oneshot(creation_request("detector", "203.0.113.10", id)))
+    };
+    let a = send(first, "concurrent-a");
+    let b = send(second, "concurrent-b");
+    wait_for_group_writers(&ctx, 2).await;
+    lock.commit().await.unwrap();
+    let mut expected = Vec::new();
+    for task in [a, b] {
+        let response = task.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body = creation_json(response).await;
+        expected.push(
+            body["event_id"]
+                .as_str()
+                .unwrap()
+                .parse::<uuid::Uuid>()
+                .unwrap(),
+        );
+    }
+    let live = ctx.repo.list_open_signal_groups().await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_ne!(live[0].group_id, old);
+    let events = ctx
+        .repo
+        .list_signal_group_events(live[0].group_id)
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(
+        expected
+            .iter()
+            .all(|id| events.iter().any(|e| e.event_id == *id))
+    );
+}
+
+#[tokio::test]
+async fn signal_group_sweep_and_insert_report_each_timeout_once() {
+    use common::log_capture::{CapturedLogs, capture};
+    use prefixd::correlation::{CorrelationEngine, SignalGroupStatus};
+    use prefixd::observability::metrics::{CORROBORATION_TIMEOUT_TOTAL, SIGNAL_GROUP_SOURCES};
+
+    let ctx = TestContext::new().await;
+    let logs = CapturedLogs::default();
+    let _capture = capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    for insert_first in [true, false] {
+        let vector = if insert_first {
+            "insert-first"
+        } else {
+            "sweep-first"
+        };
+        let mut old = CorrelationEngine::create_group("203.0.113.10", vector, 0);
+        old.source_count = 3;
+        ctx.repo.insert_signal_group(&old).await.unwrap();
+        let new = CorrelationEngine::create_group(&old.victim_ip, vector, 300);
+        let new_id = new.group_id;
+        let mut lock = ctx.pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM signal_groups WHERE group_id = $1 FOR UPDATE")
+            .bind(old.group_id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let start = |insert: bool| {
+            let repo = ctx.repo.clone();
+            let new = new.clone();
+            tokio::spawn(async move {
+                if insert {
+                    assert_eq!(
+                        repo.insert_signal_group(&new).await.unwrap().group_id,
+                        new_id
+                    );
+                } else {
+                    repo.expire_signal_groups().await.unwrap();
+                }
+            })
+        };
+        let a = start(insert_first);
+        wait_for_group_writers(&ctx, 1).await;
+        let b = start(!insert_first);
+        wait_for_group_writers(&ctx, 2).await;
+        lock.commit().await.unwrap();
+        a.await.unwrap();
+        b.await.unwrap();
+        // A confidence refresh that read the old group before expiry must not reopen it.
+        ctx.repo.update_signal_group(&old).await.unwrap();
+        ctx.repo.expire_signal_groups().await.unwrap();
+        assert_eq!(
+            ctx.repo
+                .get_signal_group(old.group_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SignalGroupStatus::Expired
+        );
+        assert_eq!(
+            ctx.repo
+                .find_open_group(&old.victim_ip, vector)
+                .await
+                .unwrap()
+                .unwrap()
+                .group_id,
+            new_id
+        );
+        assert_eq!(
+            CORROBORATION_TIMEOUT_TOTAL
+                .with_label_values(&[vector])
+                .get(),
+            1.0
+        );
+        let sources = SIGNAL_GROUP_SOURCES.with_label_values(&[vector]);
+        assert_eq!(sources.get_sample_count(), 1);
+        assert_eq!(sources.get_sample_sum(), 3.0);
+        assert_eq!(
+            logs.text()
+                .lines()
+                .filter(|line| line.contains("expiring signal group")
+                    && line.contains(&old.group_id.to_string()))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn signal_group_deadline_uses_store_time_not_the_next_ban_timestamp() {
+    use prefixd::correlation::{CorrelationEngine, SignalGroupStatus};
+    use prefixd::db::{MockRepository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    for repo in [
+        ctx.repo.as_ref(),
+        &MockRepository::new() as &dyn RepositoryTrait,
+    ] {
+        let old = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
+        repo.insert_signal_group(&old).await.unwrap();
+        // A duplicate primary key makes replacement fail. Expiry must roll back too.
+        assert!(repo.insert_signal_group(&old).await.is_err());
+        assert_eq!(
+            repo.get_signal_group(old.group_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SignalGroupStatus::Open
+        );
+        let current = CorrelationEngine::create_group(&old.victim_ip, &old.vector, 300);
+        repo.insert_signal_group(&current).await.unwrap();
+        let mut ahead = CorrelationEngine::create_group(&old.victim_ip, &old.vector, 300);
+        ahead.created_at += chrono::Duration::hours(1);
+        ahead.window_expires_at += chrono::Duration::hours(1);
+        assert_eq!(
+            repo.insert_signal_group(&ahead).await.unwrap().group_id,
+            current.group_id
+        );
+        assert_eq!(repo.count_open_groups().await.unwrap(), 1);
+        assert_eq!(
+            repo.get_signal_group(old.group_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            SignalGroupStatus::Expired
+        );
+    }
+}
+
+#[tokio::test]
+async fn slow_controller_gets_a_full_signal_group_window_on_the_database_clock() {
+    let ctx = TestContext::new().await;
+    let mut proposal =
+        prefixd::correlation::CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
+    proposal.created_at -= chrono::Duration::hours(1);
+    proposal.window_expires_at -= chrono::Duration::hours(1);
+    let stored = ctx.repo.insert_signal_group(&proposal).await.unwrap();
+    ctx.repo.expire_signal_groups().await.unwrap();
+    assert_eq!(
+        stored.window_expires_at - stored.created_at,
+        chrono::Duration::seconds(300)
+    );
+    assert_eq!(
+        ctx.repo
+            .find_open_group(&proposal.victim_ip, &proposal.vector)
+            .await
+            .unwrap()
+            .unwrap()
+            .group_id,
+        proposal.group_id
+    );
+}
+
 #[tokio::test]
 async fn test_signal_group_insert_and_find() {
     use prefixd::correlation::engine::{CorrelationEngine, SignalGroupStatus};
@@ -1987,9 +2277,7 @@ async fn test_signal_group_truly_concurrent_insert_no_500() {
     let repo = ctx.repo.clone();
 
     // Spawn multiple concurrent inserts for the same (victim_ip, vector).
-    // This tests the retry-on-conflict logic when the unique index
-    // (idx_signal_groups_open_unique) causes a unique violation under true
-    // concurrency. All inserts should succeed (return the same group), not 500.
+    // The partial unique index must arbitrate even when no row exists to lock.
     let mut handles = Vec::new();
     for _ in 0..10 {
         let repo = repo.clone();
@@ -2122,6 +2410,125 @@ async fn test_signal_group_add_events_and_list() {
 }
 
 #[tokio::test]
+async fn signal_group_dimension_lookup_uses_database_time() {
+    use prefixd::correlation::{CorrelationEngine, EventDimensions};
+
+    let ctx = TestContext::new().await;
+    let mut probe = EventDimensions::default();
+    probe.customer_ids.insert("customer".into());
+    let mut matches = Vec::new();
+    for (victim, seconds, hours) in [("203.0.113.10", 300, 1), ("203.0.113.11", 0, -1)] {
+        let mut group = CorrelationEngine::create_group(victim, "udp_flood", seconds);
+        group.created_at += chrono::Duration::hours(hours);
+        group.window_expires_at += chrono::Duration::hours(hours);
+        group
+            .primary_dimensions
+            .customer_ids
+            .push("customer".into());
+        ctx.repo.insert_signal_group(&group).await.unwrap();
+        let found = ctx
+            .repo
+            .find_open_groups_by_dimensions(&Some(group.vector), &probe)
+            .await
+            .unwrap();
+        matches.push(
+            found
+                .iter()
+                .any(|candidate| candidate.group_id == group.group_id),
+        );
+    }
+    assert_eq!(matches, [true, false]);
+}
+
+#[tokio::test]
+async fn expired_signal_group_ignores_stale_refresh() {
+    use prefixd::correlation::{CorrelationEngine, SignalGroupStatus};
+    use prefixd::db::{MockRepository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    for repo in [
+        ctx.repo.as_ref(),
+        &MockRepository::new() as &dyn RepositoryTrait,
+    ] {
+        let mut stale = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
+        repo.insert_signal_group(&stale).await.unwrap();
+        repo.expire_signal_groups().await.unwrap();
+        stale.source_count = 7;
+        stale.derived_confidence = 0.75;
+        repo.update_signal_group(&stale).await.unwrap();
+        let stored = repo
+            .get_signal_group(stale.group_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, SignalGroupStatus::Expired);
+        assert_eq!(stored.source_count, 0);
+        assert_eq!(stored.derived_confidence, 0.0);
+    }
+}
+
+#[tokio::test]
+async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor() {
+    use prefixd::correlation::{CorrelationEngine, SignalGroupStatus};
+    use prefixd::db::{MockRepository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    for repo in [
+        ctx.repo.as_ref(),
+        &MockRepository::new() as &dyn RepositoryTrait,
+    ] {
+        for replace in [false, true] {
+            let mut stale = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
+            repo.insert_signal_group(&stale).await.unwrap();
+            let mut refreshed = stale.clone();
+            refreshed.source_count = 3;
+            refreshed.derived_confidence = 0.75;
+            refreshed.corroboration_met = true;
+            refreshed.playbook_name = Some("udp".into());
+            refreshed
+                .primary_dimensions
+                .customer_ids
+                .push("customer".into());
+            repo.update_signal_group(&refreshed).await.unwrap();
+
+            let next = CorrelationEngine::create_group(&stale.victim_ip, &stale.vector, 300);
+            if replace {
+                repo.insert_signal_group(&next).await.unwrap();
+            } else {
+                repo.expire_signal_groups().await.unwrap();
+            }
+            let read = || repo.get_signal_group(stale.group_id);
+            assert_eq!(
+                read().await.unwrap().unwrap().status,
+                SignalGroupStatus::Expired
+            );
+            stale.status = SignalGroupStatus::Resolved;
+            stale.playbook_name = Some("stale".into());
+            repo.update_signal_group(&stale).await.unwrap();
+            stale.status = SignalGroupStatus::Open;
+            repo.update_signal_group(&stale).await.unwrap();
+            let stored = read().await.unwrap().unwrap();
+            assert_eq!(stored.status, SignalGroupStatus::Resolved);
+            assert_eq!(stored.source_count, 3);
+            assert_eq!(stored.derived_confidence, 0.75);
+            assert!(stored.corroboration_met);
+            assert_eq!(stored.playbook_name.as_deref(), Some("udp"));
+            assert_eq!(stored.primary_dimensions.customer_ids, ["customer"]);
+            if replace {
+                let live = repo
+                    .find_open_group(&stale.victim_ip, &stale.vector)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(live.group_id, next.group_id);
+                assert_eq!(live.source_count, 0);
+                assert!(!live.corroboration_met);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_signal_group_update_and_get() {
     use prefixd::correlation::engine::{CorrelationEngine, SignalGroupStatus};
 
@@ -2135,9 +2542,11 @@ async fn test_signal_group_update_and_get() {
     updated.derived_confidence = 0.85;
     updated.source_count = 3;
     updated.corroboration_met = true;
-    updated.status = SignalGroupStatus::Resolved;
-
     ctx.repo.update_signal_group(&updated).await.unwrap();
+
+    let mut resolution = group.clone();
+    resolution.status = SignalGroupStatus::Resolved;
+    ctx.repo.update_signal_group(&resolution).await.unwrap();
 
     // Verify via get
     let fetched = ctx
@@ -4343,6 +4752,48 @@ impl prefixd::bgp::FlowSpecAnnouncer for CreationSpeaker {
     fn peer_observer(&self) -> Option<&dyn prefixd::bgp::PeerObserver> {
         Some(self)
     }
+    fn blackhole(&self) -> Option<&dyn prefixd::bgp::BlackholeSpeaker> {
+        Some(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl prefixd::bgp::BlackholeSpeaker for CreationSpeaker {
+    async fn announce_blackhole(
+        &self,
+        route: &prefixd::bgp::BlackholeRoute,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<prefixd::bgp::AddOutcome> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.announce_blackhole(route, auth).await
+    }
+
+    async fn announce_leased_blackhole(
+        &self,
+        route: &prefixd::bgp::BlackholeRoute,
+        lease_seconds: u32,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<(prefixd::bgp::LeaseGeneration, prefixd::bgp::AddOutcome)> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .announce_leased_blackhole(route, lease_seconds, auth)
+            .await
+    }
+
+    async fn withdraw_blackhole(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
+        self.deletes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.withdraw_blackhole(prefix, owner, turn).await
+    }
+
+    async fn list_blackholes(&self) -> prefixd::error::Result<prefixd::bgp::BlackholeInventory> {
+        self.inner.list_blackholes().await
+    }
 }
 
 #[async_trait::async_trait]
@@ -5282,24 +5733,23 @@ async fn test_signal_group_reads_propagate_corrupt_dimensions() {
     // SQL-selected candidates must decode before dimension matching, even if the probe is empty.
     assert!(
         ctx.repo
-            .find_open_groups_by_dimensions(&None, &EventDimensions::default(), chrono::Utc::now())
+            .find_open_groups_by_dimensions(&None, &EventDimensions::default())
             .await
             .is_err()
     );
-    // The existing-group CTE path must not manufacture dimensions while resolving an insert.
+    // Joining a group must not manufacture dimensions.
     assert!(ctx.repo.insert_signal_group(&group).await.is_err());
     sqlx::query("UPDATE signal_groups SET window_expires_at = NOW() - interval '1 second' WHERE group_id = $1")
         .bind(group.group_id).execute(&ctx.pool).await.unwrap();
-    assert!(ctx.repo.find_expired_signal_groups().await.is_err());
+    assert!(ctx.repo.expire_signal_groups().await.is_err());
     sqlx::query("UPDATE signal_groups SET primary_dimensions = '{}'::jsonb WHERE group_id = $1")
         .bind(group.group_id)
         .execute(&ctx.pool)
         .await
         .unwrap();
-    assert_eq!(
-        ctx.repo.find_expired_signal_groups().await.unwrap().len(),
-        1
-    );
+    assert_eq!(ctx.repo.count_open_groups().await.unwrap(), 1);
+    ctx.repo.expire_signal_groups().await.unwrap();
+    assert_eq!(ctx.repo.count_open_groups().await.unwrap(), 0);
 }
 
 async fn quota_state(
@@ -11348,4 +11798,413 @@ async fn unban_hold_is_capped_by_ttl_and_never_raises_expiry_postgres() {
     assert_eq!(row.expires_at, ttl_deadline, "the hold never raises expiry");
     assert_eq!(row.unban_hold_until, Some(ttl_deadline));
     assert!(row.deferred_by.is_some());
+}
+
+mod admission_retirement_tests {
+    use super::*;
+    use prefixd::config::{AuthMode, BgpMode, OperationMode, Playbooks};
+    use prefixd::db::RepositoryTrait;
+    use prefixd::domain::{
+        ActionParams, ActionType, AttackVector, LeaseKeeper, MatchCriteria, Mitigation,
+        MitigationIntent, MitigationStatus,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    const START: &str = "2030-01-01T00:00:00.123456789Z";
+    const LEASE_OWNER: &str = "prefixd.test-pop.0123456789abcdef";
+
+    fn start() -> chrono::DateTime<chrono::Utc> {
+        START.parse().unwrap()
+    }
+
+    fn retirement_state(
+        context: &TestContext,
+        speaker: Arc<CreationSpeaker>,
+        blackhole: bool,
+    ) -> Arc<prefixd::AppState> {
+        let mut settings = context.state.settings.clone();
+        settings.pop = "test-pop".into();
+        settings.mode = OperationMode::Enforced;
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings.http.auth.mode = AuthMode::None;
+        settings.correlation.enabled = false;
+        settings.safelist.prefixes.clear();
+        settings.blackhole.enabled = true;
+        settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+        settings.blackhole.next_hop_ipv6 = Some("2001:db8:ffff::66".parse().unwrap());
+        settings.blackhole.communities = vec!["64512:1".into()];
+        settings.blackhole.detector_sources = vec!["creation-test".into()];
+        settings.blackhole.leased = blackhole;
+        settings.blackhole.lease_seconds = 60;
+        let yaml = if blackhole {
+            "playbooks:\n  - name: rtbh\n    match: {vector: udp_flood}\n    steps:\n      - {action: blackhole, ttl_seconds: 60}\n"
+        } else {
+            "playbooks:\n  - name: drop\n    match: {vector: udp_flood}\n    steps:\n      - {action: discard, ttl_seconds: 60}\n"
+        };
+        let playbooks = Playbooks::from_yaml(yaml).unwrap();
+        let start = start();
+        assert_ne!(
+            start.timestamp_subsec_nanos() % 1000,
+            0,
+            "the in-memory timestamp must carry nanoseconds PostgreSQL drops"
+        );
+        let state = prefixd::AppState::new(
+            settings,
+            common::test_inventory(),
+            playbooks,
+            Arc::new(prefixd::db::Repository::new(context.pool.clone())),
+            speaker,
+            ".".into(),
+        )
+        .unwrap()
+        .with_clock(Arc::new(prefixd::clock::ManualClock::new(start)))
+        .unwrap();
+        if blackhole {
+            state
+                .with_lease(Arc::new(LeaseKeeper::new(LEASE_OWNER.into(), 60)))
+                .unwrap()
+        } else {
+            state
+        }
+    }
+
+    fn foreign_flowspec(ip: &str) -> prefixd::domain::FlowSpecRule {
+        let intent = MitigationIntent {
+            event_id: uuid::Uuid::new_v4(),
+            customer_id: Some("cust_integration".into()),
+            service_id: None,
+            pop: "test-pop".into(),
+            match_criteria: MatchCriteria {
+                dst_prefix: format!("{ip}/32"),
+                protocol: Some(17),
+                dst_ports: vec![53],
+                ..Default::default()
+            },
+            action_type: ActionType::Discard,
+            action_params: ActionParams::default(),
+            ttl_seconds: 60,
+            unban_hold_seconds: 0,
+            reason: "other owner".into(),
+        };
+        let row = Mitigation::from_intent(intent, ip.into(), AttackVector::UdpFlood);
+        prefixd::domain::mitigation_rule(&row)
+            .unwrap()
+            .with_owner("other")
+    }
+
+    fn foreign_blackhole(ip: &str) -> prefixd::bgp::BlackholeRoute {
+        prefixd::bgp::BlackholeRoute::new(
+            format!("{ip}/32").parse().unwrap(),
+            "192.0.2.99".parse().unwrap(),
+            vec![],
+            vec![],
+        )
+        .unwrap()
+        .with_owner("other")
+    }
+
+    fn manual_request(ip: &str, blackhole: bool) -> Request<Body> {
+        let payload = if blackhole {
+            json!({
+                "victim_ip": ip,
+                "action": "blackhole",
+                "confirm_victim_ip": ip,
+                "ttl_seconds": 60,
+                "reason": "admission retirement fixture"
+            })
+        } else {
+            json!({
+                "victim_ip": ip,
+                "protocol": "udp",
+                "dst_ports": [53],
+                "action": "discard",
+                "ttl_seconds": 60,
+                "reason": "admission retirement fixture"
+            })
+        };
+        Request::builder()
+            .method("POST")
+            .uri("/v1/mitigations")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    }
+
+    fn detector_request(event_id: &str, ip: &str) -> Request<Body> {
+        let payload = json!({
+            "event_id": event_id,
+            "timestamp": chrono::Utc::now(),
+            "source": "creation-test",
+            "victim_ip": ip,
+            "vector": "udp_flood",
+            "pps": 50_000,
+            "top_dst_ports": [53],
+            "confidence": 0.9
+        });
+        Request::builder()
+            .method("POST")
+            .uri("/v1/events")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    }
+
+    async fn assert_owner_refusal_retires(kind: &str, detector: bool, ip: &str, event_id: &str) {
+        let context = TestContext::new().await;
+        let speaker = Arc::new(CreationSpeaker::new(context.repo.clone(), 0));
+        let blackhole = kind == "blackhole";
+        let foreign_rule = if blackhole {
+            None
+        } else {
+            let rule = foreign_flowspec(ip);
+            speaker
+                .inner
+                .announce_leased(&rule, 60, common::authority::auth())
+                .await
+                .unwrap();
+            Some(rule)
+        };
+        let foreign_route = if blackhole {
+            let route = foreign_blackhole(ip);
+            speaker
+                .inner
+                .announce_leased_blackhole(&route, 60, common::authority::auth())
+                .await
+                .unwrap();
+            Some(route)
+        } else {
+            None
+        };
+        let app = prefixd::api::create_test_router(retirement_state(
+            &context,
+            speaker.clone(),
+            blackhole,
+        ));
+        let request = if detector {
+            detector_request(event_id, ip)
+        } else {
+            manual_request(ip, blackhole)
+        };
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = creation_json(response).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{kind}/{detector}: {body}");
+        let expected = if blackhole {
+            format!("untracked local route for {ip}/32 (owner_mismatch); nothing was added")
+        } else {
+            format!("untracked local FlowSpec rule for {ip}/32 (owner_mismatch); nothing was added")
+        };
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|message| message.contains(&expected)),
+            "{kind}/{detector}: {body}"
+        );
+
+        let (id, row_status, created_at, updated_at): (
+            uuid::Uuid,
+            String,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        ) = sqlx::query_as(
+            "SELECT mitigation_id, status, created_at, updated_at
+             FROM mitigations WHERE victim_ip = $1",
+        )
+        .bind(ip)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(row_status, "withdrawn", "{kind}/{detector}");
+        let inserted = start();
+        assert_eq!(
+            created_at.timestamp_micros(),
+            inserted.timestamp_micros(),
+            "{kind}/{detector}"
+        );
+        assert_ne!(created_at, inserted, "{kind}/{detector}");
+        assert_eq!(created_at.timestamp_subsec_nanos() % 1000, 0);
+        assert_eq!(
+            updated_at.timestamp_subsec_nanos() % 1000,
+            0,
+            "{kind}/{detector}"
+        );
+
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM withdrawal_requests
+             WHERE mitigation_id = $1 AND completed_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 0, "{kind}/{detector}: pending withdrawal");
+        let operations: (i64, i64, bool) = sqlx::query_as(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE completed_at IS NOT NULL),
+                    COALESCE(BOOL_AND(speaker_delete_required), false)
+             FROM withdrawal_requests WHERE mitigation_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(operations, (1, 1, false), "{kind}/{detector}");
+        let request_updated: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT mitigation_updated_at FROM withdrawal_requests
+             WHERE mitigation_id = $1 AND completed_at IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            request_updated.timestamp_micros(),
+            inserted.timestamp_micros(),
+            "{kind}/{detector}: updated_at did not use the lifecycle clock"
+        );
+        assert_ne!(request_updated, inserted, "{kind}/{detector}");
+        assert_eq!(request_updated.timestamp_subsec_nanos() % 1000, 0);
+
+        let withdraw_audits: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT actor_type, actor_id, details_json FROM audit_log
+             WHERE target_id = $1 AND action = 'withdraw'",
+        )
+        .bind(id.to_string())
+        .fetch_all(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(withdraw_audits.len(), 1, "{kind}/{detector}");
+        assert_eq!(withdraw_audits[0].0, "system");
+        assert_eq!(withdraw_audits[0].1, "admission");
+        let details: serde_json::Value = serde_json::from_str(&withdraw_audits[0].2).unwrap();
+        assert_eq!(
+            details["reason"], "untracked local route at admission (owner_mismatch)",
+            "{kind}/{detector}"
+        );
+
+        assert_eq!(speaker.deletes.load(SeqCst), 0, "{kind}/{detector}");
+        if let Some(rule) = foreign_rule {
+            let rules = speaker.inner.list_active().await.unwrap();
+            assert_eq!(rules.len(), 1, "{kind}/{detector}");
+            assert_eq!(
+                serde_json::to_string(&rules[0]).unwrap(),
+                serde_json::to_string(&rule).unwrap(),
+                "{kind}/{detector}: the other owner's FlowSpec rule changed"
+            );
+        }
+        if let Some(route) = foreign_route {
+            assert_eq!(
+                speaker.inner.list_blackholes().await.unwrap().routes,
+                vec![route],
+                "{kind}/{detector}: the other owner's blackhole route changed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_flowspec_owner_refusal_retires_nanosecond_row() {
+        assert_owner_refusal_retires("flowspec", false, "203.0.113.10", "manual-fs").await;
+    }
+
+    #[tokio::test]
+    async fn detector_flowspec_owner_refusal_retires_nanosecond_row() {
+        assert_owner_refusal_retires("flowspec", true, "203.0.113.11", "detector-fs").await;
+    }
+
+    #[tokio::test]
+    async fn manual_blackhole_owner_refusal_retires_nanosecond_row() {
+        assert_owner_refusal_retires("blackhole", false, "203.0.113.20", "manual-bh").await;
+    }
+
+    #[tokio::test]
+    async fn detector_blackhole_owner_refusal_retires_nanosecond_row() {
+        assert_owner_refusal_retires("blackhole", true, "203.0.113.21", "detector-bh").await;
+    }
+
+    #[tokio::test]
+    async fn withdrawal_intent_conflicts_when_the_row_changes_later() {
+        let context = TestContext::new().await;
+        let repo = prefixd::db::Repository::new(context.pool.clone());
+        let start = start();
+        let mut mitigation = Mitigation::from_intent_at(
+            MitigationIntent {
+                event_id: uuid::Uuid::new_v4(),
+                customer_id: Some("cust_integration".into()),
+                service_id: None,
+                pop: "test-pop".into(),
+                match_criteria: MatchCriteria {
+                    dst_prefix: "203.0.113.30/32".into(),
+                    protocol: Some(17),
+                    dst_ports: vec![53],
+                    ..Default::default()
+                },
+                action_type: ActionType::Discard,
+                action_params: ActionParams::default(),
+                ttl_seconds: 60,
+                unban_hold_seconds: 0,
+                reason: "later change fixture".into(),
+            },
+            "203.0.113.30".into(),
+            AttackVector::UdpFlood,
+            start,
+        );
+        mitigation.activate_at(start);
+        mitigation.origin_mode = Some(OperationMode::Enforced);
+        repo.insert_mitigation(&mitigation).await.unwrap();
+        let stored = repo
+            .get_mitigation(mitigation.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.updated_at.timestamp_micros(),
+            start.timestamp_micros()
+        );
+        assert_eq!(stored.updated_at.timestamp_subsec_nanos() % 1000, 0);
+        assert_ne!(stored.updated_at, start);
+        sqlx::query(
+            "UPDATE mitigations SET updated_at = updated_at + interval '1 microsecond'
+             WHERE mitigation_id = $1",
+        )
+        .bind(stored.mitigation_id)
+        .execute(&context.pool)
+        .await
+        .unwrap();
+        let error = prefixd::domain::request_withdrawal_at(
+            &repo,
+            &stored,
+            false,
+            "operator",
+            "alice",
+            "withdraw".into(),
+            false,
+            None,
+            chrono::Utc::now(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                prefixd::error::PrefixdError::Conflict(message)
+                    if message == "withdrawal intent no longer matches mitigation"
+            ),
+            "{error}"
+        );
+        assert!(
+            repo.pending_withdrawals(Some("test-pop"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let current = repo
+            .get_mitigation(stored.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.status, MitigationStatus::Active);
+    }
 }

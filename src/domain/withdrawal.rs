@@ -732,9 +732,11 @@ pub(crate) fn validate_withdrawal_owner(
     owners: &[Mitigation],
     now: DateTime<Utc>,
 ) -> Result<()> {
+    // PostgreSQL stores timestamptz at microsecond precision, while an
+    // admission request may carry a nanosecond clock value in memory.
     if !current.is_active()
         || current.pop != request.pop
-        || current.updated_at != request.mitigation_updated_at
+        || current.updated_at.timestamp_micros() != request.mitigation_updated_at.timestamp_micros()
         || MitigationRoute::of(current).kind() != request.rule_kind
         || request_identity(current)? != request.nlri_hash
     {

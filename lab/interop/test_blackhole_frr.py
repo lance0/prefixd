@@ -5,9 +5,11 @@ Runs without a lab: python3 -m unittest discover -s lab/interop -p 'test_*.py'
 """
 
 import copy
+import tempfile
 import unittest
+from pathlib import Path
 
-from blackhole_frr import classify
+from blackhole_frr import BlackholeLab, classify
 
 PREFIX = "203.0.113.50/32"
 
@@ -111,6 +113,60 @@ class OracleTests(unittest.TestCase):
         table = rib()
         table[PREFIX][0]["installed"] = False
         self.assertEqual(classify(PREFIX, bgp(), table, KERNEL_DISCARD)[0], "other")
+
+
+class StepEvidenceTests(unittest.TestCase):
+    def test_failed_evidence_wait_does_not_record_pass(self):
+        class FakeLab(BlackholeLab):
+            def __init__(self, receipt):
+                self.receipt = receipt
+                self.steps = []
+                self.step_no = 0
+                self.args = type("Args", (), {"speaker_container": "speaker"})()
+
+            def rbgp(self, *args):
+                if args == ("rpki", "caches"):
+                    return []
+                if args == ("policy", "chain", "show"):
+                    return {"chain": "reject-rpki-invalid"}
+                raise AssertionError(args)
+
+            def blackhole(self, victim, ttl):
+                return f"mitigation-{victim}"
+
+            def wait_speaker_local_state(self, label, prefixes, want, seconds=60):
+                return {prefix: {"local_validation_state": [want]} for prefix in prefixes}
+
+            def wait_export_evidence(self, mitigation_id, reason, seconds=60):
+                if reason == "export_policy":
+                    raise AssertionError("evidence wait failed")
+                return {"status": "observed"}
+
+            def announce_outcomes(self, ids):
+                return {mitigation: ["created"] for mitigation in ids}
+
+            def set_speaker_policy_order(self, statements):
+                pass
+
+            def run(self, *command, **kwargs):
+                pass
+
+            def observe(self, label, prefixes):
+                return {prefix: ("absent", []) for prefix in prefixes}
+
+            def wait_states(self, label, want, seconds=60):
+                return {prefix: (want[prefix], []) for prefix in want}
+
+        with tempfile.TemporaryDirectory() as temp:
+            lab = FakeLab(Path(temp))
+            with self.assertRaisesRegex(AssertionError, "evidence wait failed"):
+                lab.rpki_steps()
+            withheld = next(
+                step
+                for step in lab.steps
+                if step["step"].endswith("rpki-speaker-withholds-invalid-blackhole")
+            )
+            self.assertNotEqual(withheld.get("result"), "pass", withheld)
 
 
 if __name__ == "__main__":

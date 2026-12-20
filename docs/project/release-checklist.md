@@ -380,9 +380,7 @@ Check these on the release candidate before opening the release PR:
       `just speakers`. To rerun them alone:
 
       ```bash
-      PREFIXD_RUSTBGPD_TEST_VERSION=0.83.0 scripts/test-rustbgpd.sh
-      PREFIXD_RUSTBGPD_TEST_VERSION=0.86.0 scripts/test-rustbgpd.sh
-      PREFIXD_RUSTBGPD_TEST_VERSION=0.87.0 scripts/test-rustbgpd.sh
+      PREFIXD_RUSTBGPD_TEST_VERSION=0.88.0 scripts/test-rustbgpd.sh
       ```
 
       Use the pins in ci.yml's `rustbgpd` matrix if they have moved.
@@ -425,6 +423,40 @@ Check these on the release candidate before opening the release PR:
         at controller stop, with observation gaps stated.
 
       The guide must have a section for this version pair.
+- [ ] Before qualifying the [0.30.0 to 0.29.1 rollback](../how-to/upgrading.md#rollback-0300-to-0291),
+      use a Linux host that can run the controller binaries from both images.
+      Pull the published 0.29.1 controller and reuse the local smoke build
+      labeled `prefixd.smoke.ref` with its full commit. If building separately,
+      build once from a clean candidate checkout:
+
+      ```bash
+      git fetch origin tag v0.29.1
+      docker pull ghcr.io/lance0/prefixd@sha256:cc3d91fcdeda6567c873e6a36c5a52803b4ab19bdbd7186ffc2d429a074c3dca
+      test -z "$(git status --porcelain)" || exit 1
+      export PREFIXD_IMAGE="prefixd:rollback-$(git rev-parse HEAD)"
+      docker build --label "prefixd.smoke.ref=$(git rev-parse HEAD)" -t "$PREFIXD_IMAGE" .
+      uv run scripts/test-rollback-live.py rustbgpd
+      uv run scripts/test-rollback-live.py gobgp
+      ```
+
+      For an existing build, set `PREFIXD_IMAGE` to its local reference and
+      skip the build. Compare `build.json` in both runs: the controller image
+      IDs and the hashes of `prefixd` and `prefixdctl` must match across runs.
+      Attach both evidence directories to the private release record. Record
+      versions, image digests and results in the release PR. Require:
+      - uninterrupted peer and RPC records through retry, reconciliation and
+        leased re-adds, with no announcement of ended rules;
+      - matching surviving rules in each speaker view and at the peer,
+        unchanged foreign intent, original withdrawal completion and drained
+        diversion legs;
+      - successful database verification and isolated access checks;
+      - the same withdrawn rule announced again by each disposable control
+        that omits `--commit`.
+
+      A gap or failed read invalidates the run. These checks cover the control
+      plane, not router enforcement. The stale callback check does not test a
+      fresh directory sign-in, which requires a real identity provider.
+      If either profile fails, do not qualify the rollback.
 - [ ] Known limitations are reviewed and stated in the release notes.
 - [ ] [`release/upgrades.json`](../../release/upgrades.json) has an entry for
       `X.Y.Z` and names every source version the upgrade proof covers, with

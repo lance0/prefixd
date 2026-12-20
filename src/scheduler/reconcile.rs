@@ -4,7 +4,7 @@ use tokio::sync::broadcast;
 
 use crate::alerting::AlertingService;
 use crate::bgp::{AddAuth, FlowSpecAnnouncer, RetryPolicy};
-use crate::correlation::{CorrelationEngine, SignalGroupStatus};
+use crate::correlation::CorrelationEngine;
 use crate::db::RepositoryTrait;
 use crate::domain::{
     ActionType, FlowSpecRule, Mitigation, MitigationRoute, MitigationStatus, WithdrawalRequest,
@@ -94,13 +94,17 @@ impl RepairFailures {
         }
         // A lost renewal drops protection, so a failed forced row keeps the
         // re-add open. Re-adding a route the speaker already holds changes
-        // nothing there, and a lasting error keeps failing every pass. An
-        // ownership mismatch is definitive: resending every healthy leased
-        // rule would not resolve it.
+        // nothing there, and a lasting error keeps failing every pass. Only a
+        // definitive ownership refusal means resending healthy leased rules
+        // would not help; an unspecified refusal stays pending.
         self.forced |= forced
             && !matches!(
                 error,
-                crate::error::PrefixdError::InjectionOwnerMismatch { .. }
+                crate::error::PrefixdError::InjectionOwnerMismatch {
+                    reason: crate::error::InjectionRefusalReason::OwnerMismatch
+                        | crate::error::InjectionRefusalReason::KeyUnowned,
+                    ..
+                }
             );
         self.last = Some(error);
         Ok(())
@@ -409,7 +413,10 @@ impl ReconciliationLoop {
         for (stage, result) in [
             ("leased intent", self.observe_leased_intent().await),
             ("withdrawals", self.expire_mitigations().await),
-            ("signal groups", self.expire_signal_groups().await),
+            (
+                "signal groups",
+                self.repo.expire_signal_groups().await.map_err(Into::into),
+            ),
             ("corroborator cache", self.sweep_corroborator_cache().await),
             ("confidence", self.refresh_decayed_confidence().await),
             (
@@ -698,35 +705,6 @@ impl ReconciliationLoop {
             Some(error) => Err(error),
             None => Ok(()),
         }
-    }
-
-    async fn expire_signal_groups(&self) -> anyhow::Result<()> {
-        let expired = self.repo.find_expired_signal_groups().await?;
-
-        for mut group in expired {
-            tracing::info!(
-                group_id = %group.group_id,
-                victim_ip = %group.victim_ip,
-                vector = %group.vector,
-                source_count = group.source_count,
-                "expiring signal group (corroboration timeout)"
-            );
-
-            group.status = SignalGroupStatus::Expired;
-            self.repo.update_signal_group(&group).await?;
-
-            // Increment timeout metric
-            crate::observability::metrics::CORROBORATION_TIMEOUT_TOTAL
-                .with_label_values(&[&group.vector])
-                .inc();
-
-            // Record source count for expired group
-            crate::observability::metrics::SIGNAL_GROUP_SOURCES
-                .with_label_values(&[&group.vector])
-                .observe(group.source_count as f64);
-        }
-
-        Ok(())
     }
 
     async fn sweep_corroborator_cache(&self) -> anyhow::Result<()> {
@@ -2838,7 +2816,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .status,
-                SignalGroupStatus::Expired
+                crate::correlation::SignalGroupStatus::Expired
             );
             assert_eq!(
                 repo.delete_expired_corroborating_signals(now)
@@ -8141,6 +8119,32 @@ mod tests {
             assert!(line.contains(&format!("reason=\"{reason}\"")), "{line}");
         }
         assert_eq!(counts(), before);
+    }
+
+    #[test]
+    fn repair_failures_exempt_only_definitive_ownership_refusals() {
+        use crate::error::InjectionRefusalReason;
+
+        for (reason, exempt) in [
+            (InjectionRefusalReason::OwnerMismatch, true),
+            (InjectionRefusalReason::KeyUnowned, true),
+            (InjectionRefusalReason::Unspecified, false),
+            (InjectionRefusalReason::GenerationNotLive, false),
+        ] {
+            let mut failures = RepairFailures::default();
+            failures
+                .record(
+                    crate::fence::fixture::turn(),
+                    true,
+                    PrefixdError::InjectionOwnerMismatch {
+                        reason,
+                        message: format!("refused: {reason}"),
+                    },
+                )
+                .unwrap();
+            assert_eq!(failures.forced, !exempt, "reason={reason}");
+            assert!(failures.last.is_some(), "reason={reason}");
+        }
     }
 
     #[cfg(feature = "test-utils")]

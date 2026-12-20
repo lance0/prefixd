@@ -1677,9 +1677,18 @@ impl RepositoryTrait for Repository {
             Self::insert_mitigation_on(&mut tx, m).await?;
             Self::record_ban_mitigation_on(&mut tx, m).await?;
             Ok::<_, PrefixdError>(tx)
-        },
+                },
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if matches!(error, PrefixdError::Internal(_)) {
+                    tracing::error!(
+                        mitigation_id = %m.mitigation_id,
+                        "mitigation admission timed out"
+                    );
+                }
+                error
+            })?;
         self.commit_prepared("admit_mitigation", m.mitigation_id, None, None, tx, fence)
             .await
     }
@@ -1742,7 +1751,13 @@ impl RepositoryTrait for Repository {
             Ok::<_, PrefixdError>(tx)
         })
         .await
-        .map_err(|_| PrefixdError::Internal("mitigation extension timed out".into()))??;
+        .map_err(|_| {
+            tracing::error!(
+                mitigation_id = %expected.mitigation_id,
+                "mitigation extension timed out"
+            );
+            PrefixdError::Internal("mitigation extension timed out".into())
+        })??;
         Self::commit_held(tx, fence).await
     }
 
@@ -2976,87 +2991,96 @@ impl RepositoryTrait for Repository {
     // ── Signal groups ──────────────────────────────────────────────────
 
     async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup> {
-        // Use INSERT ... ON CONFLICT to handle concurrent races.
-        // If another request already created a group for (victim_ip, vector, status='open'),
-        // we return the existing one. The unique constraint is checked via a CTE that
-        // tries to find an existing open group first.
-        //
-        // Under true concurrency, two requests may both execute the CTE simultaneously,
-        // both find no existing group, and both try to INSERT. The partial unique index
-        // (idx_signal_groups_open_unique) will cause one to fail with a unique violation.
-        // When that happens, we retry with a simple SELECT to find the group that won the race.
-        let result = sqlx::query_as::<_, SignalGroupRow>(
-            r#"
-            WITH existing AS (
-                SELECT group_id, victim_ip, vector, created_at, window_expires_at,
-                       derived_confidence, source_count, status, corroboration_met,
-                       primary_dimensions, playbook_name
-                FROM signal_groups
-                WHERE victim_ip = $2 AND vector = $3 AND status = 'open'
-                  AND window_expires_at > NOW()
-                LIMIT 1
-            ), inserted AS (
-                INSERT INTO signal_groups (group_id, victim_ip, vector, created_at, window_expires_at,
-                    derived_confidence, source_count, status, corroboration_met, primary_dimensions,
-                    playbook_name)
-                SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
-                WHERE NOT EXISTS (SELECT 1 FROM existing)
-                RETURNING group_id, victim_ip, vector, created_at, window_expires_at,
-                    derived_confidence, source_count, status, corroboration_met, primary_dimensions,
-                    playbook_name
-            )
-            SELECT * FROM existing
-            UNION ALL
-            SELECT * FROM inserted
-            LIMIT 1
-            "#,
-        )
-        .bind(group.group_id)
-        .bind(&group.victim_ip)
-        .bind(&group.vector)
-        .bind(group.created_at)
-        .bind(group.window_expires_at)
-        .bind(group.derived_confidence)
-        .bind(group.source_count)
-        .bind(group.status.as_str())
-        .bind(group.corroboration_met)
-        .bind(serde_json::to_value(&group.primary_dimensions).unwrap_or(serde_json::json!({})))
-        .bind(group.playbook_name.as_deref())
-        .fetch_one(&self.pool)
-        .await;
+        let (tx, current, expired) = self
+            .prepare_write(
+                "insert_signal_group",
+                false,
+                "signal group admission timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(3000, 4000).await?;
+                    // The partial index arbitrates an absent key. If we lose the insert,
+                    // READ COMMITTED gives the next lookup a fresh view of the winner.
+                    loop {
+                        // Evaluate the deadline after the row lock, on the sweep's clock.
+                        let existing = sqlx::query_as::<_, LockedSignalGroup>(
+                            "SELECT locked.*, window_expires_at <= clock_timestamp() AS due
+                         FROM (SELECT * FROM signal_groups
+                               WHERE victim_ip = $1 AND vector = $2 AND status = 'open'
+                               FOR UPDATE) locked",
+                        )
+                        .bind(&group.victim_ip)
+                        .bind(&group.vector)
+                        .fetch_optional(&mut *tx)
+                        .await?;
 
-        match result {
-            Ok(row) => row.try_into(),
-            Err(sqlx::Error::Database(ref db_err)) if db_err.code().as_deref() == Some("23505") => {
-                // Unique constraint violation — another concurrent request won the race.
-                // Retry by fetching the existing open group.
-                tracing::debug!(
-                    victim_ip = %group.victim_ip,
-                    vector = %group.vector,
-                    "concurrent signal group insert conflict, retrying SELECT"
-                );
-                let row = sqlx::query_as::<_, SignalGroupRow>(
-                    r#"
-                    SELECT group_id, victim_ip, vector, created_at, window_expires_at,
-                           derived_confidence, source_count, status, corroboration_met,
-                           primary_dimensions, playbook_name
-                    FROM signal_groups
-                    WHERE victim_ip = $1 AND vector = $2 AND status = 'open'
-                      AND window_expires_at > NOW()
-                    LIMIT 1
-                    "#,
-                )
-                .bind(&group.victim_ip)
-                .bind(&group.vector)
-                .fetch_one(&self.pool)
-                .await?;
-                row.try_into()
-            }
-            Err(e) => Err(e.into()),
+                        let expired = if let Some(locked) = existing {
+                            let stored = SignalGroup::try_from(locked.group)?;
+                            if !locked.due {
+                                return Ok((tx, stored, None));
+                            }
+                            sqlx::query(
+                                "UPDATE signal_groups SET status = 'expired' WHERE group_id = $1",
+                            )
+                            .bind(stored.group_id)
+                            .execute(&mut *tx)
+                            .await?;
+                            Some(stored)
+                        } else {
+                            None
+                        };
+
+                        // Preserve the configured duration, not the controller's clock offset.
+                        let inserted = sqlx::query_as::<_, SignalGroupRow>(
+                            "INSERT INTO signal_groups
+                         (group_id, victim_ip, vector, created_at, window_expires_at,
+                          derived_confidence, source_count, status, corroboration_met,
+                          primary_dimensions, playbook_name)
+                         VALUES ($1, $2, $3, statement_timestamp(),
+                                 statement_timestamp() + ($5::timestamptz - $4::timestamptz),
+                                 $6, $7, $8, $9, $10, $11)
+                         ON CONFLICT (victim_ip, vector) WHERE status = 'open' DO NOTHING
+                         RETURNING *",
+                        )
+                        .bind(group.group_id)
+                        .bind(&group.victim_ip)
+                        .bind(&group.vector)
+                        .bind(group.created_at)
+                        .bind(group.window_expires_at)
+                        .bind(group.derived_confidence)
+                        .bind(group.source_count)
+                        .bind(group.status.as_str())
+                        .bind(group.corroboration_met)
+                        .bind(serde_json::to_value(&group.primary_dimensions)?)
+                        .bind(group.playbook_name.as_deref())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        if let Some(row) = inserted {
+                            return Ok((tx, SignalGroup::try_from(row)?, expired));
+                        }
+                    }
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        if let Some(group) = expired {
+            super::record_group_timeout(&group);
         }
+        Ok(current)
     }
 
     async fn update_signal_group(&self, group: &SignalGroup) -> Result<()> {
+        if group.status == crate::correlation::SignalGroupStatus::Resolved {
+            // A mitigation can finish after expiry. Its snapshot isn't authoritative
+            // for evidence refreshed since the handler read the group.
+            sqlx::query(
+                "UPDATE signal_groups SET status = 'resolved'
+                 WHERE group_id = $1 AND status IN ('open', 'expired')",
+            )
+            .bind(group.group_id)
+            .execute(&self.pool)
+            .await?;
+            return Ok(());
+        }
         sqlx::query(
             r#"
             UPDATE signal_groups SET
@@ -3066,7 +3090,7 @@ impl RepositoryTrait for Repository {
                 corroboration_met = $5,
                 primary_dimensions = $6,
                 playbook_name = COALESCE($7, playbook_name)
-            WHERE group_id = $1
+            WHERE group_id = $1 AND status = 'open'
             "#,
         )
         .bind(group.group_id)
@@ -3212,19 +3236,23 @@ impl RepositoryTrait for Repository {
         Ok(row.0 as u32)
     }
 
-    async fn find_expired_signal_groups(&self) -> Result<Vec<SignalGroup>> {
-        let rows: Vec<SignalGroupRow> = sqlx::query_as(
-            r#"
-            SELECT group_id, victim_ip, vector, created_at, window_expires_at,
-                   derived_confidence, source_count, status, corroboration_met,
-                   primary_dimensions, playbook_name
-            FROM signal_groups
-            WHERE status = 'open' AND window_expires_at <= NOW()
-            "#,
+    async fn expire_signal_groups(&self) -> Result<()> {
+        let mut tx = self.write_transaction(3000, 4000).await?;
+        let expired = sqlx::query_as::<_, SignalGroupRow>(
+            "UPDATE signal_groups SET status = 'expired'
+             WHERE status = 'open' AND window_expires_at <= statement_timestamp()
+             RETURNING *",
         )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter().map(TryInto::try_into).collect()
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .map(SignalGroup::try_from)
+        .collect::<Result<Vec<_>>>()?;
+        tx.commit().await?;
+        for group in expired {
+            super::record_group_timeout(&group);
+        }
+        Ok(())
     }
 
     async fn list_open_signal_groups(&self) -> Result<Vec<SignalGroup>> {
@@ -3246,17 +3274,7 @@ impl RepositoryTrait for Repository {
         &self,
         vector: &Option<String>,
         dims: &EventDimensions,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<SignalGroup>> {
-        let customers: Vec<String> = dims.customer_ids.iter().cloned().collect();
-        let pops: Vec<String> = dims.pops.iter().cloned().collect();
-        let services: Vec<String> = dims.service_ids.iter().cloned().collect();
-        let interfaces: Vec<String> = dims.interfaces.iter().cloned().collect();
-
-        // Use ?| (JSONB has-any-keys) is not safe for arbitrary values. We
-        // fetch candidates via simple filter (vector + status + window) and
-        // do the dimension overlap in Rust. Signal groups are a bounded set
-        // (usually <100 open at a time), so this is fine.
         let rows: Vec<SignalGroupRow> = sqlx::query_as(
             r#"
             SELECT group_id, victim_ip, vector, created_at, window_expires_at,
@@ -3264,21 +3282,13 @@ impl RepositoryTrait for Repository {
                    primary_dimensions, playbook_name
             FROM signal_groups
             WHERE status = 'open'
-              AND window_expires_at > $1
-              AND ($2::text IS NULL OR vector = $2)
+              AND window_expires_at > statement_timestamp()
+              AND ($1::text IS NULL OR vector = $1)
             "#,
         )
-        .bind(now)
         .bind(vector.as_deref())
         .fetch_all(&self.pool)
         .await?;
-
-        let probe = EventDimensions {
-            customer_ids: customers.iter().cloned().collect(),
-            pops: pops.iter().cloned().collect(),
-            service_ids: services.iter().cloned().collect(),
-            interfaces: interfaces.iter().cloned().collect(),
-        };
 
         // Corrupt SQL-selected candidates fail before dimension matching; never invent dimensions.
         let groups: Vec<SignalGroup> = rows
@@ -3287,7 +3297,7 @@ impl RepositoryTrait for Repository {
             .collect::<Result<_>>()?;
         Ok(groups
             .into_iter()
-            .filter(|g| g.primary_dimensions.matches_probe(&probe))
+            .filter(|g| g.primary_dimensions.matches_probe(dims))
             .collect())
     }
 
@@ -3634,6 +3644,13 @@ struct SignalGroupRow {
     corroboration_met: bool,
     primary_dimensions: serde_json::Value,
     playbook_name: Option<String>,
+}
+
+#[derive(FromRow)]
+struct LockedSignalGroup {
+    #[sqlx(flatten)]
+    group: SignalGroupRow,
+    due: bool,
 }
 
 impl TryFrom<SignalGroupRow> for SignalGroup {

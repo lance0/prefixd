@@ -25,11 +25,11 @@ pub const EXPORT_DENIED: &str = "203.0.113.99/32";
 pub const UNREACHABLE_PEER: &str = "192.0.2.250";
 /// Missing interface in the dedicated v0.80 observation fixture's own namespace.
 pub const UNBOUND_INTERFACE: &str = "pd-unbound";
-/// rustbgpd v0.82.0: released, immutable and older than prefixd's minimum.
+/// rustbgpd v0.87.0: released, immutable and older than prefixd's minimum.
 pub const REFUSED_RELEASE: (&str, &str, &str) = (
-    "0.82.0",
-    "ghcr.io/lance0/rustbgpd:0.82.0@sha256:807dcb90c8d0234d5c0c39bdde62f8a2ee24a9525bcd60ca4c95c2773e56f609",
-    "608dcaea0902272474bd2a25bcf30bff3dd3153b",
+    "0.87.0",
+    "ghcr.io/lance0/rustbgpd:0.87.0@sha256:f8cd2208555d8bb1352a218e361a282e0a2af8a941c2b784d2b95938774ba9f5",
+    "50ac4c66474a615fc383513d2ad42624361030ae",
 );
 
 pub struct Speaker {
@@ -160,7 +160,7 @@ action = "permit"
         unicast: bool,
         observation_neighbors: bool,
     ) -> Self {
-        let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
+        let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
         let releases: serde_json::Value =
             serde_json::from_str(include_str!("../fixtures/rustbgpd/releases.json")).unwrap();
         let release = &releases[&version];
