@@ -90,6 +90,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   authenticating. After authentication, slow active counts and scrubber
   reads can return as unknown alongside completed observations. GoBGP RPC
   errors report the operation and code without the speaker's message.
+- **An eBGP router on the Docker host's own subnet can peer.** Its packets have
+  TTL 1 and cannot pass Docker's published port, so the session never reached
+  `Established`. The optional `docker-compose.router.yml` puts rustbgpd on the
+  host's network; IPv6 BGP sessions need it at any distance. See
+  [peer with a router](docs/tutorials/quickstart.md#peer-with-a-router).
+  The default stack is unchanged, and installs with a working session need no
+  action.
 
 ## [0.30.0] - 2026-12-20
 
