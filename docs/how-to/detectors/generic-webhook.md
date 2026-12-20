@@ -146,6 +146,12 @@ prefixd resolves the mapping in order:
 
 The adapter then calls the standard `handle_ban` path, which runs guardrails, correlation, and FlowSpec announcement exactly as if the event had come from the native API.
 
+Map each port field to one array of JSON integers, such as `[53, 123]`,
+not `"53,123"` or `["53", "123"]`. Use `$.ports`, not `$.ports[*]`.
+A missing field, `null` or `[]` reports no ports and can produce a rule
+without a port match. An invalid entry rejects the entire ban, not just
+that entry. Unbans ignore both port fields.
+
 ### 4. Verify
 
 Tail the logs and look for `ingest_webhook` entries:
@@ -198,7 +204,7 @@ The adapter uses RFC 9535 JSONPath (`serde_json_path`):
 | HTTP 200 with per-event `results[].status="error"` and `"invalid IP address"` | `victim_ip` extracted but didn't parse as an IP — check for port suffixes or extra whitespace |
 | HTTP 200 with per-event `results[].status="error"` and `"invalid value for field 'action'"` | Payload contained an `action` field with something other than `"ban"` or `"unban"` |
 | Events appear but `vector: unknown` | Raw vector string isn't in `vector_map`; add it, or accept `default_vector` |
-| HTTP 200 with per-event `results[].status="error"` and `"field 'top_src_ports' has wrong type"` | The `top_src_ports` JSONPath matched something other than an array of integers 0–65535 |
+| HTTP 200 with per-event `results[].status="error"` and `"field 'top_dst_ports' has wrong type"` or `"field 'top_src_ports' has wrong type"` | Check for multiple JSONPath matches, text, or entries outside 0–65535. Correct the array and resend that event. |
 | Confidence always 1.0 | `confidence_scale` missing or mis-set; detectors that emit 0–100 need `confidence_scale: 100` |
 
 Mapping failures never fail the whole batch — they produce per-event `status: "error"` entries with the error message inline, and the overall HTTP status stays `200` so the sender doesn't retry valid events in the same payload.

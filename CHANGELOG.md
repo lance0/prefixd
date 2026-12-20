@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
+  Map each port list to a single array of JSON integers before upgrading.
 - **Allow an unknown active count.** Update `prefixdctl` and
   [health checks](docs/how-to/upgrading.md#after-0300) to accept
   `active_mitigations: null` when PostgreSQL cannot answer.
@@ -86,6 +88,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Generic webhooks reject malformed destination ports** instead of dropping
+  invalid entries and potentially applying a rule to every port on the host.
+  Unbans ignore both port fields.
 - **Health detail returns `503` after five seconds**, including time spent
   authenticating. After authentication, slow active counts and scrubber
   reads can return as unknown alongside completed observations. GoBGP RPC
