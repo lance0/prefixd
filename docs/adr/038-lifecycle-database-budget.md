@@ -48,10 +48,18 @@ the admission commit, a later timeout is answered as a saved mitigation that
 may be active; refresh the mitigation and audit before retrying, and never
 assume the admission was absent. A confirmed owner mismatch still retires the
 row locally and answers `409`. A timeout during that local retirement is not a
-clean refusal: the row stays saved for the next owner to settle, with no
-speaker deletion. A post-admission safelist read failure sends nothing and
-retains blackhole intent as unconfirmed. A post-add audit timeout is logged as
-an unconfirmed audit and does not turn the accepted add into a failure.
+clean refusal: the row stays saved and active. If the withdrawal request was
+already saved, reconciliation finishes it locally without a speaker call. If
+it was not, the row is still wanted intent. Reconciliation reports the owner
+mismatch while the foreign rule exists and announces our rule if that rule
+disappears before the TTL ends. At expiry it records a request that includes
+a speaker delete under our own owner. rustbgpd refuses that delete while the
+foreign rule remains, so the request stays pending and the foreign rule stays
+in place.
+
+A post-admission safelist read failure sends nothing and retains blackhole
+intent as unconfirmed. A post-add audit timeout is logged as an unconfirmed
+audit and does not turn the accepted add into a failure.
 
 Keep stricter deadlines. Lifetime extension has five seconds from before it
 queues for the mutex through preparation. The scrubber's four-second pass

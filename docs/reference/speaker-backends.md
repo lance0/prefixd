@@ -641,13 +641,14 @@ remain installed and every pass can fail. Check
 `prefixd_reconciliation_runs_total{status="error"}` and the `operation`, `phase`,
 `elapsed_ms` and `cause` in `database work timed out before commit`. Look for
 pool contention, lock waits and slow active-owner scans. A failed safelist read
-while checking a presented blackhole is a run error and does not increment
+while checking a present blackhole is a run error and does not increment
 `prefixd_reconciliation_repairs_total`: only a speaker mutation attempt counts
-as a repair. A missing commit reply is logged separately as `withdrawal
-completion not confirmed` with the mitigation and operation IDs; check the
-stored operation and audit. An orphan delete can succeed without an audit if
-recording it fails; check the local RIB before intervening. An audit failure
-does not undo an accepted add.
+as a repair. A missing commit reply is logged as `database commit outcome
+unknown` with the `operation` and the mitigation ID; check the stored state
+and audit. In the expiry pass, the warning `withdrawal completion not
+confirmed` can follow it with the mitigation and operation IDs. An orphan
+delete can succeed without an audit if recording it fails; check the local RIB
+before intervening. An audit failure does not undo an accepted add.
 
 ### Interactive speaker deadline
 
