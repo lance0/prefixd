@@ -39,7 +39,7 @@ topology:
               stage: create
       cmd: rustbgpd /etc/rustbgpd/config.toml
       binds:
-        - configs/rustbgpd.toml:/etc/rustbgpd/config.toml:ro
+        - .run/prefixd-frr-rustbgpd/rustbgpd.toml:/etc/rustbgpd/config.toml:ro
         - .run/prefixd-frr-rustbgpd/rustbgpd.token:/run/lab/rustbgpd.token:ro
 
     # RTR cache (StayRTR 0.6.4) serving the lab customer's ROAs on port 8282

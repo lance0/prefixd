@@ -4515,7 +4515,7 @@ see [failed sign-ins](../how-to/oidc.md#failed-sign-ins).
 
 All reads require authentication; manual mutations and preview require Admin.
 The feature is disabled by default and needs the rustbgpd backend; every
-supported rustbgpd (0.83.0 or later) has the guarded methods. Detector and
+supported rustbgpd (0.88.0 or later) has the guarded methods. Detector and
 playbook requests cannot choose a scrubber target.
 
 | Method and path | Meaning |

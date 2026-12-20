@@ -38,12 +38,11 @@ enum ScopedRpcError {
     Mutation(tonic::Status),
 }
 
-/// The oldest daemon prefixd runs against: 0.79.0 adds the injection lease
-/// (rustbgpd ADR-0141); 0.80.0 scopes link-local export rows by interface and
-/// aborts export walks whose pages disagree; 0.81.0 adds the guarded FlowSpec
-/// mutations that scrubber diversion uses; 0.82.0 adds VPN FlowSpec; 0.83.0
-/// removes the listener `access_mode` key and the bare `Route.med` scalar.
-const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 83, 0];
+/// The oldest daemon prefixd runs against. 0.86.0 adds paged FlowSpec reads;
+/// 0.87.0 adds TLS 1.3 with X25519MLKEM768 or P-384, stricter injection
+/// validation, and local-AS validation of empty-AS_PATH routes. 0.88.0 is the
+/// only qualified release.
+const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 88, 0];
 
 #[path = "rustbgpd_guarded.rs"]
 mod guarded;
@@ -124,7 +123,7 @@ impl RustBgpdAnnouncer {
         prepare(config, &bearer_token(config)?).map(drop)
     }
 
-    /// Startup contract check: refuse a daemon older than 0.83.0, or one whose
+    /// Startup contract check: refuse a daemon older than 0.88.0, or one whose
     /// version cannot be read, before any intent is read or written.
     async fn require_minimum_version(&self) -> anyhow::Result<()> {
         let version = self
@@ -1588,21 +1587,20 @@ impl RustBgpdAnnouncer {
                         Err(status) => return Err(error(&status)),
                     };
                     acknowledge_local_intent(&response)?;
-                    // Only an unpaged whole view, as v0.83.0 returns, may
-                    // omit the version; a paged walk without it is unfenced.
-                    let paged = !token.is_empty() || !response.next_page_token.is_empty();
-                    if paged && response.page_version.is_none() {
-                        return Err(invalid("paged local intent read carried no page version"));
+                    // Every paged reply carries its version, including the
+                    // final page and an empty view.
+                    if response.page_version.is_none() {
+                        return Err(invalid("local intent read carried no page version"));
                     }
                     if *version.get_or_insert(response.page_version) != response.page_version {
                         return Err(invalid("local intent changed during the read"));
                     }
                     rows.extend(response.received_routes);
+                    if rows.len() as u64 > response.total_count {
+                        return Err(invalid("local intent read count mismatch"));
+                    }
                     if response.next_page_token.is_empty() {
-                        // Total 0 without a token is a whole view, including
-                        // one from a daemon that predates paging.
-                        let counted = !tokens.is_empty() || response.total_count > 0;
-                        if counted && rows.len() as u64 != response.total_count {
+                        if rows.len() as u64 != response.total_count {
                             return Err(invalid("local intent read count mismatch"));
                         }
                         return Ok(rows);

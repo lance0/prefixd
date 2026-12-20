@@ -253,11 +253,10 @@ they connect to:
 
 - **rustbgpd over `https://`: TLS 1.3 only.** The client uses the listener's
   key exchange groups and cipher suites, and offers the groups in the same
-  order, X25519MLKEM768 first. rustbgpd v0.87.0 and later serve TLS 1.3 only
-  with X25519MLKEM768 and P-384: prefixd's client negotiates X25519MLKEM768,
-  and a client without ML-KEM uses P-384. Older releases offer X25519, P-256
-  and P-384 and no ML-KEM, so prefixd's client uses P-384 after one
-  HelloRetryRequest. A server or proxy that offers only TLS 1.2, or
+  order, X25519MLKEM768 first. rustbgpd v0.88.0 serves TLS 1.3 only with
+  X25519MLKEM768 and P-384: prefixd's client negotiates X25519MLKEM768. A
+  TLS-terminating proxy that offers only classical groups uses P-384 after
+  one HelloRetryRequest. A server or proxy that offers only TLS 1.2, or
   only X25519 and P-256, fails the handshake, and the controller does not
   start. The reason: this connection carries every route change, and both ends
   are software the operator deploys, so nothing needs the older protocol or the
@@ -365,7 +364,7 @@ bgp:
   rustbgpd:
     endpoint: "unix:///run/rustbgpd/grpc.sock"
     # Off by default; on in the shipped configs/prefixd.yaml. Every supported
-    # rustbgpd (0.83.0 or later) has the lease.
+    # rustbgpd (0.88.0 or later) has the lease.
     leased_flowspec: true
 ```
 

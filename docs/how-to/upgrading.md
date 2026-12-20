@@ -1,8 +1,9 @@
 # Upgrade Guide
 
-Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). Migration 028
-is one-way and needs every controller on the database stopped, and the
-controller refuses `timers.quiet_period_after_withdraw_seconds`.
+Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). It requires
+rustbgpd v0.88.0; upgrade the speaker first. Migration 028 is one-way and needs
+every controller on the database stopped, and the controller refuses
+`timers.quiet_period_after_withdraw_seconds`.
 
 Upgrading from 0.29.0? Follow [v0.29.0 → 0.29.1](#v0290--0291). It fixes a crash,
 so upgrade soon. There is no migration.
@@ -151,11 +152,11 @@ only the proxy's own connection to prefixd if that uses the native listener.
 With an `https://` `bgp.rustbgpd.endpoint`, prefixd now connects with TLS 1.3
 only, using the native listener's key exchange groups. A direct connection
 keeps working: prefixd's client negotiates X25519MLKEM768 with rustbgpd
-v0.87.0 and later, and P-384 with older releases. The v0.87.0 listener still
-accepts P-384 from clients without ML-KEM. A proxy, load
-balancer or TLS terminator between prefixd and rustbgpd that offers only TLS
-1.2, or only X25519 and P-256, fails the handshake, and the controller does
-not start. Before upgrading, check from the controller host:
+v0.88.0. The v0.88.0 listener still accepts P-384 from clients without ML-KEM,
+so a TLS-terminating proxy that offers only classical groups uses P-384. A
+proxy, load balancer or TLS terminator between prefixd and rustbgpd that
+offers only TLS 1.2, or only X25519 and P-256, fails the handshake, and the
+controller does not start. Before upgrading, check from the controller host:
 
 ```bash
 openssl s_client -tls1_3 -groups P-384 -connect speaker.example:50051 </dev/null
@@ -1303,24 +1304,21 @@ A production write-only backend remains gated on a durable announcement ledger.
 
 ## rustbgpd minimum version
 
-prefixd requires rustbgpd 0.83.0 or later. At startup it reads the version
+prefixd requires rustbgpd 0.88.0 or later. At startup it reads the version
 that rustbgpd's `GetHealth` reports and exits if the daemon is older or reports
 no readable version. Migrations, speaker-target registration and legacy origin
 tagging have already run; the check still precedes any speaker intent read or
 write:
 
 ```text
-rustbgpd 0.82.0 is older than the minimum 0.83.0; upgrade the speaker first
+rustbgpd 0.87.0 is older than the minimum 0.88.0; upgrade the speaker first
 ```
 
-Upgrade rustbgpd before prefixd. A rustbgpd restart drops its injected rules;
+Upgrade rustbgpd before prefixd, following the ordered speaker steps in
+[v0.29.1 → 0.30.0](#v0291--0300). A rustbgpd restart drops its injected rules;
 the running controller re-adds desired rules on its next reconciliation poll.
-Then upgrade prefixd as usual. Don't roll rustbgpd back below 0.83.0 under a
-newer prefixd: the next start refuses. A daemon rolled back to v0.80.x while
-prefixd runs holds replayed routes from selection after its restart; below
-0.80.0 it reports link-local export rows without interface scope, which fail
-export observation, and below 0.79.0 the lease RPCs are unsupported, so leased
-adds fail and create nothing. GoBGP is unaffected.
+Don't roll rustbgpd back below 0.88.0 under a newer prefixd: the next start
+refuses. GoBGP is unaffected.
 
 ## Controller health and lease warnings
 
@@ -1634,7 +1632,7 @@ a backup and verify the rollback binary against a restored copy first.
 ## Scrubber diversion and downgrade
 
 Manual [scrubber diversion](scrubber-diversion.md) is disabled by default.
-Global IP-target diversion requires rustbgpd v0.83.0, prefixd's minimum
+Global IP-target diversion requires rustbgpd v0.88.0, prefixd's minimum
 speaker; VPN-scoped diversion, including redirect-to-VRF, also requires a
 successful family probe. An older daemon refuses the guarded RPCs; prefixd
 never retries them through ordinary leased or unleased methods. Migration 019
@@ -2450,11 +2448,59 @@ prefixdctl migrations
 
 ### v0.29.1 → 0.30.0
 
+This release requires rustbgpd v0.88.0. Migration 028 runs before the version
+check. Starting 0.30.0 against an older speaker applies migration 028 and then
+exits, and 0.29.1 refuses the migrated database. Recovery is to upgrade the
+speaker to 0.88.0 and start 0.30.0 again, not to go back. Until then no
+controller runs, so leased rules lapse and unleased rules outlive their TTL.
+
+#### Upgrade the speaker
+
+1. Run `rustbgpd --check` with the v0.88.0 binary on the existing speaker
+   configuration. It refuses shapes that 0.83.0 accepted. These include renamed
+   prefix limits and `recovery_delay_seconds`, `[security.grpc] enforcement =
+   "legacy"`, IPv4-mapped IPv6 neighbors, overlapping dynamic ranges and
+   stricter policy-loop checks. Fix the configuration until the check passes.
+   Check your scripts separately for the removed `rbgp` spellings. See the
+   [rustbgpd 0.88.0 release notes](https://github.com/lance0/rustbgpd/releases/tag/v0.88.0)
+   for the full list.
+2. Put BLACKHOLE ahead of any RPKI-Invalid deny on every validating hop:
+   inside each policy that drops Invalid, match BLACKHOLE (`65535:666`) before
+   the Invalid deny. Check that no later policy in an export chain denies
+   BLACKHOLE. FlowSpec rules are not affected; see
+   [RPKI filters](../reference/speaker-backends.md#router-and-speaker-requirements)
+   for why.
+3. With Linux FIB tables configured, do not jump from 0.83.0 to 0.88.0. Start
+   0.87.0 first with the same configuration and state directory. Check that
+   `jq -e '.version == 5' fib-owned.json` succeeds, then upgrade to 0.88.0.
+   Version 0.88.0 sets older receipts aside as `fib-owned.json.stale`. Skip
+   this step without Linux FIB tables.
+4. Check `Notification GR` for every neighbor that must keep routes through a
+   planned restart. Version 0.88.0 shows it in `rbgp neighbor <addr>`. Only
+   peers that negotiated RFC 8538 keep rustbgpd's routes; plain
+   graceful-restart peers remove them at once. The field does not exist before
+   0.88.0, so it cannot be seen beforehand. Treat unknown peers as dropping
+   routes at once. Drain or schedule a gap for them.
+5. Upgrade the speaker to v0.88.0 while the 0.29.1 controller keeps running.
+   The restart drops all local injected rules and blackholes, leased or
+   unleased. The running controller re-adds active desired rules on its next
+   poll (`timers.reconciliation_interval_seconds`, 30 by default). Do not stop
+   the controller with the speaker; TTL expiry and repair need it. See
+   [Controller restart](#controller-restart).
+6. Wait for reconciliation to finish. Confirm the controller is ready and the
+   repaired-rule metric rose. Check the speaker's `rbgp flowspec` listing and
+   unicast read-back for the expected rules and blackholes. If a live
+   mitigation was active, confirm it is present again before continuing.
+   Controller or speaker restarts count against the injection lease; see
+   [Controller restart](#controller-restart).
+
+#### Upgrade prefixd
+
 Migration 028 runs at startup on every deployment, whether or not you use
 detector unban holds.
 
 **Stop every controller that shares the database before starting a new one.**
-A rolling upgrade is not safe. An older controller ignores a deferred unban: it
+A rolling upgrade is not safe. An older controller ignores a deferred unban and
 would withdraw the rule as an ordinary TTL expiry, without the detector's
 identity.
 

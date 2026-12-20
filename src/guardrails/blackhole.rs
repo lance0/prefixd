@@ -202,7 +202,7 @@ pub async fn check_lease_startup(
     let lease = speaker.capabilities().blackhole_lease;
     if leased_flowspec && !lease {
         return Err(PrefixdError::Config(format!(
-            "bgp.rustbgpd.leased_flowspec requires the rustbgpd injection lease (0.83.0 or later), \
+            "bgp.rustbgpd.leased_flowspec requires the rustbgpd injection lease (0.88.0 or later), \
              which the {} speaker does not provide, or the lease probe failed (see the preceding \
              warning)",
             speaker.backend()
@@ -2050,12 +2050,12 @@ mod tests {
             leased_flowspec: true,
             ..Default::default()
         });
-        // An older daemon: the probe never confirmed the lease.
+        // The lease probe failed: leased startup is refused.
         let error = check_lease_startup(&settings, &speaker, &repo, OWNER)
             .await
             .unwrap_err()
             .to_string();
-        assert!(error.contains("0.83.0"), "{error}");
+        assert!(error.contains("0.88.0"), "{error}");
         assert!(error.contains("lease probe failed"), "{error}");
         speaker.inner.live_lease(OWNER).await.unwrap();
         check_lease_startup(&settings, &speaker, &repo, OWNER)
