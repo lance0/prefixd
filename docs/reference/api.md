@@ -2529,9 +2529,11 @@ The response is `201` once the safelist entry is stored. `withdrawal_error` is
 present when:
 
 - the lookup fails: no withdrawal intent is saved and nothing is deleted;
-- recording stops before all covered intents commit: no deletes are attempted
-  by this request, and the message directs you to check active mitigations and
-  pending withdrawals before repeating the addition;
+- recording the covered intents is not confirmed: the time ran out, the
+  controller lost its fence, or the commit reply was lost. After a lost reply
+  every intent may have been saved. This request attempts no deletes, and the
+  message directs you to check active mitigations and pending withdrawals before
+  repeating the addition;
 - a covered row conflicts or has a malformed destination: that row is omitted,
   while others are saved and may complete;
 - a saved withdrawal does not finish: completed IDs are still listed, and the
@@ -2545,7 +2547,7 @@ mitigations before retrying.
 ```json
 {
   "withdrawn_mitigation_ids": [],
-  "withdrawal_error": "Safelist saved; withdrawal recording incomplete. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches."
+  "withdrawal_error": "Safelist saved; withdrawal recording was not confirmed, and this request attempted no deletes. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches."
 }
 ```
 

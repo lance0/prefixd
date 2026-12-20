@@ -100,16 +100,16 @@ covered mitigation rows in ID order and recheck their current version, POP,
 speaker target and existing pending intent. A conflicting or malformed row is
 left out and named in `withdrawal_error`; the others are saved. Source-only
 rules are skipped before their destination is parsed, and a malformed
-destination on another applicable row is reported. If recording stops before
-all intents commit, report the incomplete sweep and attempt no deletes; only
-committed requests are pending. A lost commit reply is unknown, never reported
-as nothing saved. After recording commits, release the lifecycle mutex and
-finish each saved request in its own lock turn with its own budget. A request
-reconciliation completed in between is neither an error nor this request's
-completion. Stop after the first failed delete; the scheduler finishes the
-remaining requests. When attaching a cached signal to a group, commit the
-membership and its back-reference together. Otherwise a retry can find the
-membership and skip the missing back-reference.
+destination on another applicable row is reported. If recording is not
+confirmed, say so and attempt no deletes; only committed requests are pending.
+A lost commit reply is unknown, never reported as nothing saved. After
+recording commits, release the lifecycle mutex and finish each saved request in
+its own lock turn with its own budget. A request reconciliation completed in
+between is neither an error nor this request's completion. Stop after the first
+failed delete; the scheduler finishes the remaining requests. When attaching a
+cached signal to a group, commit the membership and its back-reference
+together. Otherwise a retry can find the membership and skip the missing
+back-reference.
 
 ### Scheduler turns
 

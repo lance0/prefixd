@@ -554,10 +554,9 @@ async fn safelist_upsert_read_and_recording_phases_time_out() {
         };
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert!(
-            body["withdrawal_error"]
-                .as_str()
-                .unwrap()
-                .contains("withdrawal recording incomplete"),
+            body["withdrawal_error"].as_str().unwrap().contains(
+                "withdrawal recording was not confirmed, and this request attempted no deletes"
+            ),
             "{body}"
         );
         assert!(response_ids(&body).is_empty());
@@ -1408,7 +1407,9 @@ async fn safelist_batch_lost_commit_reply_keeps_durable_intent_and_logs_two_erro
         body["withdrawal_error"]
             .as_str()
             .unwrap_or_default()
-            .contains("withdrawal recording incomplete"),
+            .contains(
+                "withdrawal recording was not confirmed, and this request attempted no deletes"
+            ),
         "{body}"
     );
     wait_backend_gone(&pool, pid).await;
@@ -1499,7 +1500,9 @@ async fn safelist_batch_lost_fence_does_not_log_an_error() {
         body["withdrawal_error"]
             .as_str()
             .unwrap_or_default()
-            .contains("withdrawal recording incomplete"),
+            .contains(
+                "withdrawal recording was not confirmed, and this request attempted no deletes"
+            ),
         "{body}"
     );
     assert!(error_lines(&logs).is_empty(), "{}", logs.text());

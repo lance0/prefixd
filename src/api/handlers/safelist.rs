@@ -43,17 +43,17 @@ pub struct AddSafelistResponse {
     /// this request finished withdrawing with `safelisted after admission`.
     /// Completions by reconciliation or an earlier operation are not listed.
     withdrawn_mitigation_ids: Vec<Uuid>,
-    /// Present when the lookup failed, recording stopped before every covered
-    /// intent committed, a covered row conflicted or had a malformed
-    /// destination, or a saved withdrawal did not finish. The entry is stored
-    /// either way; remaining requests stay pending for reconciliation.
+    /// Present when the lookup failed, recording the covered intents was not
+    /// confirmed, a covered row conflicted or had a malformed destination, or
+    /// a saved withdrawal did not finish. The entry is stored either way; saved
+    /// requests stay pending for reconciliation.
     #[serde(skip_serializing_if = "Option::is_none")]
     withdrawal_error: Option<String>,
 }
 
 const NOT_WITHDRAWN: &str =
     "an overlapping mitigation was not confirmed withdrawn; reconciliation retries it";
-const RECORDING_INCOMPLETE: &str = "Safelist saved; withdrawal recording incomplete. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches.";
+const RECORDING_UNCONFIRMED: &str = "Safelist saved; withdrawal recording was not confirmed, and this request attempted no deletes. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches.";
 const LOOKUP_FAILED: &str = "overlapping mitigation lookup failed; nothing was withdrawn";
 
 fn append_withdrawal_error(response: &mut AddSafelistResponse, message: &str) {
@@ -120,7 +120,7 @@ async fn record_covered_mitigations(
         }
     };
     if turn.ensure().is_err() {
-        append_withdrawal_error(response, RECORDING_INCOMPLETE);
+        append_withdrawal_error(response, RECORDING_UNCONFIRMED);
         return Vec::new();
     }
     let pending_ids: std::collections::HashSet<Uuid> = pending
@@ -198,7 +198,7 @@ async fn record_covered_mitigations(
                 tracing::error!(target: "prefixd::api::handlers", %prefix, error = %error,
                     "failed to record safelisted withdrawals");
             }
-            append_withdrawal_error(response, RECORDING_INCOMPLETE);
+            append_withdrawal_error(response, RECORDING_UNCONFIRMED);
             Vec::new()
         }
     }
