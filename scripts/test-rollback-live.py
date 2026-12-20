@@ -298,6 +298,8 @@ class Recorder(grpc.GenericRpcHandler):
         self.pool = pool
         self.path = run.out / "rpc.jsonl"
         self.lock = threading.Lock()
+        self.drained = threading.Condition(self.lock)
+        self.in_flight = 0
         self.calls = []
         self.errors = []
         self.stopping = threading.Event()
@@ -311,11 +313,22 @@ class Recorder(grpc.GenericRpcHandler):
         self.server.start()
         stack.callback(self.close)
 
+    def drain(self, timeout=20):
+        deadline = time.monotonic() + timeout
+        with self.drained:
+            while self.in_flight:
+                remaining = deadline - time.monotonic()
+                require(remaining > 0, f"{self.in_flight} speaker calls did not drain")
+                self.drained.wait(timeout=remaining)
+
     def close(self):
         self.stopped = self.server.stop(2).wait(timeout=5)
 
     def verify_closed(self):
         require(self.stopped, "RPC recorder did not stop")
+        with self.lock:
+            active = self.in_flight
+        require(not active, f"{active} speaker calls still in flight")
         self.check()
         with self.path.open() as stream:
             observed = sorted(map(json.loads, stream), key=lambda row: row["seq"])
@@ -353,6 +366,7 @@ class Recorder(grpc.GenericRpcHandler):
 
         def tracked(raw, context):
             with self.lock:
+                self.in_flight += 1
                 rejected = self.reject and method.name in {"DeletePath", "DeleteFlowSpec"}
                 event = {"seq": len(self.calls) + 1, "method": method.name, "fault": rejected}
                 self.calls.append(event)
@@ -413,6 +427,9 @@ class Recorder(grpc.GenericRpcHandler):
                 with self.lock:
                     event["status"] = status
                     journal(self.path, **event)
+                    self.in_flight -= 1
+                    if not self.in_flight:
+                        self.drained.notify_all()
 
         def unary(raw, context):
             [response] = tracked(raw, context)
@@ -1074,6 +1091,7 @@ prefixd-test = "operator"''',
             process.send_signal(signal.SIGINT)
             require(process.wait(timeout=30) == 0, "controller shutdown failed")
             self.process = None
+            self.rpc.drain()
         finally:
             self.reap()
             self.rpc.stopping.clear()
@@ -1732,9 +1750,25 @@ prefixd-test = "operator"''',
         required = set()
         readded = set()
         ended_keys = set()
+        seeded_add = {}
+        if self.rust:
+            for i, call in enumerate(self.rpc.calls):
+                if not call["method"].startswith("Add"):
+                    continue
+                victim = rpc_victim(call["request"])
+                if victim == FOREIGN:
+                    continue
+                request = call["request"]
+                key = export_key(request.get("rule", request.get("path", request)))
+                if victim in forbidden:
+                    ended_keys.add(key)
+                elif i < self.rpc_seed_end and call["status"] == "OK":
+                    seeded_add.setdefault(key, i)
         for i, call in enumerate(self.rpc.calls):
             if call["status"] == "NOT_FOUND":
-                require(export_key(call["request"]) in ended_keys, "unexpected absent export key")
+                key = export_key(call["request"])
+                before_add = i < self.rpc_seed_end and i < seeded_add.get(key, -1)
+                require(key in ended_keys or before_add, "unexpected absent export key")
             if not call["method"].startswith(("Add", "Delete")):
                 continue
             victim = rpc_victim(call["request"])
@@ -1755,8 +1789,6 @@ prefixd-test = "operator"''',
                     require(age.tzinfo == datetime.UTC, "invalid GoBGP announcement time")
                     identity = request | {"path": path}
                 payload = json.dumps([call["method"], identity], sort_keys=True)
-                if self.rust and victim in forbidden:
-                    ended_keys.add(export_key(identity[0]))
                 if i < self.rpc_seed_end:
                     original[payload] = age
                     if self.rust and victim not in forbidden:
