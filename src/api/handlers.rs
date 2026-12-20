@@ -2119,8 +2119,15 @@ async fn admit_ban(
                         .is_err_and(|error| error.status_code().is_server_error())
                 })
                 .unwrap_or(0);
-            if let Err(error) = owners.swap_remove(index) {
-                return Err(AppError(error));
+            if let Err(returned) = owners.swap_remove(index) {
+                for error in owners {
+                    if let Err(error) = error
+                        && error.status_code().is_server_error()
+                    {
+                        log_server_error(&error, "event rule owner lookup");
+                    }
+                }
+                return Err(AppError(returned));
             }
         }
     }

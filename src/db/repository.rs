@@ -1632,7 +1632,13 @@ impl RepositoryTrait for Repository {
             Self::insert_mitigation_on(&mut tx, m).await?;
             Self::record_ban_mitigation_on(&mut tx, m).await?;
             Ok::<_, PrefixdError>(tx)
-        }).await.map_err(|_| PrefixdError::Internal("mitigation admission timed out".into()))??;
+        }).await.map_err(|_| {
+            tracing::error!(
+                mitigation_id = %m.mitigation_id,
+                "mitigation admission timed out"
+            );
+            PrefixdError::Internal("mitigation admission timed out".into())
+        })??;
         Self::commit_held(tx, fence).await
     }
 
@@ -1694,7 +1700,13 @@ impl RepositoryTrait for Repository {
             Ok::<_, PrefixdError>(tx)
         })
         .await
-        .map_err(|_| PrefixdError::Internal("mitigation extension timed out".into()))??;
+        .map_err(|_| {
+            tracing::error!(
+                mitigation_id = %expected.mitigation_id,
+                "mitigation extension timed out"
+            );
+            PrefixdError::Internal("mitigation extension timed out".into())
+        })??;
         Self::commit_held(tx, fence).await
     }
 

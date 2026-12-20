@@ -17,6 +17,7 @@ use prefixd::{
     config::{OperationMode, Playbooks, Settings},
     correlation::{WebhookAdapter, WebhookAuth, WebhookFieldMap},
     domain::{ActionParams, ActionType, AttackVector, MatchCriteria, Mitigation, MitigationIntent},
+    observability::CreationActor,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -66,6 +67,23 @@ async fn fail_mitigation_insert(ctx: &TestContext, marker: &str) {
 async fn fail_mitigation_insert_by_rule(ctx: &TestContext, source: &str, fragment: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION reject_mitigation_by_rule() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.match_json LIKE '%fragment%' THEN RAISE EXCEPTION '{fragment}'; ELSE RAISE EXCEPTION '{source}'; END IF; END $$; CREATE TRIGGER reject_mitigation_by_rule BEFORE INSERT ON mitigations FOR EACH ROW EXECUTE FUNCTION reject_mitigation_by_rule();"
+    )))
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+}
+
+async fn fail_owner_lookup_alternating(ctx: &TestContext, first: &str, second: &str) {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE SEQUENCE fail_owner_lookup_seq; \
+         ALTER TABLE withdrawal_requests RENAME TO withdrawal_requests_real; \
+         CREATE FUNCTION fail_owner_lookup() RETURNS SETOF withdrawal_requests_real LANGUAGE plpgsql AS $$ \
+         DECLARE n bigint; BEGIN \
+           n := nextval('fail_owner_lookup_seq'); \
+           IF n % 2 = 1 THEN RAISE EXCEPTION '{first}'; ELSE RAISE EXCEPTION '{second}'; END IF; \
+           RETURN QUERY SELECT * FROM withdrawal_requests_real; \
+         END $$; \
+         CREATE VIEW withdrawal_requests AS SELECT * FROM fail_owner_lookup();"
     )))
     .execute(&ctx.pool)
     .await
@@ -425,6 +443,61 @@ playbooks:
 }
 
 #[tokio::test]
+async fn all_failed_owner_lookups_log_each_database_error_once() {
+    let ctx = TestContext::new().await;
+    let mut playbooks = common::test_playbooks();
+    let multi = Playbooks::from_yaml(
+        r#"
+playbooks:
+  - name: owner-lookup-db-error
+    match: { vector: udp_amplification }
+    steps:
+      - ttl_seconds: 120
+        rules:
+          - match: { src_ports: from_event }
+            action: discard
+          - match: { fragment: non_first }
+            action: discard
+"#,
+    )
+    .unwrap();
+    playbooks.playbooks.extend(multi.playbooks);
+    let state = state_with(
+        &ctx,
+        |settings| settings.guardrails.allow_fragment_match = true,
+        playbooks,
+    );
+    let app = create_test_router(state);
+    const FIRST: &str = "seeded first owner lookup database detail";
+    const SECOND: &str = "seeded second owner lookup database detail";
+    fail_owner_lookup_alternating(&ctx, FIRST, SECOND).await;
+    let (logs, _capture) = capture();
+    let (status, body) = send(
+        &app,
+        "/v1/events",
+        json!({
+            "event_id": "owner-lookup-db-error",
+            "timestamp": "2026-12-20T00:00:00Z",
+            "source": "owner-lookup-test",
+            "victim_ip": "203.0.113.10",
+            "vector": "udp_amplification",
+            "bps": 1_000_000_000,
+            "pps": 100_000,
+            "top_dst_ports": [53],
+            "top_src_ports": [53],
+            "confidence": 0.95
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], PUBLIC, "{body}");
+    for marker in [FIRST, SECOND] {
+        assert!(!body.to_string().contains(marker), "{body}");
+        assert_logged_once(&logs, marker);
+    }
+}
+
+#[tokio::test]
 async fn scrubber_read_database_error_text_is_in_the_log_once_not_the_answer() {
     let ctx = TestContext::new().await;
     let app = trained_router(&ctx);
@@ -535,6 +608,173 @@ async fn budget_timeout_on_http_route_logs_one_line() {
     assert_eq!(failed_lines.len(), 1, "{text}");
     assert!(
         failed_lines[0].contains(&format!("mitigation_id={}", mitigation.mitigation_id)),
+        "{text}"
+    );
+}
+
+fn timeout_mitigation(state: &AppState) -> Mitigation {
+    let mut mitigation = Mitigation::from_intent(
+        MitigationIntent {
+            event_id: uuid::Uuid::new_v4(),
+            customer_id: None,
+            service_id: None,
+            pop: state.settings.pop.clone(),
+            match_criteria: MatchCriteria {
+                dst_prefix: "203.0.113.10/32".into(),
+                protocol: Some(17),
+                dst_ports: vec![53],
+                ..Default::default()
+            },
+            action_type: ActionType::Discard,
+            action_params: ActionParams::default(),
+            ttl_seconds: 300,
+            reason: "admission timeout".into(),
+            unban_hold_seconds: 0,
+        },
+        "203.0.113.10".into(),
+        AttackVector::UdpFlood,
+    );
+    mitigation.activate();
+    mitigation.origin_mode = Some(OperationMode::Enforced);
+    mitigation
+}
+
+#[tokio::test]
+async fn admission_lock_timeout_logs_once_with_the_mitigation_id() {
+    let ctx = TestContext::new().await;
+    let state = trained_state(&ctx);
+    let mitigation = timeout_mitigation(&state);
+    let mut hold = ctx.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(1886545528, 1903522164)")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let logs = CapturedLogs::default();
+    let _capture = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let blackhole = Default::default();
+    let actor = CreationActor::Operator("admin".into());
+    let call = ctx.repo.admit_mitigation(
+        &mitigation,
+        &state.settings.quotas,
+        &blackhole,
+        &actor,
+        None,
+    );
+    tokio::pin!(call);
+    tokio::select! {
+        done = &mut call => panic!("admission did not wait on the advisory lock: {done:?}"),
+        _ = wait_for_lock_waiter(&ctx.pool, "%pg_advisory_xact_lock%") => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let timed_out = match futures_util::poll!(&mut call) {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => panic!("the admission timeout did not fire after five seconds"),
+    };
+    tokio::time::resume();
+    hold.rollback().await.unwrap();
+    let error = timed_out.expect_err("the admission timeout must be an error");
+    assert!(
+        matches!(error, prefixd::error::PrefixdError::Internal(_)),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "internal error: mitigation admission timed out"
+    );
+    assert!(
+        ctx.repo
+            .get_mitigation(mitigation.mitigation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let text = logs.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("mitigation admission timed out"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(
+        lines[0].contains(&format!("mitigation_id={}", mitigation.mitigation_id)),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn extension_lock_timeout_logs_once_with_the_mitigation_id() {
+    let ctx = TestContext::new().await;
+    let state = trained_state(&ctx);
+    let mitigation = timeout_mitigation(&state);
+    ctx.repo.insert_mitigation(&mitigation).await.unwrap();
+    let mitigation = ctx
+        .repo
+        .get_mitigation(mitigation.mitigation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut extended = mitigation.clone();
+    extended.expires_at += chrono::Duration::seconds(60);
+    let mut hold = ctx.pool.begin().await.unwrap();
+    sqlx::query("SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
+        .bind(mitigation.mitigation_id)
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let logs = CapturedLogs::default();
+    let _capture = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let actor = CreationActor::Operator("admin".into());
+    let call = ctx
+        .repo
+        .extend_mitigation_for_event(&mitigation, &extended, &actor, None);
+    tokio::pin!(call);
+    tokio::select! {
+        done = &mut call => panic!("extension did not wait on the row lock: {done:?}"),
+        _ = wait_for_lock_waiter(&ctx.pool, "%FROM mitigations WHERE mitigation_id%") => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let timed_out = match futures_util::poll!(&mut call) {
+        std::task::Poll::Ready(result) => result,
+        std::task::Poll::Pending => panic!("the extension timeout did not fire after five seconds"),
+    };
+    tokio::time::resume();
+    hold.rollback().await.unwrap();
+    let error = timed_out.expect_err("the extension timeout must be an error");
+    assert!(
+        matches!(error, prefixd::error::PrefixdError::Internal(_)),
+        "{error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "internal error: mitigation extension timed out"
+    );
+    let stored = ctx
+        .repo
+        .get_mitigation(mitigation.mitigation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.expires_at, mitigation.expires_at);
+    assert_eq!(stored.updated_at, mitigation.updated_at);
+    let text = logs.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("mitigation extension timed out"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(
+        lines[0].contains(&format!("mitigation_id={}", mitigation.mitigation_id)),
         "{text}"
     );
 }
