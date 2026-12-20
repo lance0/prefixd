@@ -2086,12 +2086,28 @@ A refused configuration is not a slow failure. Leased FlowSpec is on in the
 shipped rustbgpd configuration, so a controller that refuses to start leaves the
 speaker to withdraw the rules when the last lease lapses, about
 `blackhole.lease_seconds` (60 by default) after the restart began. With Compose,
-check the new image against the deployment's config volume before replacing the
-controller. Export the image once so the check and the restart use the same one:
+check the image against the deployment's config volume. The parentheses keep
+`PREFIXD_IMAGE` set only for this check:
 
 ```bash
-export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.30.0
-docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
+(
+  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.30.0
+  docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
+)
+```
+
+The check changes nothing. To upgrade, continue with the steps for your target
+release in the [upgrade guide](../how-to/upgrading.md#v0291--0300).
+Do not start the new image early. Startup applies database migrations.
+For 0.30.0, upgrade rustbgpd to v0.88.0 first if you use it. Then stop every
+controller that shares the database and take a final backup. Migration 028
+is one-way.
+
+For a configuration change on the **running release only**, keep
+`PREFIXD_IMAGE` set to that release. Use the same Compose files and image
+pins as the running stack:
+
+```bash
 docker compose --profile rustbgpd up -d --no-build
 ```
 
