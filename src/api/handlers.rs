@@ -1,4 +1,6 @@
 mod lifetime;
+#[cfg(all(test, feature = "test-utils"))]
+mod withdraw_budget_tests;
 pub use lifetime::{
     __path_extend_mitigation, ExtendMitigationRequest, ExtendMitigationResponse, extend_mitigation,
 };
@@ -1045,11 +1047,21 @@ async fn publish_mitigation_created(
     }
 }
 
+fn withdrawal_repo(state: &AppState) -> crate::error::Result<Arc<dyn crate::db::RepositoryTrait>> {
+    // An unsaved request needs an operator retry. Once saved, reconciliation
+    // can finish it, so reserve just the last second for completion.
+    state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
+        None,
+        std::time::Duration::from_secs(1),
+    ))
+}
+
 /// Caller holds the lifecycle mutex. The delete makes one bounded attempt, so a
 /// wedged speaker cannot freeze ingest: a timeout leaves the withdrawal pending
 /// with its recorded intent for reconciliation to complete.
 async fn withdraw_and_notify(
     state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
     mitigation: &Mitigation,
     actor_type: &str,
     actor: &str,
@@ -1063,7 +1075,7 @@ async fn withdraw_and_notify(
         ));
     }
     let request = crate::domain::request_withdrawal_at(
-        state.repo.as_ref(),
+        repo,
         mitigation,
         false,
         actor_type,
@@ -1075,7 +1087,7 @@ async fn withdraw_and_notify(
         Some(turn.held()),
     )
     .await?;
-    complete_withdrawal(state, &request, turn).await
+    complete_withdrawal(state, repo, &request, turn).await
 }
 
 /// Caller holds the lifecycle mutex. Make one bounded delete attempt for a
@@ -1084,12 +1096,13 @@ async fn withdraw_and_notify(
 /// `turn` ended right after it, but then another controller announces it.
 async fn complete_withdrawal(
     state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
     request: &crate::domain::WithdrawalRequest,
     turn: &Turn,
 ) -> crate::error::Result<Mitigation> {
     let binding = state.verified_speaker_binding()?;
     let mitigation = crate::domain::finish_withdrawal_request(
-        state.repo.as_ref(),
+        repo,
         state.announcer.as_ref(),
         state.is_dry_run(),
         request,
@@ -1690,7 +1703,7 @@ async fn complete_unban_targets(
     let mut failure = None;
     for (completed, request) in requests.iter().enumerate() {
         turn.ensure()?;
-        match complete_withdrawal(state, request, turn).await {
+        match complete_withdrawal(state, state.repo.as_ref(), request, turn).await {
             Ok(mitigation) => {
                 tracing::info!(mitigation_id = %mitigation.mitigation_id,
                     victim_ip = %mitigation.victim_ip, "withdrew mitigation via detector unban");
@@ -3660,10 +3673,21 @@ pub async fn withdraw_mitigation(
     }
 
     let _mitigation_guard = state.mitigation_lock.lock().await;
-    let found = state.repo.get_mitigation(id).await;
+    let failure = |error: PrefixdError| {
+        let status = error.status_code();
+        if status.is_server_error() && !matches!(error, PrefixdError::Standby) {
+            tracing::error!(mitigation_id = %id, %status, %error, "withdrawal failed");
+        }
+        status
+    };
+    let repo = withdrawal_repo(&state).map_err(failure)?;
+    let found = repo.get_mitigation(id).await;
     turn.ensure().map_err(|error| error.status_code())?;
     let mitigation = found
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| {
+            failure(error);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     if !mitigation.is_active() {
@@ -3672,6 +3696,7 @@ pub async fn withdraw_mitigation(
 
     let mitigation = withdraw_and_notify(
         &state,
+        repo.as_ref(),
         &mitigation,
         "operator",
         &operator_id,
@@ -3679,7 +3704,7 @@ pub async fn withdraw_mitigation(
         &turn,
     )
     .await
-    .map_err(|error| turn.refuse(error).status_code())?;
+    .map_err(|error| failure(turn.refuse(error)))?;
 
     tracing::info!(
         mitigation_id = %mitigation.mitigation_id,
@@ -3734,7 +3759,11 @@ async fn bulk_withdraw_one(
     turn.ensure().map_err(stopped)?;
     let _mitigation_guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(stopped)?;
-    let found = state.repo.get_mitigation(id).await;
+    let repo = withdrawal_repo(state).map_err(|error| {
+        tracing::error!(mitigation_id = %id, %error, "bulk withdrawal storage unavailable");
+        "internal error".to_string()
+    })?;
+    let found = repo.get_mitigation(id).await;
     turn.ensure().map_err(stopped)?;
     let mitigation = found
         .map_err(|error| {
@@ -3747,6 +3776,7 @@ async fn bulk_withdraw_one(
     }
     withdraw_and_notify(
         state,
+        repo.as_ref(),
         &mitigation,
         "operator",
         operator_id,
@@ -6829,6 +6859,7 @@ playbooks:
         // An operator withdrawal removes the other 8-port rule.
         let operator = super::withdraw_and_notify(
             &f.state,
+            f.state.repo.as_ref(),
             &get(&f, ids[1]).await,
             "operator",
             "op",
@@ -7907,6 +7938,7 @@ mod unban_hold_tests {
         let operation_id = row.deferred_by.clone().unwrap().operation_id;
         let withdrawn = super::withdraw_and_notify(
             &f.state,
+            f.state.repo.as_ref(),
             &row,
             "operator",
             "alice",

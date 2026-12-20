@@ -181,6 +181,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A blocked database no longer gets a fresh five seconds for each step of
+  an operator withdrawal or lifetime extension.** Each bulk withdrawal item
+  has its own budget. Speaker calls and commit acknowledgments can still take
+  longer. After a storage error, check the mitigation and audit before retrying.
 - **The nginx log check supports HTTPS files.** `scripts/test-nginx-logs.sh`
   now handles HTTPS configurations with a throwaway self-signed certificate
   and needs `openssl` for them.

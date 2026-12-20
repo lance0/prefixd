@@ -581,8 +581,16 @@ async fn postgres_blocked_preparation_recovers_pool_before_blocker_release() {
         .await
         .unwrap();
     let id = request.expected.mitigation_id;
+    let logs = common::log_capture::CapturedLogs::default();
+    let _capture = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
     // Three retries exceed this pool's capacity while the blocker stays held.
     for attempt in 0..3 {
+        logs.clear();
         let cloned = state.clone();
         let running = tokio::spawn(async move {
             prefixd::domain::extend_flowspec_lifetime(
@@ -632,9 +640,17 @@ async fn postgres_blocked_preparation_recovers_pool_before_blocker_release() {
         );
         assert!(state.mitigation_lock.try_lock().is_ok());
         assert!(
-            matches!(outcome, Err(PrefixdError::Database(sqlx::Error::Database(error))) if error.code().as_deref() == Some("57014")),
-            "the server deadline must refuse the blocked read"
+            matches!(outcome, Err(PrefixdError::DatabaseBudgetExceeded)),
+            "the server deadline must refuse the blocked read: {outcome:?}"
         );
+        let text = logs.text();
+        assert_eq!(
+            text.matches("database work timed out before commit")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(text.contains("cause=\"57014\""), "{text}");
         assert_eq!(audit_count(&ctx).await, 0);
     }
     held.rollback().await.unwrap();

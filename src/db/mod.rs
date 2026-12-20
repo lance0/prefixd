@@ -1,3 +1,7 @@
+mod budget;
+pub use budget::DbBudget;
+#[cfg(all(test, feature = "test-utils"))]
+mod budget_tests;
 pub mod migrate;
 pub mod mock;
 pub mod repository;
