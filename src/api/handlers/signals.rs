@@ -23,8 +23,8 @@ use crate::domain::{AttackEventInput, AttackVector, validate_confidence};
 use crate::error::PrefixdError;
 
 use super::{
-    AnnouncementOutcome, AppError, ErrorResponse, EventResponse, UnbanSelection, clamp_limit,
-    decode_list_cursor, default_limit, encode_list_cursor, handle_ban, handle_unban,
+    AnnouncementOutcome, AppError, ErrorResponse, EventResponse, EventRuleOutcome, UnbanSelection,
+    clamp_limit, decode_list_cursor, default_limit, encode_list_cursor, handle_ban, handle_unban,
     handle_unban_with_selection, parse_date_range,
 };
 
@@ -1190,6 +1190,9 @@ async fn ingest_fastnetmon_hostgroup(
 /// Per-event result for the generic webhook endpoint.
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct WebhookEventResult {
+    /// Per-rule admission, including split destination matches and actual police rates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<EventRuleOutcome>,
     /// Present only when this creation request committed intent without a successful speaker reply.
     /// Omission is not evidence of enforcement; this outcome is not persisted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1204,8 +1207,7 @@ pub struct WebhookEventResult {
     pub mitigation_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Present when a ban created or extended at least one rule and another one
-    /// failed with a server error. Says how many, and what a resend does.
+    /// Partial destination coverage, policy omissions or unconfirmed admissions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -1370,6 +1372,7 @@ async fn ingest_webhook_inner(
             Err(e) => {
                 failed += 1;
                 results.push(WebhookEventResult {
+                    rules: Vec::new(),
                     announcement_outcome: None,
                     index,
                     status: "error".into(),
@@ -1382,6 +1385,7 @@ async fn ingest_webhook_inner(
             Ok(input) if signed && input.action == "unban" && unidentified(&input) => {
                 failed += 1;
                 results.push(WebhookEventResult {
+                    rules: Vec::new(),
                     announcement_outcome: None,
                     index,
                     status: "error".into(),
@@ -1399,6 +1403,7 @@ async fn ingest_webhook_inner(
                     Ok((_status, Json(resp))) => {
                         processed += 1;
                         results.push(WebhookEventResult {
+                            rules: resp.rules,
                             announcement_outcome: resp.announcement_outcome,
                             index,
                             status: resp.status,
@@ -1413,6 +1418,7 @@ async fn ingest_webhook_inner(
                         retry |= e.status_code().is_server_error();
                         super::log_database_error(&e, "webhook event");
                         results.push(WebhookEventResult {
+                            rules: Vec::new(),
                             announcement_outcome: None,
                             index,
                             status: "error".into(),
@@ -1427,6 +1433,7 @@ async fn ingest_webhook_inner(
                     Ok((_status, Json(resp))) => {
                         processed += 1;
                         results.push(WebhookEventResult {
+                            rules: resp.rules,
                             announcement_outcome: resp.announcement_outcome,
                             index,
                             status: resp.status,
@@ -1439,6 +1446,7 @@ async fn ingest_webhook_inner(
                     Err(AppError(PrefixdError::DuplicateEvent { .. })) => {
                         processed += 1;
                         results.push(WebhookEventResult {
+                            rules: Vec::new(),
                             announcement_outcome: None,
                             index,
                             status: "duplicate".into(),
@@ -1453,6 +1461,7 @@ async fn ingest_webhook_inner(
                         retry |= e.status_code().is_server_error();
                         super::log_database_error(&e, "webhook event");
                         results.push(WebhookEventResult {
+                            rules: Vec::new(),
                             announcement_outcome: None,
                             index,
                             status: "error".into(),

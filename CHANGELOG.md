@@ -98,6 +98,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Detector bans can now create several rules instead of failing with `422`.**
+  prefixd [splits the first eight distinct service-allowed ports](docs/reference/api.md#destination-ports-and-splitting)
+  and divides the police rate across the rules. [Review quotas and alerts](docs/how-to/upgrading.md#destination-port-splitting-and-rates).
 - **Withdrawal answers distinguish saved work, completion and unknown outcomes.**
   A single withdrawal returns `202` with the original immutable
   `operation_id`, `requested_at`, `actor` and `reason` and the last known

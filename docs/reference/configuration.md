@@ -523,15 +523,21 @@ prevent unsafe repair, and a new safelist entry withdraws the whole affected
 owned rule through the durable withdrawal path. See [destination CIDRs](api.md#destination-cidrs),
 [detector prefix events](api.md#detector-prefix-events) and the
 [manual recipe](../cookbook/manual-mitigation.md#subnet-destination).
-A policing rate covers the matching flow across the destination. Quotas count
-one rule for one CIDR, regardless of its address count.
+A single rule's policing rate covers the matching flow across its destination.
+Quotas count each rule separately, including each destination-port chunk; a CIDR
+rule still counts one rule regardless of its address count.
 
 `max_ports` applies to the destination-port list and the source-port list
-separately: a rule with five of each passes the default. A list over the cap
-is refused with `422`, never truncated. Repeated ports count once in each list. A
-detector's `from_event` source ports are split into rules of at most
-`max_ports` ports, so the 20-port library becomes four source-port rules at
-the default.
+separately: a rule with five of each passes the default. Repeated ports count
+once in each list. A manual request over the cap returns `422`; a static
+playbook source-port list over the cap is refused at startup, reload or
+playbook edit, never truncated. For a detector ban whose selected action step
+has destination ports, the service's `allowed_ports` filters first and eligible
+ports split into chunks of at most `max_ports`; see [destination ports and
+splitting](api.md#destination-ports-and-splitting). A `max_ports` of `0`
+refuses a nonempty destination list. A detector's `from_event` source ports
+keep their existing rule splitting and library groups, so the 20-port library
+becomes four source-port rules at the default; fragment rules are never split.
 
 The default is 5 because FRR 10.7.1 accepts at most five values in one FlowSpec
 component: a rule with more makes it send NOTIFICATION 3/9 and reset the
@@ -673,6 +679,9 @@ Other static rules keep their relative playbook order. Partial responses and
 `reject_rule` audit entries identify refused scopes and the exhausted quota;
 `prefixd_event_rule_quota_rejections_total` groups them by quota, match kind
 and action without per-victim metric labels.
+
+Each new rule in a [destination split](api.md#destination-ports-and-splitting)
+counts separately. Extending a rule does not create another one.
 
 The same admission transaction then enforces `max_new_per_minute` per POP,
 under the admission lock and inside the deadline, before the insert. It counts
@@ -1526,10 +1535,9 @@ services:
 
 ### Allowed Ports
 
-For automatic UDP/TCP mitigation, `allowed_ports` limits which destination ports
-may be selected for mitigation. The policy intersects detector-reported ports
-with the service's list for that protocol. Two nonempty lists with no common
-port are rejected with a guardrail error, rather than creating an all-ports rule.
+For automatic UDP/TCP mitigation, `allowed_ports` filters the detector's ports
+before [selection and splitting](api.md#destination-ports-and-splitting).
+Two nonempty lists with no common port cause a refusal, never an all-ports rule.
 
 If the detector reports no ports, a police rule has no destination-port
 restriction. The service list never supplies missing attack ports. This
@@ -1622,6 +1630,9 @@ and a non-null rate on `discard` or `blackhole` are rejected on startup, reload
 and playbook edits. Correct the step before reloading; a failed playbook reload keeps the
 previous running playbooks.
 
+A `police` action divides `rate_bps` across [destination chunks](api.md#destination-ports-and-splitting).
+A `rules` step sets `rate_bps` per rule instead.
+
 ### Prefix playbooks
 
 A `scope: prefix` playbook handles detector events whose `victim_ip` is a CIDR.
@@ -1654,6 +1665,9 @@ UDP needs a rate above that. Where the router allocates the policer (per
 interface, line card or system) is router-specific and must be measured during
 platform qualification before you rely on it. No router platform is qualified
 yet.
+
+[Destination splitting](api.md#destination-ports-and-splitting) also applies
+to prefix actions. All prefix checks still apply.
 
 A host rule for an address inside an active prefix rule is more specific and
 takes precedence for that host (RFC 8955 §5.1). prefixd admits host and prefix
@@ -1828,6 +1842,9 @@ carries this playbook, and a static-list `memcached_reflection` variant, as
 commented examples: the source-port rule discards and the fragment rule
 polices. The dashboard playbook editor cannot edit multi-rule steps yet; edit
 the file and reload.
+
+Only a fallback to a `udp_flood` action can [split destination ports](api.md#destination-ports-and-splitting)
+here. A `rules` step never multiplies source and destination chunks.
 
 ### Fallback
 

@@ -412,7 +412,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 |------|------|---------|------------|
 | 202 | `accepted` with `mitigation_id` | mitigation created | `announcement_outcome` and speaker export state |
 | 202 | `extended` with `mitigation_id` | existing mitigation extended | — |
-| 202 | `warning` and `mitigation_id` | some rules are in place, others failed with a server error | the script logs `SUCCESS` and does not retry; create the missing rules by hand |
+| 202 | `warning` and `mitigation_id` | read `warning`: some rules failed with a server error or were not confirmed as created or extended. FastNetMon maps no destination ports, so destination splits and policy omissions do not occur here | the script logs `SUCCESS` and does not retry; create missing rules by hand or send a new event ID |
 | 202 | `accepted` without `mitigation_id` | correlation threshold or source count not met | effective `correlation.yaml`, confidence, group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
 | 202 | `paused` | automatic mitigations are paused at this POP; the attack ID stays used up after resume | [paused automation](../troubleshooting.md#automatic-mitigations-are-paused) |
@@ -622,9 +622,13 @@ attack coverage; the updated lane checks coverage separately.
 Protocol-only policing also limits legitimate traffic of that protocol to the
 victim. The listed service ports are not protected exceptions. Size the rate
 for that effect, or set `require_top_ports: true` to decline portless events
-and supply destination ports from a detector that observes them. A UDP/TCP
-detector discard without destination ports is refused. Explicit reflector
-source-port rules below retain their own matching behavior.
+and supply destination ports from a detector that observes them. A detector
+that reports destination ports follows the [destination-port selection and
+splitting rules](../../reference/api.md#destination-ports-and-splitting); a new
+event ID with the same report omits the same ports again, so only a manual rule
+or a shorter report covers omitted ports. A UDP/TCP detector discard without
+destination ports is refused. Explicit reflector source-port rules below retain
+their own matching behavior.
 
 ### UDP amplification
 

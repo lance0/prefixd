@@ -10,9 +10,9 @@ destination, protocol, source ports, packet length, fragment and traffic-rate
 action, with no other component. The oracle is flowspec_frr.parse_frr.
 
 FRR 10.7.1 refuses a numeric component with more than five values and resets
-the session. One step records that at the lab configuration's max_ports of 8,
-deliberately above prefixd's default of 5; the rest of the scenario runs
-prefixd with max_ports 5.
+the session. One step copies the lab configuration with max_ports 8,
+deliberately above prefixd's default of 5, records the reset, then restarts
+prefixd with the configured max_ports 5.
 
 The receipt directory gets receipt.json, summary.md, commands.log and the raw
 FRR output of every step. This is control-plane evidence at FRR only: FRR
@@ -342,19 +342,24 @@ class AmplificationLab(Lab):
 
         self.step("unban", self.withdraw((v4, v6), "amp"), [])
 
-        # The lab configuration's max_ports 8 chunks 20 ports as 8 + 8 + 4.
+        # A deliberate max_ports 8 chunks 20 ports as 8 + 8 + 4, which FRR
+        # refuses; the lab configuration itself keeps the safe default of 5.
+        def reset_at_eight():
+            self.restart_controller(
+                self.config_copy("max-ports-8", ("max_ports: 5", "max_ports: 8"))
+            )
+            return self.session_reset((o4, o6), LIBRARY)
+
         self.step(
             "max-ports-8-session-reset",
-            lambda: self.session_reset((o4, o6), LIBRARY),
+            reset_at_eight,
             [],
             seconds=90,
         )
 
         self.step(
             "max-ports-5",
-            lambda: self.restart_controller(
-                self.config_copy("max-ports-5", ("max_ports: 8", "max_ports: 5"))
-            ),
+            lambda: self.restart_controller("/etc/prefixd"),
             [],
         )
 
