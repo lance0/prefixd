@@ -617,8 +617,7 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<()>;
 
     // Signal groups (correlation engine)
-    /// Insert a new signal group. Uses ON CONFLICT for concurrent safety:
-    /// if a matching open group already exists, returns the existing group.
+    /// Join the live group for this key or atomically expire its predecessor and insert.
     async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup>;
     /// Update a signal group (derived_confidence, source_count, status, corroboration_met).
     async fn update_signal_group(&self, group: &SignalGroup) -> Result<()>;
@@ -652,8 +651,8 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<Vec<SignalGroup>>;
     /// Count currently open signal groups.
     async fn count_open_groups(&self) -> Result<u32>;
-    /// Find open signal groups whose window has expired (for expiry sweep).
-    async fn find_expired_signal_groups(&self) -> Result<Vec<SignalGroup>>;
+    /// Expire and report only the open groups claimed by this sweep.
+    async fn expire_signal_groups(&self) -> Result<()>;
     /// List currently open signal groups (status = 'open'). Used by the
     /// reconcile loop's confidence-decay refresh path. No pagination —
     /// callers should expect O(open_groups) results which in practice is

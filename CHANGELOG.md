@@ -176,6 +176,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Bans just after a correlation window closes.** Before the next sweep, a
+  ban for the same victim and vector could return HTTP 500 and leave a stored
+  event without a mitigation. The ban now starts a new signal group immediately.
 - **Database details stay out of API answers.** Generic database errors now
   return `"The database could not complete the request; check the current state
   before retrying."` (including batch, Alertmanager, webhook and health
