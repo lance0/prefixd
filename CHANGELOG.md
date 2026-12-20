@@ -80,6 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for exactly 1 on a transport failure or a 400, 401, 403, 404 or 422 response
   must use the new code. See
   [exit codes](docs/reference/cli.md#exit-codes).
+- **Check your RPKI filter if you use blackholes with rustbgpd 0.87.0 or
+  later.** From that version, rustbgpd can rate prefixd's blackholes
+  RPKI-Invalid. An export policy that drops Invalid routes then withholds them
+  from your routers. Permit BLACKHOLE before the Invalid deny in that policy,
+  then test one ban end to end. prefixd shows an affected blackhole as
+  `withheld` with reason `export_policy`. FlowSpec rules are not affected. See
+  [RPKI filters](docs/reference/speaker-backends.md#router-and-speaker-requirements).
 
 ### Security
 
