@@ -207,6 +207,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **[VPN FlowSpec checks](docs/how-to/vpn-flowspec.md#check-the-rule-on-the-speaker-and-router).**
+  Check the VPN family on the speaker, verify receipt and filtering on the
+  router, and stop a bad rule. The IOS XR notes distinguish global validation
+  from VPN import. We have not tested IOS XR.
 - **Juniper guide.** A [step-by-step guide](docs/how-to/juniper.md) takes a
   Juniper MX router from first check to one blocked test address and back out
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
