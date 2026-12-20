@@ -755,6 +755,7 @@ async fn pause_api_commits_row_and_audit_then_waits_for_the_local_ban() {
     assert_eq!(answer["changed"], true, "{answer}");
     assert_eq!(answer["durable"], true, "{answer}");
     assert_eq!(answer["local_drain"], "unknown", "{answer}");
+
     drop(guard);
 
     let (_, again) = post(
@@ -794,6 +795,25 @@ async fn pause_api_commits_row_and_audit_then_waits_for_the_local_ban() {
         audit,
         [entry("pause_automation"), entry("resume_automation")]
     );
+
+    // A resume that commits while the drain waits makes the drain unknown,
+    // although the lifecycle lock is then free.
+    let guard = ban.state.mitigation_lock.clone().lock_owned().await;
+    let mut call = std::pin::pin!(pause());
+    tokio::select! {
+        result = &mut call => panic!("the pause did not wait for the drain: {result:?}"),
+        committed = tokio::time::timeout(Duration::from_secs(5), async {
+            while !Repository::new(ban.pool.clone()).automation_control(POP).await.unwrap().paused {
+                tokio::task::yield_now().await;
+            }
+            wait_app_idle(&ban.pool, BAN_APP).await;
+        }) => committed.unwrap(),
+    }
+    set(&ban, false).await;
+    drop(guard);
+    let (status, answer) = finish(&mut call).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["local_drain"], "unknown", "{answer}");
 }
 
 /// The reply of the pause's COMMIT is lost: the answer claims nothing, the pause
@@ -1073,4 +1093,75 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
         .unwrap()
         .unwrap();
     assert!(stored.corroboration_met);
+}
+
+/// A row with a final outcome or a committed mitigation never becomes `paused`,
+/// whatever a caller believes about it.
+#[tokio::test]
+async fn pause_never_overwrites_a_final_outcome_or_a_committed_mitigation() {
+    let ban = fixture(ban_settings()).await;
+    let (status, answer) = post(&ban.app, "/v1/events", udp_event("acted", "203.0.113.90")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    set(&ban, true).await;
+    let repo = Repository::new(ban.pool.clone());
+    let (control, event) = repo
+        .begin_ban_admission(POP, "detector-a", Some("acted"))
+        .await
+        .unwrap();
+    assert!(control.paused);
+    let event = event.expect("the stored ban");
+    for (seeded, ids) in [("mitigated", 1), ("failed", 1), ("no_playbook", 0)] {
+        sqlx::query(
+            "UPDATE events SET outcome = $1,
+                 outcome_mitigation_ids = outcome_mitigation_ids[1:$2]
+             WHERE event_id = $3",
+        )
+        .bind(seeded)
+        .bind(ids)
+        .bind(event.event_id)
+        .execute(&ban.pool)
+        .await
+        .unwrap();
+        let refused = repo.store_paused_ban(&event, true, None).await;
+        assert!(
+            matches!(refused, Err(PrefixdError::BanAdmissionChanged)),
+            "{seeded}: {refused:?}"
+        );
+        let expected = (Some(seeded.into()), usize::try_from(ids).unwrap());
+        assert_eq!(outcome(&ban, "acted").await, expected);
+    }
+}
+
+/// A paused event whose COMMIT finished keeps its answer when the fence goes
+/// right after it: the row is final, and a resend is only a duplicate.
+#[tokio::test]
+async fn paused_answer_stands_when_the_fence_goes_after_its_commit() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(ban_settings()).await;
+    set(&ban, true).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(743, 6); RETURN NULL; END $$;
+         CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT ON automation_paused_events
+           DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit();",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    let (held, _) = hold(&ban.pool, "SELECT pg_advisory_xact_lock(743, 6)").await;
+    let mut call = std::pin::pin!(post(
+        &ban.app,
+        "/v1/events",
+        udp_event("late", "203.0.113.91")
+    ));
+    tokio::select! {
+        result = &mut call => panic!("the COMMIT never waited: {result:?}"),
+        _ = lock_waiter(&ban.pool, "COMMIT%") => {}
+    }
+    lose_and_regain_fence(&ban);
+    held.rollback().await.unwrap();
+    let (status, answer) = finish(&mut call).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "paused", "{answer}");
+    is_paused("late", outcome(&ban, "late").await);
 }
