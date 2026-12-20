@@ -20,8 +20,8 @@ control-plane evidence.
 | **BGP FlowSpec IPv6** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Expected | Expected | Expected | Verified |
 | **Discard action** | Verified on vJunos & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
 | **Rate-limit (police) action** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md)); **not enforced** in cJunosEvolved container | Not working (under investigation) | Expected | Expected | Verified |
-| **Redirect-to-VRF** | Supported (untested) | Supported (untested) | Supported (untested) | Supported (untested) | Not supported |
-| **Redirect-to-IP** | Supported (untested) | Supported (untested) | Supported (untested) | Not supported | Not supported |
+| **Redirect-to-VRF** | Expected | Expected | Expected | Expected | Not supported |
+| **Redirect-to-IP** | Expected | Expected | Expected | Not supported | Not supported |
 | **Reconciliation (re-announce)** | Reported (GoBGP, no receipt) | Expected | Expected | Expected | Verified |
 | **Withdraw** | Verified on vJunos & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)); Reported (GoBGP, no receipt) | Expected | Expected | Expected | Verified |
 | **TTL expiry** | Reported (GoBGP, no receipt) | Expected | Expected | Expected | Verified |
@@ -36,8 +36,8 @@ control-plane evidence.
 rustbgpd 0.88.0 was driven directly via `rbgp` over eBGP — **prefixd itself was not run**,
 and GoBGP, iBGP and hardware routers are unproven. On cJunosEvolved 25.2R1.8-EVO,
 rate-limit rules appeared in `inetflow.0` but **did not enforce rate limiting** and
-`show firewall` stayed empty, so rate-limiting is **not** supported for Junos Evolved / PTX
-based on this receipt.
+`show firewall` stayed empty, so rate limiting is **not proven** for Junos Evolved. The
+receipt does not show how PTX hardware behaves.
 
 The last three rows are the [ADR 028](../adr/028-amplification-matches.md)
 amplification components. They come from vendor documentation, summarized in
@@ -66,245 +66,82 @@ The Nokia column is SR OS, which is untested. SR Linux does not support FlowSpec
 - **Expected** — Vendor documentation indicates support; not yet tested
 - **Not working** — Tested but not functioning; investigation ongoing
 - **Not supported** — Vendor/platform does not support this feature
-- **Supported (untested)** — Vendor documentation indicates support. prefixd sends redirect-to-IP and redirect-to-VRF only for [manual scrubber diversion](../how-to/scrubber-diversion.md) ([ADR 030](../adr/030-scrubber-diversion.md)), and no router in this matrix has been tested with them. A GoBGP software peer has received both from prefixd ([VPN action receipt](qualification/vpn-flowspec-actions-2026-11-08.md))
+
+prefixd sends redirect-to-IP and redirect-to-VRF only for [manual scrubber diversion](../how-to/scrubber-diversion.md) ([ADR 030](../adr/030-scrubber-diversion.md)), and no router in this matrix has been tested with them. A GoBGP software peer has received both from prefixd ([VPN action receipt](qualification/vpn-flowspec-actions-2026-11-08.md)).
 
 ## Router Import Recipes
 
-The Cisco IOS XR and Arista EOS recipes below are **not tested on a device** — use `commit confirmed` on IOS XR, test EOS in a lab first, and try on one interface before enabling across a router. The Junos recipe was tested on virtual routers with rustbgpd 0.88.0 ([receipt](qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run; hardware unproven). All addresses and ASNs below use documentation ranges ([RFC 5398](https://www.rfc-editor.org/info/rfc5398) AS `64500` for the router and `64501` for the prefixd speaker; [RFC 5737](https://www.rfc-editor.org/info/rfc5737) IPv4 `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`; [RFC 3849](https://www.rfc-editor.org/info/rfc3849) IPv6 `2001:db8::/32`).
+We publish configuration to paste only for a router we have tested:
+
+- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([receipt](qualification/junos-import-recipe-2026-12-20.md)). prefixd itself was not run, and hardware is unproven.
+- **[Cisco IOS XR](#cisco-ios-xr--import-checklist-no-tested-recipe)** and **[Arista EOS](#arista-eos--import-checklist-no-tested-recipe):** a checklist only, not tested.
+- **[Nokia SR OS](#nokia-sr-os--no-recipe-provided-untestable):** no recipe.
+
+All addresses and ASNs in these sections use documentation ranges ([RFC 5398](https://www.rfc-editor.org/info/rfc5398), [RFC 5737](https://www.rfc-editor.org/info/rfc5737), [RFC 3849](https://www.rfc-editor.org/info/rfc3849)).
 
 ### Guardrails Common to Every Router
 
 - **Never accept every FlowSpec route.** Restrict imported destination prefixes to host routes (`/32` IPv4, `/128` IPv6) inside your own customer space by default, following [M3AAWG BGP FlowSpec Best Practices](https://www.m3aawg.org/sites/default/files/doc_files/m3aawg-flowspec-bp-2019-02.pdf).
-- **Set a rule or prefix limit above `quotas.max_active_per_pop`.** prefixd defaults to `quotas.max_active_per_pop: 200` (`configs/prefixd.yaml`). Set the router's BGP FlowSpec limit slightly higher (for example `250`, with a `75%` warning threshold per [M3AAWG](https://www.m3aawg.org/sites/default/files/doc_files/m3aawg-flowspec-bp-2019-02.pdf)) so prefixd's quota trips first and the router limit stays a backstop. **Know what your router does at the limit:** on IOS XR, Junos (`teardown`) and EOS (default `maximum-routes`), exceeding the limit **drops the BGP session**, which withdraws **every** active mitigation rule at once. Non-teardown options vary by vendor and address family (`drop-excess` on Junos drops excess routes — note that a rule Junos drops at the limit does not return by itself when room frees up, and prefixd still reports it as announced; see [What happens at the limit](#what-happens-at-the-limit); `discard-extra-paths` on IOS XR is shown for FlowSpec on NCS 5500, unverified on ASR 9000; `warning-only` on EOS and IOS XR only warns without capping or restarting).
-- **Keep management interfaces out of FlowSpec.** Exclude out-of-band management (and scrubber-return) interfaces so a misdirected rule cannot cut off router access or loop scrubbed traffic ([M3AAWG](https://www.m3aawg.org/sites/default/files/doc_files/m3aawg-flowspec-bp-2019-02.pdf)).
+- **Set a rule or prefix limit above `quotas.max_active_per_pop`.** prefixd defaults to `quotas.max_active_per_pop: 200` (`configs/prefixd.yaml`). Set the router's BGP FlowSpec limit slightly higher (for example `250`, with a `75%` warning threshold per [M3AAWG](https://www.m3aawg.org/sites/default/files/doc_files/m3aawg-flowspec-bp-2019-02.pdf)) so prefixd's quota trips first and the router limit stays a backstop. **Know what your router does at the limit:** many routers close the BGP session by default, which withdraws **every** active rule at once. Options that keep the session may instead drop later rules, and prefixd still reports a dropped rule as announced. See [What happens at the limit](#what-happens-at-the-limit) for the tested Junos behavior.
+- **Keep management interfaces out of FlowSpec.** Exclude management (and scrubber-return) interfaces so a misdirected rule cannot cut off router access or loop scrubbed traffic ([M3AAWG](https://www.m3aawg.org/sites/default/files/doc_files/m3aawg-flowspec-bp-2019-02.pdf)).
 - **Why validation is disabled toward prefixd's speaker.** Under [RFC 8955 §6](https://www.rfc-editor.org/info/rfc8955), a FlowSpec route is valid only if the peer advertising it also originated the best-match unicast route for that destination. [RFC 9117](https://www.rfc-editor.org/info/rfc9117) relaxes this for centralized intra-AS controllers, but dedicated FlowSpec speakers that do not advertise customer unicast routes (especially over eBGP) still fail default unicast validation. Disable validation **only** on the dedicated session to your trusted prefixd speaker, never on transit or customer peers.
 - **Keep blackhole (RTBH) import host-only.** Match the well-known `BLACKHOLE` community `65535:666` ([RFC 7999](https://www.rfc-editor.org/info/rfc7999)) **and** exact `/32` or `/128` host prefixes inside your own space, add `no-export` or `no-advertise` per RFC 7999, and rewrite the next hop to a discard route.
 - **Widening the host-only default for prefix, source-only and scrubber return rules:**
   - *Source-port amplification rules* ([ADR 028](../adr/028-amplification-matches.md)) still carry a `/32` or `/128` destination prefix, so the host-only destination filter accepts them unchanged (keep `guardrails.max_ports` at `5` or lower if peering with FRR).
-  - *Manual destination CIDRs and detector prefix rules* (`guardrails.allow_detector_prefix: true`, `dst_prefix_minlen < 32` or `dst_prefix_minlen_v6 < 128`): widen only the FlowSpec destination prefix-length range to match your configured minimum prefix length (for example `ge 24 le 32` on IOS XR or `prefix-length-range /24-/32` on Junos), still scoped to owned customer prefixes. **Never** widen the RTBH blackhole import policy past `/32` or `/128`; prefixd keeps blackholes host-only.
+  - *Manual destination CIDRs and detector prefix rules* (`guardrails.allow_detector_prefix: true`, `dst_prefix_minlen < 32` or `dst_prefix_minlen_v6 < 128`): widen only the FlowSpec destination prefix-length range to match your configured minimum prefix length (for example `prefix-length-range /24-/32` on Junos), still scoped to owned customer prefixes. **Never** widen the RTBH blackhole import policy past `/32` or `/128`; prefixd keeps blackholes host-only.
   - *Source-only FlowSpec rules and scrubber diversion return rules* (rules with no destination prefix component): a host-only destination filter **drops them**, including the return rule of a [scrubber diversion](../how-to/scrubber-diversion.md). If you enable source-only rules or scrubber diversions, add a dedicated policy term permitting the expected no-destination rules from your trusted speaker while keeping destination-bearing rules bounded.
 
 ---
 
-### Cisco IOS XR (ASR 9000, 7.7.x example) — From Vendor Documentation, Not Yet Tested
+### Cisco IOS XR — Import Checklist (No Tested Recipe)
 
-> **Not tested on a device:** IOS XR has no `commit check` — use `commit confirmed` and test on one interface before enabling `local-install interface-all` across a router.
+We have not tested IOS XR, so there is no configuration to paste here. Build the
+import policy from Cisco's guides for your platform and release, then test it in a
+lab or on one interface before wider use.
 
-| Detail | Value |
-|---|---|
-| Status | **From vendor documentation, not yet tested on a device** |
-| Reference platform & release | ASR 9000, IOS XR 7.7.x+ ([ASR 9000 BGP FlowSpec Guide](https://www.cisco.com/c/en/us/td/docs/routers/asr9000/software/710x/routing/configuration/guide/b-routing-cg-asr9000-710x/implementing-bgp-flowspec.html), [ASR 9000 FlowSpec Command Reference](https://www.cisco.com/c/en/us/td/docs/routers/asr9000/software/routing/command/reference/b-routing-cr-asr9000/bgp-flowspec-commands.html), [Cisco TechNote 223122](https://www.cisco.com/c/en/us/support/docs/ios-nx-os-software/ios-xr-software/223122-configure-bgp-flowspec-vrf-to-vrf.html), [NCS 5500 FlowSpec Tutorial](https://xrdocs.io/ncs5500/tutorials/bgp-flowspec-on-ncs5500), IOS XR 7.7.1 YANG models) |
+**The import must:**
 
-On IOS XR, a receiving client router activates FlowSpec programming with `flowspec` -> `local-install interface-all` (globally or per VRF), **not** `service-policy type pbr` (which is used on an IOS XR **controller/originator** to convert a local PBR policy into advertised FlowSpec routes).
+- accept FlowSpec rules only for host destinations (`/32`, `/128`) inside your
+  customer blocks, and refuse everything else, including rules with only a source;
+- have its own filter and route limit in **every** address family you enable;
+- accept blackhole routes only with community `65535:666`, only as host routes
+  inside your customer blocks, with NO_EXPORT added and the next hop set to discard;
+- keep FlowSpec off management and scrubber-return interfaces;
+- send nothing to the speaker.
 
-In IOS XR Route Policy Language (RPL), use `destination-prefix in` (not `destination in`, which matches unicast routes) to filter IPv4/IPv6 FlowSpec destination prefixes. Review these IOS XR caveats before deploying:
+**Names to look up:**
 
-- **`maximum-prefix` and `discard-extra-paths`:** [Cisco xrdocs (NCS 5500)](https://xrdocs.io/ncs5500/tutorials/bgp-flowspec-on-ncs5500) shows `maximum-prefix` under `ipv4 flowspec`, the session going down above the limit, and `discard-extra-paths` as an option (cannot coexist with `soft-reconfiguration inbound`). `discard-extra-paths` is **shown for FlowSpec on NCS 5500, unverified on ASR 9000** — verify on your platform and release before relying on it. Omitting a non-teardown keyword under `maximum-prefix` tears down the BGP session at the limit and withdraws all rules; `warning-only` logs a warning without dropping excess routes.
-- **VRF address families and customer interface:** Cisco TechNote 223122 (ASR 9000, 7.8.2) configures `address-family ipv4 unicast` under the VRF and under `router bgp` -> `vrf`, plus `vpnv4 unicast` globally and on the neighbor alongside FlowSpec. **A FlowSpec-only VRF is unproven.** The customer interface must also be placed in the VRF (`vrf CUSTOMER-A` on the interface).
-- **`vpnv4 flowspec` RPL matching:** `destination-prefix in` under `address-family vpnv4 flowspec` is **not documented**. If the RPL policy below does not match VPNv4 FlowSpec NLRIs on your release, the `else drop` leaves `CUSTOMER-A` unprotected — test on one VRF and interface before relying on it.
-- **No `validation disable` on `vpnv4 flowspec`:** the IOS XR BGP YANG model defines `validation disable` for `ipv4 flowspec` and `ipv6 flowspec`, not `vpnv4 flowspec`.
-- **Interface and line-card limitations:** FlowSpec is **silently ignored** on interfaces with PBR or MAP-E configured, and some IOS XR line cards lack FlowSpec support. Confirm line-card support before deploying.
+| Purpose | Name | Source |
+|---|---|---|
+| Match a FlowSpec destination (`destination in` is for other families) | `destination-prefix in` | [Cisco 8000 FlowSpec commands](https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/bgp/cumulative/command/reference/b-bgp-cr-cisco8000/m-bgp-flowspec-commands-8k.html), IPv4 example |
+| Install received rules; skip an interface | `local-install interface-all`; `ipv4 flowspec disable`, `ipv6 flowspec disable` | [ASR 9000 FlowSpec commands](https://www.cisco.com/c/en/us/td/docs/routers/asr9000/software/routing/command/reference/b-routing-cr-asr9000/bgp-flowspec-commands.html) |
+| Limit received routes | `maximum-prefix`, `discard-extra-paths` | [NCS 5500 FlowSpec tutorial](https://xrdocs.io/ncs5500/tutorials/bgp-flowspec-on-ncs5500) |
+| Discard next hop for a blackhole | `set next-hop discard` | [ASR 9000 RTBH example](https://www.cisco.com/c/en/us/support/docs/routers/asr-9000-series-aggregation-services-routers/116386-configure-asr9000-00.html), iBGP and source-based only |
+| Check rules and counters in a VRF | `show flowspec vrf <name> ipv4 detail`, `show bgp vpnv4 flowspec` | [TechNote 223122](https://www.cisco.com/c/en/us/support/docs/ios-nx-os-software/ios-xr-software/223122-configure-bgp-flowspec-vrf-to-vrf.html), ASR 9000, 7.8.2 |
 
-#### Global IPv4/IPv6 FlowSpec, VPNv4 FlowSpec and VRF Import
+**Traps:**
 
-```cisco
-! 1. Allowed customer prefixes (host-only by default; widen `eq 32` to `ge 24 le 32`
-!    only if you lower guardrails.dst_prefix_minlen for manual/detector prefix rules)
-prefix-set PREFIXD-FLOWSPEC-V4
-  203.0.113.0/24 eq 32
-end-set
+- **VRFs:** never move a live customer interface into a new VRF to enable FlowSpec.
+  Without unicast routing in that VRF, the customer loses service.
+- **VPNv4 FlowSpec:** we found no Cisco source that shows `destination-prefix in` for
+  this family. Prove that your filter matches before you rely on it. Filters and
+  limits on the IPv4 and IPv6 families do not cover it.
+- **Redirect VRF:** it needs a route to the scrubber. TechNote 223122 adds a default
+  route so that redirected traffic can be forwarded.
+- **Limit:** by default, going above `maximum-prefix` closes the BGP session, which
+  withdraws every rule. `discard-extra-paths` keeps the session and drops the excess,
+  but [cannot be used with soft reconfiguration](https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/bgp/bgp-config-cisco8000/r-wrapper-bgp-prefix-management-and-session-parameters/bgp-maximum-prefix-and-discard-extra-paths.html).
+  The NCS 5500 tutorial lists it for FlowSpec but does not show it working.
+- **Validation:** the speaker does not originate the customer's unicast route, so
+  eBGP FlowSpec validation refuses its rules. Turn validation off only on this
+  session. The [ASR 9000 guide](https://www.cisco.com/c/en/us/td/docs/routers/asr9000/software/710x/routing/configuration/guide/b-routing-cg-asr9000-710x/implementing-bgp-flowspec.html)
+  and Cisco's 7.7.1 YANG model name the command differently, so check your release.
+- **Interfaces and line cards:** the same guide says FlowSpec cannot share an
+  interface with PBR or MAP-E, gives no error with PBR, and is not supported on
+  first-generation ASR 9000 Ethernet line cards.
 
-prefix-set PREFIXD-FLOWSPEC-V6
-  2001:db8:113::/48 eq 128
-end-set
-
-route-policy PREFIXD-FS-V4-IN
-  if destination-prefix in PREFIXD-FLOWSPEC-V4 then
-    pass
-  else
-    drop
-  endif
-end-policy
-
-route-policy PREFIXD-FS-V6-IN
-  if destination-prefix in PREFIXD-FLOWSPEC-V6 then
-    pass
-  else
-    drop
-  endif
-end-policy
-
-route-policy DROP-ALL
-  drop
-end-policy
-
-! 2. VRF import by route target (Cisco TechNote 223122, ASR 9000 7.8.2):
-!    - CUSTOMER-A configures both `ipv4 unicast` and `ipv4 flowspec` (a FlowSpec-only
-!      VRF is unproven)
-!    - SCRUBBER-CLEAN imports the redirect RT under `address-family ipv4 unicast` only
-!    Keep scope and redirect RTs distinct per ADR 030.
-vrf CUSTOMER-A
-  address-family ipv4 unicast
-  !
-  address-family ipv4 flowspec
-    import route-target
-      64500:100
-    !
-  !
-!
-vrf SCRUBBER-CLEAN
-  address-family ipv4 unicast
-    import route-target
-      64500:999
-    !
-  !
-!
-
-! 3. BGP peering to prefixd speaker
-!    - Disable RFC 8955 validation on ipv4/ipv6 flowspec only (not vpnv4 flowspec)
-!    - `maximum-prefix ... discard-extra-paths` is shown for FlowSpec on NCS 5500,
-!      unverified on ASR 9000
-!    - `vpnv4 unicast` follows TechNote 223122 (DROP-ALL prevents unexpected unicast import)
-router bgp 64500
-  address-family ipv4 flowspec
-  !
-  address-family ipv6 flowspec
-  !
-  address-family vpnv4 unicast
-  !
-  address-family vpnv4 flowspec
-  !
-  neighbor 198.51.100.10
-    remote-as 64501
-    address-family ipv4 flowspec
-      route-policy PREFIXD-FS-V4-IN in
-      route-policy DROP-ALL out
-      validation disable
-      maximum-prefix 250 75 discard-extra-paths
-    !
-    address-family ipv6 flowspec
-      route-policy PREFIXD-FS-V6-IN in
-      route-policy DROP-ALL out
-      validation disable
-      maximum-prefix 250 75 discard-extra-paths
-    !
-    address-family vpnv4 unicast
-      route-policy DROP-ALL in
-      route-policy DROP-ALL out
-    !
-    address-family vpnv4 flowspec
-      route-policy PREFIXD-FS-V4-IN in
-      route-policy DROP-ALL out
-    !
-  !
-  vrf CUSTOMER-A
-    rd 64500:100
-    address-family ipv4 unicast
-    !
-    address-family ipv4 flowspec
-    !
-  !
-!
-
-! 4. Install received FlowSpec rules locally; place customer interface in the VRF;
-!    exclude management and scrubber return.
-!    PLACEHOLDER interface names below — replace with your actual interface names.
-flowspec
-  local-install interface-all
-  address-family ipv4
-    local-install interface-all
-  !
-  address-family ipv6
-    local-install interface-all
-  !
-  vrf CUSTOMER-A
-    address-family ipv4
-      local-install interface-all
-    !
-  !
-!
-
-interface GigabitEthernet0/0/0/2
-  ! PLACEHOLDER: replace with your customer interface (must be in CUSTOMER-A)
-  vrf CUSTOMER-A
-!
-interface MgmtEth0/RP0/CPU0/0
-  ! PLACEHOLDER: replace with your router's management interface
-  ipv4 flowspec disable
-  ipv6 flowspec disable
-!
-interface GigabitEthernet0/0/0/1
-  ! PLACEHOLDER: replace with your scrubber-return interface (omit if unused)
-  ipv4 flowspec disable
-  ipv6 flowspec disable
-!
-```
-
-**Rate-limit and redirect actions on IOS XR** ([Cisco VRF-to-VRF FlowSpec Guide](https://www.cisco.com/c/en/us/support/docs/ios-nx-os-software/ios-xr-software/223122-configure-bgp-flowspec-vrf-to-vrf.html)):
-- **Discard and rate-limit:** IOS XR compiles BGP `traffic-rate` (`0x8006`) extended communities into transient PBR policies (`traffic-rate 0` drops; non-zero rates police).
-- **Redirect-to-VRF and redirect-to-IP:** prefixd sends redirect actions only for [manual scrubber diversion](../how-to/scrubber-diversion.md) ([ADR 030](../adr/030-scrubber-diversion.md)). For redirect-to-VRF, the scrubbing VRF imports the redirect route target (`64500:999` above) under `address-family ipv4 unicast`, kept distinct from the VPN scope route target (`64500:100`). Disable FlowSpec (`ipv4 flowspec disable`) on the scrubber-return interface so clean traffic is not redirected again.
-
-#### IOS XR Blackhole (RTBH) Import (IPv4 Host-Only with `65535:666`)
-
-Based on the [Cisco ASR 9000 RTBH Guide](https://www.cisco.com/c/en/us/support/docs/routers/asr-9000-series-aggregation-services-routers/116386-configure-asr9000-00.html) and [RFC 7999](https://www.rfc-editor.org/info/rfc7999) (adds `no-export` to prevent unintended propagation; IPv6 blackholes are not covered in this recipe):
-
-```cisco
-interface Null0
-  ipv4 icmp unreachables disable
-!
-community-set PREFIXD-BLACKHOLE
-  65535:666
-end-set
-
-prefix-set PREFIXD-RTBH-V4
-  203.0.113.0/24 eq 32
-end-set
-
-route-policy PREFIXD-RTBH-V4-IN
-  if community matches-any PREFIXD-BLACKHOLE and destination in PREFIXD-RTBH-V4 then
-    set community (no-export) additive
-    set next-hop discard
-    pass
-  else
-    drop
-  endif
-end-policy
-
-router bgp 64500
-  neighbor 198.51.100.10
-    address-family ipv4 unicast
-      route-policy PREFIXD-RTBH-V4-IN in
-      route-policy DROP-ALL out
-      maximum-prefix 50 75 discard-extra-paths
-    !
-  !
-!
-```
-
-*(For releases or topologies that use a recursive discard next hop instead of `set next-hop discard`, add `router static address-family ipv4 unicast 192.0.2.1/32 Null0` and use `set next-hop 192.0.2.1`. Use `no-advertise` instead of `no-export` if you also want to prevent iBGP propagation. Set `maximum-prefix` above `blackhole.max_active_per_pop`, default `10`.)*
-
-#### IOS XR Verification and Hardware State
-
-```cisco
-! BGP control-plane table
-show bgp ipv4 flowspec
-show bgp vpnv4 flowspec
-
-! Installed FlowSpec rules with Matched / Dropped packet and byte counters
-show flowspec summary
-show flowspec ipv4 detail
-show flowspec vrf CUSTOMER-A ipv4 detail
-
-! Dynamically generated PBR policies and interface attachment (dataplane/hardware view)
-show policy-map transient type pbr
-show policy-map transient targets type pbr
-
-! Internal FlowSpec manager and line-card client programming state
-show flowspec ipv4 internal
-show flowspec client internal
-```
-
-*(Platform-specific NP/TCAM utilization commands depend on ASR 9000 line-card generation; check the hardware guide for your exact line card alongside `show policy-map transient type pbr` and `show flowspec ipv4 internal`.)*
+Send us a dated receipt from your router and we will add a tested recipe; see
+[Contributing Test Results](#contributing-test-results).
 
 ---
 
@@ -318,8 +155,20 @@ show flowspec client internal
 
 Replace these values before you paste: customer blocks `203.0.113.0/24` and
 `2001:db8:113::/48`, speaker `198.51.100.10` and its AS `64501`, and the excluded
-interface `ge-0/0/2`. Run `commit check`, then `commit confirmed 5`, and
-confirm with `commit` within five minutes.
+interface `ge-0/0/2`.
+
+Paste all 41 lines. If Junos refuses **any** line, run `rollback 0` and start again.
+Each line loads by itself, so a `flow` term that lost its `route-filter` line would
+accept every rule in that table, and `commit check` would still pass. This follows from how
+Junos evaluates a term; we did not test it. Before you commit, run
+`show policy-options policy-statement PREFIXD-IN` and check that:
+
+- all four accept terms have both `from rib` and `route-filter`;
+- both blackhole terms also have `from community`;
+- `reject-all` is last.
+
+Then run `commit check` and `commit confirmed 5`, and confirm with `commit` within
+five minutes.
 
 **1. One import policy: a term per RIB, then reject everything else**
 
@@ -427,6 +276,11 @@ group for each family, and note that **IPv6 needs its own
 `rib inet6.0 flow interface-group` statement**; the first statement covers IPv4 only.
 Junos allows one excluded group per routing instance.
 
+Juniper's [`interface-group` reference](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/interface-group-group-id-exclude-edit-routing-options.html)
+says not to use this statement with BGP FlowSpec on QFX10000 or Junos-based PTX, and
+that on PTX the group applies to the whole port, not one unit. Use the unit number
+your interface really has; `unit 0` is only an example.
+
 `fxp0` accepts `filter group 1`, but it is not needed for this on the tested router:
 FlowSpec did not filter `fxp0` with or without it. The same kind of rule did cut off
 management access through a data interface.
@@ -472,61 +326,55 @@ show route advertising-protocol bgp 198.51.100.50
 
 ---
 
-### Arista EOS — Guarded Recipe (From Vendor Documentation, Not Yet Tested)
+### Arista EOS — Import Checklist (No Tested Recipe)
 
-> **Not tested on a device:** test in a lab first and try on one interface before enabling across a switch.
+We have not tested an EOS import policy, so there is no configuration to paste here.
+Build it from Arista's manual for your platform and release, then test it in a lab
+or on one interface before wider use. The only EOS result we have is a
+[community report](#arista--reported-community-gobgp-report) without a receipt.
 
-| Detail | Value |
-|---|---|
-| Status | **Guarded recipe below: from vendor documentation, not yet tested on a device** (see [Arista — Reported (community GoBGP report)](#arista--reported-community-gobgp-report) for the earlier 7280SR2A GoBGP report without a qualification receipt) |
-| Reference docs | [Arista EOS BGP User Manual](https://www.arista.com/en/um-eos/eos-border-gateway-protocol-bgp), Arista AVD EOS CLI schemas (`service routing protocols model`, `router bgp`, `hardware tcam`) |
+Statements marked † come from search extracts of the Arista manual (EOS 4.36 and 4.37)
+and the linked forum post. We could not open the full pages, so check them yourself.
 
-- **Multi-agent routing (reboot required) and Jericho TCAM profile:** BGP FlowSpec requires `service routing protocols model multi-agent`; **changing the routing protocols model to `multi-agent` requires a reboot**. On Jericho-based platforms, also configure a FlowSpec-capable TCAM profile under `hardware tcam` (`system profile <profile-name>`) for your platform and EOS release before FlowSpec rules will program into hardware.
-- **FlowSpec NLRI filtering limitation:** Standard `ip prefix-list` / `ipv6 prefix-list` match rules inside a BGP `route-map` do not filter inside BGP FlowSpec NLRI components (check your EOS release's Routing Control Functions / FlowSpec policy documentation before relying on router-side NLRI filtering). Enforce host-only bounds in prefixd (`dst_prefix_minlen: 32`, `dst_prefix_minlen_v6: 128`, safelist) and peer only with your trusted internal speaker.
-- **No confirmed non-teardown route cap:** By default, exceeding `maximum-routes` **tears down the BGP session** and withdraws all active rules. Adding `warning-only` logs a warning and keeps the session up, but **does not cap or drop excess routes**. No confirmed non-teardown FlowSpec route cap is known on EOS; prefixd's own `quotas.max_active_per_pop` is the active limit.
-- **Interface opt-in and `no switchport` warning:** EOS activates FlowSpec opt-in per routed data interface (`flow-spec ipv4 ipv6`), and `Management1` is out-of-band without hardware FlowSpec TCAM programming. Enable `flow-spec ipv4 ipv6` only on edge/customer data interfaces and omit it from management and scrubber-return interfaces. **`no switchport` turns a switched port into a routed Layer 3 port** — do not paste it onto a switched or trunk interface.
-- **Best-effort TCAM programming:** Monitor ASIC TCAM capacity with `show hardware capacity`.
+**The import must:**
 
-```eos
-! 1. Multi-agent routing model (required for BGP FlowSpec; changing to multi-agent requires a reboot)
-service routing protocols model multi-agent
-!
-! 2. BGP FlowSpec peering (deactivate IPv4 unicast on the FlowSpec-only peer;
-!    warning-only warns without tearing down the session and does NOT cap routes)
-router bgp 64500
-   neighbor 198.51.100.10 remote-as 64501
-   neighbor 198.51.100.10 send-community extended
-   neighbor 198.51.100.10 maximum-routes 250 warning-only
-   !
-   address-family ipv4
-      no neighbor 198.51.100.10 activate
-   !
-   address-family flow-spec ipv4
-      neighbor 198.51.100.10 activate
-   !
-   address-family flow-spec ipv6
-      neighbor 198.51.100.10 activate
-!
-! 3. Opt in only on routed data-plane interfaces (never Management1 or scrubber return;
-!    replace Ethernet1 with one test interface first; warning: `no switchport` turns a
-!    switched port into a routed port)
-interface Ethernet1
-   no switchport
-   flow-spec ipv4 ipv6
-```
+- accept FlowSpec rules only for host destinations (`/32`, `/128`) inside your
+  customer blocks, and refuse everything else, including rules with only a source;
+- have its own filter and route limit in **every** address family you enable;
+- accept blackhole routes only with community `65535:666`, only as host routes
+  inside your customer blocks, with NO_EXPORT added and a next hop that discards;
+- keep FlowSpec off management and scrubber-return interfaces;
+- send nothing to the speaker.
 
-#### Arista EOS Verification and Hardware State
+**Names to look up:**
 
-```eos
-! BGP FlowSpec control-plane table
-show bgp flow-spec ipv4 detail
+| Purpose | Name | Source |
+|---|---|---|
+| Filter FlowSpec rules | `rcf in`, attribute `flowspec.destination.prefix` † | [Routing Control Functions](https://www.arista.com/en/um-eos/eos-routing-control-functions) |
+| Enable FlowSpec for the peer and on an interface | `address-family flow-spec`, `flow-spec ipv4 ipv6` † | [BGP chapter](https://www.arista.com/en/um-eos/eos-border-gateway-protocol-bgp) |
+| Limit received routes | `maximum-routes`, `warning-only` † | [BGP chapter](https://www.arista.com/en/um-eos/eos-border-gateway-protocol-bgp) |
+| Check received and installed rules | `show bgp flow-spec ipv4`, `show flow-spec ipv4` † | [BGP chapter](https://www.arista.com/en/um-eos/eos-border-gateway-protocol-bgp) |
 
-! Installed rules, applied interfaces and packet/byte counters
-show flow-spec ipv4
+**Traps:**
 
-! Hardware TCAM utilization (inspect Flowspec / TCAM Flowspec rows)
-show hardware capacity
-```
+- **No filter by default:** without a Routing Control Function (RCF) or another import
+  policy, plan for EOS accepting every rule the speaker sends. Prove that a rule
+  outside your blocks is refused.
+- **Limit:** by default, going above `maximum-routes` disables the peering †, which
+  withdraws every rule. What `warning-only` does is disputed: the manual says it
+  keeps the session and drops later prefixes †, but an
+  [Arista forum post](https://eos.arista.com/forum/preventing-bgp-maximum-routes-overflow/)
+  says it only warns †. Test it with FlowSpec before you rely on it.
+- **VRFs:** never move a live customer interface into a new VRF to enable FlowSpec.
+  Without unicast routing in that VRF, the customer loses service.
+- **Redirect VRF:** it needs a route to the scrubber, or redirected traffic is lost.
+- **Validation:** the speaker does not originate the customer's unicast route. Check
+  how your release validates FlowSpec, and relax it only on this session.
+- **TCAM:** FlowSpec needs a TCAM profile that includes it †. Check that each rule is
+  installed, not only received.
+
+Send us a dated receipt from your router and we will add a tested recipe; see
+[Contributing Test Results](#contributing-test-results).
 
 ---
 
@@ -565,7 +413,7 @@ Use the [guarded Junos recipe](#juniper-junos--guarded-recipe) above rather than
 | Platform | 7280SR2A (production hardware) |
 | Software | EOS 4.33.5M |
 | BGP session | eBGP with GoBGP |
-| Reported by | Community user (Neptune Networks) |
+| Reported by | Community user |
 
 **Reported operations (GoBGP, no receipt):** FlowSpec announce, discard action, withdraw, destination port matching, protocol matching.
 
@@ -576,7 +424,7 @@ Use the [guarded Junos recipe](#juniper-junos--guarded-recipe) above rather than
 - TCAM capacity varies by platform and profile. Check `show hardware capacity` if rules are silently dropped.
 - Some older EOS versions (< 4.20) do not support FlowSpec at all.
 
-See the [guarded Arista EOS recipe](#arista-eos--guarded-recipe-from-vendor-documentation-not-yet-tested) above for peering, multi-agent, TCAM and limit notes.
+See the [Arista EOS import checklist](#arista-eos--import-checklist-no-tested-recipe) above before you build an import policy.
 
 ### FRR — Verified (control plane)
 
@@ -641,7 +489,7 @@ restart. It is BGP-table evidence only.
 | Expected software | IOS XR 7.7.x+ (6.5+ for base FlowSpec) |
 | Lab method | XRd container (planned) |
 
-See the full [Cisco IOS XR guarded recipe](#cisco-ios-xr-asr-9000-77x-example--from-vendor-documentation-not-yet-tested) above (from vendor documentation, not yet tested with prefixd).
+See the [Cisco IOS XR import checklist](#cisco-ios-xr--import-checklist-no-tested-recipe) above.
 
 **Additional platform notes (from vendor docs):**
 - `hw-module profile tcam` adjustments may be needed on NCS 5500/5700 platforms depending on rule scale and match fields.

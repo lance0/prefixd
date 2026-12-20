@@ -256,7 +256,9 @@ recreate the namespace-sharing controller together as described in the
 
 **"License key missing; requires 'BGP' license":**
 
-This warning appears on cJunosEvolved but FlowSpec still works. It's cosmetic only.
+This warning appears on cJunosEvolved. Import, discard and blackhole routes worked
+with it, but the container did not enforce rate limits. Do not assume the warning is
+harmless.
 
 **FlowSpec validation rejecting routes:**
 ```junos
@@ -325,105 +327,44 @@ commit
 
 ### Arista (EOS)
 
-For the full guarded peering, `multi-agent`, TCAM profile and interface opt-in recipe (from vendor documentation, not yet tested on a device), see [Arista EOS](../reference/vendors.md#arista-eos--guarded-recipe-from-vendor-documentation-not-yet-tested).
-
-#### Check FlowSpec Routes
+We have no tested EOS recipe. See the
+[import checklist](../reference/vendors.md#arista-eos--import-checklist-no-tested-recipe)
+for what the import must do and the known traps.
 
 ```eos
-! Show FlowSpec BGP table
-show bgp flow-spec ipv4 detail
+! FlowSpec rules received over BGP
+show bgp flow-spec ipv4
 
-! Show installed rules, applied interfaces and counters
+! Installed rules and counters
 show flow-spec ipv4
 ```
 
-#### Check BGP Session
-
-```eos
-! Session status
-show bgp neighbor 198.51.100.10
-
-! FlowSpec capability
-show bgp neighbor 198.51.100.10 | include flow-spec
-```
-
-#### Common Arista Issues
-
-**FlowSpec received in BGP but not applied on traffic:**
-
-EOS requires `service routing protocols model multi-agent` (changing to `multi-agent` requires a reboot), a FlowSpec-capable TCAM profile on Jericho platforms, and per-interface opt-in (`interface Ethernet1` -> `flow-spec ipv4 ipv6`); leaving `Management1` without it keeps management traffic unaffected.
-
-**BGP session resets when hitting `maximum-routes`:**
-
-By default, exceeding `maximum-routes` tears down the BGP session and removes every active FlowSpec rule. `warning-only` logs a warning and keeps the session up, but **does not cap or drop excess routes**; no confirmed non-teardown FlowSpec route cap is known on EOS, so prefixd's own `quotas.max_active_per_pop` is the limit.
-
-**TCAM exhausted:**
-```eos
-! Check Flowspec / TCAM Flowspec capacity
-show hardware capacity
-
-! Adjust TCAM profile if Flowspec entries are exhausted
-```
+If a rule is received but not installed, check that FlowSpec is enabled on the
+interface and that the TCAM profile includes FlowSpec. If the BGP session closed,
+check whether the peer went above `maximum-routes`.
 
 ### Cisco IOS XR
 
-For the full guarded ASR 9000 (7.7.x example) IPv4, IPv6, VPNv4 FlowSpec, VRF import and RTBH recipe (from vendor documentation, not yet tested), see [Cisco IOS XR](../reference/vendors.md#cisco-ios-xr-asr-9000-77x-example--from-vendor-documentation-not-yet-tested).
-
-#### Check FlowSpec Routes and Hardware State
+We have no tested IOS XR recipe. See the
+[import checklist](../reference/vendors.md#cisco-ios-xr--import-checklist-no-tested-recipe)
+for what the import must do and the known traps.
 
 ```cisco
-! BGP control-plane table
+! FlowSpec rules received over BGP
 show bgp ipv4 flowspec
 show bgp vpnv4 flowspec
 
-! Installed rules and Matched / Dropped counters
+! Installed rules and counters
 show flowspec summary
 show flowspec ipv4 detail
-show flowspec vrf CUSTOMER-A ipv4 detail
-
-! Dynamically generated transient PBR policies and interface targets
-show policy-map transient type pbr
-show policy-map transient targets type pbr
-
-! Internal FlowSpec manager and line-card sync state
-show flowspec ipv4 internal
-show flowspec client internal
+show flowspec vrf <name> ipv4 detail
 ```
 
-#### Check BGP Session
-
-```cisco
-! Session status
-show bgp ipv4 flowspec neighbor 198.51.100.10
-
-! Capability exchange
-show bgp ipv4 flowspec neighbor 198.51.100.10 | include capability
-```
-
-#### Common IOS XR Issues
-
-**Routes received in BGP but not programmed into forwarding:**
-
-A receiving client router activates FlowSpec programming with `local-install interface-all` under `flowspec` (globally and per VRF), **not** `service-policy type pbr` (which is used on an IOS XR controller originating FlowSpec from a local PBR policy):
-```cisco
-flowspec
-  local-install interface-all
-  address-family ipv4
-    local-install interface-all
-  !
-!
-interface MgmtEth0/RP0/CPU0/0
-  ! PLACEHOLDER: replace with your router's management interface
-  ipv4 flowspec disable
-```
-
-**FlowSpec routes dropped by unicast validation or RPL:**
-
-Because prefixd's speaker does not originate customer unicast routes, set `validation disable` under the dedicated `neighbor ... address-family ipv4 flowspec` and `ipv6 flowspec` sessions (`validation disable` is not part of the `vpnv4 flowspec` YANG model). In IOS XR RPL, filter IPv4/IPv6 FlowSpec prefixes with `destination-prefix in` (not `destination in`); note that `destination-prefix in` under `vpnv4 flowspec` is not documented, and FlowSpec is silently ignored on interfaces with PBR or MAP-E.
-
-**BGP session tears down at `maximum-prefix`:**
-
-Omitting a non-teardown option under `maximum-prefix` resets the BGP session and withdraws all active rules. `discard-extra-paths` is shown for FlowSpec on NCS 5500, unverified on ASR 9000 (and cannot coexist with `soft-reconfiguration inbound`), and `warning-only` warns without dropping excess routes. Confirm non-teardown behavior on your IOS XR release before enabling `maximum-prefix` under FlowSpec.
+If a rule is received but not installed, check that local installation is enabled for
+that address family or VRF, that the line card supports FlowSpec, and that the
+interface has no PBR or MAP-E configuration. If no rule is received, check the route
+policy and FlowSpec validation. If the BGP session closed, check whether the peer went
+above `maximum-prefix`.
 
 ---
 
