@@ -667,10 +667,12 @@ async fn admit_blackhole_with(
                             });
                         }
                         error => {
-                            tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
-                                "local blackhole retirement after admission failed");
-                            return Err(saved_error
-                                .map_or(error, |message| PrefixdError::Internal(message.into())));
+                            if let Some(message) = saved_error {
+                                tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
+                                    "local blackhole retirement after admission failed");
+                                return Err(PrefixdError::Internal(message.into()));
+                            }
+                            return Err(error);
                         }
                     },
                 }

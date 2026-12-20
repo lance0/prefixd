@@ -12124,6 +12124,82 @@ mod admission_retirement_tests {
     }
 
     #[tokio::test]
+    async fn detector_retirement_database_error_logs_driver_text_once() {
+        for (kind, ip, event_id) in [
+            ("flowspec", "203.0.113.31", "detector-retire-log-fs"),
+            ("blackhole", "203.0.113.32", "detector-retire-log-bh"),
+        ] {
+            let context = TestContext::new().await;
+            let speaker = Arc::new(CreationSpeaker::new(context.repo.clone(), 0));
+            let blackhole = kind == "blackhole";
+            let marker = format!("detector-retirement-driver-{kind}");
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "CREATE FUNCTION reject_detector_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; END $$; \
+                 CREATE TRIGGER reject_detector_retirement BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_detector_retirement();"
+            )))
+            .execute(&context.pool)
+            .await
+            .unwrap();
+            if blackhole {
+                let route = foreign_blackhole(ip);
+                speaker
+                    .inner
+                    .announce_leased_blackhole(&route, 60, common::authority::auth())
+                    .await
+                    .unwrap();
+            } else {
+                let rule = foreign_flowspec(ip);
+                speaker
+                    .inner
+                    .announce_leased(&rule, 60, common::authority::auth())
+                    .await
+                    .unwrap();
+            }
+            let app = prefixd::api::create_test_router(retirement_state(
+                &context,
+                speaker.clone(),
+                blackhole,
+            ));
+            let logs = common::log_capture::CapturedLogs::default();
+            let _capture = common::log_capture::capture(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let response = app.oneshot(detector_request(event_id, ip)).await.unwrap();
+            let status = response.status();
+            let body = creation_json(response).await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{kind}: {body}");
+            assert_eq!(
+                body["error"],
+                "The database could not complete the request; check the current state before retrying.",
+                "{kind}: {body}"
+            );
+            assert!(!body.to_string().contains(&marker), "{kind}: {body}");
+            let (id, row_status): (uuid::Uuid, String) = sqlx::query_as(
+                "SELECT mitigation_id, status FROM mitigations WHERE victim_ip = $1",
+            )
+            .bind(ip)
+            .fetch_one(&context.pool)
+            .await
+            .unwrap();
+            assert_eq!(row_status, "active", "{kind}");
+            let text = logs.text();
+            let lines: Vec<_> = text.lines().filter(|line| line.contains(&marker)).collect();
+            assert_eq!(lines.len(), 1, "{kind}: {text}");
+            let withdrawals: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM withdrawal_requests WHERE mitigation_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&context.pool)
+            .await
+            .unwrap();
+            assert_eq!(withdrawals, 0, "{kind}");
+        }
+    }
+
+    #[tokio::test]
     async fn withdrawal_intent_conflicts_when_the_row_changes_later() {
         let context = TestContext::new().await;
         let repo = prefixd::db::Repository::new(context.pool.clone());
