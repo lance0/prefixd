@@ -1565,7 +1565,7 @@ impl RustBgpdAnnouncer {
                 let mut rows = Vec::new();
                 let mut token = String::new();
                 let mut tokens = std::collections::HashSet::new();
-                let mut version = None;
+                let mut snapshot = None;
                 loop {
                     let request = pb::ListFlowSpecRequest {
                         afi_safi: family,
@@ -1587,12 +1587,13 @@ impl RustBgpdAnnouncer {
                         Err(status) => return Err(error(&status)),
                     };
                     acknowledge_local_intent(&response)?;
-                    // Every paged reply carries its version, including the
-                    // final page and an empty view.
-                    if response.page_version.is_none() {
-                        return Err(invalid("local intent read carried no page version"));
-                    }
-                    if *version.get_or_insert(response.page_version) != response.page_version {
+                    // Every paged reply carries its version and total count,
+                    // including the final page and an empty view.
+                    let page_version = response
+                        .page_version
+                        .ok_or_else(|| invalid("local intent read carried no page version"))?;
+                    let reply_snapshot = (page_version, response.total_count);
+                    if *snapshot.get_or_insert(reply_snapshot) != reply_snapshot {
                         return Err(invalid("local intent changed during the read"));
                     }
                     rows.extend(response.received_routes);

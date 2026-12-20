@@ -595,21 +595,26 @@ class BlackholeLab(Lab):
         # Rustbgpd 0.87.0 and later validate prefixd's empty-AS_PATH blackholes
         # against its own AS. The lab speaker permits BLACKHOLE ahead of its
         # Invalid deny, so these Invalid routes still reach FRR as discard.
-        ids = self.bstep(
+        def permit_blackhole():
+            ids = [self.blackhole(v, 600) for v in victims]
+            speaker = self.wait_speaker_local_state(
+                f"{self.step_no:02d}-rpki-local-validation", list(held), "invalid"
+            )
+            committed = {
+                mitigation: self.wait_export_evidence(mitigation, None) for mitigation in ids
+            }
+            return ids, speaker, committed
+
+        ids, speaker, committed = self.bstep(
             "rpki-speaker-permits-blackhole",
-            lambda: [self.blackhole(v, 600) for v in victims],
+            permit_blackhole,
             held,
-        )
-        speaker = self.wait_speaker_local_state(
-            f"{self.step_no:02d}-rpki-local-validation", list(held), "invalid"
         )
         self.steps[-1].update(
             speaker_export_chain=self.rbgp("policy", "chain", "show"),
             speaker_rpki=speaker,
             audited_add_outcomes=self.announce_outcomes(ids),
-            export_evidence={
-                mitigation: self.wait_export_evidence(mitigation, None) for mitigation in ids
-            },
+            export_evidence=committed,
         )
 
         # Negative control: with the Invalid deny ahead of the BLACKHOLE permit,
@@ -619,41 +624,50 @@ class BlackholeLab(Lab):
             self.set_speaker_policy_order(POLICY_INVALID_FIRST)
             self.run("docker", "stop", self.args.speaker_container)
             self.run("docker", "start", self.args.speaker_container)
+            speaker = self.wait_speaker_local_state(
+                f"{self.step_no:02d}-rpki-withheld-local-validation", list(held), "invalid"
+            )
+            withheld = {
+                mitigation: self.wait_export_evidence(mitigation, "export_policy")
+                for mitigation in ids
+            }
+            return speaker, withheld
 
-        self.bstep(
+        speaker, withheld = self.bstep(
             "rpki-speaker-withholds-invalid-blackhole",
             deny_invalid_first,
             dropped,
             seconds=180,
         )
-        speaker = self.wait_speaker_local_state(
-            f"{self.step_no:02d}-rpki-withheld-local-validation", list(held), "invalid"
-        )
-        withheld = {
-            mitigation: self.wait_export_evidence(mitigation, "export_policy") for mitigation in ids
-        }
         self.wait_states(f"{self.step_no:02d}-rpki-withheld-frr", dropped, 30)
-        self.steps[-1].update(speaker_rpki=speaker, export_evidence=withheld)
+        self.steps[-1].update(
+            speaker_export_chain=self.rbgp("policy", "chain", "show"),
+            speaker_rpki=speaker,
+            export_evidence=withheld,
+        )
 
         def permit_blackhole_first():
             self.set_speaker_policy_order(POLICY_PERMIT_BLACKHOLE_FIRST)
             self.run("docker", "stop", self.args.speaker_container)
             self.run("docker", "start", self.args.speaker_container)
+            speaker = self.wait_speaker_local_state(
+                f"{self.step_no:02d}-rpki-restored-local-validation", list(held), "invalid"
+            )
+            committed = {
+                mitigation: self.wait_export_evidence(mitigation, None) for mitigation in ids
+            }
+            return speaker, committed
 
-        self.bstep(
+        speaker, committed = self.bstep(
             "rpki-speaker-policy-restored",
             permit_blackhole_first,
             held,
             seconds=180,
         )
-        speaker = self.wait_speaker_local_state(
-            f"{self.step_no:02d}-rpki-restored-local-validation", list(held), "invalid"
-        )
         self.steps[-1].update(
+            speaker_export_chain=self.rbgp("policy", "chain", "show"),
             speaker_rpki=speaker,
-            export_evidence={
-                mitigation: self.wait_export_evidence(mitigation, None) for mitigation in ids
-            },
+            export_evidence=committed,
         )
 
         # FRR validates with the speaker as origin. Its Invalid filter sits behind

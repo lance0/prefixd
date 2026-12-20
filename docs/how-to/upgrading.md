@@ -2456,12 +2456,12 @@ controller runs, so leased rules lapse and unleased rules outlive their TTL.
 
 #### Upgrade the speaker
 
-1. Run `rustbgpd --check` with the v0.88.0 binary on the existing speaker
-   configuration. It refuses shapes that 0.83.0 accepted. These include renamed
-   prefix limits and `recovery_delay_seconds`, `[security.grpc] enforcement =
-   "legacy"`, IPv4-mapped IPv6 neighbors, overlapping dynamic ranges and
-   stricter policy-loop checks. Fix the configuration until the check passes.
-   Check your scripts separately for the removed `rbgp` spellings. See the
+1. Finish any pending confirmed transaction first: `--check` does not read its
+   saved configuration. Then run `rustbgpd --check` with the v0.88.0 binary on
+   the existing speaker configuration. Fix or remove whatever it names; examples
+   are the renamed `max_prefixes_ipv4` and `recovery_delay_secs` keys, an
+   IPv4-mapped IPv6 neighbor address, and a relative `runtime_state_dir`. Check
+   your scripts separately for the removed `rbgp` spellings. See the
    [rustbgpd 0.88.0 release notes](https://github.com/lance0/rustbgpd/releases/tag/v0.88.0)
    for the full list.
 2. Put BLACKHOLE ahead of any RPKI-Invalid deny on every validating hop:
@@ -2470,27 +2470,37 @@ controller runs, so leased rules lapse and unleased rules outlive their TTL.
    BLACKHOLE. FlowSpec rules are not affected; see
    [RPKI filters](../reference/speaker-backends.md#router-and-speaker-requirements)
    for why.
-3. With Linux FIB tables configured, do not jump from 0.83.0 to 0.88.0. Start
-   0.87.0 first with the same configuration and state directory. Check that
-   `jq -e '.version == 5' fib-owned.json` succeeds, then upgrade to 0.88.0.
-   Version 0.88.0 sets older receipts aside as `fib-owned.json.stale`. Skip
+3. With Linux FIB tables configured, check `<runtime_state_dir>/fib-owned.json`
+   first with `jq '.version' <runtime_state_dir>/fib-owned.json`. At version 5,
+   skip the 0.87.0 hop. Only versions 1 to 4 need it: start 0.87.0 with the same
+   FIB configuration and state directory, resolve any write or verification
+   error it logs, confirm version 5, then continue to 0.88.0. Skipping the hop
+   for versions 1 to 4 makes 0.88.0 treat the old kernel routes as foreign. Skip
    this step without Linux FIB tables.
-4. Check `Notification GR` for every neighbor that must keep routes through a
-   planned restart. Version 0.88.0 shows it in `rbgp neighbor <addr>`. Only
-   peers that negotiated RFC 8538 keep rustbgpd's routes; plain
-   graceful-restart peers remove them at once. The field does not exist before
-   0.88.0, so it cannot be seen beforehand. Treat unknown peers as dropping
-   routes at once. Drain or schedule a gap for them.
-5. Upgrade the speaker to v0.88.0 while the 0.29.1 controller keeps running.
-   The restart drops all local injected rules and blackholes, leased or
-   unleased. The running controller re-adds active desired rules on its next
-   poll (`timers.reconciliation_interval_seconds`, 30 by default). Do not stop
-   the controller with the speaker; TTL expiry and repair need it. See
+4. With scrubber profiles configured, withdraw every outstanding diversion
+   before the speaker restart and wait until the query in
+   [Scrubber diversion and downgrade](#scrubber-diversion-and-downgrade)
+   returns no rows. A speaker restart ends an active diversion. 0.29.1 does
+   not re-add it; it reports "active diversion lost its speaker generation;
+   drain and re-arm" and refuses that profile until then. Arm profiles again
+   after the prefixd upgrade, since a controller restart ends diversions too.
+   Skip this step without scrubber profiles.
+5. Before the restart, plan for every peer to drop rustbgpd's routes at once.
+   Versions 0.83.0 to 0.87.0 cannot show `Notification GR`, so treat every peer
+   as dropping routes immediately and schedule a gap or prepare to drain them.
+6. Upgrade the speaker to v0.88.0 while the 0.29.1 controller keeps running.
+   The restart drops FlowSpec rules and blackholes, leased or unleased. The
+   running controller re-adds active desired rules on its next poll
+   (`timers.reconciliation_interval_seconds`, 30 by default). Do not stop the
+   controller with the speaker; TTL expiry and repair need it. See
    [Controller restart](#controller-restart).
-6. Wait for reconciliation to finish. Confirm the controller is ready and the
-   repaired-rule metric rose. Check the speaker's `rbgp flowspec` listing and
-   unicast read-back for the expected rules and blackholes. If a live
-   mitigation was active, confirm it is present again before continuing.
+7. Wait for reconciliation to finish. Confirm the controller is ready. Expect
+   `prefixd_reconciliation_repairs_total{status="success"}` to rise only if a
+   rule or blackhole was active. Once each session is Established,
+   `rbgp neighbor <addr>` shows `Notification GR` (reported only from 0.88.0),
+   which is useful for later restarts. Check the speaker's `rbgp flowspec`
+   listing and unicast read-back for the expected rules and blackholes. If a
+   live mitigation was active, confirm it is present again before continuing.
    Controller or speaker restarts count against the injection lease; see
    [Controller restart](#controller-restart).
 

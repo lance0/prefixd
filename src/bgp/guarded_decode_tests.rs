@@ -1163,6 +1163,21 @@ mod deadlines {
         }
     }
 
+    /// A later reply that changes the total count under the same page version
+    /// fails the walk instead of returning the partial rows.
+    #[tokio::test]
+    async fn readers_fail_when_the_total_changes_with_the_same_page_version() {
+        for (guarded, result, sent) in
+            walk_both(|| vec![page(&[1], "a", 2), page(&[], "", 1)]).await
+        {
+            assert!(
+                message(&result).contains("changed during the read"),
+                "guarded {guarded}: {result:?}"
+            );
+            assert_eq!(sent, walked(&["", "a"]), "guarded {guarded}");
+        }
+    }
+
     #[tokio::test]
     async fn readers_fail_when_the_page_version_changes() {
         for (guarded, result, _) in walk_both(|| {
