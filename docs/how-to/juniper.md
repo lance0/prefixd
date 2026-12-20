@@ -69,8 +69,8 @@ Upgrade, or choose one of these. We tested neither, so we give no configuration.
 ## 2. What you need
 
 - A Linux host with Git, Docker and Docker Compose, and a network port in the same
-  subnet as a router interface.
-- A free address in that subnet for the BGP speaker.
+  subnet as a router interface. The BGP speaker uses the host's own address there, and
+  nothing else on the host may use port 179.
 - A private or spare AS number for the speaker.
 - Two addresses in your own block that answer ping and that no customer uses: one to
   block, one as a control.
@@ -85,8 +85,14 @@ scripts/compose-bootstrap.sh env rustbgpd
 echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml:docker-compose.router.yml' >> .env
 ```
 
-The stack uses host ports 80, 9091 and 3001. If one is taken, see
-[host ports](../tutorials/quickstart.md#host-ports).
+The last file, `docker-compose.router.yml`, runs the speaker on the host's network. Do
+not leave it out: an eBGP router sends packets that may cross only one hop, and Docker's
+normal port forwarding is a second hop, so the session would never come up. It needs
+Docker Compose 2.24.4 or later. If the host has a firewall, allow TCP port 179 from the
+router only.
+
+The stack also uses host ports 80, 9091, 3001 and, on loopback, 9179. If 80, 9091 or 3001
+is taken, see [host ports](../tutorials/quickstart.md#host-ports).
 
 Replace these example values with yours, here and on the router:
 
@@ -94,41 +100,11 @@ Replace these example values with yours, here and on the router:
 | --- | --- | --- |
 | `64501` | Speaker AS | `rustbgpd.toml`, `prefixd.yaml`, router `peer-as` |
 | `64500` | Router AS | `rustbgpd.toml` |
-| `198.51.100.10` | Speaker address | All files except the inventory; router `neighbor` lines |
-| `198.51.100.9` | Router address facing the speaker | `rustbgpd.toml`, `docker-compose.router.yml` |
-| `2001:db8:0:10::10`, `::9` | The same two, IPv6 | `rustbgpd.toml`, `docker-compose.router.yml` |
+| `198.51.100.10` | Speaker address: the host's own address on that subnet | `rustbgpd.toml`, `prefixd.yaml`; router `neighbor` lines |
+| `198.51.100.9` | Router address facing the speaker | `rustbgpd.toml` |
+| `2001:db8:0:10::10` | The host's own IPv6 address on that subnet | `rustbgpd.toml` |
 | `203.0.113.0/24`, `2001:db8:113::/48` | Your customer blocks | `inventory.yaml`, router `route-filter` lines |
 | `ge-0/0/2` | An interface FlowSpec must **not** filter, such as in-band management | Router |
-
-**`docker-compose.router.yml`** (new file) gives the speaker its own address next to the
-router. Set `parent` to the host's network port:
-
-```yaml
-services:
-  rustbgpd:
-    ports: !reset []
-    networks:
-      router:
-        ipv4_address: 198.51.100.10
-        ipv6_address: "2001:db8:0:10::10"
-networks:
-  router:
-    driver: macvlan
-    driver_opts:
-      parent: eth1
-    enable_ipv6: true
-    ipam:
-      config:
-        - subnet: 198.51.100.0/28
-          gateway: 198.51.100.9
-        - subnet: "2001:db8:0:10::/64"
-          gateway: "2001:db8:0:10::9"
-```
-
-Do not skip this file. An eBGP router sends packets that may cross only one hop, and
-Docker's normal port forwarding is a second hop, so the session would never come up.
-If the host is a virtual machine, its hypervisor must allow a second MAC address on
-that port. `!reset` needs Docker Compose 2.24.4 or later.
 
 **`configs/rustbgpd.toml`**: change these lines.
 
@@ -145,8 +121,7 @@ families = ["ipv4_flowspec", "ipv6_flowspec", "ipv4_unicast", "ipv6_unicast"]
 local_ipv6_nexthop = "2001:db8:0:10::10"
 ```
 
-No IPv6 on this link? Leave out `local_ipv6_nexthop` and `"ipv6_unicast"`, and the IPv6
-lines in `docker-compose.router.yml`.
+No IPv6 on this link? Leave out `local_ipv6_nexthop` and `"ipv6_unicast"`.
 
 **`configs/prefixd.yaml`**: change two lines.
 

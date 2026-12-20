@@ -226,10 +226,12 @@ the same day, with rustbgpd 0.88.0 and FRR 10.7.1 as the router. No Junos was in
 | --- | --- |
 | Behind a forwarding host with the address translation Docker uses for a published port (modeled in containers) | **No session.** The router's BGP packets had TTL 1 and expired at the host, which answered `ICMP time exceeded` |
 | Docker `macvlan` network, own IPv4 and IPv6 address in the router's subnet | Established with all four families. Ban, unban and a manual blackhole reached FRR |
+| `docker-compose.router.yml`, rustbgpd on the host's network, inside a Docker-in-Docker host | Established with all four families, no expired packets. One IPv4 and one IPv6 rule reached FRR and were withdrawn |
 
 Juniper documents the same [default TTL of 1](https://juniper.net/documentation/en_US/junos12.3/topics/reference/configuration-statement/multihop-edit-protocols-bgp.html)
 for eBGP sessions without `multihop`. The `macvlan` network had no physical parent
-interface in this check, so a real network card is not covered.
+interface in this check, so a real network card is not covered. The guide uses
+`docker-compose.router.yml`. It has not run with Junos or on a physical card.
 
 In the same run, events and the blackhole request went through the stack's own nginx
 proxy at `http://localhost`, called from inside its container.
