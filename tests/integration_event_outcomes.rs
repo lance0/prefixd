@@ -485,6 +485,7 @@ fn correlated(
     let mut settings = common::test_settings();
     settings.mode = OperationMode::Enforced;
     settings.correlation.enabled = true;
+    settings.guardrails.max_ports = 5;
     let mut playbooks = common::test_playbooks();
     playbooks.playbooks[0].correlation = overrides;
     let state = AppState::new(
@@ -523,6 +524,8 @@ async fn corroboration_missing_and_null_explain_zero_and_later_equal_score_quali
     for null in [false, true] {
         let (state, repo) = correlated(None);
         let mut first = event("first", "203.0.113.10", "udp_flood");
+        let ports = json!([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+        first["top_dst_ports"] = ports.clone();
         if null {
             first["confidence"] = Value::Null;
         } else {
@@ -534,12 +537,23 @@ async fn corroboration_missing_and_null_explain_zero_and_later_equal_score_quali
 
         // The same detector's next observation brings the group to exactly 0.5.
         let mut second = event("second", "203.0.113.10", "udp_flood");
+        second["top_dst_ports"] = ports;
         second["confidence"] = json!(1.0);
         let (status, body) = post(&state, second).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         assert_eq!(body["status"], "accepted");
         assert!(body["mitigation_id"].is_string(), "{body}");
         assert!(body.get("reason").is_none());
+        assert_eq!(body["mitigation_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(body["rules"][0]["scope"]["dst_ports"], json!([7, 8, 9]));
+        assert_eq!(
+            body["rules"][1]["scope"]["dst_ports"],
+            json!([2, 3, 4, 5, 6])
+        );
+        assert!(body["warning"].as_str().unwrap().ends_with("[1]"));
+        let row = listed(&state, "second").await;
+        assert_eq!(row["outcome_reason"], body["warning"]);
+        assert_eq!(row["outcome_mitigation_ids"], body["mitigation_ids"]);
         assert_eq!(listed(&state, "first").await["outcome_reason"], reason);
     }
 }

@@ -4759,6 +4759,7 @@ async fn setup_corroboration_adapter_app_with_speaker(
 ) -> (axum::Router, Arc<MockRepository>) {
     let repo = Arc::new(MockRepository::new());
     let mut settings = test_settings_with_correlation(true, min_sources, confidence_threshold);
+    settings.guardrails.max_ports = 5;
     settings.mode = prefixd::config::OperationMode::Enforced;
     let state = AppState::new(
         settings,
@@ -7418,12 +7419,13 @@ async fn test_webhook_mapped_confidence_missing_awaiting_corroboration() {
 async fn test_webhook_mixed_batch_corroboration_outcomes() {
     let mut adapter = basic_webhook_adapter("corr-batched");
     adapter.root_path = Some("$.alerts[*]".into());
+    adapter.fields.top_dst_ports = Some("$.ports".into());
     let (app, repo, speaker) =
         setup_corroboration_adapter_app(1, 0.5, test_playbooks(), vec![adapter]).await;
     let body = r#"{
         "alerts": [
-            {"id":"corr-web-ok","ip":"203.0.113.10","vector":"udp_flood","bps":100000,"pps":500,"score":0.9},
-            {"id":"corr-web-wait","ip":"203.0.113.11","vector":"udp_flood","bps":100000,"pps":500},
+            {"id":"corr-web-ok","ip":"203.0.113.12","vector":"udp_flood","bps":100000,"pps":500,"score":0.9,"ports":[1,2,3,4,5,6,7,8,9]},
+            {"id":"corr-web-wait","ip":"203.0.113.11","vector":"udp_flood","bps":100000,"pps":500,"ports":[1,2,3,4,5,6,7,8,9]},
             {"id":"corr-web-bad","ip":"not-an-ip","vector":"udp_flood","score":0.9}
         ]
     }"#;
@@ -7453,8 +7455,11 @@ async fn test_webhook_mixed_batch_corroboration_outcomes() {
 
     assert_corroboration_awaiting_outcome(&repo, Some("corr-web-wait"), MISSING_CONFIDENCE_REASON)
         .await;
-    assert_eq!(repo.count_active_global().await.unwrap(), 1);
-    assert_eq!(speaker.announced_count().await, 1);
+    assert!(results[1].get("rules").is_none(), "{json}");
+    assert_eq!(results[0]["rules"].as_array().unwrap().len(), 2);
+    assert!(results[0]["warning"].as_str().unwrap().ends_with("[9]"));
+    assert_eq!(repo.count_active_global().await.unwrap(), 2);
+    assert_eq!(speaker.announced_count().await, 2);
 }
 
 /// A mapped webhook awaiting item beside a failed item keeps the 503 retry
@@ -7547,7 +7552,7 @@ async fn test_event_batch_mixed_corroboration_outcome_envelope() {
                 "vector": "udp_flood",
                 "bps": 100000000,
                 "pps": 50000,
-                "top_dst_ports": [53]
+                "top_dst_ports": [1, 2, 3, 4, 5, 6, 7, 8, 9]
             },
             {
                 "event_id": "corr-batch-bad",
