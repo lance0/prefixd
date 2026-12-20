@@ -68,7 +68,26 @@ pub struct MockRepository {
     /// Runs as the next admission starts, before its checks.
     #[cfg(test)]
     pub before_admission: MockHook,
-    /// Runs once the next admission committed, before it returns.
+    /// Runs right before the last fence check of the next admission, of a
+    /// mitigation or a diversion.
+    #[cfg(test)]
+    pub before_admission_commit: MockHook,
+    /// Runs right before the last fence check of a detector extension.
+    #[cfg(test)]
+    pub before_extension_commit: MockHook,
+    /// Runs right before the last fence check of the next diversion save with
+    /// its audit action. An error fails that save, as a lost database does.
+    #[cfg(test)]
+    pub before_diversion_commit: MockSaveHook,
+    /// Runs once the next diversion save with its audit action committed, before
+    /// it returns.
+    #[cfg(test)]
+    pub after_diversion_commit: MockSaveHook,
+    /// Runs inside the next read of one diversion or of all, before the rows are read.
+    #[cfg(test)]
+    pub on_diversion_read: MockHook,
+    /// Runs once the next admission, of a mitigation or a diversion, committed,
+    /// before it returns.
     #[cfg(test)]
     pub after_admission: MockHook,
     /// Runs inside the next read of one address's mitigations.
@@ -170,6 +189,19 @@ pub struct MockPause {
 
 #[cfg(test)]
 pub type MockHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+/// A diversion save's audit action and what happens around its commit.
+#[cfg(test)]
+pub type MockSaveHook = Mutex<Option<(&'static str, Box<dyn FnOnce() -> Result<()> + Send>)>>;
+
+#[cfg(test)]
+fn run_save_hook(hook: &MockSaveHook, action: &str) -> Result<()> {
+    let due = hook
+        .lock()
+        .unwrap()
+        .take_if(|(expected, _)| *expected == action);
+    due.map_or(Ok(()), |(_, hook)| hook())
+}
 
 /// Takes the hook out first, so it may call back into the repository.
 #[cfg(test)]
@@ -379,6 +411,16 @@ impl MockRepository {
             #[cfg(test)]
             before_admission: Default::default(),
             #[cfg(test)]
+            before_admission_commit: Default::default(),
+            #[cfg(test)]
+            before_extension_commit: Default::default(),
+            #[cfg(test)]
+            before_diversion_commit: Default::default(),
+            #[cfg(test)]
+            after_diversion_commit: Default::default(),
+            #[cfg(test)]
+            on_diversion_read: Default::default(),
+            #[cfg(test)]
             after_admission: Default::default(),
             #[cfg(test)]
             on_history_read: Default::default(),
@@ -501,6 +543,8 @@ fn check_access_writer(
 impl RepositoryTrait for MockRepository {
     async fn list_diversions(&self, pop: &str) -> Result<Vec<crate::scrubber::Diversion>> {
         #[cfg(test)]
+        run_once(&self.on_diversion_read);
+        #[cfg(test)]
         if self
             .fail_diversion_reads
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -519,6 +563,8 @@ impl RepositoryTrait for MockRepository {
             .collect())
     }
     async fn get_diversion(&self, id: Uuid) -> Result<Option<crate::scrubber::Diversion>> {
+        #[cfg(test)]
+        run_once(&self.on_diversion_read);
         Ok(self
             .diversions
             .lock()
@@ -532,6 +578,7 @@ impl RepositoryTrait for MockRepository {
         intent: &crate::scrubber::Diversion,
         profile: &crate::scrubber::ScrubberProfile,
         quotas: &crate::config::QuotasConfig,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<crate::scrubber::Diversion> {
         use crate::error::PrefixdError;
         let mitigations = self.mitigations.lock().unwrap();
@@ -699,17 +746,23 @@ impl RepositoryTrait for MockRepository {
             leg.revision = intent.rule.revision;
         }
         intent.validate()?;
-        self.audit
-            .lock()
-            .unwrap()
-            .push(intent.audit("scrubber_admit"));
+        let mut audit = self.audit.lock().unwrap();
+        #[cfg(test)]
+        run_once(&self.before_admission_commit);
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        audit.push(intent.audit("scrubber_admit"));
         diversions.push(intent.clone());
+        #[cfg(test)]
+        run_once(&self.after_admission);
         Ok(intent)
     }
     async fn save_diversion(
         &self,
         intent: &crate::scrubber::Diversion,
         action: &str,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         #[cfg(test)]
         if self
@@ -736,8 +789,16 @@ impl RepositoryTrait for MockRepository {
                 "diversion action snapshot is immutable".into(),
             ));
         }
+        let mut audit = self.audit.lock().unwrap();
+        #[cfg(test)]
+        run_save_hook(&self.before_diversion_commit, action)?;
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         *row = intent.clone();
-        self.audit.lock().unwrap().push(intent.audit(action));
+        audit.push(intent.audit(action));
+        #[cfg(test)]
+        run_save_hook(&self.after_diversion_commit, action)?;
         Ok(())
     }
     fn for_bounded_reads(
@@ -1478,6 +1539,7 @@ impl RepositoryTrait for MockRepository {
         quotas: &crate::config::QuotasConfig,
         blackhole: &crate::config::BlackholeConfig,
         actor: &crate::observability::CreationActor,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         if !m.is_active() {
             return Err(crate::error::PrefixdError::Internal(format!(
@@ -1701,12 +1763,16 @@ impl RepositoryTrait for MockRepository {
             .unwrap_or(u32::MAX),
             quotas.max_new_per_minute,
         )?;
+        let mut events = self.events.lock().unwrap();
+        let mut audit = self.audit.lock().unwrap();
+        #[cfg(test)]
+        run_once(&self.before_admission_commit);
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         mitigations.push(m.clone());
-        record_ban_mitigation(&mut self.events.lock().unwrap(), m);
-        self.audit
-            .lock()
-            .unwrap()
-            .push(AuditEntry::mitigation_created(m, actor));
+        record_ban_mitigation(&mut events, m);
+        audit.push(AuditEntry::mitigation_created(m, actor));
         #[cfg(test)]
         run_once(&self.after_admission);
         Ok(())
@@ -1840,6 +1906,7 @@ impl RepositoryTrait for MockRepository {
         expected: &Mitigation,
         m: &Mitigation,
         actor: &crate::observability::CreationActor,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         let mut mitigations = self.mitigations.lock().unwrap();
         let withdrawals = self.withdrawals.lock().unwrap();
@@ -1854,6 +1921,13 @@ impl RepositoryTrait for MockRepository {
             request.mitigation_id == existing.mitigation_id && request.completed_at.is_none()
         }) {
             return Err(PrefixdError::BanAdmissionChanged);
+        }
+        let mut events = self.events.lock().unwrap();
+        let mut audit = self.audit.lock().unwrap();
+        #[cfg(test)]
+        run_once(&self.before_extension_commit);
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
         }
         let origin_mode = existing.origin_mode;
         let cleared = expected.deferred_by.clone();
@@ -1870,13 +1944,11 @@ impl RepositoryTrait for MockRepository {
                     ..
                 } => (*actor_type, actor_id.clone()),
             };
-            self.audit.lock().unwrap().push(
-                crate::observability::AuditEntry::unban_deferral_cleared(
-                    m, deferred, actor_type, &actor_id, "ban",
-                ),
-            );
+            audit.push(crate::observability::AuditEntry::unban_deferral_cleared(
+                m, deferred, actor_type, &actor_id, "ban",
+            ));
         }
-        record_ban_mitigation(&mut self.events.lock().unwrap(), m);
+        record_ban_mitigation(&mut events, m);
         Ok(())
     }
 
@@ -2169,6 +2241,14 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn list_safelist(&self) -> Result<Vec<SafelistEntry>> {
+        #[cfg(test)]
+        run_once(&self.on_safelist_read);
+        #[cfg(test)]
+        if self.fail_safelist.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::error::PrefixdError::Internal(
+                "safelist unavailable".into(),
+            ));
+        }
         Ok(self.safelist.lock().unwrap().clone())
     }
 

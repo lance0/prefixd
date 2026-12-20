@@ -3,15 +3,19 @@ use crate::db::{MockRepository, RepositoryTrait};
 
 #[path = "return_leg_tests.rs"]
 mod return_leg;
+#[path = "turn_tests.rs"]
+mod turns;
 use async_trait::async_trait;
 use std::sync::{
     Mutex as StdMutex,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
 };
 
+/// The POP of `configs/prefixd.yaml`.
+const POP: &str = "iad1";
+
 struct Fake {
-    repo: Arc<MockRepository>,
-    pop: String,
+    repo: Arc<dyn RepositoryTrait>,
     rows: StdMutex<HashMap<String, (GuardedRule, Instant)>>,
     other_matches: StdMutex<Vec<FlowSpecNlri>>,
     windows: StdMutex<HashMap<u64, (String, Instant)>>,
@@ -33,10 +37,53 @@ struct Fake {
     fail_add: StdMutex<HashMap<String, bool>>,
     /// Next delete at this key reports an unknown outcome without deleting.
     fail_delete: StdMutex<std::collections::HashSet<String>>,
+    /// Keys of attempted guarded deletes, in dispatch order.
+    deleted: StdMutex<Vec<String>>,
     /// Committed export peers reported for a key.
     exports: StdMutex<HashMap<String, Vec<String>>>,
+    /// Runs inside a speaker call that took effect, after this many earlier
+    /// calls. Its result is the call's.
+    on_call: StdMutex<Option<(usize, SpeakerHook)>>,
 }
+type SpeakerHook = Box<dyn FnOnce() -> Result<()> + Send>;
 impl Fake {
+    fn called(&self) -> Result<()> {
+        let mut pending = self.on_call.lock().unwrap();
+        match pending.take() {
+            Some((0, hook)) => {
+                drop(pending);
+                hook()
+            }
+            later => {
+                *pending = later.map(|(calls, hook)| (calls - 1, hook));
+                Ok(())
+            }
+        }
+    }
+    fn new(repo: Arc<dyn RepositoryTrait>) -> Self {
+        Self {
+            repo,
+            rows: Default::default(),
+            other_matches: Default::default(),
+            windows: Default::default(),
+            sequence: AtomicU64::new(1),
+            writes: Default::default(),
+            queue_add: Default::default(),
+            queued: Default::default(),
+            stall_add: Default::default(),
+            gate: Default::default(),
+            reads: Default::default(),
+            renewals: Default::default(),
+            export_reads: Default::default(),
+            export_delay: Default::default(),
+            added: Default::default(),
+            fail_add: Default::default(),
+            fail_delete: Default::default(),
+            deleted: Default::default(),
+            exports: Default::default(),
+            on_call: Default::default(),
+        }
+    }
     fn live_window(&self, owner: &str, stamp: GuardedStamp) -> Result<Instant> {
         self.windows
             .lock()
@@ -98,6 +145,7 @@ impl ExportObserver for Fake {
             .get(&nlri.compute_hash())
             .cloned()
             .unwrap_or_default();
+        self.called()?;
         Ok(Some(
             peers
                 .into_iter()
@@ -138,6 +186,7 @@ impl GuardedFlowSpecSpeaker for Fake {
                 Instant::now() + Duration::from_secs(seconds.into()),
             ),
         );
+        self.called()?;
         Ok(IssuedWindow {
             stamp: GuardedStamp {
                 incarnation: 1,
@@ -152,7 +201,7 @@ impl GuardedFlowSpecSpeaker for Fake {
         window: GuardedStamp,
         _: u32,
     ) -> Result<GuardedStamp> {
-        let durable = self.repo.list_diversions(&self.pop).await?;
+        let durable = self.repo.list_diversions(POP).await?;
         assert!(
             durable
                 .iter()
@@ -185,6 +234,7 @@ impl GuardedFlowSpecSpeaker for Fake {
             .lock()
             .unwrap()
             .insert(rule.nlri.compute_hash(), (rule.clone(), until));
+        self.called()?;
         Ok(GuardedStamp {
             incarnation: 1,
             sequence: 1,
@@ -205,12 +255,14 @@ impl GuardedFlowSpecSpeaker for Fake {
                 *deadline = until;
             }
         }
+        self.called()?;
         Ok(30_000)
     }
     async fn delete_guarded(&self, rule: &GuardedRule) -> Result<()> {
         self.writes.fetch_add(1, SeqCst);
         let mut rows = self.rows.lock().unwrap();
         let key = rule.nlri.compute_hash();
+        self.deleted.lock().unwrap().push(key.clone());
         if self.fail_delete.lock().unwrap().remove(&key) {
             return Err(PrefixdError::Internal("unknown delete outcome".into()));
         }
@@ -221,10 +273,11 @@ impl GuardedFlowSpecSpeaker for Fake {
             return Err(PrefixdError::Conflict("owner or revision mismatch".into()));
         }
         rows.remove(&key);
-        Ok(())
+        self.called()
     }
     async fn guarded_inventory(&self) -> Result<GuardedInventory> {
         self.reads.fetch_add(1, SeqCst);
+        self.called()?;
         let mut rows = self.rows.lock().unwrap();
         rows.retain(|_, (_, until)| *until > Instant::now());
         Ok(GuardedInventory {
@@ -267,6 +320,17 @@ fn profile(id: &str) -> ScrubberProfile {
     }
 }
 async fn fixture(mode: OperationMode) -> (Arc<AppState>, Arc<MockRepository>, Arc<Fake>) {
+    let repo = Arc::new(MockRepository::new());
+    let fake = Arc::new(Fake::new(repo.clone()));
+    let state = state_on(mode, repo.clone(), fake.clone()).await;
+    (state, repo, fake)
+}
+/// One controller process on this database and speaker.
+async fn state_on(
+    mode: OperationMode,
+    repo: Arc<dyn RepositoryTrait>,
+    fake: Arc<Fake>,
+) -> Arc<AppState> {
     let mut settings: crate::config::Settings =
         crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
     settings.mode = mode;
@@ -281,28 +345,6 @@ async fn fixture(mode: OperationMode) -> (Arc<AppState>, Arc<MockRepository>, Ar
         profiles: vec![profile("a"), profile("b")],
         readiness_ca_cert: None,
     };
-    let repo = Arc::new(MockRepository::new());
-    let fake = Arc::new(Fake {
-        repo: repo.clone(),
-        pop: settings.pop.clone(),
-        rows: Default::default(),
-        other_matches: Default::default(),
-        windows: Default::default(),
-        sequence: AtomicU64::new(1),
-        writes: AtomicUsize::new(0),
-        queue_add: AtomicBool::new(false),
-        queued: Default::default(),
-        stall_add: AtomicBool::new(false),
-        gate: Default::default(),
-        reads: AtomicUsize::new(0),
-        renewals: AtomicUsize::new(0),
-        export_reads: AtomicUsize::new(0),
-        export_delay: AtomicU64::new(0),
-        added: Default::default(),
-        fail_add: Default::default(),
-        fail_delete: Default::default(),
-        exports: Default::default(),
-    });
     let binding = repo
         .register_speaker_target(
             &settings.pop,
@@ -315,18 +357,17 @@ async fn fixture(mode: OperationMode) -> (Arc<AppState>, Arc<MockRepository>, Ar
         crate::config::parse_yaml(include_str!("../../configs/inventory.yaml")).unwrap();
     let playbooks =
         crate::config::parse_yaml(include_str!("../../configs/playbooks.yaml")).unwrap();
-    let state = AppState::new(
+    AppState::new(
         settings,
         crate::config::Inventory::new(inventory.customers),
         playbooks,
-        repo.clone(),
-        fake.clone(),
+        repo,
+        fake,
         std::path::PathBuf::new(),
     )
     .unwrap()
     .with_speaker_binding(binding)
-    .unwrap();
-    (state, repo, fake)
+    .unwrap()
 }
 fn request(profile: &str, host: u8) -> super::super::api::CreateDiversion {
     super::super::api::CreateDiversion {
@@ -350,7 +391,7 @@ async fn confirmed(
     let mut request = request(profile, host);
     let row = state
         .scrubber
-        .prepare(state, &request, "admin")
+        .prepare(state, &request, "admin", &state.fence.begin_turn().unwrap())
         .await
         .unwrap();
     request.confirmation = Some(ScrubberController::confirmation(&row).unwrap());
@@ -415,7 +456,12 @@ async fn diversion_scope_refuses_tcp_flags_without_speaker_calls() {
         });
         let error = state
             .scrubber
-            .prepare(&state, &request, "admin")
+            .prepare(
+                &state,
+                &request,
+                "admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -495,11 +541,16 @@ async fn ambiguous_add_keeps_exclusion_until_window_barrier_and_final_absence() 
     assert_eq!(fake.rows.lock().unwrap().len(), 1);
     let other = state
         .scrubber
-        .prepare(&state, &self::request("b", 20), "admin")
+        .prepare(
+            &state,
+            &self::request("b", 20),
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     assert!(
-        repo.admit_diversion(&other, &profile("b"), &state.settings.quotas)
+        repo.admit_diversion(&other, &profile("b"), &state.settings.quotas, None)
             .await
             .is_err()
     );
@@ -552,12 +603,22 @@ async fn failed_profile_cannot_renew_through_a_healthy_profile() {
         .latch("readiness lost");
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut a)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut a,
+        )
         .await
         .unwrap();
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut b)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut b,
+        )
         .await
         .unwrap();
     assert_eq!(a.status, DiversionStatus::Withdrawing);
@@ -586,7 +647,12 @@ async fn an_expired_report_latches_even_when_fresh_readiness_later_returns() {
         profile.valid_until = Some(Instant::now() + Duration::from_secs(10));
         state
             .scrubber
-            .drive(&state, &mut runtime, &mut row)
+            .drive(
+                &state,
+                &mut runtime,
+                &state.fence.begin_turn().unwrap(),
+                &mut row,
+            )
             .await
             .unwrap();
     }
@@ -636,7 +702,12 @@ async fn late_admission_from_an_old_controller_or_epoch_is_drained_without_add()
         ready(&state).await;
         let mut late = state
             .scrubber
-            .prepare(&state, &request("a", 20), "original-admin")
+            .prepare(
+                &state,
+                &request("a", 20),
+                "original-admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap();
         if previous_process {
@@ -649,13 +720,18 @@ async fn late_admission_from_an_old_controller_or_epoch_is_drained_without_add()
         // The new controller has already checked an empty durable inventory.
         ready(&state).await;
         let mut row = repo
-            .admit_diversion(&late, &profile("a"), &state.settings.quotas)
+            .admit_diversion(&late, &profile("a"), &state.settings.quotas, None)
             .await
             .unwrap();
         let mut runtime = state.scrubber.runtime.lock().await;
         state
             .scrubber
-            .drive(&state, &mut runtime, &mut row)
+            .drive(
+                &state,
+                &mut runtime,
+                &state.fence.begin_turn().unwrap(),
+                &mut row,
+            )
             .await
             .unwrap();
         assert_eq!(row.status, DiversionStatus::Withdrawing);
@@ -841,7 +917,12 @@ async fn fresh_safelist_prevents_repair_and_ordinary_admission_conflicts() {
     let mut runtime = state.scrubber.runtime.lock().await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawing);
@@ -872,7 +953,8 @@ async fn fresh_safelist_prevents_repair_and_ordinary_admission_conflicts() {
             &ordinary,
             &state.settings.quotas,
             &state.settings.blackhole,
-            &crate::observability::CreationActor::Operator("admin".into())
+            &crate::observability::CreationActor::Operator("admin".into()),
+            None
         )
         .await
         .is_err()
@@ -1284,13 +1366,17 @@ async fn saved_withdrawal_cannot_move_backwards_or_change_its_reason() {
     }
     let mut backwards = row.clone();
     backwards.status = DiversionStatus::Active;
-    assert!(repo.save_diversion(&backwards, "invalid").await.is_err());
+    assert!(
+        repo.save_diversion(&backwards, "invalid", None)
+            .await
+            .is_err()
+    );
     let mut reason = row.clone();
     reason.withdrawal_reason = Some("rewritten".into());
-    assert!(repo.save_diversion(&reason, "invalid").await.is_err());
+    assert!(repo.save_diversion(&reason, "invalid", None).await.is_err());
     let mut actor = row.clone();
     actor.withdrawal_actor = Some("someone-else".into());
-    assert!(repo.save_diversion(&actor, "invalid").await.is_err());
+    assert!(repo.save_diversion(&actor, "invalid", None).await.is_err());
     let saved = repo.get_diversion(row.id).await.unwrap().unwrap();
     assert_eq!(saved.status, DiversionStatus::Withdrawing);
     assert_eq!(saved.withdrawal_reason, row.withdrawal_reason);
@@ -1495,26 +1581,41 @@ async fn draining_another_controllers_admission_waits_the_server_window_cap() {
     ready(&state).await;
     let mut late = state
         .scrubber
-        .prepare(&state, &request("a", 20), "original-admin")
+        .prepare(
+            &state,
+            &request("a", 20),
+            "original-admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     // A previous process may have issued windows longer than this one's.
     late.controller_incarnation = Uuid::new_v4();
     let mut row = repo
-        .admit_diversion(&late, &profile("a"), &state.settings.quotas)
+        .admit_diversion(&late, &profile("a"), &state.settings.quotas, None)
         .await
         .unwrap();
     let mut runtime = state.scrubber.runtime.lock().await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawing);
     tokio::time::advance(Duration::from_secs(u64::from(WINDOW_SECONDS) + 1)).await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1525,7 +1626,12 @@ async fn draining_another_controllers_admission_waits_the_server_window_cap() {
     tokio::time::advance(SERVER_WINDOW_CAP).await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawn);
@@ -1568,7 +1674,12 @@ async fn configured_vpn_profile_freezes_rd_and_rt_in_guarded_admission() {
     configured.settings.scrubber.profiles[0].scope = "TRANSIT".into();
     let row = state
         .scrubber
-        .prepare(&state, &request("a", 20), "admin")
+        .prepare(
+            &state,
+            &request("a", 20),
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(row.rule.nlri.scope.as_ref().unwrap().rd(), "64500:40");
@@ -1596,7 +1707,7 @@ async fn configured_vpn_profile_freezes_rd_and_rt_in_guarded_admission() {
     assert!(
         state
             .scrubber
-            .prepare(&state, &wrong, "admin")
+            .prepare(&state, &wrong, "admin", &state.fence.begin_turn().unwrap())
             .await
             .is_err()
     );
@@ -1979,7 +2090,7 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
     let mut changed = row.clone();
     changed.rule.redirect_route_target = Some("64500:889".into());
     assert!(
-        repo.save_diversion(&changed, "invalid_action_retarget")
+        repo.save_diversion(&changed, "invalid_action_retarget", None)
             .await
             .is_err()
     );
@@ -1991,7 +2102,12 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
         .latch("configured VRF clean-path canary failed");
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawing);
@@ -1999,7 +2115,12 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
     tokio::time::advance(Duration::from_secs(WINDOW_SECONDS.into())).await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawn);

@@ -483,7 +483,7 @@ async fn admission_refuses_a_never_activated_mitigation() {
         );
         let quotas = common::test_settings().quotas;
         let error = repo
-            .admit_mitigation(&row, &quotas, &Default::default(), &fixture_actor())
+            .admit_mitigation(&row, &quotas, &Default::default(), &fixture_actor(), None)
             .await
             .expect_err("a pending row is refused");
         assert!(
@@ -499,7 +499,7 @@ async fn admission_refuses_a_never_activated_mitigation() {
 
         // Control: the same row once activated is admitted.
         row.activate();
-        repo.admit_mitigation(&row, &quotas, &Default::default(), &fixture_actor())
+        repo.admit_mitigation(&row, &quotas, &Default::default(), &fixture_actor(), None)
             .await
             .expect("an active row is admitted");
         assert!(
@@ -5585,7 +5585,7 @@ async fn test_blackhole_global_quota_serializes_across_pop_admissions() {
         let quotas = quotas.clone();
         let blackhole = blackhole.clone();
         tokio::spawn(async move {
-            repo.admit_mitigation(&m, &quotas, &blackhole, &fixture_actor())
+            repo.admit_mitigation(&m, &quotas, &blackhole, &fixture_actor(), None)
                 .await
         })
     };
@@ -5617,6 +5617,7 @@ async fn test_blackhole_global_quota_serializes_across_pop_admissions() {
             &quotas,
             &blackhole,
             &fixture_actor(),
+            None,
         )
         .await
         .unwrap();
@@ -5648,7 +5649,7 @@ async fn test_quota_families_postgres_mock_separate_capacity_and_blackhole_caps(
                 MitigationStatus::Active,
             );
             flowspec.customer_id = Some("customer-a".into());
-            repo.admit_mitigation(&flowspec, &quotas, &blackhole, &fixture_actor())
+            repo.admit_mitigation(&flowspec, &quotas, &blackhole, &fixture_actor(), None)
                 .await
                 .unwrap();
             let mut host = inventory_mitigation(
@@ -5663,7 +5664,7 @@ async fn test_quota_families_postgres_mock_separate_capacity_and_blackhole_caps(
             host.match_criteria.dst_ports.clear();
             host.scope_hash = host.match_criteria.scope_hash_for(ActionType::Blackhole);
             // This used to fail at the full FlowSpec customer quota.
-            repo.admit_mitigation(&host, &quotas, &blackhole, &fixture_actor())
+            repo.admit_mitigation(&host, &quotas, &blackhole, &fixture_actor(), None)
                 .await
                 .unwrap();
             assert_eq!(repo.count_active_global().await.unwrap(), 2);
@@ -5685,7 +5686,7 @@ async fn test_quota_families_postgres_mock_separate_capacity_and_blackhole_caps(
             second.match_criteria.dst_prefix = "203.0.113.12/32".into();
             second.scope_hash = second.match_criteria.scope_hash_for(ActionType::Blackhole);
             assert_quota_error(
-                repo.admit_mitigation(&second, &quotas, &blackhole, &fixture_actor())
+                repo.admit_mitigation(&second, &quotas, &blackhole, &fixture_actor(), None)
                     .await,
                 quota,
                 1,
@@ -5695,7 +5696,7 @@ async fn test_quota_families_postgres_mock_separate_capacity_and_blackhole_caps(
             second.match_criteria.protocol = Some(17);
             second.scope_hash = second.match_criteria.scope_hash_for(ActionType::Discard);
             assert_quota_error(
-                repo.admit_mitigation(&second, &quotas, &blackhole, &fixture_actor())
+                repo.admit_mitigation(&second, &quotas, &blackhole, &fixture_actor(), None)
                     .await,
                 "customer",
                 1,
@@ -5704,7 +5705,7 @@ async fn test_quota_families_postgres_mock_separate_capacity_and_blackhole_caps(
             flowspec.withdraw(Some("release FlowSpec slot".into()));
             repo.update_mitigation(&flowspec).await.unwrap();
             // A full blackhole budget does not consume the freed FlowSpec slot.
-            repo.admit_mitigation(&second, &quotas, &blackhole, &fixture_actor())
+            repo.admit_mitigation(&second, &quotas, &blackhole, &fixture_actor(), None)
                 .await
                 .unwrap();
             assert_eq!(repo.count_active_flowspec_global().await.unwrap(), 1);
@@ -5717,7 +5718,7 @@ async fn test_quota_families_postgres_mock_separate_capacity_and_blackhole_caps(
             second.match_criteria.protocol = None;
             second.scope_hash = second.match_criteria.scope_hash_for(ActionType::Blackhole);
             assert_rate_error(
-                repo.admit_mitigation(&second, &quotas, &blackhole, &fixture_actor())
+                repo.admit_mitigation(&second, &quotas, &blackhole, &fixture_actor(), None)
                     .await,
                 3,
                 3,
@@ -5768,6 +5769,7 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
                         &quotas,
                         &Default::default(),
                         &fixture_actor(),
+                        None,
                     )
                     .await,
                     "customer",
@@ -5781,6 +5783,7 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
                         &quotas,
                         &Default::default(),
                         &fixture_actor(),
+                        None,
                     )
                     .await,
                     "pop",
@@ -5794,6 +5797,7 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
                         &quotas,
                         &Default::default(),
                         &fixture_actor(),
+                        None,
                     )
                     .await,
                     "global",
@@ -5812,6 +5816,7 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
                         &quotas,
                         &Default::default(),
                         &fixture_actor(),
+                        None,
                     )
                     .await,
                     "customer",
@@ -5826,6 +5831,7 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
                         &quotas,
                         &Default::default(),
                         &fixture_actor(),
+                        None,
                     )
                     .await,
                     "pop",
@@ -5839,6 +5845,7 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
                         &quotas,
                         &Default::default(),
                         &fixture_actor(),
+                        None,
                     )
                     .await,
                     "global",
@@ -5846,9 +5853,15 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
                     1,
                 );
             } else {
-                repo.admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
-                    .await
-                    .unwrap();
+                repo.admit_mitigation(
+                    &candidate,
+                    &quotas,
+                    &Default::default(),
+                    &fixture_actor(),
+                    None,
+                )
+                .await
+                .unwrap();
             }
         }
     }
@@ -5869,8 +5882,14 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
         let mut quotas = common::test_settings().quotas;
         quotas.max_active_per_customer = 0;
         assert_quota_error(
-            repo.admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
-                .await,
+            repo.admit_mitigation(
+                &candidate,
+                &quotas,
+                &Default::default(),
+                &fixture_actor(),
+                None,
+            )
+            .await,
             "customer",
             0,
             0,
@@ -5878,8 +5897,14 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
         candidate.customer_id = None;
         quotas.max_active_per_pop = 0;
         assert_quota_error(
-            repo.admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
-                .await,
+            repo.admit_mitigation(
+                &candidate,
+                &quotas,
+                &Default::default(),
+                &fixture_actor(),
+                None,
+            )
+            .await,
             "pop",
             0,
             0,
@@ -5887,29 +5912,53 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
         quotas.max_active_per_pop = 1;
         quotas.max_active_global = 0;
         assert_quota_error(
-            repo.admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
-                .await,
+            repo.admit_mitigation(
+                &candidate,
+                &quotas,
+                &Default::default(),
+                &fixture_actor(),
+                None,
+            )
+            .await,
             "global",
             0,
             0,
         );
         quotas.max_active_global = 10;
-        repo.admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
-            .await
-            .unwrap(); // None skips customer zero.
+        repo.admit_mitigation(
+            &candidate,
+            &quotas,
+            &Default::default(),
+            &fixture_actor(),
+            None,
+        )
+        .await
+        .unwrap(); // None skips customer zero.
         candidate.mitigation_id = uuid::Uuid::new_v4();
         candidate.pop = "quota-b".into();
         candidate.customer_id = Some("customer-b".into());
         quotas.max_active_per_customer = 1;
-        repo.admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
-            .await
-            .unwrap(); // independent POP and customer.
+        repo.admit_mitigation(
+            &candidate,
+            &quotas,
+            &Default::default(),
+            &fixture_actor(),
+            None,
+        )
+        .await
+        .unwrap(); // independent POP and customer.
         candidate.mitigation_id = uuid::Uuid::new_v4();
         candidate.customer_id = Some("customer-c".into());
         candidate.pop = "quota-c".into();
-        repo.admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
-            .await
-            .unwrap();
+        repo.admit_mitigation(
+            &candidate,
+            &quotas,
+            &Default::default(),
+            &fixture_actor(),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(repo.count_active_global().await.unwrap(), 3);
     }
 }
@@ -5963,6 +6012,7 @@ async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
             &quotas,
             &Default::default(),
             &fixture_actor(),
+            None,
         )
         .await
         .unwrap();
@@ -5972,8 +6022,14 @@ async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
         for prefix in ["203.0.113.11/32", "203.0.113.12/32"] {
             let rejected = candidate(prefix, "rate-a");
             assert_rate_error(
-                repo.admit_mitigation(&rejected, &quotas, &Default::default(), &fixture_actor())
-                    .await,
+                repo.admit_mitigation(
+                    &rejected,
+                    &quotas,
+                    &Default::default(),
+                    &fixture_actor(),
+                    None,
+                )
+                .await,
                 2,
                 2,
             );
@@ -5991,6 +6047,7 @@ async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
             &quotas,
             &Default::default(),
             &fixture_actor(),
+            None,
         )
         .await
         .unwrap();
@@ -6003,6 +6060,7 @@ async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
                 &quotas,
                 &Default::default(),
                 &fixture_actor(),
+                None,
             )
             .await,
             0,
@@ -6025,7 +6083,13 @@ async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
         let admitted = inventory_mitigation(prefix, "rate-a", Utc::now(), MitigationStatus::Active);
         context
             .repo
-            .admit_mitigation(&admitted, &quotas, &Default::default(), &fixture_actor())
+            .admit_mitigation(
+                &admitted,
+                &quotas,
+                &Default::default(),
+                &fixture_actor(),
+                None,
+            )
             .await
             .unwrap();
     }
@@ -6037,6 +6101,7 @@ async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
                 &quotas,
                 &Default::default(),
                 &fixture_actor(),
+                None,
             )
             .await,
         2,
@@ -6079,7 +6144,13 @@ async fn test_new_mitigation_rate_concurrent_controllers_cannot_share_last_slot(
         let quotas = quotas.clone();
         tasks.push(tokio::spawn(async move {
             repository
-                .admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
+                .admit_mitigation(
+                    &candidate,
+                    &quotas,
+                    &Default::default(),
+                    &fixture_actor(),
+                    None,
+                )
                 .await
         }));
         if index == 0 {
@@ -6139,6 +6210,7 @@ async fn test_blackhole_quota_postgres_mock_parity_counts_only_live_blackholes()
                 &quotas,
                 &blackhole,
                 &fixture_actor(),
+                None,
             )
             .await
             .unwrap();
@@ -6153,6 +6225,7 @@ async fn test_blackhole_quota_postgres_mock_parity_counts_only_live_blackholes()
                 &quotas,
                 &blackhole,
                 &fixture_actor(),
+                None,
             )
             .await
             .unwrap();
@@ -6163,6 +6236,7 @@ async fn test_blackhole_quota_postgres_mock_parity_counts_only_live_blackholes()
                     &quotas,
                     &blackhole,
                     &fixture_actor(),
+                    None,
                 )
                 .await;
             assert_eq!(other_pop.is_ok(), quota_type == "blackhole_pop");
@@ -6172,6 +6246,7 @@ async fn test_blackhole_quota_postgres_mock_parity_counts_only_live_blackholes()
                     &quotas,
                     &blackhole,
                     &fixture_actor(),
+                    None,
                 )
                 .await,
                 quota_type,
@@ -6189,6 +6264,7 @@ async fn test_blackhole_quota_postgres_mock_parity_counts_only_live_blackholes()
                 &quotas,
                 &blackhole,
                 &fixture_actor(),
+                None,
             )
             .await
             .unwrap();
@@ -6231,7 +6307,7 @@ async fn test_blackhole_quota_concurrent_controllers_cannot_overshoot() {
             let (quotas, blackhole) = (quotas.clone(), blackhole.clone());
             tasks.push(tokio::spawn(async move {
                 repository
-                    .admit_mitigation(&candidate, &quotas, &blackhole, &fixture_actor())
+                    .admit_mitigation(&candidate, &quotas, &blackhole, &fixture_actor(), None)
                     .await
             }));
             if index == 0 {
@@ -6793,7 +6869,13 @@ async fn test_shared_quota_one_connection_overrides_repeatable_read() {
         .unwrap();
     let admission = tokio::spawn(async move {
         repository
-            .admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
+            .admit_mitigation(
+                &candidate,
+                &quotas,
+                &Default::default(),
+                &fixture_actor(),
+                None,
+            )
             .await
     });
     wait_quota_lock(&context.pool, true, 1).await;
@@ -6825,6 +6907,7 @@ async fn test_shared_quota_one_connection_overrides_repeatable_read() {
             &common::test_settings().quotas,
             &Default::default(),
             &fixture_actor(),
+            None,
         )
         .await
         .unwrap();
@@ -6876,6 +6959,7 @@ async fn test_shared_quota_pool_wait_uses_whole_deadline() {
             &common::test_settings().quotas,
             &Default::default(),
             &fixture_actor(),
+            None,
         )
         .await
         .unwrap_err();
@@ -6919,7 +7003,13 @@ async fn test_shared_quota_deadline_does_not_fail_a_slow_commit() {
     let quotas = common::test_settings().quotas;
     let admission = tokio::spawn(async move {
         repository
-            .admit_mitigation(&candidate, &quotas, &Default::default(), &fixture_actor())
+            .admit_mitigation(
+                &candidate,
+                &quotas,
+                &Default::default(),
+                &fixture_actor(),
+                None,
+            )
             .await
     });
     wait_quota_lock(&context.pool, true, 1).await;

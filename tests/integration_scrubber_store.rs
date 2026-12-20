@@ -114,7 +114,7 @@ async fn saved_diversions_still_refuse_startup_with_scrubbers_disabled() {
     let saved = diversion(&settings.pop, 41);
     context
         .repo
-        .admit_diversion(&saved, &profile(), &settings.quotas)
+        .admit_diversion(&saved, &profile(), &settings.quotas, None)
         .await
         .unwrap();
 
@@ -170,10 +170,16 @@ async fn postgres_serializes_diversion_conflicts_and_preserves_immutable_snapsho
     let quotas = &context.state.settings.quotas;
     let actor = prefixd::observability::CreationActor::Operator("fixture-admin".into());
     let (redirect, normal_result) = tokio::join!(
-        context.repo.admit_diversion(&intent, &profile, quotas),
         context
             .repo
-            .admit_mitigation(&normal, quotas, &context.state.settings.blackhole, &actor)
+            .admit_diversion(&intent, &profile, quotas, None),
+        context.repo.admit_mitigation(
+            &normal,
+            quotas,
+            &context.state.settings.blackhole,
+            &actor,
+            None
+        )
     );
     assert_ne!(
         redirect.is_ok(),
@@ -188,7 +194,7 @@ async fn postgres_serializes_diversion_conflicts_and_preserves_immutable_snapsho
     }
     let mut row = context
         .repo
-        .admit_diversion(&diversion(pop, 41), &profile, quotas)
+        .admit_diversion(&diversion(pop, 41), &profile, quotas, None)
         .await
         .unwrap();
     assert!(row.rule.revision > 0);
@@ -197,7 +203,7 @@ async fn postgres_serializes_diversion_conflicts_and_preserves_immutable_snapsho
     assert!(
         context
             .repo
-            .save_diversion(&changed, "invalid_retarget")
+            .save_diversion(&changed, "invalid_retarget", None)
             .await
             .is_err()
     );
@@ -211,7 +217,7 @@ async fn postgres_serializes_diversion_conflicts_and_preserves_immutable_snapsho
     row.withdrawal_reason = Some("fixture withdrawal".into());
     context
         .repo
-        .save_diversion(&row, "scrubber_withdraw_requested")
+        .save_diversion(&row, "scrubber_withdraw_requested", None)
         .await
         .unwrap();
     let restored = context.repo.get_diversion(row.id).await.unwrap().unwrap();
@@ -223,7 +229,7 @@ async fn postgres_serializes_diversion_conflicts_and_preserves_immutable_snapsho
     requester.withdrawal_actor = Some("first-requester".into());
     context
         .repo
-        .save_diversion(&requester, "scrubber_withdraw_requested")
+        .save_diversion(&requester, "scrubber_withdraw_requested", None)
         .await
         .unwrap();
     let mut backwards = requester.clone();
@@ -236,7 +242,7 @@ async fn postgres_serializes_diversion_conflicts_and_preserves_immutable_snapsho
         assert_eq!(
             context
                 .repo
-                .save_diversion(refused, "invalid")
+                .save_diversion(refused, "invalid", None)
                 .await
                 .unwrap_err()
                 .status_code(),
@@ -257,7 +263,13 @@ async fn postgres_serializes_diversion_conflicts_and_preserves_immutable_snapsho
     let cidr = ordinary(pop, "203.0.113.0/24");
     let error = context
         .repo
-        .admit_mitigation(&cidr, quotas, &context.state.settings.blackhole, &actor)
+        .admit_mitigation(
+            &cidr,
+            quotas,
+            &context.state.settings.blackhole,
+            &actor,
+            None,
+        )
         .await
         .unwrap_err();
     assert_eq!(
@@ -426,7 +438,12 @@ async fn released_controller_lifecycle_uses_https_postgres_and_independent_guard
         };
         let preview = state
             .scrubber
-            .prepare(&state, &request, "fixture-admin")
+            .prepare(
+                &state,
+                &request,
+                "fixture-admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -625,7 +642,7 @@ async fn exercise_source_only_diversion_exclusion(
     // A VPNv6 source-only rule must not block or break IPv4 diversion admission.
     let allowed = diversion(pop, 40);
     let allowed = repo
-        .admit_diversion(&allowed, &profile(), &settings.quotas)
+        .admit_diversion(&allowed, &profile(), &settings.quotas, None)
         .await
         .unwrap();
     // Retire the unrelated positive control before exercising the conflicting row.
@@ -633,11 +650,11 @@ async fn exercise_source_only_diversion_exclusion(
     retired.status = DiversionStatus::Withdrawing;
     retired.withdrawal_reason = Some("source-only exclusion control".into());
     retired.withdrawal_actor = Some("fixture-admin".into());
-    repo.save_diversion(&retired, "scrubber_withdraw")
+    repo.save_diversion(&retired, "scrubber_withdraw", None)
         .await
         .unwrap();
     retired.status = DiversionStatus::Withdrawn;
-    repo.save_diversion(&retired, "scrubber_withdrawn")
+    repo.save_diversion(&retired, "scrubber_withdrawn", None)
         .await
         .unwrap();
     let mut v4_source = source;
@@ -655,7 +672,7 @@ async fn exercise_source_only_diversion_exclusion(
     repo.insert_mitigation(&v4_source).await.unwrap();
     let blocked = diversion(pop, 41);
     let error = repo
-        .admit_diversion(&blocked, &profile(), &settings.quotas)
+        .admit_diversion(&blocked, &profile(), &settings.quotas, None)
         .await
         .unwrap_err();
     assert_eq!(
@@ -707,33 +724,34 @@ async fn exercise_return_leg_pair_store(
         &settings.quotas,
         &settings.blackhole,
         &actor,
+        None,
     )
     .await
     .unwrap();
     assert_eq!(
         status(
-            repo.admit_diversion(&pair(50), &paired, &settings.quotas)
+            repo.admit_diversion(&pair(50), &paired, &settings.quotas, None)
                 .await
         ),
         axum::http::StatusCode::CONFLICT
     );
     // Negative control: the same victim without a return leg is admitted.
     let single = repo
-        .admit_diversion(&diversion(pop, 50), &paired, &settings.quotas)
+        .admit_diversion(&diversion(pop, 50), &paired, &settings.quotas, None)
         .await
         .unwrap();
     assert!(single.return_rule.is_none());
 
     // One admission revision for both legs, and two rules against the cap.
     let mut first = repo
-        .admit_diversion(&pair(60), &paired, &settings.quotas)
+        .admit_diversion(&pair(60), &paired, &settings.quotas, None)
         .await
         .unwrap();
     let leg = first.return_rule.clone().unwrap();
     assert_eq!(leg.revision, first.rule.revision);
     first.validate().unwrap();
     let error = repo
-        .admit_diversion(&pair(61), &paired, &settings.quotas)
+        .admit_diversion(&pair(61), &paired, &settings.quotas, None)
         .await
         .unwrap_err();
     assert!(
@@ -743,7 +761,7 @@ async fn exercise_return_leg_pair_store(
         ),
         "{error}"
     );
-    repo.admit_diversion(&diversion(pop, 62), &paired, &settings.quotas)
+    repo.admit_diversion(&diversion(pop, 62), &paired, &settings.quotas, None)
         .await
         .unwrap();
     // Ordinary admission counts the pair twice: one mitigation and four
@@ -756,6 +774,7 @@ async fn exercise_return_leg_pair_store(
             &quotas,
             &settings.blackhole,
             &actor,
+            None,
         )
         .await
         .unwrap_err();
@@ -766,6 +785,7 @@ async fn exercise_return_leg_pair_store(
         &quotas,
         &settings.blackhole,
         &actor,
+        None,
     )
     .await
     .unwrap();
@@ -778,6 +798,7 @@ async fn exercise_return_leg_pair_store(
                 &settings.quotas,
                 &settings.blackhole,
                 &actor,
+                None
             )
             .await
         ),
@@ -789,6 +810,7 @@ async fn exercise_return_leg_pair_store(
         &settings.quotas,
         &settings.blackhole,
         &actor,
+        None,
     )
     .await
     .unwrap();
@@ -797,7 +819,7 @@ async fn exercise_return_leg_pair_store(
     diverted_source.rule.nlri.src_prefix = Some("203.0.113.60/32".into());
     assert_eq!(
         status(
-            repo.admit_diversion(&diverted_source, &profile(), &settings.quotas)
+            repo.admit_diversion(&diverted_source, &profile(), &settings.quotas, None)
                 .await
         ),
         axum::http::StatusCode::CONFLICT
@@ -809,7 +831,7 @@ async fn exercise_return_leg_pair_store(
         peers: vec![],
         error: Some("scrubber export observation timed out".into()),
     });
-    repo.save_diversion(&first, "scrubber_export_observed")
+    repo.save_diversion(&first, "scrubber_export_observed", None)
         .await
         .unwrap();
     let restored = repo.get_diversion(first.id).await.unwrap().unwrap();
@@ -820,18 +842,18 @@ async fn exercise_return_leg_pair_store(
     let mut changed = first.clone();
     changed.return_rule.as_mut().unwrap().nlri.src_ports = vec![80];
     assert_eq!(
-        status(repo.save_diversion(&changed, "invalid").await),
+        status(repo.save_diversion(&changed, "invalid", None).await),
         axum::http::StatusCode::CONFLICT
     );
     let mut backwards = first.clone();
     backwards.status = DiversionStatus::Withdrawing;
     backwards.withdrawal_reason = Some("pair withdrawal".into());
-    repo.save_diversion(&backwards, "scrubber_withdraw_requested")
+    repo.save_diversion(&backwards, "scrubber_withdraw_requested", None)
         .await
         .unwrap();
     backwards.status = DiversionStatus::Active;
     assert_eq!(
-        status(repo.save_diversion(&backwards, "invalid").await),
+        status(repo.save_diversion(&backwards, "invalid", None).await),
         axum::http::StatusCode::CONFLICT
     );
 }

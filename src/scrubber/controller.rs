@@ -5,6 +5,7 @@ use crate::{
     config::OperationMode,
     domain::*,
     error::{PrefixdError, Result},
+    fence::Turn,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -19,7 +20,9 @@ pub const WINDOW_SECONDS: u32 = 30;
 const SERVER_WINDOW_CAP: Duration = Duration::from_secs(120);
 /// Lifecycle passes start this often. A pass still running after its budget is
 /// cancelled and latches every profile, so consecutive renewals of one owner
-/// are at most a period plus a budget apart.
+/// are at most a period plus a budget apart. The budget also covers the COMMIT
+/// of a row's save: a cancelled one may still land, so the next pass reads every
+/// row again and drains whatever it finds.
 const PASS_PERIOD_SECONDS: u64 = 5;
 const PASS_BUDGET_SECONDS: u64 = 4;
 /// A renewal caps the owner's deadline at its window's expiry. Reuse a cached
@@ -541,13 +544,44 @@ impl ScrubberController {
         }
     }
 
-    fn ensure_epoch(state: &AppState, runtime: &mut Runtime) -> Result<()> {
-        let epoch = state.fence.with_observation_epoch(|epoch| epoch);
-        if epoch.is_none() || epoch != runtime.epoch {
+    /// Latches every profile and answers `Standby` once `turn` has ended, or
+    /// while the last pass ran in another turn. Only a pass records its turn.
+    fn ensure_epoch(runtime: &mut Runtime, turn: &Turn) -> Result<()> {
+        if runtime.epoch != Some(turn.epoch()) || turn.ensure().is_err() {
             Self::latch_all(runtime, "controller ownership changed");
             return Err(PrefixdError::Standby);
         }
         Ok(())
+    }
+
+    /// [`Self::ensure_epoch`] for a request. Dry-run runs no pass and so records
+    /// no epoch: there only the request's own turn counts.
+    fn ensure_request(state: &AppState, runtime: &mut Runtime, turn: &Turn) -> Result<()> {
+        if state.settings.mode == OperationMode::DryRun {
+            return turn.ensure();
+        }
+        Self::ensure_epoch(runtime, turn)
+    }
+
+    /// Save one row in `turn`. `Err` means that the turn ended, also when the
+    /// save succeeded: the caller returns at once, without another speaker call,
+    /// write or broadcast for any row. A save refused before COMMIT stored
+    /// nothing. Otherwise the row may be stored, and the next owner reads it
+    /// again. In a live turn a failure concerns this row alone and is returned
+    /// as `Some`.
+    async fn save(
+        state: &AppState,
+        runtime: &mut Runtime,
+        turn: &Turn,
+        row: &Diversion,
+        action: &str,
+    ) -> Result<Option<PrefixdError>> {
+        let saved = state
+            .repo
+            .save_diversion(row, action, Some(turn.held()))
+            .await;
+        Self::ensure_request(state, runtime, turn)?;
+        Ok(saved.err())
     }
 
     pub async fn profiles(&self) -> HashMap<String, ProfileState> {
@@ -566,23 +600,26 @@ impl ScrubberController {
         let mut runtime = self.runtime.lock().await;
         Self::expire_readiness(&mut runtime);
         let _guard = state.mitigation_lock.lock().await;
-        state.fence.ensure_active()?;
+        let turn = state.fence.begin_turn()?;
         state.verified_speaker_binding()?;
+        let refused = || {
+            PrefixdError::Conflict(
+                "re-arm requires fresh readiness and completed local withdrawal".into(),
+            )
+        };
         if !runtime.initialized
             || !fresh.ready
             || !fresh
                 .valid_until
                 .is_some_and(|until| Instant::now() < until)
-            || state
-                .repo
-                .list_diversions(&state.settings.pop)
-                .await?
-                .iter()
-                .any(|row| row.profile.id == id)
         {
-            return Err(PrefixdError::Conflict(
-                "re-arm requires fresh readiness and completed local withdrawal".into(),
-            ));
+            return Err(refused());
+        }
+        // Nothing read or done in an ended turn decides anything here.
+        let rows = state.repo.list_diversions(&state.settings.pop).await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
+        if rows?.iter().any(|row| row.profile.id == id) {
+            return Err(refused());
         }
         if runtime
             .profiles
@@ -597,19 +634,17 @@ impl ScrubberController {
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?;
         let owner = Self::owner(state, id)?;
-        if speaker
-            .guarded_inventory()
-            .await?
-            .iter()
-            .any(|entry| entry.rule.owner == owner)
-        {
+        let inventory = speaker.guarded_inventory().await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
+        if inventory?.iter().any(|entry| entry.rule.owner == owner) {
             return Err(PrefixdError::Conflict(
                 "profile owner still holds guarded intent; re-arm is refused".into(),
             ));
         }
-        Self::ensure_epoch(state, &mut runtime)?;
-        speaker.issue_window(&owner, WINDOW_SECONDS).await?;
-        state
+        let issued = speaker.issue_window(&owner, WINDOW_SECONDS).await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
+        issued?;
+        let audited = state
             .repo
             .insert_audit(&crate::observability::AuditEntry::new(
                 crate::observability::ActorType::Operator,
@@ -619,8 +654,9 @@ impl ScrubberController {
                 Some(id.into()),
                 serde_json::json!({"revision":revision}),
             ))
-            .await?;
-        Self::ensure_epoch(state, &mut runtime)?;
+            .await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
+        audited?;
         if !fresh
             .valid_until
             .is_some_and(|until| Instant::now() < until)
@@ -665,6 +701,7 @@ impl ScrubberController {
         state: &AppState,
         req: &super::api::CreateDiversion,
         actor: &str,
+        turn: &Turn,
     ) -> Result<Diversion> {
         // The return leg takes TCP flags from its profile, never from the request.
         if req.scope.tcp_flags.is_some() {
@@ -767,10 +804,7 @@ impl ScrubberController {
         Ok(Diversion {
             id: Uuid::new_v4(),
             controller_incarnation: self.incarnation,
-            controller_epoch: state
-                .fence
-                .with_observation_epoch(|epoch| epoch)
-                .unwrap_or_default(),
+            controller_epoch: turn.epoch(),
             pop: state.settings.pop.clone(),
             customer_id: context.customer_id,
             profile: profile.snapshot(),
@@ -830,13 +864,15 @@ impl ScrubberController {
         actor: &str,
     ) -> Result<Diversion> {
         let mut runtime = self.runtime.lock().await;
+        let turn = state.fence.begin_turn()?;
+        Self::ensure_request(state, &mut runtime, &turn)?;
         Self::expire_readiness(&mut runtime);
         let _guard = state.mitigation_lock.lock().await;
-        state.fence.ensure_active()?;
-        if state.settings.mode == OperationMode::Enforced {
-            Self::ensure_epoch(state, &mut runtime)?;
-        }
-        let row = match self.prepare(state, req, actor).await {
+        Self::ensure_request(state, &mut runtime, &turn)?;
+        let prepared = self.prepare(state, req, actor, &turn).await;
+        // Nothing read in an ended turn latches a profile or refuses the request.
+        Self::ensure_request(state, &mut runtime, &turn)?;
+        let row = match prepared {
             Ok(row) => row,
             Err(error) => {
                 if error.status_code().is_server_error() {
@@ -867,10 +903,17 @@ impl ScrubberController {
                 &row,
                 Self::profile(state, &row.profile.id)?,
                 &state.settings.quotas,
+                Some(turn.held()),
             )
-            .await;
+            .await
+            .map_err(|error| turn.refuse(error));
         let mut row = match admitted {
             Ok(row) => row,
+            // Nothing was stored, so the outcome is known.
+            Err(PrefixdError::Standby) => {
+                Self::ensure_request(state, &mut runtime, &turn)?;
+                return Err(PrefixdError::Standby);
+            }
             Err(error) => {
                 if error.status_code().is_server_error() {
                     Self::latch_all(&mut runtime, "durable admission outcome unknown");
@@ -878,26 +921,30 @@ impl ScrubberController {
                 return Err(error);
             }
         };
+        // COMMIT can outlast the turn. The stored row is the next owner's to
+        // drain; a dry-run row is only a record.
+        Self::ensure_request(state, &mut runtime, &turn)?;
         if !row.dry_run {
-            if let Err(error) = self.drive(state, &mut runtime, &mut row).await {
+            if let Err(error) = self.drive(state, &mut runtime, &turn, &mut row).await {
                 if let Some(scope) = &row.rule.nlri.scope {
                     state.vpn_probes.invalidate(scope.family);
                 }
-                if state.fence.with_observation_epoch(|epoch| epoch) != runtime.epoch {
-                    return Err(PrefixdError::Standby);
-                }
+                Self::ensure_epoch(&mut runtime, &turn)?;
                 Self::failed(
                     &mut runtime,
                     &mut row,
                     "admission could not be confirmed; explicit re-arm required",
                 );
                 tracing::warn!(code = %error.status_code(), routing_scope = ?row.rule.nlri.scope, route_targets = ?row.rule.route_targets, "scrubber admission latched");
-                if let Err(error) = state.repo.save_diversion(&row, "scrubber_latched").await {
+                if let Some(error) =
+                    Self::save(state, &mut runtime, &turn, &row, "scrubber_latched").await?
+                {
                     Self::latch_all(&mut runtime, "durable withdrawal unavailable");
                     return Err(error);
                 }
             }
-            Self::ensure_epoch(state, &mut runtime)?;
+            // A row that lost its authorization ends in a delete, not in a save.
+            Self::ensure_epoch(&mut runtime, &turn)?;
         }
         let _ = state
             .ws_broadcast
@@ -920,16 +967,14 @@ impl ScrubberController {
             ));
         }
         let mut runtime = self.runtime.lock().await;
+        let turn = state.fence.begin_turn()?;
+        Self::ensure_request(state, &mut runtime, &turn)?;
         let _guard = state.mitigation_lock.lock().await;
-        state.fence.ensure_active()?;
-        if state.settings.mode == OperationMode::Enforced {
-            Self::ensure_epoch(state, &mut runtime)?;
-        }
-        let mut row = state
-            .repo
-            .get_diversion(id)
-            .await?
-            .ok_or_else(|| PrefixdError::NotFound("unknown diversion".into()))?;
+        Self::ensure_request(state, &mut runtime, &turn)?;
+        let found = state.repo.get_diversion(id).await;
+        // Another controller may have finished this row since the turn ended.
+        Self::ensure_request(state, &mut runtime, &turn)?;
+        let mut row = found?.ok_or_else(|| PrefixdError::NotFound("unknown diversion".into()))?;
         if row.pop != state.settings.pop {
             return Err(PrefixdError::Conflict(
                 "diversion belongs to another POP".into(),
@@ -940,26 +985,25 @@ impl ScrubberController {
             // The first withdrawal reason and requester are immutable.
             row.withdrawal_reason.get_or_insert(reason);
             row.withdrawal_actor.get_or_insert(actor.into());
-            state
-                .repo
-                .save_diversion(&row, "scrubber_withdraw_requested")
-                .await?;
-            if let Err(error) = self.drive(state, &mut runtime, &mut row).await {
-                Self::ensure_epoch(state, &mut runtime)?;
+            let action = "scrubber_withdraw_requested";
+            if let Some(error) = Self::save(state, &mut runtime, &turn, &row, action).await? {
+                return Err(error);
+            }
+            if let Err(error) = self.drive(state, &mut runtime, &turn, &mut row).await {
+                Self::ensure_epoch(&mut runtime, &turn)?;
                 let before = lifecycle(&row);
                 Self::failed(&mut runtime, &mut row, "withdrawal could not be confirmed");
                 tracing::warn!(code = %error.status_code(), routing_scope = ?row.rule.nlri.scope, route_targets = ?row.rule.route_targets, "scrubber withdrawal remains pending");
+                let action = "scrubber_withdraw_unconfirmed";
                 if before != lifecycle(&row)
-                    && let Err(error) = state
-                        .repo
-                        .save_diversion(&row, "scrubber_withdraw_unconfirmed")
-                        .await
+                    && let Some(error) =
+                        Self::save(state, &mut runtime, &turn, &row, action).await?
                 {
                     Self::latch_all(&mut runtime, "durable withdrawal unavailable");
                     return Err(error);
                 }
             }
-            Self::ensure_epoch(state, &mut runtime)?;
+            Self::ensure_epoch(&mut runtime, &turn)?;
         }
         let _ = state
             .ws_broadcast
@@ -974,18 +1018,22 @@ impl ScrubberController {
         &self,
         state: &AppState,
         runtime: &mut Runtime,
+        turn: &Turn,
         row: &mut Diversion,
     ) -> Result<()> {
         let durable = if row.status == DiversionStatus::Withdrawing {
             vec![]
         } else {
-            state.repo.list_diversions(&state.settings.pop).await?
+            let listed = state.repo.list_diversions(&state.settings.pop).await;
+            Self::ensure_epoch(runtime, turn)?;
+            listed?
         };
         let deadline = Instant::now() + EXPORT_READ;
         match self
             .reconcile(
                 state,
                 runtime,
+                turn,
                 std::slice::from_mut(row),
                 &durable,
                 deadline,
@@ -1040,11 +1088,19 @@ impl ScrubberController {
     ///
     /// Returns each row's failure for the caller to latch. Authorization loss
     /// and a slow or failed export read are not failures: the first withdraws
-    /// the row and the second degrades its evidence. `Err` applies to every row.
+    /// the row and the second degrades its evidence. `Err` applies to every row;
+    /// `Standby` means that `turn` ended, and nothing more may be done in it. The
+    /// caller checks `turn` before this, and again before it uses the result. In
+    /// between it is checked after every wait for the database or the customer
+    /// inventory, before an owner's window is opened, and before its renewal and
+    /// adds start.
+    /// Nothing checks it between two deletes, between a renewal and the adds
+    /// after it, between two adds, or before the reads that follow them.
     async fn reconcile(
         &self,
         state: &AppState,
         runtime: &mut Runtime,
+        turn: &Turn,
         rows: &mut [Diversion],
         durable: &[Diversion],
         export_deadline: Instant,
@@ -1052,21 +1108,21 @@ impl ScrubberController {
         use DiversionStatus::{Active, Pending, Withdrawing, Withdrawn};
         let conflict = |reason: &str| Some(PrefixdError::Conflict(reason.into()));
         Self::expire_readiness(runtime);
-        state.fence.ensure_active()?;
         state.verified_speaker_binding()?;
         let speaker = state
             .announcer
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?;
-        Self::ensure_epoch(state, runtime)?;
         let mut failures: Vec<Option<PrefixdError>> = rows.iter().map(|_| None).collect();
         let before: Vec<_> = rows.iter().map(lifecycle).collect();
 
         // Durable withdrawal precedes any delete for intent that lost authorization.
         if rows.iter().any(|row| row.status != Withdrawing) {
-            let safelist = state.repo.list_safelist().await?;
+            let safelist = state.repo.list_safelist().await;
             let authorized = {
                 let inventory = state.inventory.read().await;
+                Self::ensure_epoch(runtime, turn)?;
+                let safelist = safelist?;
                 rows.iter()
                     .map(|row| {
                         Ok(row.status == Withdrawing
@@ -1083,13 +1139,8 @@ impl ScrubberController {
                     "readiness, lifetime, ownership or configuration no longer authorizes diversion"
                         .into(),
                 );
-                if let Err(error) = state
-                    .repo
-                    .save_diversion(row, "scrubber_withdraw_requested")
-                    .await
-                {
-                    *failure = Some(error);
-                }
+                let action = "scrubber_withdraw_requested";
+                *failure = Self::save(state, runtime, turn, row, action).await?;
             }
         }
 
@@ -1154,12 +1205,9 @@ impl ScrubberController {
             }
             row.status = Withdrawn;
             row.last_error = None;
-            Self::ensure_epoch(state, runtime)?;
-            match state.repo.save_diversion(row, "scrubber_withdrawn").await {
-                Ok(()) => {
-                    runtime.drains.remove(&row.id);
-                }
-                Err(error) => failures[index] = Some(error),
+            failures[index] = Self::save(state, runtime, turn, row, "scrubber_withdrawn").await?;
+            if failures[index].is_none() {
+                runtime.drains.remove(&row.id);
             }
         }
         if live.is_empty() {
@@ -1256,6 +1304,7 @@ impl ScrubberController {
 
         let mut mutated = vec![];
         for (profile, members) in owners {
+            Self::ensure_epoch(runtime, turn)?;
             let owner = rows[members[0]].rule.owner.clone();
             let window = match self.window(runtime, speaker, &profile, &owner).await {
                 Ok(window) => window,
@@ -1280,13 +1329,12 @@ impl ScrubberController {
                 if row.windows.last() != Some(&window) {
                     row.windows.push(window);
                 }
-                match state.repo.save_diversion(row, "scrubber_window").await {
-                    Ok(()) => adds.push(index),
-                    Err(error) => failures[index] = Some(error),
+                failures[index] = Self::save(state, runtime, turn, row, "scrubber_window").await?;
+                if failures[index].is_none() {
+                    adds.push(index);
                 }
             }
-            state.fence.ensure_active()?;
-            Self::ensure_epoch(state, runtime)?;
+            Self::ensure_epoch(runtime, turn)?;
             let eligible = runtime
                 .profiles
                 .get(&profile)
@@ -1472,7 +1520,6 @@ impl ScrubberController {
         runtime.export_cursor = runtime.export_cursor.wrapping_add(read);
 
         // Persist only real transitions; a steady renewal writes nothing.
-        Self::ensure_epoch(state, runtime)?;
         for index in confirmed {
             if failures[index].is_some() {
                 continue;
@@ -1488,10 +1535,8 @@ impl ScrubberController {
             } else {
                 "scrubber_export_observed"
             };
-            if before[index] != lifecycle(row)
-                && let Err(error) = state.repo.save_diversion(row, action).await
-            {
-                failures[index] = Some(error);
+            if before[index] != lifecycle(row) {
+                failures[index] = Self::save(state, runtime, turn, row, action).await?;
             }
         }
         Ok(failures)
@@ -1550,17 +1595,21 @@ impl ScrubberController {
         let mut runtime = self.runtime.lock().await;
         // A fresh report cannot erase a gap in readiness since the last pass.
         Self::expire_readiness(&mut runtime);
-        let epoch = state.fence.with_observation_epoch(|epoch| epoch);
+        let turn = state.fence.begin_turn().ok();
+        let epoch = turn.as_ref().map(Turn::epoch);
         if epoch.is_none() || runtime.epoch.is_some() && runtime.epoch != epoch {
             Self::latch_all(&mut runtime, "controller ownership lost");
         }
+        // The only place that records an epoch: requests wait for a pass in it.
         runtime.epoch = epoch;
-        if epoch.is_none() {
-            return Ok(());
-        }
+        // Standby is a state, not a failed pass.
+        let Some(turn) = turn else { return Ok(()) };
         let _guard = state.mitigation_lock.lock().await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
         state.verified_speaker_binding()?;
-        let mut rows = match state.repo.list_diversions(&state.settings.pop).await {
+        let listed = state.repo.list_diversions(&state.settings.pop).await;
+        Self::ensure_epoch(&mut runtime, &turn)?;
+        let mut rows = match listed {
             Ok(rows) => rows,
             Err(error) => {
                 Self::latch_all(&mut runtime, "durable intent unavailable");
@@ -1599,7 +1648,9 @@ impl ScrubberController {
                     Some(id.clone()),
                     serde_json::json!({"revision":Self::profile(state,id)?.revision,"state":current}),
                 );
-                if let Err(error) = state.repo.insert_audit(&audit).await {
+                let audited = state.repo.insert_audit(&audit).await;
+                Self::ensure_epoch(&mut runtime, &turn)?;
+                if let Err(error) = audited {
                     Self::latch_all(&mut runtime, "readiness audit unavailable");
                     return Err(error);
                 }
@@ -1627,7 +1678,14 @@ impl ScrubberController {
         let before: Vec<_> = rows.iter().map(lifecycle).collect();
         let durable = rows.clone();
         let failures = match self
-            .reconcile(state, &mut runtime, &mut rows, &durable, export_deadline)
+            .reconcile(
+                state,
+                &mut runtime,
+                &turn,
+                &mut rows,
+                &durable,
+                export_deadline,
+            )
             .await
         {
             Ok(failures) => failures,
@@ -1638,11 +1696,11 @@ impl ScrubberController {
                     .collect()
             }
         };
+        // The last read or speaker call may have outlasted the turn, also with no
+        // row left to blame. From here on only `save` waits, and it checks again.
+        Self::ensure_epoch(&mut runtime, &turn)?;
         for ((mut row, failure), before) in rows.into_iter().zip(failures).zip(before) {
             if let Some(error) = failure {
-                if state.fence.with_observation_epoch(|epoch| epoch) != runtime.epoch {
-                    return Err(PrefixdError::Standby);
-                }
                 tracing::warn!(code = %error.status_code(), "scrubber lifecycle latched");
                 let unchanged = lifecycle(&row);
                 Self::failed(
@@ -1651,7 +1709,8 @@ impl ScrubberController {
                     "diversion lifecycle failed; explicit re-arm required",
                 );
                 if unchanged != lifecycle(&row)
-                    && let Err(storage) = state.repo.save_diversion(&row, "scrubber_latched").await
+                    && let Some(storage) =
+                        Self::save(state, &mut runtime, &turn, &row, "scrubber_latched").await?
                 {
                     Self::latch_all(&mut runtime, "durable withdrawal unavailable");
                     return Err(storage);
@@ -1677,6 +1736,19 @@ impl ScrubberController {
         Ok(())
     }
 
+    /// Run one pass, and latch every profile unless it completed in its budget.
+    async fn within_budget(state: &AppState, pass: impl Future<Output = Result<()>>) {
+        let budget = Duration::from_secs(PASS_BUDGET_SECONDS);
+        if !matches!(tokio::time::timeout(budget, pass).await, Ok(Ok(()))) {
+            Self::latch_all(
+                &mut *state.scrubber.runtime.lock().await,
+                "scrubber reconciliation incomplete",
+            );
+            crate::observability::metrics::SCRUBBER_LIFECYCLE_FAILURES.inc();
+            tracing::warn!("scrubber profiles latched after incomplete reconciliation");
+        }
+    }
+
     pub async fn run(state: Arc<AppState>) {
         let mut shutdown = state.subscribe_shutdown();
         let mut interval = tokio::time::interval(Duration::from_secs(PASS_PERIOD_SECONDS));
@@ -1685,11 +1757,7 @@ impl ScrubberController {
             tokio::select! {
                 _=shutdown.recv()=>break,
                 _=interval.tick()=>{
-                    if !matches!(tokio::time::timeout(Duration::from_secs(PASS_BUDGET_SECONDS),state.scrubber.tick(&state)).await,Ok(Ok(()))) {
-                        Self::latch_all(&mut *state.scrubber.runtime.lock().await,"scrubber reconciliation incomplete");
-                        crate::observability::metrics::SCRUBBER_LIFECYCLE_FAILURES.inc();
-                        tracing::warn!("scrubber profiles latched after incomplete reconciliation");
-                    }
+                    Self::within_budget(&state, state.scrubber.tick(&state)).await;
                 }
             }
         }

@@ -240,7 +240,7 @@ async fn rollback_first_diversion_after_restore() {
         };
         let quotas = serde_json::from_str("{}").unwrap();
         let saved = Repository::new(f.t.clone())
-            .admit_diversion(&fresh, &profile, &quotas)
+            .admit_diversion(&fresh, &profile, &quotas, None)
             .await
             .unwrap();
         assert_eq!(saved.rule.revision, 102);

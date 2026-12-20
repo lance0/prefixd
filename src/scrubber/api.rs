@@ -198,7 +198,8 @@ pub async fn preview(
 ) -> std::result::Result<Response, StatusCode> {
     let actor = admin(&principal)?;
     let result=async {
-        let candidate=state.scrubber.prepare(&state,&req,&actor).await?;
+        let turn=state.fence.begin_turn()?;
+        let candidate=state.scrubber.prepare(&state,&req,&actor,&turn).await?;
         let confirmation=ScrubberController::confirmation(&candidate)?;
         let readiness=state.scrubber.profiles().await.remove(&candidate.profile.id);
         Ok(DiversionPreview { candidate,confirmation,readiness,evidence:"Preview only; no rule reserved or speaker mutation sent. Withdrawal returns traffic to ordinary routing." })

@@ -1126,6 +1126,7 @@ mod tests {
             assert!(!preview.to_string().contains("sensitive"));
             assert!(!preview.to_string().contains("diagnostic"));
             fixture.repo.fail_active_reads.store(false, SeqCst);
+            fixture.repo.fail_safelist.store(false, SeqCst);
             fixture.assert_no_mutations().await;
         }
     }
