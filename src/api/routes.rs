@@ -121,6 +121,10 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/v1/mitigations/{id}/withdraw",
             post(handlers::withdraw_mitigation),
         )
+        .route("/v1/automation", get(handlers::get_automation))
+        .route("/v1/automation/pause", post(handlers::pause_automation))
+        .route("/v1/automation/resume", post(handlers::resume_automation))
+        .route("/v1/automation/review", get(handlers::review_automation))
         .route(
             "/v1/safelist",
             get(handlers::list_safelist).post(handlers::add_safelist),

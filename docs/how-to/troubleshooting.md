@@ -62,6 +62,7 @@ curl -K - --fail-with-body --silent --show-error -X POST http://localhost/v1/eve
 | 422 Unprocessable | Guardrail rejection, including safelist, quota or unsupported VPN scope | Check the error message; `prefixdctl safelist list` |
 | 202 `accepted_no_mitigation` | IP not in the effective inventory | Read `/etc/prefixd/inventory.yaml` in the controller |
 | 202 `accepted` without `mitigation_id` | Correlation threshold or source count not met | Check effective `correlation.yaml`, confidence and source count |
+| 202 `paused` | Automatic mitigations are paused at this POP | See [automatic mitigations are paused](#automatic-mitigations-are-paused) |
 | 202 `accepted_no_playbook` | No enabled playbook matches the vector | Check `/etc/prefixd/playbooks.yaml` |
 | 429 Too Many Requests | Rate limited | Wait or increase limits |
 
@@ -74,6 +75,60 @@ docker compose exec -T prefixd-rustbgpd cat /etc/prefixd/inventory.yaml | grep 2
 # Check safelist
 prefixdctl safelist list
 ```
+
+### Automatic Mitigations Are Paused
+
+**Symptoms:** bans answer `202` or `200` with `paused`, the Events page shows
+"Automation paused", or the `PrefixdAutomationPaused` alert fires.
+
+An Admin paused automatic mitigations at this POP. Detector bans are recorded and
+create or extend nothing. Unbans, expiry, reconciliation and manual actions
+continue. A pause holds across restarts and failovers and never ends by itself.
+
+1. Find out who paused and why:
+
+   ```bash
+   printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
+   curl -K - --fail-with-body --silent --show-error \
+     http://localhost/v1/automation | jq
+   ```
+
+2. Fix or isolate the detector first, for example by revoking its ingest token.
+   Also revoke a faulty corroborating source: signals from the pause that have
+   not expired still count after resume.
+3. Read the review:
+
+   ```bash
+   printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
+   curl -K - --fail-with-body --silent --show-error \
+     http://localhost/v1/automation/review | jq
+   ```
+
+   `paused_events` lists what was held back. Their event IDs stay used up. **An
+   attack that is still running under one of them does not come back after
+   resume**, also not an Alertmanager alert that keeps its `fingerprint` and
+   `startsAt`. Create a manual mitigation for each real attack, or have the
+   detector start a new episode with a new event ID.
+   `expiring_soon` lists rules that end soon and that detectors did not extend.
+4. Resume:
+
+   ```bash
+   printf 'header = "Authorization: Bearer %s"\n' "$PREFIXD_TOKEN" |
+   curl -K - --fail-with-body --silent --show-error -X POST \
+     http://localhost/v1/automation/resume \
+     -H "Content-Type: application/json" \
+     -d '{"reason": "detector fixed"}' | jq
+   ```
+
+| What you see | Cause | What to do |
+|--------------|-------|------------|
+| `state: unknown`, and bans answer `503` | The database could not be read. prefixd refuses the ban instead of guessing | Restore PostgreSQL. Detectors resend on `503` |
+| Pause or resume answers `503` with "not confirmed" | The database or the commit reply failed; the change may or may not be saved | Read `GET /v1/automation`, then repeat the request |
+| Pause or resume answers `503` with "standby" | This controller does not hold the POP's fence | Send it to the active controller |
+| `local_drain: unknown` | The pause is saved, but a ban from before it was still running after 10 seconds | Check the active mitigations for one rule too many and withdraw it |
+| A resend answers `409` with outcome `paused` after resume | The ID was used up during the pause | Create a manual mitigation or send a new event ID |
+
+See the [API reference](../reference/api.md#automation-pause).
 
 ### Guardrail Rejections
 
@@ -514,7 +569,8 @@ ORDER BY pg_total_relation_size(relid) DESC;
 This keeps active mitigations, pending withdrawals, recent history and audit logs.
 Old terminal mitigations referenced by legacy announcement rows remain for review.
 Events referenced by retained mitigations or signal groups remain available for
-correlation, detector unbans and incident history.
+correlation, detector unbans and incident history. Events that a pause still in
+force recorded remain for the review before resume.
 
 <!-- database-retention-prune -->
 ```sql
@@ -549,6 +605,17 @@ WHERE event.ingested_at < NOW() - INTERVAL '7 days'
   AND NOT EXISTS (
     SELECT 1 FROM signal_group_events AS membership
     WHERE membership.event_id = event.event_id
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM automation_paused_events AS paused
+    JOIN automation_controls AS control
+      ON control.pop = paused.pop AND control.revision = paused.revision
+    WHERE paused.event_id = event.event_id AND control.paused
+  );
+
+DELETE FROM automation_paused_events AS paused
+WHERE NOT EXISTS (
+    SELECT 1 FROM events AS event WHERE event.event_id = paused.event_id
   );
 COMMIT;
 ```

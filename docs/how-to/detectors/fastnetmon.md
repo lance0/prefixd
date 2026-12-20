@@ -413,6 +413,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 202 | `warning` and `mitigation_id` | some rules are in place, others failed with a server error | the script logs `SUCCESS` and does not retry; create the missing rules by hand |
 | 202 | `accepted` without `mitigation_id` | correlation threshold or source count not met | effective `correlation.yaml`, confidence, group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
+| 202 | `paused` | automatic mitigations are paused at this POP; the attack ID stays used up after resume | [paused automation](../troubleshooting.md#automatic-mitigations-are-paused) |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
 | 400 | `error` | invalid event, or a VPN default scope refused a blackhole | error text; `default_scope`/`vpn_scopes` |
 | 403 | `error` | the token is not bound to `fastnetmon`, or is bound to another POP | `prefixdctl tokens list` |

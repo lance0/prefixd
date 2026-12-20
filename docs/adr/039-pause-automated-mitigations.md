@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted 2026-12-20 (design only). Extends [ADR 010](010-signal-driven-architecture.md),
+Accepted 2026-12-20; section 6's first PR is built, with the
+[amendment](#amendment-2026-12-20-as-built) below. Extends [ADR 010](010-signal-driven-architecture.md),
 [ADR 011](011-reconciliation-loop.md), [ADR 027](027-blackhole-mitigations.md),
 [ADR 036](036-unban-hold.md) and [ADR 038](038-lifecycle-database-budget.md).
 
@@ -160,3 +161,35 @@ explicitly re-authorizing detectors before reopening ingest.
 - **Separate post-insert outcome update:** A crash or timeout leaves `outcome`
   `NULL`, allowing a resend after resume to actuate a supposedly paused ID.
 - **Automatic pause expiry timer:** Silently resumes bad detectors mid-incident.
+
+## Amendment 2026-12-20: As built
+
+Building the first PR settled these points. They replace the text above where it
+differs.
+
+- **Paused events have their own link table.** `automation_paused_events`
+  (`pop`, `revision`, `event_id`) names the events that one pause refused. A
+  filter on `paused_at` misses a ban that failed before the pause and was finished
+  as `paused` by a resend: its `ingested_at` is older than the pause. The table has
+  no foreign key, so migration `029` takes no lock on `events`.
+- **The first read takes no lock on the control row.** The dedup read locks the
+  event row first, then reads the control row without a lock. A `FOR SHARE` here
+  would reverse the lock order of section 1. Every write of the ban checks the
+  state and revision again under `FOR SHARE`, so the plain read decides nothing
+  alone.
+- **A missing control row means never paused.** It reads as revision 0 and the
+  first lock creates it. Only a failed read is `unknown`.
+- **Corroboration is gated where it is written.** The transition to
+  `corroboration_met` holds control rows `FOR SHARE` to `COMMIT`. A corroborating
+  signal holds the rows of every POP in the group, in POP order, so a shared group
+  stays open while any of them is paused. A primary ban holds only its own POP's
+  row: a pause at one POP must not stop a ban at another, so that ban can still
+  corroborate a shared group.
+- **The event's reason names the pause revision**, not the administrator's text,
+  which needs the Operator role. The audit log and the control endpoint hold the
+  text.
+- **A ban that was interrupted before its outcome was stored** has no `paused`
+  row, because nothing told its detector so. A resend during the pause is finished
+  as `paused`; a resend after resume acts.
+- **A repeated pause** keeps the first time, actor and reason, and writes no audit
+  entry.

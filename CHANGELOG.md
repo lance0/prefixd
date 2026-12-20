@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Keep detectors away before you go back to 0.30.0](docs/how-to/upgrading.md#schema-029-is-one-way).**
+  Migration 029 is one-way: 0.30.0 refuses this schema and `prefixdctl rollback`
+  does not handle it. Restoring an older backup loses an active pause, the event
+  IDs it used up and every token revocation since the backup.
+- **Accept the new ban status `paused`.** Scripts that read the status of a ban
+  or the outcome of an event must treat it as received and not acted on, and must
+  not resend it.
 - **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
@@ -49,6 +56,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Pause automatic mitigations at one POP.** When a detector sends bad data, an
+  Admin can [stop new automatic mitigations](docs/reference/api.md#automation-pause)
+  through `POST /v1/automation/pause` without a restart. Detector bans on every
+  route are stored with the outcome `paused` and create or extend nothing.
+  Unbans, expiry, reconciliation and manual actions continue. The pause needs a
+  reason, is in the audit log, holds across restarts and failovers and ends only
+  with `POST /v1/automation/resume`. Read `GET /v1/automation/review` first: an
+  attack that is still running under a paused event ID does not come back by
+  itself. Health detail, `prefixdctl status` and the Events page show the pause,
+  `prefixd_automation_paused` reports it, and a new alert fires after 30 minutes.
 - **Monitor withdrawal delays and stalled reconciliation.** The
   [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
   wait for a sample after the first pass before paging on old withdrawals.

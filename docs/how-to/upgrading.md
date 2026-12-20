@@ -100,6 +100,53 @@ stored `outcome_reason` says the same if that write succeeds. The missing rules
 are not created by a resend of the same event; create them by hand or send a new
 event ID.
 
+### Schema 029 is one-way
+
+Migration 029 adds two small tables, `automation_controls` and
+`automation_paused_events`. It reads `speaker_pop_bindings` and takes no lock on
+`events` or `mitigations`, so it does not wait for running traffic.
+
+0.30.0 knows only schema 028 and refuses to start on schema 029.
+`prefixdctl rollback` handles only 028 to 027: on a 029 database it stops with
+`unsupported rollback schema; expected source 028 and target 027` and changes
+nothing. The only way back is a restore of the backup from before the upgrade.
+
+A 0.30.0 controller that was already running keeps running on schema 029 and
+knows no pause. If it takes over the fence, its detectors act again. Upgrade or
+stop every older controller on the database before you rely on a pause.
+
+A restore loses more than the new tables:
+
+- **An active pause.** The old version has no pause, so detectors act again at
+  their first event.
+- **Paused event IDs.** An event that was recorded as `paused` after the backup
+  is unknown again, so its resend creates a rule.
+- **API tokens** that were created or revoked after the backup. A revoked token
+  works again.
+
+Before you restore or go back to 0.30.0:
+
+1. Isolate every detector **outside prefixd**: stop its delivery and its queued
+   retries, or block it at the proxy or firewall. A pause or a revoked token does
+   not survive the restore.
+2. Withdraw what must not stay, and let pending withdrawals and held unbans
+   finish. Then stop **all** controllers on the database, standby ones too.
+3. Save the `audit_log`, `events`, `automation_controls`,
+   `automation_paused_events` and `api_tokens` tables, or the whole 029
+   database. They are the only record of the pause, of what it held back and of
+   the revoked tokens.
+4. Restore the backup into a separate database, and start 0.30.0 there with the
+   detectors still isolated. Compare the speaker's rules and the pending
+   withdrawals with the saved database, and withdraw what should not be there.
+5. Check that the detectors are still isolated. Revoke every token again that was
+   revoked after the backup, and create the missing ones.
+6. Allow the detectors again, one by one.
+
+Detectors and scripts that read the ban status see a new value, `paused`. Treat
+it as received and not acted on; do not resend it. An older `prefixdctl` and
+dashboard ignore the new health field. An older dashboard shows the new outcome
+as "Outcome not recorded".
+
 ## Earlier releases
 
 Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). It requires

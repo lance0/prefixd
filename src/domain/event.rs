@@ -197,13 +197,17 @@ pub enum EventOutcome {
     /// `unban_deferred` after the rule is withdrawn; the mitigation's status
     /// is authoritative.
     UnbanDeferred,
+    /// A ban received while automatic mitigations were paused at this POP
+    /// (ADR 039). It created and extended nothing. Final: a resend after resume
+    /// is a duplicate.
+    Paused,
     /// Stored before outcomes were recorded, or processing never finished.
     #[default]
     NotRecorded,
 }
 
 impl EventOutcome {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Mitigated,
         Self::Extended,
         Self::DryRun,
@@ -217,6 +221,7 @@ impl EventOutcome {
         Self::Withdrawn,
         Self::NoActiveMitigation,
         Self::UnbanDeferred,
+        Self::Paused,
         Self::NotRecorded,
     ];
 
@@ -235,6 +240,7 @@ impl EventOutcome {
             Self::Withdrawn => "withdrawn",
             Self::NoActiveMitigation => "no_active_mitigation",
             Self::UnbanDeferred => "unban_deferred",
+            Self::Paused => "paused",
             Self::NotRecorded => "not_recorded",
         }
     }

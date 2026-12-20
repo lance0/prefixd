@@ -173,6 +173,7 @@ prefixdctl status
 #   ● Database: connected
 #   ● Peer observation: connected
 #   Pending withdrawals: 1 (oldest: 1m ago)
+#   Automatic mitigations: active
 #
 # BGP Sessions:
 #   ● 192.0.2.1 - established
@@ -187,6 +188,11 @@ stderr, and still reports the health it read; the exit code follows the
 health request alone. When the controller's withdrawal backlog read fails,
 status prints `Pending withdrawals: unknown`, never zero; an observed empty
 queue prints `0 (oldest: none)`.
+
+`Automatic mitigations` is `active`, `paused since <time>` with the actor and
+reason if your role can read them, or `unknown` when the state could not be
+read. It is absent with a controller that predates the pause. Pause and resume
+through the [API](api.md#automation-pause).
 
 If the active count is unknown, `status` prints `Active Mitigations: unavailable`
 and JSON reports `active_mitigations: null`.

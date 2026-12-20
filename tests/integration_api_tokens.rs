@@ -199,7 +199,7 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
         }
     }
     let count = |ingest| operations.iter().filter(|o| o.2 == ingest).count();
-    assert_eq!((count(false), count(true)), (24, 5), "{operations:#?}");
+    assert_eq!((count(false), count(true)), (26, 5), "{operations:#?}");
 
     let credentials = fixture(AuthMode::Credentials);
     let admin = credentials
@@ -1140,6 +1140,185 @@ async fn pop_bound_tokens_work_only_on_their_pop() {
         .await;
         assert_eq!(status, StatusCode::OK, "null POP on {pop}");
     }
+}
+
+/// Pause and resume need Admin in every auth mode, act on this controller's POP
+/// only, and record who did it (ADR 039 section 4).
+#[tokio::test]
+async fn pause_needs_an_admin_of_this_pop_in_every_auth_mode() {
+    const PAUSE: &str = "/v1/automation/pause";
+    const RESUME: &str = "/v1/automation/resume";
+    let reason = json!({"reason": "detector sends bad data"});
+    let last_audit = |repo: Arc<MockRepository>| async move {
+        let all = ListParams {
+            limit: 1000,
+            ..Default::default()
+        };
+        let page = repo.list_audit(&all).await.unwrap();
+        page.into_iter()
+            .filter(|entry| entry.target_type.as_deref() == Some("pop"))
+            .max_by_key(|entry| entry.timestamp)
+    };
+
+    // `none` and `mtls` are Admin with a fixed identity.
+    for (mode, actor) in [
+        (AuthMode::None, "anonymous"),
+        (AuthMode::Mtls, "mtls-client"),
+    ] {
+        let fixture = fixture(mode);
+        let (status, _, body) = send(&fixture.app, "POST", PAUSE, &[], Some(&reason)).await;
+        assert_eq!(status, StatusCode::OK, "{mode:?}: {body}");
+        let entry = last_audit(fixture.repo.clone()).await.unwrap();
+        assert_eq!(
+            (entry.action.as_str(), entry.actor_id.as_deref()),
+            ("pause_automation", Some(actor)),
+            "{mode:?}"
+        );
+    }
+
+    let credentials = fixture(AuthMode::Credentials);
+    let (app, repo) = (&credentials.app, &credentials.repo);
+    let viewer = login(app, repo, "viewer", OperatorRole::Viewer).await;
+    let operator = login(app, repo, "operator", OperatorRole::Operator).await;
+    let admin = login(app, repo, "noc-lead", OperatorRole::Admin).await;
+    let ingest = bearer(&repo.mint_token_for_test("fnm", TokenScope::Ingest, Some("fastnetmon")));
+    let operator_token = bearer(&repo.mint_token_for_test("script", TokenScope::Operator, None));
+    let admin_token = bearer(&repo.mint_token_for_test("admin-script", TokenScope::Admin, None));
+    let (_, other_pop) = prefixd::auth::token::create(
+        repo.as_ref(),
+        prefixd::auth::token::NewToken {
+            name: "other-pop-admin".into(),
+            scope: TokenScope::Admin,
+            source: None,
+            pop: Some("other-pop".into()),
+            expires_at: None,
+        },
+        "admin",
+        &prefixd::domain::AccessWriter::LocalCli,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let other_pop = bearer(&other_pop);
+
+    for path in [PAUSE, RESUME] {
+        for (name, headers, expected) in [
+            ("no credential", vec![], StatusCode::UNAUTHORIZED),
+            (
+                "unknown token",
+                vec![("authorization", "Bearer nope")],
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                "viewer",
+                vec![("cookie", viewer.as_str())],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "operator",
+                vec![("cookie", operator.as_str())],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "ingest token",
+                vec![("authorization", ingest.as_str())],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "operator token",
+                vec![("authorization", operator_token.as_str())],
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "admin token of another POP",
+                vec![("authorization", other_pop.as_str())],
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let (status, _, body) = send(app, "POST", path, &headers, Some(&reason)).await;
+            assert_eq!(status, expected, "{name} {path}: {body}");
+        }
+    }
+    let session = [("cookie", admin.as_str())];
+    for (body, why) in [
+        (json!({}), "a pause needs a reason"),
+        (json!({"reason": "  "}), "a blank reason"),
+        (json!({"reason": "x".repeat(1025)}), "an overlong reason"),
+        (
+            json!({"reason": "x", "pop": "other-pop"}),
+            "another POP cannot be named",
+        ),
+    ] {
+        let (status, _, _) = send(app, "POST", PAUSE, &session, Some(&body)).await;
+        assert!(status.is_client_error(), "{why}: {status}");
+    }
+    assert!(last_audit(repo.clone()).await.is_none(), "a refusal wrote");
+    assert_eq!(
+        repo.automation_control("test-pop").await.unwrap().revision,
+        0
+    );
+
+    // The audit names the session's operator and the token, never a body field.
+    let (status, _, body) = send(app, "POST", PAUSE, &session, Some(&reason)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = last_audit(repo.clone()).await.unwrap();
+    assert_eq!(entry.actor_id.as_deref(), Some("noc-lead"));
+    assert_eq!(entry.target_id.as_deref(), Some("test-pop"));
+    assert_eq!(entry.details["reason"], "detector sends bad data");
+
+    // Every reader learns the state; who and why need the Operator role.
+    for path in ["/v1/automation", "/v1/automation/review"] {
+        for (cookie, detail) in [(&viewer, false), (&operator, true)] {
+            let (status, _, body) = send(app, "GET", path, &[("cookie", cookie)], None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let body: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(body["state"], "paused");
+            assert!(body["paused_at"].is_string(), "{body}");
+            assert_eq!(body["paused_by"].is_string(), detail, "{body}");
+            assert_eq!(body["reason"].is_string(), detail, "{body}");
+        }
+        let (status, _, _) = send(app, "GET", path, &[("authorization", &ingest)], None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        let (status, _, _) = send(app, "GET", path, &[], None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let (_, _, health) = send(
+        app,
+        "GET",
+        "/v1/health/detail",
+        &[("cookie", &viewer)],
+        None,
+    )
+    .await;
+    let health: Value = serde_json::from_str(&health).unwrap();
+    assert_eq!(health["automation"]["state"], "paused");
+    assert!(health["automation"]["reason"].is_null(), "{health}");
+
+    let resume = [("authorization", admin_token.as_str())];
+    let (status, _, body) = send(app, "POST", RESUME, &resume, Some(&json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let entry = last_audit(repo.clone()).await.unwrap();
+    assert_eq!(
+        (entry.action.as_str(), entry.actor_id.as_deref()),
+        ("resume_automation", Some("token:admin-script"))
+    );
+
+    // A standby refuses both changes and still reads the state.
+    let standby = prefixd::api::create_test_router(
+        state(AuthMode::Credentials, "test-pop", repo.clone())
+            .with_fence(Arc::new(prefixd::fence::ControllerFence::new(false)))
+            .unwrap(),
+    );
+    for path in [PAUSE, RESUME] {
+        let (status, _, body) = send(&standby, "POST", path, &resume, Some(&reason)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
+    }
+    let (status, _, body) = send(&standby, "GET", "/v1/automation", &resume, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        repo.automation_control("test-pop").await.unwrap().revision,
+        2
+    );
 }
 
 /// The active controller stamps `last_used_at`; a standby reads the token but

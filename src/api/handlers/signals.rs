@@ -1977,20 +1977,47 @@ async fn recompute_group_aggregates(state: &Arc<AppState>, group_id: Uuid) -> Re
         was_met
     };
 
-    if newly_met {
-        tracing::info!(target: "prefixd::api::handlers",
-            group_id = %group_id,
-            derived_confidence = derived,
-            source_count = count,
-            playbook = ?group.playbook_name,
-            "signal group reached corroboration threshold via corroborator path; awaiting next primary event to actuate mitigation"
-        );
-    }
-
     let mut updated = group;
     updated.derived_confidence = derived;
     updated.source_count = count;
     updated.corroboration_met = new_met;
+    if newly_met {
+        // No group becomes corroborated while one of its POPs is paused
+        // (ADR 039 section 3). The signals still count after resume.
+        let mut pops = updated.primary_dimensions.pops.clone();
+        pops.push(state.settings.pop.clone());
+        pops.sort();
+        pops.dedup();
+        let gates: Vec<_> = pops
+            .iter()
+            .map(|pop| crate::domain::AutomationGate {
+                pop,
+                revision: None,
+            })
+            .collect();
+        match state
+            .repo
+            .corroborate_signal_group(&updated, &gates, None)
+            .await
+        {
+            Ok(()) => {
+                tracing::info!(target: "prefixd::api::handlers",
+                    group_id = %group_id,
+                    derived_confidence = derived,
+                    source_count = count,
+                    playbook = ?updated.playbook_name,
+                    "signal group reached corroboration threshold via corroborator path; awaiting next primary event to actuate mitigation"
+                );
+                return Ok(());
+            }
+            Err(PrefixdError::AutomationPaused) => {
+                tracing::info!(target: "prefixd::api::handlers", group_id = %group_id,
+                    "signal group is over its corroboration threshold but automatic mitigations are paused; keeping it open");
+                updated.corroboration_met = was_met;
+            }
+            Err(error) => return Err(AppError(error)),
+        }
+    }
     state
         .repo
         .update_signal_group(&updated, None)

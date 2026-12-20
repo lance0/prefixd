@@ -120,6 +120,22 @@ pub enum PrefixdError {
     #[error("detector ban storage unavailable")]
     BanStorageUnavailable,
 
+    /// Automatic mitigations are paused at this POP (ADR 039), so this detector
+    /// rule was not created or extended. Not a failure: the ban path records the
+    /// event as `paused`, or as partial when an earlier rule was admitted.
+    #[error("automatic mitigations are paused at this POP")]
+    AutomationPaused,
+
+    /// Automatic mitigations were paused or resumed after this ban read their
+    /// state. Nothing was admitted; a resend reads the new state.
+    #[error("automatic mitigations were paused or resumed during this ban; retry the event")]
+    AutomationChanged,
+
+    /// The pause state could not be read or its change could not be confirmed.
+    /// Never read as "not paused".
+    #[error("{0}")]
+    AutomationStateUnavailable(&'static str),
+
     /// The API token store could not be read. Distinct from 401 so a storage
     /// outage does not look like a credential problem.
     #[error("credential store unavailable; retry")]
@@ -326,11 +342,14 @@ impl PrefixdError {
             | Self::WithdrawalIncomplete(_)
             | Self::UnbanStorageUnavailable
             | Self::BanAdmissionChanged
-            | Self::BanStorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::BanStorageUnavailable
+            | Self::AutomationChanged
+            | Self::AutomationStateUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::DuplicateEvent { .. }
             | Self::Conflict(_)
             | Self::RetiredAtAdmission(_)
             | Self::PendingWithdrawal { .. }
+            | Self::AutomationPaused
             | Self::InjectionOwnerMismatch { .. } => StatusCode::CONFLICT,
             Self::GuardrailViolation(_) | Self::UnsupportedFlowSpecScope { .. } => {
                 StatusCode::UNPROCESSABLE_ENTITY

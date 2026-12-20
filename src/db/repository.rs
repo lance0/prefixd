@@ -16,10 +16,10 @@ use crate::correlation::engine::{
     CorroboratingSignal, EventDimensions, SignalGroup, SignalGroupEvent, SignalGroupFilter,
 };
 use crate::domain::{
-    AccessWriter, ActingSession, ActionType, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
-    MitigationRow, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, OidcLoginSecrets,
-    Operator, OperatorRole, Sha256Hash, SsoAccount, WithdrawalBatchOutcome, WithdrawalConflict,
-    WithdrawalRequest,
+    AccessWriter, ActingSession, ActionType, ApiToken, AttackEvent, AutomationControl,
+    AutomationGate, ClaimedOidcLogin, Mitigation, MitigationRow, MitigationStatus, NewOidcGrant,
+    NewOidcLogin, OidcGrant, OidcLoginSecrets, Operator, OperatorRole, PausedEvent, Sha256Hash,
+    SsoAccount, WithdrawalBatchOutcome, WithdrawalConflict, WithdrawalRequest,
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
 use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PARSE_ERRORS};
@@ -194,6 +194,15 @@ pub struct Repository {
     budget: Option<Arc<super::DbBudget>>,
 }
 
+/// The stored reason of a paused event. It names the pause but not the operator's
+/// text, which needs the operator role to read.
+pub(super) fn paused_reason(control: &AutomationControl) -> String {
+    format!(
+        "automatic mitigations were paused at this POP (pause revision {})",
+        control.revision
+    )
+}
+
 /// Safe identifiers for a COMMIT whose reply is unknown. No ID is invented
 /// when the operation has no mitigation (safelist upsert or a batch).
 enum CommitContext<'a> {
@@ -204,13 +213,206 @@ enum CommitContext<'a> {
     },
     Event(Uuid),
     SignalGroup(Uuid),
+    Pop(&'a str),
     Prefix(&'a str),
     Batch {
         count: usize,
     },
 }
 
+macro_rules! automation_control_sql {
+    ($lock:literal) => {
+        concat!(
+            "SELECT pop, paused, revision, paused_at, paused_by, reason
+             FROM automation_controls WHERE pop = $1",
+            $lock
+        )
+    };
+}
+
+// Lock order in PostgreSQL (ADR 039 section 1). Every transaction that takes
+// more than one of these takes them in this order:
+//   1. `automation_controls`, in POP order: FOR SHARE by detector admission,
+//      detector extension, a paused event and a group that becomes corroborated;
+//      FOR UPDATE by pause and resume, which take nothing after it but their
+//      audit row.
+//   2. the quota advisory lock: new admissions only.
+//   3. `mitigations`, then `events` or `signal_groups`.
+// Withdrawal, expiry, reconciliation and manual writes never take the first
+// one, so a pause cannot delay them. A lock here never spans a speaker call:
+// each one ends with its own transaction.
 impl Repository {
+    async fn read_automation_control(
+        connection: &mut PgConnection,
+        sql: &'static str,
+        pop: &str,
+    ) -> Result<Option<AutomationControl>> {
+        sqlx::query_as(sql)
+            .bind(pop)
+            .fetch_optional(connection)
+            .await
+            .map_err(|error| match error {
+                // Not a ban's own data: a resend can succeed after a repair.
+                error @ (sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
+                    tracing::error!(%pop, %error, "automation control row could not be decoded");
+                    PrefixdError::AutomationStateUnavailable(
+                        "the automation pause state could not be read; see controller logs",
+                    )
+                }
+                error => error.into(),
+            })
+    }
+
+    /// Lock one POP's row, and create it when the POP was never paused:
+    /// PostgreSQL cannot lock a missing row against a concurrent pause.
+    async fn lock_automation_control(
+        connection: &mut PgConnection,
+        sql: &'static str,
+        pop: &str,
+    ) -> Result<AutomationControl> {
+        if let Some(control) = Self::read_automation_control(connection, sql, pop).await? {
+            return Ok(control);
+        }
+        sqlx::query("INSERT INTO automation_controls (pop) VALUES ($1) ON CONFLICT DO NOTHING")
+            .bind(pop)
+            .execute(&mut *connection)
+            .await?;
+        Self::read_automation_control(connection, sql, pop)
+            .await?
+            .ok_or(PrefixdError::AutomationStateUnavailable(
+                "the automation pause state could not be locked; retry",
+            ))
+    }
+
+    /// Hold each gate's row FOR SHARE to COMMIT, so a pause that commits first
+    /// refuses this write and a later one waits for it. Call before any other
+    /// lock; see the lock order above.
+    async fn hold_automation(
+        connection: &mut PgConnection,
+        gates: &[AutomationGate<'_>],
+    ) -> Result<()> {
+        for gate in gates {
+            let control = Self::lock_automation_control(
+                connection,
+                automation_control_sql!(" FOR SHARE"),
+                gate.pop,
+            )
+            .await?;
+            gate.check(&control)?;
+        }
+        Ok(())
+    }
+
+    /// Manual actors are never held by a pause.
+    async fn hold_automation_for(
+        connection: &mut PgConnection,
+        pop: &str,
+        actor: &CreationActor,
+    ) -> Result<()> {
+        let CreationActor::Detector {
+            automation_revision,
+            ..
+        } = actor
+        else {
+            return Ok(());
+        };
+        Self::hold_automation(
+            connection,
+            &[AutomationGate {
+                pop,
+                revision: Some(*automation_revision),
+            }],
+        )
+        .await
+    }
+
+    /// Row locking linearizes a retry with an earlier admission's COMMIT.
+    async fn lock_ban_event_on(
+        connection: &mut PgConnection,
+        source: &str,
+        external_id: &str,
+    ) -> Result<Option<AttackEvent>> {
+        Ok(sqlx::query_as::<_, AttackEvent>(
+            r#"
+            SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
+                   victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
+            FROM events
+            WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
+            ORDER BY ingested_at DESC, event_id DESC
+            LIMIT 1
+            FOR UPDATE
+            "#,
+        )
+        .bind(source)
+        .bind(external_id)
+        .fetch_optional(connection)
+        .await?)
+    }
+
+    async fn save_signal_group(
+        &self,
+        group: &SignalGroup,
+        gates: &[AutomationGate<'_>],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        let tx = self
+            .prepare_write(
+                "update_signal_group",
+                false,
+                "signal group update timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(3000, 4000).await?;
+                    Self::hold_automation(&mut tx, gates).await?;
+                    if group.status == crate::correlation::SignalGroupStatus::Resolved {
+                        // A mitigation can finish after expiry. Its snapshot isn't authoritative
+                        // for evidence refreshed since the handler read the group.
+                        sqlx::query(
+                            "UPDATE signal_groups SET status = 'resolved'
+                             WHERE group_id = $1 AND status IN ('open', 'expired')",
+                        )
+                        .bind(group.group_id)
+                        .execute(&mut *tx)
+                        .await?;
+                    } else {
+                        sqlx::query(
+                            r#"
+                            UPDATE signal_groups SET
+                                derived_confidence = $2,
+                                source_count = $3,
+                                status = $4,
+                                corroboration_met = $5,
+                                primary_dimensions = $6,
+                                playbook_name = COALESCE($7, playbook_name)
+                            WHERE group_id = $1 AND status = 'open'
+                            "#,
+                        )
+                        .bind(group.group_id)
+                        .bind(group.derived_confidence)
+                        .bind(group.source_count)
+                        .bind(group.status.as_str())
+                        .bind(group.corroboration_met)
+                        .bind(
+                            serde_json::to_value(&group.primary_dimensions)
+                                .unwrap_or(serde_json::json!({})),
+                        )
+                        .bind(group.playbook_name.as_deref())
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                    Ok(tx)
+                },
+            )
+            .await?;
+        self.commit_prepared(
+            "update_signal_group",
+            CommitContext::SignalGroup(group.group_id),
+            tx,
+            fence,
+        )
+        .await
+    }
+
     /// A write transaction with lock and statement limits in milliseconds. A
     /// caller may drop this future at any point: sqlx counts the transaction
     /// before it waits for BEGIN's reply, so even a cancelled BEGIN is rolled
@@ -529,6 +731,9 @@ impl Repository {
                     }
                     CommitContext::SignalGroup(group_id) => {
                         tracing::error!(operation, phase = "commit", %group_id, "database commit outcome unknown");
+                    }
+                    CommitContext::Pop(pop) => {
+                        tracing::error!(operation, phase = "commit", %pop, "database commit outcome unknown");
                     }
                     CommitContext::Prefix(prefix) => {
                         tracing::error!(operation, phase = "commit", %prefix, "database commit outcome unknown");
@@ -1387,26 +1592,10 @@ impl RepositoryTrait for Repository {
         source: &str,
         external_id: &str,
     ) -> Result<Option<AttackEvent>> {
-        // Row locking linearizes a retry with an earlier admission's COMMIT. Nothing
-        // is written, so dropping the transaction releases the lock: no COMMIT.
+        // Nothing is written, so dropping the transaction releases the lock: no COMMIT.
         let lookup = async |db: &Self| -> Result<Option<AttackEvent>> {
             let mut tx = db.write_transaction(3000, 4000).await?;
-            Ok(sqlx::query_as::<_, AttackEvent>(
-                r#"
-                SELECT event_id, external_event_id, source, event_timestamp, ingested_at,
-                       victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                       action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, ban_admission_pop
-                FROM events
-                WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
-                ORDER BY ingested_at DESC, event_id DESC
-                LIMIT 1
-                FOR UPDATE
-                "#,
-            )
-            .bind(source)
-            .bind(external_id)
-            .fetch_optional(&mut *tx)
-            .await?)
+            Self::lock_ban_event_on(&mut tx, source, external_id).await
         };
         if self.budget.is_some() {
             return self
@@ -1421,6 +1610,205 @@ impl RepositoryTrait for Repository {
         tokio::time::timeout(Duration::from_secs(5), lookup(self))
             .await
             .map_err(|_| sqlx::Error::PoolTimedOut)?
+    }
+
+    async fn begin_ban_admission(
+        &self,
+        pop: &str,
+        source: &str,
+        external_id: Option<&str>,
+    ) -> Result<(AutomationControl, Option<AttackEvent>)> {
+        // The operation label of the lookup it extends. Nothing is written, so
+        // dropping the transaction releases the event lock: no COMMIT.
+        self.prepare_write(
+            "find_ban_event_by_external_id",
+            false,
+            "ban lookup timed out",
+            async |db| {
+                let mut tx = db.write_transaction(3000, 4000).await?;
+                let previous = match external_id {
+                    Some(id) => Self::lock_ban_event_on(&mut tx, source, id).await?,
+                    None => None,
+                };
+                // A later statement, so it sees a pause that committed while the
+                // event lock waited. It takes no row lock: the event is already
+                // locked, and the lock order is control row first. The writes of
+                // this ban check the revision again under that lock.
+                let control =
+                    Self::read_automation_control(&mut tx, automation_control_sql!(""), pop)
+                        .await?
+                        .unwrap_or_else(|| AutomationControl::never_paused(pop));
+                Ok((control, previous))
+            },
+        )
+        .await
+    }
+
+    async fn store_paused_ban(
+        &self,
+        event: &AttackEvent,
+        stored: bool,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        let pop = event
+            .ban_admission_pop
+            .as_deref()
+            .ok_or_else(|| PrefixdError::Internal("a paused ban needs its admission POP".into()))?;
+        let tx = self
+            .prepare_write(
+                "store_paused_ban",
+                false,
+                "paused event storage timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    let control = Self::lock_automation_control(
+                        &mut tx,
+                        automation_control_sql!(" FOR SHARE"),
+                        pop,
+                    )
+                    .await?;
+                    if !control.paused {
+                        return Err(PrefixdError::AutomationChanged);
+                    }
+                    if !stored {
+                        Self::insert_event_on(&mut tx, event, None).await?;
+                    }
+                    let finished = sqlx::query(
+                        "UPDATE events SET outcome = 'paused', outcome_reason = $3
+                         WHERE event_id = $1 AND action = 'ban' AND ban_admission_pop = $2
+                           AND (outcome IS NULL OR outcome = 'failed')
+                           AND outcome_mitigation_ids = '{}'",
+                    )
+                    .bind(event.event_id)
+                    .bind(pop)
+                    .bind(paused_reason(&control))
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                    if finished != 1 {
+                        return Err(PrefixdError::BanAdmissionChanged);
+                    }
+                    sqlx::query(
+                        "INSERT INTO automation_paused_events (pop, revision, event_id)
+                         VALUES ($1, $2, $3)",
+                    )
+                    .bind(pop)
+                    .bind(control.revision)
+                    .bind(event.event_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    Ok(tx)
+                },
+            )
+            .await?;
+        self.commit_prepared(
+            "store_paused_ban",
+            CommitContext::Event(event.event_id),
+            tx,
+            fence,
+        )
+        .await
+    }
+
+    async fn automation_control(&self, pop: &str) -> Result<AutomationControl> {
+        self.read_phase("automation_control", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            Ok(
+                Self::read_automation_control(&mut connection, automation_control_sql!(""), pop)
+                    .await?
+                    .unwrap_or_else(|| AutomationControl::never_paused(pop)),
+            )
+        })
+        .await
+    }
+
+    async fn set_automation(
+        &self,
+        pop: &str,
+        paused: bool,
+        actor: &str,
+        reason: Option<&str>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<(AutomationControl, bool)> {
+        let (tx, before, after) = self
+            .prepare_write(
+                "set_automation",
+                false,
+                "automation change timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    let before = Self::lock_automation_control(
+                        &mut tx,
+                        automation_control_sql!(" FOR UPDATE"),
+                        pop,
+                    )
+                    .await?;
+                    if before.paused == paused {
+                        return Ok((tx, before, None));
+                    }
+                    // clock_timestamp: now() is from before the lock wait.
+                    let after: AutomationControl = sqlx::query_as(
+                        "UPDATE automation_controls SET paused = $2, revision = revision + 1,
+                             paused_at = CASE WHEN $2 THEN clock_timestamp() END,
+                             paused_by = CASE WHEN $2 THEN $3 END,
+                             reason = CASE WHEN $2 THEN $4 END,
+                             updated_at = clock_timestamp()
+                         WHERE pop = $1
+                         RETURNING pop, paused, revision, paused_at, paused_by, reason",
+                    )
+                    .bind(pop)
+                    .bind(paused)
+                    .bind(actor)
+                    .bind(reason)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    let entry = AuditEntry::automation_changed(&before, &after, actor, reason);
+                    Self::insert_audit_on(&mut tx, &entry).await?;
+                    Ok((tx, before, Some(after)))
+                },
+            )
+            .await?;
+        let Some(after) = after else {
+            // Read under the row lock, so it is committed. Nothing to write.
+            if let Some((fence, epoch)) = fence {
+                fence.ensure_epoch(epoch)?;
+            }
+            return Ok((before, false));
+        };
+        self.commit_prepared("set_automation", CommitContext::Pop(pop), tx, fence)
+            .await?;
+        Ok((after, true))
+    }
+
+    async fn paused_events(
+        &self,
+        pop: &str,
+        revision: i64,
+        limit: u32,
+    ) -> Result<(u64, Vec<PausedEvent>)> {
+        self.read_phase("paused_events", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let total: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM automation_paused_events WHERE pop = $1 AND revision = $2",
+            )
+            .bind(pop)
+            .bind(revision)
+            .fetch_one(&mut *connection)
+            .await?;
+            let events = sqlx::query_as(
+                "SELECT e.event_id, e.external_event_id, e.source, e.victim_ip, e.vector, e.ingested_at
+                 FROM automation_paused_events p JOIN events e USING (event_id)
+                 WHERE p.pop = $1 AND p.revision = $2
+                 ORDER BY e.ingested_at DESC, e.event_id DESC LIMIT $3",
+            )
+            .bind(pop)
+            .bind(revision)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *connection)
+            .await?;
+            Ok((u64::try_from(total).unwrap_or(0), events))
+        })
+        .await
     }
 
     async fn list_events_filtered(
@@ -1861,6 +2249,7 @@ impl RepositoryTrait for Repository {
                 "mitigation admission timed out",
                 async |db| {
             let mut tx = db.write_transaction(5000, 5000).await?;
+            Self::hold_automation_for(&mut tx, &m.pop, actor).await?;
             // Fixed two-key namespace: prefixd / quota admission. This serializes only
             // new admissions; lifecycle updates and withdrawals do not take this lock.
             sqlx::query("SELECT pg_advisory_xact_lock(1886545528, 1903522164)")
@@ -1968,6 +2357,7 @@ impl RepositoryTrait for Repository {
                 "mitigation extension timed out",
                 async |db| {
                     let mut tx = db.write_transaction(5000, 5000).await?;
+                    Self::hold_automation_for(&mut tx, &expected.pop, actor).await?;
                     let row = sqlx::query_as::<_, MitigationRow>(
                         "SELECT * FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
                     )
@@ -3439,60 +3829,16 @@ impl RepositoryTrait for Repository {
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        let tx = self
-            .prepare_write(
-                "update_signal_group",
-                false,
-                "signal group update timed out",
-                async |db| {
-                    let mut tx = db.write_transaction(3000, 4000).await?;
-                    if group.status == crate::correlation::SignalGroupStatus::Resolved {
-                        // A mitigation can finish after expiry. Its snapshot isn't authoritative
-                        // for evidence refreshed since the handler read the group.
-                        sqlx::query(
-                            "UPDATE signal_groups SET status = 'resolved'
-                             WHERE group_id = $1 AND status IN ('open', 'expired')",
-                        )
-                        .bind(group.group_id)
-                        .execute(&mut *tx)
-                        .await?;
-                    } else {
-                        sqlx::query(
-                            r#"
-                            UPDATE signal_groups SET
-                                derived_confidence = $2,
-                                source_count = $3,
-                                status = $4,
-                                corroboration_met = $5,
-                                primary_dimensions = $6,
-                                playbook_name = COALESCE($7, playbook_name)
-                            WHERE group_id = $1 AND status = 'open'
-                            "#,
-                        )
-                        .bind(group.group_id)
-                        .bind(group.derived_confidence)
-                        .bind(group.source_count)
-                        .bind(group.status.as_str())
-                        .bind(group.corroboration_met)
-                        .bind(
-                            serde_json::to_value(&group.primary_dimensions)
-                                .unwrap_or(serde_json::json!({})),
-                        )
-                        .bind(group.playbook_name.as_deref())
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                    Ok(tx)
-                },
-            )
-            .await?;
-        self.commit_prepared(
-            "update_signal_group",
-            CommitContext::SignalGroup(group.group_id),
-            tx,
-            fence,
-        )
-        .await
+        self.save_signal_group(group, &[], fence).await
+    }
+
+    async fn corroborate_signal_group(
+        &self,
+        group: &SignalGroup,
+        gates: &[AutomationGate<'_>],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        self.save_signal_group(group, gates, fence).await
     }
 
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>> {

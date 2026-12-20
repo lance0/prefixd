@@ -48,6 +48,9 @@ pub struct HealthResponse {
     /// same backlog query as the scheduler sample. A failed read is `unknown`,
     /// never zero or null.
     withdrawal_backlog: WithdrawalBacklogHealth,
+    /// Whether automatic mitigations are paused at this POP. A failed read is
+    /// `unknown`, never `active`. A pause does not change `status`.
+    automation: super::AutomationStatus,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -358,7 +361,7 @@ pub async fn health_detail(
     require_auth(&principal)?;
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
-    let ((bgp_map, gobgp_health), daemon, count, scrubbers, withdrawal_backlog) = tokio::join!(
+    let ((bgp_map, gobgp_health), daemon, count, scrubbers, withdrawal_backlog, automation) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
         tokio::time::timeout_at(deadline, async {
@@ -376,7 +379,8 @@ pub async fn health_detail(
                 None
             }
         },
-        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state))
+        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state)),
+        super::automation::observe(&state, &principal, deadline)
     );
     let scrubbers_unavailable = state.settings.scrubber.enabled && scrubbers.is_none();
     let active = match count {
@@ -473,6 +477,7 @@ pub async fn health_detail(
         },
         auth_mode: resolve_auth_mode(&state),
         withdrawal_backlog,
+        automation,
     }))
 }
 

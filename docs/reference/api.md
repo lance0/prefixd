@@ -356,7 +356,10 @@ pending at the rule's route, or the controller lost its fence. It gives the
 number of rules that failed this way; a rule that a quota or guardrail refused
 is only in `rules`. The missing rules are not created by a resend of the same
 event; create them by hand or send a new event ID. For an event without an
-`event_id`, send the event again. A rule counted there may still exist, for
+`event_id`, send the event again. `warning` is also present when a
+[pause](#automation-pause) began during the event and refused the remaining
+rules; its text then names the pause, because nothing failed. A rule counted as
+not confirmed may still exist, for
 example when only the commit acknowledgment was lost, so check the active
 mitigations first. A server warning says the same. So does the stored
 `outcome_reason`, if that write succeeds: it can fail with the same database,
@@ -584,7 +587,9 @@ Common status values:
   `"mitigation_id": null` and `"mitigation_ids": []`.
   `"accepted_no_mitigation"` means the victim is outside the effective
   inventory; `"accepted_no_playbook"` means policy produced no action. Check
-  `mitigation_id`, not `status` alone.
+  `mitigation_id`, not `status` alone. `"paused"` means that automatic
+  mitigations were [paused](#automation-pause): the event is stored, nothing was
+  created or extended, and its event ID stays used up after resume.
 - Unban path: `"withdrawn"`, `"unban_deferred"` or `"no_active_mitigation"`
 
 When the matching playbook's step is `action: blackhole`
@@ -801,6 +806,7 @@ rule of a partial admission and is otherwise `null`.
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
 | `withdrawn` | A detector `unban` withdrew the ban's mitigations |
 | `unban_deferred` | A detector `unban` arrived inside the ban's hold; the rule stays until the lowered expiry. Write-once: the mitigation's status is authoritative after it is withdrawn |
+| `paused` | A ban received while automatic mitigations were [paused](#automation-pause). It created and extended nothing. Final: a resend after resume is a duplicate |
 | `no_active_mitigation` | A detector `unban` found no live mitigation of its source for the victim and withdrew nothing |
 | `not_recorded` | Stored before outcomes were recorded, by an older controller after a downgrade, or processing did not finish |
 
@@ -3208,6 +3214,89 @@ any other shutdown step, so set the load balancer's readiness check interval
 shorter than `shutdown.drain_timeout_seconds`. `GET /v1/health` stays liveness:
 it returns `200` for standby and draining controllers too.
 
+### Automation Pause
+
+Pause stops automatic mitigations at this controller's POP without a restart
+([ADR 039](../adr/039-pause-automated-mitigations.md)). Use it when a detector
+sends bad data.
+
+| Endpoint | Role | Purpose |
+|----------|------|---------|
+| `GET /v1/automation` | Viewer | Read the state; also on a standby controller |
+| `POST /v1/automation/pause` | Admin | Pause; `reason` is required |
+| `POST /v1/automation/resume` | Admin | Resume; `reason` is optional |
+| `GET /v1/automation/review` | Viewer | What the pause held back; read it before resume |
+
+```http
+POST /v1/automation/pause
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{ "reason": "detector counts mirrored traffic twice" }
+```
+
+```json
+{
+  "state": "paused",
+  "revision": 1,
+  "paused_at": "2026-12-20T10:30:00Z",
+  "paused_by": "token:noc-admin",
+  "reason": "detector counts mirrored traffic twice",
+  "changed": true,
+  "durable": true,
+  "local_drain": "finished"
+}
+```
+
+**While paused**, every detector ban is stored with the outcome `paused` and
+answers with the status `paused`: `202` on `/v1/events` and
+`/v1/signals/fastnetmon`, and a normal item in the `200` or `202` of the batch,
+Alertmanager and webhook routes. It creates no rule, extends no rule and clears
+no deferred unban. This includes detector blackholes. Corroborating signals are
+still cached and joined to open groups, and count for bans after resume, but no
+group becomes corroborated during the pause.
+
+**Everything else continues:** detector unbans and their hold, TTL expiry,
+reconciliation, lease renewal, scrubber diversions, the safelist, and manual
+creation, extension and withdrawal, also of blackholes. Existing rules stay until
+they expire or are withdrawn, and detectors no longer extend them.
+
+**The answer.** `durable: true` means that the pause is committed in PostgreSQL:
+no later admission passes it, and it holds across a restart and a failover. A
+`503` confirms nothing; read `GET /v1/automation` and repeat the request. A
+repeat changes nothing, returns `changed: false` and keeps the first time, actor
+and reason. `local_drain` is separate. After the commit, the request waits up to
+10 seconds for a ban that this controller had already started. `finished` means
+that none is left; `unknown` means that the wait ended, the controller lost its
+fence or the state changed again. A rule that was committed before the pause can
+still be announced, and reconciliation still repairs it.
+
+**An event that a pause interrupts.** Rules admitted before the pause stay, and
+the answer is a partial result with a `warning`. A ban that read its state before
+a pause and a resume gets `503`; its resend is admitted.
+
+A change writes a `pause_automation` or `resume_automation` audit entry in the
+same transaction, with the POP as its target. `state` is `unknown`, with `503`
+from `GET /v1/automation`, when the database cannot answer; detector bans then
+also get `503` and store nothing. `paused_by` and `reason` need the Operator
+role. There is no end time. The requests take no `pop`: each controller pauses
+its own POP, and a token that is bound to another POP is refused.
+
+**Review before resume.** `GET /v1/automation/review` adds to the state:
+
+| Field | Meaning |
+|-------|---------|
+| `paused_events_total`, `paused_events` | Ban events that this pause recorded; the list has the newest 100 |
+| `active_mitigations` | Mitigations still active at this POP |
+| `expiring_soon` | Active mitigations that expire within 15 minutes |
+| `deferred_unbans` | Active mitigations whose detector unban waits for the end of its hold |
+| `notice` | What resume does not do |
+
+Resume does not act on the listed events. An attack that is still running under
+one of those event IDs **does not come back by itself**. That includes an
+Alertmanager alert that keeps its `fingerprint` and `startsAt`. Create a manual
+mitigation, or have the detector start a new episode with a new ID.
+
 ### Health Detail (Authenticated)
 
 ```http
@@ -3267,6 +3356,10 @@ unchanged.
     "status": "observed",
     "pending": 1,
     "oldest_age_seconds": 92.3
+  },
+  "automation": {
+    "state": "active",
+    "revision": 0
   },
   "gobgp": {
     "status": "connected"
@@ -3340,6 +3433,10 @@ unchanged.
 | `healthy` | Database and supported observations succeeded; observed daemon is ready |
 | `degraded` | Database or supported observation failed, observed daemon is not ready, active export evidence is historical, an active route is committed to no Established peer, or FlowSpec export observation fails or finds no local rule |
 | `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values) |
+
+`automation` is this POP's [pause state](#automation-pause): `active`, `paused`
+or `unknown` when the read failed. A pause does not change `status`. `paused_by`
+and `reason` need the Operator role.
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog
 query as the scheduler's withdrawal sample. `status` is `observed` when the read
@@ -4290,6 +4387,7 @@ Scrapes and health requests do not run the observations.
 | `prefixd_operational_active_seconds` | Monotonic time since this controller acquired the fence. Resets on takeover, even if no scrape saw the intervening standby. |
 | `prefixd_withdrawal_sample_success` | Latest pending-request read succeeded (`1`) or failed (`0`), including timeout, unavailable spare connection or target mismatch. |
 | `prefixd_withdrawal_last_success_timestamp_seconds` | Unix time of the last successful read. |
+| `prefixd_automation_paused{pop}` | Automatic mitigations are [paused](#automation-pause) (`1`) or were read as active (`0`). Absent on a standby controller, before the first read and after a failed read: no series is unknown, not active. |
 | `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
 | `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. Absent until a successful read starts after the first completed reconciliation pass of this tenure. |
 | `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |

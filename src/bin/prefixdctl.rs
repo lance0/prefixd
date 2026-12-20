@@ -523,6 +523,38 @@ struct HealthResponse {
     /// Absent from controllers that predate the backlog read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     withdrawal_backlog: Option<WithdrawalBacklogHealth>,
+    /// Absent from controllers that predate the pause (ADR 039).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automation: Option<AutomationHealth>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct AutomationHealth {
+    state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paused_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paused_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+/// The reason is operator text, so control characters are escaped.
+fn automation_summary(automation: &AutomationHealth) -> String {
+    let mut summary = automation.state.clone();
+    for (label, value) in [
+        (" since ", &automation.paused_at),
+        (" by ", &automation.paused_by),
+        (": ", &automation.reason),
+    ] {
+        if let Some(value) = value {
+            summary.push_str(label);
+            summary.push_str(value);
+        }
+    }
+    human_text(&summary)
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1566,6 +1598,12 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 println!(
                     "  Pending withdrawals: {}",
                     withdrawal_backlog_summary(backlog)
+                );
+            }
+            if let Some(automation) = &health.automation {
+                println!(
+                    "  Automatic mitigations: {}",
+                    automation_summary(automation)
                 );
             }
             println!();
@@ -3586,6 +3624,23 @@ mod tests {
             );
             assert_eq!(*received.lock().unwrap(), paths);
         }
+    }
+
+    #[test]
+    fn automation_summary_shows_unknown_and_escapes_the_reason() {
+        let summary = |value| automation_summary(&serde_json::from_value(value).unwrap());
+        assert_eq!(summary(serde_json::json!({"state": "unknown"})), "unknown");
+        assert_eq!(
+            summary(serde_json::json!({"state": "active", "revision": 2})),
+            "active"
+        );
+        assert_eq!(
+            summary(serde_json::json!({
+                "state": "paused", "revision": 1, "paused_at": "2026-12-20T10:30:00Z",
+                "paused_by": "noc", "reason": "bad\u{1b}[2J data"
+            })),
+            "paused since 2026-12-20T10:30:00Z by noc: bad\\u{1b}[2J data"
+        );
     }
 
     #[test]
