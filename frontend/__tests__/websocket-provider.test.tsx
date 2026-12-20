@@ -309,6 +309,37 @@ describe("WebSocketProvider server frames", () => {
     await waitFor(() => expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(3))
   })
 
+  it("keeps a shown pending withdrawal after a mitigation_updated refresh", async () => {
+    const pendingWithdrawal = {
+      requested_at: "2026-10-18T00:01:00Z",
+      operation_id: "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f",
+      actor: "alice",
+      reason: "false positive",
+    }
+
+    const pendingMitigation = { ...mitigation, withdrawal_pending: pendingWithdrawal }
+    controller.route("GET", "/v1/mitigations", () => json({
+      mitigations: [pendingMitigation],
+      count: 1,
+      next_cursor: null,
+      has_more: false,
+    }))
+    const app = appWrapper({ withoutAuth: true })
+
+    const { result } = renderHook(() => useMitigations({ limit: 20 }), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <app.wrapper><SWRConfig value={{ dedupingInterval: 2000 }}><WebSocketProvider>{children}</WebSocketProvider></SWRConfig></app.wrapper>
+      ),
+    })
+
+    await waitFor(() => expect(result.current.data?.mitigations).toHaveLength(1))
+    const socket = FakeWebSocket.instances[0]
+    act(() => socket.open())
+    act(() => socket.receive({ type: "mitigation_updated", mitigation }))
+    await waitFor(() => expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(2))
+    expect(result.current.data?.mitigations[0].withdrawal_pending).toEqual(pendingWithdrawal)
+  })
+
   it("refreshes live caches after a payload-free resync frame", async () => {
     const { socket, preferenceReads } = await mountProvider()
     act(() => socket.receive({ type: "resync_required" }))
