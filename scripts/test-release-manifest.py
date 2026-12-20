@@ -134,7 +134,11 @@ if args[0] == "api":
     if "releases" in state["broken"]:
         sys.exit("gh: Service Unavailable (HTTP 503)")
     for tag, release in releases.items():
-        print(json.dumps({"tag": tag, "draft": release["draft"], "prerelease": "-" in tag}))
+        print(json.dumps({
+            "tag": tag,
+            "draft": release["draft"],
+            "prerelease": release.get("prerelease", "-" in tag),
+        }))
 elif args[:2] == ["release", "download"]:
     assets = releases[args[2]]["assets"]
     if "--output" in args:
@@ -687,6 +691,33 @@ class QualifyTests(ManifestFixture):
                 self.save()
                 self.assert_refused(self.qualify(), "503" if ":" in name else "HTTP 503")
 
+    def test_unpublished_is_verified_with_an_empty_upgrade_list(self):
+        policy = self.unpublished_policy()
+        policy["releases"]["1.2.0"]["upgrades"] = []
+        published = {"digest": AMD64_DIGEST, "version": "1.1.0"}
+        for key, name, value, message in (
+            ("releases", "v1.1.0", {"draft": False, "assets": {}}, "its GitHub Release is"),
+            ("images", f"{CONTROLLER}:1.1.0", published, f"{CONTROLLER}:1.1.0 is published"),
+            ("images", f"{DASHBOARD}:1.1.0", published, f"{DASHBOARD}:1.1.0 is published"),
+        ):
+            with self.subTest(name=name):
+                self.state[key][name] = value
+                self.save()
+                self.assert_refused(self.qualify(policy), message)
+                del self.state[key][name]
+                self.save()
+
+    def test_unpublished_lookup_error_fails_with_an_empty_upgrade_list(self):
+        policy = self.unpublished_policy()
+        policy["releases"]["1.2.0"]["upgrades"] = []
+        for name in ("releases", f"{CONTROLLER}:1.1.0", f"{DASHBOARD}:1.1.0"):
+            with self.subTest(name=name):
+                self.state["broken"] = [name]
+                self.save()
+                self.assert_refused(self.qualify(policy), "503" if ":" in name else "HTTP 503")
+                self.state["broken"] = []
+                self.save()
+
 
 class CheckPolicyTests(ManifestFixture):
     def check(self, version, policy=None):
@@ -716,6 +747,57 @@ class CheckPolicyTests(ManifestFixture):
     def test_unreadable_base_is_refused(self):
         result = self.check_source("check-policy", "--base", "refs/heads/missing")
         self.assert_refused(result, "read refs/heads/missing version failed")
+
+    def test_unchanged_version_verifies_unpublished_entries(self):
+        policy = self.policy()
+        policy["releases"] = {}
+        policy["unpublished"] = {"1.1.0": "The arm64 image failed its smoke test."}
+        published = {"digest": AMD64_DIGEST, "version": "1.1.0"}
+        for key, name, value, message in (
+            ("releases", "v1.1.0", {"draft": False, "assets": {}}, "its GitHub Release is"),
+            ("images", f"{CONTROLLER}:1.1.0", published, f"{CONTROLLER}:1.1.0 is published"),
+            ("images", f"{DASHBOARD}:1.1.0", published, f"{DASHBOARD}:1.1.0 is published"),
+        ):
+            with self.subTest(name=name):
+                self.state[key][name] = value
+                self.save()
+                self.assert_refused(self.check("1.1.0", policy), message)
+                del self.state[key][name]
+                self.save()
+
+    def test_unchanged_version_unpublished_lookup_error_fails(self):
+        policy = self.policy()
+        policy["releases"] = {}
+        policy["unpublished"] = {"1.1.0": "The arm64 image failed its smoke test."}
+        for name in ("releases", f"{CONTROLLER}:1.1.0"):
+            with self.subTest(name=name):
+                self.state["broken"] = [name]
+                self.save()
+                self.assert_refused(
+                    self.check("1.1.0", policy), "503" if ":" in name else "HTTP 503"
+                )
+                self.state["broken"] = []
+                self.save()
+
+    def test_unchanged_version_without_unpublished_entries_needs_no_network(self):
+        policy = self.policy()
+        policy["releases"] = {}
+        self.policy_path.write_text(json.dumps(policy))
+        (self.source / "Cargo.toml").write_text('[package]\nversion = "1.1.0"\n')
+        git_only = self.root / "git-only"
+        git_only.mkdir()
+        (git_only / "git").symlink_to(shutil.which("git"))
+        result = self.run_tool(
+            "check-policy",
+            "--base",
+            "refs/tags/v1.1.0",
+            "--policy",
+            str(self.policy_path),
+            "--source-root",
+            str(self.source),
+            PATH=str(git_only),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class ValidateTests(ManifestFixture):
@@ -1131,6 +1213,22 @@ class PublishTests(ManifestFixture):
         self.save()
         self.accepted(self.images())
         self.assertEqual(self.tags(), SIGNED)
+        self.accepted(self.release())
+        self.assertEqual(self.load()["latest"], "v1.2.0")
+
+    def test_non_v_tag_does_not_block_latest(self):
+        self.state["releases"]["x9.9.9"] = {"draft": False, "assets": {}}
+        self.save()
+        self.accepted(self.release())
+        self.assertEqual(self.load()["latest"], "v1.2.0")
+
+    def test_prerelease_tag_with_flag_unset_does_not_block_latest(self):
+        self.state["releases"]["v9.9.9-rc.1"] = {
+            "draft": False,
+            "assets": {},
+            "prerelease": False,
+        }
+        self.save()
         self.accepted(self.release())
         self.assertEqual(self.load()["latest"], "v1.2.0")
 
