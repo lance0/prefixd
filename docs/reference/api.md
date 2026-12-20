@@ -2533,20 +2533,56 @@ Content-Type: application/json
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
 IPv4 form, because it would never protect the IPv4 host.
 
-Adding an entry also withdraws every live blackhole on this POP whose victim
-falls inside the prefix, under the lifecycle mutex, with the system reason
-`safelisted after admission` (ADR 027). `withdrawn_mitigation_ids` lists them
-and is empty when none were covered. Dry-run blackholes are retired without a
-speaker call. FlowSpec rules are not withdrawn.
+Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
+on this POP whose destination overlaps the prefix in either direction, under
+the lifecycle mutex, with the system reason `safelisted after admission`
+(ADR 027, ADR 038). Host FlowSpec rules and source-only FlowSpec rules are not
+covered. Dry-run rules are retired locally without a speaker call. Already
+pending withdrawals keep their original actor, reason and operation ID and are
+not this request's completions.
 
-When the covered blackholes could not be found or withdrawn, the entry is still
-stored and the response adds `withdrawal_error`. A failed lookup withdraws
-nothing; reconciliation withdraws covered enforced routes on its next pass.
+All covered withdrawal intents are saved in one transaction before any delete.
+Owners are checked against the active mitigations read under the lifecycle
+mutex before the transaction. The transaction then locks the covered rows in
+mitigation-ID order and rechecks the active version, POP, speaker target and
+existing pending intent. A conflicting row is left out and named in
+`withdrawal_error`; the remaining rows are still saved. A source-only rule is
+skipped before its destination is parsed; a malformed destination on another
+applicable row is reported without stopping the others.
+
+After recording commits, each saved request is finished in its own lifecycle
+lock turn, with its own five-second database budget and one bounded delete.
+`withdrawn_mitigation_ids` lists only completions acknowledged by this request,
+and only after all covered intents were recorded. A request reconciliation
+already completed is neither an error nor this request's completion. After the
+first failed delete, this request attempts no further deletes; saved requests
+remain pending for reconciliation. An addition that covers many rules finishes
+them one after another, so a client may give up before the answer; saved
+withdrawals then finish through reconciliation.
+
+The response is `201` once the safelist entry is stored. `withdrawal_error` is
+present when:
+
+- the lookup fails: no withdrawal intent is saved and nothing is deleted;
+- recording the covered intents is not confirmed: the time ran out, the
+  controller lost its fence, or the commit reply was lost. After a lost reply
+  every intent may have been saved. This request attempts no deletes, and the
+  message directs you to check active mitigations and pending withdrawals before
+  repeating the addition;
+- a covered row conflicts or has a malformed destination: that row is omitted,
+  while others are saved and may complete;
+- a saved withdrawal does not finish: completed IDs are still listed, and the
+  rest remain pending for reconciliation.
+
+Multiple reasons are joined with `; `. A `500` before the safelist commit is
+known does not prove the entry was not saved; a lost `COMMIT` reply leaves the
+outcome unknown, with no sweep attempted. Check `GET /v1/safelist` and active
+mitigations before retrying.
 
 ```json
 {
   "withdrawn_mitigation_ids": [],
-  "withdrawal_error": "covered blackhole lookup failed; nothing was withdrawn"
+  "withdrawal_error": "Safelist saved; withdrawal recording was not confirmed, and this request attempted no deletes. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches."
 }
 ```
 

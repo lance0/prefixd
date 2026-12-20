@@ -120,6 +120,16 @@ path:
    original-actor audit and operation completion atomically. If that commit fails,
    the persisted request remains retryable.
 
+A safelist addition is a bulk withdrawal with one extra boundary. It saves every
+covered blackhole and non-host FlowSpec withdrawal intent in one transaction
+before deleting anything, checking each against the owners read under the
+lifecycle lock and its current version, POP and speaker target. Conflicting or
+malformed rows are named in `withdrawal_error` without preventing others from
+saving. After saving, the mutex is released and each saved request is completed
+in its own turn with its own bounded database budget. Completed requests are
+listed only when acknowledged; any failed delete stops that request and leaves
+the remaining durable requests for reconciliation.
+
 Enforced-mode requests remain pending in dry-run; changing modes does not supply
 remote deletion acknowledgement. Each mitigation records the mode that admitted
 it. A dry-run mitigation's withdrawal never requires real deletion, and
