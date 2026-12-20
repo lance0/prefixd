@@ -5574,7 +5574,7 @@ mod tests {
             );
         }
 
-        #[tokio::test]
+        #[tokio::test(start_paused = true)]
         async fn health_compares_export_evidence_with_peer_read_time() {
             use crate::bgp::{
                 ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
@@ -5587,13 +5587,17 @@ mod tests {
                 session_age_seconds: Some(98.3),
                 ..PeerStatus::default()
             }]));
+            let start = chrono::Utc::now();
+            let clock = Arc::new(crate::clock::ManualClock::new(start));
             let state = state(
                 OperationMode::Enforced,
                 repo.clone(),
                 speaker,
                 AuthMode::None,
-            );
-            let observed_at = chrono::Utc::now() - chrono::Duration::seconds(100);
+            )
+            .with_clock(clock.clone())
+            .unwrap();
+            let observed_at = start - chrono::Duration::seconds(100);
             let evidence = crate::domain::BlackholeExportEvidence::from_read(
                 &Ok(Some(vec![PeerExport {
                     peer_address: "192.0.2.10".into(),
@@ -5617,12 +5621,186 @@ mod tests {
             );
             *repo.health_count_delay.lock().unwrap() = std::time::Duration::from_millis(600);
             let app = crate::api::create_test_router(state);
+            let request = tokio::spawn(async move { get(&app, "/v1/health/detail").await });
+            repo.health_count_started.notified().await;
+            clock.advance(chrono::Duration::milliseconds(600));
+            tokio::time::advance(std::time::Duration::from_millis(600)).await;
+            let (_, health) = request.await.unwrap();
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(
+                health["speaker"]["blackhole_exports"]["historical"], false,
+                "{health}"
+            );
+        }
+
+        #[tokio::test]
+        async fn health_peer_observation_uses_request_start_for_export_freshness() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(98.5),
+                ..PeerStatus::default()
+            }]));
+            let start = chrono::Utc::now();
+            let clock = Arc::new(crate::clock::ManualClock::new(start));
+            let state = state(
+                OperationMode::Enforced,
+                repo,
+                speaker.clone(),
+                AuthMode::None,
+            )
+            .with_clock(clock.clone())
+            .unwrap();
+            let observed_at = start - chrono::Duration::seconds(100);
+            let evidence = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(
+                    uuid::Uuid::new_v4(),
+                    ("203.0.113.10/32".to_string(), evidence),
+                )]),
+            );
+            *speaker.peer_clock_advance.lock().unwrap() =
+                Some((clock.clone(), chrono::Duration::seconds(3)));
+            let app = crate::api::create_test_router(state);
             let (_, health) = get(&app, "/v1/health/detail").await;
             assert_eq!(health["status"], "healthy", "{health}");
             assert_eq!(
                 health["speaker"]["blackhole_exports"]["historical"], false,
                 "{health}"
             );
+        }
+
+        #[tokio::test]
+        async fn health_skips_session_comparison_when_evidence_postdates_peer_observation() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Active,
+                session_age_seconds: Some(0.0),
+                ..PeerStatus::default()
+            }]));
+            let start = chrono::Utc::now();
+            let clock = Arc::new(crate::clock::ManualClock::new(start));
+            let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None)
+                .with_clock(clock)
+                .unwrap();
+            let observed_at = start + chrono::Duration::seconds(5);
+            let evidence = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(
+                    uuid::Uuid::new_v4(),
+                    ("203.0.113.10/32".to_string(), evidence),
+                )]),
+            );
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(
+                health["speaker"]["blackhole_exports"]["historical"], false,
+                "{health}"
+            );
+        }
+
+        #[tokio::test]
+        async fn health_failed_export_refresh_after_reconnect_is_not_healthy() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(1.0),
+                ..PeerStatus::default()
+            }]));
+            let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None);
+            let now = chrono::Utc::now();
+            let observed_at = now - chrono::Duration::seconds(100);
+            let id = uuid::Uuid::new_v4();
+            let complete = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(id, ("203.0.113.10/32".to_string(), complete))]),
+            );
+            let app = crate::api::create_test_router(state.clone());
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            let failed = crate::domain::BlackholeExportEvidence::from_read(
+                &Err(crate::error::PrefixdError::Internal(
+                    "speaker unavailable".into(),
+                )),
+                None,
+                now,
+            );
+            state.export_evidence.replace(
+                now,
+                epoch,
+                std::collections::HashMap::from([(id, ("203.0.113.10/32".to_string(), failed))]),
+            );
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            assert_eq!(
+                health["speaker"]["blackhole_exports"]["historical"], true,
+                "{health}"
+            );
+            let codes: Vec<_> = health["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|reason| reason["code"].as_str().unwrap())
+                .collect();
+            assert!(codes.contains(&"blackhole_export_historical"), "{codes:?}");
         }
 
         #[tokio::test]

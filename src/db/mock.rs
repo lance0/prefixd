@@ -171,6 +171,8 @@ pub struct MockRepository {
     /// Delay the health active-mitigation count read for a peer-time test.
     #[cfg(test)]
     pub health_count_delay: Mutex<std::time::Duration>,
+    #[cfg(test)]
+    pub health_count_started: tokio::sync::Notify,
     /// Every withdrawal-ledger read fails, as an unavailable database does.
     #[cfg(test)]
     pub fail_pending_reads: std::sync::atomic::AtomicBool,
@@ -495,6 +497,8 @@ impl MockRepository {
             lookup_delay: Default::default(),
             #[cfg(test)]
             health_count_delay: Default::default(),
+            #[cfg(test)]
+            health_count_started: Default::default(),
             #[cfg(test)]
             fail_token_touches: Default::default(),
             mitigations: Mutex::new(Vec::new()),
@@ -2342,6 +2346,7 @@ impl RepositoryTrait for MockRepository {
         {
             let delay = *self.health_count_delay.lock().unwrap();
             if !delay.is_zero() {
+                self.health_count_started.notify_one();
                 tokio::time::sleep(delay).await;
             }
         }

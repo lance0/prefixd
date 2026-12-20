@@ -34,6 +34,10 @@ pub struct MockAnnouncer {
     flowspec_export_overrides: std::sync::Mutex<ExportOverrides<String>>,
     /// Test seam: every export read stalls and never completes.
     pub stall_exports: std::sync::atomic::AtomicBool,
+    /// Test seam: advance this clock during the next peer session read.
+    #[cfg(test)]
+    pub peer_clock_advance:
+        std::sync::Mutex<Option<(Arc<crate::clock::ManualClock>, chrono::Duration)>>,
 }
 
 type ExportOverrides<K = ipnet::IpNet> =
@@ -56,6 +60,8 @@ impl MockAnnouncer {
             export_overrides: Default::default(),
             flowspec_export_overrides: Default::default(),
             stall_exports: Default::default(),
+            #[cfg(test)]
+            peer_clock_advance: Default::default(),
         }
     }
 
@@ -76,6 +82,8 @@ impl MockAnnouncer {
             export_overrides: Default::default(),
             flowspec_export_overrides: Default::default(),
             stall_exports: Default::default(),
+            #[cfg(test)]
+            peer_clock_advance: Default::default(),
         }
     }
 
@@ -520,6 +528,10 @@ impl ExportObserver for MockAnnouncer {
 #[async_trait]
 impl PeerObserver for MockAnnouncer {
     async fn session_status(&self) -> Result<Vec<PeerStatus>> {
+        #[cfg(test)]
+        if let Some((clock, advance)) = self.peer_clock_advance.lock().unwrap().take() {
+            clock.advance(advance);
+        }
         Ok(self.peers.lock().unwrap().clone())
     }
 }

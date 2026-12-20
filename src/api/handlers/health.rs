@@ -211,7 +211,7 @@ fn observe_vpn_families(state: &AppState) -> Vec<VpnFamilyCapability> {
             Some(VpnFamilyCapability {
                 family,
                 status,
-                observed_at: chrono::Utc::now(),
+                observed_at: state.clock.now(),
             })
         })
         .collect()
@@ -280,7 +280,7 @@ async fn observe_daemon_health(state: &AppState) -> DaemonHealthObservation {
             version: health.version,
             uptime_seconds: Some(health.uptime_seconds),
             ready: Some(health.ready),
-            observed_at: Some(chrono::Utc::now()),
+            observed_at: Some(state.clock.now()),
         },
         _ => DaemonHealthObservation {
             status: "error".into(),
@@ -318,6 +318,9 @@ struct PeerObservation {
 }
 
 async fn observe_peers(state: &AppState) -> PeerObservation {
+    // Session age is sampled before the speaker answers. The request start is
+    // the conservative reference for comparing it with export evidence.
+    let observed_at = state.clock.now();
     let observation = match state.announcer.peer_observer() {
         // Interactive read: the adapter's durable retry budget would hold the request.
         Some(observer) => Some(
@@ -332,7 +335,6 @@ async fn observe_peers(state: &AppState) -> PeerObservation {
         ),
         None => None,
     };
-    let observed_at = chrono::Utc::now();
     match observation {
         None => PeerObservation {
             bgp_map: std::collections::HashMap::new(),
@@ -767,6 +769,16 @@ async fn health_count_query_plan_uses_live_expiry_index_with_finished_rows() {
                gen_random_uuid(), gen_random_uuid(), 'active seed',
                CASE WHEN g <= 10 THEN 'dry-run' ELSE 'enforced' END
         FROM generate_series(1, 200) g;
+        INSERT INTO mitigations (
+            mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type,
+            status, created_at, updated_at, expires_at, triggering_event_id, last_event_id,
+            reason, origin_mode
+        )
+        SELECT gen_random_uuid(), 'other-pop-' || lpad(g::text, 3, '0'), 'other-pop',
+               '198.51.100.1', 'udp_flood', '{"dst_prefix":"198.51.100.1/32"}', 'discard',
+               'active', now(), now(), now() + interval '10 minutes',
+               gen_random_uuid(), gen_random_uuid(), 'other POP active seed', 'enforced'
+        FROM generate_series(1, 5) g;
         ANALYZE mitigations;
         "#,
     )
@@ -775,7 +787,7 @@ async fn health_count_query_plan_uses_live_expiry_index_with_finished_rows() {
     .unwrap();
     let repo = crate::db::Repository::new(pool.clone());
     let counts = repo.count_active_health("test-pop").await.unwrap();
-    assert_eq!(counts.total, 200);
+    assert_eq!(counts.total, 205);
     assert_eq!(counts.non_dry_run, 190);
     let plan: Vec<(String,)> = sqlx::query_as(
         r#"

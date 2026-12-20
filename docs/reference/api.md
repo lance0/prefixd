@@ -3458,7 +3458,7 @@ credentials or URLs. Stable codes:
 | `lease_renewal_failing` | The injection lease is `renewal_failing`; see `speaker.lease`. |
 | `lease_expired` | The injection lease is `expired`; see `speaker.lease`. |
 | `lease_renewal_overdue` | Lease renewal is overdue; see `speaker.lease.renewal_overdue`. |
-| `router_session_down` | The controller is active and enforced, has active non-dry-run mitigations, read peer sessions successfully, and at least one enabled router peer is not Established; see `router_sessions.down`. |
+| `router_session_down` | The controller is active and enforced, has active non-dry-run mitigations for its own POP, read peer sessions successfully, and at least one enabled router peer is not Established; see `router_sessions.down`. |
 
 `router_sessions` summarizes the fresh peer read already performed for
 `bgp_sessions`; health adds no second peer RPC and keeps the same three-second
@@ -3471,9 +3471,9 @@ counts peers an administrator disabled and excludes them from `down` and from
 the session-down condition; `established` counts enabled Established peers.
 `down` is always a sorted list (capped at 32) of `{peer, state}` for enabled
 non-Established peers; an optional `description` is included when the backend
-reports one. The state is the FSM state, or the latch/hold name
-`max_prefix_latched`, `session_crash_latched` or `pfx_ct` (`ADMIN_STATE_PFX_CT`),
-which count as down, not disabled. rustbgpd reports
+reports one. The state is the FSM state, or the latch/hold or unknown name
+`max_prefix_latched`, `session_crash_latched`, `pfx_ct` (`ADMIN_STATE_PFX_CT`) or
+`admin_state_unknown`, which count as down, not disabled. rustbgpd reports
 `NeighborState.admin_state` (`OPERATOR_DISABLED` and `CONFIG_ADMIN_DOWN` are
 disabled; `MAX_PREFIX_LATCHED` and `SESSION_CRASH_LATCHED` are down;
 `UNSPECIFIED` is treated as enabled), ignores retention-only rows, and supplies
@@ -3485,9 +3485,11 @@ optional backend fields never invent a disabled state.
 
 `router_session_down` is added only when this controller holds the fence, its
 configured mode is `enforced`, the same bounded count read found at least one
-active non-dry-run mitigation, the fresh peer read succeeded, and an enabled
-peer is not Established (one of several is enough). With no active non-dry-run
-mitigations, `status` does not change, but `router_sessions` still reports
+active non-dry-run mitigation for this controller's POP (`pop`), the fresh peer
+read succeeded, and an enabled peer is not Established (one of several is
+enough). `active_mitigations` stays global across POPs. With no active
+non-dry-run mitigations for this POP, `status` does not change, but
+`router_sessions` still reports
 `established: 0` and the down peers; the dashboard strip/Admin health panel and
 `prefixdctl status` show "No router session established" when enabled peers
 exist but none is Established. Standby reports `standby` with empty `reasons`;

@@ -107,9 +107,12 @@ operational alerts stay silent against an old controller without the new gauges.
 ### Review router session health
 
 Detailed health now reports `degraded` with a stable `reasons` list when an
-active enforced controller has active non-dry-run mitigations and any enabled
-router peer is not Established; previously a peer that read correctly while
-down did not affect health. One down peer among several is enough. Disabled
+active enforced controller has active non-dry-run mitigations for this
+controller's POP and any enabled router peer is not Established; previously a
+peer that read correctly while down did not affect health. The
+`router_session_down` check counts only this controller's POP, while
+`active_mitigations` stays global across POPs. One down peer among several is
+enough. Disabled
 peers do not count, and configured-but-never-up peers are ordinary
 non-Established rows. The response adds `router_sessions` (counts and a capped
 sorted list of down peers with their state/description) from the existing
