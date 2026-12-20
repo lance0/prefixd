@@ -210,6 +210,41 @@ in a single recording container. The dated
 [FastNetMon Community receipt](../docs/reference/qualification/fastnetmon-community-2026-11-16.md)
 records both.
 
+## Juniper lab (vJunos-router, rustbgpd)
+
+`vjunos-rustbgpd.clab.yml` is the lab behind the [Juniper guide](../docs/how-to/juniper.md)
+and its [receipt](../docs/reference/qualification/junos-end-to-end-2026-12-20.md). It is
+run by hand, not by CI.
+
+```
+source ── ge-0/0/1 [router AS 64500] ge-0/0/2 ── FRR (AS 64510, customer blocks)
+                      ge-0/0/0
+                         └── speaker (AS 64501) ── prefixd
+```
+
+You need your own vJunos-router image, licensed from Juniper and packaged with
+[vrnetlab](https://github.com/hellt/vrnetlab). We do not supply or link one. The router
+takes 8 vCPUs, 14 GB of memory, hardware virtualization and 3 to 5 minutes to boot.
+
+1. Put your image tag in `vjunos-rustbgpd.clab.yml`, then run
+   `containerlab deploy -t lab/vjunos-rustbgpd.clab.yml`.
+2. Wait until you can log in over SSH. The container can say `unhealthy` while the
+   router still boots.
+3. Follow the guide. Its example values are this lab's values. Two things differ. Leave
+   out `docker-compose.router.yml` and use the lab file in `.env` instead:
+
+   ```text
+   COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml:lab/vjunos-rustbgpd/docker-compose.lab.yml
+   ```
+
+   That file also renames containers: in `docker compose ps`, the guide's `prefixd` is
+   `pfx-e2e-prefixd`, and its `prefixd-rustbgpd` is `pfx-e2e-rustbgpd`.
+
+4. Send the pings from the source: `docker exec pfx-e2e-source ping 203.0.113.10`.
+
+To stop, run `docker compose down -v`, then
+`containerlab destroy -t lab/vjunos-rustbgpd.clab.yml --cleanup`.
+
 ## Nokia
 
 **SR Linux.** `interop/srlinux-probe.clab.yml` peers SR Linux 25.10.1 with

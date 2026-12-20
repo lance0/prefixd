@@ -1,0 +1,429 @@
+# Block an attack on a Juniper MX router
+
+prefixd turns an attack report into a short-lived drop rule on your router. This
+guide blocks ping to **one test address**, shows you the rule on the router, and
+takes everything out again.
+
+```text
+attack report ──> prefixd ──> rustbgpd ── BGP ──> your router drops the packets
+                  decides     BGP speaker
+```
+
+The rule travels over BGP as **FlowSpec**: a small firewall filter sent as a route.
+
+## What is proven, and what is not
+
+| Tested | Not tested |
+| --- | --- |
+| One virtual MX (vJunos-router 25.4R1.12) over eBGP | Hardware, line-card filter memory, many rules |
+| Drop, rate limit, blackhole, unban, expiry and restarts, IPv4 and IPv6 | iBGP, several routers, other Junos releases |
+| At most 10.5 Mbit/s | Real attack rates |
+| Events sent with `curl` | A real detector on this exact path |
+
+The numbers are in the [test receipt](../reference/qualification/junos-end-to-end-2026-12-20.md).
+
+**prefixd cannot see whether the router kept a rule.** If the router drops or refuses
+one, prefixd still shows it as `active`. Always
+[check on the router](#6-look-in-all-three-places).
+
+## 1. Check your router first
+
+```junos
+show version
+show chassis hardware
+show chassis fpc
+show chassis network-services
+```
+
+| Look for | Why |
+| --- | --- |
+| Junos 21.2R1 or later | The router configuration uses `drop-excess`, which [Juniper added in 21.2](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/prefix-limit-edit-protocols-bgp.html). Juniper does not say whether that covers FlowSpec from the start, and we tested only 25.4R1 |
+| MPC line cards | We found no Juniper statement that older DPC cards apply FlowSpec. Treat them as unknown |
+| `Enhanced-IP` mode, for IPv6 | Juniper supports the [IPv6 protocol match](https://networkingdocs.hpe.com/documentation/en_US/junos/topics/reference/configuration-statement/flow-ipv6-edit-routing-options.html), which prefixd uses, only on MPCs in this mode |
+
+**Do not change the mode just for this test.** The change
+[needs a reboot, and ordinary DPC cards do not work in that mode](https://networkingdocs.hpe.com/documentation/us/en/software/junos/chassis/topics/topic-map/chassis-guide-tm-config-ntwrk-srvics-mode.html).
+
+To check `drop-excess` on your release, type this in configuration mode. The `?` only
+lists the choices:
+
+```junos
+set protocols bgp group PREFIXD neighbor 198.51.100.10 family inet flow prefix-limit ?
+```
+
+Then erase the line. If you entered it by mistake, `rollback 0` discards it together
+with every other uncommitted change.
+
+<details>
+<summary><code>drop-excess</code> is not in the list</summary>
+
+Upgrade, or choose one of these. We tested neither, so we give no configuration.
+
+- **`maximum` alone** only writes a log message. The router then has no limit of its
+  own, and prefixd's quota is the only one.
+- **`teardown`** closes the BGP session at the limit. **Every** rule disappears at once,
+  in the middle of an attack.
+
+</details>
+
+## 2. What you need
+
+- A Linux host with Git, `curl`, Docker and Docker Compose, and a network port in the
+  same subnet as a router interface. The BGP speaker uses the host's own address there,
+  and nothing else on the host may use port 179.
+- A private or spare AS number for the speaker.
+- Two addresses in your own block that answer ping and that no customer uses: one to
+  block, one as a control.
+- A machine on the far side of the router to ping from.
+
+## 3. Prepare prefixd
+
+```bash
+git clone https://github.com/lance0/prefixd.git
+cd prefixd
+scripts/compose-bootstrap.sh env rustbgpd
+echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml:docker-compose.router.yml' >> .env
+```
+
+The last file, `docker-compose.router.yml`, runs the speaker on the host's network. Do
+not leave it out: an eBGP router sends packets that may cross only one hop, and Docker's
+normal port forwarding is a second hop, so the session would never come up. It needs
+Docker Compose 2.24.4 or later. If the host has a firewall, allow TCP port 179 from the
+router only.
+
+The stack also uses host ports 80, 9091, 3001 and, on loopback, 9179. If 80, 9091 or 3001
+is taken, change it in `docker-compose.override.yml` as in
+[host ports](../tutorials/quickstart.md#host-ports). Add that file to the end of the
+`COMPOSE_FILE` line, or Compose ignores it, and use your port in the commands below.
+
+Replace these example values with yours, here and on the router:
+
+| Example | Meaning | Where |
+| --- | --- | --- |
+| `64501` | Speaker AS | `rustbgpd.toml`, `prefixd.yaml`, router `peer-as` |
+| `64500` | Router AS | `rustbgpd.toml` |
+| `198.51.100.10` | Speaker address: the host's own address on that subnet | `rustbgpd.toml`, `prefixd.yaml`; router `neighbor` lines |
+| `198.51.100.9` | Router address facing the speaker | `rustbgpd.toml` |
+| `2001:db8:0:10::10` | The host's own IPv6 address on that subnet | `rustbgpd.toml` |
+| `203.0.113.0/24`, `2001:db8:113::/48` | Your customer blocks | `inventory.yaml`, router `route-filter` lines |
+| `ge-0/0/2` | An interface FlowSpec must **not** filter, such as in-band management | Router |
+
+**`configs/rustbgpd.toml`**: change these lines.
+
+```toml
+[global]
+asn = 64501
+router_id = "198.51.100.10"
+
+[[neighbors]]
+address = "198.51.100.9"
+remote_asn = 64500
+description = "junos-edge"
+families = ["ipv4_flowspec", "ipv6_flowspec", "ipv4_unicast", "ipv6_unicast"]
+local_ipv6_nexthop = "2001:db8:0:10::10"
+```
+
+No IPv6 on this link? Leave out `local_ipv6_nexthop` and `"ipv6_unicast"`.
+
+**`configs/prefixd.yaml`**: change two lines.
+
+```yaml
+bgp:
+  local_asn: 64501
+  router_id: "198.51.100.10"
+```
+
+**`configs/inventory.yaml`**: replace the content. prefixd acts only on addresses listed
+here.
+
+```yaml
+customers:
+  - customer_id: cust_example
+    name: "Example Customer"
+    prefixes:
+      - "203.0.113.0/24"
+      - "2001:db8:113::/48"
+```
+
+Check the speaker file and download the images, but do not start anything yet:
+
+```bash
+docker compose run --rm --no-deps rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml
+docker compose pull
+```
+
+The first command must end with `config OK: /etc/rustbgpd/config.toml`.
+
+## 4. Configure the router, then start prefixd
+
+Do the router first.
+
+1. Open the [router configuration](../reference/vendors.md#juniper-junos--guarded-recipe),
+   replace the example values, and paste all 41 lines in configuration mode. If Junos
+   refuses any line, run `rollback 0` and start again.
+2. Do the short check that page describes. The lines accept rules only for single
+   addresses inside your blocks.
+3. Commit with a safety timer, which leaves time to start prefixd:
+
+   ```junos
+   commit check
+   commit confirmed 10
+   ```
+
+4. Start prefixd and wait until the line whose NAME is `prefixd` says `healthy`. The
+   NAME `prefixd-rustbgpd` is the speaker:
+
+   ```bash
+   docker compose up -d --no-build
+   docker compose ps
+   ```
+
+5. Create the first Admin and the access tokens. The script asks for a new password
+   twice:
+
+   ```bash
+   scripts/compose-bootstrap.sh rustbgpd
+   ```
+
+6. Paste these shortcuts into your terminal. They last until you close it:
+
+   ```bash
+   pctl() { docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl "$@" < .prefixd/cli.token; }
+   speaker() { docker compose exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock "$@"; }
+   event() {
+     printf 'header = "Authorization: Bearer %s"\n' "$(cat .prefixd/fastnetmon.token)" |
+       curl -sS -K - http://localhost/v1/events -H 'Content-Type: application/json' \
+         -d '{"timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","source":"fastnetmon","victim_ip":"'"$2"'","vector":"icmp_flood","confidence":0.9,"action":"'"$1"'"}'
+     echo
+   }
+   ```
+
+7. Check the BGP session from both sides:
+
+   ```bash
+   speaker neighbor
+   ```
+
+   ```text
+   Neighbor     AS    State       Uptime   Rx Pfx Tx Pfx  Description
+   198.51.100.9 64500 Established 00:00:15      0      0  junos-edge
+   ```
+
+   On the router, `show bgp summary` must say `Establ` for `198.51.100.10`.
+8. Now run `commit` on the router. Without it, Junos rolls back after 10 minutes.
+
+`Status: healthy` in prefixd does **not** prove that this session is up. Check the
+session itself.
+
+## 5. Block one address
+
+From the far side of the router, start a ping to the test address `203.0.113.10` and one
+to the control address `203.0.113.11`. Both must answer. Then report an attack on the
+first:
+
+```bash
+event ban 203.0.113.10
+```
+
+Look for a `mitigation_id` in the answer (shortened here):
+
+```text
+{"status":"accepted","mitigation_id":"2c7917f1-...","rules":[{"outcome":"created", ...}]}
+```
+
+**`accepted` alone is not enough.** With `"mitigation_id":null`, nothing was blocked.
+
+In our tests the ping stopped within 6 seconds. The control address must keep
+answering. The rule ends by itself after 5 minutes.
+
+## 6. Look in all three places
+
+**prefixd** decided to block:
+
+```bash
+pctl mitigations list --status active
+```
+
+**The speaker** holds the rule:
+
+```bash
+speaker flowspec
+```
+
+```text
+match [dest=203.0.113.10/32, proto==1] action [drop] from 0.0.0.0 (ipv4_flowspec)
+```
+
+**The router** has the rule and counts packets. Only this proves anything:
+
+```junos
+show route table inetflow.0
+show firewall filter __flowspec_default_inet__
+```
+
+```text
+203.0.113.10,*,proto=1/term:2
+                   *[BGP/170] 00:00:11, localpref 100, from 198.51.100.10
+
+Name                                    Bytes    Packets
+203.0.113.10,*,proto=1                    504          6
+```
+
+For IPv6, use `inet6flow.0` and `__flowspec_default_inet6__`.
+
+## 7. Unblock it
+
+```bash
+event unban 203.0.113.10
+```
+
+The answer says `"status":"withdrawn"`, and the ping returns within seconds. That is the
+whole loop.
+
+## Going to production
+
+1. **Dry run first.** prefixd then decides but sends nothing. Withdraw every active rule,
+   then follow [dry-run rollout](../cookbook/dry-run-rollout.md). To check,
+   `pctl status` must say `Mode: dry-run`. Never switch to dry run while rules are active.
+2. **Keep the two address lists equal.** A block in `inventory.yaml` that is missing from
+   the router's policy gets no protection, and prefixd does not notice.
+3. **Keep the router's limit above prefixd's quota.** The router allows 250 rules and
+   prefixd 200 (`quotas.max_active_per_pop`). Above its limit, the router drops new
+   rules. Send the router's `BGP_DROP_PREFIX_LIMIT_EXCEEDED` message to your alerting.
+4. **Review the actions** in [playbooks](../reference/configuration.md#step-selection).
+   The shipped `udp_flood` action limits traffic to 5 Mbit/s; it does not drop it all.
+5. **Protect your own addresses.** Add router and management addresses to the
+   [safelist](../reference/configuration.md#safelist).
+6. **Use HTTPS** if anything outside this host talks to prefixd. See
+   [TLS](deployment.md#tls-configuration).
+7. **Connect your detector**: [FastNetMon](detectors/fastnetmon.md) or a
+   [generic webhook](detectors/generic-webhook.md).
+
+## When it does not work
+
+| What you see | Cause and fix |
+| --- | --- |
+| Session never `Established` | Wrong AS on one side; or speaker not in the router's subnet |
+| Speaker stays at `OpenSent`, router says `Active` | [The router is next to a Docker host](troubleshooting.md#ebgp-router-next-to-a-docker-host). Add `docker-compose.router.yml` to `COMPOSE_FILE`, then run `docker compose up -d --no-build` |
+| Session stays `Idle` after router changes | With rustbgpd 0.88.0, each refused connection lengthens the speaker's wait, up to 5 minutes; `speaker neighbor 198.51.100.9 reset` ends it |
+| `accepted` with `"mitigation_id":null` | With the shipped settings: the first event for this attack has no `confidence`, or one below 0.5 |
+| `accepted_no_mitigation` | The address is not in `inventory.yaml` |
+| `accepted_no_playbook` | No playbook handles this attack type. A name prefixd does not know gets a `422` that lists the valid ones |
+| `no allowed ports for service` | The inventory limits that address to certain ports |
+| `too many ports` | A rule takes at most 5 destination ports, and nothing is blocked |
+| In prefixd, not in `inetflow.0` | Look for hidden routes with `show route table inetflow.0 hidden extensive`, then for `Prefix-limit dropped routes` in `show bgp neighbor 198.51.100.10` |
+| Hidden: `Rejected by import policy` | The block is missing from the router's policy |
+| Hidden: `Flow-route fails validation` | The `no-validate` line is missing for that family |
+| On the router, but its counter stays 0 | The traffic does not match, or enters through the excluded interface |
+| Control address is blocked too | Not this rule. Check the route to that address |
+| A rule ends late | Expiry can take one extra [reconciliation interval](../reference/configuration.md#timers), 30 seconds by default |
+
+After a rule was dropped at the limit, it does not come back by itself. See
+[what happens at the limit](../reference/vendors.md#what-happens-at-the-limit). For
+everything else, see [troubleshooting](troubleshooting.md).
+
+## Optional: blackholes
+
+A blackhole drops **all** traffic to one address, good and bad. Use it when the attack
+fills your links and one address must be given up. Only an Admin can create one by hand,
+and it needs rustbgpd.
+
+You already have the four `families`, `local_ipv6_nexthop` and the router side. Two
+things are left.
+
+1. Add this to `configs/prefixd.yaml`. The router replaces these next hops with its own
+   discard, so they need no route:
+
+   ```yaml
+   blackhole:
+     enabled: true
+     next_hop_ipv4: 192.0.2.66
+     next_hop_ipv6: "2001:db8::66"
+   ```
+
+   ```bash
+   docker compose up -d --no-build --force-recreate --no-deps prefixd-rustbgpd
+   ```
+
+   The restart can take a minute.
+
+2. Once `docker compose ps` says `healthy` for `prefixd` again, create an Admin token
+   that ends after an hour:
+
+   ```bash
+   (umask 077; docker compose exec -T prefixd-rustbgpd prefixdctl tokens create \
+     --name blackhole-test --scope admin --expires-in 1h > .prefixd/admin.token)
+   ```
+
+Blackhole the test address. You must type it twice:
+
+```bash
+printf 'header = "Authorization: Bearer %s"\n' "$(cat .prefixd/admin.token)" |
+  curl -sS -K - http://localhost/v1/mitigations -H 'Content-Type: application/json' \
+    -d '{"reason":"blackhole test","victim_ip":"203.0.113.10","confirm_victim_ip":"203.0.113.10",
+         "action":"blackhole","ttl_seconds":600}'
+```
+
+On the router, the route must say `Discard`:
+
+```junos
+show route 203.0.113.10/32 exact
+```
+
+Blackholes do not appear in the FlowSpec tables or counters. Remove it with its ID from
+`pctl mitigations list --status active`:
+
+```bash
+pctl mitigations withdraw <id> --reason "test done"
+```
+
+**If prefixd stops, a blackhole stays on the router**, unless you turn on
+[leased blackholes](../reference/configuration.md#leased-blackholes).
+
+## Take it out again
+
+Keep this order. Do not start by stopping prefixd.
+
+1. Stop your detector from sending events.
+2. Withdraw every active rule:
+
+   ```bash
+   pctl mitigations list --status active
+   pctl mitigations withdraw <id> --reason "taking FlowSpec out"
+   ```
+
+3. Check that nothing is left: the list in step 2 says `No mitigations found.`, which
+   covers blackholes too, `speaker flowspec` says `No FlowSpec routes`, and `inetflow.0`
+   and `inet6flow.0` are empty on the router.
+4. Remove the router configuration. Use your own interface name. The two
+   `routing-options` lines delete **all** flow settings, so if you had others, delete only
+   `term-order` and `interface-group`:
+
+   ```junos
+   delete protocols bgp group PREFIXD
+   delete policy-options policy-statement PREFIXD-IN
+   delete policy-options policy-statement PREFIXD-OUT
+   delete policy-options community PREFIXD-BLACKHOLE
+   delete policy-options community PREFIXD-NO-EXPORT
+   delete routing-options flow
+   delete routing-options rib inet6.0 flow
+   delete interfaces ge-0/0/2 unit 0 family inet filter group
+   delete interfaces ge-0/0/2 unit 0 family inet6 filter group
+   commit check
+   commit
+   ```
+
+5. Outside configuration mode, this must print nothing of prefixd's. An empty
+   `rib inet6.0;` can stay under `routing-options`; it is harmless:
+
+   ```junos
+   show configuration | display set | match "PREFIXD|flow|filter group"
+   ```
+
+6. Stop the stack with `docker compose down`. To delete its data too, add `-v` and delete
+   `.prefixd/`, which holds the token files, and `.env`.
+
+If only prefixd stops, rustbgpd removes the FlowSpec rules about a minute after prefixd
+has stopped; stopping can take another 30 seconds. Rules with time left come back when
+prefixd starts again. **With the other supported speaker, GoBGP, they stay on the router with no
+time limit.**
