@@ -6,6 +6,7 @@
 use super::*;
 use crate::bgp::{BlackholeSpeaker, FlowSpecReader};
 use crate::domain::MitigationStatus;
+use crate::observability::metrics::METRICS_TEST_LOCK;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -84,6 +85,8 @@ async fn create(f: &Fixture, origin: &str) -> (StatusCode, Value) {
 /// The next turn installs it once. The control admits in a live turn.
 #[tokio::test]
 async fn a_committed_admission_is_not_announced_after_its_turn() {
+    // Reconciling with blackholes enabled sets process-wide gauges.
+    let _metrics = METRICS_TEST_LOCK.lock().await;
     for origin in CREATIONS {
         for end in [None, Some(false), Some(true)] {
             let case = format!("{origin}, {end:?}");
@@ -458,6 +461,8 @@ async fn a_bulk_withdrawal_stops_at_the_end_of_its_turn() {
 /// the answer stays 201 and names what was completed before the turn ended.
 #[tokio::test]
 async fn a_safelist_addition_stops_withdrawing_at_the_end_of_its_turn() {
+    // Reconciling with blackholes enabled sets process-wide gauges.
+    let _metrics = METRICS_TEST_LOCK.lock().await;
     for lost in [false, true] {
         let f = api();
         let mut covered = Vec::new();
