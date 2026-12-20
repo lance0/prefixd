@@ -1131,6 +1131,64 @@ mod tests {
         );
         assert!(audits(&repo).await.is_empty());
     }
+    #[tokio::test(start_paused = true)]
+    async fn lifetime_timeout_logs_no_change_but_keeps_the_public_retry_guidance() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let state = state(
+            Arc::new(MockRepository::new()),
+            Arc::new(MockAnnouncer::new()),
+            |_| {},
+        );
+        let id = uuid::Uuid::new_v4();
+        let _held = state.mitigation_lock.lock().await;
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/mitigations/{id}/extend"))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"ttl_seconds":600,"reason":"ongoing"}"#))
+            .unwrap();
+        let logs = crate::test_support::CapturedLogs::default();
+        let _capture = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let response = crate::api::create_test_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            body["error"],
+            "internal error: lifetime update outcome unavailable; refresh mitigation and audit before retrying"
+        );
+        let text = logs.text();
+        assert_eq!(
+            text.matches("database work timed out before commit")
+                .count(),
+            1,
+            "{text}"
+        );
+        assert!(
+            !text.contains("lifetime update outcome unavailable"),
+            "{text}"
+        );
+        let identity = format!("mitigation_id={id}");
+        assert!(
+            text.lines().any(|line| line.contains(&identity)
+                && line.contains("lifetime update timed out; no change saved")),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn preparation_timeout_releases_lifecycle_lock_without_waiting_for_inventory() {
         let repo = Arc::new(MockRepository::new());

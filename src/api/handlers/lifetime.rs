@@ -96,7 +96,11 @@ pub async fn extend_mitigation(
                 PrefixdError::DatabaseBudgetExceeded
                 | PrefixdError::Database(_)
                 | PrefixdError::Internal(_) => {
-                    tracing::error!(mitigation_id = %id, %error, "lifetime update outcome unavailable");
+                    if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
+                        tracing::error!(mitigation_id = %id, "lifetime update timed out; no change saved");
+                    } else {
+                        tracing::error!(mitigation_id = %id, %error, "lifetime update outcome unavailable");
+                    }
                     PrefixdError::Internal(
                         "lifetime update outcome unavailable; refresh mitigation and audit before retrying".into(),
                     )

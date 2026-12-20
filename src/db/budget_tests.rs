@@ -185,6 +185,7 @@ async fn blocked_operation(occupied: bool, write: bool) {
             .unwrap();
     }
     let view = scoped(&single, DbBudget::new(None, Duration::from_secs(1)));
+    let (logs, _capture) = capture_timeouts();
     let mut call = std::pin::pin!(async {
         if write {
             view.begin_withdrawal(&request, None).await.map(|_| ())
@@ -216,6 +217,12 @@ async fn blocked_operation(occupied: bool, write: bool) {
         ),
         "write={write}, occupied={occupied}: {polled:?}"
     );
+    let (operation, phase) = if write {
+        ("begin_withdrawal", "prepare")
+    } else {
+        ("get_mitigation", "read")
+    };
+    assert_timeout(&logs, operation, phase, "client_deadline");
     blocker.rollback().await.unwrap();
     wait_app_idle(&pool, APP).await;
     original_pool_settings(&single).await;
@@ -340,6 +347,7 @@ async fn lifetime_queue_and_reads_expire_at_the_absolute_deadline_without_writes
             .await
             .unwrap();
 
+        let (logs, _capture) = capture_timeouts();
         let guard = state.mitigation_lock.lock().await;
         let mut run = Box::pin(crate::domain::extend_flowspec_lifetime(
             &state,
@@ -400,6 +408,12 @@ async fn lifetime_queue_and_reads_expire_at_the_absolute_deadline_without_writes
             "{block}: {outcome:?}"
         );
         assert!(state.mitigation_lock.try_lock().is_ok());
+        assert_timeout(
+            &logs,
+            "extend_flowspec_lifetime",
+            "prepare",
+            "client_deadline",
+        );
         write_blocker.rollback().await.unwrap();
         wait_app_idle(&pool, LIFETIME_APP).await;
 
@@ -425,6 +439,20 @@ async fn lifetime_queue_and_reads_expire_at_the_absolute_deadline_without_writes
         assert_eq!(extend_audits(&pool, id).await, 1, "{block}");
     }
     lifecycle.close().await;
+}
+
+fn capture_timeouts() -> (
+    crate::test_support::CapturedLogs,
+    tracing::subscriber::DefaultGuard,
+) {
+    let logs = crate::test_support::CapturedLogs::default();
+    let guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    (logs, guard)
 }
 
 fn assert_timeout(
@@ -467,13 +495,7 @@ async fn withdrawal_server_statement_timeout_is_logged_once() {
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let logs = crate::test_support::CapturedLogs::default();
-    let _guard = crate::test_support::capture(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let (logs, _capture) = capture_timeouts();
     let result = crate::domain::request_withdrawal_at(
         repo.as_ref(),
         &row,
@@ -517,13 +539,7 @@ async fn lifetime_server_lock_timeout_is_logged_once() {
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let logs = crate::test_support::CapturedLogs::default();
-    let _guard = crate::test_support::capture(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let (logs, _capture) = capture_timeouts();
     let result =
         crate::domain::extend_flowspec_lifetime(&state, id, 600, "alice".into(), "ongoing".into())
             .await;
@@ -547,13 +563,7 @@ async fn lifetime_read_pool_timeout_is_logged_once() {
         .unwrap();
     let state = lifetime_state(&single);
     let _held = single.acquire().await.unwrap();
-    let logs = crate::test_support::CapturedLogs::default();
-    let _guard = crate::test_support::capture(
-        tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let (logs, _capture) = capture_timeouts();
     let result = crate::domain::extend_flowspec_lifetime(
         &state,
         Uuid::new_v4(),
