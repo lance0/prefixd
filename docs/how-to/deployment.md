@@ -938,7 +938,7 @@ server {
     set $dashboard dashboard:3000;
     set $api prefixd:8080;
 
-    location /v1/ {
+    location = /v1/ws/feed {
         proxy_pass http://$api;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
@@ -949,6 +949,31 @@ server {
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_read_timeout 86400s;
+    }
+
+    # The dashboard enforces its own browser deadlines (60 s default; 60 s +
+    # 3 s per bulk target, up to 290 s; 70 s for alert tests). This 600 s proxy
+    # timeout sits above them and still bounds other clients.
+    location /v1/ {
+        proxy_pass http://$api;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_read_timeout 600s;
+    }
+
+    location /api/prefixd/ {
+        proxy_pass http://$dashboard;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_read_timeout 600s;
     }
 
     location / {
@@ -969,6 +994,16 @@ server {
     return 301 https://$host$request_uri;
 }
 ```
+
+The dashboard ends API requests itself: 60 seconds by default, 60 seconds plus
+3 seconds per target, up to 290 seconds, for a bulk withdrawal, and 70 seconds
+for an alert destination test. The WebSocket route keeps the long read
+timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations use a
+600-second read timeout so nginx does not cut those requests off first and can
+still bound other clients. If you keep your own nginx configuration, add the
+`/api/prefixd/` location with the same read timeout; otherwise large bulk
+withdrawals are cut off after the proxy's 60-second default and shown as
+unknown. Splitting the WebSocket route is optional for your own configuration.
 
 With nginx built against OpenSSL 3.5 or later, this matches the native
 listener: TLS 1.3 only, the same key exchange groups, and OpenSSL's default

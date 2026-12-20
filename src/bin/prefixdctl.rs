@@ -6,6 +6,8 @@ use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
 
+#[path = "prefixdctl/rollback.rs"]
+mod rollback;
 #[path = "prefixdctl/update.rs"]
 mod update;
 
@@ -94,6 +96,10 @@ enum Commands {
 
     /// Show applied database migrations (requires DATABASE_URL)
     Migrations,
+
+    /// Preview only: compare a stopped schema 028 source with a restored 027 database.
+    /// Reads PREFIXD_ROLLBACK_SOURCE_URL and DATABASE_URL. Does not apply a rollback.
+    Rollback,
 
     /// Send a corroborating signal (ADR 021). Source must be configured
     /// with mode=corroborating in correlation.yaml.
@@ -1026,7 +1032,18 @@ const REMOVED_TOKEN_ENV: &str = "PREFIXD_API_TOKEN";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut cli = Cli::parse();
+    let mut cli = Cli::try_parse().unwrap_or_else(|error| {
+        // Clap normally echoes unexpected arguments. Never echo a misplaced
+        // database URL, including when the caller used an unsupported flag.
+        if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "rollback") {
+            clap::Error::raw(
+                clap::error::ErrorKind::InvalidValue,
+                "invalid rollback arguments\n\nUsage: prefixdctl [OPTIONS] rollback\n",
+            )
+            .exit();
+        }
+        error.exit()
+    });
     // A blank or whitespace-only token or cookie, such as `PREFIXD_TOKEN=`, is
     // unset: it is no credential to send and conflicts with no other source.
     cli.token = cli.token.filter(|token| !token.trim().is_empty());
@@ -1071,7 +1088,11 @@ async fn main() -> ExitCode {
     // Don't consume a `tokens verify` secret on stdin or require a token file.
     let no_token = matches!(
         cli.command,
-        Commands::Operators(_) | Commands::Tokens(_) | Commands::Migrations | Commands::Update(_)
+        Commands::Operators(_)
+            | Commands::Tokens(_)
+            | Commands::Migrations
+            | Commands::Rollback
+            | Commands::Update(_)
     );
     let token = match &cli.token_file {
         Some(_) if no_token => None,
@@ -1108,6 +1129,7 @@ async fn main() -> ExitCode {
             }
             Commands::Reload => cmd_reload(&client(cli.api)?, format).await,
             Commands::Migrations => cmd_migrations(format).await,
+            Commands::Rollback => rollback::preview(format).await,
             Commands::SendCorroborator {
                 source,
                 vector,

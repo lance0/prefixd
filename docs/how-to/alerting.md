@@ -672,5 +672,13 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
 - **No actor in the payload.** Alerts do not say which operator, detector or
   controller task caused the change. Use the audit log; naming the origin and
   actor in alerts is planned.
+- **Trigger and resolve ordering is best effort.** For PagerDuty and Opsgenie,
+  a withdrawal or expiry stops pending retries of that mitigation's trigger at
+  the same destination, and the resolve waits for a trigger request already in
+  flight before it is sent. A trigger request that timed out may still arrive
+  at the provider after the resolve. The ordering state is in memory: a
+  controller restart or configuration reload starts fresh, so a trigger retry
+  from before the reload is not stopped by a later resolve. Chat and generic
+  destinations do not order their messages.
 - **No router evidence.** An alert reports the controller's decision, not that
   a router installed or enforced the rule.

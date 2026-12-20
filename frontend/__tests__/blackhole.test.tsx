@@ -5,8 +5,8 @@ import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
-import type { Mitigation } from "@/lib/api"
-import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { DEFAULT_REQUEST_TIMEOUT_MS, type Mitigation } from "@/lib/api"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -184,5 +184,60 @@ describe("blackhole creation", () => {
     fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" })
     await waitFor(() => expect(close).toHaveBeenCalledWith(false))
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it.each([502, 504])("reports HTTP %i on create as unknown", async (status) => {
+    controller.route("POST", "/v1/mitigations", () => new Response("gateway error", { status }))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Victim IP/, "203.0.113.10")
+    fill(/^Reason/, "volumetric attack")
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error/)
+  })
+
+  it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s create response as unknown", async (_label, body) => {
+    controller.route("POST", "/v1/mitigations", () => new Response(body, { status: 200 }))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Victim IP/, "203.0.113.10")
+    fill(/^Reason/, "volumetric attack")
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error|Cannot read/)
+  })
+
+  it("reports an unanswered create as an unknown outcome and lets the operator close the dialog", async () => {
+    vi.useFakeTimers()
+    const timeout = timeoutWithTestClock()
+    const pending = deferred<Response>()
+    controller.route("POST", "/v1/mitigations", () => pending.promise)
+    const close = vi.fn()
+
+    try {
+      renderApp(<BlackholeDialog open onOpenChange={close} />, { withoutAuth: true })
+      fill(/^Victim IP/, "203.0.113.10")
+      fill(/^Reason/, "volumetric attack")
+      fill(/to confirm/, "203.0.113.10")
+      fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+      await act(async () => {})
+      expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled()
+
+      await act(() => vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS))
+      const alert = screen.getByRole("alert")
+      expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+      expect(alert).not.toHaveTextContent(/Failed to create|failed/i)
+      expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled()
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+      expect(close).toHaveBeenCalledWith(false)
+    } finally {
+      timeout.mockRestore()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
   })
 })

@@ -5,6 +5,42 @@ import { recordApiResponse } from "./freshness"
 // This allows the dashboard to work on any host without hardcoded URLs
 const API_BASE = "/api/prefixd"
 
+/**
+ * Default browser request deadline, matching nginx's old 60-second proxy
+ * default. Bulk withdrawals run one bounded speaker call per target, so they
+ * get 60 seconds plus 3 seconds per target, capped at 290 seconds. The Next.js
+ * proxy uses Node's fetch, whose undici headersTimeout defaults to 300 seconds
+ * (Node.js 26.12.0), so a longer deadline would never be reached. Alert
+ * destination tests can take up to 66 seconds and get 70 seconds.
+ */
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
+export const BULK_WITHDRAW_TARGET_TIMEOUT_MS = 3_000
+export const MAX_BULK_WITHDRAWAL_TIMEOUT_MS = 290_000
+export const ALERT_TEST_TIMEOUT_MS = 70_000
+
+export function bulkWithdrawalTimeoutMs(targetCount: number): number {
+  return Math.min(
+    DEFAULT_REQUEST_TIMEOUT_MS + BULK_WITHDRAW_TARGET_TIMEOUT_MS * targetCount,
+    MAX_BULK_WITHDRAWAL_TIMEOUT_MS,
+  )
+}
+
+export const REQUEST_OUTCOME_UNKNOWN_MESSAGE =
+  "The controller did not answer. The outcome is unknown; refresh before retrying."
+
+/** A request whose complete response never arrived, so its outcome is unknown. */
+export class UnansweredRequestError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "UnansweredRequestError"
+  }
+}
+
+const REQUEST_TIMEOUT_READ = "The controller did not answer before the request deadline."
+
+const REQUEST_TIMEOUT_MUTATION =
+  "The controller did not answer before the request deadline. The outcome is unknown; refresh before retrying."
+
 export interface VpnScopeIdentity {
   family: "ipv4" | "ipv6"
   rd: string
@@ -483,6 +519,7 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
 
   const url = `${API_BASE}${endpoint}`
   const method = options?.method || "GET"
+  const signal = options?.signal ?? AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS)
   
   // Only cache GET requests (client-swr-dedup pattern)
   if (method === "GET") {
@@ -494,7 +531,7 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
       return cached as Promise<T>
     }
     
-    const request = doFetch<T>(url, { ...options, headers })
+    const request = doFetch<T>(url, { ...options, headers, signal })
     request.then(() => recordApiResponse(true), () => recordApiResponse(false))
 
     const promise = request.finally(() => {
@@ -506,7 +543,7 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
     return promise
   }
 
-  return doFetch<T>(url, { ...options, headers })
+  return doFetch<T>(url, { ...options, headers, signal })
 }
 
 /** HTTP errors use the existing API error prefix; transport errors have no status. */
@@ -516,31 +553,90 @@ export function apiErrorStatus(error: Error): number | null {
   return match ? Number(match[1]) : null
 }
 
+/** Only an unanswered request or a proxy failure can leave a mutation's outcome unknown. */
+export function requestOutcomeUnknown(error: Error): boolean {
+  const status = apiErrorStatus(error)
+
+  if (status !== null) return status === 502 || status === 504
+
+  return error instanceof UnansweredRequestError
+}
+
+function requireMutationField<T extends object, K extends keyof T>(
+  response: T | null,
+  field: K,
+  present: (value: T[K]) => boolean = (value) => value !== undefined && value !== null,
+): T {
+  if (response === null || response === undefined) {
+    throw new UnansweredRequestError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+  }
+
+  if (!present(response[field])) {
+    throw new UnansweredRequestError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+  }
+
+  return response
+}
+
+/** One wording for single and bulk withdrawals whose outcome is unknown. */
+export function withdrawalUnknownOutcomeMessage(count: number): string {
+  return `No response arrived from the controller. The outcome is unknown for ${count} target${count === 1 ? "" : "s"} in this attempt.`
+}
+
 /** True only for a 404 from the API, so a failed request is never shown as "not found". */
 export function isNotFound(error: Error): boolean {
   return error.message.startsWith("API error 404:")
 }
 
 async function doFetch<T>(url: string, options: RequestInit): Promise<T> {
-  const res = await fetch(url, {
-    ...options,
-    credentials: "include", // Send session cookies for hybrid auth
-  })
+  const method = options.method || "GET"
+  const mutation = method !== "GET" && method !== "HEAD"
+  const timeoutMessage = mutation ? REQUEST_TIMEOUT_MUTATION : REQUEST_TIMEOUT_READ
+  let res: Response
+
+  try {
+    res = await fetch(url, {
+      ...options,
+      credentials: "include", // Send session cookies for hybrid auth
+    })
+  } catch (error) {
+    if (options.signal?.aborted === true) throw new UnansweredRequestError(timeoutMessage)
+    throw new UnansweredRequestError(error instanceof Error && error.message ? error.message : timeoutMessage)
+  }
 
   if (!res.ok) {
     if (res.status === 401 && typeof window !== "undefined") {
       dispatchAuthExpired()
     }
 
-    const error = await res.text()
+    let error = "response body unreadable"
+
+    try {
+      error = await res.text()
+    } catch {
+      // Keep the status-derived error even when the error body cannot be read.
+    }
+
     throw new Error(`API error ${res.status}: ${error}`)
   }
 
-  const text = await res.text()
+  let text: string
 
-  // SAFETY: T is the controller's documented response type for this endpoint. The
-  // dashboard trusts its own controller and does not re-validate responses.
-  return (text.trim() ? JSON.parse(text) : null) as T
+  try {
+    text = await res.text()
+  } catch {
+    if (mutation) throw new UnansweredRequestError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+    throw new Error("Could not read the controller response.")
+  }
+
+  try {
+    // SAFETY: T is the controller's documented response type for this endpoint. The
+    // dashboard trusts its own controller and does not re-validate responses.
+    return (text.trim() ? JSON.parse(text) : null) as T
+  } catch {
+    if (mutation) throw new UnansweredRequestError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+    throw new Error("Could not parse the controller response.")
+  }
 }
 
 export async function getHealth(): Promise<PublicHealthResponse> {
@@ -679,10 +775,12 @@ export interface CreateBlackholeRequest {
 
 /** Admin-only manual blackhole (ADR 027). Operator sessions and operator tokens get 403. */
 export async function createBlackhole(request: CreateBlackholeRequest): Promise<Mitigation> {
-  return fetchApi<Mitigation>("/v1/mitigations", {
+  const response = await fetchApi<Mitigation>("/v1/mitigations", {
     method: "POST",
     body: JSON.stringify({ ...request, action: "blackhole" }),
   })
+
+  return requireMutationField(response, "mitigation_id")
 }
 
 export interface CreateFlowSpecRequest {
@@ -880,9 +978,17 @@ export function parseFlowSpecAdmissionPreview(value: JsonValue, status: number):
 type FlowSpecAdmissionRequest = CreateFlowSpecRequest | { scope: string; rule: CreateFlowSpecRequest } | SourceOnlyVpnRequest
 
 async function previewAdmission(path: string, request: FlowSpecAdmissionRequest): Promise<FlowSpecAdmissionPreview> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
-  })
+  const signal = AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS)
+  let response: Response
+
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request), signal,
+    })
+  } catch (error) {
+    if (signal.aborted) throw new Error(REQUEST_TIMEOUT_READ)
+    throw error
+  }
 
   if (response.status === 401 && typeof window !== "undefined") dispatchAuthExpired()
   const body = await response.text()
@@ -940,14 +1046,18 @@ export async function createVpnFlowSpec(scope: string, rule: CreateFlowSpecReque
 
   if (rule.action === "mark" && (preview.candidate?.action.action_type !== "mark" || preview.candidate.action.dscp !== rule.dscp)) throw new Error("The controller did not acknowledge the requested DSCP marking action.")
 
-  return fetchApi<Mitigation>("/v1/vpn/mitigations", { method: "POST", body: JSON.stringify({ scope, rule }) })
+  const response = await fetchApi<Mitigation>("/v1/vpn/mitigations", { method: "POST", body: JSON.stringify({ scope, rule }) })
+
+  return requireMutationField(response, "mitigation_id")
 }
 
 export async function createSourceOnlyVpn(request: SourceOnlyVpnRequest): Promise<Mitigation> {
   if (request.confirm_destination_any !== true) throw new Error("Confirm that this rule affects every destination in the VPN.")
   requireVpnAcknowledgement(await previewSourceOnlyVpn(request), request.scope, true)
 
-  return fetchApi<Mitigation>("/v1/vpn/source-rules", { method: "POST", body: JSON.stringify(request) })
+  const response = await fetchApi<Mitigation>("/v1/vpn/source-rules", { method: "POST", body: JSON.stringify(request) })
+
+  return requireMutationField(response, "mitigation_id")
 }
 
 /** Manual FlowSpec rule; the controller applies the same guardrails as playbooks. */
@@ -955,17 +1065,26 @@ export async function createMitigation(request: CreateFlowSpecRequest): Promise<
   // Older controllers ignore unknown request fields. Never send a source
   // constraint unless a fresh capability read confirms it will be preserved.
   if (request.src_prefix !== undefined) {
-    const health = await getHealthDetail()
+    let health: HealthResponse
+
+    try {
+      health = await getHealthDetail()
+    } catch (error) {
+      const reason = error instanceof Error && error.message ? error.message : "capability check failed"
+      throw new Error(`Could not check source prefix support: ${reason}`)
+    }
 
     if (health.speaker?.capabilities.flowspec_match?.source_prefix !== true) {
       throw new Error("This controller does not support source prefix matching. Upgrade the controller before creating this rule.")
     }
   }
 
-  return fetchApi<Mitigation>("/v1/mitigations", {
+  const response = await fetchApi<Mitigation>("/v1/mitigations", {
     method: "POST",
     body: JSON.stringify(request),
   })
+
+  return requireMutationField(response, "mitigation_id")
 }
 
 export interface ExtendMitigationResponse {
@@ -976,10 +1095,12 @@ export interface ExtendMitigationResponse {
 
 /** Update saved lifetime only; router enforcement remains independently observed. */
 export async function extendMitigation(id: string, ttl_seconds: number, reason: string): Promise<ExtendMitigationResponse> {
-  return fetchApi<ExtendMitigationResponse>(`/v1/mitigations/${encodeURIComponent(id)}/extend`, {
+  const response = await fetchApi<ExtendMitigationResponse>(`/v1/mitigations/${encodeURIComponent(id)}/extend`, {
     method: "POST",
     body: JSON.stringify({ ttl_seconds, reason }),
   })
+
+  return requireMutationField(response, "extended")
 }
 
 export interface BulkWithdrawResult {
@@ -995,10 +1116,13 @@ export interface BulkWithdrawResponse {
 }
 
 export async function bulkWithdrawMitigations(ids: string[], reason: string): Promise<BulkWithdrawResponse> {
-  return fetchApi<BulkWithdrawResponse>("/v1/mitigations/withdraw", {
+  const response = await fetchApi<BulkWithdrawResponse>("/v1/mitigations/withdraw", {
     method: "POST",
     body: JSON.stringify({ mitigation_ids: ids, reason }),
+    signal: AbortSignal.timeout(bulkWithdrawalTimeoutMs(ids.length)),
   })
+
+  return requireMutationField(response, "results", Array.isArray)
 }
 
 export interface BulkAcknowledgeResult {
@@ -1579,7 +1703,10 @@ export async function getAlertingConfig(): Promise<AlertingConfigResponse> {
 }
 
 export async function testAlerting(): Promise<AlertingTestResponse> {
-  return fetchApi<AlertingTestResponse>("/v1/config/alerting/test", { method: "POST" })
+  return fetchApi<AlertingTestResponse>("/v1/config/alerting/test", {
+    method: "POST",
+    signal: AbortSignal.timeout(ALERT_TEST_TIMEOUT_MS),
+  })
 }
 
 export interface UpdateAlertingRequest {
@@ -1622,6 +1749,7 @@ export async function getIncidentReport(params: { mitigation_id?: string; ip?: s
 
   const res = await fetch(`${API_BASE}/v1/reports/incident?${searchParams}`, {
     credentials: "include",
+    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
   })
 
   if (!res.ok) {

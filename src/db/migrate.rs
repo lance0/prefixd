@@ -177,7 +177,7 @@ const TRACKING_VERSION: i32 = 4;
 /// `pg_advisory_lock` key for the bootstrap: `prefixdm` in the single-bigint
 /// form, which cannot collide with the two-integer repository quota lock or a
 /// per-owner fence key.
-const LOCK_KEY: i64 = 0x7072_6566_6978_646d;
+pub const LOCK_KEY: i64 = 0x7072_6566_6978_646d;
 
 /// How long a start waits for another instance's bootstrap before failing
 /// instead of hanging. A crashed instance releases the lock with its session,

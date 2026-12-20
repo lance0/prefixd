@@ -151,7 +151,7 @@ describe("complete mitigation navigation", () => {
       fireEvent.click(screen.getByRole("button", { name: "Next" }))
       await act(() => vi.advanceTimersByTimeAsync(0))
       fireEvent.click(screen.getByRole("checkbox", { name: "Select mitigation 203.0.113.21" }))
-      fireEvent.click(screen.getByRole("button", { name: "Withdraw all" }))
+      fireEvent.click(screen.getByRole("button", { name: "Withdraw selected (1)" }))
       served = rows.slice(0, 20)
       await act(() => vi.advanceTimersByTimeAsync(5000))
       expect(screen.getByRole("alertdialog")).toHaveTextContent("1 FlowSpec rule")

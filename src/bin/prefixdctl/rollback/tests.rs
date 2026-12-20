@@ -1,0 +1,77 @@
+use super::*;
+use chrono::Duration;
+
+#[test]
+fn clock_gate_is_strict_in_both_directions() {
+    let now = Time::from_timestamp(1_800_000_000, 0).unwrap();
+    let hour = Duration::hours(1);
+    let tick = Duration::microseconds(1);
+    for (s, t, h, blocked) in [
+        (now, now + Duration::seconds(5), now, false),
+        (now, now, now - hour + tick, false),
+        (now, now, now - hour, true),
+        (now + hour, now, now, true),
+        (now, now + hour, now, true),
+        (now - hour, now, now, true),
+        (now, now - hour, now, true),
+        (now, now, now + hour, true),
+        (now - hour / 2, now + hour / 2, now, true),
+    ] {
+        let mut report = Report::default();
+        report.check_clocks(s, t, h);
+        assert_eq!(!report.blockers.is_empty(), blocked, "{s} {t} {h}");
+    }
+}
+
+#[test]
+fn forced_deadlines_never_advance_and_host_must_be_strictly_later() {
+    let now = Time::from_timestamp(1_800_000_000, 0).unwrap();
+    let transaction = now + Duration::seconds(5);
+    let margin = transaction - Duration::hours(1);
+    let early = now - Duration::hours(2);
+    let future = now + Duration::hours(4);
+    let mut report = Report::default();
+    for (expiry, created, expected) in [
+        (future, now, margin),
+        (future, early, early),
+        (early, now, early),
+    ] {
+        let deadline = routes::forced_deadline(expiry, created, transaction);
+        assert_eq!(deadline, expected);
+        report.force(deadline);
+    }
+    assert_eq!(report.latest, Some(margin));
+    for (offset, blocked) in [(-1, true), (0, true), (1, false)] {
+        report.blockers.clear();
+        report.check_clocks(now, now, margin + Duration::microseconds(offset));
+        assert_eq!(
+            report
+                .blockers
+                .iter()
+                .any(|b| b.message == "forced expiry is not past on this host"),
+            blocked
+        );
+    }
+}
+
+#[test]
+fn warnings_do_not_block_and_both_formats_show_the_manual_response() {
+    let mut report = Report::default();
+    let id = Uuid::from_u128(7);
+    report.warn("edge", id);
+    for format in [OutputFormat::Json, OutputFormat::Table] {
+        let mut bytes = Vec::new();
+        report.write(format, &mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        for expected in [
+            "preview only; nothing changed",
+            "no blockers found",
+            "edge",
+            &id.to_string(),
+            "manual rule",
+            "after reopening alert delivery",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+}
