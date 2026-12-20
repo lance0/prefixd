@@ -107,9 +107,10 @@ original fence epoch immediately before committing. Keep the transaction-local
 settings until the transaction ends.
 
 Do not charge speaker calls or `COMMIT`. Do not put a new timeout around a
-handler or an in-flight commit, except for the refusal audits above. A lost acknowledgment does not prove a
-rollback. Keep the existing safeguards for uncertain detector unban commits,
-including the conservative lease bound in ADR 036.
+handler or an in-flight commit, except for the refusal audits above. A lost
+acknowledgment does not prove a rollback. Keep the existing safeguards for
+uncertain detector unban commits, including the conservative lease bound in
+ADR 036.
 
 ### Withdrawal and partial progress
 

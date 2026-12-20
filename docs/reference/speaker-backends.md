@@ -631,19 +631,20 @@ for completion or a speaker audit. With the server cleanup margin, about
 
 A failed read does not authorize a repair or cleanup. Other candidates get
 independent turns. A saved withdrawal resumes with the delete checks on the
-next pass. If even those checks take too long every time, the route can
-remain installed and every pass can fail. Check
-`prefixd_reconciliation_runs_total{status="error"}` and the `operation`, `phase`,
-`elapsed_ms` and `cause` in `database work timed out before commit`. Look for
-pool contention, lock waits and slow active-owner scans. A failed safelist read
-while checking a present blackhole is a run error and does not increment
-`prefixd_reconciliation_repairs_total`: only a speaker mutation attempt counts
-as a repair. A missing commit reply is logged as `database commit outcome
-unknown` with the `operation` and the mitigation ID, or the event or signal
-group ID as `target_id`; check the stored state and audit. In the expiry pass, the warning `withdrawal completion not
-confirmed` can follow it with the mitigation and operation IDs. An orphan
-delete can succeed without an audit if recording it fails; check the local RIB
-before intervening. An audit failure does not undo an accepted add.
+next pass. If even those checks take too long every time, the route can remain
+installed and every pass can fail. Check
+`prefixd_reconciliation_runs_total{status="error"}` and the `operation`,
+`phase`, `elapsed_ms` and `cause` in `database work timed out before commit`.
+Look for pool contention, lock waits and slow active-owner scans. A failed
+safelist read while checking a present blackhole is a run error and does not
+increment `prefixd_reconciliation_repairs_total`: only a speaker mutation
+attempt counts as a repair. A missing commit reply is logged as `database
+commit outcome unknown` with the `operation` and the mitigation ID, or the
+event or signal group ID as `target_id`; check the stored state and audit. In
+the expiry pass, the warning `withdrawal completion not confirmed` can follow
+it with the mitigation and operation IDs. An orphan delete can succeed without
+an audit if recording it fails; check the local RIB before intervening. An
+audit failure does not undo an accepted add.
 
 A detector ban gets the same five seconds once for all of its rules, with the
 last second kept for a blackhole's add audit and the event outcome. See
