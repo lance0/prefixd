@@ -62,7 +62,6 @@ pub async fn check_vpn_startup(
     }
     for identity in identities {
         speaker.register_scope(Some(&identity))?;
-        speaker.validate_scope(Some(&identity)).await?;
     }
     Ok(())
 }

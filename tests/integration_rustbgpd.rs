@@ -504,7 +504,7 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let capabilities = (&speaker as &dyn FlowSpecAnnouncer).capabilities();
-    assert!(capabilities.blackhole && !capabilities.blackhole_lease);
+    assert!(capabilities.blackhole && capabilities.blackhole_lease);
     let blackhole = speaker.blackhole().unwrap();
     let empty = prefixd::bgp::BlackholeInventory::default();
     assert_eq!(blackhole.list_blackholes().await.unwrap(), empty);
@@ -1398,7 +1398,7 @@ impl LeasedHarness {
             self.binding.owner(),
             TEST_LEASE_SECONDS,
         ));
-        assert!(keeper.recover(self.speaker.as_ref()).await.unwrap());
+        keeper.recover(self.speaker.as_ref()).await.unwrap();
         prefixd::guardrails::check_blackhole_startup(
             &self.settings.blackhole,
             self.speaker.as_ref(),
@@ -2146,10 +2146,7 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
         scoped.nlri.scope = Some(VpnFlowSpecIdentity::new(family, "64500:40").unwrap());
         scoped.route_targets = vec!["64500:777".into()];
         let leased = scoped.clone().with_owner("prefixd.test.vpn-matrix");
-        speaker
-            .validate_scope(scoped.nlri.scope.as_ref())
-            .await
-            .unwrap();
+        speaker.register_scope(scoped.nlri.scope.as_ref()).unwrap();
         speaker.announce(&scoped, authority::auth()).await.unwrap();
         let rows = speaker.list_active().await.unwrap();
         assert!(

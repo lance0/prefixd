@@ -203,8 +203,7 @@ pub async fn check_lease_startup(
     if leased_flowspec && !lease {
         return Err(PrefixdError::Config(format!(
             "bgp.rustbgpd.leased_flowspec requires the rustbgpd injection lease (0.88.0 or later), \
-             which the {} speaker does not provide, or the lease probe failed (see the preceding \
-             warning)",
+             which the {} speaker does not provide",
             speaker.backend()
         )));
     }
@@ -265,9 +264,10 @@ pub async fn check_lease_startup(
 
 /// Playbook refusals (ADR 027 §2) at startup and on every playbook reload or
 /// save. A blackhole step needs the feature enabled and a TTL within the cap. In
-/// enforced mode it also needs the rustbgpd injection lease, unless the operator
-/// opted into unleased detector blackholes with a nonempty
-/// `blackhole.detector_sources`. Dry-run is not gated by the lease.
+/// enforced mode it also needs `blackhole.leased` and a speaker providing the
+/// rustbgpd injection lease, unless the operator opted into unleased detector
+/// blackholes with a nonempty `blackhole.detector_sources`. Dry-run is not
+/// gated by the lease.
 pub fn check_blackhole_playbooks(
     settings: &Settings,
     blackhole_lease: bool,
@@ -292,12 +292,13 @@ pub fn check_blackhole_playbooks(
                 )));
             }
             if settings.mode == OperationMode::Enforced
-                && !blackhole_lease
+                && !(config.leased && blackhole_lease)
                 && config.detector_sources.is_empty()
             {
                 return Err(PrefixdError::Config(format!(
-                    "playbook {name:?} has a blackhole step, but the speaker does not provide the rustbgpd injection lease; \
-                     list the detectors in blackhole.detector_sources to run detector blackholes unleased"
+                    "playbook {name:?} has a blackhole step, but enforced blackholes need blackhole.leased \
+                     and a speaker providing the rustbgpd injection lease; enable blackhole.leased or list \
+                     the detectors in blackhole.detector_sources to run detector blackholes unleased"
                 )));
             }
         }
@@ -305,14 +306,16 @@ pub fn check_blackhole_playbooks(
     Ok(())
 }
 
-/// Enforced detector blackholes may run without the injection lease: a
-/// controller stopped for longer than a blackhole's TTL leaves it announced
-/// until the controller returns or an operator withdraws it.
+/// Enforced detector blackholes may run without the injection lease: the lease
+/// setting is off or the speaker lacks support, and the operator opted into
+/// unleased detectors. A controller stopped for longer than a blackhole's TTL
+/// leaves those routes announced until the controller returns or an operator
+/// withdraws them.
 pub fn detector_unleased(settings: &Settings, blackhole_lease: bool) -> bool {
     settings.mode == OperationMode::Enforced
         && settings.blackhole.enabled
         && !settings.blackhole.detector_sources.is_empty()
-        && !blackhole_lease
+        && !(settings.blackhole.leased && blackhole_lease)
 }
 
 /// Only an allowlisted event `source` may reach a blackhole step (ADR 027 §2).
@@ -725,7 +728,7 @@ pub fn extend_blackhole(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::{BlackholeSpeaker, FaultyBlackholes, InjectionLeases};
+    use crate::bgp::{BlackholeSpeaker, FaultyBlackholes};
     use crate::config::{Customer, PolicyProfile};
     use crate::db::MockRepository;
     use crate::domain::{ActionParams, MatchCriteria, MitigationStatus};
@@ -1606,12 +1609,49 @@ mod tests {
         check_blackhole_startup(&BlackholeConfig::default(), &gobgp, &empty)
             .await
             .unwrap();
-        // No speaker provides the injection lease yet, so leased never runs unleased.
+        // A speaker with the lease RPCs supports leased blackholes.
         let leased = BlackholeConfig {
             leased: true,
             ..config
         };
-        let error = check_blackhole_startup(&leased, &mock, &safelisted)
+        check_blackhole_startup(&leased, &mock, &safelisted)
+            .await
+            .unwrap();
+        // Backend support, not a successful listing: a blackhole speaker
+        // without the lease RPCs still refuses leased configuration.
+        struct NoLease(crate::bgp::MockAnnouncer);
+        impl FlowSpecAnnouncer for NoLease {
+            fn backend(&self) -> &'static str {
+                "mock"
+            }
+            fn blackhole(&self) -> Option<&dyn BlackholeSpeaker> {
+                self.0.blackhole()
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::bgp::FlowSpecWriter for NoLease {
+            async fn announce(
+                &self,
+                _: &crate::domain::FlowSpecRule,
+                _: crate::bgp::AddAuth<'_>,
+            ) -> Result<()> {
+                unreachable!()
+            }
+            async fn withdraw(
+                &self,
+                _: &crate::domain::FlowSpecRule,
+                _: &crate::fence::Turn,
+            ) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let no_lease = NoLease(crate::bgp::MockAnnouncer::new());
+        assert!(
+            !(&no_lease as &dyn FlowSpecAnnouncer)
+                .capabilities()
+                .blackhole_lease
+        );
+        let error = check_blackhole_startup(&leased, &no_lease, &safelisted)
             .await
             .unwrap_err()
             .to_string();
@@ -1640,12 +1680,28 @@ mod tests {
             .to_string();
         assert!(error.contains("rustbgpd injection lease"), "{error}");
         assert!(!detector_unleased(&enforced, false));
-        // The lease alone passes, and so does the unleased opt-in, which is reported.
+        // Backend support alone, such as a leased FlowSpec setup with
+        // blackhole.leased off, still leaves blackholes unleased and is refused.
+        let error = check_blackhole_playbooks(&enforced, true, &playbooks)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("blackhole.leased"), "{error}");
+        assert!(!detector_unleased(&enforced, true));
+        // blackhole.leased with backend support passes and is not unleased.
+        enforced.blackhole.leased = true;
         check_blackhole_playbooks(&enforced, true, &playbooks).unwrap();
+        assert!(!detector_unleased(&enforced, true));
+        // Without backend support it is unleased and reported, but the opt-in admits it.
+        enforced.blackhole.leased = false;
         enforced.blackhole.detector_sources = vec!["fastnetmon".into()];
+        check_blackhole_playbooks(&enforced, true, &playbooks).unwrap();
+        assert!(detector_unleased(&enforced, true));
         check_blackhole_playbooks(&enforced, false, &playbooks).unwrap();
         assert!(detector_unleased(&enforced, false));
+        // With both blackhole.leased and backend support the opt-in is leased.
+        enforced.blackhole.leased = true;
         assert!(!detector_unleased(&enforced, true));
+        assert!(detector_unleased(&enforced, false));
         // A disabled feature refuses the step in either mode.
         for mut settings in [dry_run, enforced.clone()] {
             settings.blackhole.enabled = false;
@@ -2031,7 +2087,6 @@ mod tests {
             .await;
         let repo = MockRepository::new();
         let speaker = FaultyBlackholes::default();
-        speaker.inner.live_lease(OWNER).await.unwrap();
         let mut config = enforced().blackhole;
         config.leased = true;
         check_lease_startup(&lease_settings(&config), &speaker, &repo, OWNER)
@@ -2192,14 +2247,13 @@ mod tests {
             leased_flowspec: true,
             ..Default::default()
         });
-        // The lease probe failed: leased startup is refused.
-        let error = check_lease_startup(&settings, &speaker, &repo, OWNER)
+        // A speaker without the lease RPCs: leased startup is refused.
+        let gobgp = crate::bgp::GoBgpAnnouncer::new("http://127.0.0.1:1".into());
+        let error = check_lease_startup(&settings, &gobgp, &repo, OWNER)
             .await
             .unwrap_err()
             .to_string();
         assert!(error.contains("0.88.0"), "{error}");
-        assert!(error.contains("lease probe failed"), "{error}");
-        speaker.inner.live_lease(OWNER).await.unwrap();
         check_lease_startup(&settings, &speaker, &repo, OWNER)
             .await
             .unwrap();
@@ -2256,7 +2310,6 @@ mod tests {
     async fn lease_startup_refuses_quotas_above_the_owner_key_cap() {
         let repo = MockRepository::new();
         let speaker = FaultyBlackholes::default();
-        speaker.inner.live_lease(OWNER).await.unwrap();
         let mut settings = enforced();
         settings.blackhole.leased = true;
         settings.bgp.rustbgpd = Some(crate::config::RustBgpdConfig {
@@ -2287,7 +2340,6 @@ mod tests {
     async fn an_unreadable_pending_withdrawal_refuses_lease_startup() {
         let repo = MockRepository::new();
         let speaker = FaultyBlackholes::default();
-        speaker.inner.live_lease(OWNER).await.unwrap();
         let mut row = Mitigation::from_intent(
             MitigationIntent {
                 match_criteria: MatchCriteria {

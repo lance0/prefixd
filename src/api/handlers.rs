@@ -893,8 +893,8 @@ async fn persist_new_mitigation(
     let rule = flowspec_rule_for_admission(state, mitigation)?;
     turn.ensure()?;
     state
-        .precheck_scope(rule.nlri.scope.as_ref())
-        .await
+        .announcer
+        .register_scope(rule.nlri.scope.as_ref())
         .map_err(|error| turn.refuse(error))?;
     let mut quotas = state.settings.quotas.clone();
     if mitigation.match_criteria.dst_prefix.is_empty() {
@@ -1005,9 +1005,6 @@ async fn persist_new_mitigation(
             )));
         }
         Err(error) => {
-            if let Some(scope) = &rule.nlri.scope {
-                state.vpn_probes.invalidate(scope.family);
-            }
             tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
                 "mitigation intent retained after unconfirmed BGP announcement");
             return Ok(Some(AnnouncementOutcome::Unconfirmed));
@@ -2081,8 +2078,9 @@ async fn admit_ban(
                 "VPN default scope cannot originate a global blackhole".into(),
             )));
         }
-        // Creation probes once before persistence; extensions and decisions that
-        // produce no intent must not hold the lifecycle lock for a speaker read.
+        // Scope support is checked locally on the selected backend before
+        // persistence; extensions and decisions that produce no intent perform
+        // no speaker read.
         for intent in &mut decision.intents {
             intent.match_criteria.scope = Some(scope.clone());
         }
@@ -5775,7 +5773,8 @@ mod tests {
         }
 
         /// The unleased opt-in: an enforced detector blackhole adds the frozen route,
-        /// health reports it unleased, and the unban deletes it.
+        /// health reports it unleased even though the backend supports leases, and
+        /// the unban deletes it.
         #[tokio::test]
         async fn enforced_detector_blackhole_runs_unleased_when_opted_in() {
             let _metrics = METRICS_TEST_LOCK.lock().await;
@@ -5787,7 +5786,7 @@ mod tests {
             let (status, health) = get(&app, "/v1/health/detail").await;
             assert_eq!(status, StatusCode::OK, "{health}");
             assert_eq!(health["speaker"]["detector_unleased"], true);
-            assert_eq!(health["speaker"]["capabilities"]["blackhole_lease"], false);
+            assert_eq!(health["speaker"]["capabilities"]["blackhole_lease"], true);
             let (status, body) = send(
                 &app,
                 "/v1/events",
@@ -5817,13 +5816,10 @@ mod tests {
         /// authenticated health reports the lease instead of `detector_unleased`.
         #[tokio::test]
         async fn enforced_detector_blackhole_uses_the_lease_and_health_reports_it() {
-            use crate::bgp::InjectionLeases;
             let _metrics = METRICS_TEST_LOCK.lock().await;
             let repo = Arc::new(MockRepository::new());
             let speaker = Arc::new(FaultyBlackholes::default());
             let owner = "prefixd.test1.0123456789abcdef";
-            // The startup probe confirms the capability.
-            speaker.live_lease(owner).await.unwrap();
             let mut state =
                 detector_state(OperationMode::Enforced, repo.clone(), speaker.clone()).await;
             Arc::get_mut(&mut state).unwrap().settings.blackhole.leased = true;

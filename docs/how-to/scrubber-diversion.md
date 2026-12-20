@@ -2,8 +2,8 @@
 
 Scrubber diversion is disabled by default. Global IP-target diversion uses
 guarded FlowSpec methods of rustbgpd 0.88.0 or later, prefixd's minimum. VPN
-diversion also requires a named VPN scope and a successful family 13/14
-probe. It redirects selected traffic for one owned host to a configured,
+diversion also requires a named VPN scope. It redirects selected traffic
+for one owned host to a configured,
 same-family IP target or scrubbing VRF route target. It does not configure the
 scrubber, VRFs or the clean return path. The first workflow is manual and requires an administrator; detector and
 playbook actions cannot request diversion.
@@ -45,8 +45,7 @@ scrubber:
 ```
 
 For redirect-to-VRF, replace both IP targets with one action route target.
-This VPN-only action requires a successful family 13 or 14
-probe for the [configured VPN scope](vpn-flowspec.md#configure-scope). A
+This VPN-only action requires a [configured VPN scope](vpn-flowspec.md#configure-scope). A
 scoped profile carries only its scope's address family, so keep only that
 family's destinations; startup refuses a mixed-family scoped profile. Use a
 second profile for the other family:

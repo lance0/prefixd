@@ -1,0 +1,162 @@
+# ADR 039: Pause automated mitigations per POP
+
+## Status
+
+Accepted 2026-12-20 (design only). Extends [ADR 010](010-signal-driven-architecture.md),
+[ADR 011](011-reconciliation-loop.md), [ADR 027](027-blackhole-mitigations.md),
+[ADR 036](036-unban-hold.md) and [ADR 038](038-lifecycle-database-budget.md).
+
+## Context
+
+When a detector sends bad data, an administrator needs an immediate, restart-free
+way to stop new automatic mitigations on one POP while keeping manual control,
+withdrawals and expiry running. Switching to `mode: dry-run` requires withdrawing
+live intent, draining pending deletions and restarting; stopping detectors outside
+prefixd leaves no controller record of events received during the incident.
+
+Every automatic ban path (`/v1/events`, `/v1/events/batch`, `/v1/signals/alertmanager`,
+`/v1/signals/fastnetmon` host and hostgroup, and `/v1/signals/webhook/{name}`)
+converges at `handle_ban` -> `admit_ban`. Corroborators never actuate directly,
+automatic escalation has no live code path, and scrubber diversions are Admin-only.
+
+## Decision
+
+### 1. Durable per-POP control row and lock order
+
+Migration `029` adds one durable control row per POP (`automation_controls`:
+`pop PRIMARY KEY`, `paused BOOLEAN NOT NULL`, `revision BIGINT NOT NULL`,
+`paused_at`, `paused_by`, `reason`, `updated_at`), seeded for known POPs and
+lazily created with `INSERT ... ON CONFLICT DO NOTHING` before locking so the
+row always exists even when unpaused.
+
+- **Pause and resume** run on the active controller only (`require_active_controller`
+  plus `Turn`), require `OperatorRole::Admin` and a non-blank `reason` on pause
+  (optional non-blank `reason` on resume), lock the POP row `FOR UPDATE`, update
+  `paused` and `revision = revision + 1`, insert the `audit_log` row in the same
+  transaction, and finish with `commit_held`.
+- **Detector creation and extension** (`admit_mitigation` and
+  `extend_mitigation_for_event` when `actor` is `CreationActor::Detector`, never
+  manual actors) lock the POP row `FOR SHARE`, check `paused = false` and that
+  `revision` matches the initial read, and hold the lock through `COMMIT`. No
+  database lock is ever held across a speaker call.
+- **Total lock order:**
+  1. Controller fence (`ControllerFence` session advisory lock and `Turn` epoch).
+  2. In-process `AppState::mitigation_lock` (not held before pause/resume commit;
+     taken only afterward as a bounded local drain barrier).
+  3. Inside PostgreSQL transactions: `automation_controls` (`FOR SHARE` or
+     `FOR UPDATE`) -> quota lock `pg_advisory_xact_lock(1886545528, 1903522164)`
+     (new admissions only) -> `mitigations` (`FOR UPDATE`, extensions/withdrawals
+     only) -> `events` (`events_source_external_ban_key` / row update).
+- **Shared budget ([ADR 038](038-lifecycle-database-budget.md)):** Fuse the initial
+  pause and revision lookup with the dedup read where possible, returning the POP
+  control state even when no prior event exists. Charge all reads and write
+  preparation for a ban turn against the existing 5-second allowance—no extra
+  budget for pause and no timeout around `COMMIT`.
+
+### 2. Admission, atomic paused outcomes, and lifecycle behavior
+
+Gate inside `admit_ban` after auth, destination/input validation, speaker-binding,
+shutdown check and dedup lookup, before inventory, policy, correlation or
+mitigation writes.
+
+- **Fail closed on unknown state:** Any failure reading the POP control row
+  returns `503 Service Unavailable`, stores nothing, and is never reported as
+  "not paused" or initialized to `0` in metrics.
+- **Atomic paused storage:** While paused, insert or finalize the event,
+  `ban_admission_pop`, terminal `outcome = 'paused'` and `outcome_reason` in one
+  fenced transaction holding `FOR SHARE` on `automation_controls` before answering
+  `202 Accepted` (`status: "paused"`; wrapped as `200 OK` by Alertmanager and
+  generic webhooks). Handle retryable existing rows (`not_recorded`/`failed` with
+  no admitted IDs) under lock without altering immutable payload fields or
+  committed IDs, and never let a post-handler error path overwrite `paused`.
+- **Paused IDs stay final:** `paused` is write-once and terminal for
+  `events_source_external_ban_key`. Resending the same `(source, external_event_id)`
+  after resume stays a duplicate and does not auto-mitigate. This preserves audit
+  history, keeps HMAC replay protection intact, and stops bad still-firing alerts
+  from firing on resume.
+- **Split multi-rule events:** If a pause commits between per-rule commits of one
+  ban, later rules fail the revision/pause check; the event keeps its already
+  admitted mitigation IDs and reports a partial result rather than `paused` with
+  an empty ID list.
+- **Existing rules and manual control:** Repeated detector bans do not extend TTLs
+  or clear deferred unbans while paused. Detector unbans, unban holds, TTL expiry,
+  reconciliation of existing live rows, lease renewal, scrubber diversions and
+  manual create/extend/withdraw continue unchanged.
+
+### 3. Corroborating signals during a pause
+
+Unexpired cached signals from `POST /v1/signals/corroborator` collected during a
+pause **count** for new post-resume primary bans, subject to normal
+`window_seconds` expiry and [ADR 022](022-confidence-decay.md) confidence decay.
+Corroborators cannot actuate mitigations on their own, so actuation still requires
+a fresh post-resume primary ban, and normal expiry prevents stale signals from
+surviving a long pause. However, `recompute_group_aggregates` must not flip sticky
+`corroboration_met` to `true` on open groups for a paused POP, preventing a
+pre-pause faulty primary event from crossing the threshold while paused. Isolate a
+faulty corroborator by revoking its ingest token before resuming.
+
+### 4. API promise, visibility, and pre-resume review
+
+Pause commits `automation_controls` and its audit row first, then takes a bounded
+local drain wait on `mitigation_lock`, rechecks the original `Turn` and `revision`,
+and answers with `durable: true` separately from `local_drain: "finished" | "unknown"`.
+A `finished` drain never promises that no already-committed intent or in-flight
+RPC can still be announced or reconciled; the boundary is durable authorization,
+not network arrival.
+
+Readable pause state (`paused`, `active`, or `unknown`) is exposed on the control
+endpoint and `GET /v1/health/detail`, alongside `prefixd_automation_paused{pop}`
+(absent until read cleanly, never defaulted to `0` on failure) and a warning alert
+for a forgotten pause. There is no automatic expiry timer.
+
+Before resuming, the review endpoint reports: events paused since `paused_at`,
+mitigations still active, mitigations expiring soon, and deferred unbans. The
+review text states plainly that a running attack carrying an already-paused event
+ID will not come back by itself after resume (including Alertmanager alerts that
+reuse `fingerprint` + `startsAt`), and that operators must create a manual
+mitigation or authorize a new detector episode/ID.
+
+### 5. Rollback and restore
+
+Migration `029` is one-way: `0.30.0` (`LATEST_VERSION = 28`) refuses schema `029`,
+and `prefixdctl rollback` handles `028 -> 027` only. Restoring a pre-upgrade
+backup can lose an active pause, consumed paused event IDs, **and revoked API
+tokens created or revoked after the backup**. Upgrade notes must require isolating
+detectors outside prefixd and stopping all controllers before any restore or
+downgrade to `0.30.0`, preserving audit and event records, reconciling speaker
+state and pending withdrawals, verifying detector isolation after restore, and
+explicitly re-authorizing detectors before reopening ingest.
+
+### 6. First PR scope and barrier tests
+
+- **First PR:** migration `029`, revision-locked admission and extension ordering,
+  atomic fenced `paused` event storage, Admin pause/resume with reason and audit,
+  readable state (`paused`/`active`/`unknown`), forgotten-pause Prometheus alert,
+  pre-resume review payload, dashboard event-list support for `paused`
+  (`frontend/lib/api.ts`), upgrade and troubleshooting docs, and tests.
+- **Later:** dedicated `prefixdctl` pause/resume subcommands, dashboard pause/resume
+  controls, WebSocket frames, and per-source pause.
+- **Barrier tests (no sleeps):** separate PostgreSQL connections racing pause
+  against detector create and extend; a dropped caller after `COMMIT` is sent;
+  controller fence transfer across pause/admission; rapid pause->resume rejecting
+  a pre-pause revision; a multi-rule event split by a mid-event pause; negative
+  controls on every automatic path proving unpaused admission works; and `503`
+  fail-closed behavior when the control row cannot be read.
+
+## Consequences
+
+- Every active or newly promoted controller honors a pause before its first event
+  with no warm-up cache race and no deadlock cycle across existing locks.
+- Operators must review paused events before resuming; a legitimate ongoing attack
+  whose detector reuses a paused event ID needs manual mitigation or a new ID.
+- Pause checks share the 5-second turn budget and fail closed under DB outages.
+
+## Rejected alternatives
+
+- **Paused-only row (absent when unpaused):** PostgreSQL cannot row-lock a missing
+  row, leaving a race with concurrent commits and pause->resume cycles.
+- **Reopen paused IDs automatically on resume:** Overwrites audit evidence,
+  weakens HMAC replay defense, and lets bad still-firing alerts actuate on resume.
+- **Separate post-insert outcome update:** A crash or timeout leaves `outcome`
+  `NULL`, allowing a resend after resume to actuate a supposedly paused ID.
+- **Automatic pause expiry timer:** Silently resumes bad detectors mid-incident.

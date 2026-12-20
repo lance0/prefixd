@@ -307,10 +307,10 @@ mod deadlines {
 
     #[derive(Clone, Default)]
     struct Service {
-        mode: Arc<AtomicUsize>,
-        probe_entered: Arc<Notify>,
-        second_probe_entered: Arc<Notify>,
+        /// Whether injection mutations wait on `mutation_gate` after entering.
+        stall_mutations: Arc<AtomicBool>,
         mutation_entered: Arc<Notify>,
+        mutation_gate: Arc<Notify>,
         guarded_mutations: Arc<AtomicUsize>,
         completed_mutations: Arc<AtomicUsize>,
         global_present: Arc<AtomicBool>,
@@ -326,7 +326,6 @@ mod deadlines {
         pages: Arc<std::sync::Mutex<HashMap<i32, VecDeque<Scripted>>>>,
         listed: Arc<std::sync::Mutex<Vec<pb::ListFlowSpecRequest>>>,
         stalled: Arc<Notify>,
-        probe_gate: Arc<Notify>,
     }
 
     type ListTamper = fn(&mut pb::ListFlowSpecResponse);
@@ -357,8 +356,8 @@ mod deadlines {
         async fn mutate(&self) {
             self.guarded_mutations.fetch_add(1, SeqCst);
             self.mutation_entered.notify_one();
-            if self.mode.load(SeqCst) == 2 {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            if self.stall_mutations.load(SeqCst) {
+                self.mutation_gate.notified().await;
             }
             self.completed_mutations.fetch_add(1, SeqCst);
         }
@@ -386,19 +385,6 @@ mod deadlines {
                     std::future::pending::<()>().await;
                 }
                 None => {}
-            }
-            self.probe_entered.notify_one();
-            if family == 14 {
-                self.second_probe_entered.notify_one();
-            }
-            match self.mode.load(SeqCst) {
-                1 => std::future::pending::<()>().await,
-                2 | 6 => tokio::time::sleep(Duration::from_secs(2)).await,
-                3 => return Err(tonic::Status::invalid_argument("unsupported family")),
-                4 => return Err(tonic::Status::unauthenticated("private diagnostic")),
-                5 => return Err(tonic::Status::unavailable("private diagnostic")),
-                7 => self.probe_gate.notified().await,
-                _ => {}
             }
             let received_routes: Vec<_> = self
                 .routes
@@ -508,11 +494,46 @@ mod deadlines {
     }
 
     fn scoped_rule() -> GuardedRule {
-        let mut rule = decode_guarded(route(), 3).unwrap().rule;
-        rule.nlri.scope =
-            Some(VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv4, "64500:40").unwrap());
-        rule.route_targets = vec!["64500:777".into()];
-        rule
+        scoped_rule_family(VpnFlowSpecFamily::Ipv4)
+    }
+
+    fn scoped_rule_family(kind: VpnFlowSpecFamily) -> GuardedRule {
+        let (family, prefix, target) = match kind {
+            VpnFlowSpecFamily::Ipv4 => (13, "192.0.2.1/32", "192.0.2.99"),
+            VpnFlowSpecFamily::Ipv6 => (14, "2001:db8::1/128", "2001:db8::99"),
+        };
+        let mut entry = route();
+        entry.afi_safi = family;
+        entry.rd = "64500:40".into();
+        entry.route_targets = vec!["64500:777".into()];
+        entry.components[0].prefix = prefix.into();
+        entry.actions[0].action = Some(pb::flow_spec_action::Action::RedirectIp(
+            pb::FlowSpecRedirectIp {
+                address: target.into(),
+                copy: false,
+            },
+        ));
+        let mut extended = match kind {
+            VpnFlowSpecFamily::Ipv4 => vec![0x010c_c000_0263_0000],
+            VpnFlowSpecFamily::Ipv6 => vec![],
+        };
+        extended.push(route_target_bytes("64500:777").unwrap());
+        entry.extended_communities = extended;
+        entry.ipv6_extended_communities = match kind {
+            VpnFlowSpecFamily::Ipv4 => vec![],
+            VpnFlowSpecFamily::Ipv6 => {
+                let mut raw = vec![0, 12];
+                raw.extend(
+                    "2001:db8::99"
+                        .parse::<std::net::Ipv6Addr>()
+                        .unwrap()
+                        .octets(),
+                );
+                raw.extend([0, 0]);
+                vec![raw]
+            }
+        };
+        decode_guarded(entry, family).unwrap().rule
     }
 
     async fn fixture() -> (
@@ -550,13 +571,12 @@ mod deadlines {
 
     async fn operation(speaker: &RustBgpdAnnouncer, rule: &GuardedRule, kind: u8) -> Result<()> {
         match kind {
-            0 => speaker.validate_scope(rule.nlri.scope.as_ref()).await,
-            1 => speaker.issue_window(&rule.owner, 30).await.map(|_| ()),
-            2 => speaker
+            0 => speaker.issue_window(&rule.owner, 30).await.map(|_| ()),
+            1 => speaker
                 .add_guarded(rule, stamp(), 30, crate::fence::fixture::auth())
                 .await
                 .map(|_| ()),
-            3 => speaker
+            2 => speaker
                 .renew_guarded(
                     &rule.owner,
                     stamp(),
@@ -566,7 +586,7 @@ mod deadlines {
                 )
                 .await
                 .map(|_| ()),
-            4 => speaker.delete_guarded(rule).await,
+            3 => speaker.delete_guarded(rule).await,
             _ => unreachable!(),
         }
     }
@@ -864,13 +884,93 @@ mod deadlines {
         server.abort();
     }
 
+    /// A slow guarded window, add, renew or delete call is bounded by the
+    /// guarded deadline, sends once and never completes behind the caller's
+    /// back. Two registered families remain visible to inventory reads.
     #[tokio::test]
-    async fn stalled_probes_release_caller_locks_without_guarded_mutation() {
-        for kind in 0..5 {
+    async fn bounded_guarded_calls_share_the_guarded_deadline() {
+        for kind in 0..4 {
             let (speaker, service, server) = fixture().await;
             let rule = scoped_rule();
             speaker.register_scope(rule.nlri.scope.as_ref()).unwrap();
-            service.mode.store(1, SeqCst);
+            speaker
+                .register_scope(Some(
+                    &VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv6, "64500:41").unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(speaker.inventory_families(), [3, 4, 13, 14]);
+            service.stall_mutations.store(true, SeqCst);
+            let caller = tokio::spawn(async move { operation(&speaker, &rule, kind).await });
+            service.mutation_entered.notified().await;
+            tokio::time::pause();
+            let started = tokio::time::Instant::now();
+            let result = caller.await.unwrap();
+            let elapsed = started.elapsed();
+            tokio::time::resume();
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("outcome unconfirmed"),
+                "operation {kind}: {error}"
+            );
+            assert!(
+                elapsed <= GUARDED_RPC_DEADLINE + Duration::from_millis(1),
+                "operation {kind}: completed after {elapsed:?}"
+            );
+            assert_eq!(
+                service.guarded_mutations.load(SeqCst),
+                1,
+                "operation {kind}"
+            );
+            assert_eq!(
+                service.completed_mutations.load(SeqCst),
+                0,
+                "operation {kind}"
+            );
+            assert_eq!(
+                service.requests.lock().unwrap().len(),
+                1,
+                "operation {kind}"
+            );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    /// Scoped guarded operations register their family before sending, so
+    /// inventory reads include it without any capability read.
+    #[tokio::test]
+    async fn scoped_guarded_add_and_delete_register_their_family() {
+        let (speaker, service, server) = fixture().await;
+        assert_eq!(speaker.inventory_families(), [3, 4]);
+        let ipv4 = scoped_rule_family(VpnFlowSpecFamily::Ipv4);
+        speaker
+            .add_guarded(&ipv4, stamp(), 30, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        assert_eq!(speaker.inventory_families(), [3, 4, 13]);
+        let ipv6 = scoped_rule_family(VpnFlowSpecFamily::Ipv6);
+        speaker.delete_guarded(&ipv6).await.unwrap();
+        assert_eq!(speaker.inventory_families(), [3, 4, 13, 14]);
+        assert_eq!(service.requests.lock().unwrap().len(), 2);
+        server.abort();
+        let _ = server.await;
+    }
+
+    /// A stalled guarded call releases the caller locks at the guarded
+    /// deadline without a retry, so an unrelated withdrawal waiting on the
+    /// lifecycle mutex makes progress.
+    #[tokio::test]
+    async fn stalled_guarded_calls_release_caller_locks_without_retry() {
+        for kind in 0..4 {
+            let (speaker, service, server) = fixture().await;
+            let rule = scoped_rule();
+            speaker.register_scope(rule.nlri.scope.as_ref()).unwrap();
+            speaker
+                .register_scope(Some(
+                    &VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv6, "64500:41").unwrap(),
+                ))
+                .unwrap();
+            service.stall_mutations.store(true, SeqCst);
             service.global_present.store(true, SeqCst);
             // These caller locks model the runtime/admission guards held at the
             // production prepare, re-arm and withdrawal awaits.
@@ -884,7 +984,7 @@ mod deadlines {
                 let result = operation(&blocked_speaker, &rule, kind).await;
                 (result, tokio::time::Instant::now())
             });
-            service.probe_entered.notified().await;
+            service.mutation_entered.notified().await;
             let unrelated_speaker = speaker.clone();
             let dispatch = Arc::new(Notify::new());
             let resume_dispatch = dispatch.clone();
@@ -917,11 +1017,15 @@ mod deadlines {
                 completed.duration_since(started),
                 started.elapsed()
             );
-            assert!(!matches!(
-                error,
-                PrefixdError::UnsupportedFlowSpecScope { .. }
-            ));
-            assert_eq!(service.guarded_mutations.load(SeqCst), 0);
+            assert!(
+                error.to_string().contains("outcome unconfirmed"),
+                "operation {kind}: {error}"
+            );
+            assert_eq!(
+                service.guarded_mutations.load(SeqCst),
+                1,
+                "operation {kind}"
+            );
             tokio::time::resume();
             dispatch.notify_one();
             unrelated.await.unwrap().unwrap();
@@ -929,7 +1033,8 @@ mod deadlines {
                 !service.global_present.load(SeqCst),
                 "queued global withdrawal made progress"
             );
-            service.mode.store(0, SeqCst);
+            service.stall_mutations.store(false, SeqCst);
+            service.mutation_gate.notify_one();
             assert_eq!(
                 speaker
                     .renew_guarded(
@@ -964,34 +1069,25 @@ mod deadlines {
     }
 
     #[tokio::test]
-    async fn lost_turn_before_guarded_probe_completes_sends_no_add_or_renew() {
+    async fn lost_turn_or_expiry_before_guarded_call_sends_nothing() {
         for kind in ["add", "renew"] {
             let (speaker, service, server) = fixture().await;
             let rule = scoped_rule();
-            speaker.register_scope(rule.nlri.scope.as_ref()).unwrap();
-            service.mode.store(7, SeqCst);
             let (fence, turn, clock, expires_at) = guarded_auth(Duration::from_secs(60));
+            fence.set(false);
+            fence.set(true);
             let auth = AddAuth::new(&turn, expires_at, &clock);
-            let call = async {
-                if kind == "add" {
-                    speaker
-                        .add_guarded(&rule, stamp(), 30, auth)
-                        .await
-                        .map(drop)
-                } else {
-                    speaker
-                        .renew_guarded(&rule.owner, stamp(), stamp(), 30, auth)
-                        .await
-                        .map(drop)
-                }
+            let outcome = if kind == "add" {
+                speaker
+                    .add_guarded(&rule, stamp(), 30, auth)
+                    .await
+                    .map(drop)
+            } else {
+                speaker
+                    .renew_guarded(&rule.owner, stamp(), stamp(), 30, auth)
+                    .await
+                    .map(drop)
             };
-            let control = async {
-                service.probe_entered.notified().await;
-                fence.set(false);
-                fence.set(true);
-                service.probe_gate.notify_one();
-            };
-            let (outcome, ()) = tokio::join!(call, control);
             assert!(
                 matches!(outcome, Err(PrefixdError::Standby)),
                 "{kind}: {outcome:?}"
@@ -1004,38 +1100,24 @@ mod deadlines {
             assert!(service.requests.lock().unwrap().is_empty(), "{kind}");
             server.abort();
             let _ = server.await;
-        }
-    }
 
-    #[tokio::test]
-    async fn expired_row_during_guarded_probe_is_not_sent() {
-        for kind in ["add", "renew"] {
             let (speaker, service, server) = fixture().await;
             let rule = scoped_rule();
-            speaker.register_scope(rule.nlri.scope.as_ref()).unwrap();
-            service.mode.store(7, SeqCst);
             let (_fence, turn, clock, expires_at) = guarded_auth(Duration::from_secs(5));
             let auth = AddAuth::new(&turn, expires_at, &clock);
-            let call = async {
-                if kind == "add" {
-                    speaker
-                        .add_guarded(&rule, stamp(), 30, auth)
-                        .await
-                        .map(drop)
-                } else {
-                    speaker
-                        .renew_guarded(&rule.owner, stamp(), stamp(), 30, auth)
-                        .await
-                        .map(drop)
-                }
+            clock.advance(chrono::Duration::seconds(10));
+            let outcome = if kind == "add" {
+                speaker
+                    .add_guarded(&rule, stamp(), 30, auth)
+                    .await
+                    .map(drop)
+            } else {
+                speaker
+                    .renew_guarded(&rule.owner, stamp(), stamp(), 30, auth)
+                    .await
+                    .map(drop)
             };
-            let control = async {
-                service.probe_entered.notified().await;
-                clock.advance(chrono::Duration::seconds(10));
-                service.probe_gate.notify_one();
-            };
-            let (result, ()) = tokio::join!(call, control);
-            let error = result.unwrap_err();
+            let error = outcome.unwrap_err();
             assert!(
                 matches!(
                     &error,
@@ -1052,11 +1134,61 @@ mod deadlines {
     }
 
     #[tokio::test]
+    async fn expiry_during_slow_guarded_mutation_is_unconfirmed_and_never_retried() {
+        for kind in ["add", "renew"] {
+            let (speaker, service, server) = fixture().await;
+            let rule = scoped_rule();
+            service.stall_mutations.store(true, SeqCst);
+            let (_fence, turn, clock, expires_at) = guarded_auth(Duration::from_secs(2));
+            let auth = AddAuth::new(&turn, expires_at, &clock);
+            let call = async {
+                if kind == "add" {
+                    speaker
+                        .add_guarded(&rule, stamp(), 30, auth)
+                        .await
+                        .map(drop)
+                } else {
+                    speaker
+                        .renew_guarded(&rule.owner, stamp(), stamp(), 30, auth)
+                        .await
+                        .map(drop)
+                }
+            };
+            let (result, started) = tokio::join!(call, async {
+                service.mutation_entered.notified().await;
+                tokio::time::pause();
+                tokio::time::Instant::now()
+            });
+            let elapsed = started.elapsed();
+            tokio::time::resume();
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    PrefixdError::BgpAnnouncementFailed(message)
+                        if message.contains("outcome unconfirmed")
+                            && message.contains("the mitigation expired")
+                ),
+                "{kind}: {error}"
+            );
+            assert!(
+                elapsed <= Duration::from_secs(2) + Duration::from_millis(1),
+                "{kind}: completed after {elapsed:?}"
+            );
+            assert_eq!(service.guarded_mutations.load(SeqCst), 1, "{kind}");
+            assert_eq!(service.requests.lock().unwrap().len(), 1, "{kind}");
+            assert_eq!(service.completed_mutations.load(SeqCst), 0, "{kind}");
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
     async fn lost_turn_after_guarded_send_is_unconfirmed_and_never_retried() {
         for kind in ["add", "renew"] {
             let (speaker, service, server) = fixture().await;
             let rule = decode_guarded(route(), 3).unwrap().rule;
-            service.mode.store(2, SeqCst);
+            service.stall_mutations.store(true, SeqCst);
             let (fence, turn, clock, expires_at) = guarded_auth(Duration::from_secs(60));
             let auth = AddAuth::new(&turn, expires_at, &clock);
             let call = async {
@@ -1098,82 +1230,6 @@ mod deadlines {
             server.abort();
             let _ = server.await;
         }
-    }
-
-    #[tokio::test]
-    async fn slow_probe_and_mutation_share_one_guarded_deadline() {
-        let (speaker, service, server) = fixture().await;
-        service.mode.store(2, SeqCst);
-        let rule = scoped_rule();
-        let caller = tokio::spawn(async move {
-            speaker
-                .add_guarded(&rule, stamp(), 30, crate::fence::fixture::auth())
-                .await
-        });
-        service.probe_entered.notified().await;
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(2)).await;
-        tokio::time::resume();
-        service.mutation_entered.notified().await;
-        tokio::time::pause();
-        let started = tokio::time::Instant::now();
-        assert!(caller.await.unwrap().is_err());
-        assert!(started.elapsed() <= Duration::from_secs(1));
-        assert_eq!(service.guarded_mutations.load(SeqCst), 1);
-        assert_eq!(service.completed_mutations.load(SeqCst), 0);
-        tokio::time::resume();
-        server.abort();
-        let _ = server.await;
-    }
-
-    #[tokio::test]
-    async fn owner_probes_share_one_deadline_across_both_families() {
-        for kind in [1, 3] {
-            let (speaker, service, server) = fixture().await;
-            let rule = scoped_rule();
-            speaker.register_scope(rule.nlri.scope.as_ref()).unwrap();
-            speaker
-                .register_scope(Some(
-                    &VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv6, "64500:41").unwrap(),
-                ))
-                .unwrap();
-            service.mode.store(6, SeqCst);
-            let caller = tokio::spawn(async move { operation(&speaker, &rule, kind).await });
-            service.probe_entered.notified().await;
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(2)).await;
-            tokio::time::resume();
-            service.second_probe_entered.notified().await;
-            tokio::time::pause();
-            let started = tokio::time::Instant::now();
-            assert!(caller.await.unwrap().is_err());
-            assert!(started.elapsed() <= Duration::from_secs(1));
-            assert_eq!(service.guarded_mutations.load(SeqCst), 0);
-            tokio::time::resume();
-            server.abort();
-            let _ = server.await;
-        }
-    }
-
-    #[tokio::test]
-    async fn guarded_probe_refusal_remains_distinct_from_auth_and_transport_failure() {
-        let (speaker, service, server) = fixture().await;
-        let rule = scoped_rule();
-        for mode in [3, 4, 5] {
-            service.mode.store(mode, SeqCst);
-            let error = speaker
-                .add_guarded(&rule, stamp(), 30, crate::fence::fixture::auth())
-                .await
-                .unwrap_err();
-            assert_eq!(
-                matches!(error, PrefixdError::UnsupportedFlowSpecScope { .. }),
-                mode == 3
-            );
-            assert!(!error.to_string().contains("private diagnostic"));
-            assert_eq!(service.guarded_mutations.load(SeqCst), 0);
-        }
-        server.abort();
-        let _ = server.await;
     }
 
     /// A plain local discard rule both readers accept: `list_active` returns
@@ -1602,29 +1658,6 @@ mod deadlines {
         );
         assert_eq!(elapsed, budget);
         assert_eq!(tokens, ["", "a", "b", "", "a"]);
-    }
-
-    /// The probe asks for one row and does not follow the token; an
-    /// unsupported family is still refused as a scope.
-    #[tokio::test]
-    async fn vpn_probe_reads_one_row_of_a_larger_table() {
-        let (speaker, service, server) = fixture().await;
-        let scope = VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv4, "64500:40").unwrap();
-        service.pages.lock().unwrap().insert(
-            13,
-            vec![
-                page(&[1], "next", 1500),
-                Some(Err(tonic::Status::invalid_argument("unsupported family"))),
-            ]
-            .into(),
-        );
-        speaker.validate_scope(Some(&scope)).await.unwrap();
-        assert!(matches!(
-            speaker.validate_scope(Some(&scope)).await,
-            Err(PrefixdError::UnsupportedFlowSpecScope { family: 13, .. })
-        ));
-        assert_eq!(sent(&service, 13), [(1, String::new()), (1, String::new())]);
-        server.abort();
     }
 }
 
