@@ -90,7 +90,7 @@ async fn postgres_admission_and_extension_roll_back_with_their_event_association
     let ctx = context().await;
     install_journal_failure(&ctx).await;
     let (status, body) = post(ctx.state.clone(), event("create")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let failed = stored(&ctx, "create").await;
     assert_eq!(failed.outcome.outcome, EventOutcome::Failed);
     assert!(failed.outcome.outcome_mitigation_ids.is_empty());
@@ -118,7 +118,7 @@ async fn postgres_admission_and_extension_roll_back_with_their_event_association
     let before = ctx.repo.get_mitigation(id).await.unwrap().unwrap();
     install_journal_failure(&ctx).await;
     let (status, body) = post(ctx.state.clone(), event("extend")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let unchanged = ctx.repo.get_mitigation(id).await.unwrap().unwrap();
     assert_eq!(unchanged.expires_at, before.expires_at);
     assert_eq!(unchanged.last_event_id, before.last_event_id);
@@ -762,7 +762,7 @@ async fn postgres_duplicate_lookup_is_bounded_while_matching_event_stays_locked(
     )
     .await
     .expect("HTTP lookup failure releases its lifecycle turn");
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failed}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{failed}");
     assert!(failed.get("event_outcome").is_none());
     assert!(ctx.state.mitigation_lock.try_lock().is_ok());
     let mut independent = event("independent-of-held-event");
@@ -829,7 +829,7 @@ async fn postgres_unfinished_ban_stays_on_its_original_pop_across_restart() {
     let b = state("retry-b", speaker_b.clone());
     install_journal_failure(&ctx).await;
     let (status, body) = post(initial_a, event("two-pop")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     let before = stored(&ctx, "two-pop").await;
     assert_eq!(before.ban_admission_pop.as_deref(), Some("retry-a"));
     assert_eq!(before.outcome.outcome, EventOutcome::Failed);

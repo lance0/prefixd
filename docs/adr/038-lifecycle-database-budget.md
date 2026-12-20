@@ -2,9 +2,10 @@
 
 ## Status
 
-Accepted 2026-12-20. Implemented for manual FlowSpec, VPN destination,
-source-only and blackhole creation, operator withdrawals, lifetime extensions,
-scheduler mutations and safelist additions.
+Accepted 2026-12-20. Implemented for detector bans and correlation, manual
+FlowSpec, VPN destination, source-only and blackhole creation, operator
+withdrawals, lifetime extensions, scheduler mutations and safelist additions.
+Detector unbans and the scrubber remain design only.
 
 ## Context
 
@@ -40,8 +41,8 @@ Manual FlowSpec, VPN destination and source-only creation get the full five
 seconds as their reserve is zero. Manual blackhole creation reserves the last
 second for the audit written after the speaker accepts the add. Ownership,
 safelist, FlowSpec quota and new-mitigation rate reads and admission
-preparation all spend the same budget. Detector creation and the preview keep
-their existing deadlines and do not take this budget.
+preparation all spend the same budget. The read-only preview keeps its own
+five-second deadline and does not take this budget.
 
 A failure before the admission commit sends nothing and saves nothing. After
 the admission commit, a later timeout is answered as a saved mitigation that
@@ -61,6 +62,54 @@ A post-admission safelist read failure sends nothing and retains blackhole
 intent as unconfirmed. A post-add audit timeout is logged as an unconfirmed
 audit and does not turn the accepted add into a failure.
 
+### Detector bans and correlation
+
+A detector ban takes the mutex once and spends one budget on all of its rules:
+the lookup by event ID, ownership, safelist and quota reads, the event insert,
+correlation, and each rule's admission or extension. The last second is
+reserved for the audit of a detector blackhole's add and for the final event
+outcome. Time before the mutex is not charged. The only database reads there
+are the API token or session lookups that authenticate the request. The
+inventory, playbook and correlation configuration are in memory.
+
+The lookup by event ID locks the row so that a retry waits for an earlier
+admission's commit. It writes nothing and has no commit of its own. The event
+insert and every correlation write check the fence immediately before `COMMIT`:
+a lost fence answers `503` and does not store that step. The outcome write
+limits its preparation, not its `COMMIT`.
+
+A ban that fails on the database answers `503` on every route, like an unban.
+Detectors resend on `503` and may treat `500` as final. The bundled FastNetMon
+script does, and FastNetMon runs it once per ban. A stored row that cannot be
+decoded keeps `500` on `/v1/events` and FastNetMon, because a resend cannot help.
+
+A failed or timed-out correlation step fails the ban, so a ban never skips
+required corroboration. This covers storing the group, its dimensions and
+playbook, the event's membership, matching and attaching corroborators, reading
+the members and saving the confidence. All matching corroborators are attached
+in one transaction, or none. Resolving the group after an admission is best
+effort and only logged, but it checks the fence too: a former controller does not
+resolve its successor's group.
+
+When a rule fails with a server error, the ban still tries the rules after it
+with the time that is left. Besides the database, that includes a lost fence and
+a pending withdrawal at the rule's route. If at least one rule was created or
+extended, the answer stays `202` and the event ID stays a duplicate. The
+response, the stored outcome reason and a server warning give the number of
+rules that failed this way and say that a resend of the same event does not
+create them. Rules that a quota or guardrail refused are not counted. The
+outcome write can fail with the same database, and a controller that lost its
+fence does not write it; the response and the warning still carry the notice. If
+no rule was created or extended, the ban fails and the same event ID can be sent
+again, unless a rule was saved and its commit acknowledgment was lost.
+
+Refusal audits are written after the mutex is released, under one limit of two
+seconds for all of them. They are best-effort evidence and the request waits
+for them, so this limit is the one exception that also covers `COMMIT`. A
+warning reports entries that were not confirmed; they may still have landed. An
+entry can also commit just after the fence is lost. That is accepted: the
+refusal happened while the fence was held, and the entry is append-only evidence.
+
 Keep stricter deadlines. Lifetime extension has five seconds from before it
 queues for the mutex through preparation. The scrubber's four-second pass
 still covers the entire pass. Neither gets extra time from this budget.
@@ -72,9 +121,10 @@ original fence epoch immediately before committing. Keep the transaction-local
 settings until the transaction ends.
 
 Do not charge speaker calls or `COMMIT`. Do not put a new timeout around a
-handler or an in-flight commit. A lost acknowledgment does not prove a
-rollback. Keep the existing safeguards for uncertain detector unban commits,
-including the conservative lease bound in ADR 036.
+handler or an in-flight commit, except for the refusal audits above. A lost
+acknowledgment does not prove a rollback. Keep the existing safeguards for
+uncertain detector unban commits, including the conservative lease bound in
+ADR 036.
 
 ### Withdrawal and partial progress
 
@@ -143,6 +193,10 @@ creation answered that the mitigation was saved or its outcome is unknown. A
 failure does not undo an earlier commit in the same turn. Keep per-item results
 and distinguish a preparation timeout from a missing commit acknowledgment in
 logs.
+
+A timeout does not free its pool connection at once. A late statement can hold
+it until the server's own limit ends it, so the next turn can still wait for a
+connection.
 
 A slow commit can still delay another writer. Speaker deadlines, retry policy,
 queue time and work outside the database also affect response time. No new

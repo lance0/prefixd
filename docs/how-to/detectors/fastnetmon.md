@@ -132,7 +132,7 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat /etc/prefixd/hostgroup.tok
 ```
 
 Treat `400`, `403` and `422` as final, and never resend a refused prefix as a
-host event. Resend on `503`.
+host event. Resend on `503`, which also covers a ban that failed on the database.
 
 ### Prefix events from a shim
 
@@ -336,9 +336,10 @@ FastNetMon runs the script once per ban and once per unban and never repeats
 it. The script therefore retries the same event, with the same `event_id`,
 when prefixd cannot be reached, or answers `408` or `503`. A `408` means the
 request body took longer than 30 seconds to arrive, so prefixd accepted nothing.
-A `503` includes a standby or draining controller, and a mitigation that changed
-during admission. By default, the script gives up on an attempt after 15 seconds,
-so it normally never sees a `408`. It stops after
+A `503` includes a ban that failed on the database, a standby or draining
+controller, and a mitigation that changed during admission. By default, the
+script gives up on an attempt after 15 seconds, so it normally never sees a
+`408`. It stops after
 `EVENT_POST_ATTEMPTS` attempts in total, each bounded by the two timeouts.
 After a successful curl transfer, any other `4xx` ends retries. A retried ban meeting
 its own event ID as `409` counts as recorded intent only when
@@ -409,6 +410,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 |------|------|---------|------------|
 | 202 | `accepted` with `mitigation_id` | mitigation created | `announcement_outcome` and speaker export state |
 | 202 | `extended` with `mitigation_id` | existing mitigation extended | — |
+| 202 | `warning` and `mitigation_id` | some rules are in place, others failed with a server error | the script logs `SUCCESS` and does not retry; create the missing rules by hand |
 | 202 | `accepted` without `mitigation_id` | correlation threshold or source count not met | effective `correlation.yaml`, confidence, group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
@@ -418,7 +420,8 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 422 | `error` | guardrail or VPN scope refused; the event may still be recorded | error text: safelist, quota, `l3vpn` capability |
 | 429 | `error` | event rate limit | `http.rate_limit`; wait |
 | 409 | `error`, optional `event_outcome` | completed duplicate, historical unknown outcome, speaker binding or owner conflict | recorded outcome and mitigation IDs; unknown historical admission needs operator inspection |
-| 503 | `error` | controller unavailable, withdrawal incomplete, or a mitigation changed during admission | the script retries the same event ID; inspect the final response if retries exhaust |
+| 500 | `error` | an unexpected server error, such as a stored row that cannot be decoded | the script does not retry; read the controller log |
+| 503 | `error` | the database failed or was too slow, controller unavailable, withdrawal incomplete, or a mitigation changed during admission | the script retries the same event ID; inspect the final response if retries exhaust |
 
 `SUCCESS` means prefixd committed mitigation intent (created or extended) and
 returned its ID; it does not prove the speaker exported the rule or a router
