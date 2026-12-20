@@ -203,8 +203,8 @@ Content-Type: application/json
 | `vector` | string | yes | Attack type: `udp_flood`, `syn_flood`, `ack_flood`, `icmp_flood`, `udp_amplification`, `unknown` |
 | `bps` | integer | no | Bits per second |
 | `pps` | integer | no | Packets per second |
-| `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400 |
-| `top_dst_ports` | array | no | Destination ports involved (max 8) |
+| `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0, below the shipped minimum of 0.5: the event is `accepted`, but `mitigation_id` is null and nothing is created |
+| `top_dst_ports` | array | no | Destination ports involved (max 8). More than `guardrails.max_ports` (default 5, repeats included) returns 422 and creates no mitigation |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
 | `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |

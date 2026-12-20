@@ -188,7 +188,7 @@ completes on the first reconciliation pass after the speaker answers.
 
 ### Juniper (Junos / Junos Evolved)
 
-Tested on vJunos-router 25.4R1.12 with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run); earlier GoBGP lab report used cJunosEvolved 25.4R1.13-EVO.
+For setup and a short check table, see the [Juniper guide](juniper.md). Tested on vJunos-router 25.4R1.12 with prefixd 0.30.0 and rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-end-to-end-2026-12-20.md)); an earlier GoBGP lab report used cJunosEvolved 25.4R1.13-EVO.
 
 #### Check FlowSpec Routes
 
