@@ -25,6 +25,9 @@ struct Fake {
     queued: StdMutex<Option<(GuardedRule, GuardedStamp)>>,
     /// Hold a guarded add in flight until released, then report an unknown outcome.
     stall_add: AtomicBool,
+    /// Return `Standby` from the next guarded add or renewal, before changing state.
+    standby_add: AtomicBool,
+    standby_renew: AtomicBool,
     gate: tokio::sync::Notify,
     reads: AtomicUsize,
     renewals: AtomicUsize,
@@ -44,6 +47,8 @@ struct Fake {
     /// Runs inside a speaker call that took effect, after this many earlier
     /// calls. Its result is the call's.
     on_call: StdMutex<Option<(usize, SpeakerHook)>>,
+    /// Runs inside the next renewal before its authorization check.
+    before_renew_auth: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 type SpeakerHook = Box<dyn FnOnce() -> Result<()> + Send>;
 impl Fake {
@@ -71,6 +76,8 @@ impl Fake {
             queue_add: Default::default(),
             queued: Default::default(),
             stall_add: Default::default(),
+            standby_add: Default::default(),
+            standby_renew: Default::default(),
             gate: Default::default(),
             reads: Default::default(),
             renewals: Default::default(),
@@ -82,6 +89,7 @@ impl Fake {
             deleted: Default::default(),
             exports: Default::default(),
             on_call: Default::default(),
+            before_renew_auth: Default::default(),
         }
     }
     fn live_window(&self, owner: &str, stamp: GuardedStamp) -> Result<Instant> {
@@ -200,6 +208,7 @@ impl GuardedFlowSpecSpeaker for Fake {
         rule: &GuardedRule,
         window: GuardedStamp,
         _: u32,
+        auth: crate::bgp::AddAuth<'_>,
     ) -> Result<GuardedStamp> {
         let durable = self.repo.list_diversions(POP).await?;
         assert!(
@@ -209,10 +218,15 @@ impl GuardedFlowSpecSpeaker for Fake {
                     && row.windows.contains(&window)),
             "window and revision must be durable before dispatch"
         );
-        self.writes.fetch_add(1, SeqCst);
-        let until = self.live_window(&rule.owner, window)?;
         let key = rule.nlri.compute_hash();
         self.added.lock().unwrap().push(key.clone());
+        if self.standby_add.swap(false, SeqCst) {
+            self.called()?;
+            return Err(PrefixdError::Standby);
+        }
+        auth.ensure()?;
+        self.writes.fetch_add(1, SeqCst);
+        let until = self.live_window(&rule.owner, window)?;
         if let Some(applied) = self.fail_add.lock().unwrap().remove(&key) {
             if applied {
                 self.rows.lock().unwrap().insert(key, (rule.clone(), until));
@@ -246,9 +260,18 @@ impl GuardedFlowSpecSpeaker for Fake {
         _: GuardedStamp,
         window: GuardedStamp,
         _: u32,
+        auth: crate::bgp::AddAuth<'_>,
     ) -> Result<u32> {
-        self.writes.fetch_add(1, SeqCst);
         self.renewals.fetch_add(1, SeqCst);
+        if self.standby_renew.swap(false, SeqCst) {
+            self.called()?;
+            return Err(PrefixdError::Standby);
+        }
+        if let Some(hook) = self.before_renew_auth.lock().unwrap().take() {
+            hook();
+        }
+        auth.ensure()?;
+        self.writes.fetch_add(1, SeqCst);
         let until = self.live_window(owner, window)?;
         for (rule, deadline) in self.rows.lock().unwrap().values_mut() {
             if rule.owner == owner {
@@ -331,6 +354,15 @@ async fn state_on(
     repo: Arc<dyn RepositoryTrait>,
     fake: Arc<Fake>,
 ) -> Arc<AppState> {
+    state_on_with_clock(mode, repo, fake, None).await
+}
+
+async fn state_on_with_clock(
+    mode: OperationMode,
+    repo: Arc<dyn RepositoryTrait>,
+    fake: Arc<Fake>,
+    clock: Option<Arc<dyn crate::clock::Clock>>,
+) -> Arc<AppState> {
     let mut settings: crate::config::Settings =
         crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
     settings.mode = mode;
@@ -357,7 +389,7 @@ async fn state_on(
         crate::config::parse_yaml(include_str!("../../configs/inventory.yaml")).unwrap();
     let playbooks =
         crate::config::parse_yaml(include_str!("../../configs/playbooks.yaml")).unwrap();
-    AppState::new(
+    let state = AppState::new(
         settings,
         crate::config::Inventory::new(inventory.customers),
         playbooks,
@@ -365,9 +397,12 @@ async fn state_on(
         fake,
         std::path::PathBuf::new(),
     )
-    .unwrap()
-    .with_speaker_binding(binding)
-    .unwrap()
+    .unwrap();
+    let state = match clock {
+        Some(clock) => state.with_clock(clock).unwrap(),
+        None => state,
+    };
+    state.with_speaker_binding(binding).unwrap()
 }
 fn request(profile: &str, host: u8) -> super::super::api::CreateDiversion {
     super::super::api::CreateDiversion {

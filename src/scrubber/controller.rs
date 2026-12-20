@@ -1092,10 +1092,10 @@ impl ScrubberController {
     /// `Standby` means that `turn` ended, and nothing more may be done in it. The
     /// caller checks `turn` before this, and again before it uses the result. In
     /// between it is checked after every wait for the database or the customer
-    /// inventory, before an owner's window is opened, and before its renewal and
-    /// adds start.
-    /// Nothing checks it between two deletes, between a renewal and the adds
-    /// after it, between two adds, or before the reads that follow them.
+    /// inventory, before an owner's window is opened, and by every guarded add
+    /// and renewal, which also carry the row expiry to their probes and dispatch.
+    /// Deletes name the exact rule and revision, windows are bounded authority
+    /// spent only by checked calls, and reads change nothing.
     async fn reconcile(
         &self,
         state: &AppState,
@@ -1339,8 +1339,9 @@ impl ScrubberController {
                 .profiles
                 .get(&profile)
                 .is_some_and(ProfileState::eligible);
+            let now = state.clock.now();
             for &index in adds.iter().chain(&renewals) {
-                if !eligible || rows[index].expires_at <= Utc::now() {
+                if !eligible || rows[index].expires_at <= now {
                     failures[index] = conflict(
                         "scrubber readiness or diversion lifetime expired before mutation",
                     );
@@ -1349,16 +1350,27 @@ impl ScrubberController {
             renewals.retain(|&index| failures[index].is_none());
             adds.retain(|&index| failures[index].is_none());
             // The owner's rules share one generation and one lease deadline.
+            // A shared renewal stays authorized while any renewed row is live.
             let generation = renewals.first().and_then(|&index| rows[index].generation);
             let uniform = renewals
                 .iter()
                 .all(|&index| rows[index].generation == generation);
             if let (Some(generation), true) = (generation, uniform) {
+                let expires_at = renewals
+                    .iter()
+                    .map(|&index| rows[index].expires_at)
+                    .max()
+                    .unwrap_or_else(|| state.clock.now());
+                let auth = AddAuth::new(turn, expires_at, state.clock.as_ref());
                 match speaker
-                    .renew_guarded(&owner, generation, window, WINDOW_SECONDS)
+                    .renew_guarded(&owner, generation, window, WINDOW_SECONDS, auth)
                     .await
                 {
                     Ok(_) => mutated.extend(&renewals),
+                    Err(PrefixdError::Standby) => {
+                        Self::ensure_epoch(runtime, turn)?;
+                        return Err(PrefixdError::Standby);
+                    }
                     Err(error) => {
                         tracing::warn!(code = %error.status_code(), "scrubber renewal failed");
                         for &index in renewals.iter().chain(&adds) {
@@ -1380,13 +1392,18 @@ impl ScrubberController {
                 let row = &rows[index];
                 let (mut generation, mut failure) = (None, None);
                 for leg in row.return_rule.iter().chain([&row.rule]) {
-                    match speaker.add_guarded(leg, window, WINDOW_SECONDS).await {
+                    let auth = AddAuth::new(turn, row.expires_at, state.clock.as_ref());
+                    match speaker.add_guarded(leg, window, WINDOW_SECONDS, auth).await {
                         Ok(added) if generation.is_none_or(|first| first == added) => {
                             generation = Some(added);
                         }
                         Ok(_) => {
                             failure = conflict("diversion legs report different lease generations");
                             break;
+                        }
+                        Err(PrefixdError::Standby) => {
+                            Self::ensure_epoch(runtime, turn)?;
+                            return Err(PrefixdError::Standby);
                         }
                         Err(error) => {
                             failure = Some(error);
