@@ -1224,15 +1224,47 @@ path.
 including rustbgpd from 0.79.0, read as next-hop-self: RTBH needs the discard
 next hop that the edge routers map to null.
 
-> **RPKI filters.** A blackhole `/32` or `/128` is longer than its covering
-> ROA's maxLength, so wherever it is validated with an origin AS it is
-> RPKI-Invalid. rustbgpd 0.79.0 rates prefixd's injected routes NotFound,
-> because they carry no AS_PATH, but a router that receives them rates them
-> Invalid with the speaker's AS as origin. A policy there that drops
-> RPKI-Invalid before it accepts BLACKHOLE drops every blackhole silently:
-> the add succeeds and nothing reaches the edge. Match BLACKHOLE ahead of any
-> Invalid filter, or exempt the RTBH sessions, then test one ban end to end
-> ([RPKI blackhole receipt](qualification/blackhole-rpki-frr-2026-10-20.md)).
+> **RPKI filters.** A blackhole `/32` or `/128` under a covering ROA is
+> usually longer than maxLength, so wherever it is validated with an origin
+> AS it is RPKI-Invalid. Up to rustbgpd 0.86.0, rustbgpd rates prefixd's
+> injected routes NotFound because they carry no AS_PATH, and its own
+> Invalid export filter passes them. From rustbgpd 0.87.0, rustbgpd validates
+> locally injected empty-AS_PATH routes against its own AS; a covering ROA
+> usually makes the blackhole Invalid, and an export policy that drops Invalid
+> withholds it. FlowSpec rules are not affected: their export policy still
+> sees NotFound. This version behavior comes from rustbgpd's 0.87.0 release
+> notes; prefixd has not tested it.
+>
+> A receiving router also validates the route with the speaker's AS as
+> origin. A policy that drops Invalid before it accepts BLACKHOLE drops every
+> blackhole silently: the add succeeds and nothing reaches the edge. Match
+> BLACKHOLE (`65535:666`) ahead of any filter that drops Invalid, or exempt
+> the RTBH sessions, on every validating hop: the speaker and every receiving
+> router. Then test one ban end to end. When the speaker withholds a
+> blackhole, prefixd shows the route as withheld with reason `export_policy`
+> and explain code `policy_denied`; if no peer gets it,
+> `PrefixdBlackholeNotExported` fires after five minutes.
+>
+> In rustbgpd, the first matching statement wins inside a policy definition,
+> while a permit continues to the next policy in an export chain. Add a
+> BLACKHOLE permit before the Invalid deny inside each policy definition that
+> drops Invalid, and make sure no later policy in the chain denies BLACKHOLE.
+> A standalone BLACKHOLE permit policy placed earlier in the chain does not
+> bypass a later Invalid deny. For example, in a policy that drops Invalid
+> routes:
+>
+> ```toml
+> [[policy.definitions.reject-rpki-invalid.statements]]
+> match_community = ["BLACKHOLE"]
+> action = "permit"
+>
+> [[policy.definitions.reject-rpki-invalid.statements]]
+> match_rpki_validation = "invalid"
+> action = "deny"
+> ```
+>
+> The [RPKI blackhole receipt](qualification/blackhole-rpki-frr-2026-10-20.md)
+> shows receiver behavior at rustbgpd 0.79.0 and FRR 10.7.1.
 
 Blackhole guardrails are stricter than FlowSpec's and do not use the
 `guardrails` prefix bounds or the `timers` TTL bounds. A blackhole is an IPv4
