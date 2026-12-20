@@ -21,7 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Monitor withdrawal delays and stalled reconciliation.** The
   [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
-  wait for the first pass before paging on old withdrawals. Slow failed
+  wait for a sample after the first pass before paging on old withdrawals.
+  During shutdown, a separate alert reports a stalled drain. Slow failed
   passes still count toward repeated failures. Export evidence errors alone
   no longer count as failed passes.
 

@@ -2942,20 +2942,34 @@ async fn test_update_alerting_validation_error() {
 async fn test_update_alerting_invalid_json() {
     let dir = tempfile::tempdir().unwrap();
     let app = setup_app_with_config_dir(dir.path().to_path_buf()).await;
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/v1/config/alerting")
-                .header("content-type", "application/json")
-                .body(Body::from("not json"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let logs = log_capture::CapturedLogs::default();
+    let _subscriber = log_capture::capture(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    for body in [
+        "not-json-secret",
+        r#"{"destinations":"wrong-shape-secret"}"#,
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/config/alerting")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let text = logs.text();
+    assert_eq!(text.matches("invalid alerting config payload").count(), 2);
+    assert!(!text.contains("-secret"));
 }
 
 #[tokio::test]

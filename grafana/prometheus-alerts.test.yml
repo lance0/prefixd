@@ -522,9 +522,10 @@ tests:
               summary: "Expected prefixd target is missing from scrapes"
               description: "No prefixd scrape series exists for expected fence domain pop-b in job prefixd. A target removed from discovery does not report up=0, so missing is unknown, not zero; TTL expiry, withdrawals or reconciliation may have stopped. Restore the target and its scrape configuration."
 
-  # Withdrawal backlog alerts need a fresh successful DB sample. The 120 s
+  # Withdrawal backlog alerts need a successful DB sample within 60 s. The
+  # latest sample may have failed while that timestamp stays fresh. The 120 s
   # oldest-age cutoff is inclusive, dry run and standby are quiet, and a stale
-  # or failed sample keeps last-good values from paging as overdue.
+  # sample keeps last-good values from paging as overdue.
   - name: withdrawal overdue freshness and grouping
     interval: 1m
     input_series:
@@ -651,11 +652,15 @@ tests:
           - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
             exp_annotations:
               summary: "Withdrawals are overdue on an active controller"
-              description: "Active enforced prefixd on a has pending withdrawals past the overdue threshold and a fresh successful database sample, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+              description: "Active enforced prefixd on a has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+          - exp_labels: {severity: critical, job: prefixd, instance: f, fence_domain: pop-f}
+            exp_annotations:
+              summary: "Withdrawals are overdue on an active controller"
+              description: "Active enforced prefixd on f has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
           - exp_labels: {severity: critical, job: prefixd, instance: h, fence_domain: pop-h}
             exp_annotations:
               summary: "Withdrawals are overdue on an active controller"
-              description: "Active enforced prefixd on h has pending withdrawals past the overdue threshold and a fresh successful database sample, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+              description: "Active enforced prefixd on h has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
       - eval_time: 5m
         alertname: PrefixdWithdrawalSampleStale
         exp_alerts:
@@ -667,13 +672,15 @@ tests:
         alertname: PrefixdWithdrawalSampleMissing
         exp_alerts: []
 
-  # An upgrade/failover must not page for pre-existing withdrawals before the
-  # first reconciliation pass finishes, and a sample taken just before that
-  # pass ended cannot fire after it. Instance a's old request is drained by
-  # pass 1 and stays quiet across its pre-pass sample; b's outlives pass 1 and
-  # fires only after the 30 s hold; c never completes a pass, so only the
-  # missing-pass alert fires. Seed: remove the pass gate or the 30 s hold and
-  # a or b fires earlier than these checks.
+  # An upgrade/failover must not page for pre-existing withdrawals before a
+  # successful backlog sample begun after the first reconciliation pass of the
+  # tenure. The controller withholds prefixd_withdrawal_oldest_age_seconds
+  # until then; other backlog samples are present from start. Instance a's old
+  # request is drained by pass 1 and stays quiet across its pre-pass sample; b
+  # outlives pass 1 and fires only after the post-pass oldest-age sample and
+  # the 30 s hold; c never completes a pass, so it has no oldest-age sample and
+  # only the missing-pass alert fires. Seed: publish oldest_age before pass 1
+  # completes or remove the 30 s hold and b fires earlier than these checks.
   - name: withdrawal overdue waits for first completed pass
     interval: 15s
     input_series:
@@ -690,7 +697,7 @@ tests:
       - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '0x3 60x6'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
-        values: '150 165 180 195 195 0x5'
+        values: '_x4 0x6'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="a",fence_domain="pop-a"}'
         values: '1x10'
       - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
@@ -708,7 +715,7 @@ tests:
       - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '0x3 60x6'
       - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
-        values: '150+15x10'
+        values: '_x4 210+15x6'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="b",fence_domain="pop-b"}'
         values: '1x10'
       - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
@@ -723,8 +730,8 @@ tests:
         values: '120x10'
       - series: 'prefixd_operational_active_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
         values: '0+15x10'
-      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
-        values: '150+15x10'
+      - series: 'prefixd_withdrawals_pending{job="prefixd",instance="c",fence_domain="pop-c"}'
+        values: '5x10'
       - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="c",fence_domain="pop-c"}'
         values: '1x10'
       - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="c",fence_domain="pop-c"}'
@@ -739,20 +746,20 @@ tests:
       - eval_time: 75s
         alertname: PrefixdWithdrawalsOverdue
         exp_alerts: []
-      - eval_time: 90s
+      - eval_time: 105s
         alertname: PrefixdWithdrawalsOverdue
         exp_alerts:
           - exp_labels: {severity: critical, job: prefixd, instance: b, fence_domain: pop-b}
             exp_annotations:
               summary: "Withdrawals are overdue on an active controller"
-              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a fresh successful database sample, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
       - eval_time: 150s
         alertname: PrefixdWithdrawalsOverdue
         exp_alerts:
           - exp_labels: {severity: critical, job: prefixd, instance: b, fence_domain: pop-b}
             exp_annotations:
               summary: "Withdrawals are overdue on an active controller"
-              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a fresh successful database sample, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
       - eval_time: 150s
         alertname: PrefixdReconciliationMissing
         exp_alerts:
@@ -760,6 +767,279 @@ tests:
             exp_annotations:
               summary: "No reconciliation pass since start"
               description: "Active enforced prefixd on c has completed no reconciliation pass after running active longer than the observation freshness limit. Mitigation expiry, withdrawals and repairs may not have run; missing passes are unknown, not zero."
+
+  # Withdrawal backlog samples arrive once per second or slower; alternating
+  # success and failure samples keep the successful timestamp fresh, so the
+  # 30 s hold completes even when the latest sample failed. A stale timestamp
+  # still keeps last-good age from paging as overdue. Seed: require
+  # sample_success == 1 in PrefixdWithdrawalsOverdue and alternating a never
+  # holds 30 s; drop the freshness check and b pages overdue at 90 s.
+  - name: withdrawal overdue alternating sample success
+    interval: 15s
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x20'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x20'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x20'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '120x20'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0+15x20'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '60x20'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '150x20'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0 0 30 30 60 60 90 90 120 120 150 150 180 180 210 210 240 240 270 270'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x20'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x20'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x20'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '120x20'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+15x20'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '60x20'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '300x20'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '10x20'
+    alert_rule_test:
+      - eval_time: 20s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts: []
+      - eval_time: 90s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "Withdrawals are overdue on an active controller"
+              description: "Active enforced prefixd on a has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+      - eval_time: 90s
+        alertname: PrefixdWithdrawalSampleStale
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: b, fence_domain: pop-b}
+            exp_annotations:
+              summary: "Withdrawal database sample is stale"
+              description: "Last successful withdrawal database sample on b is over 60 seconds old. Last-good withdrawal counts may be retained but are stale; a failed sample, database outage, pool starvation or stalled task can stop updates. Check database connectivity and the operational task."
+
+  # With 60 s scrapes one scrape can carry a completed first pass together
+  # with a backlog sample taken before it. The controller withholds
+  # prefixd_withdrawal_oldest_age_seconds until a successful sample begun
+  # after the first completed pass, so a cannot page when that pass empties
+  # the queue. b's backlog outlives pass 1 and fires after its post-pass
+  # oldest-age sample and the 30 s hold. Later passes do not reset the gate,
+  # even when the oldest-age sample is older than the latest completion.
+  # Seed: publish oldest_age from a pre-pass sample and a pages at 60 s; gate
+  # the rule on the sample timestamp matching the first pass or reset it on
+  # later passes and b stops firing at 240 s.
+  - name: withdrawal overdue with 60s scrapes after first pass sample
+    interval: 1m
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x7'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x7'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x7'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '120x7'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0+60x7'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0 60 60 60 60 60 60'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '_x2 0x5'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x7'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0 60 120 180 240 300 360'
+      - series: 'prefixd_withdrawals_pending{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '5 5 0x5'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x7'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x7'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x7'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '120x7'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+60x7'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0 60 60 180 180 300 300'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '_x2 150x5'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x7'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0 60 120 180 240 300 360'
+      - series: 'prefixd_withdrawals_pending{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '5 5 3x5'
+    alert_rule_test:
+      - eval_time: 60s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts: []
+      - eval_time: 120s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts: []
+      - eval_time: 140s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts: []
+      - eval_time: 160s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: b, fence_domain: pop-b}
+            exp_annotations:
+              summary: "Withdrawals are overdue on an active controller"
+              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+      - eval_time: 240s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: b, fence_domain: pop-b}
+            exp_annotations:
+              summary: "Withdrawals are overdue on an active controller"
+              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+      - eval_time: 360s
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts:
+          - exp_labels: {severity: critical, job: prefixd, instance: b, fence_domain: pop-b}
+            exp_annotations:
+              summary: "Withdrawals are overdue on an active controller"
+              description: "Active enforced prefixd on b has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+
+  # During a planned shutdown drain the fence is held but no operational
+  # samples are published and operational_monitoring_enabled is 0, so stale,
+  # stalled, failing, missing and overdue rules stay quiet. A drain that hangs
+  # must still be noticed by PrefixdDrainStalled. A dry-run controller with
+  # fresh but overdue backlog samples is quiet for the same monitoring gate.
+  # Seed: remove the monitoring gate from a stale or stalled rule and a fires
+  # at 5 m; remove the drain hold or rule and PrefixdDrainStalled misreports.
+  - name: long drain noticed without stale or stalled pages
+    interval: 30s
+    input_series:
+      - series: 'up{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x12'
+      - series: 'prefixd_controller_draining{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x12'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x12'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x12'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '120x12'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0+30x12'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '300x12'
+      - series: 'prefixd_withdrawals_pending{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '5x12'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '0x12'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '60x12'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '1x12'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '60x12'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '2x12'
+      - series: 'prefixd_speaker_observation_failure_span_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '600x12'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '60x12'
+      - series: 'prefixd_reconciliation_consecutive_failures{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '3x12'
+      - series: 'prefixd_reconciliation_failure_span_seconds{job="prefixd",instance="a",fence_domain="pop-a"}'
+        values: '600x12'
+      - series: 'up{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x12'
+      - series: 'prefixd_controller_draining{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x12'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x12'
+      - series: 'prefixd_operational_monitoring_enabled{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x12'
+      - series: 'prefixd_observation_freshness_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '120x12'
+      - series: 'prefixd_operational_active_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+30x12'
+      - series: 'prefixd_withdrawal_oldest_age_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '300x12'
+      - series: 'prefixd_withdrawals_pending{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '5x12'
+      - series: 'prefixd_withdrawal_sample_success{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x12'
+      - series: 'prefixd_withdrawal_last_success_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+30x12'
+      - series: 'prefixd_speaker_observation_supported{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '1x12'
+      - series: 'prefixd_speaker_observation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0+30x12'
+      - series: 'prefixd_speaker_observation_consecutive_failures{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x12'
+      - series: 'prefixd_speaker_observation_failure_span_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x12'
+      - series: 'prefixd_reconciliation_last_completed_timestamp_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '30+30x12'
+      - series: 'prefixd_reconciliation_consecutive_failures{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x12'
+      - series: 'prefixd_reconciliation_failure_span_seconds{job="prefixd",instance="b",fence_domain="pop-b"}'
+        values: '0x12'
+    alert_rule_test:
+      - eval_time: 90s
+        alertname: PrefixdDrainStalled
+        exp_alerts: []
+      - eval_time: 150s
+        alertname: PrefixdDrainStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "prefixd shutdown drain is stalled"
+              description: "a has been draining for 2 minutes after a shutdown signal while still reporting up. The default 30 second drain plus up to 30 seconds of closing finishes well before this; a controller with a longer custom drain timeout needs this hold tuned. Check for an operational task or speaker call stuck holding the fence."
+      - eval_time: 5m
+        alertname: PrefixdDrainStalled
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, instance: a, fence_domain: pop-a}
+            exp_annotations:
+              summary: "prefixd shutdown drain is stalled"
+              description: "a has been draining for 2 minutes after a shutdown signal while still reporting up. The default 30 second drain plus up to 30 seconds of closing finishes well before this; a controller with a longer custom drain timeout needs this hold tuned. Check for an operational task or speaker call stuck holding the fence."
+      - eval_time: 5m
+        alertname: PrefixdWithdrawalsOverdue
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdWithdrawalSampleStale
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdWithdrawalSampleMissing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdSpeakerObservationFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdSpeakerObservationMissing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdSpeakerObservationStalled
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdReconciliationFailing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdReconciliationMissing
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdReconciliationStalled
+        exp_alerts: []
 
   # Stream evidence is sparse: absent on standby and before first sample, and
   # unsupported speaker observation has last_completed but no failures. Missing
@@ -1397,7 +1677,7 @@ tests:
           - exp_labels: {severity: critical, job: prefixd, instance: a}
             exp_annotations:
               summary: "Withdrawals are overdue on an active controller"
-              description: "Active enforced prefixd on a has pending withdrawals past the overdue threshold and a fresh successful database sample, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
+              description: "Active enforced prefixd on a has pending withdrawals past the overdue threshold and a successful database sample within the last 60 seconds, with the oldest pending request at least 120 seconds old. Pending withdrawals may leave routes installed until retried; check the controller and database."
 
   # Self-contained operational dashboard queries keep target identity and
   # fence_domain grouping, hide stale retained peer and backlog values, and

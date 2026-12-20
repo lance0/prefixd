@@ -22,6 +22,29 @@ groups:
             and withdrawals stop while it is down. Leased routes may lapse;
             unleased routes can remain on the speaker.
 
+      # A planned shutdown stops publishing operational samples while the
+      # fence is still held and operational monitoring reads 0, so stale and
+      # stalled operational rules stay quiet. A drain that hangs must still be
+      # noticed. The default 30 second drain plus up to 30 seconds of closing
+      # finishes before the hold; longer custom drain timeouts need tuning.
+      - alert: PrefixdDrainStalled
+        expr: |
+          up{job="prefixd"} == 1
+          and on (job, instance, fence_domain)
+          (prefixd_controller_draining == 1)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "prefixd shutdown drain is stalled"
+          description: >-
+            {{ $labels.instance }} has been draining for 2 minutes after a
+            shutdown signal while still reporting up. The default 30 second
+            drain plus up to 30 seconds of closing finishes well before this;
+            a controller with a longer custom drain timeout needs this hold
+            tuned. Check for an operational task or speaker call stuck holding
+            the fence.
+
       # Keep the last complete leased count through failed scrapes. Explicit
       # zero samples prevent an old mitigation from firing after it ended.
       # A healthy process checks renewal time on each scrape even if its
@@ -116,15 +139,20 @@ groups:
             blackholes whose TTL has not passed.
 
   # Operational monitoring from the active controller. Controller-derived rules
-  # below are gated on operational_monitoring_enabled == 1 (enforced mode; dry
-  # run has 0) and on the same scrape target being up and holding the fence.
-  # PrefixdTargetMissing uses an independently configured expected series and
-  # applies in every mode. Withdrawal and stream gauges are sparse, absent on
-  # standby and before the first sample/observation; missing is unknown, never
-  # zero. A database error retains last-good withdrawal values with
-  # sample_success == 0, so overdue fires only on a fresh success after a
-  # completed reconciliation pass in this tenure; a short hold stops a sample
-  # taken just before pass 1 ended from paging.
+  # below are gated on operational_monitoring_enabled == 1 (enforced mode, not
+  # dry run, and not during a shutdown drain) and on the same scrape target
+  # being up and holding the fence. PrefixdTargetMissing uses an independently
+  # configured expected series and applies in every mode. Withdrawal and
+  # stream gauges are sparse, absent on standby and before the first
+  # sample/observation; missing is unknown, never zero. A database error
+  # retains last-good withdrawal values with sample_success == 0, so overdue
+  # relies on a successful sample timestamp within 60 seconds rather than the
+  # latest sample's success. The controller withholds
+  # prefixd_withdrawal_oldest_age_seconds until a successful backlog sample
+  # begun after the first completed reconciliation pass of this tenure, so a
+  # pre-pass sample cannot page after that pass drains the queue and later
+  # passes do not reset the gate. A short hold stops a transient fresh sample
+  # from paging.
   - name: prefixd-operations
     rules:
       - alert: PrefixdTargetMissing
@@ -157,8 +185,6 @@ groups:
           and on (job, instance, fence_domain)
           (prefixd_withdrawal_oldest_age_seconds >= 120)
           and on (job, instance, fence_domain)
-          (prefixd_withdrawal_sample_success == 1)
-          and on (job, instance, fence_domain)
           (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60)
           and on (job, instance, fence_domain)
           (prefixd_reconciliation_last_completed_timestamp_seconds > 0)
@@ -169,10 +195,10 @@ groups:
           summary: "Withdrawals are overdue on an active controller"
           description: >-
             Active enforced prefixd on {{ $labels.instance }} has pending
-            withdrawals past the overdue threshold and a fresh successful
-            database sample, with the oldest pending request at least 120
-            seconds old. Pending withdrawals may leave routes installed until
-            retried; check the controller and database.
+            withdrawals past the overdue threshold and a successful database
+            sample within the last 60 seconds, with the oldest pending request
+            at least 120 seconds old. Pending withdrawals may leave routes
+            installed until retried; check the controller and database.
 
       - alert: PrefixdWithdrawalSampleStale
         expr: |

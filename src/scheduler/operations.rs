@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{Instant, MissedTickBehavior};
 
-use crate::{db::WithdrawalBacklog, fence::Turn, state::AppState};
+use crate::{bgp::PeerStatus, fence::Turn, state::AppState};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Stream {
@@ -38,13 +38,21 @@ pub(crate) enum SpeakerSample {
     Observed(Stream),
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
+pub(crate) struct BacklogSample {
+    pub timestamp: i64,
+    pub pending: i64,
+    pub oldest_seconds: Option<f64>,
+}
+
+#[derive(Default, Clone)]
 pub(crate) struct Snapshot {
     epoch: u64,
     pub speaker: Option<SpeakerSample>,
     pub reconciliation: Option<Stream>,
     pub sample_success: Option<bool>,
-    pub backlog: Option<(i64, WithdrawalBacklog)>,
+    pub backlog: Option<BacklogSample>,
+    pub peers: Option<prometheus::GaugeVec>,
 }
 
 #[derive(Default)]
@@ -56,7 +64,7 @@ impl Observations {
     pub fn current(&self, epoch: Option<u64>) -> Snapshot {
         let snapshot = self.0.lock().unwrap();
         if Some(snapshot.epoch) == epoch {
-            *snapshot
+            snapshot.clone()
         } else {
             Snapshot::default()
         }
@@ -88,7 +96,25 @@ fn publish(state: &AppState, turn: &Turn, update: impl FnOnce(&mut Snapshot, i64
     });
 }
 
-pub(super) fn speaker(state: &AppState, turn: &Turn, result: Option<bool>) {
+pub(super) fn speaker(
+    state: &AppState,
+    turn: &Turn,
+    result: Option<&crate::error::Result<Vec<PeerStatus>>>,
+) {
+    // Build a new, unregistered family before publication. A scrape can retain
+    // the previous vector without blocking the scheduler or seeing later edits.
+    let mut peers = match result {
+        Some(Ok(peers)) if peers.is_empty() => None,
+        Some(Ok(peers)) => Some(crate::observability::metrics::peer_metrics(
+            state.announcer.backend(),
+            peers,
+        )),
+        Some(Err(error)) => {
+            tracing::warn!(%error, "failed to fetch BGP session status for metrics");
+            None
+        }
+        None => None,
+    };
     publish(state, turn, |snapshot, now| {
         let last = match snapshot.speaker {
             Some(SpeakerSample::Observed(last)) => Some(last),
@@ -96,8 +122,12 @@ pub(super) fn speaker(state: &AppState, turn: &Turn, result: Option<bool>) {
         };
         snapshot.speaker = Some(match result {
             None => SpeakerSample::Unsupported(now),
-            Some(ok) => SpeakerSample::Observed(Stream::next(last, ok, now)),
+            Some(read) => SpeakerSample::Observed(Stream::next(last, read.is_ok(), now)),
         });
+        if matches!(result, Some(Ok(_))) {
+            // Empty success retires all peers. Drop the previous family after unlocking.
+            std::mem::swap(&mut snapshot.peers, &mut peers);
+        }
     });
 }
 
@@ -108,6 +138,12 @@ pub(super) fn reconciliation(state: &AppState, turn: &Turn, success: bool) {
 }
 
 async fn sample(state: &AppState, turn: &Turn, last_warning: &mut Option<Instant>) {
+    // A read already in flight when the first pass finishes can still see
+    // pre-pass rows. Test before starting SQL, not when publishing its result.
+    let after_first_pass = {
+        let snapshot = state.observations.0.lock().unwrap();
+        snapshot.epoch == turn.epoch() && snapshot.reconciliation.is_some()
+    };
     let read = async {
         let target = state
             .verified_speaker_binding()?
@@ -130,7 +166,11 @@ async fn sample(state: &AppState, turn: &Turn, last_warning: &mut Option<Instant
     publish(state, turn, |snapshot, now| {
         snapshot.sample_success = Some(sample.is_some());
         if let Some(backlog) = sample {
-            snapshot.backlog = Some((now, backlog));
+            snapshot.backlog = Some(BacklogSample {
+                timestamp: now,
+                pending: backlog.pending,
+                oldest_seconds: after_first_pass.then_some(backlog.oldest_seconds),
+            });
         }
     });
 }

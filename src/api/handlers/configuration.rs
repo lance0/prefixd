@@ -401,12 +401,16 @@ pub async fn update_alerting_config(
 
     let operator = require_role(&principal, OperatorRole::Admin)?;
 
+    let invalid_payload = || {
+        tracing::warn!(target: "prefixd::api::handlers", "invalid alerting config payload");
+        StatusCode::BAD_REQUEST
+    };
     let mut new_config = match body {
         Ok(Json(AlertingUpdate::Valid(config))) => config,
         Ok(Json(AlertingUpdate::Invalid(value))) => {
             let errors = crate::alerting::AlertingConfig::removed_escalated_event_errors(&value);
             if errors.is_empty() {
-                return Err(StatusCode::BAD_REQUEST);
+                return Err(invalid_payload());
             }
             return Ok((
                 StatusCode::BAD_REQUEST,
@@ -414,7 +418,7 @@ pub async fn update_alerting_config(
             )
                 .into_response());
         }
-        Err(_) => return Err(StatusCode::BAD_REQUEST),
+        Err(_) => return Err(invalid_payload()),
     };
 
     // Serialize concurrent updates and merge from the current in-memory config.

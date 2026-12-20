@@ -22,6 +22,9 @@ controller emitted this event, including on a TTL extension.
 For multi-POP monitoring, assign one `fence_domain` scrape label per deployment,
 POP and speaker target, shared by its active and standby controllers. See
 [availability alerts](grafana.md#availability-alerts) before replacing the rules.
+Upgrade the controllers first. Then copy the new alert rules and operations
+dashboard into place and reload Prometheus. The new controller-based
+operational alerts stay silent against an old controller without the new gauges.
 
 ## Earlier releases
 

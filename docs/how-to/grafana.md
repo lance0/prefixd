@@ -48,10 +48,10 @@ Monitor system health and performance:
 
 | Panel | Description |
 |-------|-------------|
-| Active Mitigations | Current count with threshold colors |
+| Active Mitigations | Current active count from an instant query; hidden when the active controller loses its fence |
 | BGP Sessions by Backend | Fresh successful peer observation only: supported observation with zero failure streak and completion within `F` on the active controller; stale retained values are hidden |
-| HTTP Request Rate | Requests per second |
-| In-Flight Requests | Concurrent request count |
+| HTTP Request Rate | Current requests per second: a 5-minute rate evaluated as an instant query |
+| In-Flight Requests | Concurrent request count from an instant query |
 | Active Mitigations by POP | Time series breakdown |
 | Mitigation Lifecycle | Created/expired/withdrawn rates |
 | BGP Announcement Latency | p50/p95/p99 by backend |
@@ -59,11 +59,12 @@ Monitor system health and performance:
 | HTTP Response Codes | 2xx/4xx/5xx breakdown |
 | Reconciliation Runs | Success/failure rates |
 | Speaker Capabilities | Available or unavailable/unconfirmed capabilities, separate from health |
-| Fence by Domain | Active or standby state grouped by the trusted `fence_domain` scrape label |
-| Operational Monitoring | Enforced or dry-run state from `prefixd_operational_monitoring_enabled` |
+| Fence by Domain | Active or standby state grouped by the trusted `fence_domain` scrape label; the fence stays `1` while draining, so see Controller Draining |
+| Operational Monitoring | Operational alert gate from `prefixd_operational_monitoring_enabled`: `1` enforced; `0` in dry run or while draining for shutdown |
+| Controller Draining | `prefixd_controller_draining`: `1` after the shutdown signal while draining and `0` otherwise, including standby; distinguishes shutdown from dry run |
 | Observation Freshness Limit | Configured `F = max(120 s, 3 x reconciliation interval)` |
 | Withdrawal Backlog | Pending count and sample success; pending only appears on a fresh successful sample, and overdue is the oldest pending age in Withdrawal Ages |
-| Withdrawal Ages | Oldest pending age (fresh sample only; 120 s or more is overdue) and age since last success, in seconds |
+| Withdrawal Ages | Oldest pending age (fresh sample only, and only after a successful sample begun after the first completed pass in this active tenure; 120 s or more is overdue) and age since last success, in seconds |
 | Speaker Observation Ages | Failure span (supported observations, kept across slow failures) and last completed age, in seconds |
 | Speaker Observation Counts | Supported flag and consecutive failure count (supported observations; reset only by a successful observation in the same tenure) |
 | Reconciliation Freshness | Failure span (kept across slow failing passes) and last completed age, in seconds |
@@ -163,6 +164,7 @@ holds its POP's fence, so monitor it independently of BGP health:
 | `PrefixdLeasedMitigationsAtRisk` | A target is down or its renewal is overdue, with a positive last leased count from the past hour, for 15 seconds | Leased FlowSpec and blackholes may lapse while mitigation intent remains active |
 | `PrefixdNotReady` | Every scraped process in one `(job, fence_domain)` group reports `prefixd_controller_fence_active` 0 for 2 minutes | No controller in that deployment/POP/target admits, expires, withdraws or reconciles routes; bounded lease renewal may continue |
 | `PrefixdFenceSeriesMissing` | An `up{job="prefixd"} == 1` target reports no `prefixd_controller_fence_active` sample for 2 minutes | Active or standby state is unknown, not zero; missing fence does not confirm an active controller, and a healthy peer in the same domain does not hide it |
+| `PrefixdDrainStalled` | An `up{job="prefixd"} == 1` target reports `prefixd_controller_draining` `1` for 2 minutes (severity warning) | The controller received a shutdown signal and has not exited; the default 30-second drain plus up to 30 seconds closing open connections fits within 2 minutes, while a longer `drain_timeout_seconds` or a hung drain needs a matching adjustment or investigation |
 | `PrefixdBlackholesWhileDegraded` | In one `(job, fence_domain)` group, no controller is up and active for 2 minutes, and `prefixd_mitigations_active{action_type="blackhole"}` was above zero when the last active controller was last seen (within 3 days, at 5-minute resolution) | Unleased blackholes can stay announced until prefixd returns or an operator withdraws them; leased blackholes may lapse |
 
 `PrefixdNotReady` and `PrefixdBlackholesWhileDegraded` are grouped by
@@ -175,6 +177,21 @@ is missing; missing is unknown, not a standby vote. The blackhole lookup
 follows the same `fence_domain` group and treats an absent series as missing,
 not zero. The legacy single-domain fallback applies when `fence_domain` is
 absent.
+
+During a planned shutdown the controller stops accepting new work and reports
+`prefixd_controller_draining` `1` while it drains. Its metrics endpoint still
+answers, and `prefixd_controller_fence_active` stays `1` because the fence
+remains held; `PrefixdNotReady` therefore does not treat a draining controller
+as standby. The controller reports `prefixd_operational_monitoring_enabled`
+`0` from the shutdown signal because it stops publishing operational samples
+during the drain, so controller-derived operational alerts stay quiet for the
+planned stop. `PrefixdDrainStalled` warns when an up target has reported
+draining for 2 minutes, naming the instance that has not exited. The shipped
+`shutdown.drain_timeout_seconds` is 30 seconds, followed by up to 30 seconds
+for open connections to close, which fits inside that window; raise the
+rule's `for` or otherwise tune it if you configure a longer drain. A process
+killed during the drain reports `up=0` and is covered by `PrefixdDown` after
+2 minutes instead.
 
 The leased alert retains `job`, `instance` and `pop`: another healthy controller
 does not hide the affected instance. It stays target-level and independent of
@@ -233,23 +250,30 @@ use prefixd's webhook destinations. Group related alerts by `job` and
 The controller-derived rules below apply only to an active enforced controller:
 the `prefixd:operational_active` recording rule selects targets reporting
 `prefixd_operational_monitoring_enabled == 1`,
-`up{job="prefixd"} == 1` and `prefixd_controller_fence_active == 1`. Dry run
-reports `0` and still samples local intent, speaker observation and pass
-results, but these operational alerts stay quiet; the availability rules above
-still apply. `PrefixdTargetMissing` is a scrape-presence check described under
+`up{job="prefixd"} == 1` and `prefixd_controller_fence_active == 1`.
+`prefixd_operational_monitoring_enabled` is `1` only for an enabled enforced
+controller; it is `0` in dry run and also during a shutdown drain, where the
+controller stops publishing operational samples while still holding the fence.
+Dry run still samples local intent, speaker observation and pass results;
+neither dry run nor a draining controller triggers these operational alerts,
+but the availability rules above still apply. `prefixd_controller_draining` is
+`1` only while draining and `0` otherwise, including standby and dry run, so
+draining is not mistaken for dry run. `PrefixdTargetMissing` is a
+scrape-presence check described under
 [Expected targets](#expected-targets) and is not gated by controller mode.
-`prefixd_operational_monitoring_enabled` and
-`prefixd_observation_freshness_seconds` are reported by scraped controllers,
-including standby; withdrawal and stream gauges are absent on standby, and the
-rules also require the fence, so a standby alongside an active controller
-neither fires nor hides the active controller. Missing gauges before the first
-sample or observation are unknown, never zero.
+`prefixd_operational_monitoring_enabled`,
+`prefixd_controller_draining` and `prefixd_observation_freshness_seconds` are
+reported by scraped controllers, including standby; withdrawal and stream
+gauges are absent on standby, and the rules also require the fence, so a
+standby alongside an active controller neither fires nor hides the active
+controller. Missing gauges before the first sample or observation are unknown,
+never zero.
 
 | Alert | Fires when | Why it matters |
 | --- | --- | --- |
 | `PrefixdTargetMissing` | An expected `prefixd_expected_controller{job,fence_domain}` series has no matching `up{job="prefixd"}` series for 2 minutes | A target removed from discovery is not a failed scrape and sends no `up=0`; its controller and TTL cleanup may have stopped |
-| `PrefixdWithdrawalsOverdue` | `prefixd_withdrawal_oldest_age_seconds >= 120` on a fresh successful sample (`sample_success == 1`, last success at most 60 seconds old), after at least one completed reconciliation pass in the current active tenure, for 30 seconds | Pending withdrawals past the threshold may leave routes installed until retried; the pass gate and 30-second hold let the first pass after an upgrade or failover drain pre-existing overdue requests without paging, while a missing first pass still fires `PrefixdReconciliationMissing` |
-| `PrefixdWithdrawalSampleStale` | The last successful withdrawal database sample is older than 60 seconds | Last-good backlog counts may be retained but are stale after a failed sample, database outage, saturated pool or stalled aggregate task |
+| `PrefixdWithdrawalsOverdue` | `prefixd_withdrawal_oldest_age_seconds >= 120`, last successful withdrawal sample at most 60 seconds old, after at least one completed reconciliation pass in the current active tenure, for 30 seconds | Pending withdrawals past the threshold may leave routes installed until retried; the oldest age is withheld until a successful sample begun after the first completed pass, and the 30-second hold lets the first pass after an upgrade or failover drain pre-existing overdue requests without paging. Later passes do not reset that gate, and freshness uses the last success time rather than `sample_success == 1`, so alternating failed samples cannot suppress the alert while the last success is under 60 seconds old; a missing first pass still fires `PrefixdReconciliationMissing` |
+| `PrefixdWithdrawalSampleStale` | The last successful withdrawal database sample is older than 60 seconds | Last-good backlog counts may be retained but are stale after a failed sample, database outage, saturated pool or stalled aggregate task; once this fires, overdue no longer pages from retained data |
 | `PrefixdWithdrawalSampleMissing` | An active enforced controller has `prefixd_operational_active_seconds > 60` and no successful withdrawal sample since this active epoch started | The withdrawal backlog has no usable evidence; a retained older success is reported by the stale rule instead |
 | `PrefixdSpeakerObservationFailing` | A supported observation has at least 2 consecutive errors with `prefixd_speaker_observation_failure_span_seconds >= 60` | Speaker observation is failing; this can be a bad response, auth error or malformed peer, not proof the daemon or peers are down. The streak is kept across slow failures and reset only by a success in the same tenure; `PrefixdSpeakerObservationStalled` independently reports a stalled completion |
 | `PrefixdSpeakerObservationMissing` | An active enforced controller has `prefixd_operational_active_seconds > F` and no completed speaker observation | Observation never completed after the active start; missing is unknown, not healthy or unsupported |
@@ -282,23 +306,53 @@ The speaker missing, failure and stalled rules stay quiet for it.
 
 Withdrawal and stream gauges are sparse: they are absent on standby and before
 the first sample or observation, so a missing series is unknown and never
-zero. Withdrawal gauges (`prefixd_withdrawals_pending`,
+zero. On an active controller, `prefixd_withdrawal_sample_success` is reported
+from the first sample, and `prefixd_withdrawals_pending` and
+`prefixd_withdrawal_last_success_timestamp_seconds` from the first successful
+sample. `prefixd_withdrawal_oldest_age_seconds` is withheld until a successful
+sample that began after the first completed reconciliation pass of the current
+active tenure; later passes do not reset this gate. This prevents a sample
+taken before the pass, including one held in the same scrape as the first
+completion when scrapes are 60 seconds apart, from triggering
+`PrefixdWithdrawalsOverdue` on a backlog the pass emptied. Once reported,
+withdrawal gauges (`prefixd_withdrawals_pending`,
 `prefixd_withdrawal_oldest_age_seconds` and
 `prefixd_withdrawal_last_success_timestamp_seconds`) keep last-good values when
 a database sample errors, while `prefixd_withdrawal_sample_success` becomes
 `0`. There is no separate overdue count gauge: the oldest pending age at or
-above 120 seconds is the overdue condition. The observer uses an idle database
-connection if one is available; otherwise, with spare pool capacity, it opens
-one within 500 ms and never takes the last slot or queues behind mitigation
-work, with the whole sample bounded by 3 seconds. Any pending request dated
-after the database sample time logs a rate-limited warning (at most once per 5
-minutes in an active tenure) instead of exporting a gauge; keep controller
-hosts and the database synchronized. Overdue alerts therefore require a fresh
-successful sample and one completed pass in the active tenure; stale and
-failed samples raise `PrefixdWithdrawalSampleStale` instead. Timestamps are
-wall-clock epoch seconds. The Withdrawal Backlog and Withdrawal Ages panels
-show retained counts and oldest pending age only while fresh, plus sample
-success and the growing age since last success.
+above 120 seconds is the overdue condition. The observer samples every 15
+seconds while active, uses an idle database connection if one is available;
+otherwise, with spare pool capacity, it opens one within 500 ms and never
+takes the last slot or queues behind mitigation work, with the whole sample
+bounded by 3 seconds.
+
+Pending ages are computed by PostgreSQL as its `now()` minus the
+controller-stamped request time. Any pending request dated after the database
+sample time logs a rate-limited warning (at most once per 5 minutes in an
+active tenure) and clamps the oldest age to zero instead of exporting a future
+age. Timestamps such as `prefixd_withdrawal_last_success_timestamp_seconds`
+use the controller's wall clock, and freshness comparisons use Prometheus's
+`time()`. Keep controller hosts, the PostgreSQL server and Prometheus hosts
+synchronized, for example with NTP. A skew of about a minute is enough to
+matter because the freshness window is 60 seconds: a controller clock behind
+Prometheus makes a fresh success look stale, suppressing overdue and firing
+stale early, while a controller ahead of Prometheus keeps stale data looking
+fresh, delaying stale while overdue can still fire from it. Prometheus clock
+offset shifts every `time()` freshness check the same way, including the
+observation and reconciliation `F` comparisons, and replicas with different
+offsets can disagree. Database or controller clock offset shifts oldest
+pending age and the 120-second threshold in either direction; it can also
+clamp ages to zero and trigger the future-request warning.
+
+`PrefixdWithdrawalsOverdue` therefore requires a last successful sample within
+60 seconds and a completed pass before the oldest age is published; stale
+samples raise `PrefixdWithdrawalSampleStale` instead. The rule does not require
+`prefixd_withdrawal_sample_success == 1`, so alternating success and failure
+cannot hide an overdue backlog while the last successful sample is still fresh;
+once the last success is over 60 seconds old, the stale rule takes over.
+Timestamps are wall-clock epoch seconds. The Withdrawal Backlog and Withdrawal
+Ages panels show retained counts and oldest pending age only while fresh, plus
+sample success and the growing age since last success.
 
 Speaker observation publishes `prefixd_speaker_observation_supported`,
 `prefixd_speaker_observation_last_completed_timestamp_seconds`,
@@ -342,18 +396,23 @@ alert. Route it independently so a controller, database or observation fault
 cannot suppress a separate lease-expiry risk.
 
 The dashboard hides stale values instead of showing retained samples as
-current where freshness changes their meaning. BGP Sessions queries only
-supported successful peer observations on the active controller: zero
-consecutive failures and a fresh completion within `F`. Withdrawal Backlog
-shows the pending count only while `sample_success == 1` and the last success
-is no more than 60 seconds old, and always shows the sample success flag;
-Withdrawal Ages shows the oldest pending age under the same fresh-sample gate
-and the age since last success, which keeps growing after a failed or stalled
-sample. Speaker and reconciliation panels keep their failure span and failure
-streak visible for the active controller across slow failures, reset only by a
-successful completion in the same tenure; their last completed age grows past
-`F` so staleness stays visible. Ages use seconds and counts use unitless short
-values.
+current where freshness changes their meaning. Current-value stat panels use
+instant queries, so a lost fence or retired series disappears instead of
+holding its last historical value; HTTP Request Rate is a 5-minute rate
+evaluated at that instant. BGP Sessions queries only supported successful peer
+observations on the active controller: zero consecutive failures and a fresh
+completion within `F`. Withdrawal Backlog shows the pending count only while
+`sample_success == 1` and the last success is no more than 60 seconds old, and
+always shows the sample success flag; Withdrawal Ages shows the oldest pending
+age only after a successful sample begun after the first completed pass in
+this active tenure and under the same fresh-sample gate, plus the age since
+last success, which keeps growing after a failed or stalled sample. Fence by
+Domain stays `1` while draining; Controller Draining shows the shutdown drain
+and Operational Monitoring shows `0`. Speaker and reconciliation panels keep
+their failure span and failure streak visible for the active controller across
+slow failures, reset only by a successful completion in the same tenure; their
+last completed age grows past `F` so staleness stays visible. Ages use seconds
+and counts use unitless short values.
 
 ### Export alerts
 

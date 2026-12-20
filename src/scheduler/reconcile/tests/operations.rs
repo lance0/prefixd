@@ -3,7 +3,7 @@ use crate::observability::metrics::gather_controller_metrics;
 use crate::scheduler::run_withdrawal_observer;
 use tokio::time::advance;
 
-fn scrape(state: &AppState) -> String {
+pub(super) fn scrape(state: &AppState) -> String {
     state
         .fence
         .with_observation_epoch(|epoch| gather_controller_metrics(state, epoch))
@@ -13,7 +13,7 @@ fn has(text: &str, sample: &str) {
     assert!(text.lines().any(|line| line == sample), "missing {sample}");
 }
 
-fn scheduler(state: Arc<AppState>) -> ReconciliationLoop {
+pub(super) fn scheduler(state: Arc<AppState>) -> ReconciliationLoop {
     ReconciliationLoop::new(
         state.repo.clone(),
         state.announcer.clone(),
@@ -62,6 +62,15 @@ async fn withdrawal_samples_are_independent_keep_last_good_and_reset_on_takeover
     repo.insert_withdrawal_for_test(request.clone());
     advance(Duration::from_secs(15)).await;
     tick();
+    let turn = state.fence.begin_turn().unwrap();
+    crate::scheduler::operations::reconciliation(&state, &turn, true);
+    let before = scrape(&state);
+    has(&before, "prefixd_withdrawals_pending 1");
+    assert!(!before.contains("prefixd_withdrawal_oldest_age_seconds"));
+    advance(Duration::from_secs(60)).await;
+    tick();
+    // A later completion between sample and scrape must not hide a valid age.
+    crate::scheduler::operations::reconciliation(&state, &turn, false);
     let good = scrape(&state);
     has(&good, "prefixd_withdrawals_pending 1");
     assert!(
@@ -99,6 +108,74 @@ async fn withdrawal_samples_are_independent_keep_last_good_and_reset_on_takeover
     assert!(!failed.contains("prefixd_withdrawal_last_success_timestamp_seconds"));
     state.trigger_shutdown();
     assert!(observer.poll().is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn drain_disables_observations_without_releasing_the_fence() {
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let state = action_state(Arc::new(MockRepository::new()), action_speaker(0));
+    let initial = scrape(&state);
+    has(&initial, "prefixd_operational_monitoring_enabled 1");
+    has(&initial, "prefixd_controller_draining 0");
+    state.trigger_shutdown();
+    advance(Duration::from_secs(180)).await;
+    let drained = scrape(&state);
+    has(&drained, "prefixd_operational_monitoring_enabled 0");
+    has(&drained, "prefixd_controller_draining 1");
+    has(&drained, "prefixd_controller_fence_active 1");
+}
+
+#[tokio::test]
+async fn peer_scrape_retains_one_complete_observation_during_replacement() {
+    use crate::bgp::SessionState::{Established, Idle};
+    use crate::scheduler::operations::speaker;
+    use prometheus::core::Collector;
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let state = action_state(Arc::new(MockRepository::new()), action_speaker(0));
+    let turn = state.fence.begin_turn().unwrap();
+    let peer = |name: &str, state| PeerStatus {
+        name: name.into(),
+        address: "192.0.2.1".into(),
+        state,
+    };
+    speaker(
+        &state,
+        &turn,
+        Some(&Ok(vec![
+            peer("old", Established),
+            peer("kept", Established),
+        ])),
+    );
+    let in_flight = state.observations.current(Some(turn.epoch()));
+    speaker(&state, &turn, Some(&Ok(vec![peer("kept", Idle)])));
+    let now = scrape(&state);
+    has(
+        &now,
+        r#"prefixd_bgp_session_up{backend="mock",peer="kept"} 0"#,
+    );
+    assert!(!now.contains("peer=\"old\""));
+    has(&now, "prefixd_speaker_observation_consecutive_failures 0");
+    let old = in_flight.peers.unwrap().collect();
+    assert_eq!(old[0].get_metric().len(), 2);
+    assert!(
+        old[0]
+            .get_metric()
+            .iter()
+            .all(|m| m.get_gauge().value() == 1.0)
+    );
+    speaker(&state, &turn, None);
+    let unsupported = scrape(&state);
+    has(&unsupported, "prefixd_speaker_observation_supported 0");
+    has(
+        &unsupported,
+        r#"prefixd_bgp_session_up{backend="mock",peer="kept"} 0"#,
+    );
+    speaker(&state, &turn, Some(&Ok(vec![])));
+    assert!(!scrape(&state).contains("prefixd_bgp_session_up{"));
+    speaker(&state, &turn, Some(&Ok(vec![peer("kept", Established)])));
+    state.fence.set(false);
+    state.fence.set(true);
+    assert!(!scrape(&state).contains("prefixd_bgp_session_up{"));
 }
 
 #[tokio::test(start_paused = true)]

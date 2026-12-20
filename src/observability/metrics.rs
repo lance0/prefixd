@@ -141,14 +141,23 @@ pub static ANNOUNCEMENTS_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-pub static BGP_SESSION_UP: Lazy<GaugeVec> = Lazy::new(|| {
-    register_gauge_vec!(
-        "prefixd_bgp_session_up",
-        "BGP session state (1 = established, 0 = down)",
-        &["backend", "peer"]
+pub(crate) fn peer_metrics(backend: &str, peers: &[crate::bgp::PeerStatus]) -> GaugeVec {
+    let gauge = GaugeVec::new(
+        prometheus::Opts::new(
+            "prefixd_bgp_session_up",
+            "BGP session state (1 = established, 0 = down)",
+        ),
+        &["backend", "peer"],
     )
-    .unwrap()
-});
+    .unwrap();
+    let backend = backend_label(backend);
+    for peer in peers {
+        gauge
+            .with_label_values(&[backend, &peer.name])
+            .set(f64::from(peer.state.is_established()));
+    }
+    gauge
+}
 
 pub static SPEAKER_CAPABILITY: Lazy<GaugeVec> = Lazy::new(|| {
     register_gauge_vec!(
@@ -642,10 +651,16 @@ pub(crate) fn gather_controller_metrics(
         family.set_metric(vec![metric]);
         families.push(family);
     };
+    let draining = state.is_shutting_down();
+    gauge(
+        "prefixd_controller_draining",
+        "1 after shutdown was requested, 0 otherwise",
+        f64::from(draining),
+    );
     gauge(
         "prefixd_operational_monitoring_enabled",
-        "1 in enforced mode, 0 in dry run",
-        f64::from(!state.is_dry_run()),
+        "1 in enforced mode outside shutdown, 0 otherwise",
+        f64::from(!draining && !state.is_dry_run()),
     );
     gauge(
         "prefixd_observation_freshness_seconds",
@@ -667,22 +682,24 @@ pub(crate) fn gather_controller_metrics(
             f64::from(ok),
         );
     }
-    if let Some((timestamp, backlog)) = snapshot.backlog {
+    if let Some(backlog) = snapshot.backlog {
         gauge(
             "prefixd_withdrawal_last_success_timestamp_seconds",
             "Unix time of last successful pending withdrawal read",
-            timestamp as f64,
+            backlog.timestamp as f64,
         );
         gauge(
             "prefixd_withdrawals_pending",
             "Pending requests at the last successful read",
             backlog.pending as f64,
         );
-        gauge(
-            "prefixd_withdrawal_oldest_age_seconds",
-            "Oldest pending request age at the last successful read, zero if empty",
-            backlog.oldest_seconds,
-        );
+        if let Some(age) = backlog.oldest_seconds {
+            gauge(
+                "prefixd_withdrawal_oldest_age_seconds",
+                "Oldest pending age at the last successful post-pass read, zero if empty",
+                age,
+            );
+        }
     }
     macro_rules! stream {
         ($prefix:literal, $stream:expr) => {{
@@ -724,6 +741,10 @@ pub(crate) fn gather_controller_metrics(
     if let Some(run) = snapshot.reconciliation {
         stream!("prefixd_reconciliation", run);
     }
+    if let Some(peers) = snapshot.peers {
+        use prometheus::core::Collector;
+        families.extend(peers.collect());
+    }
     encode_metrics(&families)
 }
 
@@ -760,7 +781,6 @@ pub fn init_metrics(pop: &str) {
     Lazy::force(&UNBANS_DEFERRED);
     Lazy::force(&ANNOUNCEMENTS_TOTAL);
     Lazy::force(&ANNOUNCEMENTS_LATENCY);
-    Lazy::force(&BGP_SESSION_UP);
     Lazy::force(&SPEAKER_CAPABILITY);
     Lazy::force(&GUARDRAIL_REJECTIONS);
     Lazy::force(&EVENT_RULE_QUOTA_REJECTIONS);

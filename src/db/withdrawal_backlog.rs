@@ -44,52 +44,60 @@ pub(super) async fn query(
     pop: &str,
     target: Option<Uuid>,
 ) -> Result<WithdrawalBacklog> {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        // Leave a slot for a writer. Pool counters aren't reservations, so
-        // check again after checkout, before starting any SQL.
-        let in_use = || pool.size().saturating_sub(pool.num_idle() as u32);
-        let max = pool.options().get_max_connections();
-        if in_use() + 1 >= max {
-            return Err(sqlx::Error::PoolTimedOut.into());
-        }
-        let mut connection = match pool.try_acquire() {
-            Some(idle) => idle,
-            None if pool.size() + 1 < max => {
-                // Poll once to claim a free permit. Don't wait for a busy
-                // pool if another checkout won the race to spare capacity.
-                let mut opening = std::pin::pin!(pool.acquire());
-                match futures_util::poll!(&mut opening) {
-                    std::task::Poll::Ready(result) => result?,
-                    std::task::Poll::Pending if in_use() >= max => {
-                        return Err(sqlx::Error::PoolTimedOut.into());
-                    }
-                    std::task::Poll::Pending => {
-                        tokio::time::timeout(Duration::from_millis(500), opening)
-                            .await
-                            .map_err(|_| sqlx::Error::PoolTimedOut)??
-                    }
-                }
-            }
-            None => return Err(sqlx::Error::PoolTimedOut.into()),
-        };
-        if in_use() >= max {
-            return Err(sqlx::Error::PoolTimedOut.into());
-        }
-        let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
-        // Both pg_settings values are milliseconds. Keep stricter server limits.
-        sqlx::query(
-            "SELECT pg_catalog.set_config(name, least(nullif(setting::int, 0),
-                CASE name WHEN 'lock_timeout' THEN 250 ELSE 1000 END)::text, true)
-             FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout', 'statement_timeout')",
-        )
-        .execute(&mut *tx)
-        .await?;
-        let sample = aggregate(&mut tx, pop, target).await;
-        tx.rollback().await?;
-        sample
-    })
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        read(pool, pop, target, Duration::from_millis(500)),
+    )
     .await
     .map_err(|_| sqlx::Error::PoolTimedOut)?
+}
+
+async fn read(
+    pool: &PgPool,
+    pop: &str,
+    target: Option<Uuid>,
+    open_timeout: Duration,
+) -> Result<WithdrawalBacklog> {
+    // Leave a slot for a writer. Pool counters aren't reservations, so
+    // check again after checkout, before starting any SQL.
+    let in_use = || pool.size().saturating_sub(pool.num_idle() as u32);
+    let max = pool.options().get_max_connections();
+    if in_use() + 1 >= max {
+        return Err(sqlx::Error::PoolTimedOut.into());
+    }
+    let mut connection = match pool.try_acquire() {
+        Some(idle) => idle,
+        None if pool.size() + 1 < max => {
+            // Poll once to claim a free permit. Don't wait for a busy
+            // pool if another checkout won the race to spare capacity.
+            let mut opening = std::pin::pin!(pool.acquire());
+            match futures_util::poll!(&mut opening) {
+                std::task::Poll::Ready(result) => result?,
+                std::task::Poll::Pending if in_use() >= max => {
+                    return Err(sqlx::Error::PoolTimedOut.into());
+                }
+                std::task::Poll::Pending => tokio::time::timeout(open_timeout, opening)
+                    .await
+                    .map_err(|_| sqlx::Error::PoolTimedOut)??,
+            }
+        }
+        None => return Err(sqlx::Error::PoolTimedOut.into()),
+    };
+    if in_use() >= max {
+        return Err(sqlx::Error::PoolTimedOut.into());
+    }
+    let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
+    // Both pg_settings values are milliseconds. Keep stricter server limits.
+    sqlx::query(
+        "SELECT pg_catalog.set_config(name, least(nullif(setting::int, 0),
+                CASE name WHEN 'lock_timeout' THEN 250 ELSE 1000 END)::text, true)
+             FROM pg_catalog.pg_settings WHERE name IN ('lock_timeout', 'statement_timeout')",
+    )
+    .execute(&mut *tx)
+    .await?;
+    let sample = aggregate(&mut tx, pop, target).await;
+    tx.rollback().await?;
+    sample
 }
 
 #[cfg(all(test, feature = "test-utils"))]
@@ -195,12 +203,14 @@ mod tests {
         let sparse = PgPoolOptions::new()
             .max_connections(3)
             .connect_lazy_with(pool.connect_options().as_ref().clone());
+        // Exercise the checkout policy, not how quickly CI opens a TCP connection.
+        let observe = || read(&sparse, "pop", None, Duration::from_secs(15));
         assert_eq!(sparse.size(), 0);
-        assert_eq!(query(&sparse, "pop", None).await.unwrap().pending, 0);
+        assert_eq!(observe().await.unwrap().pending, 0);
         idle(&sparse).await;
         let _writer = sparse.acquire().await.unwrap();
         assert_eq!((sparse.size(), sparse.num_idle()), (1, 0));
-        assert_eq!(query(&sparse, "pop", None).await.unwrap().pending, 0);
+        assert_eq!(observe().await.unwrap().pending, 0);
         let _second = sparse.acquire().await.unwrap();
         assert!(matches!(
             futures_util::poll!(Box::pin(query(&sparse, "pop", None))),
