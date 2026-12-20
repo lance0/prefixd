@@ -794,11 +794,14 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<()>;
     /// `update_signal_group` for a group that reaches corroboration. Holds every
     /// gate to COMMIT, so no group becomes corroborated while a POP is paused
-    /// (ADR 039 section 3). `gates` are in POP order.
+    /// (ADR 039 section 3). `gates` are in POP order. With `whole_group`, they
+    /// must name every POP stored on the open group: one that joined since the
+    /// caller's read refuses with `AutomationChanged` and writes nothing.
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
         gates: &[AutomationGate<'_>],
+        whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
     /// Get a signal group by ID.

@@ -3224,9 +3224,28 @@ impl RepositoryTrait for MockRepository {
         &self,
         group: &SignalGroup,
         gates: &[AutomationGate<'_>],
+        whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         self.hold_automation(gates)?;
+        let uncovered = |stored: &SignalGroup| {
+            stored.status == SignalGroupStatus::Open
+                && stored
+                    .primary_dimensions
+                    .pops
+                    .iter()
+                    .any(|pop| !gates.iter().any(|gate| gate.pop == pop))
+        };
+        if whole_group
+            && self
+                .signal_groups
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|stored| stored.group_id == group.group_id && uncovered(stored))
+        {
+            return Err(PrefixdError::AutomationChanged);
+        }
         self.update_signal_group(group, fence).await
     }
 

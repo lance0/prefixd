@@ -181,10 +181,12 @@ differs.
   first lock creates it. Only a failed read is `unknown`.
 - **Corroboration is gated where it is written.** The transition to
   `corroboration_met` holds control rows `FOR SHARE` to `COMMIT`. A corroborating
-  signal holds the rows of every POP in the group, in POP order, so a shared group
-  stays open while any of them is paused. A primary ban holds only its own POP's
-  row: a pause at one POP must not stop a ban at another, so that ban can still
-  corroborate a shared group.
+  signal holds the rows of every POP stored on the group, in POP order, so a shared
+  group stays open while any of them is paused. The POP that received the signal
+  counts only for a group without POPs. When a POP joined after the signal read
+  the group, the write changes nothing and the signal reads the group again. A
+  primary ban holds only its own POP's row: a pause at one POP must not stop a
+  ban at another, so that ban can still corroborate a shared group.
 - **The event's reason names the pause revision**, not the administrator's text,
   which needs the Operator role. The audit log and the control endpoint hold the
   text.

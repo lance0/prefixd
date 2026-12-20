@@ -3457,7 +3457,8 @@ answers with the status `paused`: `202` on `/v1/events` and
 `207`) and on the Alertmanager and webhook routes (`200`). It creates no rule, extends no rule and clears
 no deferred unban. This includes detector blackholes. Corroborating signals are
 still cached and joined to open groups, and count for bans after resume, but no
-group becomes corroborated during the pause.
+group that a ban at this POP joined becomes corroborated during the pause. A
+group of other POPs only is not held.
 
 **Everything else continues:** detector unbans and their hold, TTL expiry,
 reconciliation, lease renewal, scrubber diversions, the safelist, and manual

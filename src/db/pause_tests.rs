@@ -1037,6 +1037,68 @@ async fn corroborator_during_a_pause_counts_only_after_resume() {
     }
 }
 
+async fn group_pops(ban: &Ban) -> Value {
+    sqlx::query_scalar("SELECT primary_dimensions->'pops' FROM signal_groups")
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap()
+}
+
+/// A signal gates the POPs of each group it joins, not the POP that received
+/// it: a pause here holds no group that only another POP's bans formed.
+#[tokio::test]
+async fn corroborator_at_a_paused_pop_corroborates_a_group_of_another_pop() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    let (_, answer) = post(&ban.app, "/v1/events", udp_event("first", "203.0.113.96")).await;
+    assert_eq!(answer["mitigation_ids"], json!([]), "{answer}");
+    sqlx::query(
+        "UPDATE signal_groups
+         SET primary_dimensions = jsonb_set(primary_dimensions, '{pops}', '[\"pop-a\"]')",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    set(&ban, true).await;
+    let (status, answer) = post(&ban.app, "/v1/signals/corroborator", corroborator()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "attached", "{answer}");
+    assert_eq!(corroborated(&ban).await, (true, 2));
+    assert_eq!(group_pops(&ban).await, json!(["pop-a"]));
+}
+
+/// A POP that joins a group, already paused, after the signal read the group
+/// is still gated: its place in the group survives and the group stays open.
+#[tokio::test]
+async fn pop_that_joins_after_the_read_keeps_its_place_and_holds_the_group() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    let (_, answer) = post(&ban.app, "/v1/events", udp_event("first", "203.0.113.95")).await;
+    assert_eq!(answer["mitigation_ids"], json!([]), "{answer}");
+    sqlx::query(
+        "INSERT INTO automation_controls (pop, paused, revision, paused_at, paused_by, reason)
+         VALUES ('pop-c', true, 1, now(), 'other', 'race')",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    let (joined, pid) = hold(
+        &ban.pool,
+        "UPDATE signal_groups SET primary_dimensions =
+           jsonb_set(primary_dimensions, '{pops}', primary_dimensions->'pops' || '[\"pop-c\"]')",
+    )
+    .await;
+    let mut call = std::pin::pin!(post(&ban.app, "/v1/signals/corroborator", corroborator()));
+    // The signal read the group without pop-c and now waits to write it.
+    until_blocked(&ban, &mut call, pid, "%primary_dimensions%").await;
+    joined.commit().await.unwrap();
+    let (status, answer) = finish(&mut call).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "attached", "{answer}");
+    assert_eq!(group_pops(&ban).await, json!(["budget-pop", "pop-c"]));
+    assert_eq!(corroborated(&ban).await, (false, 2));
+}
+
 /// Bar 10. A pause commits while a ban waits to mark its group corroborated.
 #[tokio::test]
 async fn pause_before_a_ban_corroborates_its_group_keeps_the_group_open() {
@@ -1106,7 +1168,9 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
         revision: None,
     };
     let both = [gate(POP), gate("other-pop")];
-    let refused = repo.corroborate_signal_group(&group, &both, None).await;
+    let refused = repo
+        .corroborate_signal_group(&group, &both, false, None)
+        .await;
     assert!(
         matches!(refused, Err(PrefixdError::AutomationPaused)),
         "{refused:?}"
@@ -1117,7 +1181,7 @@ async fn pause_of_another_pop_holds_only_shared_groups() {
         .unwrap()
         .unwrap();
     assert!(!stored.corroboration_met);
-    repo.corroborate_signal_group(&group, &[gate(POP)], None)
+    repo.corroborate_signal_group(&group, &[gate(POP)], false, None)
         .await
         .unwrap();
     let stored = repo

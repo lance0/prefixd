@@ -2606,7 +2606,7 @@ async fn admit_ban(
                 revision: Some(automation.revision),
             };
             match repo
-                .corroborate_signal_group(&updated_group, &[gate], Some(turn.held()))
+                .corroborate_signal_group(&updated_group, &[gate], false, Some(turn.held()))
                 .await
             {
                 Err(PrefixdError::AutomationPaused) => {

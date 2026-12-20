@@ -375,6 +375,7 @@ impl Repository {
         &self,
         group: &SignalGroup,
         gates: &[AutomationGate<'_>],
+        whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         let tx = self
@@ -385,6 +386,25 @@ impl Repository {
                 async |db| {
                     let mut tx = db.write_transaction(3000, 4000).await?;
                     Self::hold_automation(&mut tx, gates).await?;
+                    if whole_group {
+                        // After the control rows: a POP that joined since the
+                        // caller's read has no gate held, so nothing is written.
+                        let pops: Vec<&str> = gates.iter().map(|gate| gate.pop).collect();
+                        let covered: Option<bool> = sqlx::query_scalar(
+                            "SELECT COALESCE(primary_dimensions->'pops', '[]'::jsonb)
+                                 <@ to_jsonb($2::text[])
+                             FROM signal_groups
+                             WHERE group_id = $1 AND status = 'open'
+                             FOR UPDATE",
+                        )
+                        .bind(group.group_id)
+                        .bind(&pops)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        if covered == Some(false) {
+                            return Err(PrefixdError::AutomationChanged);
+                        }
+                    }
                     if group.status == crate::correlation::SignalGroupStatus::Resolved {
                         // A mitigation can finish after expiry. Its snapshot isn't authoritative
                         // for evidence refreshed since the handler read the group.
@@ -3882,16 +3902,18 @@ impl RepositoryTrait for Repository {
         group: &SignalGroup,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        self.save_signal_group(group, &[], fence).await
+        self.save_signal_group(group, &[], false, fence).await
     }
 
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
         gates: &[AutomationGate<'_>],
+        whole_group: bool,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
-        self.save_signal_group(group, gates, fence).await
+        self.save_signal_group(group, gates, whole_group, fence)
+            .await
     }
 
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>> {

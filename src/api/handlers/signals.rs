@@ -1898,6 +1898,21 @@ pub async fn list_cached_corroborators_handler(
 /// pick up the flipped flag and trigger normally. This keeps mitigation
 /// actuation single-sourced through `handle_ban`.
 async fn recompute_group_aggregates(state: &Arc<AppState>, group_id: Uuid) -> Result<(), AppError> {
+    // A POP that joined the group after its read needs a gate too: read it
+    // again. Twice in a row, the group stays as stored, and the next signal or
+    // ban recomputes it from its events.
+    for _ in 0..2 {
+        match recompute_group_once(state, group_id).await {
+            Err(AppError(PrefixdError::AutomationChanged)) => {}
+            result => return result,
+        }
+    }
+    tracing::info!(target: "prefixd::api::handlers", group_id = %group_id,
+        "signal group POPs changed during recompute twice; keeping it as stored");
+    Ok(())
+}
+
+async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(), AppError> {
     use crate::correlation::CorrelationEngine;
 
     let group = match state
@@ -1993,8 +2008,12 @@ async fn recompute_group_aggregates(state: &Arc<AppState>, group_id: Uuid) -> Re
     if newly_met {
         // No group becomes corroborated while one of its POPs is paused
         // (ADR 039 section 3). The signals still count after resume.
+        // The group's own POPs, not this controller's: a pause elsewhere holds
+        // only the groups it shares. A group without POPs is this POP's.
         let mut pops = updated.primary_dimensions.pops.clone();
-        pops.push(state.settings.pop.clone());
+        if pops.is_empty() {
+            pops.push(state.settings.pop.clone());
+        }
         pops.sort();
         pops.dedup();
         let gates: Vec<_> = pops
@@ -2006,7 +2025,7 @@ async fn recompute_group_aggregates(state: &Arc<AppState>, group_id: Uuid) -> Re
             .collect();
         match state
             .repo
-            .corroborate_signal_group(&updated, &gates, None)
+            .corroborate_signal_group(&updated, &gates, true, None)
             .await
         {
             Ok(()) => {

@@ -369,6 +369,8 @@ groups:
   # one, the last value of the past 10 minutes keeps the hold through failed
   # reads, a restart or a failover. max drops the instance, so the next active
   # controller continues the hold, and its fresh 0 ends it at once.
+  # Until that controller has a sample, the old value can linger up to 10
+  # minutes after a failover.
   - name: prefixd-automation
     rules:
       - alert: PrefixdAutomationPaused
