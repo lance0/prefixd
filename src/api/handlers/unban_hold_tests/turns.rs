@@ -595,6 +595,7 @@ async fn an_unban_interrupted_at_its_delete_is_completed_by_a_resend() {
 /// A single withdrawal by an operator: before its delete and after it applied.
 #[tokio::test]
 async fn an_operator_withdrawal_ends_with_its_turn() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
     for after_delete in [false, true] {
         let f = api();
         ban(&f, "b1").await;
@@ -610,22 +611,25 @@ async fn an_operator_withdrawal_ends_with_its_turn() {
         }
         let path = format!("/v1/mitigations/{}/withdraw", row.mitigation_id);
         let body = json!({"operator_id": "alice", "reason": "over"});
-        let (status, _) = post(&f, &path, &body).await;
-        assert!(!status.is_success(), "{status}");
+        let (status, answer) = post(&f, &path, &body).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(answer["withdrawal"], "pending");
         assert_eq!(f.speaker.all_deletes(), usize::from(after_delete));
         assert!(stored(&f, row.mitigation_id).await.is_active());
         assert_eq!(f.repo.pending_withdrawals(None).await.unwrap().len(), 1);
         assert!(audit(&f).await.iter().all(|e| e.action != "withdraw"));
 
-        let (status, _) = post(&f, &path, &body).await;
-        assert_eq!(status, StatusCode::OK);
+        let (status, replay) = post(&f, &path, &body).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(replay, answer);
+        assert_eq!(f.speaker.all_deletes(), usize::from(after_delete));
+        reconciler(&f).reconcile().await.unwrap();
         assert!(!stored(&f, row.mitigation_id).await.is_active());
         assert_eq!(installed(&f).await, 0);
     }
 }
 
-/// Another controller completes the stored request before this one reads it
-/// back. In an ended turn "no longer pending" is not this controller's answer.
+/// An unobserved completion elsewhere cannot undo a confirmed save.
 #[tokio::test]
 async fn an_operator_withdrawal_finished_elsewhere_is_not_a_conflict_after_its_turn() {
     for lost in [false, true] {
@@ -641,12 +645,8 @@ async fn an_operator_withdrawal_finished_elsewhere_is_not_a_conflict_after_its_t
         let path = format!("/v1/mitigations/{}/withdraw", row.mitigation_id);
         let body = json!({"operator_id": "alice", "reason": "over"});
         let (status, answer) = post(&f, &path, &body).await;
-        let expected = if lost {
-            StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            StatusCode::CONFLICT
-        };
-        assert_eq!(status, expected, "{answer}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(answer["withdrawal"], "pending");
         assert_eq!(f.speaker.all_deletes(), 0);
     }
 }
@@ -725,15 +725,19 @@ async fn a_bulk_withdrawal_stops_at_the_end_of_its_turn() {
         assert_eq!(status, StatusCode::OK, "{at}: {body}");
         let done = if at == "never" { 3 } else { 1 };
         assert_eq!(body["withdrawn"], done, "{at}: {body}");
-        assert_eq!(body["failed"], 3 - done, "{at}: {body}");
+        assert_eq!(body["pending"], usize::from(at != "never"), "{at}: {body}");
+        assert_eq!(body["failed"], usize::from(at != "never"), "{at}: {body}");
+        assert_eq!(body["unknown"], 0);
         for (index, id) in ids.iter().enumerate() {
             let result = &body["results"][index];
             assert_eq!(result["mitigation_id"], id.to_string(), "{at}");
             if index < done {
                 assert_eq!(result["status"], "withdrawn", "{at}");
+            } else if index == 1 {
+                assert_eq!(result["status"], "pending", "{at}");
             } else {
-                assert_eq!(result["status"], "error", "{at}");
-                assert_eq!(result["error"], "withdrawal failed", "{at}");
+                assert_eq!(result["status"], "not_saved", "{at}");
+                assert_eq!(result["code"], "standby", "{at}");
             }
             assert_eq!(stored(&f, *id).await.is_active(), index >= done, "{at}");
         }

@@ -30,6 +30,7 @@ const blackhole: Mitigation = {
   updated_at: createdAt,
   expires_at: new Date(Date.now() + 600_000).toISOString(),
   withdrawn_at: null,
+  withdrawal_pending: null,
   triggering_event_id: "event-1",
   last_event_id: "event-1",
   reason: "manual blackhole",

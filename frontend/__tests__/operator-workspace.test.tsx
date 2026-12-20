@@ -12,7 +12,7 @@ const mitigation: Mitigation = {
   vector: "udp_flood", action_type: "discard", rate_bps: null,
   dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53],
   created_at: "2026-10-18T11:59:00Z", updated_at: "2026-10-18T11:59:00Z",
-  expires_at: "2026-10-18T12:00:45Z", withdrawn_at: null,
+  expires_at: "2026-10-18T12:00:45Z", withdrawn_at: null, withdrawal_pending: null,
   triggering_event_id: "event-1", last_event_id: "event-1", reason: "DNS flood detected",
   acknowledged_at: null, acknowledged_by: null,
 }

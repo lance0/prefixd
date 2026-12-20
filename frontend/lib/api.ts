@@ -392,6 +392,76 @@ export interface Mitigation {
   export_evidence?: BlackholeExportEvidence | null
 }
 
+/** Three-state withdrawal ledger report: absent means the controller did not check. */
+export function withdrawalState(mitigation: Pick<Mitigation, "withdrawal_pending"> | null | undefined): "pending" | "none" | "unknown" {
+  if (!mitigation || mitigation.withdrawal_pending === undefined) return "unknown"
+
+  return mitigation.withdrawal_pending === null ? "none" : "pending"
+}
+
+export function liveMitigationStatus(status: unknown): status is "active" | "escalated" {
+  return status === "active" || status === "escalated"
+}
+
+export type WithdrawalTargetState = "actionable" | "pending" | "unknown" | "inactive"
+
+/** Absence from the current page is not evidence the rule ended. */
+export function withdrawalTargetState(mitigation: Mitigation | null | undefined): WithdrawalTargetState {
+  if (!mitigation) return "actionable"
+
+  if (!liveMitigationStatus(mitigation.status)) return "inactive"
+
+  const state = withdrawalState(mitigation)
+
+  return state === "none" ? "actionable" : state
+}
+
+type WithdrawalReadResult =
+  | { kind: "withdrawn"; row: Mitigation }
+  | { kind: "inactive"; row: Mitigation }
+  | { kind: "pending"; row: Mitigation; status: "active" | "escalated"; pending: WithdrawalPending }
+  | { kind: "retryable"; row: Mitigation }
+  | { kind: "unknown"; row: Mitigation }
+
+/** Classify a fresh by-ID read while recovering an unknown withdrawal outcome. */
+function classifyWithdrawalRead(row: Mitigation): WithdrawalReadResult {
+  const status = row.status
+
+  if (!liveMitigationStatus(status)) return { kind: status === "withdrawn" ? "withdrawn" : "inactive", row }
+
+  const state = withdrawalState(row)
+
+  if (state === "pending" && row.withdrawal_pending) {
+    return { kind: "pending", row, status, pending: row.withdrawal_pending }
+  }
+
+  return state === "none" ? { kind: "retryable", row } : { kind: "unknown", row }
+}
+
+export type WithdrawalRead = { kind: "fresh"; result: WithdrawalReadResult } | { kind: "unreadable" }
+
+/** A failed, malformed or mismatched read decides nothing. */
+export async function checkWithdrawalById(id: string): Promise<WithdrawalRead> {
+  try {
+    // A poll started before the POST cannot settle its outcome.
+    const fresh = await getMitigation(id, "no-store")
+
+    if (!fresh || fresh.mitigation_id !== id || !["pending", "active", "escalated", "withdrawn", "expired", "rejected"].includes(fresh.status)) {
+      return { kind: "unreadable" }
+    }
+
+    const pending = fresh.withdrawal_pending
+
+    if (pending != null && (!pending.operation_id || !Number.isFinite(Date.parse(pending.requested_at)))) {
+      return { kind: "unreadable" }
+    }
+
+    return { kind: "fresh", result: classifyWithdrawalRead(fresh) }
+  } catch {
+    return { kind: "unreadable" }
+  }
+}
+
 export interface PaginatedResponse<T> {
   count: number
   next_cursor: string | null
@@ -551,7 +621,8 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
   // Only cache GET requests (client-swr-dedup pattern)
   if (method === "GET") {
     const cacheKey = url
-    const cached = requestCache.get(cacheKey)
+    const fresh = options?.cache === "no-store"
+    const cached = fresh ? undefined : requestCache.get(cacheKey)
 
     if (cached) {
       // SAFETY: the key is the request URL, and every endpoint is read with one response type.
@@ -560,6 +631,8 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
     
     const request = doFetch<T>(url, { ...options, headers, signal })
     request.then(() => recordApiResponse(true), () => recordApiResponse(false))
+
+    if (fresh) return request
 
     const promise = request.finally(() => {
       requestCache.delete(cacheKey)
@@ -780,16 +853,155 @@ export async function getAllMitigations(params: Omit<NonNullable<Parameters<type
   return rows
 }
 
-export async function getMitigation(id: string): Promise<Mitigation> {
-  return fetchApi<Mitigation>(`/v1/mitigations/${id}`)
+export async function getMitigation(id: string, cache?: RequestCache): Promise<Mitigation> {
+  return fetchApi<Mitigation>(`/v1/mitigations/${id}`, { cache })
 }
 
+type RawWithdrawalResponse =
+  | { kind: "response"; status: number; body: JsonValue | undefined }
+  | { kind: "unreachable" }
+
+function nonEmptyString(value: JsonValue | undefined): value is string {
+  return isText(value) && value.trim().length > 0
+}
+
+function isNonNegativeInteger(value: JsonValue | undefined): value is number {
+  return isWholeNumber(value) && value >= 0
+}
+
+function parsePendingFields(
+  body: { [key: string]: JsonValue },
+  statusField: "status" | "mitigation_status",
+): { status: "active" | "escalated"; pending: WithdrawalPending } | null {
+  const status = body[statusField]
+  const { operation_id, requested_at, actor, reason } = body
+
+  if (
+    !liveMitigationStatus(status) ||
+    !nonEmptyString(operation_id) ||
+    !nonEmptyString(requested_at) ||
+    !Number.isFinite(Date.parse(requested_at)) ||
+    !nonEmptyString(actor) ||
+    !nonEmptyString(reason)
+  ) {
+    return null
+  }
+
+  return {
+    status,
+    pending: { operation_id, requested_at, actor, reason },
+  }
+}
+
+function parseWithdrawalErrorBody(
+  body: JsonValue | undefined,
+): { outcome: "not_saved" | "unknown"; error: string; code: string } | null {
+  if (!isRecord(body)) return null
+  const withdrawal = body.withdrawal
+  const { error, code } = body
+
+  if (withdrawal !== "not_saved" && withdrawal !== "unknown") return null
+
+  if (withdrawal === "not_saved" && code === "withdrawal_unknown") return null
+
+  if (!nonEmptyString(error) || !nonEmptyString(code)) return null
+
+  return { outcome: withdrawal, error, code }
+}
+
+/** Read a withdrawal response without collapsing status and body into a bare error. */
+async function fetchWithdrawalResponse(endpoint: string, init: RequestInit): Promise<RawWithdrawalResponse> {
+  const headers: HeadersInit = {
+    "Content-Type": "application/json",
+    ...init.headers,
+  }
+
+  let res: Response
+
+  try {
+    res = await fetch(`${API_BASE}${endpoint}`, {
+      ...init,
+      headers,
+      credentials: "include",
+    })
+  } catch {
+    return { kind: "unreachable" }
+  }
+
+  if (res.status === 401 && typeof window !== "undefined") {
+    dispatchAuthExpired()
+  }
+
+  let text: string
+
+  try {
+    text = await res.text()
+  } catch {
+    return { kind: "response", status: res.status, body: undefined }
+  }
+
+  if (!text.trim()) return { kind: "response", status: res.status, body: undefined }
+
+  try {
+    const body: JsonValue = JSON.parse(text)
+
+    return { kind: "response", status: res.status, body }
+  } catch {
+    return { kind: "response", status: res.status, body: undefined }
+  }
+}
+
+export type WithdrawalResult =
+  | { outcome: "withdrawn"; mitigation: { mitigation_id: string; status: "withdrawn" | "expired" } }
+  | { outcome: "pending"; mitigation_id: string; status: "active" | "escalated"; pending: WithdrawalPending }
+  | { outcome: "not_saved"; error: string; code: string }
+  | { outcome: "unknown"; error: string; code?: string }
+
 /** The controller records the authenticated principal as the actor; the body names no operator. */
-export async function withdrawMitigation(id: string, reason: string): Promise<void> {
-  await fetchApi(`/v1/mitigations/${id}/withdraw`, {
+export async function withdrawMitigation(id: string, reason: string): Promise<WithdrawalResult> {
+  const response = await fetchWithdrawalResponse(`/v1/mitigations/${encodeURIComponent(id)}/withdraw`, {
     method: "POST",
     body: JSON.stringify({ reason }),
+    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
   })
+
+  if (response.kind === "unreachable") {
+    return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(1) }
+  }
+
+  if (response.status === 200) {
+    const body = response.body
+
+    if (
+      isRecord(body) &&
+      body.mitigation_id === id &&
+      (body.status === "withdrawn" || body.status === "expired")
+    ) {
+      return { outcome: "withdrawn", mitigation: { mitigation_id: id, status: body.status } }
+    }
+
+    return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(1) }
+  }
+
+  if (response.status === 202) {
+    const body = response.body
+
+    if (isRecord(body) && body.mitigation_id === id && body.withdrawal === "pending") {
+      const parsed = parsePendingFields(body, "status")
+
+      if (parsed) {
+        return { outcome: "pending", mitigation_id: id, status: parsed.status, pending: parsed.pending }
+      }
+    }
+
+    return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(1) }
+  }
+
+  const failure = response.status >= 400 ? parseWithdrawalErrorBody(response.body) : null
+
+  if (failure) return failure
+
+  return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(1) }
 }
 
 export interface CreateBlackholeRequest {
@@ -1138,26 +1350,141 @@ export async function extendMitigation(id: string, ttl_seconds: number, reason: 
   return requireMutationField(response, "extended")
 }
 
-export interface BulkWithdrawResult {
-  mitigation_id: string
-  status: string
-  error?: string
-}
+export type BulkWithdrawResult =
+  | { mitigation_id: string; status: "withdrawn" }
+  | {
+      mitigation_id: string
+      status: "pending"
+      mitigation_status: "active" | "escalated"
+      pending: WithdrawalPending
+    }
+  | { mitigation_id: string; status: "not_saved"; error: string; code: string }
+  | { mitigation_id: string; status: "unknown"; error?: string; code?: string }
 
 export interface BulkWithdrawResponse {
   withdrawn: number
+  pending: number
   failed: number
+  unknown: number
   results: BulkWithdrawResult[]
 }
 
-export async function bulkWithdrawMitigations(ids: string[], reason: string): Promise<BulkWithdrawResponse> {
-  const response = await fetchApi<BulkWithdrawResponse>("/v1/mitigations/withdraw", {
+export type BulkWithdrawEvent =
+  | { outcome: "response"; response: BulkWithdrawResponse }
+  | { outcome: "not_saved"; error: string; code: string }
+  | { outcome: "unknown"; error: string; code?: string }
+
+function parseBulkResult(id: string, entry: { [key: string]: JsonValue }): BulkWithdrawResult | null {
+  switch (entry.status) {
+    case "withdrawn":
+      return { mitigation_id: id, status: "withdrawn" }
+    case "pending": {
+      const parsed = parsePendingFields(entry, "mitigation_status")
+
+      if (!parsed) return null
+
+      return { mitigation_id: id, status: "pending", mitigation_status: parsed.status, pending: parsed.pending }
+    }
+
+    case "not_saved": {
+      const error = entry.error
+      const code = entry.code
+
+      if (!nonEmptyString(error) || !nonEmptyString(code) || code === "withdrawal_unknown") return null
+
+      return { mitigation_id: id, status: "not_saved", error, code }
+    }
+
+    case "unknown": {
+      const error = entry.error
+      const code = entry.code
+
+      return { mitigation_id: id, status: "unknown", error: isText(error) ? error : undefined, code: isText(code) ? code : undefined }
+    }
+
+    default:
+      return null
+  }
+}
+
+function parseBulkWithdrawResponse(body: JsonValue | undefined, requestedIds: string[]): BulkWithdrawResponse | null {
+  if (!isRecord(body)) return null
+  const rawResults = body.results
+
+  if (
+    !isNonNegativeInteger(body.withdrawn) ||
+    !isNonNegativeInteger(body.pending) ||
+    !isNonNegativeInteger(body.failed) ||
+    !isNonNegativeInteger(body.unknown) ||
+    !Array.isArray(rawResults)
+  ) {
+    return null
+  }
+
+  const requested = new Set(requestedIds)
+  const byId = new Map<string, { [key: string]: JsonValue }>()
+
+  for (const entry of rawResults) {
+    if (!isRecord(entry)) return null
+    const id = entry.mitigation_id
+
+    if (!nonEmptyString(id) || !requested.has(id)) return null
+
+    if (byId.has(id)) return null
+    byId.set(id, entry)
+  }
+
+  const results: BulkWithdrawResult[] = []
+  let withdrawn = 0
+  let pending = 0
+  let failed = 0
+  let unknown = 0
+
+  for (const id of requestedIds) {
+    const entry = byId.get(id)
+    const result = entry ? parseBulkResult(id, entry) : { mitigation_id: id, status: "unknown" as const }
+
+    if (!result) {
+      results.push({ mitigation_id: id, status: "unknown" })
+      unknown++
+      continue
+    }
+
+    results.push(result)
+
+    if (result.status === "withdrawn") withdrawn++
+    else if (result.status === "pending") pending++
+    else if (result.status === "not_saved") failed++
+    else unknown++
+  }
+
+  return { withdrawn, pending, failed, unknown, results }
+}
+
+export async function bulkWithdrawMitigations(ids: string[], reason: string): Promise<BulkWithdrawEvent> {
+  const response = await fetchWithdrawalResponse("/v1/mitigations/withdraw", {
     method: "POST",
     body: JSON.stringify({ mitigation_ids: ids, reason }),
     signal: AbortSignal.timeout(bulkWithdrawalTimeoutMs(ids.length)),
   })
 
-  return requireMutationField(response, "results", Array.isArray)
+  if (response.kind === "unreachable") {
+    return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(ids.length) }
+  }
+
+  if (response.status === 200) {
+    const parsed = parseBulkWithdrawResponse(response.body, ids)
+
+    if (parsed) return { outcome: "response", response: parsed }
+
+    return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(ids.length) }
+  }
+
+  const failure = response.status >= 400 ? parseWithdrawalErrorBody(response.body) : null
+
+  if (failure) return failure
+
+  return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(ids.length) }
 }
 
 export interface BulkAcknowledgeResult {

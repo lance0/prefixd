@@ -859,8 +859,11 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["withdrawn"], 1);
-    assert_eq!(result["failed"], 1);
-    assert_eq!(result["results"][0]["status"], "error");
+    assert_eq!(result["failed"], 0);
+    assert_eq!(result["pending"], 1);
+    assert_eq!(result["unknown"], 0);
+    assert_eq!(result["results"][0]["status"], "pending");
+    assert_eq!(result["results"][0]["mitigation_status"], "active");
     assert_eq!(result["results"][1]["status"], "withdrawn");
     let completed = audits(&app, &cookie).await;
     assert_eq!(completed.len(), 4);
@@ -886,14 +889,29 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
         MitigationStatus::Active
     );
     speaker.fail.store(false, SeqCst);
-    let (status, _) = post(
+    let reconciler = prefixd::scheduler::ReconciliationLoop::new(
+        context.repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state.clone());
+    let deletes = speaker.deletes.load(SeqCst);
+    let (status, replay) = post(
         &app,
         &cookie,
         &single_path(3),
         payload("replacement reason"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(replay["operation_id"], ambiguous.operation_id.to_string());
+    assert_eq!(result["results"][0]["operation_id"], replay["operation_id"]);
+    assert_eq!(replay["actor"], ambiguous.actor);
+    assert_eq!(replay["reason"], ambiguous.reason);
+    assert_eq!(speaker.deletes.load(SeqCst), deletes);
+    reconciler.reconcile().await.unwrap();
     assert_eq!(audits(&app, &cookie).await.len(), 5);
 
     // Fail the audit INSERT after the terminal UPDATE, exercising the transaction rollback.
@@ -901,8 +919,10 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
         .execute(&context.pool).await.unwrap();
     let deletes_before = speaker.deletes.load(SeqCst);
     let mut updates = state.ws_broadcast.subscribe();
-    let (status, _) = post(&app, &cookie, &single_path(5), payload("database failure")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (status, answer) = post(&app, &cookie, &single_path(5), payload("database failure")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(answer["withdrawal"], "pending");
+    assert!(!answer.to_string().contains("injected audit failure"));
     assert_eq!(speaker.deletes.load(SeqCst), deletes_before + 1);
     assert_eq!(speaker.inner.announced_count().await, 0);
     assert!(updates.try_recv().is_err());
@@ -928,14 +948,17 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
         .execute(&context.pool)
         .await
         .unwrap();
-    let (status, _) = post(
+    let (status, replay) = post(
         &app,
         &cookie,
         &single_path(5),
         payload("replacement reason"),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(replay, answer);
+    assert_eq!(speaker.deletes.load(SeqCst), deletes_before + 1);
+    reconciler.reconcile().await.unwrap();
     let completed = audits(&app, &cookie).await;
     assert_eq!(completed.len(), 6);
     assert!(
@@ -2912,7 +2935,7 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
     sqlx::raw_sql("CREATE FUNCTION reject_withdrawal() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected storage failure'; END $$; CREATE TRIGGER reject_request BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_withdrawal();").execute(&pool).await.unwrap();
     assert_eq!(
         app.clone().oneshot(withdraw()).await.unwrap().status(),
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(speaker.deletes.load(SeqCst), 0);
     assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
@@ -2923,7 +2946,7 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
     speaker.mode.store(1, SeqCst);
     assert_eq!(
         app.clone().oneshot(withdraw()).await.unwrap().status(),
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::ACCEPTED
     );
     assert_eq!(speaker.deletes.load(SeqCst), 1);
     assert_eq!(speaker.inner.announced_count().await, 0);

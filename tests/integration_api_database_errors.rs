@@ -627,7 +627,7 @@ async fn budget_timeout_on_http_route_logs_one_line() {
     };
     tokio::time::resume();
     hold.rollback().await.unwrap();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     let text = logs.text();
     let budget_lines: Vec<_> = text
         .lines()
