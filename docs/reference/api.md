@@ -791,7 +791,7 @@ Authorization: Bearer <token>
 
 | Param | Type | Description |
 |-------|------|-------------|
-| `status` | string | Filter by one or more statuses (comma-separated): `active`, `expired`, `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and match stored rows, but this version produces none of them. `rejected` is no longer produced since 0.20.0; rows stored by 0.19 and earlier remain. Live intent is `active` and `escalated`; a stored `pending` row is not live and cannot be withdrawn |
+| `status` | string | Filter by one or more statuses (comma-separated): `active`, `expired`, `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and match stored rows, but this version produces none of them. `rejected` is no longer produced since 0.20.0; rows stored by 0.19 and earlier remain. Live intent is `active` and `escalated`; a stored `pending` row is not live and cannot be withdrawn. `withdrawing` selects rows with a still-pending durable withdrawal request whatever their stored status. It is a union with stored statuses, like any other multi-value status filter: `status=withdrawing` alone selects only rows with a pending request, and `status=active,withdrawing` selects rows whose stored status is `active` or that have a pending request |
 | `customer_id` | string | Filter by customer |
 | `q` | string | Literal case-insensitive substring of target, vector, customer ID or mitigation UUID; at most 256 UTF-8 bytes and no NUL. Empty matches every row; `%`, `_` and backslash have no wildcard meaning |
 | `victim_ip` | string | Filter by target: host IP or exact CIDR, compared as an address, so every stored spelling matches (`2001:0db8::0010` and `2001:db8::10`, `::ffff:203.0.113.10` and `203.0.113.10`); no containment matching. A value that is not an address is compared as sent, so `victim_ip=any` matches source-only rules |
@@ -828,6 +828,37 @@ one page at a time. Standard SWR caching retains visited pages for the app
 lifetime, with polling and shared WebSocket updates. Large-history memory
 qualification remains open.
 
+`withdrawal_pending` has three states. It is absent from responses that did not
+read the withdrawal ledger, including mitigation create, extend and withdraw
+responses, WebSocket mitigation messages, IP history responses and dashboard
+CSV export; absence means the withdrawal state is unknown. It is `null` when the
+ledger was read and no durable withdrawal request is outstanding. When set, the
+controller has saved the original deletion intent before the first speaker
+attempt; dry run, standby and rows of another POP are not retried by this
+controller:
+
+```json
+"withdrawal_pending": {
+  "requested_at": "2026-01-18T10:31:20Z",
+  "operation_id": "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f",
+  "actor": "alice",
+  "reason": "alice: false positive"
+}
+```
+
+`requested_at` and `operation_id` are returned to every authenticated role.
+`actor` and `reason` require the Operator role or above and are omitted below
+it, matching the audit-log permission. The fields are the immutable values
+recorded on the first request and survive restarts and repeated attempts. The
+ledger does not persist failed-attempt text, so there is no `last_error` field;
+its absence is not evidence that every attempt succeeded. A stored row can
+remain `active` after its `expires_at` while this request is pending, so the
+object distinguishes a rule awaiting cleanup from one whose deletion is
+confirmed. A failure to read the withdrawal ledger fails the listing with `500`;
+it is never reported as `withdrawal_pending: null`. Each page reads its rows and
+pending requests in one query, not one query per row. The detail endpoint reads
+the row and pending request in one query and returns the same three-state field.
+
 The search input checks UTF-8 bytes before submitting typed or deep-linked
 queries. An invalid draft stays visible with an accessible error while results
 keep the last valid query; CSV export is disabled until the draft is valid.
@@ -860,7 +891,9 @@ when all pages succeed. It retains the completed export in browser memory, so
 memory use grows with export size. This is a live traversal, not a point-in-time
 snapshot: status changes during export may change which rows match, and new rows
 above a visited cursor require a fresh listing. A failed page produces an error
-and no partial CSV. CSV timestamps remain UTC.
+and no partial CSV. CSV timestamps remain UTC. CSV output has fixed columns and
+does not include `withdrawal_pending`; use the list or detail response for that
+state.
 
 **Response:**
 
@@ -897,6 +930,7 @@ and no partial CSV. CSV timestamps remain UTC.
       "origin_mode": "enforced",
       "unban_hold_until": null,
       "deferred_by": null,
+      "withdrawal_pending": null,
       "correlation": null
     }
   ],
@@ -1543,7 +1577,8 @@ reply outside this budget. A lost reply does not prove that the update failed.
 GET /v1/mitigations/{id}
 ```
 
-**Response:** Same as list item, including the `correlation` field when present. For correlated mitigations, the correlation object includes:
+**Response:** Same as list item, including the `correlation` field when present and
+`withdrawal_pending` while a durable deletion has not completed. For correlated mitigations, the correlation object includes:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -2498,20 +2533,56 @@ Content-Type: application/json
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
 IPv4 form, because it would never protect the IPv4 host.
 
-Adding an entry also withdraws every live blackhole on this POP whose victim
-falls inside the prefix, under the lifecycle mutex, with the system reason
-`safelisted after admission` (ADR 027). `withdrawn_mitigation_ids` lists them
-and is empty when none were covered. Dry-run blackholes are retired without a
-speaker call. FlowSpec rules are not withdrawn.
+Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
+on this POP whose destination overlaps the prefix in either direction, under
+the lifecycle mutex, with the system reason `safelisted after admission`
+(ADR 027, ADR 038). Host FlowSpec rules and source-only FlowSpec rules are not
+covered. Dry-run rules are retired locally without a speaker call. Already
+pending withdrawals keep their original actor, reason and operation ID and are
+not this request's completions.
 
-When the covered blackholes could not be found or withdrawn, the entry is still
-stored and the response adds `withdrawal_error`. A failed lookup withdraws
-nothing; reconciliation withdraws covered enforced routes on its next pass.
+All covered withdrawal intents are saved in one transaction before any delete.
+Owners are checked against the active mitigations read under the lifecycle
+mutex before the transaction. The transaction then locks the covered rows in
+mitigation-ID order and rechecks the active version, POP, speaker target and
+existing pending intent. A conflicting row is left out and named in
+`withdrawal_error`; the remaining rows are still saved. A source-only rule is
+skipped before its destination is parsed; a malformed destination on another
+applicable row is reported without stopping the others.
+
+After recording commits, each saved request is finished in its own lifecycle
+lock turn, with its own five-second database budget and one bounded delete.
+`withdrawn_mitigation_ids` lists only completions acknowledged by this request,
+and only after all covered intents were recorded. A request reconciliation
+already completed is neither an error nor this request's completion. After the
+first failed delete, this request attempts no further deletes; saved requests
+remain pending for reconciliation. An addition that covers many rules finishes
+them one after another, so a client may give up before the answer; saved
+withdrawals then finish through reconciliation.
+
+The response is `201` once the safelist entry is stored. `withdrawal_error` is
+present when:
+
+- the lookup fails: no withdrawal intent is saved and nothing is deleted;
+- recording the covered intents is not confirmed: the time ran out, the
+  controller lost its fence, or the commit reply was lost. After a lost reply
+  every intent may have been saved. This request attempts no deletes, and the
+  message directs you to check active mitigations and pending withdrawals before
+  repeating the addition;
+- a covered row conflicts or has a malformed destination: that row is omitted,
+  while others are saved and may complete;
+- a saved withdrawal does not finish: completed IDs are still listed, and the
+  rest remain pending for reconciliation.
+
+Multiple reasons are joined with `; `. A `500` before the safelist commit is
+known does not prove the entry was not saved; a lost `COMMIT` reply leaves the
+outcome unknown, with no sweep attempted. Check `GET /v1/safelist` and active
+mitigations before retrying.
 
 ```json
 {
   "withdrawn_mitigation_ids": [],
-  "withdrawal_error": "covered blackhole lookup failed; nothing was withdrawn"
+  "withdrawal_error": "Safelist saved; withdrawal recording was not confirmed, and this request attempted no deletes. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches."
 }
 ```
 
@@ -3148,6 +3219,11 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
+  "withdrawal_backlog": {
+    "status": "observed",
+    "pending": 1,
+    "oldest_age_seconds": 92.3
+  },
   "gobgp": {
     "status": "connected"
   },
@@ -3220,6 +3296,14 @@ unchanged.
 | `healthy` | Database and supported observations succeeded; observed daemon is ready |
 | `degraded` | Database or supported observation failed, observed daemon is not ready, active export evidence is historical, an active route is committed to no Established peer, or FlowSpec export observation fails or finds no local rule |
 | `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values) |
+
+`withdrawal_backlog` reports this controller's POP, read through the same backlog
+query as the scheduler's withdrawal sample. `status` is `observed` when the read
+succeeds, with `pending` requests and the age in seconds of the oldest pending
+request (`0` for an empty queue), and `unknown` when the ledger cannot be read
+(including when the pool has no spare capacity). `unknown` omits `pending` and
+`oldest_age_seconds` and does not by itself make the overall status `degraded`;
+it is never reported as zero or null. Public `/v1/health` liveness is unchanged.
 
 `speaker` is additive metadata: backend identity plus observation availability.
 Older daemons may omit it. Capabilities do not report recent read success or
@@ -3412,7 +3496,8 @@ included; the response's `ip` is the canonical form. Incident reports
 (`GET /v1/reports/incident`) match the same way. Each type is limited to the newest `limit` rows (default 100, maximum
 1000). An undecodable mitigation within that selection returns `500`; the response
 does not silently omit it. Rows for other IPs or outside the selected limit do not
-affect this history request.
+affect this history request. Embedded mitigation objects do not include
+`withdrawal_pending`; read the mitigation list or detail for that state.
 
 **Response:**
 

@@ -92,6 +92,10 @@ impl MitigationRoute {
 const FLOWSPEC_KIND: &str = "flowspec";
 const BLACKHOLE_KIND: &str = "blackhole";
 
+/// A completion raced with reconciliation or another writer that already
+/// claimed the saved operation.
+pub(crate) const WITHDRAWAL_NO_LONGER_PENDING: &str = "withdrawal operation is no longer pending";
+
 /// The route a withdrawal deletes, parsed from its intent with identity checked.
 enum PersistedRoute {
     FlowSpec(FlowSpecRule),
@@ -100,6 +104,22 @@ enum PersistedRoute {
 
 fn not_flowspec(kind: &str) -> PrefixdError {
     PrefixdError::Internal(format!("{kind} route cannot use a FlowSpec path"))
+}
+
+/// A row left out of a batched safelist withdrawal record, with its reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WithdrawalConflict {
+    pub mitigation_id: Uuid,
+    pub message: String,
+}
+
+/// One atomic batch of newly recorded safelist withdrawal intents.
+#[derive(Debug, Default)]
+pub struct WithdrawalBatchOutcome {
+    /// Requests this call inserted, in input order.
+    pub stored: Vec<WithdrawalRequest>,
+    /// Covered rows that no longer matched or already had pending intent.
+    pub conflicts: Vec<WithdrawalConflict>,
 }
 
 /// Immutable deletion intent; an uncertain RPC must never turn it back into an announcement.
@@ -710,8 +730,9 @@ async fn check_withdrawal_owner_at(
 }
 
 /// [`check_withdrawal_owner_at`] against a snapshot the caller read under the
-/// lifecycle mutex. The commit repeats it after locking the rows.
-fn check_owner_in(
+/// lifecycle mutex. Only the detector unban plan repeats it after locking the
+/// rows; every withdrawal repeats it before its delete.
+pub(crate) fn check_owner_in(
     request: &WithdrawalRequest,
     owners: &[Mitigation],
     now: DateTime<Utc>,
@@ -870,9 +891,7 @@ async fn complete_request(
         .pending_withdrawal(request.operation_id, &request.pop)
         .await?
         .filter(|pending| pending.mitigation_id == request.mitigation_id)
-        .ok_or_else(|| {
-            PrefixdError::Conflict("withdrawal operation is no longer pending".into())
-        })?;
+        .ok_or_else(|| PrefixdError::Conflict(WITHDRAWAL_NO_LONGER_PENDING.into()))?;
     // Do not trust the caller's clone: validate the freshly fetched persisted intent.
     validate_target(&request)?;
     if request.speaker_delete_required && dry_run {

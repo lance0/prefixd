@@ -557,19 +557,6 @@ fn map_one(
             None => s,
         });
 
-    let top_dst_ports = compiled
-        .top_dst_ports
-        .as_ref()
-        .and_then(|p| p.query(node).at_most_one().ok().flatten())
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_u64())
-                .filter(|&x| x <= u16::MAX as u64)
-                .map(|x| x as u16)
-                .collect::<Vec<u16>>()
-        });
-
     let action = match compiled
         .action
         .as_ref()
@@ -585,27 +572,14 @@ fn map_one(
         }
     };
 
-    // Source ports matter only for a ban; a bad value never blocks an unban.
-    let top_src_ports = match compiled
-        .top_src_ports
-        .as_ref()
-        .and_then(|p| p.query(node).at_most_one().ok().flatten())
-    {
-        Some(value) if action == "ban" && !value.is_null() => Some(
-            value
-                .as_array()
-                .and_then(|ports| {
-                    ports
-                        .iter()
-                        .map(|port| port.as_u64().and_then(|port| u16::try_from(port).ok()))
-                        .collect::<Option<Vec<u16>>>()
-                })
-                .ok_or(MapError::WrongType {
-                    field: "top_src_ports",
-                    expected: "array of ports 0-65535",
-                })?,
-        ),
-        _ => None,
+    // An unban must still reach the original rules even with bad port data.
+    let (top_dst_ports, top_src_ports) = if action == "ban" {
+        (
+            extract_ports("top_dst_ports", compiled.top_dst_ports.as_ref(), node)?,
+            extract_ports("top_src_ports", compiled.top_src_ports.as_ref(), node)?,
+        )
+    } else {
+        (None, None)
     };
 
     Ok(AttackEventInput {
@@ -622,6 +596,34 @@ fn map_one(
         action,
         raw_details: Some(node.clone()),
     })
+}
+
+fn extract_ports(
+    field: &'static str,
+    path: Option<&JsonPath>,
+    node: &Value,
+) -> Result<Option<Vec<u16>>, MapError> {
+    let Some(path) = path else { return Ok(None) };
+    let wrong_type = || MapError::WrongType {
+        field,
+        expected: "array of ports 0-65535",
+    };
+    // Several matches are not a missing field. Dropping them would widen the rule.
+    let value = path.query(node).at_most_one().map_err(|_| wrong_type())?;
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    value
+        .as_array()
+        .ok_or_else(wrong_type)?
+        .iter()
+        .map(|port| {
+            port.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .ok_or_else(wrong_type)
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
 }
 
 fn extract_numeric(

@@ -8204,6 +8204,167 @@ async fn post_webhook(
     (status, json)
 }
 
+fn port_rule_app() -> (axum::Router, Arc<MockAnnouncer>) {
+    let mut settings = test_settings();
+    settings.mode = prefixd::config::OperationMode::Enforced;
+    let mut adapter = basic_webhook_adapter("ports");
+    adapter.fields.top_dst_ports = Some("$.ports".into());
+    adapter.fields.top_src_ports = Some("$.src[*]".into());
+    adapter.fields.action = Some("$.action".into());
+    settings.correlation.webhook_adapters = vec![adapter];
+    let speaker = Arc::new(MockAnnouncer::new());
+    let state = AppState::new(
+        settings,
+        test_inventory(),
+        test_playbooks(),
+        Arc::new(MockRepository::new()),
+        speaker.clone(),
+        ".".into(),
+    )
+    .unwrap();
+    (create_test_router(state), speaker)
+}
+
+#[tokio::test]
+async fn webhook_port_rules_reject_bad_bans_but_allow_withdrawal() {
+    use serde_json::json;
+    let (app, speaker) = port_rule_app();
+    let mut body = json!({"id":"port-ban","ip":"203.0.113.10","vector":"udp_flood"});
+    for bad in [
+        json!("53"),
+        json!(53),
+        json!({}),
+        json!(["53"]),
+        json!([-1]),
+        json!([53, 65536]),
+        json!([53, 1.5]),
+        json!([null]),
+    ] {
+        body["ports"] = bad;
+        let (status, result) = post_webhook(&app, "ports", &body.to_string(), &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            speaker.list_active().await.unwrap().is_empty(),
+            "unexpected rule for {body}"
+        );
+        assert_eq!(result["failed"], 1, "{result}");
+        assert!(
+            result["results"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("field 'top_dst_ports' has wrong type")
+        );
+    }
+    body["ports"] = json!([0, 53, 65535]);
+    body["src"] = json!([[123], [53]]);
+    let (_, result) = post_webhook(&app, "ports", &body.to_string(), &[]).await;
+    assert!(
+        result["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("top_src_ports")
+    );
+    assert_eq!(speaker.announced_count().await, 0);
+    body["src"] = json!([]);
+    let (_, result) = post_webhook(&app, "ports", &body.to_string(), &[]).await;
+    assert_eq!(result["processed"], 1, "{result}");
+    let rules = speaker.list_active().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].nlri.dst_ports, [53]);
+    body["id"] = json!("port-unban");
+    body["action"] = json!("unban");
+    body["ports"] = json!("bad");
+    body["src"] = json!(["bad"]);
+    let (_, result) = post_webhook(&app, "ports", &body.to_string(), &[]).await;
+    assert_eq!(result["results"][0]["status"], "withdrawn", "{result}");
+    assert_eq!(speaker.announced_count().await, 0);
+}
+
+#[tokio::test]
+async fn webhook_port_rules_keep_absent_null_and_empty_portless() {
+    for field in ["", r#","ports":null"#, r#","ports":[]"#] {
+        let (app, speaker) = port_rule_app();
+        let body = format!(r#"{{"ip":"203.0.113.10","vector":"udp_flood"{field}}}"#);
+        let (_, result) = post_webhook(&app, "ports", &body, &[]).await;
+        let rules = speaker.list_active().await.unwrap();
+        assert_eq!(rules.len(), 1, "{result}");
+        assert_eq!(rules[0].nlri.protocol, Some(17));
+        assert!(rules[0].nlri.dst_ports.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn json_port_rules_never_shrink_mixed_lists() {
+    use serde_json::json;
+    for batch in [false, true] {
+        let (app, speaker) = port_rule_app();
+        for valid in [false, true] {
+            let mut event = json!({"source":"fastnetmon","victim_ip":"203.0.113.10",
+                "timestamp":"2026-01-16T14:00:00Z","vector":"udp_flood","top_dst_ports":[53,"123"]});
+            if valid {
+                event["top_dst_ports"] = json!([53]);
+            }
+            let (uri, body) = if batch {
+                ("/v1/events/batch", json!({"events":[event]}))
+            } else {
+                ("/v1/events", event)
+            };
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if !valid && !batch {
+                assert!(response.status().is_client_error());
+            }
+            let rules = speaker.list_active().await.unwrap();
+            if valid {
+                assert_eq!(rules.len(), 1);
+                assert_eq!(rules[0].nlri.dst_ports, [53]);
+            } else {
+                assert!(rules.is_empty());
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_port_rules_use_annotations_and_samples_not_destination_lists() {
+    let (app, speaker) = port_rule_app();
+    let mut alert = make_alert(
+        "firing",
+        "203.0.113.10",
+        "udp_flood",
+        "critical",
+        "alert-ports",
+    );
+    alert["annotations"]["top_src_ports"] = "123,bad".into();
+    let (_, result) = post_alertmanager(&app, &make_alertmanager_payload(&[alert.clone()])).await;
+    assert_eq!(result["results"][0]["status"], "error");
+    assert_eq!(speaker.announced_count().await, 0);
+    alert["annotations"]["top_src_ports"] = "123".into();
+    post_alertmanager(&app, &make_alertmanager_payload(&[alert])).await;
+    let rules = speaker.list_active().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].nlri.protocol, Some(17));
+    assert!(rules[0].nlri.dst_ports.is_empty());
+
+    let (app, speaker) = port_rule_app();
+    let payload = make_fastnetmon_payload("ban", "203.0.113.10", Some("sample-ports"));
+    let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    payload["packet_dump_detailed"] = serde_json::json!([{"protocol":"udp","source_port":123,"destination_port":53,"packets":10}]);
+    post_fastnetmon(&app, &payload.to_string()).await;
+    let rules = speaker.list_active().await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].nlri.protocol, Some(17));
+    assert!(rules[0].nlri.dst_ports.is_empty());
+}
+
 #[tokio::test]
 async fn test_webhook_single_event_happy_path() {
     let app = setup_app_with_webhooks(vec![basic_webhook_adapter("radware")]).await;

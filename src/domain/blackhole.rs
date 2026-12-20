@@ -14,10 +14,7 @@ use crate::db::RepositoryTrait;
 use crate::error::{PrefixdError, Result};
 use crate::fence::Turn;
 
-use super::{
-    ActionType, LeaseKeeper, Mitigation, VerifiedSpeakerBinding, execute_withdrawal,
-    request_withdrawal_at,
-};
+use super::{ActionType, LeaseKeeper, Mitigation, VerifiedSpeakerBinding, execute_withdrawal};
 
 /// Reason recorded on the system withdrawal that replaces an add.
 pub const SAFELISTED_AFTER_ADMISSION: &str = "safelisted after admission";
@@ -336,6 +333,27 @@ pub async fn withdraw_safelisted(
     Ok(withdrawn)
 }
 
+/// Build the immutable safelist withdrawal intent without persisting it.
+pub(crate) fn safelisted_withdrawal_request(
+    mitigation: &Mitigation,
+    dry_run: bool,
+    binding: Option<&VerifiedSpeakerBinding>,
+) -> Result<super::WithdrawalRequest> {
+    let mut request = super::WithdrawalRequest::new(
+        mitigation,
+        false,
+        "system",
+        SAFELIST_RECHECK_ACTOR,
+        SAFELISTED_AFTER_ADMISSION.into(),
+        !dry_run && !mitigation.is_dry_run_origin(),
+    )?;
+    request.target_id = binding.map(VerifiedSpeakerBinding::target_id);
+    if let Some(binding) = binding {
+        binding.validate_request(&request.pop, request.target_id)?;
+    }
+    Ok(request)
+}
+
 /// Records the audited safelist withdrawal intent without a speaker call, for a
 /// caller that leaves the delete to reconciliation.
 pub async fn request_safelisted_withdrawal(
@@ -345,19 +363,9 @@ pub async fn request_safelisted_withdrawal(
     binding: Option<&VerifiedSpeakerBinding>,
     turn: &Turn,
 ) -> Result<super::WithdrawalRequest> {
-    request_withdrawal_at(
-        repo,
-        mitigation,
-        false,
-        "system",
-        SAFELIST_RECHECK_ACTOR,
-        SAFELISTED_AFTER_ADMISSION.into(),
-        !dry_run,
-        binding,
-        chrono::Utc::now(),
-        Some(turn.held()),
-    )
-    .await
+    let now = chrono::Utc::now();
+    let request = safelisted_withdrawal_request(mitigation, dry_run, binding)?;
+    super::persist_withdrawal_at(repo, request, None, binding, now, Some(turn.held())).await
 }
 
 #[cfg(test)]
