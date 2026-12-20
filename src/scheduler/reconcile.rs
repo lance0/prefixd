@@ -111,14 +111,12 @@ impl RepairFailures {
     }
 }
 
-async fn blocked_by_pending(
-    repo: &dyn RepositoryTrait,
-    pop: Option<&str>,
+fn blocked_by_pending(
+    pending: &[WithdrawalRequest],
     row: &Mitigation,
     key: &str,
 ) -> crate::error::Result<bool> {
-    let pending = repo.pending_withdrawals(pop).await?;
-    Ok(pending_ownership_keys(&pending)?.contains(key)
+    Ok(pending_ownership_keys(pending)?.contains(key)
         || pending.iter().any(|r| r.mitigation_id == row.mitigation_id))
 }
 
@@ -521,6 +519,14 @@ impl ReconciliationLoop {
             Some(turn.held()),
         )
         .await?;
+        if actor == crate::domain::SAFELIST_RECHECK_ACTOR {
+            tracing::warn!(
+                mitigation_id = %row.mitigation_id,
+                operation_id = %request.operation_id,
+                actor = %actor,
+                "mitigation destination safelisted after admission; withdrawing"
+            );
+        }
         let withdrawn = crate::domain::finish_withdrawal_request(
             repo,
             self.announcer.as_ref(),
@@ -1053,6 +1059,17 @@ impl ReconciliationLoop {
                 None => None,
             };
             let repo = self.candidate_repo(&turn)?;
+            // Read pending withdrawals before the mitigation. If a completion
+            // commits between the two reads, seeing the pending row first blocks
+            // the add; if it was already complete, the later mitigation read sees
+            // its terminal state.
+            let pending = match repo.pending_withdrawals(pop).await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    fail(error)?;
+                    continue;
+                }
+            };
             let mitigation = match repo.get_mitigation(candidate.mitigation_id).await {
                 Ok(Some(mitigation))
                     if mitigation.mitigation_id == candidate.mitigation_id
@@ -1090,7 +1107,7 @@ impl ReconciliationLoop {
                     continue;
                 }
             }
-            match blocked_by_pending(repo.as_ref(), pop, &mitigation, &key).await {
+            match blocked_by_pending(&pending, &mitigation, &key) {
                 Ok(true) => continue,
                 Ok(false) => turn.ensure()?,
                 Err(error) => {
@@ -1570,6 +1587,17 @@ impl ReconciliationLoop {
                 None => None,
             };
             let repo = self.candidate_repo(&turn)?;
+            // Read pending withdrawals before the mitigation. If a completion
+            // commits between the two reads, seeing the pending row first blocks
+            // the add; if it was already complete, the later mitigation read sees
+            // its terminal state.
+            let pending = match repo.pending_withdrawals(pop).await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    fail(error)?;
+                    continue;
+                }
+            };
             let mitigation = match repo.get_mitigation(candidate.mitigation_id).await {
                 Ok(Some(mitigation))
                     if mitigation.pop == candidate.pop
@@ -1590,7 +1618,7 @@ impl ReconciliationLoop {
             if crate::domain::blackhole_rule(&mitigation).ok().as_ref() != Some(&rule) {
                 continue;
             }
-            match blocked_by_pending(repo.as_ref(), pop, &mitigation, key).await {
+            match blocked_by_pending(&pending, &mitigation, key) {
                 Ok(true) => continue,
                 Ok(false) => turn.ensure()?,
                 Err(error) => {
