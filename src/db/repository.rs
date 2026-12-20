@@ -1631,6 +1631,11 @@ impl RepositoryTrait for Repository {
                 },
             )
             .await?;
+        // A conflicting insert returned an already committed request. No write
+        // to confirm, and a lost reply must not turn known intent into unknown.
+        if stored.operation_id != request.operation_id {
+            return Ok(stored);
+        }
         self.commit_prepared(
             "begin_withdrawal",
             CommitContext::Mitigation {
@@ -1641,7 +1646,13 @@ impl RepositoryTrait for Repository {
             tx,
             fence,
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            // commit_held checks the epoch before dispatch. Only the subsequent
+            // transaction commit can return a driver error here.
+            PrefixdError::Database(source) => PrefixdError::WithdrawalCommitUnknown(source),
+            other => other,
+        })?;
         Ok(stored)
     }
 

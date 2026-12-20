@@ -14,7 +14,7 @@ const rows: Mitigation[] = Array.from({ length: 121 }, (_, index) => ({
   victim_ip: `203.0.113.${index + 1}`, vector: "udp_flood", action_type: "discard", rate_bps: null,
   dst_prefix: `203.0.113.${index + 1}/32`, protocol: 17, dst_ports: [],
   created_at: "2026-10-27T10:00:00Z", updated_at: "2026-10-27T10:00:00Z", expires_at: "2026-10-27T11:00:00Z",
-  withdrawn_at: null, triggering_event_id: "event-1", last_event_id: "event-1", reason: "flood",
+  withdrawn_at: null, withdrawal_pending: null, triggering_event_id: "event-1", last_event_id: "event-1", reason: "flood",
   acknowledged_at: null, acknowledged_by: null,
 }))
 
@@ -157,6 +157,10 @@ describe("complete mitigation navigation", () => {
       expect(screen.getByRole("alertdialog")).toHaveTextContent("1 FlowSpec rule")
       expect(screen.getByText("Page 2")).toBeInTheDocument()
       fireEvent.change(screen.getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
+      expect(screen.getByRole("button", { name: "Withdraw 1" })).toBeDisabled()
+      expect(controller.calls("POST", "/v1/mitigations/withdraw")).toHaveLength(0)
+      served = rows.slice(0, 21)
+      await act(() => vi.advanceTimersByTimeAsync(5000))
       fireEvent.click(screen.getByRole("button", { name: "Withdraw 1" }))
       await act(() => vi.advanceTimersByTimeAsync(0))
       expect(JSON.parse(controller.calls("POST", "/v1/mitigations/withdraw")[0].body!)).toMatchObject({ mitigation_ids: ["mitigation-21"] })

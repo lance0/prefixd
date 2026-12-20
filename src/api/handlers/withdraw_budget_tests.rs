@@ -337,7 +337,8 @@ async fn lookup_then_blocked_begin_exhaustion_records_no_intent() {
     let Poll::Ready(result) = advance_blocked(&mut withdraw, 2500).await else {
         panic!("begin ran into the completion reserve")
     };
-    assert_eq!(result_status(result), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = answer_body(result.unwrap(), StatusCode::SERVICE_UNAVAILABLE).await;
+    assert_eq!(body["withdrawal"], "not_saved");
     assert!(f.state.mitigation_lock.try_lock().is_ok());
     row_blocker.rollback().await.unwrap();
     wait_no_lock_waiters(&pool).await;
@@ -381,7 +382,8 @@ async fn exhaust_after_committed_begin(inventory: bool) {
     let Poll::Ready(result) = advance_blocked(&mut withdraw, 4400).await else {
         panic!("no completion reserve")
     };
-    assert_eq!(result_status(result), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = answer_body(result.unwrap(), StatusCode::ACCEPTED).await;
+    assert_eq!(body["withdrawal"], "pending");
     assert!(f.state.mitigation_lock.try_lock().is_ok());
     blocker.rollback().await.unwrap();
     wait_no_lock_waiters(&pool).await;
@@ -389,6 +391,7 @@ async fn exhaust_after_committed_begin(inventory: bool) {
     let pending = stored_request(&pool, id)
         .await
         .expect("the committed withdrawal intent survives");
+    assert_eq!(body["operation_id"], pending.operation_id.to_string());
     assert!(pending.completed_at.is_none());
     assert_eq!(pending.actor_type, "operator");
     assert_eq!(pending.actor, "alice");
@@ -459,13 +462,9 @@ async fn bulk_exhaustion_is_independent_per_locked_id() {
     }
     hold.rollback().await.unwrap();
     let body = bulk_result(&mut bulk).await;
-    assert_eq!(
-        body["results"],
-        serde_json::json!([
-            {"mitigation_id":first.mitigation_id,"status":"error","error":"internal error"},
-            {"mitigation_id":second.mitigation_id,"status":"withdrawn"}
-        ])
-    );
+    assert_eq!(body["results"][0]["status"], "not_saved");
+    assert_eq!(body["results"][0]["code"], "withdrawal_not_saved");
+    assert_eq!(body["results"][1]["status"], "withdrawn");
 
     wait_no_lock_waiters(&pool).await;
     let first_row = f
@@ -520,13 +519,9 @@ async fn bulk_fence_transfer_between_items_blocks_the_second_write() {
     f.state.fence.set(true);
     drop(alerting_guard);
     let body = bulk_result(&mut bulk).await;
-    assert_eq!(
-        body["results"],
-        serde_json::json!([
-            {"mitigation_id":first.mitigation_id,"status":"withdrawn"},
-            {"mitigation_id":second.mitigation_id,"status":"error","error":"withdrawal failed"}
-        ])
-    );
+    assert_eq!(body["results"][0]["status"], "withdrawn");
+    assert_eq!(body["results"][1]["status"], "not_saved");
+    assert_eq!(body["results"][1]["code"], "standby");
 
     let first_row = f
         .repo
@@ -694,7 +689,8 @@ async fn finish_case(f: &Fixture, pool: &PgPool, route: Route, finish: Finish, h
         let Poll::Ready(result) = advance_blocked(&mut call, 3000).await else {
             panic!("{route:?}: {finish:?} renewed the allowance")
         };
-        assert_eq!(result_status(result), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = answer_body(result.unwrap(), StatusCode::ACCEPTED).await;
+        assert_eq!(body["operation_id"], original.operation_id.to_string());
         assert!(f.state.mitigation_lock.try_lock().is_ok());
         assert!(events.try_recv().is_err());
         drop(occupied);
@@ -866,6 +862,85 @@ async fn epoch_loss_during_preparation_prevents_commit() {
     assert_eq!(f.speaker.all_deletes(), 0);
 }
 
+async fn answer_body(
+    response: axum::response::Response,
+    expected: StatusCode,
+) -> serde_json::Value {
+    assert_eq!(response.status(), expected);
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn down_late_and_fenced_deletes_keep_one_operation_until_reconciliation() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let (_container, pool) = postgres().await;
+    let f = fixture(&pool).await;
+    for (host, scenario) in [(1, "down"), (2, "late"), (3, "fence")] {
+        let (row, rule) = seed(&f, host).await;
+        let id = row.mitigation_id;
+        f.speaker
+            .fail_flowspec_deletes
+            .store(scenario == "down", SeqCst);
+        f.speaker.block_deletes.store(scenario == "late", SeqCst);
+        if scenario == "fence" {
+            *f.speaker.flicker_before_reply.lock().unwrap() = Some(f.state.fence.clone());
+        }
+        let mut call = std::pin::pin!(withdraw_call(f.state.clone(), id));
+        let result = if scenario == "late" {
+            tokio::select! {
+                done = &mut call => panic!("no blocked delete: {done:?}"),
+                () = f.speaker.delete_entered.notified() => {}
+            }
+            let Poll::Ready(answer) = advance_blocked(&mut call, 3500).await else {
+                panic!("interactive delete was not bounded")
+            };
+            // The remote deletion may still land after the caller timed out.
+            f.speaker
+                .inner
+                .withdraw(&rule, crate::fence::fixture::turn())
+                .await
+                .unwrap();
+            answer
+        } else {
+            call.await
+        };
+        let body = answer_body(result.unwrap(), StatusCode::ACCEPTED).await;
+        let saved = stored_request(&pool, id).await.unwrap();
+        assert_eq!(body["withdrawal"], "pending");
+        assert_eq!(body["status"], "active");
+        assert_eq!(body["operation_id"], saved.operation_id.to_string());
+        assert!(!body.to_string().contains("delete failed"));
+        assert_eq!(speaker_has_rule(&f, &rule).await, scenario == "down");
+        assert_eq!(audit_withdrawals(&pool, id).await, 0);
+        f.speaker.fail_flowspec_deletes.store(false, SeqCst);
+        let deletes = f.speaker.all_deletes();
+        let retry = bulk_call(f.state.clone(), vec![id]).await.unwrap();
+        let reply = answer_body(retry, StatusCode::OK).await;
+        assert_eq!(reply["pending"], 1);
+        assert_eq!(reply["results"][0]["operation_id"], body["operation_id"]);
+        assert_eq!(f.speaker.all_deletes(), deletes);
+        crate::scheduler::ReconciliationLoop::new(
+            f.repo.clone(),
+            f.speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(f.state.clone())
+        .reconcile()
+        .await
+        .unwrap();
+        assert_eq!(audit_withdrawals(&pool, id).await, 1);
+        assert!(!speaker_has_rule(&f, &rule).await);
+    }
+}
+
 #[tokio::test]
 async fn lost_begin_and_finish_commit_replies_are_not_budget_refusals() {
     let (_container, pool) = postgres().await;
@@ -873,36 +948,22 @@ async fn lost_begin_and_finish_commit_replies_are_not_budget_refusals() {
     hold_withdrawal_commits(&pool).await;
     let (m, _) = seed(&f, 1).await;
     let id = m.mitigation_id;
-    let request =
-        WithdrawalRequest::new(&m, false, "operator", "alice", REASON.into(), true).unwrap();
-    let turn = f.state.fence.begin_turn().unwrap();
     let mut events = f.state.ws_broadcast.subscribe();
     for finish in [false, true] {
-        let _guard = f.state.mitigation_lock.lock().await;
+        f.speaker
+            .block_deletes
+            .store(finish, std::sync::atomic::Ordering::SeqCst);
+        let mut call = std::pin::pin!(withdraw_call(f.state.clone(), id));
         if finish {
-            f.repo
-                .begin_withdrawal(&request, Some(turn.held()))
-                .await
-                .unwrap();
+            tokio::select! {
+                done = &mut call => panic!("no delete: {done:?}"),
+                () = f.speaker.delete_entered.notified() => {}
+            }
         }
         let barrier = advisory_barrier(&pool).await;
-        let repo = withdrawal_repo(&f.state).unwrap();
-        let mut call = std::pin::pin!(async {
-            if finish {
-                complete_withdrawal(&f.state, repo.as_ref(), &request, &turn).await
-            } else {
-                withdraw_and_notify(
-                    &f.state,
-                    repo.as_ref(),
-                    &m,
-                    "operator",
-                    "alice",
-                    REASON.into(),
-                    &turn,
-                )
-                .await
-            }
-        });
+        if finish {
+            f.speaker.release_delete.notify_one();
+        }
         let pid = tokio::select! {
             done = &mut call => panic!("no COMMIT: {done:?}"),
             pid = lock_waiter(&pool,"COMMIT") => pid,
@@ -913,21 +974,23 @@ async fn lost_begin_and_finish_commit_replies_are_not_budget_refusals() {
             .await
             .unwrap();
         assert!(terminated);
-        let error = tokio::time::timeout(Duration::from_secs(3), &mut call)
+        let response = tokio::time::timeout(Duration::from_secs(3), &mut call)
             .await
             .unwrap()
-            .unwrap_err();
-        assert!(matches!(error, PrefixdError::Database(_)), "{error:?}");
-        assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+            .unwrap();
         barrier.rollback().await.unwrap();
         assert!(events.try_recv().is_err());
         assert_eq!(f.speaker.all_deletes(), usize::from(finish));
         assert_eq!(audit_withdrawals(&pool, id).await, 0);
         if finish {
+            let body = answer_body(response, StatusCode::ACCEPTED).await;
             let saved = stored_request(&pool, id).await.unwrap();
-            assert_eq!(saved.operation_id, request.operation_id);
+            assert_eq!(body["operation_id"], saved.operation_id.to_string());
             assert!(saved.completed_at.is_none());
         } else {
+            let body = answer_body(response, StatusCode::SERVICE_UNAVAILABLE).await;
+            assert_eq!(body["code"], "withdrawal_unknown");
+            assert_eq!(body["withdrawal"], "unknown");
             assert_eq!(withdrawal_count(&pool, id).await, 0);
         }
     }
@@ -967,7 +1030,7 @@ async fn cancelled_commit_logs_unknown_outcome_not_preparation_timeout() {
         .unwrap()
         .unwrap_err();
     assert!(
-        matches!(&error,PrefixdError::Database(sqlx::Error::Database(e)) if e.code().as_deref()==Some("57014")),
+        matches!(&error,PrefixdError::WithdrawalCommitUnknown(sqlx::Error::Database(e)) if e.code().as_deref()==Some("57014")),
         "{error:?}"
     );
     let text = logs.text();

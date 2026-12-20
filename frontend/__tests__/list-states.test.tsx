@@ -89,7 +89,7 @@ describe("list states", () => {
       mitigation_id: "m-1", scope_hash: "scope-1", status, customer_id: null, service_id: null, pop: "iad1",
       victim_ip: "203.0.113.10", vector: "udp_flood", action_type: "police", rate_bps: 5_000_000,
       dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53], created_at: now, updated_at: now,
-      expires_at: expiresAt, withdrawn_at: null, triggering_event_id: "e-1", last_event_id: "e-1",
+      expires_at: expiresAt, withdrawn_at: null, withdrawal_pending: null, triggering_event_id: "e-1", last_event_id: "e-1",
       reason: "udp flood", acknowledged_at: null, acknowledged_by: null,
     }
 
@@ -113,7 +113,7 @@ describe("list states", () => {
       mitigation_id: "m-1", scope_hash: "scope-1", status: "pending", customer_id: null, service_id: null, pop: "iad1",
       victim_ip: "203.0.113.10", vector: "udp_flood", action_type: "police", rate_bps: 5_000_000,
       dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53], created_at: now, updated_at: now,
-      expires_at: expiresAt, withdrawn_at: null, triggering_event_id: "e-1", last_event_id: "e-1",
+      expires_at: expiresAt, withdrawn_at: null, withdrawal_pending: null, triggering_event_id: "e-1", last_event_id: "e-1",
       reason: "udp flood", acknowledged_at: null, acknowledged_by: null,
     }
 
@@ -133,7 +133,7 @@ describe("list states", () => {
       mitigation_id: "m-1", scope_hash: "scope-1", status: "active", customer_id: null, service_id: null, pop: "iad1",
       victim_ip: "203.0.113.1", vector: "udp_flood", action_type: "discard", rate_bps: null,
       dst_prefix: "203.0.113.1/32", protocol: 17, dst_ports: [53], created_at: now, updated_at: now,
-      expires_at: new Date(Date.now() + 600_000).toISOString(), withdrawn_at: null, triggering_event_id: "e-1",
+      expires_at: new Date(Date.now() + 600_000).toISOString(), withdrawn_at: null, withdrawal_pending: null, triggering_event_id: "e-1",
       last_event_id: "e-1", reason: "udp flood", acknowledged_at: null, acknowledged_by: null, origin_mode: "dry-run",
     }
 

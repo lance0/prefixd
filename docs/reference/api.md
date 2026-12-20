@@ -924,10 +924,12 @@ in that attempt. The reason becomes read-only after the first recorded result,
 including an unknown outcome. You can correct it after a request rejection
 that recorded no results. The dashboard never retries completed targets or
 those the API reports as `not active`. It shows the latter as `No longer active`,
-not as failures or withdrawals by this request. When the dialog closes with
-nothing left to retry, the list shows both counts separately. Local completion
-is recorded in the audit log; it does not verify router convergence or traffic
-filtering.
+not as failures or withdrawals by this request. For a row whose withdrawal
+state is pending or unknown, the dashboard offers no withdraw action until a
+fresh read decides; if that read fails, it says the state is unknown without
+blocking the other rows. When the dialog closes with nothing left to retry, the
+list shows both counts separately. Local completion is recorded in the audit
+log; it does not verify router convergence or traffic filtering.
 
 Dashboard CSV export walks every matching cursor page and downloads a file only
 when all pages succeed. It retains the completed export in browser memory, so
@@ -1094,6 +1096,9 @@ metrics and rate limiting still apply.
 gives safe detail. A safelisted target is a guardrail refusal (`422`,
 `failed_check: "guardrails"`); `safelist` appears only when the safelist read
 itself fails (`503`, `unavailable`). Invalid match capabilities currently return `400`, as creation does.
+Global, VPN destination and source-only previews all keep `failed_check` and
+`reason` on refusal or unavailability. Never send creation after a refused or
+unavailable preview.
 The candidate remains present after successful preparation even when a later
 check refuses it or becomes unavailable. It is null when preparation fails.
 Never interpret a safety-read error as an empty inventory or a passed check.
@@ -1701,8 +1706,9 @@ Content-Type: application/json
 ```
 
 `reason` is required: non-whitespace text of at most 1,024 UTF-8 bytes. A blank
-or overlong reason returns `400` with
-`{"error": "invalid request: reason must contain text and be at most 1024 UTF-8 bytes"}`.
+or overlong reason returns `400` with a withdrawal error body: code
+`invalid_reason`, `"withdrawal": "not_saved"`, and
+`"error": "invalid request: reason must contain text and be at most 1024 UTF-8 bytes"`.
 
 **Response (200 OK):**
 
@@ -1714,28 +1720,66 @@ or overlong reason returns `400` with
 }
 ```
 
+A `200` means deletion completion was committed; it carries the existing
+terminal mitigation response. Only a `200` means this request completed the
+withdrawal.
+
+**Response (202 Accepted):**
+
+```json
+{
+  "mitigation_id": "7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
+  "status": "active",
+  "withdrawal": "pending",
+  "requested_at": "2026-01-18T10:31:20Z",
+  "operation_id": "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f",
+  "actor": "alice",
+  "reason": "alice: false positive"
+}
+```
+
+The `202` fields are all top-level. `status` is the last known mitigation
+status, `active` or `escalated`, and can be out of date; check the mitigation
+detail's `withdrawal_pending` and terminal status before acting on it. The
+`operation_id`, `requested_at`, `actor` and `reason` are the immutable values
+of the original withdrawal request. A repeat request while that withdrawal is
+already pending returns `202` with those same values and sends no second speaker
+RPC from that request; reconciliation retries. If the controller lost its fence
+or its delete call failed or timed out after the intent was saved, or the
+completion reply was lost, the answer is `202` as well.
+
+Every rejection or unavailable answer from the withdrawal routes, including
+authentication, standby, path and body rejection, and whole-request bulk
+failures, uses an error body with an allowlisted `error`, a stable `code`, and
+`withdrawal` set to `"not_saved"` or `"unknown"`. `error` never contains driver or
+speaker text.
+
+| Outcome | Status | Meaning |
+|---|---|---|
+| Completed | `200` | Deletion completion was committed; the body is the terminal mitigation response. Only this outcome is done. |
+| Pending | `202` | Withdrawal intent is saved, but completion is unconfirmed and may already have happened. The body gives the last known status and the original immutable request metadata. |
+| Not saved | `4xx` or `503` (stored-data decode failures keep `500`), with `"withdrawal": "not_saved"` | This attempt saved no withdrawal and sent no delete. It does not promise that the rule is still installed or that no earlier request exists. A non-active mitigation uses code `not_active`. |
+| Unknown | `503`, with `"code": "withdrawal_unknown"` and `"withdrawal": "unknown"` | The initial COMMIT reply was lost. Check the mitigation detail's `withdrawal_pending`, its terminal status and its audit entries before retrying; never recreate the rule. |
+
 After acquiring the lifecycle lock, the controller allows five seconds for
 database reads and write preparation per mitigation, including each bulk item.
 It reserves the last second for recording completion. This is not a response
-deadline: speaker calls and commit acknowledgments do not count against it.
+deadline: speaker calls and COMMIT acknowledgments do not count against it.
 
-The controller saves withdrawal intent before calling the speaker. A `500`
-before that write can leave no request to retry. Once saved, an uncertain
-speaker reply, including no answer within the three-second
+The controller saves withdrawal intent before calling the speaker. Once saved,
+an uncertain speaker reply, including no answer within the three-second
 [interactive deadline](speaker-backends.md#interactive-speaker-deadline), or a
 timeout preparing completion leaves the original request for reconciliation,
-even after restart. The mitigation keeps its previous status until deletion
-and the terminal-state/audit transaction succeed. A lost commit reply can
-also produce a `500` even if the write succeeded. Check the mitigation and
-audit before retrying. Bulk withdrawal reports failures per item under `200`.
-Pending cleanup is excluded from announcement repair. The original principal
-and reason are retained when the scheduler completes the request; the legacy
-`operator_id` request field does not override the authenticated principal.
+even after restart, and answers `202`. The mitigation keeps its previous status
+until deletion and the terminal-state/audit transaction succeed. Pending cleanup
+is excluded from announcement repair. The original principal and reason are
+retained when the scheduler completes the request; the legacy `operator_id`
+request field does not override the authenticated principal.
 
 A withdrawal targeting another POP or a rule with another live owner returns
-409 before deleting anything. A new event or manual request that would revive
-a pending deletion also returns 409. Bulk requests report these conflicts in
-their per-item errors.
+`409` with `"withdrawal": "not_saved"` before deleting anything. A new event or
+manual request that would revive a pending deletion also returns `409`. Bulk
+requests report these conflicts in their per-item results.
 
 Enforced-mode pending requests remain pending while the controller runs in
 dry-run. No terminal state, success notification or completion audit is produced
@@ -1779,16 +1823,52 @@ Content-Type: application/json
 
 ```json
 {
-  "withdrawn": 2,
-  "failed": 0,
+  "withdrawn": 1,
+  "pending": 1,
+  "failed": 1,
+  "unknown": 0,
   "results": [
     { "mitigation_id": "7f72a903-...", "status": "withdrawn" },
-    { "mitigation_id": "a1b2c3d4-...", "status": "withdrawn" }
+    {
+      "mitigation_id": "a1b2c3d4-...",
+      "status": "pending",
+      "mitigation_status": "active",
+      "requested_at": "2026-01-18T10:31:20Z",
+      "operation_id": "1f8c3d0e-...",
+      "actor": "alice",
+      "reason": "alice: false positive wave"
+    },
+    {
+      "mitigation_id": "b3c4d5e6-...",
+      "status": "not_saved",
+      "code": "not_active",
+      "error": "Mitigation is not active. No withdrawal saved."
+    }
   ]
 }
 ```
 
-Partial success is supported — if some IDs are not found or not active, they appear with `"status": "error"` and an `"error"` field while the valid ones are still withdrawn.
+Every item appears in `results`, in request order, and the four counts sum the
+items: `withdrawn` counts committed completions, `pending` counts saved requests
+with unconfirmed completion, `failed` counts only `not_saved` items, and
+`unknown` counts items whose initial COMMIT reply was lost. Partial success is
+supported.
+
+Each result carries a `mitigation_id`. Its `status` is one of four values:
+
+| Item `status` | Fields and meaning |
+|---|---|
+| `withdrawn` | Completion was committed. Detector event processing and bulk withdrawal keep this legacy success label even when the terminal status is `expired`. |
+| `pending` | The intent was saved and completion is unconfirmed. Top-level `operation_id`, `requested_at`, `actor` and `reason` are the immutable original request metadata; `mitigation_status` is the last known `active` or `escalated` status and can be out of date. A repeat request while the withdrawal is pending returns the same metadata and sends no second speaker RPC from that request; reconciliation retries. |
+| `not_saved` | This attempt saved nothing and sent no delete; it does not promise the rule remains installed or that no earlier request exists. The item has an allowlisted `error` and stable `code`, such as `not_active` for a mitigation that is not active. |
+| `unknown` | The initial COMMIT reply was lost. The item has an allowlisted `error` and `code: "withdrawal_unknown"`. Check the mitigation detail's `withdrawal_pending`, terminal status and audit before retrying; never recreate the rule. |
+
+A bulk request itself can still fail with one of the single-route error bodies
+(for example authentication, standby or a malformed body) using `error`, `code`
+and `withdrawal`. If the controller loses its fence while processing the list,
+it stops before later items and reports those items `not_saved`. A database
+storage outage reports `not_saved`; only a lost initial withdrawal COMMIT reply
+is `withdrawal_unknown`.
 
 ### Bulk Acknowledge Mitigations
 
@@ -4600,8 +4680,11 @@ validation:
 
 `GET` requests, login, logout, `GET /v1/health` and `/metrics` keep working,
 `GET /v1/ready` returns `503` and `GET /v1/health/detail` reports
-`"status": "standby"`. A withdrawal admitted
-just before the controller lost its fence can also return `503`; its persisted
+`"status": "standby"`. On the single and bulk withdrawal routes, rejections
+including standby carry the withdrawal error fields `code` and
+`"withdrawal": "not_saved"`. A withdrawal whose intent was saved just before
+the controller lost its fence answers `202` pending, or `503` with
+`withdrawal_unknown` when its initial COMMIT reply was lost; its persisted
 withdrawal intent stays pending for the active controller. A creation admitted
 then reports an unconfirmed announcement. Retry against the active controller.
 
@@ -4617,12 +4700,18 @@ the controller has taken the fence back:
   the answer stays `409`. For a detector event, the outcome is then not stored:
   a resend with the same event ID gets `409` with `not_recorded` and the retired
   mitigation's ID.
-- An unban or single withdrawal answers `503` or a withdrawal error. A recorded
-  request stays pending. Resend an unban with the same event ID. A single
-  withdrawal whose completion had already committed keeps its `200`.
+- An unban answers `503` or a withdrawal error. A recorded request stays
+  pending. Resend an unban with the same event ID. A single withdrawal whose
+  completion had already committed keeps its `200`; one whose intent was saved
+  without confirmed completion answers `202` pending; an initial COMMIT reply
+  that was lost answers `503` with `withdrawal_unknown`; one that saved nothing
+  answers `503` with `"withdrawal": "not_saved"`. A recorded request stays
+  pending.
 - A [bulk withdrawal](#bulk-withdraw-mitigations) still answers `200` with a
-  result for each ID in order. The interrupted ID and the ones after it report
-  `withdrawal failed`.
+  result for each ID in order. Completed items stay `withdrawn`; an item saved
+  before the loss is `pending`, an item whose COMMIT reply was lost is
+  `unknown`, and the controller stops before later items, reporting them
+  `not_saved`.
 - A scrubber diversion creation or withdrawal answers `503`, even if it was
   already saved. The active controller drains a saved diversion and completes a
   saved withdrawal, so list the diversions before you retry. In dry-run a saved

@@ -1390,6 +1390,52 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
 }
 
 #[tokio::test]
+async fn lost_withdrawal_commit_after_local_save_is_unknown_until_read_back() {
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, MANUAL_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = manual_state(&single, speaker.clone(), manual_settings());
+    let app = crate::api::create_test_router(state.clone());
+    let m = mitigation(POP, 72);
+    state.repo.insert_mitigation(&m).await.unwrap();
+    configure_synchronous_standby(
+        &pool,
+        "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
+        "prefixd_missing_standby",
+    )
+    .await;
+    let id = m.mitigation_id;
+    let path = format!("/v1/mitigations/{id}/withdraw");
+    let mut call = std::pin::pin!(post(&app, &path, json!({"reason":"original"})));
+    let pid = tokio::select! {
+        result = &mut call => panic!("initial COMMIT never waited: {result:?}"),
+        pid = wait_sync_rep(&pool, MANUAL_APP) => pid,
+    };
+    let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(terminated);
+    let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(answer["withdrawal"], "unknown");
+    assert_eq!(answer["code"], "withdrawal_unknown");
+    assert!(!answer.to_string().contains("SQLSTATE"));
+    wait_backend_gone(&pool, pid).await;
+    configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "").await;
+    let saved = state.repo.pending_withdrawals(Some(POP)).await.unwrap();
+    assert_eq!(saved.len(), 1);
+    let (status, replay) = post(&app, &path, json!({"reason":"replacement"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
+    assert_eq!(replay["operation_id"], saved[0].operation_id.to_string());
+    assert_eq!(replay["reason"], "anonymous: original");
+    assert_eq!(speaker.all_deletes(), 0);
+}
+
+#[tokio::test]
 async fn preview_keeps_its_own_lifetime() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_container, pool) = postgres().await;

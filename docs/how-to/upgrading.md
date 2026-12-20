@@ -19,6 +19,49 @@ before upgrading. Each JSONPath must select one array of integers from 0 to
 instead of losing the port restriction. Check `results[].error` even on HTTP
 200. See the [generic webhook example](detectors/generic-webhook.md).
 
+### Withdrawal answers
+
+Operator withdrawals now report whether completion was confirmed. A `200` is
+the terminal mitigation response and the only answer that means done. A `202`
+means the intent was saved but completion is unconfirmed; its top-level fields
+give the original `operation_id`, `requested_at`, `actor` and `reason`, and the
+last known `status`, which can be out of date. A `503` with
+`"withdrawal": "unknown"` and code `withdrawal_unknown` means the initial
+withdrawal COMMIT reply was lost; check the mitigation's `withdrawal_pending`,
+terminal status and audit before retrying, and never recreate the rule. Errors
+with `"withdrawal": "not_saved"` mean this attempt saved nothing and sent no
+delete; they do not prove the rule is still installed or that no earlier
+request exists. A repeat request while a withdrawal is pending returns `202`
+with the original ID, actor and reason and sends no second speaker RPC from
+that request. Stored-data decode failures still return `500`; storage outages
+return `503` with `not_saved`. See
+[Withdraw Mitigation](../reference/api.md#withdraw-mitigation).
+
+The dashboard ships with the controller release. Upgrade any separately
+installed `prefixdctl` with the controller: an older CLI treats any `2xx` as
+complete, so it reports a saved `202` withdrawal as done. The new CLI exits 0
+only for `200` and exits 1 for both `202` and `503` unknown, with text that
+tells them apart.
+
+Scripts must treat only `200` as done and check every bulk result, not just
+`failed == 0`. Bulk withdrawal keeps HTTP `200` and its existing count fields,
+but their meanings changed:
+
+- `failed` now counts only `not_saved` items. It previously counted every
+  per-item error.
+- New `pending` and `unknown` counts carry saved-but-unconfirmed and unknown
+  outcomes.
+- Per-item `status` is now `withdrawn`, `pending`, `not_saved` or `unknown`
+  instead of `error` for failures. Pending items carry `mitigation_status`,
+  `operation_id`, `requested_at`, `actor` and `reason`; failure items carry
+  `error` and a stable `code` (`not_active` for a non-active mitigation,
+  `withdrawal_unknown` for an unknown outcome). See
+  [Bulk Withdraw Mitigations](../reference/api.md#bulk-withdraw-mitigations).
+
+Preview refusals for global, VPN destination and source-only requests keep
+`failed_check` and `reason`. `prefixdctl mitigations create` prints them and
+does not send the creation request after a refused or unavailable preview.
+
 ### Remove escalation filters
 
 For upgrades past 0.30.0, check the inline `alerting` section of `prefixd.yaml`

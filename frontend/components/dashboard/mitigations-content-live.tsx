@@ -19,9 +19,19 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { useConfigInventory, useMitigations, usePops } from "@/hooks/use-api"
+import { useConfigInventory, useMitigations, usePops, useWithdrawalCache } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { getAllMitigations, formatRoutingScope, withdrawMitigation, requestOutcomeUnknown, withdrawalUnknownOutcomeMessage, bulkWithdrawMitigations, type Mitigation } from "@/lib/api"
+import {
+  getAllMitigations,
+  getMitigations,
+  formatRoutingScope,
+  withdrawMitigation,
+  withdrawalState,
+  bulkWithdrawMitigations,
+  type BulkWithdrawResult,
+  type Mitigation,
+  type WithdrawalPending,
+} from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { downloadCsv } from "@/lib/csv"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
@@ -43,9 +53,115 @@ const PENDING_REASON_NOTE = "Cleanup may still be pending; a pending request ret
 
 type BulkWithdrawOutcome =
   | { kind: "withdrawn" }
+  | { kind: "pending"; pending: WithdrawalPending; mitigationStatus: "active" | "escalated" }
   | { kind: "inactive" }
   | { kind: "failed"; error: string }
-  | { kind: "unknown" }
+  | { kind: "unknown"; checked: boolean; error?: string }
+
+function liveMitigationStatus(status: Mitigation["status"]): status is "active" | "escalated" {
+  return status === "active" || status === "escalated"
+}
+
+function applyBulkResults(
+  previous: Map<string, BulkWithdrawOutcome>,
+  results: BulkWithdrawResult[],
+  ids: string[],
+): Map<string, BulkWithdrawOutcome> {
+  const next = new Map(previous)
+  const byId = new Map(results.map((result) => [result.mitigation_id, result]))
+
+  for (const id of ids) {
+    const result = byId.get(id)
+
+    if (!result) {
+      next.set(id, { kind: "unknown", checked: false })
+      continue
+    }
+
+    switch (result.status) {
+      case "withdrawn":
+        next.set(id, { kind: "withdrawn" })
+        break
+      case "pending":
+        next.set(id, {
+          kind: "pending",
+          pending: result.pending,
+          mitigationStatus: result.mitigation_status,
+        })
+        break
+      case "not_saved":
+        next.set(id, result.code === "not_active" ? { kind: "inactive" } : { kind: "failed", error: result.error })
+        break
+      case "unknown":
+        next.set(id, { kind: "unknown", checked: false, error: result.error })
+        break
+    }
+  }
+
+  return next
+}
+
+function markBulkUnknown(
+  previous: Map<string, BulkWithdrawOutcome>,
+  ids: string[],
+  error?: string,
+): Map<string, BulkWithdrawOutcome> {
+  const next = new Map(previous)
+
+  for (const id of ids) next.set(id, { kind: "unknown", checked: false, error })
+
+  return next
+}
+
+function reconcileBulkUnknown(
+  previous: Map<string, BulkWithdrawOutcome>,
+  rows: Mitigation[],
+  ids: string[],
+): Map<string, BulkWithdrawOutcome> {
+  const next = new Map(previous)
+  const byId = new Map(rows.map((row) => [row.mitigation_id, row]))
+
+  for (const id of ids) {
+    const current = next.get(id)
+
+    if (!current || current.kind !== "unknown" || current.checked) continue
+
+    const row = byId.get(id)
+
+    // A filtered or paginated list can omit a still-live row.
+    if (!row) continue
+
+    if (!liveMitigationStatus(row.status)) {
+      next.set(id, row.status === "withdrawn" ? { kind: "withdrawn" } : { kind: "inactive" })
+      continue
+    }
+
+    const state = withdrawalState(row)
+
+    if (state === "pending" && row.withdrawal_pending) {
+      next.set(id, { kind: "pending", pending: row.withdrawal_pending, mitigationStatus: row.status })
+    } else if (state === "none") {
+      next.set(id, { kind: "unknown", checked: true })
+    }
+  }
+
+  return next
+}
+
+function countBulkOutcomes(outcomes: Map<string, BulkWithdrawOutcome>) {
+  const counts = { withdrawn: 0, pending: 0, inactive: 0, failed: 0, unknownChecked: 0, unknownUnchecked: 0 }
+
+  for (const outcome of outcomes.values()) {
+    if (outcome.kind === "withdrawn") counts.withdrawn++
+    else if (outcome.kind === "pending") counts.pending++
+    else if (outcome.kind === "inactive") counts.inactive++
+    else if (outcome.kind === "failed") counts.failed++
+    else if (outcome.checked) counts.unknownChecked++
+    else counts.unknownUnchecked++
+  }
+
+  return counts
+}
 
 function bulkTargetLabel(mitigation: Mitigation): string {
   const target = mitigation.dst_prefix || mitigation.victim_ip
@@ -71,13 +187,17 @@ function bulkTargetChange(
 ): string | null {
   if (!live) return "Ended or no longer listed while this dialog was open."
 
-  if (live.status !== "active" && live.status !== "escalated") {
+  if (!liveMitigationStatus(live.status)) {
     return `Ended while this dialog was open: status is now ${live.status}.`
   }
 
   const changes: string[] = []
 
   if (live.status !== snapshot.status) changes.push(`status is now ${live.status}`)
+  const withdrawal = withdrawalState(live)
+
+  if (withdrawal === "pending") changes.push("a withdrawal is pending")
+  else if (withdrawal === "unknown") changes.push("withdrawal state is unknown")
   const liveScope = formatRoutingScope(live.vpn_scope)
 
   if (liveScope !== formatRoutingScope(snapshot.vpn_scope)) changes.push(`scope is now ${liveScope}`)
@@ -124,6 +244,9 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const [showFilters, setShowFilters] = useState(false)
   const [withdrawTarget, setWithdrawTarget] = useState<Mitigation | null>(null)
   const [withdrawError, setWithdrawError] = useState<string | null>(null)
+  const [withdrawOutcome, setWithdrawOutcome] = useState<"not_saved" | "unknown" | null>(null)
+  const [withdrawRecovery, setWithdrawRecovery] = useState<"idle" | "checking" | "unknown">("idle")
+  const singleSession = useRef(0)
   const withdrawTrigger = useRef<HTMLButtonElement | null>(null)
   const searchInput = useRef<HTMLInputElement | null>(null)
   const mitigateNowButton = useRef<HTMLButtonElement | null>(null)
@@ -134,9 +257,11 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const [bulkWithdrawOpen, setBulkWithdrawOpen] = useState(false)
   const [bulkWithdrawError, setBulkWithdrawError] = useState<string | null>(null)
   const [bulkSummary, setBulkSummary] = useState("")
-  const pendingBulkSummary = useRef("")
   const [bulkTargets, setBulkTargets] = useState<Mitigation[]>([])
   const [bulkOutcomes, setBulkOutcomes] = useState<Map<string, BulkWithdrawOutcome>>(() => new Map())
+  const [bulkChecking, setBulkChecking] = useState(false)
+  const bulkOutcomesRef = useRef<Map<string, BulkWithdrawOutcome>>(new Map())
+  const bulkSession = useRef(0)
   const bulkWithdrawTrigger = useRef<HTMLButtonElement | null>(null)
   const [customerFilter, setCustomerFilter] = useState<string | null>(null)
   const [popFilter, setPopFilter] = useState<string | null>(null)
@@ -150,11 +275,13 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
     q: searchQuery || undefined,
   }
 
-  const { data: mitigationsResp, error, isLoading, mutate } = useMitigations({
+  const listParams = {
     ...filters,
     limit: itemsPerPage,
     cursor: cursors.at(-1),
-  })
+  }
+
+  const { data: mitigationsResp, error, isLoading, mutate } = useMitigations(listParams)
 
   const { data: inventory, error: inventoryError } = useConfigInventory()
   const { data: popInventory, error: popsError } = usePops()
@@ -208,27 +335,143 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
     }
   }
 
+  const applyBulkOutcomes = (next: Map<string, BulkWithdrawOutcome>) => {
+    bulkOutcomesRef.current = next
+    setBulkOutcomes(next)
+  }
+
+  const closeBulkDialog = (summary?: string) => {
+    bulkSession.current++
+    setBulkWithdrawOpen(false)
+    setBulkWithdrawError(null)
+    setBulkTargets([])
+    applyBulkOutcomes(new Map())
+    setBulkChecking(false)
+
+    if (summary !== undefined) setBulkSummary(summary)
+  }
+
+  const resetSingleDialog = () => {
+    singleSession.current++
+    setWithdrawTarget(null)
+    setWithdrawError(null)
+    setWithdrawOutcome(null)
+    setWithdrawRecovery("idle")
+  }
+
+  const patchCachedMitigations = useWithdrawalCache()
+
   const handleWithdraw = async (reason: string) => {
     if (!withdrawTarget) return false
-    setWithdrawError(null)
+    const id = withdrawTarget.mitigation_id
+    const live = mitigations?.find((mitigation) => mitigation.mitigation_id === id)
 
-    try {
-      await withdrawMitigation(withdrawTarget.mitigation_id, reason)
-      mutate()
+    if (!live || !liveMitigationStatus(live.status) || withdrawalState(live) !== "none") return false
+    const session = singleSession.current
+    setWithdrawError(null)
+    setWithdrawOutcome(null)
+    setWithdrawRecovery("idle")
+
+    const result = await withdrawMitigation(id, reason)
+
+    if (session !== singleSession.current) return false
+
+    if (result.outcome === "withdrawn") {
+      const terminal = result.mitigation
+
+      const patch = new Map<string, (mitigation: Mitigation) => Mitigation>([
+        [id, (mitigation) => ({
+          ...mitigation,
+          ...terminal,
+          withdrawal_pending: null,
+        })],
+      ])
+
+      void patchCachedMitigations(patch, true)
 
       return true
-    } catch (e) {
-      const error = e instanceof Error ? e : new Error("Failed to withdraw")
-      setWithdrawError(requestOutcomeUnknown(error) ? withdrawalUnknownOutcomeMessage(1) : error.message)
+    }
+
+    if (result.outcome === "pending") {
+      const { status, pending } = result
+
+      const patch = new Map<string, (mitigation: Mitigation) => Mitigation>([
+        [id, (mitigation) => ({
+          ...mitigation,
+          status,
+          withdrawal_pending: pending,
+        })],
+      ])
+
+      void patchCachedMitigations(patch, true)
+
+      return true
+    }
+
+    if (result.outcome === "not_saved") {
+      setWithdrawOutcome("not_saved")
+      setWithdrawError(result.error)
 
       return false
     }
+
+    setWithdrawOutcome("unknown")
+    setWithdrawRecovery("checking")
+    setWithdrawError(result.error)
+
+    const unknownPatch = new Map<string, (mitigation: Mitigation) => Mitigation>([
+      [id, (mitigation) => ({ ...mitigation, withdrawal_pending: undefined })],
+    ])
+
+    void patchCachedMitigations(unknownPatch, false)
+
+    void (async () => {
+      try {
+        const fresh = await getMitigations(listParams)
+
+        if (session !== singleSession.current) return
+
+        if (!fresh || !Array.isArray(fresh.mitigations)) throw new Error("malformed mitigation list")
+        await mutate(fresh, { revalidate: false })
+        const row = fresh.mitigations.find((mitigation) => mitigation.mitigation_id === id)
+
+        if (!row) {
+          resetSingleDialog()
+
+          return
+        }
+
+        const state = withdrawalState(row)
+
+        if (state === "pending" || !liveMitigationStatus(row.status)) {
+          resetSingleDialog()
+
+          return
+        }
+
+        if (state === "none") {
+          setWithdrawRecovery("idle")
+          setWithdrawError("The mitigation is still active and no withdrawal is pending. Retry the withdrawal if needed.")
+
+          return
+        }
+
+        setWithdrawRecovery("unknown")
+        setWithdrawError("Withdrawal state unknown: the controller did not report whether a withdrawal is pending. Refresh before retrying.")
+      } catch {
+        if (session !== singleSession.current) return
+        setWithdrawRecovery("unknown")
+        setWithdrawError("Withdrawal state unknown: the controller could not be read. Refresh before retrying.")
+      }
+    })()
+
+    return false
   }
 
   const selectableIds = useMemo(() => {
     return new Set(
       (mitigations ?? [])
-        .filter((m) => m.status === "active" || m.status === "escalated")
+        .filter((m) => liveMitigationStatus(m.status) && withdrawalState(m) === "none")
         .map((m) => m.mitigation_id)
     )
   }, [mitigations])
@@ -236,13 +479,13 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const allSelected = selectableIds.size > 0 && selectedIds.size === selectableIds.size && [...selectableIds].every((id) => selectedIds.has(id))
 
   useEffect(() => {
-    if (bulkWithdrawOpen || error || !mitigations) return
+    if (bulkWithdrawOpen || !mitigations) return
     setSelectedIds((previous) => {
       const retained = [...previous].filter((id) => selectableIds.has(id))
 
       return retained.length === previous.size ? previous : new Set(retained)
     })
-  }, [bulkWithdrawOpen, error, mitigations, selectableIds])
+  }, [bulkWithdrawOpen, mitigations, selectableIds])
 
   useEffect(() => subscribeMitigateNow(() => setMitigateNowOpen(true)), [])
 
@@ -280,81 +523,205 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
     })
   }
 
+  const finishBulk = (outcomes: Map<string, BulkWithdrawOutcome>, mode: "checking" | "final", checkingDetail?: string) => {
+    const counts = countBulkOutcomes(outcomes)
+
+    const failedIds = bulkTargets
+      .filter((target) => outcomes.get(target.mitigation_id)?.kind === "failed")
+      .map((target) => target.mitigation_id)
+
+    const checkedUnknownIds = bulkTargets
+      .filter((target) => {
+        const outcome = outcomes.get(target.mitigation_id)
+
+        return outcome?.kind === "unknown" && outcome.checked
+      })
+      .map((target) => target.mitigation_id)
+
+    const retryIds = failedIds.length > 0 ? failedIds : checkedUnknownIds
+    setSelectedIds(new Set(retryIds))
+
+    if (mode === "final" && counts.failed === 0 && counts.unknownChecked === 0 && counts.unknownUnchecked === 0) {
+      const summary = `${counts.withdrawn} completed locally${counts.pending ? `, ${counts.pending} pending` : ""}${counts.inactive ? `, ${counts.inactive} no longer active` : ""}.`
+      closeBulkDialog(summary)
+
+      return
+    }
+
+    const totalUnknown = counts.unknownChecked + counts.unknownUnchecked
+
+    if (mode === "checking") {
+      setBulkWithdrawError(
+        checkingDetail
+          ? `${checkingDetail} Checking the current state before retrying.`
+          : `Withdrawal outcome is unknown for ${totalUnknown} target${totalUnknown === 1 ? "" : "s"} in this attempt. Checking the current state before retrying.`,
+      )
+
+      return
+    }
+
+    const parts: string[] = []
+
+    if (counts.withdrawn > 0) parts.push(`${counts.withdrawn} completed locally`)
+
+    if (counts.pending > 0) parts.push(`${counts.pending} pending`)
+
+    if (counts.inactive > 0) parts.push(`${counts.inactive} no longer active`)
+
+    if (counts.failed > 0) parts.push(`${counts.failed} not saved`)
+    const summary = parts.join(", ")
+    const prefix = summary ? `${summary}. ` : ""
+
+    if (counts.unknownUnchecked > 0) {
+      setBulkWithdrawError(`${prefix}Withdrawal state unknown for ${counts.unknownUnchecked} target${counts.unknownUnchecked === 1 ? "" : "s"}; refresh before retrying.`)
+    } else if (counts.unknownChecked > 0) {
+      setBulkWithdrawError(`${prefix}${counts.unknownChecked} target${counts.unknownChecked === 1 ? " is" : "s are"} still active with no withdrawal pending; retry unknown to withdraw again.`)
+    } else if (counts.failed > 0) {
+      setBulkWithdrawError(`${prefix}Retry the not-saved mitigations.`)
+    } else {
+      setBulkWithdrawError(prefix)
+    }
+  }
+
+  const startBulkRecheck = (ids: string[], session: number) => {
+    setBulkChecking(true)
+
+    void (async () => {
+      try {
+        const fresh = await getMitigations(listParams)
+
+        if (session !== bulkSession.current) return
+
+        if (!fresh || !Array.isArray(fresh.mitigations)) throw new Error("malformed mitigation list")
+        await mutate(fresh, { revalidate: false })
+
+        if (session !== bulkSession.current) return
+        const next = reconcileBulkUnknown(bulkOutcomesRef.current, fresh.mitigations, ids)
+        applyBulkOutcomes(next)
+        setBulkChecking(false)
+        finishBulk(next, "final")
+      } catch {
+        if (session !== bulkSession.current) return
+        setBulkChecking(false)
+        finishBulk(bulkOutcomesRef.current, "final")
+      }
+    })()
+  }
+
   const handleBulkWithdraw = async (reason: string) => {
     if (bulkTargets.length === 0) return false
     setBulkWithdrawError(null)
+    const session = bulkSession.current
+    const liveRows = new Map((mitigations ?? []).map((mitigation) => [mitigation.mitigation_id, mitigation]))
+    const current = bulkOutcomesRef.current
 
-    const idsToSend = bulkFailedIds.length > 0
-      ? bulkFailedIds
-      : bulkUnknownIds.length > 0
-        ? bulkUnknownIds
-        : bulkTargets.map((target) => target.mitigation_id)
+    const failedIds = bulkTargets
+      .filter((target) => current.get(target.mitigation_id)?.kind === "failed")
+      .map((target) => target.mitigation_id)
 
-    try {
-      const result = await bulkWithdrawMitigations(idsToSend, reason)
-      const resultById = new Map(result.results.map((item) => [item.mitigation_id, item]))
-      const nextOutcomes = new Map(bulkOutcomes)
+    const checkedUnknownIds = bulkTargets
+      .filter((target) => {
+        const outcome = current.get(target.mitigation_id)
 
-      for (const id of idsToSend) {
-        const item = resultById.get(id)
+        return outcome?.kind === "unknown" && outcome.checked
+      })
+      .map((target) => target.mitigation_id)
 
-        if (!item) {
-          nextOutcomes.set(id, { kind: "unknown" })
-        } else if (item.status === "withdrawn") {
-          nextOutcomes.set(id, { kind: "withdrawn" })
-        } else if (item.status === "error" && item.error === "not active") {
-          nextOutcomes.set(id, { kind: "inactive" })
-        } else {
-          nextOutcomes.set(id, { kind: "failed", error: item.error || "Withdrawal failed" })
-        }
-      }
+    const requested = failedIds.length > 0
+      ? failedIds
+      : current.size === 0 ? bulkTargets.map((target) => target.mitigation_id) : checkedUnknownIds
 
-      setBulkOutcomes(nextOutcomes)
-      const remaining = new Set<string>()
-      const counts = { withdrawn: 0, inactive: 0, failed: 0, unknown: 0 }
+    if (requested.length === 0) return false
 
-      for (const [id, { kind }] of nextOutcomes) {
-        counts[kind]++
+    const nextCurrent = new Map(current)
 
-        if (kind === "failed" || kind === "unknown") remaining.add(id)
-      }
+    const idsToSend = requested.filter((id) => {
+      const row = liveRows.get(id)
 
-      setSelectedIds(remaining)
-      mutate()
+      if (row && liveMitigationStatus(row.status) && withdrawalState(row) === "none") return true
 
-      const { withdrawn: completed, inactive, failed, unknown } = counts
-
-      if (remaining.size === 0) {
-        // Radix hides the page from screen readers until the dialog finishes closing.
-        pendingBulkSummary.current = `${completed} completed locally${inactive ? `, ${inactive} no longer active` : ""}.`
-
-        return true
-      }
-
-      if (unknown > 0 && failed > 0) {
-        setBulkWithdrawError(`${completed} completed locally, ${failed} failed, and ${unknown} have an unknown outcome.`)
-      } else if (unknown > 0) {
-        setBulkWithdrawError(`The controller returned no result for ${unknown} target${unknown === 1 ? "" : "s"}; the outcome is unknown.`)
+      if (row && !liveMitigationStatus(row.status)) {
+        nextCurrent.set(id, { kind: "inactive" })
+      } else if (row?.withdrawal_pending && liveMitigationStatus(row.status)) {
+        nextCurrent.set(id, { kind: "pending", pending: row.withdrawal_pending, mitigationStatus: row.status })
       } else {
-        setBulkWithdrawError(`${completed} completed locally, ${failed} failed. Retry the failed mitigations.`)
+        nextCurrent.set(id, { kind: "unknown", checked: false })
       }
 
       return false
-    } catch (e) {
-      const error = e instanceof Error ? e : new Error("Bulk withdraw failed")
+    })
 
-      if (requestOutcomeUnknown(error)) {
-        const nextOutcomes = new Map(bulkOutcomes)
+    if (idsToSend.length !== requested.length) {
+      applyBulkOutcomes(nextCurrent)
 
-        for (const id of idsToSend) nextOutcomes.set(id, { kind: "unknown" })
-        setBulkOutcomes(nextOutcomes)
-        setBulkWithdrawError(withdrawalUnknownOutcomeMessage(idsToSend.length))
-      } else {
-        setBulkWithdrawError(error.message)
+      if (idsToSend.length === 0) {
+        finishBulk(nextCurrent, "final")
+
+        return false
       }
+    }
+
+    const result = await bulkWithdrawMitigations(idsToSend, reason)
+
+    if (session !== bulkSession.current) return false
+
+    if (result.outcome === "not_saved") {
+      setBulkWithdrawError(result.error)
 
       return false
     }
+
+    if (result.outcome === "unknown") {
+      const next = markBulkUnknown(nextCurrent, idsToSend, result.error)
+      applyBulkOutcomes(next)
+      const unknownPatches = new Map<string, (mitigation: Mitigation) => Mitigation>()
+
+      for (const id of idsToSend) {
+        unknownPatches.set(id, (mitigation) => ({ ...mitigation, withdrawal_pending: undefined }))
+      }
+
+      void patchCachedMitigations(unknownPatches, false)
+      finishBulk(next, "checking", result.error)
+      startBulkRecheck(idsToSend, session)
+
+      return false
+    }
+
+    const next = applyBulkResults(nextCurrent, result.response.results, idsToSend)
+    applyBulkOutcomes(next)
+    const unknownIds = idsToSend.filter((id) => next.get(id)?.kind === "unknown")
+    const patches = new Map<string, (mitigation: Mitigation) => Mitigation>()
+
+    for (const id of idsToSend) {
+      const outcome = next.get(id)
+
+      if (outcome?.kind === "pending") {
+        const { mitigationStatus, pending } = outcome
+        patches.set(id, (mitigation) => ({
+          ...mitigation,
+          status: mitigationStatus,
+          withdrawal_pending: pending,
+        }))
+      } else if (outcome?.kind === "unknown" || outcome?.kind === "inactive") {
+        // not_active doesn't distinguish expiry from withdrawal. Wait for read-back.
+        patches.set(id, (mitigation) => ({ ...mitigation, withdrawal_pending: undefined }))
+      } else if (outcome?.kind === "withdrawn") {
+        patches.set(id, (mitigation) => ({ ...mitigation, status: "withdrawn", withdrawal_pending: null }))
+      }
+    }
+
+    if (unknownIds.length > 0) {
+      void patchCachedMitigations(patches, false)
+      finishBulk(next, "checking")
+      startBulkRecheck(unknownIds, session)
+
+      return false
+    }
+
+    void patchCachedMitigations(patches, true)
+    finishBulk(next, "final")
+
+    return false
   }
 
   useEffect(() => {
@@ -379,6 +746,47 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const bulkFailedIds = bulkTargets.filter((target) => bulkOutcomes.get(target.mitigation_id)?.kind === "failed").map((target) => target.mitigation_id)
   const bulkUnknownIds = bulkTargets.filter((target) => bulkOutcomes.get(target.mitigation_id)?.kind === "unknown").map((target) => target.mitigation_id)
 
+  const bulkCheckedUnknownIds = bulkTargets.filter((target) => {
+    const outcome = bulkOutcomes.get(target.mitigation_id)
+
+    return outcome?.kind === "unknown" && outcome.checked
+  }).map((target) => target.mitigation_id)
+
+  const bulkRetryIds = bulkFailedIds.length > 0 ? bulkFailedIds : bulkCheckedUnknownIds
+  const bulkUnknownLabelCount = bulkCheckedUnknownIds.length > 0 ? bulkCheckedUnknownIds.length : bulkUnknownIds.length
+
+  const liveWithdrawTarget = withdrawTarget
+    ? mitigations?.find((mitigation) => mitigation.mitigation_id === withdrawTarget.mitigation_id)
+    : undefined
+
+  const withdrawTargetState = !withdrawTarget
+    ? null
+    : !liveWithdrawTarget || !liveMitigationStatus(liveWithdrawTarget.status)
+      ? "inactive"
+      : withdrawalState(liveWithdrawTarget)
+
+  const withdrawTargetActionable = withdrawTargetState === "none"
+
+  const withdrawStateError = withdrawRecovery === "idle" && withdrawTargetState !== "none"
+    ? withdrawTargetState === "pending"
+      ? "A withdrawal is already pending for this mitigation."
+      : withdrawTargetState === "unknown"
+        ? "Withdrawal state unknown; refresh before withdrawing."
+        : "This mitigation is no longer active."
+    : null
+
+  const bulkActionableRetryIds = bulkRetryIds.filter((id) => {
+    const mitigation = liveById?.get(id)
+
+    return mitigation && liveMitigationStatus(mitigation.status) && withdrawalState(mitigation) === "none"
+  })
+
+  const bulkInitialTargetsActionable = bulkTargets.length > 0 && bulkTargets.every((target) => {
+    const mitigation = liveById?.get(target.mitigation_id)
+
+    return mitigation && liveMitigationStatus(mitigation.status) && withdrawalState(mitigation) === "none"
+  })
+
   const bulkOutcomeRows = bulkTargets.flatMap((target) => {
     const outcome = bulkOutcomes.get(target.mitigation_id)
 
@@ -388,8 +796,14 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const bulkSubmitLabel = bulkFailedIds.length > 0
     ? `Retry failed (${bulkFailedIds.length})`
     : bulkUnknownIds.length > 0
-      ? `Retry unknown (${bulkUnknownIds.length})`
+      ? `Retry unknown (${bulkUnknownLabelCount})`
       : `Withdraw ${bulkTargets.length}`
+
+  const singleErrorDetail = withdrawOutcome === "not_saved"
+    ? "This attempt saved no withdrawal and sent no delete. An earlier request may still be pending."
+    : withdrawRecovery === "checking"
+      ? "Checking the current withdrawal state; retry is disabled until the fresh read decides."
+      : withdrawRecovery === "unknown" ? undefined : PENDING_REASON_NOTE
 
   return (
     <div className="space-y-4">
@@ -411,9 +825,11 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                 return mitigation ? [mitigation] : []
               })
 
+              bulkSession.current++
               setBulkSummary("")
               setBulkTargets(snapshot)
-              setBulkOutcomes(new Map())
+              applyBulkOutcomes(new Map())
+              setBulkChecking(false)
               setBulkWithdrawError(null)
               setBulkWithdrawOpen(true)
             }}
@@ -595,7 +1011,13 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         )}
         {exportError && <p role="alert" className="border-b px-4 py-2 text-sm text-destructive">CSV export failed: {exportError}. No file was downloaded.</p>}
         <DiversionsUnknownNotice className="border-b px-4 py-2 text-sm text-warning" />
-        {error ? (
+        {error && mitigations && (
+          <div role="alert" className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-2 text-sm text-destructive">
+            <span>Could not refresh. This information may be out of date.</span>
+            <Button variant="outline" size="sm" onClick={() => { void mutate() }} disabled={isLoading}>Retry mitigations</Button>
+          </div>
+        )}
+        {error && !mitigations ? (
           <ErrorState
             title="Unable to load mitigations"
             detail={`${error.message}. Rules may still be active; this list could not be refreshed.`}
@@ -645,11 +1067,11 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
               </TableHeader>
               <TableBody>
                 {mitigations.map((mitigation) => {
-                  const live = mitigation.status === "active" || mitigation.status === "escalated"
+                  const live = liveMitigationStatus(mitigation.status)
                   const remaining = Date.parse(mitigation.expires_at) - now
                   const vector = mitigation.vector.replace(/_/g, " ")
                   const match = describeMatch(mitigation)
-                  const isSelectable = live
+                  const isSelectable = live && withdrawalState(mitigation) === "none"
 
                   return (
                     <TableRow
@@ -738,7 +1160,10 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                                   onClick={(e) => {
                                     e.stopPropagation()
                                     withdrawTrigger.current = e.currentTarget
+                                    singleSession.current++
                                     setWithdrawError(null)
+                                    setWithdrawOutcome(null)
+                                    setWithdrawRecovery("idle")
                                     setWithdrawTarget(mitigation)
                                   }}
                                   aria-label="Withdraw mitigation"
@@ -800,10 +1225,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
 
       <WithdrawConfirmDialog
         open={!!withdrawTarget}
-        onClose={() => {
-          setWithdrawTarget(null)
-          setWithdrawError(null)
-        }}
+        onClose={resetSingleDialog}
         title="Withdraw mitigation"
         description={<>
           Request withdrawal for <span className="font-mono font-semibold">{withdrawTarget?.dst_prefix || withdrawTarget?.victim_ip}</span>
@@ -814,21 +1236,17 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         </>}
         reasonPlaceholder="e.g., False positive, attack subsided"
         pendingStatus="Waiting for local withdrawal completion..."
+        confirmDisabled={withdrawRecovery !== "idle" || !withdrawTargetActionable}
         onConfirm={handleWithdraw}
-        error={withdrawError}
-        errorDetail={PENDING_REASON_NOTE}
+        error={withdrawStateError ?? withdrawError}
+        errorDetail={withdrawStateError ? PENDING_REASON_NOTE : singleErrorDetail}
         trigger={withdrawTrigger}
         fallback={searchInput}
       />
 
       <WithdrawConfirmDialog
         open={bulkWithdrawOpen}
-        onClose={() => {
-          setBulkWithdrawOpen(false)
-          setBulkWithdrawError(null)
-          setBulkTargets([])
-          setBulkOutcomes(new Map())
-        }}
+        onClose={() => closeBulkDialog()}
         title="Withdraw selected mitigations"
         description={<>
           Request withdrawal of <span className="font-semibold">{bulkTargets.length}</span> FlowSpec
@@ -838,11 +1256,11 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         reasonPlaceholder="e.g., False positive wave, incident resolved"
         submitLabel={bulkSubmitLabel}
         pendingStatus="Waiting for local withdrawal completion..."
+        confirmDisabled={bulkOutcomes.size > 0 ? bulkActionableRetryIds.length === 0 : !bulkInitialTargetsActionable}
         onConfirm={handleBulkWithdraw}
         reasonReadOnly={bulkOutcomes.size > 0}
-        onCompletedClose={() => setBulkSummary(pendingBulkSummary.current)}
         error={bulkWithdrawError}
-        errorDetail={PENDING_REASON_NOTE}
+        errorDetail={bulkChecking ? "Checking the current withdrawal state before allowing a retry." : PENDING_REASON_NOTE}
         trigger={bulkWithdrawTrigger}
         fallback={searchInput}
       >
@@ -858,12 +1276,26 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                     <span className="mt-1 block">
                       {outcome.kind === "withdrawn"
                         ? "Completed locally"
-                        : outcome.kind === "inactive"
-                          ? "No longer active"
-                          : outcome.kind === "failed"
-                            ? `Failed: ${outcome.error}`
-                            : "Outcome unknown"}
+                        : outcome.kind === "pending"
+                          ? "Saved; withdrawal pending. The controller retries until completion."
+                          : outcome.kind === "inactive"
+                            ? "No longer active"
+                            : outcome.kind === "failed"
+                              ? `Not saved: ${outcome.error}`
+                              : bulkChecking
+                                ? "Outcome unknown — checking current state."
+                                : outcome.checked
+                                  ? "Outcome unknown — the rule is still active and no withdrawal is pending."
+                                  : "Outcome unknown — withdrawal state unknown."}
                     </span>
+                    {outcome.kind === "pending" && (
+                      <div className="mt-1 space-y-1">
+                        <WithdrawalPendingPill pending={outcome.pending} now={now} />
+                        <span className="block break-all font-mono text-xs text-muted-foreground">
+                          Operation {outcome.pending.operation_id}
+                        </span>
+                      </div>
+                    )}
                   </li>
                 ))}
               </ul>

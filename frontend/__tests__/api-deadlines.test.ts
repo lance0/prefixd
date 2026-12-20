@@ -27,9 +27,6 @@ describe("API request deadlines", () => {
       const outcome = bulkWithdrawMitigations(
         Array.from({ length: 100 }, (_, index) => `id-${index}`),
         "incident resolved",
-      ).then(
-        () => "done",
-        (error) => error,
       )
 
       outcome.then(() => {
@@ -44,18 +41,18 @@ describe("API request deadlines", () => {
       await act(() => vi.advanceTimersByTimeAsync(1_000))
       const result = await outcome
       expect(settled).toBe(true)
-
-      if (!(result instanceof Error)) throw new Error("expected a timeout error")
-
-      expect(result.message).toContain("outcome is unknown")
+      expect(result).toMatchObject({ outcome: "unknown", error: expect.stringContaining("outcome is unknown") })
     } finally {
       timeout.mockRestore()
     }
   })
 
-  it("treats an empty 200 on a single withdrawal as success", async () => {
+  it("treats an empty 200 on a single withdrawal as unknown, not success", async () => {
     controller.route("POST", "/v1/mitigations/single/withdraw", () => new Response("", { status: 200 }))
-    await expect(withdrawMitigation("single", "resolved")).resolves.toBeUndefined()
+    await expect(withdrawMitigation("single", "resolved")).resolves.toMatchObject({
+      outcome: "unknown",
+      error: expect.stringContaining("outcome is unknown"),
+    })
   })
 
   it("gives the alert destination test 70 seconds", async () => {

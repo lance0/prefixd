@@ -179,18 +179,23 @@ async fn test_ambiguous_withdrawals_retry_without_reannouncement_or_consuming_ne
                 .await
                 .unwrap();
             let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(json["failed"], 1);
+            assert_eq!(json["pending"], 1);
+            assert_eq!(json["failed"], 0);
+            assert_eq!(json["results"][0]["status"], "pending");
         } else if path_kind == "detector" {
             // The detector retries a 503; its intent is pending.
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         } else {
-            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
         }
         assert_eq!(
             repo.get_mitigation(id).await.unwrap().unwrap().status,
             MitigationStatus::Active
         );
-        assert_eq!(speaker.inner.announced_count().await, 0);
+        assert_eq!(
+            speaker.inner.announced_count().await,
+            usize::from(path_kind == "expiry")
+        );
         assert!(updates.try_recv().is_err());
         let pending = repo.pending_withdrawals(None).await.unwrap();
         assert_eq!(pending.len(), 1);
@@ -269,10 +274,9 @@ async fn test_ambiguous_withdrawals_retry_without_reannouncement_or_consuming_ne
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-        } else {
-            reconciler.reconcile().await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
         }
+        reconciler.reconcile().await.unwrap();
         assert_eq!(
             repo.get_mitigation(id).await.unwrap().unwrap().status,
             if path_kind == "expiry" {
@@ -842,10 +846,8 @@ async fn test_foreign_pop_cannot_delete_local_rule_or_receive_local_repair() {
                 .unwrap();
             let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(response["failed"], 1);
-            assert_eq!(
-                response["results"][0]["error"],
-                "mitigation belongs to another POP"
-            );
+            assert_eq!(response["results"][0]["code"], "wrong_pop");
+            assert_eq!(response["results"][0]["status"], "not_saved");
         }
         assert_eq!(speaker.announced_count().await, 1);
         assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
@@ -15705,6 +15707,26 @@ mod reason_and_bulk_validation {
                     assert_eq!(fixture.snapshot().await, before, "{operation}");
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn withdrawal_rejections_are_json_and_do_not_echo_extractor_errors() {
+        let fixture = Fixture::new(AuthMode::None);
+        for path in [
+            "/v1/mitigations/private-token/withdraw",
+            "/v1/mitigations/00000000-0000-0000-0000-000000000000/withdraw",
+            "/v1/mitigations/withdraw",
+        ] {
+            let response = fixture
+                .post(path, &json!({"reason": {"private-token": 1}}), false)
+                .await;
+            assert!(response.status().is_client_error());
+            let error = body(response).await;
+            assert_eq!(error["withdrawal"], "not_saved");
+            assert_eq!(error["code"], "invalid_request");
+            assert!(error["error"].is_string());
+            assert!(!error.to_string().contains("private-token"));
         }
     }
 
