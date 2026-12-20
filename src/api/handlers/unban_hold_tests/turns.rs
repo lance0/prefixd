@@ -451,6 +451,8 @@ async fn a_refusal_read_in_an_ended_turn_is_not_given() {
 /// one. Only a live turn passes that refusal on.
 #[tokio::test]
 async fn a_refused_admission_is_not_answered_by_an_ended_turn() {
+    // It counts quota refusals.
+    let _metrics = METRICS_TEST_LOCK.lock().await;
     for origin in ["manual FlowSpec", "detector"] {
         for lost in [false, true] {
             let case = format!("{origin}, lost {lost}");
@@ -803,5 +805,123 @@ async fn a_safelist_withdrawal_is_not_counted_after_its_turn() {
             .with_label_values(&["blackhole", &f.state.settings.pop, "safelisted"])
             .get();
         assert_eq!(counted, if lost { 0.0 } else { 1.0 });
+    }
+}
+
+/// Refusals of a detector ban, at each place that counts one. The event itself
+/// answers 503 anyway; here the counters must not move either.
+#[tokio::test]
+async fn a_detector_refusal_is_not_counted_by_an_ended_turn() {
+    use crate::observability::metrics::{EVENTS_REJECTED, GUARDRAIL_REJECTIONS};
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for (place, reason) in [
+        ("quota", "QuotaExceeded"),
+        ("prefix", "DetectorPrefixSourceNotAllowed"),
+        ("source", "BlackholeSourceNotAllowed"),
+    ] {
+        for lost in [false, true] {
+            let case = format!("{place}, lost {lost}");
+            // Its own source label, so that no other test counts here.
+            let source = format!("refused-{place}-{lost}");
+            let f = fixture_with(0, 600, |settings| {
+                settings.blackhole.enabled = true;
+                settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+                settings.guardrails.allow_detector_prefix = true;
+                if place == "quota" {
+                    settings.quotas.max_active_per_pop = 0;
+                }
+            });
+            let mut input = ban_input("b1");
+            input.source = source.clone();
+            let hook = match place {
+                "quota" => &f.repo.on_quota_read,
+                "prefix" => {
+                    input.victim_ip = NETWORK.into();
+                    &f.repo.on_ban_lookup
+                }
+                _ => {
+                    *f.state.playbooks.write().await = playbook("blackhole");
+                    &f.repo.on_ban_lookup
+                }
+            };
+            let end = lose(&f, true);
+            *hook.lock().unwrap() = Some(Box::new(move || {
+                if lost {
+                    end();
+                }
+            }));
+            let rejections = GUARDRAIL_REJECTIONS.with_label_values(&[reason]);
+            let before = rejections.get();
+            let grant = crate::api::auth::SourceGrant::for_test(&source);
+            let answer = handle_ban(f.state.clone(), &grant, input).await;
+            let Err(AppError(error)) = answer else {
+                panic!("{case}: refused")
+            };
+            assert!(hook.lock().unwrap().is_none(), "{case}");
+            assert_eq!(
+                matches!(error, PrefixdError::Standby),
+                lost,
+                "{case}: {error}"
+            );
+            let counted = if lost { 0.0 } else { 1.0 };
+            assert_eq!(rejections.get() - before, counted, "{case}");
+            let events = EVENTS_REJECTED.with_label_values(&[source.as_str(), "guardrail"]);
+            assert_eq!(events.get(), counted, "{case}");
+            assert!(rows(&f).await.is_empty(), "{case}");
+        }
+    }
+}
+
+/// The last capability check before a VPN rule is saved, and the target check of
+/// a blackhole that waited for the lifecycle lock.
+#[tokio::test]
+async fn a_late_check_is_not_answered_by_an_ended_turn() {
+    for lost in [false, true] {
+        let mut f = fixture(0, 600);
+        ban(&f, "b1").await;
+        Arc::get_mut(&mut f.state).unwrap().announcer =
+            Arc::new(crate::bgp::MockAnnouncer::without_vpn_support());
+        let mut scoped = only_row(&f).await;
+        scoped.mitigation_id = Uuid::new_v4();
+        let family = crate::domain::VpnFlowSpecFamily::Ipv4;
+        scoped.match_criteria.scope = Some(crate::domain::VpnScopeSnapshot {
+            name: "customer".into(),
+            identity: crate::domain::VpnFlowSpecIdentity::new(family, "64500:40").unwrap(),
+            route_targets: vec!["64500:777".into()],
+        });
+        let turn = f.state.fence.begin_turn().unwrap();
+        if lost {
+            lose(&f, true)();
+        }
+        let actor = CreationActor::Operator("admin".into());
+        let error = persist_new_mitigation(&f.state, &mut scoped, &actor, &turn)
+            .await
+            .unwrap_err();
+        let refused = matches!(error, PrefixdError::UnsupportedFlowSpecScope { .. });
+        assert_eq!(refused, !lost, "{error}");
+        assert_eq!(matches!(error, PrefixdError::Standby), lost, "{error}");
+
+        // No verified target for this backend.
+        let f = fixture_with(0, 600, |settings| {
+            settings.http.auth.mode = crate::config::AuthMode::None;
+            settings.bgp.mode = BgpMode::Gobgp;
+        });
+        let guard = f.state.mitigation_lock.lock().await;
+        let mut request = Box::pin(create(&f, "manual blackhole"));
+        for _ in 0..100 {
+            assert!(futures_util::poll!(&mut request).is_pending());
+            tokio::task::yield_now().await;
+        }
+        if lost {
+            lose(&f, true)();
+        }
+        drop(guard);
+        let (status, body) = request.await;
+        let expected = if lost {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(status, expected, "{body}");
     }
 }

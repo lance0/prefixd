@@ -555,10 +555,11 @@ A call that loses either while it waits is canceled and is not retried. Before
 anything was sent, a lost fence is reported as standby, and an expiry or a
 timeout as not sent. A call that may have been sent is reported as unconfirmed.
 If an earlier attempt had an unknown outcome, its error is the one reported.
-Canceling is not proof that the speaker did nothing:
-a request the connection has already taken can still be applied after a takeover
-or an expiry. Neither speaker checks prefixd's fence, so the next pass
-reads the speaker and corrects it. Lease renewal does not need the fence. See
+
+Canceling is not proof that the speaker did nothing: a request the connection
+has already taken can still be applied after a takeover or an expiry. Neither
+speaker checks prefixd's fence, so the next pass reads the speaker and corrects
+it. Lease renewal does not need the fence. See
 [ADR 027](../adr/027-blackhole-mitigations.md#amendment-2026-12-19-fence-each-mitigation-attempt).
 
 Reconciliation reads the complete desired owner inventory for its POP. Malformed

@@ -887,7 +887,10 @@ async fn persist_new_mitigation(
     turn: &Turn,
 ) -> crate::error::Result<Option<AnnouncementOutcome>> {
     let rule = flowspec_rule_for_admission(state, mitigation)?;
-    state.precheck_scope(rule.nlri.scope.as_ref()).await?;
+    state
+        .precheck_scope(rule.nlri.scope.as_ref())
+        .await
+        .map_err(|error| turn.refuse(error))?;
     let mut quotas = state.settings.quotas.clone();
     if mitigation.match_criteria.dst_prefix.is_empty() {
         let policy = crate::guardrails::source_only_policy(state, &mitigation.match_criteria)?;
@@ -1793,8 +1796,9 @@ pub(crate) async fn handle_ban(
         .await;
     }
     // A committed mitigation, also one already retired, keeps its answer
-    // whatever happens to the fence. A refusal, or a decision to do nothing, read in a turn that ended is not
-    // this controller's to give: the detector resends it to the active one.
+    // whatever happens to the fence. A refusal, or a decision to do nothing,
+    // read in a turn that ended is not this controller's to give: the detector
+    // resends it to the active one.
     let undecided = match &result {
         Ok((_, Json(response))) => response.mitigation_ids.is_empty(),
         Err(AppError(error)) => {
@@ -1947,7 +1951,11 @@ async fn admit_ban(
     // host path's guardrail refusals.
     let refusal = &mut trace.refusal;
     let mut refuse = |error: PrefixdError, reason: Option<&str>| {
-        refuse_prefix_event(&event.source, &event.victim_ip, error, reason, refusal)
+        // Neither counted nor given by a controller whose turn ended.
+        match turn.refuse(error) {
+            PrefixdError::Standby => AppError(PrefixdError::Standby),
+            error => refuse_prefix_event(&event.source, &event.victim_ip, error, reason, refusal),
+        }
     };
     if is_prefix {
         crate::guardrails::check_detector_prefix(&state.settings.guardrails, &event.source)
@@ -1984,6 +1992,8 @@ async fn admit_ban(
         state.settings.guardrails.max_ports,
     )
     .with_unban_hold(state.settings.timers.unban_hold_seconds);
+    // Up to the owner reads below, every refusal comes from what was read so far.
+    turn.ensure().map_err(AppError)?;
     let mut decision = match policy.evaluate(&event, context.as_ref()) {
         Err(
             error @ PrefixdError::GuardrailViolation(
@@ -2611,6 +2621,8 @@ async fn admit_ban(
                     .validate(&intent, state.repo.as_ref(), is_safelisted)
                     .await
                 {
+                    // Nothing is committed for this rule yet.
+                    turn.ensure()?;
                     let reason = guardrail_reason(&e);
                     crate::observability::metrics::GUARDRAIL_REJECTIONS
                         .with_label_values(&[&reason])
@@ -3517,7 +3529,7 @@ async fn create_blackhole(
     let _mitigation_guard = state.mitigation_lock.lock().await;
     let binding = match state.verified_speaker_binding() {
         Ok(binding) => binding,
-        Err(error) => return AppError(error).into_response(),
+        Err(error) => return AppError(turn.refuse(error)).into_response(),
     };
     let intent = MitigationIntent {
         event_id: Uuid::new_v4(),

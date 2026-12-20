@@ -59,6 +59,9 @@ pub struct MockRepository {
     /// Runs once the next withdrawal completion committed, before it returns.
     #[cfg(test)]
     pub after_withdrawal_finish: MockHook,
+    /// Runs inside the next read of a POP's FlowSpec count.
+    #[cfg(test)]
+    pub on_quota_read: MockHook,
     /// Runs as the next read of one pending withdrawal starts.
     #[cfg(test)]
     pub on_pending_read: MockHook,
@@ -369,6 +372,8 @@ impl MockRepository {
             before_withdrawal_finish: Default::default(),
             #[cfg(test)]
             after_withdrawal_finish: Default::default(),
+            #[cfg(test)]
+            on_quota_read: Default::default(),
             #[cfg(test)]
             on_pending_read: Default::default(),
             #[cfg(test)]
@@ -2055,6 +2060,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32> {
+        #[cfg(test)]
+        run_once(&self.on_quota_read);
         #[cfg(test)]
         if self
             .fail_quota_reads

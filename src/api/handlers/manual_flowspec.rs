@@ -1397,6 +1397,8 @@ mod tests {
         fixture.assert_no_mutations().await;
         let mut settings = Fixture::settings();
         settings.mode = OperationMode::Enforced;
+        // Its own POP label: tests without the metrics lock also create rules.
+        settings.pop = "preview-metrics".into();
         let fixture = Fixture::new(settings, FlowSpecMatchSupport::ALL);
         let created = crate::observability::metrics::MITIGATIONS_CREATED
             .with_label_values(&["discard", &fixture.state.settings.pop]);
