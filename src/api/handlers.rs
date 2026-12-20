@@ -2641,18 +2641,20 @@ async fn admit_ban(
                 )
                 .await?
             } else {
-                if let Err(e) = guardrails
+                if let Err(error) = guardrails
                     .validate(&intent, state.repo.as_ref(), is_safelisted)
                     .await
                 {
                     // Nothing is committed for this rule yet.
                     turn.ensure()?;
-                    let reason = guardrail_reason(&e);
-                    crate::observability::metrics::GUARDRAIL_REJECTIONS
-                        .with_label_values(&[&reason])
-                        .inc();
-                    tracing::warn!(error = %e, "guardrail rejected mitigation");
-                    return Err(e);
+                    if matches!(error, PrefixdError::GuardrailViolation(_)) {
+                        let reason = guardrail_reason(&error);
+                        crate::observability::metrics::GUARDRAIL_REJECTIONS
+                            .with_label_values(&[&reason])
+                            .inc();
+                        tracing::warn!(error = %error, "guardrail rejected mitigation");
+                    }
+                    return Err(error);
                 }
 
                 let mut mitigation = Mitigation::from_intent_at(
@@ -4213,13 +4215,19 @@ pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     }
 }
 
+/// Logs the failure behind a generic server error once when its answer hides
+/// the error text.
+pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
+    match error {
+        PrefixdError::Standby | PrefixdError::DatabaseBudgetExceeded => {}
+        PrefixdError::Database(_) => log_database_error(error, context),
+        _ => tracing::error!(error = %error, %context, "request failed"),
+    }
+}
+
 /// Logs the failure behind a status-only 500 answer, once.
 pub(crate) fn internal_error(error: PrefixdError) -> StatusCode {
-    match error {
-        PrefixdError::DatabaseBudgetExceeded => {}
-        PrefixdError::Database(_) => log_database_error(&error, "status-only request"),
-        _ => tracing::error!(error = %error, "request failed"),
-    }
+    log_server_error(&error, "status-only request");
     StatusCode::INTERNAL_SERVER_ERROR
 }
 

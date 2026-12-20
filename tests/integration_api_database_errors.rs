@@ -357,6 +357,74 @@ playbooks:
 }
 
 #[tokio::test]
+async fn guardrail_quota_read_failure_is_logged_once_for_one_rule() {
+    let ctx = TestContext::new().await;
+    let app = trained_router(&ctx);
+    const MARKER: &str = "seeded driver guardrail quota read detail";
+    fail_table_reads(&ctx, "scrubber_diversions", MARKER).await;
+    let (logs, _capture) = capture();
+    let (status, body) = send(&app, "/v1/events", event("quota-one-rule")).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_seeded_text(&body, MARKER);
+    assert_logged_once(&logs, MARKER);
+    let text = logs.text();
+    assert!(!text.contains("guardrail rejected mitigation"), "{text}");
+}
+
+#[tokio::test]
+async fn guardrail_quota_read_failure_is_logged_once_for_each_failing_rule() {
+    let ctx = TestContext::new().await;
+    let mut playbooks = common::test_playbooks();
+    let multi = Playbooks::from_yaml(
+        r#"
+playbooks:
+  - name: quota-multi-rule
+    match: { vector: udp_amplification }
+    steps:
+      - ttl_seconds: 120
+        rules:
+          - match: { src_ports: from_event }
+            action: discard
+          - match: { fragment: non_first }
+            action: discard
+"#,
+    )
+    .unwrap();
+    playbooks.playbooks.extend(multi.playbooks);
+    let state = state_with(
+        &ctx,
+        |settings| settings.guardrails.allow_fragment_match = true,
+        playbooks,
+    );
+    let app = create_test_router(state);
+    const MARKER: &str = "seeded driver multi-rule guardrail quota detail";
+    fail_table_reads(&ctx, "scrubber_diversions", MARKER).await;
+    let (logs, _capture) = capture();
+    let (status, body) = send(
+        &app,
+        "/v1/events",
+        json!({
+            "event_id": "quota-multi-rule",
+            "timestamp": "2026-12-20T00:00:00Z",
+            "source": "quota-multi-test",
+            "victim_ip": "203.0.113.10",
+            "vector": "udp_amplification",
+            "bps": 1_000_000_000,
+            "pps": 100_000,
+            "top_dst_ports": [53],
+            "top_src_ports": [53],
+            "confidence": 0.95
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_seeded_text(&body, MARKER);
+    let text = logs.text();
+    assert_eq!(text.matches(MARKER).count(), 2, "{text}");
+    assert!(!text.contains("guardrail rejected mitigation"), "{text}");
+}
+
+#[tokio::test]
 async fn scrubber_read_database_error_text_is_in_the_log_once_not_the_answer() {
     let ctx = TestContext::new().await;
     let app = trained_router(&ctx);

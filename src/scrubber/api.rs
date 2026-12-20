@@ -117,7 +117,7 @@ fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
         Err(error) => {
             let code = error.status_code();
             if code.is_server_error() {
-                crate::api::handlers::log_database_error(&error, "scrubber operation");
+                crate::api::handlers::log_server_error(&error, "scrubber operation");
             }
             let text = if code.is_server_error() {
                 "scrubber operation could not be confirmed".into()
@@ -391,5 +391,52 @@ mod tests {
             .find(|line| line["fields"]["message"] == "scrubber change recorded")
             .unwrap_or_else(|| panic!("no scrubber line in {output}"));
         assert_eq!(line["span"]["request_id"], "seed-scrubber-change", "{line}");
+    }
+
+    #[tokio::test]
+    async fn non_database_server_error_is_logged_once_with_the_fixed_body() {
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let response = response::<serde_json::Value>(
+            Err(PrefixdError::Internal(
+                "non-database scrubber failure".into(),
+            )),
+            StatusCode::OK,
+        );
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(!body.contains("non-database scrubber failure"), "{body}");
+        assert!(
+            body.contains("scrubber operation could not be confirmed"),
+            "{body}"
+        );
+        let text = logs.text();
+        assert_eq!(
+            text.matches("non-database scrubber failure").count(),
+            1,
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn standby_is_not_logged_as_a_scrubber_failure() {
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let response = response::<serde_json::Value>(Err(PrefixdError::Standby), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(logs.text().is_empty(), "{}", logs.text());
     }
 }
