@@ -7501,6 +7501,9 @@ mod wedged_speaker_tests {
 mod unban_hold_tests {
     //! ADR 036 end to end through ingest, persistence, expiry and audit.
     use super::*;
+
+    mod turns;
+
     use crate::bgp::FaultyBlackholes;
     use crate::bgp::FlowSpecWriter;
     use crate::clock::ManualClock;

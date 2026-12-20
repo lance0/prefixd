@@ -53,6 +53,18 @@ pub struct MockRepository {
     /// Runs after a withdrawal's checks, before its last fence check.
     #[cfg(test)]
     pub before_withdrawal_commit: MockHook,
+    /// Runs right before a withdrawal completion's last fence check.
+    #[cfg(test)]
+    pub before_withdrawal_finish: MockHook,
+    /// Runs once the next admission committed, before it returns.
+    #[cfg(test)]
+    pub after_admission: MockHook,
+    /// Runs inside the next read of one address's mitigations.
+    #[cfg(test)]
+    pub on_history_read: MockHook,
+    /// Runs inside the next ban lookup by external ID.
+    #[cfg(test)]
+    pub on_ban_lookup: MockHook,
     /// Runs inside the next direct audit write.
     #[cfg(test)]
     pub on_audit: MockHook,
@@ -344,6 +356,14 @@ impl MockRepository {
             fail_unban_commit: Default::default(),
             #[cfg(test)]
             on_safelist_read: Default::default(),
+            #[cfg(test)]
+            before_withdrawal_finish: Default::default(),
+            #[cfg(test)]
+            after_admission: Default::default(),
+            #[cfg(test)]
+            on_history_read: Default::default(),
+            #[cfg(test)]
+            on_ban_lookup: Default::default(),
             #[cfg(test)]
             on_owner_read: Default::default(),
             #[cfg(test)]
@@ -1145,6 +1165,8 @@ impl RepositoryTrait for MockRepository {
         {
             return Err(PrefixdError::Internal("seeded ban read failure".into()));
         }
+        #[cfg(test)]
+        run_once(&self.on_ban_lookup);
         let events = self.events.lock().unwrap();
         // Find the most recent ban event with matching source and external_id
         Ok(events
@@ -1381,6 +1403,8 @@ impl RepositoryTrait for MockRepository {
             return Ok(None);
         };
         let mut audit = self.audit.lock().unwrap();
+        #[cfg(test)]
+        run_once(&self.before_withdrawal_finish);
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
@@ -1657,6 +1681,8 @@ impl RepositoryTrait for MockRepository {
             .lock()
             .unwrap()
             .push(AuditEntry::mitigation_created(m, actor));
+        #[cfg(test)]
+        run_once(&self.after_admission);
         Ok(())
     }
 
@@ -2236,6 +2262,8 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn list_mitigations_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<Mitigation>> {
+        #[cfg(test)]
+        run_once(&self.on_history_read);
         let mitigations = self.mitigations.lock().unwrap();
         Ok(mitigations
             .iter()

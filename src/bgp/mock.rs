@@ -563,10 +563,40 @@ pub struct FaultyBlackholes {
     pub leased_flowspec_adds: std::sync::atomic::AtomicUsize,
     /// The owner every FlowSpec delete passed, in order.
     pub flowspec_delete_owners: std::sync::Mutex<Vec<String>>,
+    /// Lost and taken back once the next mutation applied, before its reply.
+    pub flicker_before_reply:
+        std::sync::Mutex<Option<std::sync::Arc<crate::fence::ControllerFence>>>,
 }
 
 #[cfg(test)]
 impl FaultyBlackholes {
+    fn reply<T>(&self, result: Result<T>) -> Result<T> {
+        if let Some(fence) = self.flicker_before_reply.lock().unwrap().take() {
+            fence.set(false);
+            fence.set(true);
+        }
+        result
+    }
+
+    /// Every FlowSpec and blackhole add this fake was asked for, of any kind.
+    pub fn all_adds(&self) -> usize {
+        use std::sync::atomic::Ordering::SeqCst;
+        [
+            &self.adds,
+            &self.leased_adds,
+            &self.flowspec_adds,
+            &self.leased_flowspec_adds,
+        ]
+        .iter()
+        .map(|count| count.load(SeqCst))
+        .sum()
+    }
+
+    pub fn all_deletes(&self) -> usize {
+        self.deletes.load(std::sync::atomic::Ordering::SeqCst)
+            + self.flowspec_delete_owners.lock().unwrap().len()
+    }
+
     async fn inject_before_add(&self) {
         let route = self.before_add.lock().unwrap().take();
         if let Some(route) = route {
@@ -645,12 +675,13 @@ impl FlowSpecWriter for FaultyBlackholes {
     }
 
     async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+        auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.flowspec_adds.fetch_add(1, SeqCst);
         if self.fail_adds.load(SeqCst) {
             return Err(PrefixdError::BgpAnnouncementFailed("add failed".into()));
         }
-        self.inner.announce(rule, auth).await
+        self.reply(self.inner.announce(rule, auth).await)
     }
     async fn announce_leased(
         &self,
@@ -658,6 +689,7 @@ impl FlowSpecWriter for FaultyBlackholes {
         lease_seconds: u32,
         auth: crate::bgp::AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
+        auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.leased_flowspec_adds.fetch_add(1, SeqCst);
         self.lease_seconds.lock().unwrap().push(lease_seconds);
@@ -667,9 +699,10 @@ impl FlowSpecWriter for FaultyBlackholes {
                 "AddLeasedFlowSpec RPC failed: Unimplemented".into(),
             ));
         }
-        self.inner.announce_leased(rule, lease_seconds, auth).await
+        self.reply(self.inner.announce_leased(rule, lease_seconds, auth).await)
     }
     async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
+        turn.ensure()?;
         self.flowspec_delete_owners
             .lock()
             .unwrap()
@@ -680,7 +713,7 @@ impl FlowSpecWriter for FaultyBlackholes {
         {
             return Err(PrefixdError::BgpWithdrawalFailed("delete failed".into()));
         }
-        self.inner.withdraw(rule, turn).await
+        self.reply(self.inner.withdraw(rule, turn).await)
     }
 }
 
@@ -708,6 +741,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
         route: &BlackholeRoute,
         auth: crate::bgp::AddAuth<'_>,
     ) -> Result<AddOutcome> {
+        auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.adds.fetch_add(1, SeqCst);
         if self.fail_adds.load(SeqCst) {
@@ -716,7 +750,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
             ));
         }
         self.inject_before_add().await;
-        self.inner.announce_blackhole(route, auth).await
+        self.reply(self.inner.announce_blackhole(route, auth).await)
     }
     async fn announce_leased_blackhole(
         &self,
@@ -724,6 +758,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
         lease_seconds: u32,
         auth: crate::bgp::AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
+        auth.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.leased_adds.fetch_add(1, SeqCst);
         self.lease_seconds.lock().unwrap().push(lease_seconds);
@@ -734,9 +769,11 @@ impl BlackholeSpeaker for FaultyBlackholes {
             ));
         }
         self.inject_before_add().await;
-        self.inner
-            .announce_leased_blackhole(route, lease_seconds, auth)
-            .await
+        self.reply(
+            self.inner
+                .announce_leased_blackhole(route, lease_seconds, auth)
+                .await,
+        )
     }
     async fn withdraw_blackhole(
         &self,
@@ -744,6 +781,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
         owner: &str,
         turn: &crate::fence::Turn,
     ) -> Result<()> {
+        turn.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
         self.deletes.fetch_add(1, SeqCst);
         self.delete_owners.lock().unwrap().push(owner.into());
@@ -756,7 +794,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
                 "delete outcome unknown".into(),
             ));
         }
-        self.inner.withdraw_blackhole(prefix, owner, turn).await
+        self.reply(self.inner.withdraw_blackhole(prefix, owner, turn).await)
     }
     async fn list_blackholes(&self) -> Result<BlackholeInventory> {
         if self.mute_reads.load(std::sync::atomic::Ordering::SeqCst) {

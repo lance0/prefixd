@@ -178,7 +178,7 @@ impl<'a> Mutation<'a> {
 /// The attempts of one logical mutation. Every wait ends when the turn is lost,
 /// the mitigation expires or the policy's time runs out, whichever is first.
 ///
-/// Cancelling a call is not proof that it was not delivered: the channel can
+/// Canceling a call is not proof that it was not delivered: the channel can
 /// already have taken it. So `may_have_sent` stays set for the whole call.
 pub(crate) struct Attempts<'a> {
     mutation: Mutation<'a>,

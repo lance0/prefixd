@@ -1,7 +1,7 @@
 //! Shared contract for complete local observation; this is not router enforcement.
 use anyhow::{Context, Result, ensure};
 use prefixd::{
-    bgp::FlowSpecAnnouncer,
+    bgp::{AddAuth, FlowSpecAnnouncer},
     domain::{FlowSpecAction, FlowSpecNlri, FlowSpecRule},
 };
 use std::time::Duration;
@@ -518,6 +518,24 @@ pub async fn run_readable_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()
         .await
         .context("isolated initial inventory")?;
     let mut rules = contract_rules();
+    // An add at its mitigation's expiry never reaches the speaker.
+    let expired = AddAuth::new(
+        super::authority::turn(),
+        chrono::Utc::now(),
+        &prefixd::clock::SystemClock,
+    );
+    for (rule, result) in [
+        (&rules[0], speaker.announce(&rules[0], expired).await),
+        (
+            &rules[1],
+            speaker.announce_bounded(&rules[1], expired).await,
+        ),
+    ] {
+        ensure!(result.is_err(), "expired add of {:?} succeeded", rule.nlri);
+    }
+    wait_inventory(speaker, &[])
+        .await
+        .context("expired adds install nothing")?;
     for rule in &rules {
         speaker
             .announce(rule, super::authority::auth())

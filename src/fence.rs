@@ -618,6 +618,41 @@ mod tests {
         assert_eq!(fence.with_observation_epoch(|epoch| epoch), Some(1));
     }
 
+    /// A turn ends with the fence it was begun on and never comes back, whether
+    /// the loss came before anyone waited, during the wait, or was already over
+    /// when the waiter looked.
+    #[tokio::test]
+    async fn a_turn_ends_at_the_first_loss_whenever_it_is_seen() {
+        use futures_util::FutureExt as _;
+        for regained in [false, true] {
+            let fence = Arc::new(ControllerFence::new(true));
+            let turn = fence.begin_turn().unwrap();
+            let mut waiting = Box::pin(turn.lost());
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            // Taking a held fence again is no loss.
+            fence.set(true);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            turn.ensure().unwrap();
+            turn.ensure_for(&fence).unwrap();
+
+            fence.set(false);
+            fence.set(regained);
+            assert!(futures_util::poll!(&mut waiting).is_ready());
+            assert!(matches!(turn.ensure(), Err(PrefixdError::Standby)));
+            assert!(matches!(
+                turn.ensure_for(&fence),
+                Err(PrefixdError::Standby)
+            ));
+            // Nothing changes any more, so only the check itself can end this.
+            assert!(turn.lost().now_or_never().is_some());
+            assert!(turn.clone().lost().now_or_never().is_some());
+            assert_eq!(fence.begin_turn().is_ok(), regained);
+            if regained {
+                fence.begin_turn().unwrap().ensure().unwrap();
+            }
+        }
+    }
+
     #[test]
     fn fence_lock_key_is_pinned() {
         assert_eq!(
@@ -950,10 +985,33 @@ mod tests {
         for result in each_bounded!(&old) {
             assert!(matches!(result, Err(PrefixdError::Standby)), "{result:?}");
         }
-        assert_eq!(inner.durable.load(SeqCst) + inner.bounded.load(SeqCst), 0);
-
         fence.set(true);
         let fresh = fence.begin_turn().unwrap();
+        // Another fence's live turn has no say here, not even at this epoch.
+        let unrelated = Arc::new(ControllerFence::new(true));
+        unrelated.set(false);
+        unrelated.set(true);
+        let unrelated = unrelated.begin_turn().unwrap();
+        assert_eq!(unrelated.epoch, fresh.epoch);
+        let mut refused = each_bounded!(&unrelated);
+        let auth = || fixture::auth_in(&unrelated);
+        refused.extend([
+            writer.announce(&rule, auth()).await,
+            writer.announce_leased(&rule, 60, auth()).await.map(drop),
+            writer.withdraw(&rule, &unrelated).await,
+            blackhole.announce_blackhole(&route, auth()).await.map(drop),
+            blackhole
+                .announce_leased_blackhole(&route, 60, auth())
+                .await
+                .map(drop),
+            blackhole.withdraw_blackhole(&prefix, "", &unrelated).await,
+        ]);
+        assert_eq!(refused.len(), 12);
+        for result in refused {
+            assert!(matches!(result, Err(PrefixdError::Standby)), "{result:?}");
+        }
+        assert_eq!(inner.durable.load(SeqCst) + inner.bounded.load(SeqCst), 0);
+
         let started = tokio::time::Instant::now();
         let results = each_bounded!(&fresh);
         assert_eq!(results.len(), 6);

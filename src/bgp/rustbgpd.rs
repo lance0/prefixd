@@ -3675,5 +3675,9 @@ mod tests {
 mod rpc_tests;
 
 #[cfg(test)]
+#[path = "rustbgpd_turn_tests.rs"]
+mod turn_tests;
+
+#[cfg(test)]
 #[path = "rustbgpd_v080_tests.rs"]
 mod v080_tests;
