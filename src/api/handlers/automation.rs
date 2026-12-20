@@ -20,7 +20,7 @@ use crate::domain::{AutomationControl, Mitigation, OperatorRole, PausedEvent};
 use crate::error::PrefixdError;
 use crate::fence::Turn;
 
-use super::{AppError, MAX_USERNAME_LEN, validate_string_len, validate_withdrawal_reason};
+use super::{AppError, MAX_USERNAME_LEN, valid_withdrawal_reason, validate_string_len};
 
 /// How long a pause waits for the ban or withdrawal that holds the lifecycle
 /// mutex. The pause is already committed, so a timeout costs only certainty.
@@ -298,7 +298,11 @@ async fn set(
 ) -> crate::error::Result<(AutomationControl, bool, Option<LocalDrain>)> {
     validate_string_len(actor, "operator_id", MAX_USERNAME_LEN)?;
     if let Some(reason) = reason {
-        validate_withdrawal_reason(reason)?;
+        if !valid_withdrawal_reason(reason) {
+            return Err(PrefixdError::InvalidRequest(
+                "reason must contain text without NUL and be at most 1024 UTF-8 bytes".into(),
+            ));
+        }
     }
     let turn = state.fence.begin_turn()?;
     // The lifecycle mutex is not taken before COMMIT: a ban that waits for a

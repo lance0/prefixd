@@ -115,10 +115,12 @@ pub enum PrefixdError {
     #[error("mitigation changed during detector admission; retry the event")]
     BanAdmissionChanged,
 
-    /// A detector ban failed on the database. The driver text is in the log;
-    /// a resend of the same event is safe.
-    #[error("detector ban storage unavailable")]
-    BanStorageUnavailable,
+    #[error("storage unavailable")]
+    StorageUnavailable,
+
+    /// Only the initial withdrawal transaction can leave recording uncertain.
+    #[error("withdrawal commit outcome unknown")]
+    WithdrawalCommitUnknown(#[source] sqlx::Error),
 
     /// Automatic mitigations are paused at this POP (ADR 039), so this detector
     /// rule was not created or extended. Not a failure: the ban path records the
@@ -320,7 +322,7 @@ impl PrefixdError {
     /// that nothing was saved.
     pub fn public_message(&self) -> String {
         match self {
-            Self::Database(_) | Self::DatabaseBudgetExceeded | Self::BanStorageUnavailable => {
+            Self::Database(_) | Self::DatabaseBudgetExceeded | Self::StorageUnavailable => {
                 "The database could not complete the request; check the current state before retrying."
                     .to_string()
             }
@@ -342,9 +344,10 @@ impl PrefixdError {
             | Self::WithdrawalIncomplete(_)
             | Self::UnbanStorageUnavailable
             | Self::BanAdmissionChanged
-            | Self::BanStorageUnavailable
             | Self::AutomationChanged
-            | Self::AutomationStateUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::AutomationStateUnavailable(_)
+            | Self::StorageUnavailable
+            | Self::WithdrawalCommitUnknown(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::DuplicateEvent { .. }
             | Self::Conflict(_)
             | Self::RetiredAtAdmission(_)

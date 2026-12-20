@@ -426,7 +426,7 @@ async fn ingest_tokens_cannot_read_or_manage_rules_while_operator_tokens_can() {
     }
     let withdraw = json!({"reason": "done"});
     let path = format!("/v1/mitigations/{id}/withdraw");
-    let (status, _, _) = send(
+    let (status, _, refusal) = send(
         &fixture.app,
         "POST",
         &path,
@@ -435,6 +435,10 @@ async fn ingest_tokens_cannot_read_or_manage_rules_while_operator_tokens_can() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    let refusal: Value = serde_json::from_str(&refusal).unwrap();
+    assert_eq!(refusal["code"], "forbidden");
+    assert_eq!(refusal["withdrawal"], "not_saved");
+    assert!(!refusal.to_string().contains(&ingest));
     let (status, _, body) = send(
         &fixture.app,
         "POST",

@@ -258,6 +258,7 @@ fn common_layers(router: Router, state: &AppState) -> Router {
 /// so it never holds the request span.
 fn outermost_layer(router: Router) -> Router {
     router
+        .layer(axum::middleware::from_fn(handlers::withdrawal_errors))
         .layer(axum::middleware::from_fn(super::request_id::request_id))
         .layer(axum::middleware::from_fn(
             super::connection_close::connection_close,

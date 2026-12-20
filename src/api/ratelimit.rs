@@ -15,6 +15,10 @@ use crate::auth::oidc;
 use crate::config::RateLimitConfig;
 use crate::observability::metrics::HTTP_RATE_LIMITED;
 
+/// Preserve the limiter's answer when an outer layer rewrites the error body.
+#[derive(Clone, Copy)]
+pub(super) struct RetryAfterSeconds(pub u32);
+
 /// Request class with its own token buckets. Withdrawals are operator
 /// mutations, so a detector flood never drains their bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -231,6 +235,7 @@ pub async fn rate_limit_middleware(
 
             (
                 StatusCode::TOO_MANY_REQUESTS,
+                axum::Extension(RetryAfterSeconds(retry_after)),
                 Json(serde_json::json!({
                     "error": "rate_limited",
                     "retry_after_seconds": retry_after
