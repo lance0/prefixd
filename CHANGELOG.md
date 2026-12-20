@@ -9,10 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
+  Startup and reload now reject `min_sources: 0` and non-finite or out-of-range
+  `confidence_threshold` values. Use a finite score from 0.0 through 1.0.
+- **[Review router session health](docs/how-to/upgrading.md#review-router-session-health).**
+  Active enforced controllers with active non-dry-run mitigations now report
+  `degraded` when any enabled router peer is not Established. Health detail
+  adds `router_sessions` and a stable `reasons` list; `prefixdctl status`
+  prints the reasons.
 - **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
   Map each port list to a single array of JSON integers before upgrading.
+- **[Update detector clients](docs/how-to/upgrading.md#handle-awaiting_corroboration-in-detector-clients).**
+  Handle `awaiting_corroboration` instead of `accepted` when a ban falls
+  short of the group's confidence or source minimum.
 - **Update withdrawal scripts and separately installed `prefixdctl`.**
   A withdrawal now answers `200` only when completion committed, `202` when
   intent is saved but completion is unconfirmed, and `503`
@@ -63,6 +74,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `create` audit entry records `destination_owned: false`. Unmanaged CIDRs
   remain refused. `prefixdctl mitigations create` prints the warning before
   creating, and the manual form shows it before submission.
+- **Report router session gaps in health.** `/v1/health/detail` adds
+  `router_sessions` from the existing fresh bounded peer read and a stable
+  `reasons` list for every degraded condition. Active enforced non-dry-run
+  mitigations with any enabled peer not Established degrade health; disabled
+  peers are excluded and latch states are named. The dashboard banner and
+  `prefixdctl status` show down routers and "No router session established";
+  stale export evidence after a listed peer leaves Established uses the
+  existing historical degradation treatment. No new speaker read or paging
+  alert rule is added.
 - **Expire rules close to their TTL.** While active, a one-second expiry check
   withdraws this POP's due rules from the speaker without a full
   reconciliation. Normally they are withdrawn from the speaker within about two
@@ -84,6 +104,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
+  The new `reason` gives the group's value and minimum for each unmet threshold
+  and says when the detector sent no confidence. HTTP codes have not changed.
+- **Retention-only peers no longer affect `prefixd_bgp_session_up`.** The
+  scheduler excludes retention-only neighbor rows from its peer observation,
+  matching health.
+- **Detector bans can now create several rules instead of failing with `422`.**
+  prefixd [splits the first eight distinct service-allowed ports](docs/reference/api.md#destination-ports-and-splitting)
+  and divides the police rate across the rules. [Review quotas and alerts](docs/how-to/upgrading.md#destination-port-splitting-and-rates).
 - **Withdrawal answers distinguish saved work, completion and unknown outcomes.**
   A single withdrawal returns `202` with the original immutable
   `operation_id`, `requested_at`, `actor` and `reason` and the last known
@@ -153,6 +182,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`prefixdctl mitigations withdraw -f json` prints the withdrawal answer as JSON.**
+  A pending answer includes the operation ID and still exits with status 1.
+- **Detector bans now report the standard database error** when the controller
+  cannot confirm a withdrawal commit. The response remains `503`.
 - **Repeated destination ports count once** in new detector and manual rules,
   previews and the web form. Repeats no longer use up the port limit or appear
   twice on the speaker. Events keep the list as the detector sent it. The

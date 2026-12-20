@@ -61,7 +61,8 @@ curl -K - --fail-with-body --silent --show-error -X POST http://localhost/v1/eve
 | 403 Forbidden | A role that cannot ingest, or a token bound to another POP | Check the token's scope and POP |
 | 422 Unprocessable | Guardrail rejection, including safelist, quota or unsupported VPN scope | Check the error message; `prefixdctl safelist list` |
 | 202 `accepted_no_mitigation` | IP not in the effective inventory | Read `/etc/prefixd/inventory.yaml` in the controller |
-| 202 `accepted` without `mitigation_id` | Correlation threshold or source count not met | Check effective `correlation.yaml`, confidence and source count |
+| 202 `accepted` | prefixd created a mitigation, but that does not prove router enforcement | Check `mitigation_id`, `announcement_outcome` and the router |
+| 202 `awaiting_corroboration` | No rule created or extended | Read `reason` and check the detector score, distinct sources and playbook overrides. Do not retry this event. |
 | 202 `accepted_no_playbook` | No enabled playbook matches the vector | Check `/etc/prefixd/playbooks.yaml` |
 | 429 Too Many Requests | Rate limited | Wait or increase limits |
 
@@ -87,7 +88,7 @@ prefixdctl safelist list
 | `TTL too short/long` | Outside bounds | Check `guardrails.min_ttl_seconds` |
 | `quota exceeded` | Too many mitigations | Increase quota or wait for expiry |
 | `new mitigation rate exceeded` | `quotas.max_new_per_minute` mitigations already created at this POP in the last 60 seconds | Wait for the window to pass or raise the limit |
-| `too many ports` | More ports in one list than `guardrails.max_ports` (default 5) | Reduce ports in the request, or raise `max_ports` if every router accepts longer lists |
+| `too many ports` | A manual request exceeded `guardrails.max_ports` (default 5). An oversized static source-port list fails playbook load, reload or edit. | Shorten the list. Detector [destination ports split across rules](../reference/api.md#destination-ports-and-splitting). |
 
 ---
 

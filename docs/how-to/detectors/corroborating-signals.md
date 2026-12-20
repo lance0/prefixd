@@ -165,7 +165,10 @@ def post_cpu_alert(pop: str, utilization: float):
 
 - **A group without a primary event will not mitigate.** Even if you
   send 10 corroborators and `min_sources=1`, the engine refuses to flip
-  `corroboration_met=true` without at least one `/v1/events` post.
+  `corroboration_met=true` without at least one `/v1/events` post. A primary
+  event that arrives while its group is still below the effective thresholds
+  is recorded as `awaiting_corroboration` with a `reason` naming the failed
+  comparisons; a later corroborator does not change that event's outcome.
 - **Declared dimensions are authoritative.** If a source declares
   `match_dimensions: [pop]`, a signal from that source that happens to
   carry a `customer_id` will *not* match groups on customer. Populate
@@ -191,11 +194,13 @@ A few residual operator notes:
   corroborator can flip `corroboration_met` to true on its own (using
   the playbook override stored on the group), but the FlowSpec
   announcement is still triggered by the next primary event for that
-  group. This keeps actuation single-sourced. In practice: the flag
-  promotion is observable on `GET /v1/signal-groups/{id}` and on the
-  dashboard immediately; the mitigation lands when a matching primary
-  ingest happens (which, given the corroborator just confirmed the
-  group, is usually within seconds).
+  group. Do not retry a primary event that returned `awaiting_corroboration`.
+  If the outcome was saved, `/v1/events` returns `409` for the same source
+  and event ID. If the write failed, the ban can be evaluated again.
+  A later primary event has its own response and outcome. The flag is visible on
+  `GET /v1/signal-groups/{id}` and on the dashboard immediately; the
+  mitigation lands when a matching primary ingest happens (which, given the
+  corroborator just confirmed the group, is usually within seconds).
 - **Stale playbook names are conservative.** If an operator removed a
   playbook between group creation and a late corroborator landing,
   recompute will keep the v0.16.0 no-flip behavior. Re-add the

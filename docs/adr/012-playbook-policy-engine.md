@@ -92,3 +92,39 @@ for prefix discard and TCP prefix police. Its UDP prefix-police exception
 continues to permit protocol-only matches. Both address families and speaker
 backends use the same policy result. Persisted rules keep their saved matches
 until withdrawn or expired; this change affects new admission.
+
+## Amendment: destination-port splitting for detector action steps
+
+Amended 2026-12-20. This extends the amendment above and the multi-rule
+admission model in [ADR 028](028-amplification-matches.md#4-one-response-several-rules).
+It applies only to a detector ban whose selected playbook step is an explicit
+`discard` or `police` action with destination ports. Manual rules, static
+playbook source-port lists, `from_event` source-port plans, fragment rules and
+stored rules keep their existing behavior.
+
+A destination list previously became one rule or was refused above
+`guardrails.max_ports`. A detector event may legitimately report more ports
+than one router accepts per FlowSpec component; refusing the whole ban leaves
+the victim unprotected, while silently truncating widens no rule but hides lost
+coverage. Instead, split the destination action into multiple rules, one per
+nonempty port chunk, retaining the existing one-rule-per-mitigation model.
+
+Filter by service before taking the first eight distinct eligible ports in
+detector order. Denied ports and repeats must not displace a port the service
+allows. Refuse a nonempty report with no eligible ports rather than widening
+the match. Sort the selected ports and pack them from the left so a reordered
+set keeps the same rule identities. Admit chunks by earliest reported member.
+Extending a rule requires an exact scope match; old unmatched rules keep their
+expiry and rate.
+
+Divide the step rate across planned chunks, not across events. Never reallocate
+a refused share. Keep the existing per-rule guardrails, quotas, withdrawal
+intent and shared database budget. Source-port steps remain an alternative,
+not a product. Distinguish policy omissions from failed admissions in the
+[response and stored outcome](../reference/api.md#destination-ports-and-splitting).
+
+Stored historical rules, withdrawals and events are not mutated. Legacy rules,
+including lists above the current `max_ports`, keep their original scopes,
+rates and withdrawal intent until withdrawn or expired. No migration is needed,
+and this amendment claims no new router or FRR live qualification; the
+existing per-component limits still govern the configured `max_ports`.

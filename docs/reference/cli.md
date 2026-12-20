@@ -175,6 +175,7 @@ prefixdctl status
 #   Pending withdrawals: 1 (oldest: 1m ago)
 #
 # BGP Sessions:
+#   Router sessions: 2/2 established (0 disabled)
 #   ● 192.0.2.1 - established
 #   ● 192.0.2.2 - established
 ```
@@ -192,6 +193,18 @@ If the active count is unknown, `status` prints `Active Mitigations: unavailable
 and JSON reports `active_mitigations: null`.
 `Scrubber readiness: unavailable` means the enabled scrubber's profile
 read timed out, not that every profile is unready.
+
+When health is `degraded`, status prints one `Reason: <code>: <message>` line
+for each entry in the health response's stable `reasons` list (for example
+`router_session_down` when active rules reach no Established enabled router).
+`router_sessions` prints enabled/disabled/established counts and each down
+enabled peer's name or description and state, including latch states such as
+`max_prefix_latched`, `session_crash_latched` and `pfx_ct`. When enabled peers
+exist but none is Established, status prints `No router session established`.
+`unknown` and `error` router-session reads print distinct unavailable/unknown
+lines. The `-f json` output includes the additive `reasons` and
+`router_sessions` fields. A successful health read still exits 0 when status is
+`degraded`; exit codes describe request success, not health.
 
 ### Check for Updates
 
@@ -446,6 +459,9 @@ prefixdctl mitigations withdraw <id> --reason "false positive"
 
 # Example output:
 # Withdrawn mitigation 7f72a903-63d1-4a4a-a5db-0517e0a7df1d
+
+# JSON on stdout, including the operation ID if pending
+prefixdctl mitigations withdraw <id> --reason "false positive" -f json
 ```
 
 `--reason` is required and must contain text of at most 1,024 UTF-8 bytes.
@@ -456,7 +472,11 @@ scripts and ignored; the CLI does not send it.
 The command exits 0 only when the controller answers `200`, meaning deletion
 completion was committed. A `202` means the withdrawal was saved but completion
 is unconfirmed: the command prints to stderr that it is pending, names the
-`operation_id` and says that prefixd retries until completion, then exits 1. A
+`operation_id` and says that prefixd retries until completion, then exits 1. With
+`-f json`, a validated `200` or `202` answer is printed as JSON on stdout,
+including `operation_id` for a `202`, and the exit code stays the same; the
+table form prints `Withdrawn mitigation <id>` on stdout or the pending notice on
+stderr. Failures keep their diagnostic on stderr and print nothing on stdout. A
 `503` with `withdrawal: "unknown"` exits 1 with text saying the outcome is
 unknown; check the mitigation and audit before retrying. Other errors follow
 the [Exit Codes](#exit-codes) mapping for their response status (for example

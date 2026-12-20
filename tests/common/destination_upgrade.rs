@@ -70,43 +70,89 @@ pub async fn run(bgp: BgpConfig, speaker: Arc<dyn FlowSpecAnnouncer>) {
         "victim_ip":ip, "vector":"udp_flood", "top_dst_ports":ports, "confidence":0.99})
     };
     let victim = "203.0.113.14";
-    post(
-        &state,
-        "/v1/events",
-        event(victim, &[1, 2, 3, 4, 5, 6]),
-        StatusCode::UNPROCESSABLE_ENTITY,
-    )
-    .await;
-    contract::wait_inventory(speaker.as_ref(), &[])
-        .await
-        .unwrap();
     let created = post(
         &state,
         "/v1/events",
-        event(victim, &[5, 3, 1, 2, 4, 1]),
+        event(victim, &[1, 2, 3, 4, 5, 6]),
         StatusCode::ACCEPTED,
     )
     .await;
-    let id = serde_json::from_value(created["mitigation_id"].clone()).unwrap();
-    let row = repo.get_mitigation(id).await.unwrap().unwrap();
-    assert_eq!(row.match_criteria.dst_ports, [1, 2, 3, 4, 5]);
-    let reported: String =
+    assert_eq!(created["status"], "accepted", "{created}");
+    let ids: Vec<uuid::Uuid> = serde_json::from_value(created["mitigation_ids"].clone()).unwrap();
+    assert_eq!(ids.len(), 2, "{created}");
+    assert_eq!(
+        created["rules"][0]["scope"]["dst_ports"],
+        json!([1, 2, 3, 4, 5])
+    );
+    assert_eq!(created["rules"][1]["scope"]["dst_ports"], json!([6]));
+    assert_eq!(created["rules"][0]["rate_bps"], json!(5_000_000));
+    assert_eq!(created["rules"][1]["rate_bps"], json!(5_000_000));
+    let first = repo.get_mitigation(ids[0]).await.unwrap().unwrap();
+    let second = repo.get_mitigation(ids[1]).await.unwrap().unwrap();
+    assert_eq!(first.match_criteria.dst_ports, [1, 2, 3, 4, 5]);
+    assert_eq!(second.match_criteria.dst_ports, [6]);
+    assert_eq!(first.action_params.rate_bps, Some(5_000_000));
+    assert_eq!(second.action_params.rate_bps, Some(5_000_000));
+    let expected = [
+        mitigation_rule(&first).unwrap(),
+        mitigation_rule(&second).unwrap(),
+    ];
+    contract::wait_inventory(speaker.as_ref(), &expected)
+        .await
+        .unwrap();
+    let before_repeat = adds.get();
+    let repeated = post(
+        &state,
+        "/v1/events",
+        event(victim, &[6, 5, 3, 1, 2, 4, 1]),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(repeated["status"], "extended", "{repeated}");
+    let repeated_ids: Vec<uuid::Uuid> =
+        serde_json::from_value(repeated["mitigation_ids"].clone()).unwrap();
+    let mut sorted_original = ids.clone();
+    let mut sorted_repeated = repeated_ids;
+    sorted_original.sort();
+    sorted_repeated.sort();
+    assert_eq!(sorted_repeated, sorted_original);
+    let repeated_event_id = repeated["event_id"].as_str().unwrap().to_string();
+    let repeated_event_uuid: uuid::Uuid = repeated_event_id.parse().unwrap();
+    let first_event_id = created["event_id"].as_str().unwrap();
+    let first_event_uuid: uuid::Uuid = first_event_id.parse().unwrap();
+    for (id, ports) in ids.iter().zip([&[1, 2, 3, 4, 5][..], &[6][..]]) {
+        let row = repo.get_mitigation(*id).await.unwrap().unwrap();
+        assert_eq!(row.match_criteria.dst_ports, ports);
+        assert_eq!(row.triggering_event_id.to_string(), first_event_id);
+        assert_eq!(row.last_event_id.to_string(), repeated_event_id);
+    }
+    let first_reported: String =
         sqlx::query_scalar("SELECT top_dst_ports_json FROM events WHERE event_id = $1")
-            .bind(row.triggering_event_id)
+            .bind(first_event_uuid)
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(reported, "[5,3,1,2,4,1]");
-    contract::wait_inventory(speaker.as_ref(), &[mitigation_rule(&row).unwrap()])
+    assert_eq!(first_reported, "[1,2,3,4,5,6]");
+    let repeated_reported: String =
+        sqlx::query_scalar("SELECT top_dst_ports_json FROM events WHERE event_id = $1")
+            .bind(repeated_event_uuid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(repeated_reported, "[6,5,3,1,2,4,1]");
+    contract::wait_inventory(speaker.as_ref(), &expected)
         .await
         .unwrap();
-    post(
-        &state,
-        &format!("/v1/mitigations/{id}/withdraw"),
-        json!({"reason":"retire new route"}),
-        StatusCode::OK,
-    )
-    .await;
+    assert_eq!(adds.get(), before_repeat);
+    for id in &ids {
+        post(
+            &state,
+            &format!("/v1/mitigations/{id}/withdraw"),
+            json!({"reason":"retire new route"}),
+            StatusCode::OK,
+        )
+        .await;
+    }
     contract::wait_inventory(speaker.as_ref(), &[])
         .await
         .unwrap();

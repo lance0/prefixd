@@ -358,7 +358,7 @@ prefixd accepts signals five ways:
 4. **Named webhook adapters** (`POST /v1/signals/webhook/{name}`) — arbitrary JSON mapped by a `webhook_adapters` entry in `correlation.yaml`; see [generic webhooks](detectors/generic-webhook.md)
 5. **Corroborating signals** (`POST /v1/signals/corroborator`) — sources without a victim IP that only corroborate open signal groups; see [corroborating signals](detectors/corroborating-signals.md)
 
-The detector adapters translate detector-native payloads into prefixd events and feed them through the full pipeline (correlation → policy → guardrails → announce). Corroborating signals create no event; they only add confidence to open signal groups.
+The detector adapters translate detector-native payloads into prefixd events and feed them through the full pipeline (correlation → policy → guardrails → announce). A ban whose signal group is below the effective source count or confidence threshold is recorded with `status: awaiting_corroboration` and a `reason`, and creates no rule. Corroborating signals create no event; they only add confidence to open signal groups.
 
 ### Alertmanager Setup
 
@@ -439,7 +439,7 @@ sources:
     weight: 0.8
 ```
 
-See [ADR 018](../adr/018-multi-signal-correlation-engine.md) and [ADR 019](../adr/019-signal-adapter-architecture.md) for design rationale.
+An event that leaves its group below the effective thresholds is still recorded, with status `awaiting_corroboration` and a `reason` naming the failed comparisons; a later event that meets them has its own outcome. See [ADR 018](../adr/018-multi-signal-correlation-engine.md) and [ADR 019](../adr/019-signal-adapter-architecture.md) for design rationale.
 
 ---
 

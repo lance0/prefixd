@@ -82,6 +82,55 @@ impl prefixd::bgp::PeerObserver for RecoveringWithdrawal {
     }
 }
 
+/// A speaker that admits and announces rules but fails every withdrawal, so a
+/// mixed adapter batch can keep a retryable sibling beside an awaiting item.
+struct FailingWithdrawals {
+    inner: MockAnnouncer,
+}
+
+impl prefixd::bgp::FlowSpecAnnouncer for FailingWithdrawals {
+    fn backend(&self) -> &'static str {
+        "mock"
+    }
+    fn reader(&self) -> Option<&dyn FlowSpecReader> {
+        Some(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl prefixd::bgp::FlowSpecWriter for FailingWithdrawals {
+    async fn announce(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
+        self.inner.announce(rule, auth).await
+    }
+    async fn withdraw(
+        &self,
+        _: &prefixd::domain::FlowSpecRule,
+        _: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
+        Err(prefixd::error::PrefixdError::BgpWithdrawalFailed(
+            "seeded withdrawal failure".into(),
+        ))
+    }
+}
+
+#[async_trait::async_trait]
+impl prefixd::bgp::FlowSpecReader for FailingWithdrawals {
+    async fn list_active(&self) -> prefixd::error::Result<Vec<prefixd::domain::FlowSpecRule>> {
+        self.inner.list_active().await
+    }
+}
+
+#[async_trait::async_trait]
+impl prefixd::bgp::PeerObserver for FailingWithdrawals {
+    async fn session_status(&self) -> prefixd::error::Result<Vec<prefixd::bgp::PeerStatus>> {
+        self.inner.session_status().await
+    }
+}
+
 #[tokio::test]
 async fn test_ambiguous_withdrawals_retry_without_reannouncement_or_consuming_new_event() {
     use prefixd::domain::MitigationStatus;
@@ -1792,6 +1841,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                     name: "router".into(),
                     address: "192.0.2.1".into(),
                     state: SessionState::Established,
+                    ..PeerStatus::default()
                 }]),
                 6 => std::future::pending().await,
                 _ => panic!("unsupported observer must not be called"),
@@ -1884,6 +1934,37 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                 "healthy"
             }
         );
+        let reasons = json["reasons"].as_array().unwrap();
+        assert_eq!(reasons.is_empty(), json["status"] != "degraded");
+        let sessions = &json["router_sessions"];
+        match mode {
+            0 => {
+                assert_eq!(sessions["status"], "unknown");
+                assert!(sessions.get("configured").is_none());
+                assert!(sessions.get("disabled").is_none());
+                assert!(sessions.get("established").is_none());
+            }
+            1 | 6 => {
+                assert_eq!(sessions["status"], "error");
+                assert!(sessions.get("configured").is_none());
+                assert!(sessions.get("disabled").is_none());
+                assert!(sessions.get("established").is_none());
+            }
+            2 => {
+                assert_eq!(sessions["status"], "no_peers");
+                assert_eq!(sessions["configured"], 0);
+                assert_eq!(sessions["disabled"], 0);
+                assert_eq!(sessions["established"], 0);
+            }
+            3..=5 => {
+                assert_eq!(sessions["status"], "observed");
+                assert_eq!(sessions["configured"], 1);
+                assert_eq!(sessions["disabled"], 0);
+                assert_eq!(sessions["established"], 1);
+                assert_eq!(sessions["down"], serde_json::json!([]));
+            }
+            _ => unreachable!(),
+        }
         assert_eq!(json["gobgp"]["error"].is_string(), matches!(mode, 1 | 6));
         if mode == 6 {
             assert!(
@@ -4685,6 +4766,119 @@ async fn post_event(app: &axum::Router, event_json: &str) -> (StatusCode, serde_
     (status, json)
 }
 
+const MISSING_CONFIDENCE_REASON: &str = "No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.";
+const SOURCE_SHORTFALL_REASON: &str = "No mitigation: 1 distinct source; minimum 2.";
+
+fn test_playbooks_with_syn_corroboration() -> Playbooks {
+    let mut playbooks = test_playbooks();
+    let mut syn = playbooks.playbooks[0].clone();
+    syn.name = "syn_flood_test".to_string();
+    syn.match_criteria.vector = AttackVector::SynFlood;
+    syn.correlation = Some(prefixd::correlation::PlaybookCorrelationOverride {
+        min_sources: Some(2),
+        ..Default::default()
+    });
+    playbooks.playbooks.push(syn);
+    playbooks
+}
+
+async fn setup_corroboration_adapter_app_with_speaker(
+    min_sources: u32,
+    confidence_threshold: f32,
+    playbooks: Playbooks,
+    webhook_adapters: Vec<prefixd::correlation::WebhookAdapter>,
+    speaker: Arc<dyn prefixd::bgp::FlowSpecAnnouncer>,
+) -> (axum::Router, Arc<MockRepository>) {
+    let repo = Arc::new(MockRepository::new());
+    let mut settings = test_settings_with_correlation(true, min_sources, confidence_threshold);
+    settings.guardrails.max_ports = 5;
+    settings.mode = prefixd::config::OperationMode::Enforced;
+    let state = AppState::new(
+        settings,
+        test_inventory(),
+        playbooks,
+        repo.clone(),
+        speaker,
+        std::path::PathBuf::from("."),
+    )
+    .expect("failed to create app state");
+    if !webhook_adapters.is_empty() {
+        state.correlation_config.write().await.webhook_adapters = webhook_adapters;
+    }
+    (create_test_router(state), repo)
+}
+
+async fn setup_corroboration_adapter_app(
+    min_sources: u32,
+    confidence_threshold: f32,
+    playbooks: Playbooks,
+    webhook_adapters: Vec<prefixd::correlation::WebhookAdapter>,
+) -> (axum::Router, Arc<MockRepository>, Arc<MockAnnouncer>) {
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = setup_corroboration_adapter_app_with_speaker(
+        min_sources,
+        confidence_threshold,
+        playbooks,
+        webhook_adapters,
+        speaker.clone(),
+    )
+    .await;
+    (app, repo, speaker)
+}
+
+async fn assert_corroboration_awaiting_outcome(
+    repo: &Arc<MockRepository>,
+    external_event_id: Option<&str>,
+    expected_reason: &str,
+) {
+    let events = repo
+        .list_events(&prefixd::db::ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let event = match external_event_id {
+        Some(external) => events
+            .iter()
+            .find(|event| event.external_event_id.as_deref() == Some(external)),
+        None => events.first(),
+    }
+    .unwrap_or_else(|| panic!("event {external_event_id:?} not stored: {events:?}"));
+    assert_eq!(
+        event.outcome.outcome,
+        prefixd::domain::EventOutcome::AwaitingCorroboration,
+        "{event:?}"
+    );
+    assert_eq!(
+        event.outcome.outcome_reason.as_deref(),
+        Some(expected_reason),
+        "{event:?}"
+    );
+    assert!(event.outcome.outcome_mitigation_ids.is_empty(), "{event:?}");
+}
+
+async fn assert_no_corroboration_action(repo: &Arc<MockRepository>, speaker: &Arc<MockAnnouncer>) {
+    let mitigations = repo
+        .list_mitigations(
+            None,
+            None,
+            None,
+            None,
+            &prefixd::db::MitigationListParams {
+                limit: 100,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        mitigations.is_empty(),
+        "unexpected mitigations: {mitigations:?}"
+    );
+    assert_eq!(speaker.announced_count().await, 0);
+}
+
 /// VAL-ENGINE-010: Single source triggers when min_sources=1 (backward compat)
 #[tokio::test]
 async fn test_correlation_min_sources_1_triggers_immediately() {
@@ -4711,11 +4905,12 @@ async fn test_correlation_min_sources_2_one_source_no_mitigation() {
     let (status, json) = post_event(&app, &event).await;
 
     assert_eq!(status, StatusCode::ACCEPTED);
-    assert_eq!(json["status"], "accepted");
-    assert!(
-        json["mitigation_id"].is_null(),
-        "should NOT create mitigation with 1 source when min_sources=2"
-    );
+    assert_eq!(json["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(json["reason"], SOURCE_SHORTFALL_REASON, "{json}");
+    assert!(json["mitigation_id"].is_null(), "{json}");
+    assert_eq!(json["mitigation_ids"], serde_json::json!([]), "{json}");
+    assert!(json.get("rules").is_none(), "{json}");
+    assert!(json.get("warning").is_none(), "{json}");
 }
 
 /// VAL-ENGINE-009: min_sources=2 and two sources creates mitigation
@@ -4727,6 +4922,8 @@ async fn test_correlation_min_sources_2_two_sources_creates_mitigation() {
     let event_a = make_event_json("detector_a", "203.0.113.10", 0.9);
     let (status_a, json_a) = post_event(&app, &event_a).await;
     assert_eq!(status_a, StatusCode::ACCEPTED);
+    assert_eq!(json_a["status"], "awaiting_corroboration", "{json_a}");
+    assert_eq!(json_a["reason"], SOURCE_SHORTFALL_REASON, "{json_a}");
     assert!(
         json_a["mitigation_id"].is_null(),
         "first source alone shouldn't trigger"
@@ -4737,6 +4934,7 @@ async fn test_correlation_min_sources_2_two_sources_creates_mitigation() {
     let (status_b, json_b) = post_event(&app, &event_b).await;
     assert_eq!(status_b, StatusCode::ACCEPTED);
     assert_eq!(json_b["status"], "accepted");
+    assert!(json_b.get("reason").is_none(), "{json_b}");
     assert!(
         json_b["mitigation_id"].is_string(),
         "second source should trigger mitigation: {:?}",
@@ -4816,6 +5014,11 @@ async fn test_correlation_low_confidence_no_mitigation() {
     let (status, json) = post_event(&app, &event_b).await;
 
     assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(json["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(
+        json["reason"], "No mitigation: group confidence 0.3 is below the minimum 0.7.",
+        "{json}"
+    );
     assert!(
         json["mitigation_id"].is_null(),
         "low confidence should not trigger even with 2 sources: {:?}",
@@ -4837,6 +5040,8 @@ async fn test_correlation_duplicate_source_counts_as_one() {
     let (status, json) = post_event(&app, &event_b).await;
 
     assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(json["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(json["reason"], SOURCE_SHORTFALL_REASON, "{json}");
     assert!(
         json["mitigation_id"].is_null(),
         "same source twice should count as 1 distinct, not trigger with min_sources=2"
@@ -5630,7 +5835,10 @@ async fn test_signal_group_detail_no_mitigation_id() {
     let (app, _repo) = setup_app_correlation_with_repo(2, 0.5).await;
 
     let event = make_event_json("detector_a", "203.0.113.10", 0.9);
-    post_event(&app, &event).await;
+    let (status, response) = post_event(&app, &event).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(response["status"], "awaiting_corroboration", "{response}");
+    assert_eq!(response["reason"], SOURCE_SHORTFALL_REASON, "{response}");
 
     // Get the group ID
     let response = app
@@ -5836,8 +6044,14 @@ async fn test_signal_group_detail_multiple_events() {
     // Submit events from 2 different sources for same victim/vector
     let event1 = make_event_json("detector_a", "203.0.113.10", 0.9);
     let event2 = make_event_json("detector_b", "203.0.113.10", 0.7);
-    post_event(&app, &event1).await;
-    post_event(&app, &event2).await;
+    let (status, first) = post_event(&app, &event1).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(first["status"], "awaiting_corroboration", "{first}");
+    assert_eq!(first["reason"], SOURCE_SHORTFALL_REASON, "{first}");
+    let (status, second) = post_event(&app, &event2).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(second["status"], "accepted", "{second}");
+    assert!(second.get("reason").is_none(), "{second}");
 
     // List groups — should have exactly 1 group
     let response = app
@@ -6982,6 +7196,544 @@ async fn test_fastnetmon_packet_dump_reports_reflector_ports() {
     assert_eq!(events[0].top_src_ports_json.as_deref(), Some("[123,11211]"));
 }
 
+/// A FastNetMon ban below the source minimum records awaiting_corroboration
+/// with the shared envelope and reason, and neither creates nor announces.
+#[tokio::test]
+async fn test_fastnetmon_awaiting_corroboration_envelope() {
+    let (app, repo, speaker) =
+        setup_corroboration_adapter_app(2, 0.5, test_playbooks(), Vec::new()).await;
+    let payload = make_fastnetmon_payload("ban", "203.0.113.10", Some("corr-fnm-sources"));
+    let (status, json) = post_fastnetmon(&app, &payload).await;
+
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    assert_eq!(json["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(json["reason"], SOURCE_SHORTFALL_REASON, "{json}");
+    assert!(json["event_id"].is_string(), "{json}");
+    assert_eq!(json["external_event_id"], "corr-fnm-sources");
+    assert!(json["mitigation_id"].is_null(), "{json}");
+    assert_eq!(json["mitigation_ids"], serde_json::json!([]), "{json}");
+    assert!(json.get("rules").is_none(), "{json}");
+    assert!(json.get("warning").is_none(), "{json}");
+    assert!(json.get("announcement_outcome").is_none(), "{json}");
+    assert!(json.get("error").is_none(), "{json}");
+
+    assert_corroboration_awaiting_outcome(&repo, Some("corr-fnm-sources"), SOURCE_SHORTFALL_REASON)
+        .await;
+    assert_no_corroboration_action(&repo, &speaker).await;
+}
+
+/// The default FastNetMon ban mapping is 0.9; a threshold above it leaves the
+/// sent score visible in the reason rather than treating it as omitted.
+#[tokio::test]
+async fn test_fastnetmon_threshold_above_default_mapping_awaiting_corroboration() {
+    let (app, repo, speaker) =
+        setup_corroboration_adapter_app(1, 0.95, test_playbooks(), Vec::new()).await;
+    let payload = make_fastnetmon_payload("ban", "203.0.113.10", Some("corr-fnm-threshold"));
+    let (status, json) = post_fastnetmon(&app, &payload).await;
+    let reason = "No mitigation: group confidence 0.9 is below the minimum 0.95.";
+
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+    assert_eq!(json["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(json["reason"], reason, "{json}");
+    assert!(json["event_id"].is_string(), "{json}");
+    assert_eq!(json["external_event_id"], "corr-fnm-threshold");
+    assert!(json["mitigation_id"].is_null(), "{json}");
+    assert_eq!(json["mitigation_ids"], serde_json::json!([]), "{json}");
+    assert!(json.get("rules").is_none(), "{json}");
+    assert!(json.get("warning").is_none(), "{json}");
+    assert!(json.get("announcement_outcome").is_none(), "{json}");
+
+    assert_corroboration_awaiting_outcome(&repo, Some("corr-fnm-threshold"), reason).await;
+    assert_no_corroboration_action(&repo, &speaker).await;
+}
+
+/// Alertmanager keeps its 200 per-alert envelope: an awaiting ban is processed,
+/// carries the reason, and omits mitigation IDs without creating a rule.
+#[tokio::test]
+async fn test_alertmanager_awaiting_corroboration_envelope() {
+    let (app, repo, speaker) =
+        setup_corroboration_adapter_app(2, 0.5, test_playbooks(), Vec::new()).await;
+    let alert = make_alert(
+        "firing",
+        "203.0.113.10",
+        "udp_flood",
+        "critical",
+        "corr-am-envelope",
+    );
+    let (status, json) = post_alertmanager(&app, &make_alertmanager_payload(&[alert])).await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["processed"], 1, "{json}");
+    assert_eq!(json["failed"], 0, "{json}");
+    let result = &json["results"][0];
+    assert_eq!(result["index"], 0, "{result}");
+    assert_eq!(result["status"], "awaiting_corroboration", "{result}");
+    assert_eq!(result["reason"], SOURCE_SHORTFALL_REASON, "{result}");
+    assert!(result["event_id"].is_string(), "{result}");
+    assert!(result.get("mitigation_id").is_none(), "{result}");
+    assert!(result.get("error").is_none(), "{result}");
+    assert!(result.get("warning").is_none(), "{result}");
+    assert!(result.get("announcement_outcome").is_none(), "{result}");
+
+    assert_corroboration_awaiting_outcome(
+        &repo,
+        Some("corr-am-envelope:2026-01-16T14:00:00.000000000Z"),
+        SOURCE_SHORTFALL_REASON,
+    )
+    .await;
+    assert_no_corroboration_action(&repo, &speaker).await;
+}
+
+/// Mixed Alertmanager alerts keep the 200 envelope: an admitted ban still
+/// carries its mitigation ID while an awaiting sibling carries only its reason.
+#[tokio::test]
+async fn test_alertmanager_mixed_batch_corroboration_outcomes() {
+    let (app, repo, speaker) = setup_corroboration_adapter_app(
+        1,
+        0.5,
+        test_playbooks_with_syn_corroboration(),
+        Vec::new(),
+    )
+    .await;
+    let accepted = make_alert(
+        "firing",
+        "203.0.113.10",
+        "udp_flood",
+        "critical",
+        "corr-am-ok",
+    );
+    let awaiting = make_alert(
+        "firing",
+        "203.0.113.11",
+        "syn_flood",
+        "critical",
+        "corr-am-wait",
+    );
+    let (status, json) =
+        post_alertmanager(&app, &make_alertmanager_payload(&[accepted, awaiting])).await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["processed"], 2, "{json}");
+    assert_eq!(json["failed"], 0, "{json}");
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{json}");
+
+    assert_eq!(results[0]["index"], 0, "{json}");
+    assert_eq!(results[0]["status"], "accepted", "{json}");
+    assert!(results[0]["mitigation_id"].is_string(), "{json}");
+    assert!(results[0].get("reason").is_none(), "{json}");
+    assert!(results[0].get("error").is_none(), "{json}");
+
+    assert_eq!(results[1]["index"], 1, "{json}");
+    assert_eq!(results[1]["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(results[1]["reason"], SOURCE_SHORTFALL_REASON, "{json}");
+    assert!(results[1]["event_id"].is_string(), "{json}");
+    assert!(results[1].get("mitigation_id").is_none(), "{json}");
+    assert!(results[1].get("error").is_none(), "{json}");
+    assert!(results[1].get("warning").is_none(), "{json}");
+
+    assert_corroboration_awaiting_outcome(
+        &repo,
+        Some("corr-am-wait:2026-01-16T14:00:00.000000000Z"),
+        SOURCE_SHORTFALL_REASON,
+    )
+    .await;
+    assert_eq!(repo.count_active_global().await.unwrap(), 1);
+    assert_eq!(speaker.announced_count().await, 1);
+}
+
+/// An awaiting sibling does not hide a retryable sibling: Alertmanager still
+/// answers 503 and marks only the failed item as an error.
+#[tokio::test]
+async fn test_alertmanager_mixed_corroboration_and_retryable_sibling_returns_503() {
+    let speaker = Arc::new(FailingWithdrawals {
+        inner: MockAnnouncer::new(),
+    });
+    let (app, repo) = setup_corroboration_adapter_app_with_speaker(
+        1,
+        0.5,
+        test_playbooks_with_syn_corroboration(),
+        Vec::new(),
+        speaker.clone(),
+    )
+    .await;
+    let seed = make_alert(
+        "firing",
+        "203.0.113.10",
+        "udp_flood",
+        "critical",
+        "corr-am-retry",
+    );
+    let (status, seeded) = post_alertmanager(
+        &app,
+        &make_alertmanager_payload(std::slice::from_ref(&seed)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{seeded}");
+    assert_eq!(seeded["results"][0]["status"], "accepted", "{seeded}");
+    let mut resolved = seed;
+    resolved["status"] = "resolved".into();
+    let awaiting = make_alert(
+        "firing",
+        "203.0.113.11",
+        "syn_flood",
+        "critical",
+        "corr-am-wait-retry",
+    );
+    let (status, json) =
+        post_alertmanager(&app, &make_alertmanager_payload(&[resolved, awaiting])).await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+    assert_eq!(json["processed"], 1, "{json}");
+    assert_eq!(json["failed"], 1, "{json}");
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "error", "{json}");
+    assert!(results[0]["error"].is_string(), "{json}");
+    assert!(results[0].get("reason").is_none(), "{json}");
+    assert_eq!(results[1]["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(results[1]["reason"], SOURCE_SHORTFALL_REASON, "{json}");
+    assert!(results[1]["event_id"].is_string(), "{json}");
+    assert!(results[1].get("mitigation_id").is_none(), "{json}");
+    assert!(results[1].get("error").is_none(), "{json}");
+    assert!(results[1].get("warning").is_none(), "{json}");
+
+    assert_corroboration_awaiting_outcome(
+        &repo,
+        Some("corr-am-wait-retry:2026-01-16T14:00:00.000000000Z"),
+        SOURCE_SHORTFALL_REASON,
+    )
+    .await;
+    assert_eq!(repo.count_active_global().await.unwrap(), 1);
+    assert_eq!(speaker.inner.announced_count().await, 1);
+}
+
+/// A webhook adapter whose mapped confidence field is absent sends no score;
+/// the response explains that it counted as 0.0 and records the same reason.
+#[tokio::test]
+async fn test_webhook_mapped_confidence_missing_awaiting_corroboration() {
+    let adapter = basic_webhook_adapter("corr-mapped");
+    let (app, repo, speaker) =
+        setup_corroboration_adapter_app(1, 0.5, test_playbooks(), vec![adapter]).await;
+    let body = r#"{
+        "id": "corr-web-missing",
+        "ip": "203.0.113.10",
+        "vector": "udp_flood",
+        "bps": 100000,
+        "pps": 500
+    }"#;
+    let (status, json) = post_webhook(&app, "corr-mapped", body, &[]).await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["processed"], 1, "{json}");
+    assert_eq!(json["failed"], 0, "{json}");
+    let result = &json["results"][0];
+    assert_eq!(result["index"], 0, "{result}");
+    assert_eq!(result["status"], "awaiting_corroboration", "{result}");
+    assert_eq!(result["reason"], MISSING_CONFIDENCE_REASON, "{result}");
+    assert!(result["event_id"].is_string(), "{result}");
+    assert!(result.get("mitigation_id").is_none(), "{result}");
+    assert!(result.get("error").is_none(), "{result}");
+    assert!(result.get("warning").is_none(), "{result}");
+    assert!(result.get("announcement_outcome").is_none(), "{result}");
+
+    assert_corroboration_awaiting_outcome(
+        &repo,
+        Some("corr-web-missing"),
+        MISSING_CONFIDENCE_REASON,
+    )
+    .await;
+    assert_no_corroboration_action(&repo, &speaker).await;
+}
+
+/// A mixed webhook batch keeps the 200 envelope: one accepted event, one
+/// awaiting event with its reason, and one mapping error.
+#[tokio::test]
+async fn test_webhook_mixed_batch_corroboration_outcomes() {
+    let mut adapter = basic_webhook_adapter("corr-batched");
+    adapter.root_path = Some("$.alerts[*]".into());
+    adapter.fields.top_dst_ports = Some("$.ports".into());
+    let (app, repo, speaker) =
+        setup_corroboration_adapter_app(1, 0.5, test_playbooks(), vec![adapter]).await;
+    let body = r#"{
+        "alerts": [
+            {"id":"corr-web-ok","ip":"203.0.113.12","vector":"udp_flood","bps":100000,"pps":500,"score":0.9,"ports":[1,2,3,4,5,6,7,8,9]},
+            {"id":"corr-web-wait","ip":"203.0.113.11","vector":"udp_flood","bps":100000,"pps":500,"ports":[1,2,3,4,5,6,7,8,9]},
+            {"id":"corr-web-bad","ip":"not-an-ip","vector":"udp_flood","score":0.9}
+        ]
+    }"#;
+    let (status, json) = post_webhook(&app, "corr-batched", body, &[]).await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["processed"], 2, "{json}");
+    assert_eq!(json["failed"], 1, "{json}");
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "{json}");
+
+    assert_eq!(results[0]["status"], "accepted", "{json}");
+    assert!(results[0]["mitigation_id"].is_string(), "{json}");
+    assert!(results[0].get("reason").is_none(), "{json}");
+    assert!(results[0].get("error").is_none(), "{json}");
+
+    assert_eq!(results[1]["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(results[1]["reason"], MISSING_CONFIDENCE_REASON, "{json}");
+    assert!(results[1]["event_id"].is_string(), "{json}");
+    assert!(results[1].get("mitigation_id").is_none(), "{json}");
+    assert!(results[1].get("error").is_none(), "{json}");
+    assert!(results[1].get("warning").is_none(), "{json}");
+
+    assert_eq!(results[2]["status"], "error", "{json}");
+    assert!(results[2]["error"].is_string(), "{json}");
+    assert!(results[2].get("reason").is_none(), "{json}");
+
+    assert_corroboration_awaiting_outcome(&repo, Some("corr-web-wait"), MISSING_CONFIDENCE_REASON)
+        .await;
+    assert!(results[1].get("rules").is_none(), "{json}");
+    assert_eq!(results[0]["rules"].as_array().unwrap().len(), 2);
+    assert!(results[0]["warning"].as_str().unwrap().ends_with("[9]"));
+    assert_eq!(repo.count_active_global().await.unwrap(), 2);
+    assert_eq!(speaker.announced_count().await, 2);
+}
+
+/// A mapped webhook awaiting item beside a failed item keeps the 503 retry
+/// envelope while the awaiting item still records its reason.
+#[tokio::test]
+async fn test_webhook_mixed_corroboration_and_retryable_sibling_returns_503() {
+    let mut adapter = basic_webhook_adapter("corr-retry");
+    adapter.root_path = Some("$.alerts[*]".into());
+    adapter.fields.action = Some("$.action".into());
+    let speaker = Arc::new(FailingWithdrawals {
+        inner: MockAnnouncer::new(),
+    });
+    let (app, repo) = setup_corroboration_adapter_app_with_speaker(
+        1,
+        0.5,
+        test_playbooks(),
+        vec![adapter],
+        speaker.clone(),
+    )
+    .await;
+    let seed = r#"{
+        "alerts": [
+            {"id":"corr-web-retry","ip":"203.0.113.10","vector":"udp_flood","score":0.9}
+        ]
+    }"#;
+    let (status, seeded) = post_webhook(&app, "corr-retry", seed, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{seeded}");
+    assert_eq!(seeded["results"][0]["status"], "accepted", "{seeded}");
+    let body = r#"{
+        "alerts": [
+            {"id":"corr-web-unban","ip":"203.0.113.10","vector":"udp_flood","action":"unban"},
+            {"id":"corr-web-wait-retry","ip":"203.0.113.11","vector":"udp_flood"}
+        ]
+    }"#;
+    let (status, json) = post_webhook(&app, "corr-retry", body, &[]).await;
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
+    assert_eq!(json["processed"], 1, "{json}");
+    assert_eq!(json["failed"], 1, "{json}");
+    assert_eq!(json["results"][0]["status"], "error", "{json}");
+    assert!(json["results"][0]["error"].is_string(), "{json}");
+    assert!(json["results"][0].get("reason").is_none(), "{json}");
+    assert_eq!(
+        json["results"][1]["status"], "awaiting_corroboration",
+        "{json}"
+    );
+    assert_eq!(
+        json["results"][1]["reason"], MISSING_CONFIDENCE_REASON,
+        "{json}"
+    );
+    assert!(json["results"][1]["event_id"].is_string(), "{json}");
+    assert!(json["results"][1].get("mitigation_id").is_none(), "{json}");
+    assert!(json["results"][1].get("error").is_none(), "{json}");
+    assert!(json["results"][1].get("warning").is_none(), "{json}");
+
+    assert_corroboration_awaiting_outcome(
+        &repo,
+        Some("corr-web-wait-retry"),
+        MISSING_CONFIDENCE_REASON,
+    )
+    .await;
+    assert_eq!(repo.count_active_global().await.unwrap(), 1);
+    assert_eq!(speaker.inner.announced_count().await, 1);
+}
+
+/// `/v1/events/batch` counts an awaiting item as accepted for ingestion, omits
+/// its empty IDs, passes its reason, and returns 207 when another item rejects.
+#[tokio::test]
+async fn test_event_batch_mixed_corroboration_outcome_envelope() {
+    let (app, repo, speaker) =
+        setup_corroboration_adapter_app(1, 0.5, test_playbooks(), Vec::new()).await;
+    let body = serde_json::json!({
+        "events": [
+            {
+                "event_id": "corr-batch-ok",
+                "timestamp": "2026-01-16T14:00:00Z",
+                "source": "detector_a",
+                "victim_ip": "203.0.113.10",
+                "vector": "udp_flood",
+                "bps": 100000000,
+                "pps": 50000,
+                "top_dst_ports": [53],
+                "confidence": 0.9
+            },
+            {
+                "event_id": "corr-batch-wait",
+                "timestamp": "2026-01-16T14:00:01Z",
+                "source": "detector_a",
+                "victim_ip": "203.0.113.11",
+                "vector": "udp_flood",
+                "bps": 100000000,
+                "pps": 50000,
+                "top_dst_ports": [1, 2, 3, 4, 5, 6, 7, 8, 9]
+            },
+            {
+                "event_id": "corr-batch-bad",
+                "timestamp": "2026-01-16T14:00:02Z",
+                "source": "detector_a",
+                "victim_ip": "not-an-ip",
+                "vector": "udp_flood"
+            }
+        ]
+    });
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/events/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+    assert_eq!(json["accepted"], 2, "{json}");
+    assert_eq!(json["rejected"], 1, "{json}");
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3, "{json}");
+
+    assert_eq!(results[0]["index"], 0, "{json}");
+    assert_eq!(results[0]["status"], "accepted", "{json}");
+    assert!(results[0]["event_id"].is_string(), "{json}");
+    assert!(results[0]["mitigation_id"].is_string(), "{json}");
+    assert_eq!(
+        results[0]["mitigation_ids"],
+        serde_json::json!([results[0]["mitigation_id"]]),
+        "{json}"
+    );
+    assert!(results[0].get("reason").is_none(), "{json}");
+    assert!(results[0].get("error").is_none(), "{json}");
+
+    assert_eq!(results[1]["index"], 1, "{json}");
+    assert_eq!(results[1]["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(results[1]["reason"], MISSING_CONFIDENCE_REASON, "{json}");
+    assert!(results[1]["event_id"].is_string(), "{json}");
+    assert!(results[1].get("mitigation_id").is_none(), "{json}");
+    assert!(results[1].get("mitigation_ids").is_none(), "{json}");
+    assert!(results[1].get("rules").is_none(), "{json}");
+    assert!(results[1].get("error").is_none(), "{json}");
+    assert!(results[1].get("warning").is_none(), "{json}");
+
+    assert_eq!(results[2]["index"], 2, "{json}");
+    assert_eq!(results[2]["status"], "rejected", "{json}");
+    assert!(results[2]["error"].is_string(), "{json}");
+    assert!(results[2].get("mitigation_id").is_none(), "{json}");
+    assert!(results[2].get("mitigation_ids").is_none(), "{json}");
+    assert!(results[2].get("reason").is_none(), "{json}");
+
+    assert_corroboration_awaiting_outcome(
+        &repo,
+        Some("corr-batch-wait"),
+        MISSING_CONFIDENCE_REASON,
+    )
+    .await;
+    assert_eq!(repo.count_active_global().await.unwrap(), 1);
+    assert_eq!(speaker.announced_count().await, 1);
+}
+
+/// A batch made only of awaiting events still returns 202, with each item's
+/// status and reason and no mitigation created or announced.
+#[tokio::test]
+async fn test_event_batch_all_awaiting_corroboration_returns_202() {
+    let (app, repo, speaker) =
+        setup_corroboration_adapter_app(1, 0.5, test_playbooks(), Vec::new()).await;
+    let body = serde_json::json!({
+        "events": [
+            {
+                "event_id": "corr-all-missing",
+                "timestamp": "2026-01-16T14:00:00Z",
+                "source": "detector_a",
+                "victim_ip": "203.0.113.10",
+                "vector": "udp_flood",
+                "bps": 100000000,
+                "pps": 50000,
+                "top_dst_ports": [53]
+            },
+            {
+                "event_id": "corr-all-low",
+                "timestamp": "2026-01-16T14:00:01Z",
+                "source": "detector_a",
+                "victim_ip": "203.0.113.11",
+                "vector": "udp_flood",
+                "bps": 100000000,
+                "pps": 50000,
+                "top_dst_ports": [53],
+                "confidence": 0.2
+            }
+        ]
+    });
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/events/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let low_reason = "No mitigation: group confidence 0.2 is below the minimum 0.5.";
+
+    assert_eq!(json["accepted"], 2, "{json}");
+    assert_eq!(json["rejected"], 0, "{json}");
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{json}");
+
+    assert_eq!(results[0]["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(results[0]["reason"], MISSING_CONFIDENCE_REASON, "{json}");
+    assert!(results[0]["event_id"].is_string(), "{json}");
+    assert!(results[0].get("mitigation_id").is_none(), "{json}");
+    assert!(results[0].get("mitigation_ids").is_none(), "{json}");
+    assert!(results[0].get("warning").is_none(), "{json}");
+
+    assert_eq!(results[1]["status"], "awaiting_corroboration", "{json}");
+    assert_eq!(results[1]["reason"], low_reason, "{json}");
+    assert!(results[1]["event_id"].is_string(), "{json}");
+    assert!(results[1].get("mitigation_id").is_none(), "{json}");
+    assert!(results[1].get("mitigation_ids").is_none(), "{json}");
+    assert!(results[1].get("warning").is_none(), "{json}");
+
+    assert_corroboration_awaiting_outcome(
+        &repo,
+        Some("corr-all-missing"),
+        MISSING_CONFIDENCE_REASON,
+    )
+    .await;
+    assert_corroboration_awaiting_outcome(&repo, Some("corr-all-low"), low_reason).await;
+    assert_no_corroboration_action(&repo, &speaker).await;
+}
+
 /// ADR 028: Alertmanager's `top_src_ports` annotation reaches the event; a
 /// malformed one fails that alert instead of becoming an empty list.
 #[tokio::test]
@@ -7555,6 +8307,36 @@ async fn test_correlation_non_finite_yaml_reload_preserves_config() {
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn reload_refuses_invalid_playbook_correlation_overrides() {
+    let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let (_, before) = correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
+    for (field, value) in [
+        ("min_sources", "0"),
+        ("confidence_threshold", ".nan"),
+        ("confidence_threshold", "-0.1"),
+        ("confidence_threshold", "1.1"),
+    ] {
+        std::fs::write(
+            directory.path().join("playbooks.yaml"),
+            format!("playbooks: [{{name: reload-edge, match: {{vector: udp_flood}}, \
+                     correlation: {{{field}: {value}}}, steps: [{{action: discard, ttl_seconds: 60}}]}}]"),
+        ).unwrap();
+        let (status, body) =
+            correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(
+            message.contains("reload-edge") && message.contains(field),
+            "{message}"
+        );
+        let (_, after) = correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
+        assert_eq!(after["playbooks"], before["playbooks"]);
     }
 }
 
@@ -8228,6 +9010,7 @@ async fn post_webhook(
 
 fn port_rule_app() -> (axum::Router, Arc<MockAnnouncer>) {
     let mut settings = test_settings();
+    settings.guardrails.max_ports = 5;
     settings.mode = prefixd::config::OperationMode::Enforced;
     let mut adapter = basic_webhook_adapter("ports");
     adapter.fields.top_dst_ports = Some("$.ports".into());
@@ -8343,6 +9126,51 @@ async fn destination_port_repeats_are_removed_on_adapter_and_batch_ingest() {
         let rules = speaker.list_active().await.unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].nlri.dst_ports, [9001, 9002, 9003]);
+    }
+}
+
+#[tokio::test]
+async fn destination_split_visible_on_adapter_and_batch_ingest() {
+    use serde_json::json;
+    for batch in [false, true] {
+        let (app, speaker) = port_rule_app();
+        let ports = json!([9, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+        let answer = if batch {
+            let body = json!({"events":[{"source":"fastnetmon","victim_ip":"203.0.113.12",
+                "timestamp":"2026-01-16T14:00:00Z","vector":"udp_flood","top_dst_ports":ports}]});
+            let response = app
+                .oneshot(
+                    Request::post("/v1/events/batch")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        } else {
+            let body = json!({"id":"split","ip":"203.0.113.12","vector":"udp_flood","ports":ports});
+            let (status, result) = post_webhook(&app, "ports", &body.to_string(), &[]).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            result
+        };
+        let result = &answer["results"][0];
+        assert_eq!(
+            result["rules"][0]["scope"]["dst_ports"],
+            json!([7, 8, 9]),
+            "{answer}"
+        );
+        assert_eq!(
+            result["rules"][1]["scope"]["dst_ports"],
+            json!([2, 3, 4, 5, 6])
+        );
+        assert_eq!(result["rules"][1]["rate_bps"], 2_500_000);
+        assert!(result["warning"].as_str().unwrap().contains("[1]"));
+        assert_eq!(speaker.list_active().await.unwrap().len(), 2);
     }
 }
 
@@ -8629,7 +9457,15 @@ async fn test_webhook_root_path_iterates_batch() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["processed"], 3);
     assert_eq!(json["failed"], 0);
-    assert_eq!(json["results"].as_array().unwrap().len(), 3);
+    let results = json["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result["index"], index, "{result}");
+        assert_eq!(result["status"], "awaiting_corroboration", "{result}");
+        assert_eq!(result["reason"], MISSING_CONFIDENCE_REASON, "{result}");
+        assert!(result["mitigation_id"].is_null(), "{result}");
+        assert!(result["error"].is_null(), "{result}");
+    }
 }
 
 #[tokio::test]
@@ -10006,6 +10842,12 @@ async fn test_late_corroborator_finalizes_with_playbook_override() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(response["status"], "awaiting_corroboration", "{response}");
+    assert_eq!(response["reason"], SOURCE_SHORTFALL_REASON, "{response}");
 
     let groups_before = repo
         .list_signal_groups(

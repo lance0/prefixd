@@ -64,4 +64,36 @@ describe("GET request cache", () => {
     await expect(getHealth()).resolves.toEqual({ status: "ok" })
     expect(fetchMock).toHaveBeenCalledTimes(2)
   })
+
+  it("invalidates mitigation reads and keeps a newer cached promise when the older request settles", async () => {
+    const oldResponse = Promise.withResolvers<Response>()
+    const freshResponse = Promise.withResolvers<Response>()
+
+    const fetchMock = vi.fn()
+      .mockImplementationOnce(() => oldResponse.promise)
+      .mockImplementationOnce(() => freshResponse.promise)
+
+    vi.stubGlobal("fetch", fetchMock)
+    const { getMitigation, invalidateMitigationRequestCache } = await import("@/lib/api")
+    const id = "00000000-0000-4000-8000-000000000001"
+    const older = getMitigation(id)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    invalidateMitigationRequestCache()
+    const fresh = getMitigation(id)
+    const shared = getMitigation(id)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    oldResponse.resolve(new Response(JSON.stringify({ mitigation_id: id, status: "active" })))
+    await older
+    const stillShared = getMitigation(id)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    freshResponse.resolve(new Response(JSON.stringify({ mitigation_id: id, status: "withdrawn" })))
+    await expect(Promise.all([fresh, shared, stillShared])).resolves.toEqual([
+      { mitigation_id: id, status: "withdrawn" },
+      { mitigation_id: id, status: "withdrawn" },
+      { mitigation_id: id, status: "withdrawn" },
+    ])
+  })
 })

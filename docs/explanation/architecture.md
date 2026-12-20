@@ -40,7 +40,11 @@ ports. See [deployment](../how-to/deployment.md) for transport and authenticatio
 Detectors supply attack events; inventory identifies owned addresses and customer
 or service context. Optional multi-signal correlation groups events and applies
 source-count and confidence thresholds before mitigation. Corroborating-only
-sources can strengthen a group but cannot initiate mitigation alone.
+sources can strengthen a group but cannot initiate mitigation alone. A ban that
+leaves its group below the effective source count or confidence threshold is
+recorded, creates no rule and answers `awaiting_corroboration` with a reason
+naming the failed comparisons. The reason is also stored on the event; a later
+event that meets the thresholds has its own outcome.
 
 Playbooks select the initial action and TTL. The current event path extends an
 existing canonical owner's TTL rather than automatically executing later
@@ -89,8 +93,11 @@ Loco migration.
    duplicate conflict. A distinct event may extend an existing canonical owner;
    these are different operations.
 3. Inventory, optional correlation and the first matching playbook determine
-   whether mitigation is eligible. An accepted event can produce no mitigation,
-   for example for an unowned address or an unmet correlation threshold.
+   whether mitigation is eligible. A stored event can produce no mitigation: an
+   unowned address answers `accepted_no_mitigation`, no matching playbook
+   answers `accepted_no_playbook`, and an unmet correlation threshold or source
+   count answers `awaiting_corroboration` with the stored reason. None creates
+   intent or calls the speaker; a 2xx status records the event, not enforcement.
 4. New intent passes guardrails. With the controller lifecycle mutex held, it is
    persisted as Active desired state **before** the speaker mutation. Dry-run
    skips the mutation.
@@ -101,7 +108,9 @@ Loco migration.
 Active status and creation notifications describe controller intent. Successful
 RPC acceptance, local read-back, export, peer receipt and forwarding enforcement
 are separate observations. Neither a creation response nor a healthy BGP session
-proves that a router is applying the rule.
+proves that a router is applying the rule. Event responses distinguish local
+outcomes the same way: `accepted` or `extended` names created or extended
+intent, while `awaiting_corroboration` names only a recorded event with no rule.
 
 ### Withdrawal and expiry
 

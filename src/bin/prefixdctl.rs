@@ -45,7 +45,7 @@ struct Cli {
     session_cookie: Option<String>,
 
     /// Output format
-    #[arg(short, long, default_value = "table")]
+    #[arg(short, long, global = true, default_value = "table")]
     format: OutputFormat,
 
     #[command(subcommand)]
@@ -523,6 +523,39 @@ struct HealthResponse {
     /// Absent from controllers that predate the backlog read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     withdrawal_backlog: Option<WithdrawalBacklogHealth>,
+    /// Stable degraded reasons; empty unless `status` is degraded.
+    #[serde(default)]
+    reasons: Vec<HealthReason>,
+    /// Router session summary; absent from older controllers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    router_sessions: Option<RouterSessionsHealth>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct HealthReason {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RouterSessionsHealth {
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configured: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disabled: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    established: Option<usize>,
+    #[serde(default)]
+    down: Vec<RouterDownPeer>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RouterDownPeer {
+    peer: String,
+    state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1476,6 +1509,44 @@ async fn cmd_diversions(client: &Client, command: DiversionCommands) -> Result<(
 /// How long `status` waits for the operation mode, response body included.
 const SETTINGS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+fn router_session_lines(sessions: &RouterSessionsHealth) -> Vec<String> {
+    match sessions.status.as_str() {
+        "observed" => {
+            let configured = sessions.configured.unwrap_or(0);
+            let disabled = sessions.disabled.unwrap_or(0);
+            let established = sessions.established.unwrap_or(0);
+            let enabled = configured.saturating_sub(disabled);
+            let mut lines = vec![format!(
+                "  Router sessions: {established}/{enabled} established ({disabled} disabled)"
+            )];
+            if enabled > 0 && established == 0 {
+                lines.push("  No router session established".into());
+            }
+            for down in &sessions.down {
+                let name = down
+                    .description
+                    .as_deref()
+                    .filter(|description| !description.is_empty())
+                    .unwrap_or(&down.peer);
+                lines.push(format!(
+                    "  ○ Router {} is not connected ({})",
+                    human_text(name),
+                    human_text(&down.state)
+                ));
+            }
+            let more = enabled.saturating_sub(established).saturating_sub(32);
+            if more > 0 {
+                lines.push(format!("  and {more} more"));
+            }
+            lines
+        }
+        "no_peers" => vec!["  No BGP peers configured".into()],
+        "unknown" => vec!["  Router session state unknown".into()],
+        "error" => vec!["  Router session state unavailable".into()],
+        _ => vec!["  Router session state unknown".into()],
+    }
+}
+
 async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliError> {
     let mut health: HealthResponse = client.get("/v1/health/detail").await?;
     // The mode is extra context: an unreadable one never hides the health
@@ -1507,6 +1578,9 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
         }
         OutputFormat::Table => {
             println!("Status: {}", health.status);
+            for reason in &health.reasons {
+                println!("Reason: {}: {}", reason.code, reason.message);
+            }
             println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
             match health.active_mitigations {
                 Some(count) => println!("Active Mitigations: {count}"),
@@ -1581,6 +1655,11 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             }
             println!();
             println!("BGP Sessions:");
+            if let Some(sessions) = &health.router_sessions {
+                for line in router_session_lines(sessions) {
+                    println!("{line}");
+                }
+            }
             if let Err(error) = health.require_peer_observation() {
                 println!("  {error}");
             } else if health.bgp_sessions.is_empty() {
@@ -1893,7 +1972,7 @@ async fn cmd_mitigations(
         }
 
         MitigationCommands::Withdraw { id, reason, .. } => {
-            cmd_withdraw_mitigation(client, &id, reason).await?;
+            cmd_withdraw_mitigation(client, &id, reason, format).await?;
         }
     }
 
@@ -1927,6 +2006,7 @@ async fn cmd_withdraw_mitigation(
     client: &Client,
     id: &str,
     reason: String,
+    format: OutputFormat,
 ) -> Result<(), CliError> {
     let path = format!("/v1/mitigations/{id}/withdraw");
     let body = serde_json::json!({ "reason": reason });
@@ -1974,7 +2054,14 @@ async fn cmd_withdraw_mitigation(
             answer["operation_id"].as_str(),
         ) {
             (reqwest::StatusCode::OK, Some("withdrawn" | "expired"), None) => {
-                println!("Withdrawn mitigation {}", human_text(id));
+                match format {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                    }
+                    OutputFormat::Table => {
+                        println!("Withdrawn mitigation {}", human_text(id));
+                    }
+                }
                 return Ok(());
             }
             (
@@ -1982,6 +2069,9 @@ async fn cmd_withdraw_mitigation(
                 Some(last @ ("active" | "escalated")),
                 Some(operation),
             ) if answer["withdrawal"] == "pending" && uuid::Uuid::parse_str(operation).is_ok() => {
+                if matches!(format, OutputFormat::Json) {
+                    println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                }
                 return Err(CliError::failure(format!(
                     "withdrawal pending for {} (operation_id {operation}). Saved; prefixd retries until completion. Don't create the rule again. Last known status: {last}.",
                     human_text(id)
@@ -2630,6 +2720,34 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_router_sessions_reports_down_peers_beyond_the_cap() {
+        let down = (0..32)
+            .map(|index| RouterDownPeer {
+                peer: format!("192.0.2.{}", index + 1),
+                state: "active".into(),
+                description: None,
+            })
+            .collect();
+        let lines = router_session_lines(&RouterSessionsHealth {
+            status: "observed".into(),
+            configured: Some(40),
+            disabled: Some(0),
+            established: Some(0),
+            down,
+        });
+        assert_eq!(lines[0], "  Router sessions: 0/40 established (0 disabled)");
+        assert_eq!(lines[1], "  No router session established");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("  ○ Router "))
+                .count(),
+            32
+        );
+        assert_eq!(lines.last().unwrap(), "  and 8 more");
+    }
 
     #[test]
     fn human_output_escapes_controls_and_keeps_unicode() {
@@ -4110,7 +4228,9 @@ mod tests {
     ) -> (Result<(), CliError>, Vec<String>) {
         let (base, requests, server) = one_response_server(status, body).await;
         let client = Client::new(base, None).unwrap();
-        let result = cmd_withdraw_mitigation(&client, id, "false positive".into()).await;
+        let result =
+            cmd_withdraw_mitigation(&client, id, "false positive".into(), OutputFormat::Table)
+                .await;
         server.abort();
         let _ = server.await;
         (result, requests.lock().unwrap().clone())
@@ -4245,7 +4365,8 @@ mod tests {
             // The entire POST arrived, but the client receives no response.
         });
         let client = Client::new(format!("http://{addr}"), None).unwrap();
-        let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+        let result =
+            cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into(), OutputFormat::Table).await;
         server.await.unwrap();
         let message = cli_error(result, 3);
         assert!(message.contains("request failed"), "{message}");
@@ -4271,7 +4392,9 @@ mod tests {
             let (base, server) =
                 body_response_server(status, reason, raw, content_length, false).await;
             let client = Client::new(base, None).unwrap();
-            let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+            let result =
+                cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into(), OutputFormat::Table)
+                    .await;
             server.abort();
             let _ = server.await;
             let message = cli_error(result, expected_exit);
@@ -4329,7 +4452,9 @@ mod tests {
             let (base, server) =
                 body_response_server(status, reason, b"raw-server-detail", 100, false).await;
             let client = Client::new(base, None).unwrap();
-            let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+            let result =
+                cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into(), OutputFormat::Table)
+                    .await;
             server.abort();
             let message = cli_error(result, exit);
             assert!(!message.contains("raw-server-detail") && !message.contains("not saved"));

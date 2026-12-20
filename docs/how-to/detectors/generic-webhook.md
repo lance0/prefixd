@@ -144,13 +144,17 @@ prefixd resolves the mapping in order:
 5. **`confidence_scale: 100`** divides the extracted `score` (87) to produce `0.87`.
 6. **`source_id_prefix`** prepends `radware-` to `alert-12345` for the event ID.
 
-The adapter then calls the standard `handle_ban` path, which runs guardrails, correlation, and FlowSpec announcement exactly as if the event had come from the native API.
+The adapter then calls the standard `handle_ban` path, which runs guardrails, correlation, and FlowSpec announcement exactly as if the event had come from the native API. If a ban's confidence is missing or null, or the mapped `score` is absent, it counts as 0.0; when that leaves the signal group below its effective thresholds, the item is processed with `status: "awaiting_corroboration"` and a `reason`, not `status: "error"`.
 
 Map each port field to one array of JSON integers, such as `[53, 123]`,
 not `"53,123"` or `["53", "123"]`. Use `$.ports`, not `$.ports[*]`.
 A missing field, `null` or `[]` reports no ports and can produce a rule
 without a port match. An invalid entry rejects the entire ban, not just
-that entry. Unbans ignore both port fields.
+that entry. Unbans ignore both port fields. For detector action bans,
+destination ports follow the [destination-port selection and
+splitting rules](../../reference/api.md#destination-ports-and-splitting).
+Resending with a new event ID and the same report omits the same ports again;
+only a manual rule or a shorter report covers omitted ports.
 
 ### 4. Verify
 

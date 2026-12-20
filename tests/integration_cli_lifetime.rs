@@ -841,46 +841,46 @@ async fn cli_status_bounds_a_stalled_mode_read() {
     }
 }
 
+async fn run_cli(api: &str, args: &[&str]) -> (Option<i32>, String, String) {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+            .args(["--api", api])
+            .args(args)
+            .env_remove("PREFIXD_TOKEN")
+            .env_remove("PREFIXD_TOKEN_FILE")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .env_remove("PREFIXD_API_TOKEN")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("prefixdctl finishes")
+    .unwrap();
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
+async fn run_against(app: Router, args: &[&str]) -> (Option<i32>, String, String) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = run_cli(&api, args).await;
+    server.abort();
+    let _ = server.await;
+    result
+}
+
 /// `prefixdctl` maps the response status or transport failure to its exit code.
 /// The response text never chooses the code; `update check` keeps exit 1 for
 /// every failure; `status` and preview/create commands use the request that
 /// failed.
 #[tokio::test]
 async fn cli_exit_codes_follow_response_status_and_transport_failures() {
-    async fn run_cli(api: &str, args: &[&str]) -> (Option<i32>, String, String) {
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
-                .args(["--api", api])
-                .args(args)
-                .env_remove("PREFIXD_TOKEN")
-                .env_remove("PREFIXD_TOKEN_FILE")
-                .env_remove("PREFIXD_SESSION_COOKIE")
-                .env_remove("PREFIXD_API_TOKEN")
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .expect("prefixdctl finishes")
-        .unwrap();
-        (
-            output.status.code(),
-            String::from_utf8(output.stdout).unwrap(),
-            String::from_utf8(output.stderr).unwrap(),
-        )
-    }
-
-    async fn run_against(app: Router, args: &[&str]) -> (Option<i32>, String, String) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let result = run_cli(&api, args).await;
-        server.abort();
-        let _ = server.await;
-        result
-    }
-
     let app = Router::new().route(
         "/v1/safelist",
         get(|| async { Json(serde_json::json!([])) }),
@@ -1008,4 +1008,120 @@ async fn cli_exit_codes_follow_response_status_and_transport_failures() {
         );
         assert_eq!(*calls.lock().unwrap(), calls_expected);
     }
+}
+
+/// `-f json` prints the validated withdrawal answer on stdout for both the
+/// terminal `200` and the pending `202`, while failures keep their exit codes,
+/// print nothing on stdout and never echo unrelated server body fields.
+#[tokio::test]
+async fn cli_withdraw_prints_json_answer_and_preserves_exit_codes() {
+    let id = "7f72a903-63d1-4a4a-a5db-0517e0a7df1d";
+    let operation = "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f";
+
+    fn withdraw_route(path: &str, status: StatusCode, body: serde_json::Value) -> Router {
+        Router::new().route(
+            path,
+            post(move || {
+                let body = body.clone();
+                async move { (status, Json(body)) }
+            }),
+        )
+    }
+
+    let path = format!("/v1/mitigations/{id}/withdraw");
+    let args = [
+        "--format",
+        "json",
+        "mitigations",
+        "withdraw",
+        id,
+        "--reason",
+        "false positive",
+    ];
+
+    let done = serde_json::json!({
+        "mitigation_id": id,
+        "status": "withdrawn",
+        "withdrawn_at": "2026-01-18T10:31:00Z"
+    });
+    let app = withdraw_route(&path, StatusCode::OK, done.clone());
+    let (code, stdout, stderr) = run_against(app, &args).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&stdout).unwrap(),
+        done,
+        "{stdout}"
+    );
+
+    let pending = serde_json::json!({
+        "mitigation_id": id,
+        "status": "active",
+        "withdrawal": "pending",
+        "operation_id": operation,
+        "requested_at": "2026-01-18T10:31:20Z",
+        "actor": "alice",
+        "reason": "alice: false positive"
+    });
+    let app = withdraw_route(&path, StatusCode::ACCEPTED, pending.clone());
+    let (code, stdout, stderr) = run_against(
+        app,
+        &[
+            "mitigations",
+            "withdraw",
+            id,
+            "--reason",
+            "false positive",
+            "-f",
+            "json",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(1), "{stderr}");
+    let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(printed, pending, "{stdout}");
+    assert_eq!(printed["operation_id"], operation);
+    assert!(stderr.contains("withdrawal pending"), "{stderr}");
+
+    for (status, body, exit, label) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "withdrawal": "unknown",
+                "code": "withdrawal_unknown",
+                "error": "Withdrawal outcome unknown. Check the mitigation and audit before retrying.",
+                "untrusted": "raw-server-detail"
+            }),
+            1,
+            "withdrawal outcome unknown",
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({
+                "withdrawal": "not_saved",
+                "code": "withdrawal_not_saved",
+                "error": "Withdrawal not saved. No deletion was sent.",
+                "untrusted": "raw-server-detail"
+            }),
+            1,
+            "withdrawal not saved",
+        ),
+    ] {
+        let app = withdraw_route(&path, status, body);
+        let (code, stdout, stderr) = run_against(app, &args).await;
+        assert_eq!(code, Some(exit), "{status}: {stderr}");
+        assert!(stdout.is_empty(), "{status}: {stdout}");
+        assert!(stderr.contains(&status.as_u16().to_string()), "{stderr}");
+        assert!(stderr.contains(label), "{stderr}");
+        assert!(!stderr.contains("raw-server-detail"), "{stderr}");
+    }
+
+    let raw_app = Router::new().route(
+        &path,
+        post(|| async { (StatusCode::OK, "raw-server-detail") }),
+    );
+    let (code, stdout, stderr) = run_against(raw_app, &args).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("withdrawal outcome unknown"), "{stderr}");
+    assert!(!stderr.contains("raw-server-detail"), "{stderr}");
 }

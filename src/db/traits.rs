@@ -158,6 +158,14 @@ pub struct MitigationListRow {
     pub withdrawal_pending: Option<PendingWithdrawal>,
 }
 
+/// Active mitigation totals for health: all active rows and those whose
+/// stored origin is not dry-run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActiveMitigationCounts {
+    pub total: u32,
+    pub non_dry_run: u32,
+}
+
 #[async_trait]
 pub trait RepositoryTrait: Send + Sync {
     async fn list_diversions(&self, _pop: &str) -> Result<Vec<crate::scrubber::Diversion>> {
@@ -467,6 +475,15 @@ pub trait RepositoryTrait: Send + Sync {
     async fn count_active_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_by_pop(&self, pop: &str) -> Result<u32>;
     async fn count_active_global(&self) -> Result<u32>;
+    /// One bounded read for health: active rows and active non-dry-run rows
+    /// for this POP.
+    async fn count_active_health(&self, _pop: &str) -> Result<ActiveMitigationCounts> {
+        let total = self.count_active_global().await?;
+        Ok(ActiveMitigationCounts {
+            total,
+            non_dry_run: total,
+        })
+    }
     /// Active FlowSpec rows only, for preflight; admission rechecks under its lock.
     async fn count_active_flowspec_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32>;

@@ -221,6 +221,13 @@ export const withdrawDiversion = (id: string, reason: string) => fetchApi<Scrubb
 // Cache for deduplicating in-flight requests (client-swr-dedup pattern)
 const requestCache = new Map<string, Promise<unknown>>()
 
+/** Drop in-flight mitigation reads so post-mutation revalidation cannot reuse an older response. */
+export function invalidateMitigationRequestCache() {
+  for (const key of requestCache.keys()) {
+    if (key.startsWith(`${API_BASE}/v1/mitigations`)) requestCache.delete(key)
+  }
+}
+
 // Debounce auth-expired events: only dispatch once per 2s window
 let authExpiredTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -524,6 +531,25 @@ export interface PublicHealthResponse {
   auth_mode: string
 }
 
+export interface HealthReason {
+  code: string
+  message: string
+}
+
+export interface RouterDownPeer {
+  peer: string
+  state: string
+  description?: string
+}
+
+export interface RouterSessionsHealth {
+  status: "observed" | "no_peers" | "unknown" | "error"
+  configured?: number
+  disabled?: number
+  established?: number
+  down?: RouterDownPeer[]
+}
+
 export interface HealthResponse {
   status: string
   mode?: "dry-run" | "enforced"
@@ -596,6 +622,10 @@ export interface HealthResponse {
       unexported: ({ mitigation_id: string; prefix: string } & ExportWarning)[]
     }
   }
+  /** Stable degraded causes; empty unless status is degraded. */
+  reasons?: HealthReason[]
+  /** Configured router session summary from the same fresh peer read. */
+  router_sessions?: RouterSessionsHealth
   // True only after successful observation of at least one peer, all established.
   bgp_session_up: boolean
 }
@@ -635,7 +665,7 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
     if (fresh) return request
 
     const promise = request.finally(() => {
-      requestCache.delete(cacheKey)
+      if (requestCache.get(cacheKey) === promise) requestCache.delete(cacheKey)
     })
 
     requestCache.set(cacheKey, promise)
@@ -746,10 +776,18 @@ export async function getHealth(): Promise<PublicHealthResponse> {
 export async function getHealthDetail(): Promise<HealthResponse> {
   const data = await fetchApi<Omit<HealthResponse, 'bgp_session_up'>>("/v1/health/detail")
   const sessions = Object.values(data.bgp_sessions ?? {})
+  const router = data.router_sessions
+
+  const bgpSessionUp = router
+    ? router.status === "observed"
+      && (router.configured ?? 0) - (router.disabled ?? 0) > 0
+      && (router.established ?? 0) === (router.configured ?? 0) - (router.disabled ?? 0)
+      && (router.down ?? []).length === 0
+    : data.gobgp.status === "connected" && sessions.length > 0 && sessions.every((s) => s === "established")
 
   return {
     ...data,
-    bgp_session_up: data.gobgp.status === "connected" && sessions.length > 0 && sessions.every((s) => s === "established"),
+    bgp_session_up: bgpSessionUp,
   }
 }
 

@@ -555,11 +555,15 @@ async fn ban_correlation_timeouts_keep_corroboration_and_attach_atomically() {
     assert_eq!((outcome.as_deref(), ids.len()), (Some("failed"), 0));
     let (status, answer) = post(&ban.app, "/v1/events", body).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-    let (_, outcome, _, ids) = event_row(&ban.pool, "corr-group").await.unwrap();
+    let (_, outcome, reason, ids) = event_row(&ban.pool, "corr-group").await.unwrap();
+    assert_eq!(answer["status"], "awaiting_corroboration");
     assert_eq!(
-        (outcome.as_deref(), ids.len()),
-        (Some("awaiting_corroboration"), 0)
+        answer["reason"],
+        "No mitigation: 1 distinct source; minimum 2."
     );
+    assert_eq!(outcome.as_deref(), answer["status"].as_str());
+    assert_eq!(reason.as_deref(), answer["reason"].as_str());
+    assert!(ids.is_empty());
     assert_eq!(ban.speaker.all_adds(), 0);
 
     // The back-reference times out after the membership insert: both roll back.
@@ -1088,6 +1092,54 @@ async fn ban_lost_rule_commit_reply_stays_a_duplicate() {
         // Reconciliation, not the resend, announces the committed rule.
         assert_eq!(ban.speaker.all_adds(), 0, "{case}");
     }
+}
+
+#[tokio::test]
+async fn destination_partial_distinguishes_budget_failure_from_policy_omissions() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let mut settings = ban_settings();
+    settings.guardrails.max_ports = 5;
+    let ban = fixture(settings).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_tail() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN IF (SELECT COUNT(*) FROM mitigations) = 1 THEN
+             PERFORM pg_advisory_xact_lock(743, 7); END IF; RETURN NEW; END $$;
+         CREATE TRIGGER hold_tail BEFORE INSERT ON mitigations
+           FOR EACH ROW EXECUTE FUNCTION hold_tail();",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    let (held, pid) = hold(&ban.pool, "SELECT pg_advisory_xact_lock(743, 7)").await;
+    let mut body = udp_event("destination-partial", "203.0.113.50");
+    body["top_dst_ports"] = json!([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let (logs, _capture) = capture_timeouts();
+    let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body));
+    until_blocked(&ban, &mut call, pid, "%INSERT INTO mitigations%").await;
+    let (status, answer) = expire(
+        &mut call,
+        SPENDABLE,
+        ("admit_mitigation", "prepare"),
+        &logs,
+        held,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let notice = answer["warning"].as_str().unwrap();
+    assert!(
+        notice.contains("created [1, 2, 3, 4, 5]") && notice.contains("unconfirmed [6, 7, 8]"),
+        "{notice}"
+    );
+    assert!(
+        notice.contains(RESEND_NOTICE)
+            && notice.contains("omitted by policy")
+            && notice.contains("[9]"),
+        "{notice}"
+    );
+    assert_eq!(answer["rules"][1]["reason"], public_database_error());
+    let (_, _, reason, ids) = event_row(&ban.pool, "destination-partial").await.unwrap();
+    assert_eq!(ids.len(), 1);
+    assert!(reason.unwrap().contains(notice));
 }
 
 #[tokio::test]

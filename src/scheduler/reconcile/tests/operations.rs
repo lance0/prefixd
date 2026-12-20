@@ -137,6 +137,7 @@ async fn peer_scrape_retains_one_complete_observation_during_replacement() {
         name: name.into(),
         address: "192.0.2.1".into(),
         state,
+        ..PeerStatus::default()
     };
     speaker(
         &state,
@@ -304,6 +305,7 @@ async fn empty_and_idle_are_successes_and_export_inventory_is_not_a_pass_failure
             name: "test".into(),
             address: "192.0.2.1".into(),
             state: crate::bgp::SessionState::Idle,
+            ..PeerStatus::default()
         }],
     ] {
         let repo = Arc::new(MockRepository::new());

@@ -18,6 +18,13 @@ order without repeats. Events keep the list as the detector sent it. Existing
 rules keep their original terms even when extended, so the controller can
 withdraw the exact route it announced. No database rewrite is needed.
 
+### Destination-port splitting and rates
+
+Detector bans that got `422 too many ports` and installed nothing can now get `202` and install
+up to `ceil(8 / max_ports)` rules (two quota slots by default, eight at `max_ports: 1`).
+Review alerts on `422`, `prefixd_guardrail_rejections_total{reason="TooManyPorts"}` and
+`prefixd_events_rejected_total{reason="guardrail"}`: these [split bans](../reference/api.md#destination-ports-and-splitting) no longer count as port-limit rejections.
+
 ### Check webhook port formats
 
 Check `fields.top_dst_ports` and `fields.top_src_ports` against a real ban
@@ -25,6 +32,31 @@ before upgrading. Each JSONPath must select one array of integers from 0 to
 65535, not text or several values. An invalid list now rejects that ban
 instead of losing the port restriction. Check `results[].error` even on HTTP
 200. See the [generic webhook example](detectors/generic-webhook.md).
+
+### Handle awaiting_corroboration in detector clients
+
+If your client matches `accepted`, handle `awaiting_corroboration` separately.
+The controller recorded the event but created or extended no mitigation.
+Read `reason` for the unmet thresholds. Check each batch or adapter result:
+the HTTP codes and ingestion counts have not changed. Do not retry
+`awaiting_corroboration`. Without a stable event ID, a repeat adds another
+observation and can change the group's score.
+
+Keep the shipped `min_sources: 1` and `confidence_threshold: 0.5` for one
+trusted detector. It can qualify alone with a score of at least 0.5 on its
+first event. Lowering the minimum to zero would also let an omitted, null or
+explicit zero score qualify alone. The bundled FastNetMon script sends 0.9
+and already logs the [response](../reference/api.md#ingest-attack-event)
+as `NO_MITIGATION` when no mitigation ID comes back.
+
+### Check playbook correlation overrides
+
+Before upgrading, run `prefixd --check --config <dir>`. In `playbooks.yaml`,
+set each `correlation.min_sources` to at least 1 and each
+`correlation.confidence_threshold` to a finite number from 0.0 through 1.0,
+or omit the field to inherit the global value. Startup and reload now reject
+invalid overrides and name the playbook. A failed reload keeps the running
+configuration.
 
 ### Withdrawal answers
 
@@ -103,6 +135,29 @@ POP and speaker target, shared by its active and standby controllers. See
 Upgrade the controllers first. Then copy the new alert rules and operations
 dashboard into place and reload Prometheus. The new controller-based
 operational alerts stay silent against an old controller without the new gauges.
+
+### Review router session health
+
+Detailed health now reports `degraded` with a stable `reasons` list when an
+active enforced controller has active non-dry-run mitigations for this
+controller's POP and any enabled router peer is not Established; previously a
+peer that read correctly while down did not affect health. The
+`router_session_down` check counts only this controller's POP, while
+`active_mitigations` stays global across POPs. One down peer among several is
+enough. Disabled
+peers do not count, and configured-but-never-up peers are ordinary
+non-Established rows. The response adds `router_sessions` (counts and a capped
+sorted list of down peers with their state/description) from the existing
+fresh bounded peer read; `unknown`, `error` and `no_peers` are distinct and
+counters are absent for `unknown`/`error`. With no active non-dry-run
+mitigations, status stays healthy but the dashboard and `prefixdctl status`
+show "No router session established". Standby and dry-run status rules are
+unchanged; `/v1/health` and `/v1/ready` are unchanged. Export evidence is marked
+historical/stale when a listed peer leaves Established after the read (with a
+two-second rounding/clock allowance toward continuity), and health may stay
+degraded until the next pass. Existing documented peer alert examples already
+use `for: 1m`; no new paging alert is added here. See
+[health detail](../reference/api.md#health-detail-authenticated).
 
 ### Check speaker support and blackhole playbooks
 

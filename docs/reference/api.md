@@ -203,8 +203,8 @@ Content-Type: application/json
 | `vector` | string | yes | Attack type: `udp_flood`, `syn_flood`, `ack_flood`, `icmp_flood`, `udp_amplification`, `unknown` |
 | `bps` | integer | no | Bits per second |
 | `pps` | integer | no | Packets per second |
-| `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0 toward the signal group's confidence. With the shipped settings, a first ban without it is `accepted` with a null `mitigation_id` |
-| `top_dst_ports` | array | no | Destination ports involved. prefixd removes repeats and sorts the ports of the rule; the event keeps the list as sent. Ports outside the service's allowed ports are removed first. If the rule then has more than `guardrails.max_ports` distinct ports (default 5), the event returns 422 and creates no mitigation |
+| `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0. With the shipped settings, a first ban without it returns `awaiting_corroboration` with a `reason` and null `mitigation_id` |
+| `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
 | `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
@@ -232,10 +232,12 @@ different POPs. A failed attempt with no admitted mitigation can retry;
 a final refusal cannot. If the selected mitigation changes or starts withdrawal
 while extension waits on storage, or ownership is still pending withdrawal, the
 response is `503` and the unapplied event can retry after cleanup. If no rule
-was admitted, a server error takes precedence over an earlier rule's permanent
-refusal so that recovery remains possible. Once any rule commits, a partial multi-rule admission
-is terminal for that ID, and retries neither extend those rules nor create
-remaining ones. Unconfirmed announcements belong to reconciliation.
+was admitted, the ranked error applies (the first `503`, else the first other
+5xx, else the first 4xx, in admission order), so a server error takes precedence
+over an earlier rule's permanent refusal and recovery remains possible. Once
+any rule commits, a partial multi-rule admission is terminal for that ID, and
+retries neither extend those rules nor create remaining ones. Unconfirmed
+announcements belong to reconciliation.
 
 Migration 026 stores the original admission POP only for new bans. The field
 is internal and immutable; it is never inferred for historical rows. A historical incomplete
@@ -243,6 +245,81 @@ or failed attempt without committed mitigation IDs returns a distinct `409`
 conflict: its admission outcome is unknown. Inspect the event, mitigations and
 audit before authorizing any new admission with a new ID; that response has no
 `event_outcome` claiming completion.
+
+### Destination ports and splitting
+
+A ban that returns `awaiting_corroboration` stops before rule admission.
+It records the reported ports but has no `rules` or omission `warning`.
+
+For a detector ban whose selected playbook step is an explicit destination
+action (`discard` or `police`, not a multi-rule `rules` step), destination
+ports are selected and split across rules:
+
+1. Intersect the reported `top_dst_ports` with the service's
+   [allowed ports](configuration.md#allowed-ports) for the protocol. An omitted
+   or empty service list leaves them unchanged. If a nonempty report has no
+   allowed port, the event is refused with the existing `NoAllowedPorts`
+   guardrail; missing event ports are never supplied by the service.
+2. Walk the eligible ports in reported order and keep the first eight distinct
+   ports. Repeats and service-denied ports do not consume a slot and are not
+   listed as omitted. Eligible distinct ports after the first eight are omitted
+   by policy.
+3. Sort the selected ports ascending and pack them left to right into
+   consecutive nonempty chunks of at most `guardrails.max_ports` (default 5).
+   After intersection, a `max_ports` of 0 refuses a nonempty destination list.
+
+At the default, ports 1–6 produce `[1, 2, 3, 4, 5]` and `[6]`. Reporting
+the same set in reverse order extends both. Adding 7 extends the first rule,
+creates `[6, 7]` and leaves `[6]` to expire. Only exact scopes extend.
+Reordering more than eight eligible ports can change the selected set.
+
+Each chunk is admitted on its own under the existing guardrails, quotas,
+creation rate and immutable withdrawal rules. The chunk containing the earliest
+reported eligible port is admitted first, then the remaining chunks by their
+earliest reported member. All rules of the ban share the same five-second
+database budget; a destination split has no additional per-event rule cap
+beyond `ceil(8 / max_ports)` for positive caps. Every rule consumes one slot in
+each active quota. Partial admission is accepted: the response is `202` when at
+least one rule is created or extended. When every chunk is refused, the response
+is the ranked error: the first `503`, else the first other 5xx, else the first
+4xx, in admission order.
+
+For a `police` step, the step's `rate_bps` is divided by the number of planned
+destination chunks. Each chunk's share is the quotient rounded down to a rate
+exactly representable by the speaker's wire encoding. If that per-rule share is
+below the smallest encodable rate, 1 bit/s, admission is refused as an invalid
+action (`InvalidAction`); it does not report a zero configured rate. A
+chunk refused by policy or quota does not reallocate its share. Existing scopes
+retain their original rate when extended. New events, or changing port lists,
+can create additional rules while old rules remain live, so the combined rate
+can exceed one step rate; prefixd has no cross-event rule or rate budget.
+
+Rules do not multiply actions: an explicit destination action and a multi-rule
+source-port step are alternatives, and no source × destination product is
+created. Fragment rules are never split. The `udp_amplification` fallback to an
+action step may split destination ports as above; source-port library groups
+are unchanged.
+
+A `202` with omitted ports includes this text in `warning`:
+`destination ports omitted by policy (first 8 distinct eligible ports only): [..]`.
+A new event ID with the same report omits the same ports. To cover them,
+create a manual rule or send a shorter report that includes them.
+
+For partial admission the same warning lists the ports created, extended,
+refused or unconfirmed. If all chunks fail, the error response has no
+`warning`. The stored `outcome_reason` includes the omissions alongside
+the ranked error or partial coverage when that write succeeds.
+
+Manual creation is unchanged: manual `dst_ports` above `max_ports` returns 422
+and manual rules are never split. A static playbook source-port list with more
+than `max_ports` distinct ports is refused at configuration load, reload or
+playbook edit, not per event. Opted-in detector prefix rules use the same
+destination selection and splitting while retaining prefix bounds, whole-prefix
+ownership, safelist, protocol and `require_top_ports` safeguards.
+
+Stored rules and events are not rewritten. Existing rules, including legacy
+lists above the current `max_ports`, keep their original scope, rate and
+withdrawal intent until withdrawn or expired.
 
 ### Detector prefix events
 
@@ -335,7 +412,8 @@ the explicit-port intersection.
       "scope_hash": "…",
       "scope": { "dst_prefix": "203.0.113.10/32" },
       "action_type": "police",
-      "mitigation_id": "7f72a903-63d1-4a4a-a5db-0517e0a7df1d"
+      "mitigation_id": "7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
+      "rate_bps": 10000000
     }
   ],
   "status": "accepted"
@@ -345,24 +423,61 @@ the explicit-port intersection.
 `mitigation_ids` lists every mitigation the request created, extended or
 withdrew, in admission priority order; it is `[]` when there are none.
 `mitigation_id` is its first entry, or `null` when the list is empty (unowned
-victim, unmet correlation, or no playbook). `rules` reports
-each rule a ban evaluated, in admission priority order, with `outcome` `created`,
-`extended` or `rejected` (with a `reason`); it is omitted when no rule was
-evaluated, for example on the unban path or with no playbook.
+victim, unmet corroboration, or no playbook). `rules` reports each rule a ban
+evaluated, in admission priority order; it is omitted when no rule was
+evaluated, for example on the unban path or with no playbook. Each entry carries
+`outcome` (`created`, `extended` or `rejected`), `scope_hash`, the canonical
+`scope` (including `dst_ports` when matched), `action_type` and, for created or
+extended rules, `mitigation_id`. A successful `police` rule also carries the
+actual `rate_bps` applied, including a divided destination-chunk share. A
+rejected rule carries `reason`; an active-quota refusal also carries
+`quota_type` (`customer`, `pop`, `global`, `blackhole_pop` or
+`blackhole_global`). See
+[destination ports and splitting](#destination-ports-and-splitting).
 
-`warning` is present when a ban created or extended at least one rule and
-another one failed with a server error: the database failed, a withdrawal is
-pending at the rule's route, or the controller lost its fence. It gives the
-number of rules that failed this way; a rule that a quota or guardrail refused
-is only in `rules`. The missing rules are not created by a resend of the same
-event; create them by hand or send a new event ID. For an event without an
-`event_id`, send the event again. A rule counted there may still exist, for
-example when only the commit acknowledgment was lost, so check the active
-mitigations first. A server warning says the same. So does the stored
-`outcome_reason`, if that write succeeds: it can fail with the same database,
-and a controller that lost its fence does not write it.
-`POST /v1/events/batch`, `POST /v1/signals/alertmanager` and
-`POST /v1/signals/webhook/{name}` return `warning` on each result.
+`warning` appears only if at least one rule was created or extended. It combines
+[omitted ports or partial destination coverage](#destination-ports-and-splitting)
+with the count of rules affected by server errors, as applicable. Other quota
+and guardrail refusals appear in `rules`.
+
+Missing rules reported in a server-error notice are not created by a resend of
+the same event ID; create them by hand or send a new event ID. For an event
+without an `event_id`, send the event again. A rule counted in a server-error
+notice may still exist, for example when only the commit acknowledgment was
+lost, so check the active mitigations first. A server warning says the same. So
+does the stored `outcome_reason`, if that write succeeds: it can fail with the
+same database, and a controller that lost its fence does not write it.
+`POST /v1/events/batch` and `POST /v1/signals/webhook/{name}` include `rules`
+and `warning` on each result when present; `POST /v1/signals/alertmanager`
+includes `warning` when present.
+
+`reason` is present only when `status` is `awaiting_corroboration`; it is
+omitted for every other status. It says which corroboration comparisons failed
+for the signal group after this event was included, with no source names,
+weights, group IDs or configuration values beyond the effective minimum. The
+group confidence is the weighted, time-decay-adjusted value, and the minimum is
+the effective playbook override when one exists. Numbers use the shortest form
+that round-trips the stored `f32`, not two-decimal rounding. When this event
+sent no `confidence` (the field was missing or null), the reason adds
+`confidence not sent, counts as 0.0;` before the group comparison; an explicit
+`0.0` is sent and does not add that clause. Examples:
+
+- Missing confidence: `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.`
+- Confidence below the minimum: `No mitigation: group confidence 0.0 is below the minimum 0.5.`
+- Too few sources: `No mitigation: 1 distinct source; minimum 2.` (`sources` when the count is not one)
+- Both: `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5; 1 distinct source; minimum 2.`
+
+`awaiting_corroboration` records the event without creating or extending a
+rule. It has no `announcement_outcome`, `error` or `warning`. The single-event
+and FastNetMon routes return `202`. Batch counts it as accepted; Alertmanager
+and generic webhooks count it as processed. A sibling can still cause a batch
+`207` or adapter `503`.
+
+Do not retry `awaiting_corroboration`. When prefixd saves that outcome, it
+records the same `reason` as `outcome_reason`. Repeating the same source and
+event ID on `/v1/events` then returns `409`. A `202` does not guarantee that
+the outcome write succeeded. If it failed, prefixd can re-evaluate the ban.
+Without a stable ID, a repeat counts as a new observation.
 
 **Database limit:** all rules of one ban share five seconds of database work
 under the lifecycle lock: the lookup by event ID, ownership, safelist and quota
@@ -402,6 +517,7 @@ A `udp_amplification` event carries the reflected service in `top_src_ports`:
   "victim_ip": "203.0.113.10",
   "vector": "udp_amplification",
   "top_src_ports": [123, 389, 4444],
+  "confidence": 0.9,
   "action": "ban"
 }
 ```
@@ -423,15 +539,25 @@ ranked member. Other static rules retain their relative playbook order.
 `mitigation_ids` and `rules` follow this admission order. Chunk contents and
 scope identities remain unchanged when detector rankings change.
 
+If correlation leaves the signal group below its effective source count or
+confidence threshold, no rule is evaluated and the response is
+`awaiting_corroboration` with its `reason`, as for any other ban.
+
 Each rule is admitted on its own: guardrails, quotas and the new-mitigation
 rate apply per rule, so one rule can be created while another is rejected. The
-response is `202` when at least one rule was created or extended; otherwise it
-is the first rule's error, as for a single rule. Each rule outcome includes
-`scope_hash`, the canonical `scope` and `action_type`; a quota refusal also
-includes `quota_type` (`customer`, `pop`, `global`, `blackhole_pop` or
-`blackhole_global`). `status` is `accepted` when any
+response is `202` when at least one rule was created or extended; when every
+rule is refused, the response is the ranked error: the first `503`, else the
+first other 5xx, else the first 4xx, in admission order. Error responses carry
+no `warning`. Each rule outcome includes
+`scope_hash`, the canonical `scope`, `action_type` and, on created or extended
+rules, `mitigation_id`; a successful `police` rule includes its actual
+`rate_bps`, and a quota refusal also includes `quota_type` (`customer`, `pop`,
+`global`, `blackhole_pop` or `blackhole_global`). `status` is `accepted` when any
 rule was created and `extended` otherwise, and `announcement_outcome` is
-`unconfirmed` when any created rule's announcement was.
+`unconfirmed` when any created rule's announcement was. A `rules` step is an
+alternative to an explicit destination action, so it does not create a source ×
+destination product; a fallback to an action playbook may split destination
+ports.
 
 ```json
 {
@@ -578,13 +704,18 @@ atomic detector ingestion.
 
 Common status values:
 
-- Ban path: `"accepted"`, `"extended"`, `"accepted_no_playbook"`, `"accepted_no_mitigation"`.
-  `"accepted"` alone does not mean a mitigation exists: with correlation
-  enabled, an unmet threshold or source count returns `"accepted"` with
-  `"mitigation_id": null` and `"mitigation_ids": []`.
-  `"accepted_no_mitigation"` means the victim is outside the effective
-  inventory; `"accepted_no_playbook"` means policy produced no action. Check
-  `mitigation_id`, not `status` alone.
+- Ban path: `"accepted"`, `"extended"`, `"accepted_no_playbook"`,
+  `"accepted_no_mitigation"` or `"awaiting_corroboration"`.
+  `"accepted"` means this request created at least one mitigation and
+  `"extended"` means it only extended existing ones; `mitigation_id`,
+  `mitigation_ids` and `rules` identify the local intent, which is not proof of
+  speaker acceptance or router enforcement. `"accepted_no_mitigation"` means
+  the victim is outside the effective inventory; `"accepted_no_playbook"` means
+  policy produced no action. `"awaiting_corroboration"` means the event was
+  recorded in a signal group below its effective source count or confidence
+  threshold: it has `"mitigation_id": null`, `"mitigation_ids": []` and a
+  `reason` naming the failed comparisons. Check the IDs and rule outcomes for
+  intent, not the 2xx status alone.
 - Unban path: `"withdrawn"`, `"unban_deferred"` or `"no_active_mitigation"`
 
 When the matching playbook's step is `action: blackhole`
@@ -629,14 +760,16 @@ Content-Type: application/json
       "victim_ip": "203.0.113.10",
       "vector": "udp_flood",
       "bps": 5000000000,
-      "pps": 500000
+      "pps": 500000,
+      "confidence": 0.95
     },
     {
       "timestamp": "2026-01-15T14:32:01Z",
       "source": "fastnetmon",
       "victim_ip": "203.0.113.11",
       "vector": "syn_flood",
-      "bps": 2000000000
+      "bps": 2000000000,
+      "confidence": 0.95
     }
   ]
 }
@@ -647,7 +780,9 @@ sequentially through validation, deduplication, policy evaluation, event
 storage, correlation and guardrails, then admission and announcement. Partial
 success: if some events fail, the rest are still processed. Each result's
 `status` is the event response status: `accepted`, `extended`,
-`accepted_no_mitigation`, `accepted_no_playbook` or `rejected`.
+`accepted_no_mitigation`, `accepted_no_playbook`, `awaiting_corroboration` or
+`rejected`. A result with `awaiting_corroboration` also carries the same
+`reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
 
 **Response (all accepted — 202):**
 
@@ -683,7 +818,11 @@ success: if some events fail, the rest are still processed. Each result's
 | 401 | Authentication required |
 
 A result whose event created or extended several rules also lists them in
-`mitigation_ids` (omitted when empty).
+`mitigation_ids` (omitted when empty). An `awaiting_corroboration` item counts
+in `accepted` because the event was recorded, not because a rule was created.
+It has a `reason` but no rules. Batch and generic webhook results use the
+[same rule fields, order and warnings as a single event](#ingest-attack-event).
+Alertmanager per-alert results carry no `rules` field.
 
 A result whose intent committed but whose announcement is unconfirmed includes
 `announcement_outcome: "unconfirmed"` and its mitigation ID. It counts as accepted,
@@ -786,9 +925,12 @@ outcome recording or replay. The linked mitigation's current status remains
 authoritative; withdrawal and reconciliation may have changed it later.
 This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
-withdrew (`[]` when none). `outcome_reason` explains an event that did not
-mitigate; for `mitigated`, `extended` and `dry_run` it names the first refused
-rule of a partial admission and is otherwise `null`.
+withdrew (`[]` when none). `outcome_reason` is `null` for a clean admission or
+withdrawal. For `awaiting_corroboration` it matches the response `reason`.
+For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
+partial admission and includes any destination coverage or omissions from
+`warning`. For a refused or failed event it carries the ranked error and any
+policy omissions, even though the error response has no `warning`.
 
 | Outcome | Meaning |
 |---------|---------|
@@ -799,7 +941,7 @@ rule of a partial admission and is otherwise `null`.
 | `safelisted` | The destination is safelisted |
 | `no_playbook` | No playbook matched the event, or the matching playbook has no usable step |
 | `not_owned` | The destination is not in the inventory |
-| `awaiting_corroboration` | Corroboration not met: recorded in a signal group below its corroboration threshold at ingestion. A later event that meets it has its own outcome |
+| `awaiting_corroboration` | Corroboration not met: recorded in a signal group below its effective source count or confidence threshold at ingestion, with the reason in `outcome_reason` and no mitigation. Final for this event ID; a later event that meets the thresholds has its own outcome |
 | `conflict` | Refused because a dry-run simulation, a manual mark, another injection owner or an ownership change holds the match |
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
 | `withdrawn` | A detector `unban` withdrew the ban's mitigations |
@@ -1191,7 +1333,7 @@ event, so the rule is audited under the operator who submitted it.
 | `reason` | string | yes | Reason for the mitigation |
 | `victim_ip` | string | yes | Bare IPv4/IPv6 address or aligned destination CIDR for discard/police; default bounds allow only `/32` and `/128`. Blackholes require a bare host IP |
 | `protocol` | string | conditional | Required for `"discard"` and `"police"`: `"udp"`, `"tcp"`, `"icmp"` (IPv4 protocol 1), `"icmpv6"` (IPv6 protocol 58), or `"any"`; `""` also selects any protocol. Omit for `"blackhole"` |
-| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused. |
+| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused with 422; manual rules are not split. |
 | `src_prefix` | string | no | Same-family source CIDR; requires `guardrails.allow_src_prefix_match`. Host bits are cleared. Discard, police and VPN `mark`; refused for `blackhole`; see [source-prefix matches](#source-prefix-matches) |
 | `src_ports` | array | no | UDP source ports (default `[]`, which means not matched). Discard, police and VPN `mark`; refused for `blackhole`; see [amplification matches](#amplification-matches) |
 | `fragment` | string | no | `"non_first"` matches non-first IP fragments. Discard, police and VPN `mark`; refused for `blackhole` |
@@ -2147,19 +2289,27 @@ it the same way. Resolved alerts ignore the annotation.
 }
 ```
 
+Alertmanager maps no destination ports, and its per-alert results carry no
+`rules` field.
+
 **Per-alert status values:**
 
 | Status | Description |
 |--------|-------------|
-| `accepted` | Event created; check `mitigation_id` to see whether policy admitted one |
+| `accepted` | Event created at least one mitigation; `mitigation_id` names the first |
 | `extended` | Existing mitigation TTL extended |
 | `accepted_no_mitigation` | Victim outside the effective inventory; no mitigation |
 | `accepted_no_playbook` | Policy produced no action |
+| `awaiting_corroboration` | Recorded in a signal group below its effective source count or confidence threshold; no mitigation, and `reason` names the failed comparisons |
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
 | `no_active_mitigation` | A resolved alert found nothing live to withdraw |
 | `error` | Processing failed for this alert (see `error` field), and it counts in `failed` |
+
+An `awaiting_corroboration` alert is included in `processed`, not `failed`, and
+does not by itself change the response from `200`; a retryable sibling still
+produces `503`.
 
 **Error Responses:**
 
@@ -2322,7 +2472,11 @@ stands. TCP and ICMP attacks are never classified as amplification.
 }
 ```
 
-The response uses the same `EventResponse` shape as `POST /v1/events` for compatibility with existing scripts.
+The response uses the same `EventResponse` shape as `POST /v1/events`.
+`awaiting_corroboration` includes a `reason` and null `mitigation_id`.
+FastNetMon maps no destination ports, so there are no destination splits or
+policy omissions. Source-port steps can still produce `rules` and a partial
+admission can carry a `warning`.
 
 **Error Responses:**
 
@@ -2428,6 +2582,15 @@ existing `200` aggregate response with per-item errors.
 }
 ```
 
+An `awaiting_corroboration` item includes its `reason`, counts in `processed`,
+not `failed`, and does not itself trigger a `503` response.
+
+A result reports the first affected `mitigation_id`, not `mitigation_ids`.
+For a split ban, read the IDs from successful `rules` entries. The array uses
+the [same fields and order as the event response](#ingest-attack-event) and
+is omitted when empty, including when corroboration is unmet. `warning` and
+`announcement_outcome` are preserved when present.
+
 **Configuration example** (`configs/correlation.yaml`):
 
 ```yaml
@@ -2529,7 +2692,9 @@ Content-Type: application/json
 
 **Invariant:** A signal group composed entirely of corroborating
 signals never triggers a mitigation, regardless of how high its
-`derived_confidence` climbs. Primary events are required.
+`derived_confidence` climbs. Primary events are required. Corroborator
+responses are unchanged and a corroborator never requests a ban; a later
+primary event is still needed.
 
 ### Get Corroborator Activity
 
@@ -3355,7 +3520,7 @@ unchanged.
   "uptime_seconds": 86400,
   "bgp_sessions": {
     "172.30.30.3": "established",
-    "172.30.31.3": "active"
+    "172.30.31.3": "established"
   },
   "active_mitigations": 12,
   "database": "connected",
@@ -3427,15 +3592,84 @@ unchanged.
       "observed_at": "2026-10-18T12:00:00Z"
     }
   },
+  "router_sessions": {
+    "status": "observed",
+    "configured": 2,
+    "disabled": 0,
+    "established": 2,
+    "down": []
+  },
+  "reasons": [],
   "auth_mode": "credentials"
 }
 ```
 
 | Status | Meaning |
 |--------|---------|
-| `healthy` | Database and supported observations succeeded; observed daemon is ready |
-| `degraded` | Database or supported observation failed, observed daemon is not ready, active export evidence is historical, an active route is committed to no Established peer, or FlowSpec export observation fails or finds no local rule |
-| `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values) |
+| `healthy` | Database and supported observations succeeded; observed daemon is ready; no entry in `reasons` |
+| `degraded` | At least one entry in `reasons`: database/observation failure, daemon not ready, historical or stale export evidence, an active route committed to no Established peer, FlowSpec export read/no-local-route failure, lease failure/overdue, or active enforced non-dry-run mitigations with an enabled router session not Established |
+| `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values); `reasons` is empty |
+
+`reasons` is always present as a list of `{code, message}` entries; it is empty
+unless `status` is `degraded`, and `status` is `degraded` exactly when the list
+is non-empty. Each active degraded condition adds one entry; messages contain
+operator guidance and a field or log to inspect, never speaker error text,
+credentials or URLs. Stable codes:
+
+| Code | Condition |
+| --- | --- |
+| `database_unavailable` | The bounded active mitigation count read failed or timed out; see `database`. |
+| `scrubbers_unavailable` | Enabled scrubber profiles could not be read before the deadline; see `speaker.scrubbers_unavailable`. |
+| `peer_observation_failed` | The fresh router peer read failed or timed out; see `gobgp`. |
+| `daemon_observation_failed` | The speaker daemon metadata read failed; see `speaker.daemon`. |
+| `daemon_not_ready` | The observed daemon reported `ready: false`; see `speaker.daemon.ready`. |
+| `blackhole_export_historical` | Blackhole export evidence is historical or stale because a listed peer left Established after it was read. |
+| `blackhole_export_unexported` | An active blackhole is committed to no Established peer; see `speaker.blackhole_exports.unexported`. |
+| `flowspec_export_historical` | FlowSpec export evidence is historical or stale because a listed peer left Established after it was read. |
+| `flowspec_export_error` | A FlowSpec export read failed or was incomplete; see `speaker.flowspec_exports.errors`. |
+| `flowspec_export_no_local_route` | The speaker holds no local FlowSpec route for an active rule; see `speaker.flowspec_exports.no_local_route`. |
+| `flowspec_export_unexported` | An active FlowSpec rule is committed to no Established peer; see `speaker.flowspec_exports.unexported`. |
+| `lease_renewal_failing` | The injection lease is `renewal_failing`; see `speaker.lease`. |
+| `lease_expired` | The injection lease is `expired`; see `speaker.lease`. |
+| `lease_renewal_overdue` | Lease renewal is overdue; see `speaker.lease.renewal_overdue`. |
+| `router_session_down` | The controller is active and enforced, has active non-dry-run mitigations for its own POP, read peer sessions successfully, and at least one enabled router peer is not Established; see `router_sessions.down`. |
+
+`router_sessions` summarizes the fresh peer read already performed for
+`bgp_sessions`; health adds no second peer RPC and keeps the same three-second
+after-authentication budget. `status` is `observed` (read succeeded), `no_peers`
+(configured count is zero), `unknown` (peer observation is not supported by the
+speaker) or `error` (the read failed or timed out). Counters `configured`,
+`disabled` and `established` are absent for `unknown` and `error`, never zero.
+`configured` counts configured live peers; `disabled` counts peers an
+administrator disabled and excludes them from `down` and from the session-down
+condition; `established` counts enabled Established peers that are not held
+down. `down` is always a sorted list (capped at 32) of `{peer, state}` for
+enabled peers that are not Established or are held down; an optional
+`description` is included when the backend reports one. The state is the FSM
+state, or the latch/hold or unknown name `max_prefix_latched`,
+`session_crash_latched`, `pfx_ct` (`ADMIN_STATE_PFX_CT`) or
+`admin_state_unknown`, which count as down, not disabled, even while the FSM
+reports Established. `bgp_sessions` keeps the raw FSM state. rustbgpd reports
+`NeighborState.admin_state` (`OPERATOR_DISABLED` and `CONFIG_ADMIN_DOWN` are
+disabled; `MAX_PREFIX_LATCHED` and `SESSION_CRASH_LATCHED` are down;
+`UNSPECIFIED` is treated as enabled), ignores retention-only rows, and supplies
+description and `uptime_seconds`. GoBGP uses `PeerConf.admin_down` and
+`PeerState.admin_state` (`ADMIN_STATE_DOWN` disabled; `ADMIN_STATE_PFX_CT`
+down), with `PeerConf/PeerState.description` and `TimersState.uptime`; a
+configured peer that never came up is simply a non-Established row. Missing
+optional backend fields never invent a disabled state.
+
+`router_session_down` is added only when this controller holds the fence, its
+configured mode is `enforced`, the same bounded count read found at least one
+active non-dry-run mitigation for this controller's POP (`pop`), the fresh peer
+read succeeded, and an enabled peer is not Established (one of several is
+enough). `active_mitigations` stays global across POPs. With no active
+non-dry-run mitigations for this POP, `status` does not change, but
+`router_sessions` still reports
+`established: 0` and the down peers; the dashboard strip/Admin health panel and
+`prefixdctl status` show "No router session established" when enabled peers
+exist but none is Established. Standby reports `standby` with empty `reasons`;
+dry-run and no-peer configurations do not add `router_session_down`.
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog
 query as the scheduler's withdrawal sample. `status` is `observed` when the read
@@ -3538,6 +3772,22 @@ last loss of ownership. The top-level status remains `standby` while ownership
 is absent; after ownership returns, historical evidence makes it `degraded`
 until a fresh complete observation replaces each retained route. Historical
 counts and warnings describe the retained observation, not current export.
+
+Export freshness is judged against the same fresh peer read when it succeeds.
+Evidence is stale when a peer listed as Established in the retained evidence is
+now missing, disabled, not Established or held down by a latch or unknown admin
+state, or its current session is younger than the evidence: the backend's
+current session age (rustbgpd `uptime_seconds`, GoBGP `TimersState.uptime`) is
+compared with the age of the evidence's `observed_at`, with an allowance toward
+continuity of two seconds plus the peer read time, to absorb rounding, small
+clock differences and the read's latency. A clearly younger session is stale; a
+restart within the allowance can remain hidden until the next pass. When the
+backend reports no session age, only current state is used, so a short flap
+between two passes is not visible. Stale evidence uses the existing historical
+export treatment and `blackhole_export_historical` or
+`flowspec_export_historical`; after a short flap, health may stay `degraded`
+until the next complete reconciliation pass replaces the evidence. Health never
+performs an export RPC.
 
 Peer identifiers in `bgp_sessions` preserve IPv6 link-local scope, for example
 `fe80::1%eth0`. Interface-only neighbors use a stable `interface:eth0` key.
@@ -3780,6 +4030,9 @@ Content-Type: application/json
   list, never both. `rules` steps are valid only in `udp_amplification`
   playbooks ([multi-rule steps](configuration.md#multi-rule-steps-udp-amplification));
   [blackhole steps](configuration.md#blackhole-steps) are not
+- A static `src_ports` list in a `rules` step must have at most
+  `guardrails.max_ports` distinct ports; a longer list is refused at startup,
+  reload and this edit, not per event
 - `police` steps require `rate_bps > 0` exactly representable as an `f32` bytes/second traffic rate
 - `discard` steps must omit `rate_bps` or set it to `null`
 - `ttl_seconds` must be 1-86400

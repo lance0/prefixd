@@ -201,6 +201,9 @@ pub struct EventResponse {
     pub external_event_id: Option<String>,
     /// Processing status
     pub status: String,
+    /// Unmet thresholds for `awaiting_corroboration` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The first mitigation this request created, extended or withdrew, if any.
     pub mitigation_id: Option<Uuid>,
     /// Every mitigation this request created, extended or withdrew, in admission
@@ -210,8 +213,8 @@ pub struct EventResponse {
     /// Omitted when no rule was evaluated.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<EventRuleOutcome>,
-    /// Present when a ban created or extended at least one rule and another one
-    /// failed with a server error. Says how many, and what a resend does.
+    /// Partial destination coverage, ports omitted by policy, or an unconfirmed
+    /// admission. Resend advice applies only to unconfirmed rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -228,6 +231,7 @@ impl EventResponse {
             event_id,
             external_event_id,
             status: status.to_string(),
+            reason: None,
             mitigation_id,
             mitigation_ids: mitigation_id.into_iter().collect(),
             rules: Vec::new(),
@@ -252,6 +256,9 @@ pub struct EventRuleOutcome {
     pub scope_hash: String,
     pub scope: MatchCriteria,
     pub action_type: ActionType,
+    /// Actual police rate, including the original rate of an extended rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_bps: Option<u64>,
     /// The exhausted quota, when this rule was refused by an active quota.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_type: Option<String>,
@@ -854,7 +861,7 @@ pub struct WithdrawRequest {
     tag = "events",
     request_body = AttackEventInput,
     responses(
-        (status = 202, description = "Event accepted", body = EventResponse),
+        (status = 202, description = "Event processed. awaiting_corroboration includes a reason and creates or extends no mitigation", body = EventResponse),
         (status = 400, description = "Invalid input, including non-finite or out-of-range confidence"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to the body `source`: an ingest token bound to another source, an Operator or a Viewer"),
@@ -1905,6 +1912,19 @@ fn storage_error(error: PrefixdError, context: &'static str) -> PrefixdError {
     }
 }
 
+fn append_omitted_ports(reason: &mut String, omitted: &[u16]) {
+    use std::fmt::Write;
+
+    if !omitted.is_empty() {
+        write!(
+            reason,
+            "; destination ports omitted by policy (first {} distinct eligible ports only): {omitted:?}",
+            crate::policy::MAX_DETECTOR_DESTINATIONS
+        )
+        .expect("writing to a String cannot fail");
+    }
+}
+
 /// The error a ban without an admitted rule answers: the first one that a resend
 /// can overcome, then the first server error, then the first refusal.
 fn ban_failure_rank(error: &PrefixdError) -> u8 {
@@ -2144,6 +2164,7 @@ async fn admit_ban(
         Err(
             error @ PrefixdError::GuardrailViolation(
                 GuardrailError::NoAllowedPorts
+                | GuardrailError::TooManyPorts { .. }
                 | GuardrailError::DestinationPortsRequired
                 | GuardrailError::InvalidAction(_),
             ),
@@ -2157,6 +2178,9 @@ async fn admit_ban(
                 }
                 PrefixdError::GuardrailViolation(GuardrailError::DestinationPortsRequired) => {
                     "DestinationPortsRequired"
+                }
+                PrefixdError::GuardrailViolation(GuardrailError::TooManyPorts { .. }) => {
+                    "TooManyPorts"
                 }
                 _ => "InvalidAction",
             };
@@ -2336,8 +2360,6 @@ async fn admit_ban(
 
     // ── Correlation step ───────────────────────────────────────────────
     // If correlation.enabled, find/create a signal group and add the event.
-    // Check corroboration — if threshold not met, return 'accepted' without
-    // creating a mitigation. If threshold met, proceed to policy evaluation.
     let correlation_config = state.correlation_config.read().await.clone();
 
     // Find the matching playbook's correlation override
@@ -2542,22 +2564,23 @@ async fn admit_ban(
                 derived_confidence = derived_confidence,
                 "signal recorded, corroboration not met — no mitigation"
             );
-            trace.outcome = Some(EventOutcomeRecord::new(
-                EventOutcome::AwaitingCorroboration,
-                Some(format!(
-                    "corroboration not met: {source_count} source(s), derived confidence {derived_confidence:.2}"
-                )),
-                Vec::new(),
-            ));
-            return Ok((
-                StatusCode::ACCEPTED,
-                Json(EventResponse::new(
-                    event.event_id,
-                    event.external_event_id.clone(),
-                    "accepted",
-                    None,
-                )),
-            ));
+            let reason = corroboration_reason(
+                event.confidence.is_none(),
+                derived_confidence,
+                correlation_config.effective_confidence_threshold(playbook_override),
+                source_count as u32,
+                correlation_config.effective_min_sources(playbook_override),
+            );
+            let outcome = EventOutcome::AwaitingCorroboration;
+            let mut response = EventResponse::new(
+                event.event_id,
+                event.external_event_id.clone(),
+                outcome.as_str(),
+                None,
+            );
+            response.reason = Some(reason.clone());
+            trace.outcome = Some(EventOutcomeRecord::new(outcome, Some(reason), Vec::new()));
+            return Ok((StatusCode::ACCEPTED, Json(response)));
         }
 
         // Corroboration met — proceed to create mitigation
@@ -2727,6 +2750,7 @@ async fn admit_ban(
                     scope_hash: scope_hash.clone(),
                     scope: scope.clone(),
                     action_type: existing.action_type,
+                    rate_bps: existing.action_params.rate_bps,
                     quota_type: None,
                     mitigation_id: Some(existing.mitigation_id),
                     reason: None,
@@ -2793,6 +2817,7 @@ async fn admit_ban(
                 scope_hash: scope_hash.clone(),
                 scope: scope.clone(),
                 action_type,
+                rate_bps: mitigation.action_params.rate_bps,
                 quota_type: None,
                 mitigation_id: Some(mitigation.mitigation_id),
                 reason: None,
@@ -2868,6 +2893,7 @@ async fn admit_ban(
                     scope_hash,
                     scope,
                     action_type,
+                    rate_bps: None,
                     quota_type,
                     mitigation_id: None,
                     reason: Some(public_reason),
@@ -2898,6 +2924,14 @@ async fn admit_ban(
                 .with_label_values(&[event.source.as_str(), "guardrail"])
                 .inc();
         }
+        if !decision.omitted_dst_ports.is_empty() {
+            let mut record = EventOutcomeRecord::from_error(&error, Vec::new());
+            append_omitted_ports(
+                record.outcome_reason.get_or_insert_default(),
+                &decision.omitted_dst_ports,
+            );
+            trace.outcome = Some(record);
+        }
         return Err(AppError(error));
     }
 
@@ -2912,7 +2946,7 @@ async fn admit_ban(
         .map(PrefixdError::public_message)
         .collect();
     let missing_rules = causes.len();
-    let (outcome_reason, warning) = if missing_rules > 0 {
+    let mut warning = if missing_rules > 0 {
         // An event without an ID has no duplicate, so its resend is admitted.
         let remedy = if event.external_event_id.is_some() {
             "the missing rules are not created by a resend of the same event; create them by hand or send a new event ID"
@@ -2929,13 +2963,42 @@ async fn admit_ban(
             ?causes,
             "partial ban admission after a server error: {notice}"
         );
-        let reason = match first_reason {
-            Some(base) => format!("{base}; {notice}"),
-            None => notice.clone(),
-        };
-        (Some(reason), Some(notice))
+        Some(notice)
     } else {
-        (first_reason, None)
+        None
+    };
+    if !decision.omitted_dst_ports.is_empty()
+        || (!errors.is_empty() && rules.iter().any(|rule| !rule.scope.dst_ports.is_empty()))
+    {
+        let mut parts = Vec::new();
+        let mut refusals = errors.iter();
+        for rule in &rules {
+            let status = match rule.outcome {
+                RuleOutcome::Created => "created",
+                RuleOutcome::Extended => "extended",
+                RuleOutcome::Rejected
+                    if refusals
+                        .next()
+                        .is_some_and(|e| e.status_code().is_server_error()) =>
+                {
+                    "unconfirmed"
+                }
+                RuleOutcome::Rejected => "refused",
+            };
+            parts.push(format!("{status} {:?}", rule.scope.dst_ports));
+        }
+        let mut coverage = format!("destination ports: {}", parts.join(", "));
+        if let Some(notice) = warning {
+            coverage.push_str("; ");
+            coverage.push_str(&notice);
+        }
+        append_omitted_ports(&mut coverage, &decision.omitted_dst_ports);
+        warning = Some(coverage);
+    }
+    let outcome_reason = match (first_reason, &warning) {
+        (Some(reason), Some(notice)) => Some(format!("{reason}; {notice}")),
+        (reason, None) => reason,
+        (None, notice) => notice.clone(),
     };
 
     trace.outcome = Some(EventOutcomeRecord::new(
@@ -2975,12 +3038,49 @@ async fn admit_ban(
             event_id: event.event_id,
             external_event_id: event.external_event_id.clone(),
             status: if created_any { "accepted" } else { "extended" }.to_string(),
+            reason: None,
             mitigation_id: mitigation_ids.first().copied(),
             mitigation_ids,
             rules,
             warning,
         }),
     ))
+}
+
+fn corroboration_reason(
+    missing_confidence: bool,
+    confidence: f32,
+    threshold: f32,
+    sources: u32,
+    min_sources: u32,
+) -> String {
+    use std::fmt::Write;
+
+    let mut reason = String::from("No mitigation: ");
+    if missing_confidence {
+        reason.push_str("confidence not sent, counts as 0.0; ");
+    }
+    if confidence < threshold {
+        // Fixed precision could print the same value on both sides of a near miss.
+        write!(
+            reason,
+            "group confidence {confidence:?} is below the minimum {threshold:?}"
+        )
+        .expect("writing to a String cannot fail");
+        if sources < min_sources {
+            reason.push_str("; ");
+        }
+    } else if sources >= min_sources {
+        // An unordered score fails the >= gate without being below the minimum.
+        reason.push_str("group confidence could not be compared with the minimum");
+    }
+    if sources < min_sources {
+        let noun = if sources == 1 { "source" } else { "sources" };
+        write!(reason, "{sources} distinct {noun}; minimum {min_sources}")
+            .expect("writing to a String cannot fail");
+    }
+    reason.push('.');
+    reason
 }
 
 /// The `prefixd_guardrail_rejections_total` reason for a guardrail error.
@@ -4085,15 +4185,20 @@ pub struct BatchEventResult {
     index: usize,
     event_id: Uuid,
     status: String,
+    /// Unmet thresholds for `awaiting_corroboration` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mitigation_id: Option<Uuid>,
     /// Every mitigation the event created, extended or withdrew; see `EventResponse`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mitigation_ids: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<EventRuleOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// Present when a ban created or extended at least one rule and another one
-    /// failed with a server error. Says how many, and what a resend does.
+    /// Partial destination coverage, ports omitted by policy, or an unconfirmed
+    /// admission. Resend advice applies only to unconfirmed rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
 }
@@ -4112,7 +4217,7 @@ pub struct BatchEventResponse {
     request_body = BatchEventRequest,
     responses(
         (status = 207, description = "Batch results (partial success)", body = BatchEventResponse),
-        (status = 202, description = "All events accepted", body = BatchEventResponse),
+        (status = 202, description = "All events processed. Items awaiting_corroboration count as accepted and include a reason", body = BatchEventResponse),
         (status = 400, description = "Empty batch or exceeds limit"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "An item's `source` is not bound to the credential; the whole batch is refused and nothing is stored"),
@@ -4169,7 +4274,9 @@ pub async fn ingest_events_batch(
                     status: "rejected".to_string(),
                     mitigation_id: None,
                     mitigation_ids: Vec::new(),
+                    rules: Vec::new(),
                     error: Some(error.to_string()),
+                    reason: None,
                     warning: None,
                 });
                 continue;
@@ -4197,7 +4304,9 @@ pub async fn ingest_events_batch(
                 status: "rejected".to_string(),
                 mitigation_id: None,
                 mitigation_ids: Vec::new(),
+                rules: Vec::new(),
                 error: Some(err.public_message()),
+                reason: None,
                 warning: None,
             });
             continue;
@@ -4214,7 +4323,9 @@ pub async fn ingest_events_batch(
                 status: "rejected".to_string(),
                 mitigation_id: None,
                 mitigation_ids: Vec::new(),
+                rules: Vec::new(),
                 error: Some("source exceeds maximum length".into()),
+                reason: None,
                 warning: None,
             });
             continue;
@@ -4239,7 +4350,9 @@ pub async fn ingest_events_batch(
                     status: resp.status,
                     mitigation_id: resp.mitigation_id,
                     mitigation_ids: resp.mitigation_ids,
+                    rules: resp.rules,
                     error: None,
+                    reason: resp.reason,
                     warning: resp.warning,
                 });
             }
@@ -4253,7 +4366,9 @@ pub async fn ingest_events_batch(
                     status: "rejected".to_string(),
                     mitigation_id: None,
                     mitigation_ids: Vec::new(),
+                    rules: Vec::new(),
                     error: Some(err.public_message()),
+                    reason: None,
                     warning: None,
                 });
             }
@@ -4399,6 +4514,16 @@ mod tests {
     use crate::db::ListCursor;
     use chrono::{DateTime, Utc};
     use uuid::Uuid;
+
+    #[test]
+    fn unordered_corroboration_score_has_an_explanation() {
+        for (score, threshold) in [(0.5, f32::NAN), (f32::NAN, 0.5)] {
+            assert_eq!(
+                super::corroboration_reason(false, score, threshold, 1, 1),
+                "No mitigation: group confidence could not be compared with the minimum."
+            );
+        }
+    }
 
     #[test]
     fn test_cursor_encoding_known_value() {
@@ -4996,6 +5121,7 @@ mod tests {
                 name: address.into(),
                 address: address.into(),
                 state,
+                ..PeerStatus::default()
             };
             let speaker = Arc::new(MockAnnouncer::with_peers(vec![
                 peer("192.0.2.10", SessionState::Established),
@@ -5049,6 +5175,9 @@ mod tests {
                 json!({"committed": 1, "withheld": 0, "pending": 0})
             );
             assert!(evidence["warning"].is_null());
+            // Keep this export test on an all-established current session set;
+            // router-session health has its own tests below.
+            speaker.set_peers(vec![peer("192.0.2.10", SessionState::Established)]);
             let (_, health) = get(&app, "/v1/health/detail").await;
             assert_eq!(health["status"], "healthy", "{health}");
             assert_eq!(health["speaker"]["capabilities"]["blackhole_export"], true);
@@ -5226,6 +5355,700 @@ mod tests {
             let app = crate::api::create_test_router(gobgp);
             let (_, detail) = get(&app, &path).await;
             assert_eq!(detail["export_evidence"]["status"], "unsupported");
+        }
+
+        fn active_mitigation(ip: &str, origin: Option<OperationMode>) -> crate::domain::Mitigation {
+            let mut mitigation = crate::domain::Mitigation::from_intent(
+                crate::domain::MitigationIntent {
+                    event_id: uuid::Uuid::new_v4(),
+                    customer_id: None,
+                    service_id: None,
+                    pop: "iad1".into(),
+                    match_criteria: crate::domain::MatchCriteria {
+                        dst_prefix: format!("{ip}/32"),
+                        protocol: Some(17),
+                        dst_ports: vec![53],
+                        ..Default::default()
+                    },
+                    action_type: crate::domain::ActionType::Discard,
+                    action_params: crate::domain::ActionParams::default(),
+                    ttl_seconds: 600,
+                    reason: "health test".into(),
+                    unban_hold_seconds: 0,
+                },
+                ip.into(),
+                crate::domain::AttackVector::UdpFlood,
+            );
+            mitigation.activate();
+            mitigation.origin_mode = origin;
+            mitigation
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_distinguish_disabled_and_latched_peers() {
+            use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            let peer = |name: &str, description: &str, state, admin_state, age| PeerStatus {
+                name: name.into(),
+                address: name.into(),
+                state,
+                description: Some(description.into()),
+                admin_state,
+                session_age_seconds: age,
+            };
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![
+                peer(
+                    "192.0.2.10",
+                    "edge-a",
+                    SessionState::Established,
+                    PeerAdminState::Enabled,
+                    Some(1000.0),
+                ),
+                peer(
+                    "192.0.2.11",
+                    "edge-b",
+                    SessionState::Active,
+                    PeerAdminState::Enabled,
+                    None,
+                ),
+                peer(
+                    "192.0.2.12",
+                    "disabled",
+                    SessionState::Idle,
+                    PeerAdminState::AdminDisabled,
+                    None,
+                ),
+                peer(
+                    "192.0.2.13",
+                    "latched",
+                    SessionState::Idle,
+                    PeerAdminState::MaxPrefixLatched,
+                    None,
+                ),
+                peer(
+                    "192.0.2.14",
+                    "crashed",
+                    SessionState::Idle,
+                    PeerAdminState::SessionCrashLatched,
+                    None,
+                ),
+                peer(
+                    "192.0.2.15",
+                    "prefix-limit",
+                    SessionState::Active,
+                    PeerAdminState::PrefixCountLimit,
+                    None,
+                ),
+            ]));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker.clone(),
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state.clone());
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["reasons"], json!([]));
+            let sessions = &health["router_sessions"];
+            assert_eq!(sessions["status"], "observed");
+            assert_eq!(sessions["configured"], 6);
+            assert_eq!(sessions["disabled"], 1);
+            assert_eq!(sessions["established"], 1);
+            assert_eq!(
+                sessions["down"],
+                json!([
+                    {"peer": "192.0.2.11", "state": "active", "description": "edge-b"},
+                    {"peer": "192.0.2.13", "state": "max_prefix_latched", "description": "latched"},
+                    {"peer": "192.0.2.14", "state": "session_crash_latched", "description": "crashed"},
+                    {"peer": "192.0.2.15", "state": "pfx_ct", "description": "prefix-limit"}
+                ])
+            );
+
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.10",
+                Some(OperationMode::DryRun),
+            ))
+            .await
+            .unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(
+                health["status"], "healthy",
+                "dry-run rows do not degrade health"
+            );
+            assert_eq!(health["reasons"], json!([]));
+            assert_eq!(health["active_mitigations"], 1);
+
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.11",
+                Some(OperationMode::Enforced),
+            ))
+            .await
+            .unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            assert_eq!(health["reasons"].as_array().unwrap().len(), 1);
+            assert_eq!(health["reasons"][0]["code"], "router_session_down");
+            assert!(
+                health["reasons"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("router_sessions")
+            );
+            assert!(
+                !health["reasons"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("192.0.2.11")
+            );
+
+            state.fence.set(false);
+            let (_, standby) = get(&app, "/v1/health/detail").await;
+            assert_eq!(standby["status"], "standby");
+            assert_eq!(standby["reasons"], json!([]));
+            assert_eq!(standby["router_sessions"], sessions.clone());
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_no_peers_and_dry_run_mode() {
+            use crate::bgp::{MockAnnouncer, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            let empty = Arc::new(MockAnnouncer::with_peers(Vec::new()));
+            let enforced_state =
+                state(OperationMode::Enforced, repo.clone(), empty, AuthMode::None);
+            let app = crate::api::create_test_router(enforced_state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["reasons"], json!([]));
+            assert_eq!(
+                health["router_sessions"],
+                json!({
+                    "status": "no_peers",
+                    "configured": 0,
+                    "disabled": 0,
+                    "established": 0,
+                    "down": []
+                })
+            );
+
+            let repo = Arc::new(MockRepository::new());
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.10",
+                Some(OperationMode::Enforced),
+            ))
+            .await
+            .unwrap();
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.20".into(),
+                address: "192.0.2.20".into(),
+                state: SessionState::Active,
+                ..PeerStatus::default()
+            }]));
+            let state = state(OperationMode::DryRun, repo, speaker, AuthMode::None);
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["reasons"], json!([]));
+            assert_eq!(health["mode"], "dry-run");
+            assert_eq!(health["router_sessions"]["down"][0]["peer"], "192.0.2.20");
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_exclude_all_disabled_peers_and_cap_down_list() {
+            use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.10",
+                Some(OperationMode::Enforced),
+            ))
+            .await
+            .unwrap();
+            let disabled = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.1".into(),
+                address: "192.0.2.1".into(),
+                state: SessionState::Idle,
+                admin_state: PeerAdminState::AdminDisabled,
+                ..PeerStatus::default()
+            }]));
+            let disabled_state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                disabled,
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(disabled_state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["reasons"], json!([]));
+            assert_eq!(
+                health["router_sessions"],
+                json!({
+                    "status": "observed",
+                    "configured": 1,
+                    "disabled": 1,
+                    "established": 0,
+                    "down": []
+                })
+            );
+
+            let peers: Vec<_> = (1..=34)
+                .map(|index| PeerStatus {
+                    name: format!("peer-{index:02}"),
+                    address: format!("198.51.100.{index}"),
+                    state: SessionState::Idle,
+                    ..PeerStatus::default()
+                })
+                .collect();
+            let state = state(
+                OperationMode::Enforced,
+                repo,
+                Arc::new(MockAnnouncer::with_peers(peers)),
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            let sessions = &health["router_sessions"];
+            assert_eq!(sessions["configured"], 34);
+            assert_eq!(sessions["disabled"], 0);
+            assert_eq!(sessions["established"], 0);
+            let down = sessions["down"].as_array().unwrap();
+            assert_eq!(down.len(), 32);
+            assert_eq!(down[0]["peer"], "peer-01");
+            assert_eq!(down[31]["peer"], "peer-32");
+        }
+
+        #[tokio::test]
+        async fn health_router_session_degrade_scopes_non_dry_run_to_controller_pop() {
+            use crate::bgp::{MockAnnouncer, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.20".into(),
+                address: "192.0.2.20".into(),
+                state: SessionState::Active,
+                ..PeerStatus::default()
+            }]));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker,
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state);
+            let mut foreign = active_mitigation("203.0.113.10", Some(OperationMode::Enforced));
+            foreign.pop = "other-pop".into();
+            repo.insert_mitigation(&foreign).await.unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["active_mitigations"], 1);
+            assert_eq!(health["reasons"], json!([]));
+
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.11",
+                Some(OperationMode::Enforced),
+            ))
+            .await
+            .unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            assert_eq!(health["active_mitigations"], 2);
+            assert_eq!(health["reasons"][0]["code"], "router_session_down");
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_count_established_held_down_peers_as_down() {
+            use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
+            let peer = |name: &str, admin_state| PeerStatus {
+                name: name.into(),
+                address: name.into(),
+                state: SessionState::Established,
+                admin_state,
+                session_age_seconds: Some(1000.0),
+                ..PeerStatus::default()
+            };
+            for (admin_state, name) in [
+                (PeerAdminState::MaxPrefixLatched, "max_prefix_latched"),
+                (PeerAdminState::AdminStateUnknown, "admin_state_unknown"),
+            ] {
+                let repo = Arc::new(MockRepository::new());
+                let speaker = Arc::new(MockAnnouncer::with_peers(vec![
+                    peer("192.0.2.40", PeerAdminState::Enabled),
+                    peer("192.0.2.41", admin_state),
+                ]));
+                let state = state(
+                    OperationMode::Enforced,
+                    repo.clone(),
+                    speaker,
+                    AuthMode::None,
+                );
+                let app = crate::api::create_test_router(state);
+                repo.insert_mitigation(&active_mitigation(
+                    "203.0.113.11",
+                    Some(OperationMode::Enforced),
+                ))
+                .await
+                .unwrap();
+                let (_, health) = get(&app, "/v1/health/detail").await;
+                let sessions = &health["router_sessions"];
+                assert_eq!(sessions["configured"], 2, "{health}");
+                assert_eq!(sessions["established"], 1, "{health}");
+                assert_eq!(
+                    sessions["down"],
+                    json!([{"peer": "192.0.2.41", "state": name}]),
+                    "{health}"
+                );
+                assert_eq!(health["status"], "degraded", "{health}");
+                assert_eq!(health["reasons"][0]["code"], "router_session_down");
+                // bgp_sessions keeps the raw FSM state.
+                assert_eq!(health["bgp_sessions"]["192.0.2.41"], "established");
+            }
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_name_unknown_admin_state_and_bound_description() {
+            use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.30".into(),
+                address: "192.0.2.30".into(),
+                state: SessionState::Idle,
+                description: Some("x".repeat(80)),
+                admin_state: PeerAdminState::AdminStateUnknown,
+                session_age_seconds: None,
+            }]));
+            let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None);
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            let down = &health["router_sessions"]["down"][0];
+            assert_eq!(down["peer"], "192.0.2.30");
+            assert_eq!(down["state"], "admin_state_unknown");
+            assert_eq!(down["description"].as_str().unwrap().chars().count(), 64);
+        }
+
+        #[tokio::test]
+        async fn health_detail_reads_fence_once_for_status_and_reasons() {
+            use crate::bgp::MockAnnouncer;
+            use std::sync::atomic::Ordering;
+            let repo = Arc::new(MockRepository::new());
+            let state = state(
+                OperationMode::Enforced,
+                repo,
+                Arc::new(MockAnnouncer::new()),
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state.clone());
+            let before = state.fence.active_reads.load(Ordering::Relaxed);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            let after = state.fence.active_reads.load(Ordering::Relaxed);
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(
+                after - before,
+                1,
+                "health detail read the fence more than once"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn health_compares_export_evidence_with_peer_read_time() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(98.3),
+                ..PeerStatus::default()
+            }]));
+            let start = chrono::Utc::now();
+            let clock = Arc::new(crate::clock::ManualClock::new(start));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker,
+                AuthMode::None,
+            )
+            .with_clock(clock.clone())
+            .unwrap();
+            let observed_at = start - chrono::Duration::seconds(100);
+            let evidence = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(
+                    uuid::Uuid::new_v4(),
+                    ("203.0.113.10/32".to_string(), evidence),
+                )]),
+            );
+            *repo.health_count_delay.lock().unwrap() = std::time::Duration::from_millis(600);
+            let app = crate::api::create_test_router(state);
+            let request = tokio::spawn(async move { get(&app, "/v1/health/detail").await });
+            repo.health_count_started.notified().await;
+            clock.advance(chrono::Duration::milliseconds(600));
+            tokio::time::advance(std::time::Duration::from_millis(600)).await;
+            let (_, health) = request.await.unwrap();
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(
+                health["speaker"]["blackhole_exports"]["historical"], false,
+                "{health}"
+            );
+        }
+
+        #[tokio::test]
+        async fn health_peer_observation_uses_request_start_for_export_freshness() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(98.5),
+                ..PeerStatus::default()
+            }]));
+            let start = chrono::Utc::now();
+            let clock = Arc::new(crate::clock::ManualClock::new(start));
+            let state = state(
+                OperationMode::Enforced,
+                repo,
+                speaker.clone(),
+                AuthMode::None,
+            )
+            .with_clock(clock.clone())
+            .unwrap();
+            let observed_at = start - chrono::Duration::seconds(100);
+            let evidence = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(
+                    uuid::Uuid::new_v4(),
+                    ("203.0.113.10/32".to_string(), evidence),
+                )]),
+            );
+            *speaker.peer_clock_advance.lock().unwrap() =
+                Some((clock.clone(), chrono::Duration::seconds(3)));
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(
+                health["speaker"]["blackhole_exports"]["historical"], false,
+                "{health}"
+            );
+        }
+
+        #[tokio::test]
+        async fn health_skips_session_comparison_when_evidence_postdates_peer_observation() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Active,
+                session_age_seconds: Some(0.0),
+                ..PeerStatus::default()
+            }]));
+            let start = chrono::Utc::now();
+            let clock = Arc::new(crate::clock::ManualClock::new(start));
+            let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None)
+                .with_clock(clock)
+                .unwrap();
+            let observed_at = start + chrono::Duration::seconds(5);
+            let evidence = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(
+                    uuid::Uuid::new_v4(),
+                    ("203.0.113.10/32".to_string(), evidence),
+                )]),
+            );
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(
+                health["speaker"]["blackhole_exports"]["historical"], false,
+                "{health}"
+            );
+        }
+
+        #[tokio::test]
+        async fn health_failed_export_refresh_after_reconnect_is_not_healthy() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(1.0),
+                ..PeerStatus::default()
+            }]));
+            let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None);
+            let now = chrono::Utc::now();
+            let observed_at = now - chrono::Duration::seconds(100);
+            let id = uuid::Uuid::new_v4();
+            let complete = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(id, ("203.0.113.10/32".to_string(), complete))]),
+            );
+            let app = crate::api::create_test_router(state.clone());
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            let failed = crate::domain::BlackholeExportEvidence::from_read(
+                &Err(crate::error::PrefixdError::Internal(
+                    "speaker unavailable".into(),
+                )),
+                None,
+                now,
+            );
+            state.export_evidence.replace(
+                now,
+                epoch,
+                std::collections::HashMap::from([(id, ("203.0.113.10/32".to_string(), failed))]),
+            );
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            assert_eq!(
+                health["speaker"]["blackhole_exports"]["historical"], true,
+                "{health}"
+            );
+            let codes: Vec<_> = health["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|reason| reason["code"].as_str().unwrap())
+                .collect();
+            assert!(codes.contains(&"blackhole_export_historical"), "{codes:?}");
+        }
+
+        #[tokio::test]
+        async fn health_marks_stale_export_after_listed_peer_leaves_established() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(3600.0),
+                ..PeerStatus::default()
+            }]));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker.clone(),
+                AuthMode::None,
+            );
+            let reconciler = crate::scheduler::ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                state.fence.clone(),
+            )
+            .with_app_state(state.clone());
+            let app = crate::api::create_test_router(state.clone());
+            let (status, created) = send(
+                &app,
+                "/v1/mitigations",
+                None,
+                create("203.0.113.10", Some("203.0.113.10")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            speaker.set_exports(
+                "203.0.113.10/32".parse().unwrap(),
+                Ok(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }]),
+            );
+            reconciler.reconcile().await.unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["speaker"]["blackhole_exports"]["historical"], false);
+
+            // The listed peer leaves Established: the retained export snapshot is
+            // stale and uses the existing historical degradation treatment.
+            speaker.set_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Active,
+                ..PeerStatus::default()
+            }]);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            assert_eq!(health["speaker"]["blackhole_exports"]["historical"], true);
+            let codes: Vec<_> = health["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|reason| reason["code"].as_str().unwrap())
+                .collect();
+            assert!(codes.contains(&"router_session_down"), "{codes:?}");
+            assert!(codes.contains(&"blackhole_export_historical"), "{codes:?}");
         }
 
         fn state_with_gobgp(repo: Arc<MockRepository>) -> Arc<AppState> {
