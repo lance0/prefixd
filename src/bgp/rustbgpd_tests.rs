@@ -4198,14 +4198,16 @@ pub(crate) async fn leased_repair_speaker() -> (
         Some((listener.accept().await.map(|(stream, _)| stream), listener))
     });
     let service = handle.clone();
-    let server = tokio::spawn(
+    let server = tokio::spawn(async move {
         tonic::transport::Server::builder()
             .add_service(pb::injection_service_server::InjectionServiceServer::new(
                 service.clone(),
             ))
             .add_service(pb::rib_service_server::RibServiceServer::new(service))
-            .serve_with_incoming(incoming),
-    );
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
     let config = RustBgpdConfig {
         endpoint: format!("http://{address}"),
         bearer_token_env: "unused".into(),
@@ -4214,9 +4216,6 @@ pub(crate) async fn leased_repair_speaker() -> (
     let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
         .await
         .unwrap();
-    let server = tokio::spawn(async move {
-        server.await.unwrap().unwrap();
-    });
     (speaker, handle, server)
 }
 

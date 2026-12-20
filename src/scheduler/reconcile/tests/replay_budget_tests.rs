@@ -117,27 +117,43 @@ fn app_state(repo: Arc<dyn RepositoryTrait>, speaker: Arc<FaultyBlackholes>) -> 
 #[derive(Default)]
 struct ReadGate {
     lock: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>>,
+    /// Acquisitions under the lock to let through before gating.
+    allow_first: AtomicUsize,
     remaining: AtomicUsize,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
 
-async fn fixture(pool: &PgPool, kind: FlowKind, host: u8) -> Fixture {
-    let reads = Arc::new(ReadGate::default());
-    let single = sqlx::postgres::PgPoolOptions::new()
+fn decrement(counter: &AtomicUsize) -> bool {
+    loop {
+        let current = counter.load(SeqCst);
+        let Some(next) = current.checked_sub(1) else {
+            return false;
+        };
+        if counter
+            .compare_exchange(current, next, SeqCst, SeqCst)
+            .is_ok()
+        {
+            return true;
+        }
+    }
+}
+
+async fn gated_pool(pool: &PgPool, reads: &Arc<ReadGate>, application: &str) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
         .before_acquire({
             let gate = reads.clone();
             move |_, _| {
                 let gate = gate.clone();
                 Box::pin(async move {
-                    if gate.lock.get().is_some_and(|lock| lock.try_lock().is_err())
-                        && gate
-                            .remaining
-                            .try_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                            .is_ok()
-                    {
-                        gate.entered.notify_one();
-                        gate.release.notified().await;
+                    if gate.lock.get().is_some_and(|lock| lock.try_lock().is_err()) {
+                        if decrement(&gate.allow_first) {
+                            return Ok(true);
+                        }
+                        if decrement(&gate.remaining) {
+                            gate.entered.notify_one();
+                            gate.release.notified().await;
+                        }
                     }
                     Ok(true)
                 })
@@ -149,10 +165,15 @@ async fn fixture(pool: &PgPool, kind: FlowKind, host: u8) -> Fixture {
             pool.connect_options()
                 .as_ref()
                 .clone()
-                .application_name(APP),
+                .application_name(application),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+async fn fixture(pool: &PgPool, kind: FlowKind, host: u8) -> Fixture {
+    let reads = Arc::new(ReadGate::default());
+    let single = gated_pool(pool, &reads, APP).await;
     let observer = Repository::new(pool.clone());
     let mut expected_operation_id = None;
     let mut row = match kind {
@@ -788,5 +809,370 @@ async fn slow_successful_rpc_leaves_finish_its_share() {
             "{kind:?}: {text}"
         );
         assert_final(&f, 1, None).await;
+    }
+}
+
+const COMPLETION_APP: &str = "scheduler-withdraw-completion";
+
+async fn configure_synchronous_standby(pool: &PgPool, sql: &'static str, expected: &str) {
+    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(reloaded, "configuration reload requested");
+    let applied = async {
+        loop {
+            let current: String =
+                sqlx::query_scalar("SELECT current_setting('synchronous_standby_names')")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if current == expected {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), applied)
+        .await
+        .unwrap_or_else(|_| panic!("synchronous_standby_names did not become {expected:?}"));
+}
+
+async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
+    let waiting = async {
+        loop {
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE wait_event = 'SyncRep' AND query LIKE 'COMMIT%'
+                   AND application_name = $1 AND pid <> pg_backend_pid()
+                 LIMIT 1",
+            )
+            .bind(application)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(pid) = waiter {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("COMMIT waits for the synchronous standby")
+}
+
+async fn wait_backend_gone(pool: &PgPool, backend: i32) {
+    let gone = async {
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                    .bind(backend)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if !alive {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), gone)
+        .await
+        .expect("terminated backend exits");
+}
+
+async fn repair_pass(reconciler: &ReconciliationLoop, blackhole: bool) -> anyhow::Result<()> {
+    if blackhole {
+        let mut readd = false;
+        let mut readd_failed = false;
+        let mut observe = None;
+        reconciler
+            .sync_blackholes_with(&mut readd, &mut readd_failed, &mut observe)
+            .await
+    } else {
+        reconciler.sync_announcements().await
+    }
+}
+
+struct PhaseGate {
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl PhaseGate {
+    fn new() -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+async fn phase_pool(pool: &PgPool, gate: Arc<PhaseGate>, application: &str) -> PgPool {
+    sqlx::postgres::PgPoolOptions::new()
+        .before_acquire({
+            let gate = gate.clone();
+            move |_, _| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    let call = gate.calls.fetch_add(1, SeqCst) + 1;
+                    if call == 2 || call == 4 {
+                        gate.entered.notify_one();
+                        gate.release.notified().await;
+                    }
+                    Ok(true)
+                })
+            }
+        })
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(30))
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .application_name(application),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit() {
+    let (_container, pool) = postgres().await;
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for (blackhole, host) in [(false, 41u8), (true, 42u8)] {
+        let gate = Arc::new(PhaseGate::new());
+        let single = phase_pool(&pool, gate.clone(), APP).await;
+        let observer = Repository::new(pool.clone());
+        let ip = format!("192.0.2.{host}");
+        let row = if blackhole {
+            blackhole_row(&ip)
+        } else {
+            let mut row = action_mitigation(
+                &format!("{ip}/32"),
+                crate::domain::FlowSpecAction::discard(),
+            );
+            row.origin_mode = Some(crate::config::OperationMode::Enforced);
+            row
+        };
+        observer.insert_mitigation(&row).await.unwrap();
+        let stored = observer
+            .get_mitigation(row.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let repo: Arc<dyn RepositoryTrait> = Arc::new(Repository::new(single.clone()));
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        let state = reconciler.state.clone().unwrap();
+        let completion_pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_secs(30))
+            .connect_with(
+                pool.connect_options()
+                    .as_ref()
+                    .clone()
+                    .application_name(COMPLETION_APP),
+            )
+            .await
+            .unwrap();
+        let completion_repo = Repository::new(completion_pool.clone());
+
+        let mut call = std::pin::pin!(repair_pass(&reconciler, blackhole));
+        // The outer pending read has finished; the outer active read is paused.
+        running(
+            &mut call,
+            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()),
+            "outer active read",
+        )
+        .await
+        .unwrap();
+        let request = WithdrawalRequest::new(
+            &stored,
+            false,
+            "operator",
+            "alice",
+            "operator completed".into(),
+            true,
+        )
+        .unwrap();
+        let request = observer.begin_withdrawal(&request, None).await.unwrap();
+        configure_synchronous_standby(
+            &pool,
+            "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
+            "prefixd_missing_standby",
+        )
+        .await;
+        let completion_request = request.clone();
+        let completion = tokio::spawn(async move {
+            completion_repo
+                .finish_withdrawal(&completion_request, None)
+                .await
+        });
+        let completion_pid = wait_sync_rep(&pool, COMPLETION_APP).await;
+        gate.release.notify_one();
+
+        // The first read under the lifecycle lock has finished; the second is paused.
+        running(
+            &mut call,
+            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()),
+            "repair second read",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !completion.is_finished(),
+            "completion committed before the second read"
+        );
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(completion_pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(terminated);
+        let completion_result = tokio::time::timeout(Duration::from_secs(5), completion)
+            .await
+            .expect("completion returns")
+            .expect("completion task");
+        assert!(
+            matches!(completion_result, Err(PrefixdError::Database(_))),
+            "{completion_result:?}"
+        );
+        wait_backend_gone(&pool, completion_pid).await;
+        let completed = observer
+            .get_mitigation(stored.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            completed.status.as_str(),
+            "withdrawn",
+            "blackhole={blackhole}: completion became visible before the second read"
+        );
+        assert!(
+            observer
+                .pending_withdrawals(Some(POP))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        gate.release.notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut call)
+            .await
+            .expect("repair pass returns");
+        result.unwrap();
+        assert_eq!(
+            speaker.all_adds(),
+            0,
+            "blackhole={blackhole}: a withdrawn rule must not be added"
+        );
+        assert_eq!(speaker.all_deletes(), 0, "blackhole={blackhole}");
+        assert!(speaker.routes().await.is_empty(), "blackhole={blackhole}");
+        assert!(
+            speaker.inner.list_active().await.unwrap().is_empty(),
+            "blackhole={blackhole}"
+        );
+        assert!(state.mitigation_lock.try_lock().is_ok());
+        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
+            .await;
+        completion_pool.close().await;
+        single.close().await;
+    }
+}
+
+#[tokio::test]
+async fn lost_withdrawal_commit_reply_is_not_repeated_by_the_next_pass() {
+    let (_container, pool) = postgres().await;
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for (finish, host) in [(false, 51u8), (true, 52u8)] {
+        let f = fixture(&pool, FlowKind::Expiry, host).await;
+        let id = f.stored.mitigation_id;
+        let original = if finish {
+            let request = WithdrawalRequest::new(
+                &f.stored,
+                true,
+                "system",
+                "scheduler",
+                "TTL expired".into(),
+                true,
+            )
+            .unwrap();
+            Some(f.observer.begin_withdrawal(&request, None).await.unwrap())
+        } else {
+            None
+        };
+        configure_synchronous_standby(
+            &pool,
+            "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
+            "prefixd_missing_standby",
+        )
+        .await;
+        let call = pass(&f.reconciler, FlowKind::Expiry);
+        tokio::pin!(call);
+        let pid = tokio::select! {
+            result = &mut call => panic!("finish={finish}: pass finished without a waiting COMMIT: {result:?}"),
+            pid = wait_sync_rep(&pool, APP) => pid,
+        };
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(terminated);
+        let error = tokio::time::timeout(Duration::from_secs(5), &mut call)
+            .await
+            .unwrap_or_else(|_| panic!("finish={finish}: pass did not return after termination"));
+        assert!(
+            error.is_err(),
+            "finish={finish}: unknown commit reported success: {error:?}"
+        );
+        wait_backend_gone(&pool, pid).await;
+        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
+            .await;
+
+        let request = request_row(&pool, id)
+            .await
+            .expect("the durable withdrawal request survives the lost reply");
+        if finish {
+            let original = original.expect("seeded request");
+            assert!(request.completed_at.is_some());
+            assert_eq!(f.speaker.all_deletes(), 1);
+            assert_eq!(f.speaker.all_adds(), 0);
+            assert_eq!(
+                f.observer
+                    .get_mitigation(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    .as_str(),
+                "expired"
+            );
+            // The next pass sees an already completed operation: no add, no new delete.
+            pass(&f.reconciler, FlowKind::Expiry).await.unwrap();
+            assert_final(&f, 1, Some(&original)).await;
+        } else {
+            assert!(request.completed_at.is_none());
+            assert_eq!(f.speaker.all_deletes(), 0);
+            assert_eq!(f.speaker.all_adds(), 0);
+            assert_eq!(
+                f.observer
+                    .get_mitigation(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status
+                    .as_str(),
+                "active"
+            );
+            // The next pass completes the saved operation exactly once.
+            pass(&f.reconciler, FlowKind::Expiry).await.unwrap();
+            assert_final(&f, 1, Some(&request)).await;
+        }
     }
 }

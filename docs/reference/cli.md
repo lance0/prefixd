@@ -14,7 +14,7 @@ cargo build --release
 Or use the Docker image:
 
 ```bash
-docker run --rm --entrypoint prefixdctl ghcr.io/lance0/prefixd:0.29.1 --help
+docker run --rm --entrypoint prefixdctl ghcr.io/lance0/prefixd:0.30.0 --help
 ```
 
 Use the release tag that matches your controller. `latest` and `main` follow
@@ -148,7 +148,7 @@ that exits 2. See
 [configuration validation](configuration.md#validation) for the Compose
 one-liner and the full list of checks.
 
-`prefixd --version` prints the daemon version, such as `prefixd 0.29.1`, and
+`prefixd --version` prints the daemon version, such as `prefixd 0.30.0`, and
 exits.
 
 ## Commands
@@ -208,15 +208,15 @@ version with a local copy of the guide instead.
 ```json
 {
   "status": "update_available",
-  "current_version": "0.28.0",
-  "latest_version": "0.29.1",
-  "release_notes_url": "https://github.com/lance0/prefixd/releases/tag/v0.29.1",
+  "current_version": "0.29.1",
+  "latest_version": "0.30.0",
+  "release_notes_url": "https://github.com/lance0/prefixd/releases/tag/v0.30.0",
   "upgrade": {
-    "guide_url": "https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#v0280--0291",
+    "guide_url": "https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#v0291--0300",
     "manual_review": false,
     "step": {
-      "from": "0.28.0",
-      "to": "0.29.1",
+      "from": "0.29.1",
+      "to": "0.30.0",
       "more_steps": false
     }
   }
