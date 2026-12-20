@@ -82,7 +82,7 @@ the environment as well.
 A token file holds one token on one line, at most 1 KiB. `/dev/stdin` on a
 terminal echoes what you type, so redirect a file or pipe into it rather than
 typing the token. Only commands that call the API read it; the local database
-commands (`operators`, `tokens` and `migrations`) ignore it, so it neither
+commands (`operators`, `tokens`, `migrations` and `rollback`) ignore it, so it neither
 consumes the stdin of `tokens verify` nor blocks them when unreadable.
 
 If no CA certificates load, the database commands still work, and so does every
@@ -593,6 +593,59 @@ error: 422 Unprocessable Entity: reload failed: playbooks.yaml is invalid: <load
 # Requires DATABASE_URL to be set
 prefixdctl migrations
 ```
+
+### Preview a database rollback
+
+**Preview only.** `prefixdctl rollback` compares a stopped schema 028 database
+with a separate restore of the final schema 027 backup from 0.29.1. It cannot
+restore a backup, apply a rollback or verify that a controller is safe to start.
+There is no `--commit` or `verify` command.
+
+Stop all controllers, standbys, detector deliveries, maintenance jobs and
+other writers. Keep both databases isolated. Confirm the backup's origin and
+digest independently: a rehearsal copy can pass the same checks. Set these
+variables through your secret store, not command-line arguments:
+
+- `PREFIXD_ROLLBACK_SOURCE_URL`: the stopped newer primary (028).
+- `DATABASE_URL`: the restored primary (027), never the source.
+
+Use trusted, protected connections pinned to individual PostgreSQL sessions.
+Transaction pooling and replicas are unsuitable. The maintenance role needs
+full visibility, permission to lock the tables and disable bind-value logging,
+and the privileges for the proposed changes on the restore, including ownership
+of both sequences. The preview takes locks that exclude writers, rolls back
+both transactions and consumes no sequence values.
+
+```bash
+prefixdctl rollback
+prefixdctl --format json rollback
+```
+
+Exit 0 means the preview found no blockers, **not permission to start the old
+controller**. Exit 1 means a blocker or runtime failure. Exit 2 means invalid
+usage. Keep both databases stopped for writes while investigating any refusal.
+
+- Compare the latest audit, ingestion and mitigation times with the upgrade
+  record. They show activity, not backup time. Synchronize every controller
+  host independently. The preview checks only its own clock and the databases.
+- Review proposed expiries by POP, outstanding withdrawals, account changes,
+  session and sign-in purges, and the next values proposed for both counters.
+  New operators and tokens on the source would not transfer. Confirm that
+  a surviving local Admin can sign in on the source before shutting it down.
+- The preview compares finished mitigations, withdrawals and diversions by
+  their stored fields, even if a POP has moved or retired. It counts finished
+  records found only on the source. `acknowledgments_lost` counts mitigation
+  acknowledgments missing from the restore, including those made after
+  withdrawal or expiry. Changing or removing an existing acknowledgment
+  blocks the preview. If either side still has live intent or
+  pending work, the preview also checks the rules and speaker bindings.
+- **May be withdrawn early** lists surviving rules whose last detector event
+  changed after the backup, except when the restored event came from the
+  FastNetMon host adapter. A missing event also raises the warning. An old
+  Alertmanager resolve or FastNetMon hostgroup unban could end an extended rule.
+  Watch these IDs after reopening alert delivery. Create a manual rule if one
+  is withdrawn while the attack continues. The warning does not change the
+  exit code.
 
 ### Send a Corroborating Signal
 
