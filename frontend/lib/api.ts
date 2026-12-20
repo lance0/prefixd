@@ -443,7 +443,8 @@ export type WithdrawalRead = { kind: "fresh"; result: WithdrawalReadResult } | {
 /** A failed, malformed or mismatched read decides nothing. */
 export async function checkWithdrawalById(id: string): Promise<WithdrawalRead> {
   try {
-    const fresh = await getMitigation(id)
+    // A poll started before the POST cannot settle its outcome.
+    const fresh = await getMitigation(id, "no-store")
 
     if (!fresh || fresh.mitigation_id !== id || !["pending", "active", "escalated", "withdrawn", "expired", "rejected"].includes(fresh.status)) {
       return { kind: "unreadable" }
@@ -620,7 +621,8 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
   // Only cache GET requests (client-swr-dedup pattern)
   if (method === "GET") {
     const cacheKey = url
-    const cached = requestCache.get(cacheKey)
+    const fresh = options?.cache === "no-store"
+    const cached = fresh ? undefined : requestCache.get(cacheKey)
 
     if (cached) {
       // SAFETY: the key is the request URL, and every endpoint is read with one response type.
@@ -629,6 +631,8 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
     
     const request = doFetch<T>(url, { ...options, headers, signal })
     request.then(() => recordApiResponse(true), () => recordApiResponse(false))
+
+    if (fresh) return request
 
     const promise = request.finally(() => {
       requestCache.delete(cacheKey)
@@ -849,8 +853,8 @@ export async function getAllMitigations(params: Omit<NonNullable<Parameters<type
   return rows
 }
 
-export async function getMitigation(id: string): Promise<Mitigation> {
-  return fetchApi<Mitigation>(`/v1/mitigations/${id}`)
+export async function getMitigation(id: string, cache?: RequestCache): Promise<Mitigation> {
+  return fetchApi<Mitigation>(`/v1/mitigations/${id}`, { cache })
 }
 
 type RawWithdrawalResponse =

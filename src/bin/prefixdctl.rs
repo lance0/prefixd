@@ -1903,11 +1903,15 @@ fn same_mitigation_id(returned: &str, requested: &str) -> bool {
     }
 }
 
-fn unreadable_withdrawal_answer(status: reqwest::StatusCode, error: CliError) -> CliError {
+fn unreadable_withdrawal_answer(status: Option<reqwest::StatusCode>, error: CliError) -> CliError {
+    if status.is_none() && error.category != ExitCategory::Connection {
+        return error;
+    }
+    let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
     CliError::new(
         error.category,
         format!(
-            "withdrawal outcome unknown ({status}): {error}. Check pending withdrawals and audit before retrying; do not recreate the rule."
+            "withdrawal outcome unknown{status}: {error}. Check pending withdrawals and audit before retrying; do not recreate the rule."
         ),
     )
 }
@@ -1919,7 +1923,10 @@ async fn cmd_withdraw_mitigation(
 ) -> Result<(), CliError> {
     let path = format!("/v1/mitigations/{id}/withdraw");
     let body = serde_json::json!({ "reason": reason });
-    let resp = client.post_response(&path, &body).await?;
+    let resp = client
+        .post_response(&path, &body)
+        .await
+        .map_err(|error| unreadable_withdrawal_answer(None, error))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
@@ -1949,7 +1956,7 @@ async fn cmd_withdraw_mitigation(
     }
     let answer: serde_json::Value = response_json(resp)
         .await
-        .map_err(|error| unreadable_withdrawal_answer(status, error))?;
+        .map_err(|error| unreadable_withdrawal_answer(Some(status), error))?;
     if answer["mitigation_id"]
         .as_str()
         .is_some_and(|returned| same_mitigation_id(returned, id))
@@ -3474,6 +3481,37 @@ mod tests {
         assert_eq!(CliError::failure("local validation refusal").code(), 1);
     }
 
+    async fn read_request(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut buffer = [0u8; 1024];
+        let header_end = loop {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed before sending request headers");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let request_headers = String::from_utf8_lossy(&request[..header_end]);
+        let request_content_length = request_headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + request_content_length {
+            let read = socket.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "client closed before sending request body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+    }
+
     async fn body_response_server(
         status: u16,
         reason: &'static str,
@@ -3484,36 +3522,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::io::AsyncWriteExt;
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0u8; 1024];
-            let header_end = loop {
-                let read = socket.read(&mut buffer).await.unwrap();
-                assert!(read > 0, "client closed before sending request headers");
-                request.extend_from_slice(&buffer[..read]);
-                if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    break position + 4;
-                }
-            };
-            let request_headers = String::from_utf8_lossy(&request[..header_end]);
-            let request_content_length = request_headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    if name.eq_ignore_ascii_case("content-length") {
-                        value.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0);
-            while request.len() < header_end + request_content_length {
-                let read = socket.read(&mut buffer).await.unwrap();
-                assert!(read > 0, "client closed before sending request body");
-                request.extend_from_slice(&buffer[..read]);
-            }
+            read_request(&mut socket).await;
             let headers = format!(
                 "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {content_length}\r\n\r\n"
             );
@@ -4200,6 +4211,29 @@ mod tests {
         let compact_returned = mitigation_fixture(&short, "withdrawn");
         let (result, _) = run_mitigation_withdraw(StatusCode::OK, compact_returned).await;
         result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn withdrawal_cli_reports_unknown_outcome_when_connection_closes_before_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request(&mut socket).await;
+            // The entire POST arrived, but the client receives no response.
+        });
+        let client = Client::new(format!("http://{addr}"), None).unwrap();
+        let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+        server.await.unwrap();
+        let message = cli_error(result, 3);
+        assert!(message.contains("request failed"), "{message}");
+        assert!(message.contains("withdrawal outcome unknown"), "{message}");
+        assert!(
+            message.contains("Check pending withdrawals and audit before retrying"),
+            "{message}"
+        );
+        assert!(message.contains("do not recreate the rule"), "{message}");
+        assert!(!message.contains("not saved"), "{message}");
     }
 
     #[tokio::test]

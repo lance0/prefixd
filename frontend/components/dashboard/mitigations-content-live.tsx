@@ -708,9 +708,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
     withdrawalTargetState(liveById?.get(id)) === "actionable"
   )
 
-  const bulkInitialTargetsActionable = bulkTargets.length > 0 && bulkTargets.every((target) =>
-    withdrawalTargetState(liveById?.get(target.mitigation_id)) === "actionable"
-  )
+  const bulkActionableCount = bulkTargets.reduce((count, target) =>
+    withdrawalTargetState(liveById?.get(target.mitigation_id)) === "actionable" ? count + 1 : count, 0)
 
   const bulkOutcomeRows = bulkTargets.flatMap((target) => {
     const outcome = bulkOutcomes.get(target.mitigation_id)
@@ -722,7 +721,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
     ? `Retry failed (${bulkFailedIds.length})`
     : bulkUnknownIds.length > 0
       ? `Retry unknown (${bulkUnknownLabelCount})`
-      : `Withdraw ${bulkTargets.length}`
+      : `Withdraw ${bulkActionableCount}`
 
   return (
     <div className="space-y-4">
@@ -1167,14 +1166,14 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         onClose={() => closeBulkDialog()}
         title="Withdraw selected mitigations"
         description={<>
-          Request withdrawal of <span className="font-semibold">{bulkTargets.length}</span> FlowSpec
-          {bulkTargets.length === 1 ? " rule" : " rules"}. Local completion is recorded in the audit log.
+          Request withdrawal of <span className="font-semibold">{bulkActionableCount}</span> FlowSpec
+          {bulkActionableCount === 1 ? " rule" : " rules"}. Local completion is recorded in the audit log.
           Router convergence and traffic filtering are not verified here.
         </>}
         reasonPlaceholder="e.g., False positive wave, incident resolved"
         submitLabel={bulkSubmitLabel}
         pendingStatus="Waiting for local withdrawal completion..."
-        confirmDisabled={bulkChecking || (bulkOutcomes.size > 0 ? bulkActionableRetryIds.length === 0 : !bulkInitialTargetsActionable)}
+        confirmDisabled={bulkChecking || (bulkOutcomes.size > 0 ? bulkActionableRetryIds.length === 0 : bulkActionableCount === 0)}
         onConfirm={handleBulkWithdraw}
         reasonReadOnly={bulkOutcomes.size > 0}
         error={bulkWithdrawError}

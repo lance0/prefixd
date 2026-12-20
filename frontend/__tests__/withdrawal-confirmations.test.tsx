@@ -3,7 +3,7 @@ import { act, fireEvent, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
-import type { BulkWithdrawResponse, Mitigation } from "@/lib/api"
+import { getMitigation, type BulkWithdrawResponse, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController, type ApiHandler } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -461,6 +461,48 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     expect(within(other).getByRole("button", { name: "Withdraw mitigation" })).toBeEnabled()
     expect(within(other).getByRole("checkbox", { name: `Select mitigation ${targets[1].victim_ip}` })).toBeEnabled()
     expect(within(other).queryByText("Withdrawal state unknown")).not.toBeInTheDocument()
+  })
+
+  it("does not use a poll started before the POST to decide an unknown withdrawal", async () => {
+    withdrawals(() => new Response("{not-json", { status: 200 }))
+    await renderView("list")
+    const { dialog } = await openSingle("list")
+    const stale = deferred<void>()
+    controller.route("GET", detailPath, () => stale.promise.then(() => json(targets[0])))
+    const poll = getMitigation(targets[0].mitigation_id)
+    await waitFor(() => expect(controller.calls("GET", detailPath)).toHaveLength(1))
+    controller.route("GET", detailPath, () => json({ ...targets[0], withdrawal_pending: pendingMeta }))
+    fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "resolved" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+
+    try {
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+      expect(screen.getByText(/Withdrawal pending since/)).toBeInTheDocument()
+    } finally {
+      stale.resolve()
+      await poll
+    }
+  })
+
+  it.each(["pending", "expired"] as const)("submits only the remaining active target when another becomes %s", async (state) => {
+    bulkWithdrawals(() => json(bulkSuccess([targets[1].mitigation_id])))
+    await renderView("list")
+    const { dialog } = await openBulk()
+    fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "resolved" } })
+
+    const changed: Mitigation = state === "pending"
+      ? { ...targets[0], withdrawal_pending: pendingMeta }
+      : { ...targets[0], status: "expired" }
+
+    serveMitigations([changed, targets[1]], changed)
+    await act(() => vi.advanceTimersByTimeAsync(5000))
+    const submit = within(dialog).getByRole("button", { name: "Withdraw 1" })
+    expect(submit).toBeEnabled()
+    fireEvent.click(submit)
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(bodies("POST", "/v1/mitigations/withdraw")).toEqual([
+      { mitigation_ids: [targets[1].mitigation_id], reason: "resolved" },
+    ])
   })
 
   it("resolves an unknown single outcome to pending when the fresh read reports a durable request", async () => {
