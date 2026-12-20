@@ -97,10 +97,10 @@ async fn record_covered_mitigations(
     let (pending, active) = match looked_up {
         Ok(found) => found,
         Err(error) => {
-            if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
-                tracing::error!(target: "prefixd::api::handlers", %prefix,
-                    "overlapping mitigation lookup failed after safelist add; nothing withdrawn");
-            } else {
+            if !matches!(
+                error,
+                PrefixdError::DatabaseBudgetExceeded | PrefixdError::Standby
+            ) {
                 tracing::error!(target: "prefixd::api::handlers", %prefix, error = %error,
                     "overlapping mitigation lookup failed after safelist add; nothing withdrawn");
             }
@@ -194,10 +194,10 @@ async fn record_covered_mitigations(
             outcome.stored
         }
         Err(error) => {
-            if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
-                tracing::error!(target: "prefixd::api::handlers", %prefix,
-                    "failed to record safelisted withdrawals");
-            } else {
+            if !matches!(
+                error,
+                PrefixdError::DatabaseBudgetExceeded | PrefixdError::Standby
+            ) {
                 tracing::error!(target: "prefixd::api::handlers", %prefix, error = %error,
                     "failed to record safelisted withdrawals");
             }
@@ -252,11 +252,10 @@ async fn finish_recorded_mitigations(
                                 Completion::Settled
                             }
                             Err(error) => {
-                                if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
-                                    tracing::error!(target: "prefixd::api::handlers",
-                                        mitigation_id = %request.mitigation_id,
-                                        "failed to withdraw safelisted mitigation");
-                                } else {
+                                if !matches!(
+                                    error,
+                                    PrefixdError::DatabaseBudgetExceeded | PrefixdError::Standby
+                                ) {
                                     tracing::error!(target: "prefixd::api::handlers",
                                         mitigation_id = %request.mitigation_id, error = %error,
                                         "failed to withdraw safelisted mitigation");

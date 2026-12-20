@@ -302,6 +302,91 @@ async fn wait_backend_gone(pool: &PgPool, backend: i32) {
         .expect("terminated backend exits");
 }
 
+fn error_lines(logs: &crate::test_support::CapturedLogs) -> Vec<String> {
+    logs.text()
+        .lines()
+        .filter(|line| line.split_whitespace().any(|token| token == "ERROR"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn assert_single_timeout_error(
+    logs: &crate::test_support::CapturedLogs,
+    operation: &str,
+    phase: &str,
+    cause: &str,
+) {
+    assert_timeout(logs, operation, phase, cause);
+    assert_eq!(error_lines(logs).len(), 1, "{}", logs.text());
+}
+
+fn capture_queries() -> (
+    crate::test_support::CapturedLogs,
+    tracing::subscriber::DefaultGuard,
+) {
+    let logs = crate::test_support::CapturedLogs::default();
+    let guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    (logs, guard)
+}
+
+fn sql_query_texts(logs: &crate::test_support::CapturedLogs) -> Vec<String> {
+    logs.text()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|value| value["target"] == "sqlx::query")
+        .map(|value| {
+            let fields = &value["fields"];
+            format!(
+                "{} {}",
+                fields["summary"].as_str().unwrap_or_default(),
+                fields["db.statement"].as_str().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+async fn logging_pool(main: &PgPool) -> PgPool {
+    use sqlx::ConnectOptions;
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(30))
+        .connect_with(
+            main.connect_options()
+                .as_ref()
+                .clone()
+                .log_statements(tracing::log::LevelFilter::Debug)
+                .application_name("prefixd-safelist-query-test"),
+        )
+        .await
+        .unwrap()
+}
+
+async fn seed_active_requests(
+    pool: &PgPool,
+    count: usize,
+    third_octet: u8,
+) -> Vec<WithdrawalRequest> {
+    let repo = Repository::new(pool.clone());
+    let mut requests = Vec::with_capacity(count);
+    for index in 1..=count {
+        let row = blackhole(&format!("198.51.{third_octet}.{index}"), false);
+        repo.insert_mitigation(&row).await.unwrap();
+        let stored = repo
+            .get_mitigation(row.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        requests.push(crate::domain::safelisted_withdrawal_request(&stored, false, None).unwrap());
+    }
+    requests
+}
+
 #[tokio::test]
 async fn safelist_upsert_read_and_recording_phases_time_out() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
@@ -336,7 +421,7 @@ async fn safelist_upsert_read_and_recording_phases_time_out() {
             std::task::Poll::Pending => panic!("upsert outlived the budget"),
         };
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_timeout(&logs, "insert_safelist", "prepare", "client_deadline");
+        assert_single_timeout_error(&logs, "insert_safelist", "prepare", "client_deadline");
         assert!(state.mitigation_lock.try_lock().is_ok());
         blocker.rollback().await.unwrap();
         wait_app_idle(&pool, SAFELIST_APP).await;
@@ -403,7 +488,7 @@ async fn safelist_upsert_read_and_recording_phases_time_out() {
                 .contains("nothing was withdrawn"),
             "{table}: {body}"
         );
-        assert_timeout(&logs, operation, "read", "client_deadline");
+        assert_single_timeout_error(&logs, operation, "read", "client_deadline");
         assert!(state.mitigation_lock.try_lock().is_ok());
         blocker.rollback().await.unwrap();
         wait_app_idle(&pool, SAFELIST_APP).await;
@@ -459,7 +544,7 @@ async fn safelist_upsert_read_and_recording_phases_time_out() {
             "{body}"
         );
         assert!(response_ids(&body).is_empty());
-        assert_timeout(
+        assert_single_timeout_error(
             &logs,
             "begin_safelisted_withdrawals",
             "prepare",
@@ -518,7 +603,7 @@ async fn safelist_upsert_read_and_recording_phases_time_out() {
         assert_eq!(status, StatusCode::CREATED, "{body}");
         assert!(response_ids(&body).is_empty());
         assert!(body["withdrawal_error"].is_string(), "{body}");
-        assert_timeout(&logs, "finish_withdrawal", "prepare", "client_deadline");
+        assert_single_timeout_error(&logs, "finish_withdrawal", "prepare", "client_deadline");
         assert!(state.mitigation_lock.try_lock().is_ok());
         blocker.rollback().await.unwrap();
         wait_app_idle(&pool, SAFELIST_APP).await;
@@ -867,6 +952,15 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
         );
         assert!(unknown[0].contains("prefix=203.0.113.0/24"), "{text}");
         assert!(!unknown[0].contains("mitigation_id="), "{text}");
+        let errors = error_lines(&logs);
+        assert_eq!(errors.len(), 2, "{text}");
+        assert!(
+            errors
+                .iter()
+                .any(|line| line.contains("add_safelist failed")),
+            "{text}"
+        );
+        assert_ne!(errors[0], errors[1], "{text}");
         assert!(
             Repository::new(pool.clone())
                 .list_safelist()
@@ -897,6 +991,7 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
             .execute(&mut *blocker)
             .await
             .unwrap();
+        let (logs, _capture) = capture_timeouts();
         let app1 = app.clone();
         let call = tokio::spawn(async move { add_safelist(&app1, "203.0.113.10/32").await });
         wait_on_lock(&pool, pid, SAFELIST_APP, "%INSERT INTO safelist%").await;
@@ -905,6 +1000,7 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
         blocker.rollback().await.unwrap();
         let (status, _) = call.await.unwrap();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error_lines(&logs).is_empty(), "{}", logs.text());
         assert!(
             Repository::new(pool.clone())
                 .list_safelist()
@@ -1053,5 +1149,334 @@ async fn safelist_skips_scheduler_pending_withdrawal_and_keeps_its_identity() {
     );
     assert_eq!(speaker.deletes.load(SeqCst), 1);
     assert!(pending_ids(&pool).await.is_empty());
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_batch_queries_grow_only_with_inserts_and_conflicts_are_isolated() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let query_pool = logging_pool(&pool).await;
+    let repo = Repository::new(query_pool.clone());
+    let small = seed_active_requests(&pool, 2, 100).await;
+    let (logs, guard) = capture_queries();
+    let outcome = repo
+        .begin_safelisted_withdrawals(&small, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.stored.len(), 2, "{:?}", outcome.conflicts);
+    assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
+    let small_queries = sql_query_texts(&logs).len();
+    drop(guard);
+    let large = seed_active_requests(&pool, 50, 101).await;
+    let (logs, guard) = capture_queries();
+    let outcome = repo
+        .begin_safelisted_withdrawals(&large, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.stored.len(), 50, "{:?}", outcome.conflicts);
+    assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
+    let statements = sql_query_texts(&logs);
+    let large_queries = statements.len();
+    assert_eq!(
+        large_queries - small_queries,
+        48,
+        "2 rules ran {small_queries} queries; 50 ran {large_queries}:\n{}",
+        logs.text()
+    );
+    assert_eq!(
+        statements
+            .iter()
+            .filter(|statement| statement.contains("speaker_pop_bindings"))
+            .count(),
+        1,
+        "binding check repeated for rows:\n{}",
+        logs.text()
+    );
+    drop(guard);
+
+    let repo = Repository::new(pool.clone());
+    let mut rows = Vec::new();
+    for index in 1..=3 {
+        let row = blackhole(&format!("198.51.102.{index}"), false);
+        repo.insert_mitigation(&row).await.unwrap();
+        let stored = repo
+            .get_mitigation(row.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let request = crate::domain::safelisted_withdrawal_request(&stored, false, None).unwrap();
+        rows.push((stored, request));
+    }
+    let [
+        (pending_stored, pending_request),
+        (bad_target_stored, mut bad_target_request),
+        (good_stored, good_request),
+    ]: [(Mitigation, WithdrawalRequest); 3] = rows.try_into().unwrap();
+    repo.begin_withdrawal(&pending_request, None).await.unwrap();
+    bad_target_request.target_id = Some(Uuid::new_v4());
+    let outcome = repo
+        .begin_safelisted_withdrawals(&[pending_request, bad_target_request, good_request], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome
+            .stored
+            .iter()
+            .map(|request| request.mitigation_id)
+            .collect::<Vec<_>>(),
+        vec![good_stored.mitigation_id],
+        "{:?}",
+        outcome.conflicts
+    );
+    let conflicts: Vec<(Uuid, String)> = outcome
+        .conflicts
+        .iter()
+        .map(|conflict| (conflict.mitigation_id, conflict.message.clone()))
+        .collect();
+    assert!(
+        conflicts.contains(&(
+            pending_stored.mitigation_id,
+            "mitigation already has a pending withdrawal".into()
+        )),
+        "{conflicts:?}"
+    );
+    assert!(
+        conflicts.contains(&(
+            bad_target_stored.mitigation_id,
+            "speaker target ownership is missing or mismatched".into()
+        )),
+        "{conflicts:?}"
+    );
+    let pending = pending_ids(&pool).await;
+    assert!(
+        pending.contains(&pending_stored.mitigation_id),
+        "{pending:?}"
+    );
+    assert!(pending.contains(&good_stored.mitigation_id), "{pending:?}");
+    assert!(
+        !pending.contains(&bad_target_stored.mitigation_id),
+        "{pending:?}"
+    );
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_leaves_rule_with_another_active_owner() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker.clone());
+    let app = router(&state);
+    let repo = Repository::new(pool.clone());
+    let mut canonical = flowspec("2001:db8::1");
+    canonical.match_criteria.dst_prefix = "2001:db8::/64".into();
+    canonical.scope_hash = canonical.match_criteria.scope_hash_for(ActionType::Discard);
+    let mut expanded = flowspec("2001:db8::1");
+    expanded.match_criteria.dst_prefix = "2001:0DB8:0:0:0:0:0:0/64".into();
+    expanded.scope_hash = expanded.match_criteria.scope_hash_for(ActionType::Discard);
+    assert_ne!(canonical.scope_hash, expanded.scope_hash);
+    assert_eq!(
+        crate::domain::mitigation_rule(&canonical)
+            .unwrap()
+            .nlri_hash(),
+        crate::domain::mitigation_rule(&expanded)
+            .unwrap()
+            .nlri_hash()
+    );
+    repo.insert_mitigation(&canonical).await.unwrap();
+    repo.insert_mitigation(&expanded).await.unwrap();
+    let (status, body) = add_safelist(&app, "2001:db8::1/128").await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let error = body["withdrawal_error"].as_str().unwrap_or_default();
+    assert!(error.contains("another active owner"), "{body}");
+    for owner in [&canonical, &expanded] {
+        assert!(error.contains(&owner.mitigation_id.to_string()), "{body}");
+        assert_eq!(row_status(&pool, owner.mitigation_id).await, "active");
+    }
+    assert!(pending_ids(&pool).await.is_empty());
+    assert_eq!(speaker.deletes.load(SeqCst), 0);
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_batch_lost_commit_reply_keeps_durable_intent_and_logs_two_errors() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker.clone());
+    let app = router(&state);
+    let row = blackhole("203.0.113.10", false);
+    live(&Repository::new(pool.clone()), &speaker, &row).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_safelist_batch_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(742, 80); RETURN NEW; END $$;
+         CREATE TRIGGER hold_safelist_batch_commit BEFORE INSERT ON withdrawal_requests
+           FOR EACH ROW EXECUTE FUNCTION hold_safelist_batch_commit();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(742, 80)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let (logs, _capture) = capture_timeouts();
+    let mut call = std::pin::pin!(add_safelist(&app, "203.0.113.0/24"));
+    tokio::select! {
+        result = &mut call => panic!("batch insert never blocked: {result:?}"),
+        _ = wait_on_lock(
+            &pool,
+            blocker_pid,
+            SAFELIST_APP,
+            "%INSERT INTO withdrawal_requests%",
+        ) => {}
+    }
+    configure_synchronous_standby(
+        &pool,
+        "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
+        "prefixd_missing_standby",
+    )
+    .await;
+    blocker.commit().await.unwrap();
+    let pid = tokio::select! {
+        result = &mut call => panic!("batch COMMIT never waited: {result:?}"),
+        pid = wait_sync_rep(&pool, SAFELIST_APP) => pid,
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let early = futures_util::poll!(&mut call);
+    tokio::time::resume();
+    assert!(early.is_pending(), "COMMIT was canceled: {early:?}");
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        .await
+        .expect("terminated batch COMMIT returns");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(response_ids(&body).is_empty(), "{body}");
+    assert!(
+        body["withdrawal_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("withdrawal recording incomplete"),
+        "{body}"
+    );
+    wait_backend_gone(&pool, pid).await;
+    let text = logs.text();
+    let errors = error_lines(&logs);
+    assert_eq!(errors.len(), 2, "{text}");
+    assert_ne!(errors[0], errors[1], "{text}");
+    assert!(
+        errors.iter().any(|line| {
+            line.contains("database commit outcome unknown")
+                && line.contains("operation=\"begin_safelisted_withdrawals\"")
+                && line.contains("phase=\"commit\"")
+        }),
+        "{text}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|line| line.contains("failed to record safelisted withdrawals")),
+        "{text}"
+    );
+    assert!(
+        !text.contains("database work timed out before commit"),
+        "{text}"
+    );
+    assert!(
+        Repository::new(pool.clone())
+            .list_safelist()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.prefix == "203.0.113.0/24")
+    );
+    assert_eq!(pending_ids(&pool).await, vec![row.mitigation_id]);
+    assert_eq!(row_status(&pool, row.mitigation_id).await, "active");
+    assert_eq!(speaker.deletes.load(SeqCst), 0);
+    configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "").await;
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn safelist_batch_lost_fence_does_not_log_an_error() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker.clone());
+    let app = router(&state);
+    let row = blackhole("203.0.113.10", false);
+    live(&Repository::new(pool.clone()), &speaker, &row).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_batch_fence() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(742, 81); RETURN NEW; END $$;
+         CREATE TRIGGER hold_batch_fence BEFORE INSERT ON withdrawal_requests
+           FOR EACH ROW EXECUTE FUNCTION hold_batch_fence();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(742, 81)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let (logs, _capture) = capture_timeouts();
+    let mut call = std::pin::pin!(add_safelist(&app, "203.0.113.0/24"));
+    tokio::select! {
+        result = &mut call => panic!("batch insert never blocked: {result:?}"),
+        _ = wait_on_lock(
+            &pool,
+            blocker_pid,
+            SAFELIST_APP,
+            "%INSERT INTO withdrawal_requests%",
+        ) => {}
+    }
+    state.fence.set(false);
+    state.fence.set(true);
+    blocker.commit().await.unwrap();
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        .await
+        .expect("lost-fence batch returns");
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(
+        body["withdrawal_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("withdrawal recording incomplete"),
+        "{body}"
+    );
+    assert!(error_lines(&logs).is_empty(), "{}", logs.text());
+    assert!(pending_ids(&pool).await.is_empty());
+    assert_eq!(row_status(&pool, row.mitigation_id).await, "active");
+    assert_eq!(speaker.deletes.load(SeqCst), 0);
+    assert!(
+        Repository::new(pool.clone())
+            .list_safelist()
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.prefix == "203.0.113.0/24")
+    );
     original_pool_settings(&single).await;
 }

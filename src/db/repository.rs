@@ -326,6 +326,41 @@ impl Repository {
         .await?)
     }
 
+    /// Caller already checked `speaker_pop_bindings` for this `(pop, target_id)`.
+    async fn insert_withdrawal_on_after_binding_check(
+        connection: &mut PgConnection,
+        request: &WithdrawalRequest,
+    ) -> Result<Option<WithdrawalRequest>> {
+        Ok(sqlx::query_as::<_, WithdrawalRequest>(
+            r#"INSERT INTO withdrawal_requests (
+                operation_id, mitigation_id, pop, nlri_hash, rule_json, mitigation_updated_at,
+                terminal_status, actor_type, actor, reason, requested_at, speaker_delete_required, target_id,
+                rule_kind, detector_source
+            ) SELECT $1, mitigation_id, pop, $4, $5, updated_at, $7, $8, $9, $10, $11, $12, $13, $14, $15
+              FROM mitigations WHERE mitigation_id = $2 AND pop = $3 AND updated_at = $6
+                AND status IN ('active', 'escalated')
+              ON CONFLICT (mitigation_id) DO NOTHING
+              RETURNING *"#,
+        )
+        .bind(request.operation_id)
+        .bind(request.mitigation_id)
+        .bind(&request.pop)
+        .bind(&request.nlri_hash)
+        .bind(&request.rule_json)
+        .bind(request.mitigation_updated_at)
+        .bind(&request.terminal_status)
+        .bind(&request.actor_type)
+        .bind(&request.actor)
+        .bind(&request.reason)
+        .bind(request.requested_at)
+        .bind(request.speaker_delete_required)
+        .bind(request.target_id)
+        .bind(&request.rule_kind)
+        .bind(&request.detector_source)
+        .fetch_optional(&mut *connection)
+        .await?)
+    }
+
     async fn begin_withdrawal_on(
         connection: &mut PgConnection,
         request: &WithdrawalRequest,
@@ -1575,6 +1610,7 @@ impl RepositoryTrait for Repository {
                     }
                     let mut stored = Vec::new();
                     let mut conflicts = Vec::new();
+                    let mut candidates = Vec::with_capacity(requests.len());
                     for request in requests {
                         let Some(mitigation) = current.get(&request.mitigation_id) else {
                             conflicts.push(WithdrawalConflict {
@@ -1594,6 +1630,15 @@ impl RepositoryTrait for Repository {
                             });
                             continue;
                         }
+                        candidates.push(request);
+                    }
+                    let mut bindings: std::collections::HashMap<(&str, Option<Uuid>), bool> =
+                        std::collections::HashMap::new();
+                    for request in &candidates {
+                        let key = (request.pop.as_str(), request.target_id);
+                        if bindings.contains_key(&key) {
+                            continue;
+                        }
                         let target_ok: bool = sqlx::query_scalar(
                             "SELECT (($2::uuid IS NULL AND NOT EXISTS
                                       (SELECT 1 FROM speaker_pop_bindings WHERE pop = $1))
@@ -1604,29 +1649,51 @@ impl RepositoryTrait for Repository {
                         .bind(request.target_id)
                         .fetch_one(&mut *tx)
                         .await?;
-                        if !target_ok {
+                        bindings.insert(key, target_ok);
+                    }
+                    let mut pending: std::collections::HashSet<Uuid> = if candidates.is_empty() {
+                        std::collections::HashSet::new()
+                    } else {
+                        let ids: Vec<Uuid> = candidates
+                            .iter()
+                            .map(|request| request.mitigation_id)
+                            .collect();
+                        sqlx::query_scalar::<_, Uuid>(
+                            "SELECT mitigation_id FROM withdrawal_requests
+                             WHERE mitigation_id = ANY($1) AND completed_at IS NULL",
+                        )
+                        .bind(&ids)
+                        .fetch_all(&mut *tx)
+                        .await?
+                        .into_iter()
+                        .collect()
+                    };
+                    for request in candidates {
+                        if !bindings
+                            .get(&(request.pop.as_str(), request.target_id))
+                            .copied()
+                            .unwrap_or(false)
+                        {
                             conflicts.push(WithdrawalConflict {
                                 mitigation_id: request.mitigation_id,
                                 message: "speaker target ownership is missing or mismatched".into(),
                             });
                             continue;
                         }
-                        let existing: Option<Uuid> = sqlx::query_scalar(
-                            "SELECT operation_id FROM withdrawal_requests
-                             WHERE mitigation_id = $1 AND completed_at IS NULL",
-                        )
-                        .bind(request.mitigation_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                        if existing.is_some() {
+                        if pending.contains(&request.mitigation_id) {
                             conflicts.push(WithdrawalConflict {
                                 mitigation_id: request.mitigation_id,
                                 message: "mitigation already has a pending withdrawal".into(),
                             });
                             continue;
                         }
-                        match Self::insert_withdrawal_on(&mut tx, request).await? {
-                            Some(saved) => stored.push(saved),
+                        match Self::insert_withdrawal_on_after_binding_check(&mut tx, request)
+                            .await?
+                        {
+                            Some(saved) => {
+                                pending.insert(saved.mitigation_id);
+                                stored.push(saved);
+                            }
                             None => conflicts.push(WithdrawalConflict {
                                 mitigation_id: request.mitigation_id,
                                 message: "mitigation changed before withdrawal was persisted".into(),
