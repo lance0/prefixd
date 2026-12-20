@@ -308,9 +308,11 @@ class Recorder(grpc.GenericRpcHandler):
         self.channel = grpc.insecure_channel(f"{SPEAKER}:50051")
         stack.callback(self.channel.close)
         grpc.channel_ready_future(self.channel).result(timeout=30)
-        with socket.socket() as listener:
-            listener.bind(("127.0.0.1", 0))
-            self.port = listener.getsockname()[1]
+        self.port_socket = socket.socket()
+        self.port_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        self.port_socket.bind(("127.0.0.1", 0))
+        self.port = self.port_socket.getsockname()[1]
+        stack.callback(self.port_socket.close)
         stack.callback(self.close)
 
     def start_server(self):
@@ -341,9 +343,8 @@ class Recorder(grpc.GenericRpcHandler):
             # Upstream calls have a 15 s limit, so this wait and the executor
             # join are bounded, including for handlers accepted but not started.
             stopped = server.stop(2).wait(timeout=20)
-            if executor is not None:
-                executor.shutdown(wait=True)
-        except BaseException:
+            executor.shutdown(wait=True)
+        except Exception:
             if required:
                 raise
             return
@@ -353,7 +354,7 @@ class Recorder(grpc.GenericRpcHandler):
             require(stopped, "RPC recorder did not stop")
 
     def close(self):
-        with contextlib.suppress(BaseException):
+        with contextlib.suppress(Exception):
             self.stop_server(required=False)
 
     def verify_closed(self):
@@ -393,53 +394,39 @@ class Recorder(grpc.GenericRpcHandler):
             self.errors.append(exc)
             raise
 
-        def read_raw(request_iterator, context):
-            # Read through a request-streaming handler so grpc still calls
-            # `tracked` when the controller canceled before this call started.
-            if not context.is_active():
-                return None
-            try:
-                return next(request_iterator)
-            except StopIteration:
-                return b""
-            except grpc.RpcError:
-                return None
-
         def tracked(raw, context):
             with self.lock:
                 rejected = self.reject and method.name in {"DeletePath", "DeleteFlowSpec"}
                 event = {"seq": len(self.calls) + 1, "method": method.name, "fault": rejected}
                 self.calls.append(event)
             status = "INCOMPLETE"
-            data = {}
             try:
-                if raw is not None:
-                    request = message_factory.GetMessageClass(method.input_type).FromString(raw)
-                    data = json_format.MessageToDict(request)
-                    if method.name.startswith(("Add", "Delete", "Renew")):
-                        event["request"] = data
-                    if rejected:
-                        status = "UNAVAILABLE"
-                        context.abort(
-                            grpc.StatusCode.UNAVAILABLE, "qualification: deletion unavailable"
-                        )
-                    headers = [
-                        (m.key, m.value)
-                        for m in context.invocation_metadata()
-                        if m.key == "authorization"
-                    ]
-                    timeout = min(15, context.time_remaining())
-                    if method.server_streaming:
-                        for row in self.channel.unary_stream(path)(
-                            raw, metadata=headers, timeout=timeout
-                        ):
-                            if not context.is_active():
-                                return
-                            yield row
-                    else:
-                        yield self.channel.unary_unary(path)(raw, metadata=headers, timeout=timeout)
-                    if context.is_active():
-                        status = "OK"
+                request = message_factory.GetMessageClass(method.input_type).FromString(raw)
+                data = json_format.MessageToDict(request)
+                if method.name.startswith(("Add", "Delete", "Renew")):
+                    event["request"] = data
+                if rejected:
+                    status = "UNAVAILABLE"
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE, "qualification: deletion unavailable"
+                    )
+                headers = [
+                    (m.key, m.value)
+                    for m in context.invocation_metadata()
+                    if m.key == "authorization"
+                ]
+                timeout = min(15, context.time_remaining())
+                if method.server_streaming:
+                    for row in self.channel.unary_stream(path)(
+                        raw, metadata=headers, timeout=timeout
+                    ):
+                        if not context.is_active():
+                            return
+                        yield row
+                else:
+                    yield self.channel.unary_unary(path)(raw, metadata=headers, timeout=timeout)
+                if context.is_active():
+                    status = "OK"
             except grpc.RpcError as exc:
                 status = exc.code().name
                 # A first-page diagnostic may race removal of this exact local key.
@@ -470,18 +457,13 @@ class Recorder(grpc.GenericRpcHandler):
                     event["status"] = status
                     journal(self.path, **event)
 
-        def stream_response(request_iterator, context):
-            raw = read_raw(request_iterator, context)
-            yield from tracked(raw, context)
-
-        def stream_request(request_iterator, context):
-            raw = read_raw(request_iterator, context)
-            responses = list(tracked(raw, context))
-            return responses[0] if responses else b""
+        def unary(raw, context):
+            [response] = tracked(raw, context)
+            return response
 
         if method.server_streaming:
-            return grpc.stream_stream_rpc_method_handler(stream_response)
-        return grpc.stream_unary_rpc_method_handler(stream_request)
+            return grpc.unary_stream_rpc_method_handler(tracked)
+        return grpc.unary_unary_rpc_method_handler(unary)
 
 
 def sha(path):
@@ -1816,8 +1798,6 @@ prefixd-test = "operator"''',
                 before_add = i < self.rpc_seed_end and i < seeded_add.get(key, -1)
                 require(key in ended_keys or before_add, "unexpected absent export key")
             if not call["method"].startswith(("Add", "Delete")):
-                continue
-            if "request" not in call:
                 continue
             victim = rpc_victim(call["request"])
             require(victim != FOREIGN, "foreign mutation attempted")
