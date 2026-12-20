@@ -73,14 +73,19 @@ async fn fail_mitigation_insert_by_rule(ctx: &TestContext, source: &str, fragmen
     .unwrap();
 }
 
-async fn fail_owner_lookup_alternating(ctx: &TestContext, first: &str, second: &str) {
+/// The first lookup raises `first`, every later one `second`. A ban's reads are
+/// read-only transactions, so a session advisory lock marks the first call: it
+/// is no write, it outlives the rollback and every connection can see it.
+async fn fail_owner_lookups(ctx: &TestContext, first: &str, second: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE SEQUENCE fail_owner_lookup_seq; \
-         ALTER TABLE withdrawal_requests RENAME TO withdrawal_requests_real; \
+        "ALTER TABLE withdrawal_requests RENAME TO withdrawal_requests_real; \
          CREATE FUNCTION fail_owner_lookup() RETURNS SETOF withdrawal_requests_real LANGUAGE plpgsql AS $$ \
-         DECLARE n bigint; BEGIN \
-           n := nextval('fail_owner_lookup_seq'); \
-           IF n % 2 = 1 THEN RAISE EXCEPTION '{first}'; ELSE RAISE EXCEPTION '{second}'; END IF; \
+         BEGIN \
+           IF EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 743 AND objid = 9) THEN \
+             RAISE EXCEPTION '{second}'; \
+           END IF; \
+           PERFORM pg_advisory_lock(743, 9); \
+           RAISE EXCEPTION '{first}'; \
            RETURN QUERY SELECT * FROM withdrawal_requests_real; \
          END $$; \
          CREATE VIEW withdrawal_requests AS SELECT * FROM fail_owner_lookup();"
@@ -470,7 +475,7 @@ playbooks:
     let app = create_test_router(state);
     const FIRST: &str = "seeded first owner lookup database detail";
     const SECOND: &str = "seeded second owner lookup database detail";
-    fail_owner_lookup_alternating(&ctx, FIRST, SECOND).await;
+    fail_owner_lookups(&ctx, FIRST, SECOND).await;
     let (logs, _capture) = capture();
     let (status, body) = send(
         &app,
