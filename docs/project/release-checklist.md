@@ -425,6 +425,24 @@ Check these on the release candidate before opening the release PR:
         at controller stop, with observation gaps stated.
 
       The guide must have a section for this version pair.
+- [ ] Before qualifying the [0.30.0 to 0.29.1 rollback](../how-to/upgrading.md#rollback-0300-to-0291),
+      run `uv run scripts/test-rollback-live.py rustbgpd` and
+      `uv run scripts/test-rollback-live.py gobgp` on the same candidate.
+      Attach both evidence directories to the private release record. Record
+      versions, image digests and results in the release PR. Require:
+      - uninterrupted peer and RPC records through retry, reconciliation and
+        leased re-adds, with no announcement of ended rules;
+      - matching surviving rules in each speaker view and at the peer,
+        unchanged foreign intent, original withdrawal completion and drained
+        diversion legs;
+      - successful database verification and isolated access checks;
+      - the same withdrawn rule announced again by each disposable control
+        that omits `--commit`.
+
+      A gap or failed read invalidates the run. These checks cover the control
+      plane, not router enforcement. The stale callback check does not test a
+      fresh directory sign-in, which requires a real identity provider.
+      Keep the live-test warning until both profiles pass.
 - [ ] Known limitations are reviewed and stated in the release notes.
 - [ ] [`release/upgrades.json`](../../release/upgrades.json) has an entry for
       `X.Y.Z` and names every source version the upgrade proof covers, with
