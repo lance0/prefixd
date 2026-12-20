@@ -8,6 +8,8 @@
 mod authority;
 #[path = "common/log_capture.rs"]
 mod log_capture;
+#[path = "common/reload.rs"]
+mod reload;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -3269,6 +3271,7 @@ async fn alerting_editor_keeps_env_backed_secrets_out_of_saved_config() {
 #[tokio::test]
 async fn test_reload_config_reloads_alerting_yaml() {
     let dir = tempfile::tempdir().unwrap();
+    reload::complete(dir.path(), &test_settings());
     let config_dir = dir.path().to_path_buf();
     let app = setup_app_with_config_dir(config_dir.clone()).await;
 
@@ -7485,6 +7488,7 @@ async fn test_correlation_non_finite_json_edit_preserves_config() {
 #[tokio::test]
 async fn test_correlation_non_finite_yaml_reload_preserves_config() {
     let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
     let (status, _) = correlation_config_request(
         &app,
@@ -7557,6 +7561,7 @@ async fn test_correlation_non_finite_yaml_reload_preserves_config() {
 #[tokio::test]
 async fn test_reload_error_names_file_without_echoing_settings() {
     let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
     let settings = directory.path().join("prefixd.yaml");
     std::fs::write(&settings, "mode: postgres://admin:hunter2@db/prefixd\n").unwrap();
@@ -7570,7 +7575,11 @@ async fn test_reload_error_names_file_without_echoing_settings() {
     );
     assert!(!error.contains("hunter2"));
 
-    std::fs::remove_file(&settings).unwrap();
+    std::fs::write(
+        &settings,
+        serde_saphyr::to_string(&test_settings()).unwrap(),
+    )
+    .unwrap();
     std::fs::write(
         directory.path().join("playbooks.yaml"),
         r#"{"playbooks":[{"name":"broken"}]}"#,
@@ -7604,6 +7613,7 @@ async fn reload_log_redacts_secret_file_loader_errors() {
             .finish(),
     );
     let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
     let settings = format!("pop: iad1\nmode: {CANARY}\n");
     let alerting = format!("destinations: [{{type: {CANARY}}}]\n");
@@ -7671,6 +7681,7 @@ async fn reload_log_redacts_secret_file_loader_errors() {
         let (status, rejection) =
             correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
         std::fs::remove_file(&path).unwrap();
+        reload::complete(directory.path(), &test_settings());
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{file}");
         assert!(
             !rejection.to_string().contains(CANARY),
@@ -7714,6 +7725,7 @@ async fn reload_refuses_removed_escalated_event_in_alerting_and_inline_settings(
             .finish(),
     );
     let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
     let (status, before) = correlation_config_request(&app, "GET", "/v1/config/alerting", "").await;
     assert_eq!(status, StatusCode::OK);
@@ -7811,6 +7823,7 @@ async fn reload_warns_about_unknown_keys() {
             .finish(),
     );
     let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
     let warnings = |capture: &log_capture::CapturedLogs| -> Vec<(String, String)> {
         capture
@@ -7873,6 +7886,7 @@ async fn reload_warns_about_unknown_keys() {
 #[tokio::test]
 async fn reload_refuses_bearer_mode_and_changes_nothing() {
     let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
     let (status, before) =
         correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
@@ -7901,8 +7915,12 @@ async fn reload_refuses_bearer_mode_and_changes_nothing() {
         correlation_config_request(&app, "GET", "/v1/config/settings", "").await;
     assert_eq!(settings_after["settings"], settings_before["settings"]);
 
-    // Control: without the prefixd.yaml change the same playbook reloads.
-    std::fs::remove_file(directory.path().join("prefixd.yaml")).unwrap();
+    // Control: restoring valid settings lets the same playbook reload.
+    std::fs::write(
+        directory.path().join("prefixd.yaml"),
+        serde_saphyr::to_string(&test_settings()).unwrap(),
+    )
+    .unwrap();
     let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let (_, reloaded) = correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
@@ -7914,6 +7932,7 @@ async fn reload_refuses_bearer_mode_and_changes_nothing() {
 #[tokio::test]
 async fn reload_refuses_over_cap_blackhole_communities_and_changes_nothing() {
     let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
     let (_, playbooks_before) =
         correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
@@ -7961,6 +7980,7 @@ async fn reload_refuses_over_cap_blackhole_communities_and_changes_nothing() {
 #[tokio::test]
 async fn test_reload_picks_up_correlation_config() {
     let dir = tempfile::tempdir().unwrap();
+    reload::complete(dir.path(), &test_settings());
 
     // Write initial prefixd.yaml with correlation disabled
     let initial_config = prefixd::correlation::CorrelationConfig::default();
@@ -17748,6 +17768,61 @@ mod manual_destination_cidr {
         assert_eq!(repo.count_active_global().await.unwrap(), 1);
     }
 
+    async fn assert_missing_reload(path: &std::path::Path, expected: &str) {
+        let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
+        Arc::get_mut(&mut state).unwrap().config_dir = path.into();
+        let before = *state.playbooks_loaded_at.read().await;
+        let error = state.reload_config().await.unwrap_err();
+        assert!(error.public_message().contains(expected), "{error}");
+        assert!(!state.inventory.read().await.customers.is_empty());
+        assert_eq!(*state.playbooks_loaded_at.read().await, before);
+    }
+
+    #[tokio::test]
+    async fn missing_reload_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        dir.close().unwrap();
+        assert_missing_reload(&path, "inventory.yaml").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn missing_reload_directory_link_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config");
+        std::os::unix::fs::symlink(dir.path().join("unmounted"), &path).unwrap();
+        assert_missing_reload(&path, "inventory.yaml").await;
+    }
+
+    #[tokio::test]
+    async fn missing_reload_directory_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_missing_reload(dir.path(), "inventory.yaml").await;
+    }
+
+    async fn missing_one(file: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        reload::complete(dir.path(), &test_settings());
+        std::fs::remove_file(dir.path().join(file)).unwrap();
+        assert_missing_reload(dir.path(), file).await;
+    }
+
+    #[tokio::test]
+    async fn missing_reload_main() {
+        missing_one("prefixd.yaml").await;
+    }
+
+    #[tokio::test]
+    async fn missing_reload_inventory() {
+        missing_one("inventory.yaml").await;
+    }
+
+    #[tokio::test]
+    async fn missing_reload_playbooks() {
+        missing_one("playbooks.yaml").await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn reload_refuses_unreadable_files_and_symlink_targets() {
@@ -17786,6 +17861,7 @@ mod manual_destination_cidr {
 
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let inventory = dir.path().join("inventory.yaml");
         fs::write(&inventory, "customers: []\n").unwrap();
         let private = dir.path().join("private");
@@ -17811,16 +17887,6 @@ mod manual_destination_cidr {
             assert!(!state.inventory.read().await.customers.is_empty());
         }
         fs::remove_file(link).unwrap();
-        fs::write(
-            dir.path().join("prefixd.yaml"),
-            serde_saphyr::to_string(&state.settings).unwrap(),
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join("playbooks.yaml"),
-            include_str!("../configs/playbooks.yaml"),
-        )
-        .unwrap();
         prefixd::config::AppConfig::load(dir.path()).unwrap();
         let link = dir.path().join("correlation.yaml");
         symlink(&target, &link).unwrap();
@@ -17856,6 +17922,7 @@ mod manual_destination_cidr {
         let dir = tempfile::tempdir().unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let mut document = serde_json::to_value(&state.settings).unwrap();
         document["correlation"] = json!({"webhook_adapters": [{
             "name":"unused", "enabled":true,
@@ -17885,6 +17952,7 @@ mod manual_destination_cidr {
         let dir = tempfile::tempdir().unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let mut document = serde_json::to_value(&state.settings).unwrap();
         document["alerting"] = json!({"destinations": [{
             "type": "pagerduty", "routing_key_env": "PREFIXD_TEST_UNSET_ALERT_SECRET"
@@ -17901,7 +17969,10 @@ mod manual_destination_cidr {
         )
         .unwrap();
         let report = state.reload_config().await.unwrap();
-        assert_eq!(report.reloaded, ["correlation", "alerting"]);
+        assert_eq!(
+            report.reloaded,
+            ["inventory", "playbooks", "correlation", "alerting"]
+        );
         assert!(report.restart_required.is_empty());
         let running = state.alerting.read().await.clone();
         assert_eq!(running.config().destinations.len(), 1);
@@ -17922,6 +17993,7 @@ mod manual_destination_cidr {
         .unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let error = state.reload_config().await.unwrap_err();
         assert!(error.to_string().contains("198.51.100.0/33"), "{error}");
         let inventory = state.inventory.read().await;
@@ -17946,6 +18018,7 @@ mod manual_destination_cidr {
         .unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let error = state.reload_config().await.unwrap_err();
         assert!(error.to_string().contains("playbooks"), "{error}");
         assert!(
@@ -17957,8 +18030,12 @@ mod manual_destination_cidr {
                 .unwrap()
                 .is_some()
         );
-        // Control: with the playbooks removed, the same inventory publishes.
-        std::fs::remove_file(dir.path().join("playbooks.yaml")).unwrap();
+        // Control: with valid playbooks, the same inventory publishes.
+        std::fs::write(
+            dir.path().join("playbooks.yaml"),
+            include_str!("../configs/playbooks.yaml"),
+        )
+        .unwrap();
         state.reload_config().await.unwrap();
         assert!(
             state
@@ -17979,6 +18056,7 @@ mod manual_destination_cidr {
         let dir = tempfile::tempdir().unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let write = |settings: &prefixd::config::Settings| {
             std::fs::write(
                 dir.path().join("prefixd.yaml"),
@@ -18050,6 +18128,7 @@ mod manual_destination_cidr {
         .unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let error = state.reload_config().await.unwrap_err();
         assert!(
             error
@@ -18077,6 +18156,7 @@ mod manual_destination_cidr {
         std::fs::write(dir.path().join("inventory.yaml"), r#"{"customers":[]}"#).unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let mut settings = state.settings.clone();
         settings.alerting = serde_json::from_value(serde_json::json!({
             "destinations": [{
@@ -18132,6 +18212,7 @@ mod manual_destination_cidr {
         let dir = tempfile::tempdir().unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let before = state.correlation_config.read().await.min_sources;
         let mut correlation = state.correlation_config.read().await.clone();
         correlation.min_sources = before + 1;
@@ -18142,8 +18223,12 @@ mod manual_destination_cidr {
         let error = state.reload_config().await.unwrap_err();
         assert!(error.to_string().starts_with("prefixd.yaml: "), "{error}");
         assert_eq!(state.correlation_config.read().await.min_sources, before);
-        // Control: without the broken file, the same correlation.yaml publishes.
-        std::fs::remove_file(dir.path().join("prefixd.yaml")).unwrap();
+        // Control: with valid settings, the same correlation.yaml publishes.
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&state.settings).unwrap(),
+        )
+        .unwrap();
         state.reload_config().await.unwrap();
         assert_eq!(
             state.correlation_config.read().await.min_sources,
@@ -18159,6 +18244,7 @@ mod manual_destination_cidr {
         std::fs::write(dir.path().join("inventory.yaml"), r#"{"customers":[]}"#).unwrap();
         let (mut state, _, _) = state(OperationMode::Enforced, true, owned_inventory());
         Arc::get_mut(&mut state).unwrap().config_dir = dir.path().into();
+        reload::complete(dir.path(), &state.settings);
         let destination = "203.0.112.0/22".parse().unwrap();
         let guard = state.mitigation_lock.lock().await;
         let mut reload = std::pin::pin!(state.reload_config());

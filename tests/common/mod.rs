@@ -9,6 +9,7 @@ use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
 pub mod authority;
 pub mod gobgp;
 pub mod log_capture;
+pub mod reload;
 use testcontainers_modules::postgres::Postgres;
 
 use prefixd::AppState;

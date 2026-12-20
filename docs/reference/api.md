@@ -3871,8 +3871,10 @@ read only at startup; it names keys, never values. A key added or removed under
 a section, such as a map entry, reports the section's path.
 
 **Response (422 Unprocessable Entity):** a file failed to load or validate.
-Only a missing file is skipped. A permission error, including one following
-a symlink, fails the reload. The error names the file and includes detail only for
+Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`. Only
+`alerting.yaml` and `correlation.yaml` may be absent. A missing directory,
+dangling symlink or permission error fails the reload.
+The error names the file and includes detail only for
 `inventory.yaml` and `playbooks.yaml`; for `prefixd.yaml`, `correlation.yaml`
 and `alerting.yaml` it points to the controller log. For a YAML parse error,
 that log entry names the key path, line and column but never the value, because

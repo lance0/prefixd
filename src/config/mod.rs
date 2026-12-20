@@ -11,6 +11,14 @@ pub use vpn_scope::*;
 use anyhow::Result;
 use std::path::Path;
 
+/// Startup, check and reload all require these files. Only the two standalone
+/// overrides may fall back to inline settings.
+pub(crate) const REQUIRED_FILES: [&str; 3] = ["prefixd.yaml", "inventory.yaml", "playbooks.yaml"];
+
+pub(crate) fn read_required(path: &Path) -> std::io::Result<String> {
+    read_optional(path)?.ok_or_else(|| std::io::ErrorKind::NotFound.into())
+}
+
 /// Read once, following configured symlinks. An inaccessible target is not absent.
 pub(crate) fn read_optional(path: &Path) -> std::io::Result<Option<String>> {
     match std::fs::read_to_string(path) {
@@ -556,19 +564,17 @@ impl AppConfig {
         let path = |name: &str| config_dir.join(name);
         let mut check = ConfigCheck::default();
         let read = |check: &mut ConfigCheck, name: &str| {
-            match read_optional(&path(name)) {
-                Ok(Some(content)) => return Some(content),
-                Ok(None) => check.fail(&path(name), std::io::ErrorKind::NotFound),
-                Err(error) => check.fail(&path(name), error),
-            }
-            None
+            read_required(&path(name))
+                .map_err(|error| check.fail(&path(name), error))
+                .ok()
         };
 
         // Only absence selects inline settings, never a failed read or parse.
         let alerting_file = read_optional(&path("alerting.yaml"));
         let correlation_file = read_optional(&path("correlation.yaml"));
         let mut settings = None;
-        if let Some(content) = read(&mut check, "prefixd.yaml") {
+        let [main_file, inventory_file, playbooks_file] = REQUIRED_FILES;
+        if let Some(content) = read(&mut check, main_file) {
             match Settings::from_yaml(&content) {
                 Ok((loaded, keys)) => {
                     check.validated.push("prefixd.yaml");
@@ -647,7 +653,7 @@ impl AppConfig {
             },
         }
 
-        let inventory = read(&mut check, "inventory.yaml").and_then(|content| {
+        let inventory = read(&mut check, inventory_file).and_then(|content| {
             match Inventory::from_yaml(&content) {
                 Ok(inventory) => {
                     check.validated.push("inventory.yaml");
@@ -659,7 +665,7 @@ impl AppConfig {
                 }
             }
         });
-        let playbooks = read(&mut check, "playbooks.yaml").and_then(|content| {
+        let playbooks = read(&mut check, playbooks_file).and_then(|content| {
             match Playbooks::from_yaml(&content) {
                 Ok(playbooks) => {
                     check.validated.push("playbooks.yaml");

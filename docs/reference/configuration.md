@@ -1998,8 +1998,10 @@ and must not contain removed keys or events.
   section of `prefixd.yaml`
 - alerting, from `alerting.yaml` only
 
-Reload skips absent files. A dangling symlink or unreadable file or directory
-stops reload. The error names the file and every running section stays
+Reload requires `prefixd.yaml`, `inventory.yaml` and `playbooks.yaml`, just
+like startup. Only `alerting.yaml` and `correlation.yaml` may be absent.
+A missing directory, dangling symlink or unreadable file stops reload.
+The error names the file and every running section stays
 unchanged. When `correlation.yaml` replaces inline correlation, reload checks
 inline fields but does not look up unused adapter secrets. Every other
 `prefixd.yaml` key, including `alerting` when there is no `alerting.yaml`, is

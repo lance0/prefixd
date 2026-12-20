@@ -88,7 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Reload refuses unreadable files** instead of silently skipping them.
+- **Reload refuses unreadable files and missing startup files** instead of
+  silently skipping them, including when the configuration volume is empty.
   The running configuration stays unchanged. When `alerting.yaml` or
   `correlation.yaml` replaces inline settings, startup, reload and
   `prefixd --check` no longer require environment variables for the

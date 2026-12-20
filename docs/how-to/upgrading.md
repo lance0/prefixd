@@ -7,6 +7,9 @@
 Startup, reload and `prefixd --check` now refuse dangling configuration
 symlinks. Mount the target volume or repair the link before restarting.
 Remove an optional link only if you intend to use the inline settings.
+Reload now requires all three startup files: `prefixd.yaml`, `inventory.yaml`
+and `playbooks.yaml`. When changing one file, leave the other two in place.
+Only `alerting.yaml` and `correlation.yaml` are optional.
 
 ### Remove escalation filters
 
