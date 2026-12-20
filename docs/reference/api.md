@@ -4395,6 +4395,9 @@ the controller has taken the fence back:
 - A [bulk withdrawal](#bulk-withdraw-mitigations) still answers `200` with a
   result for each ID in order. The interrupted ID and the ones after it report
   `withdrawal failed`.
+- A scrubber diversion creation or withdrawal answers `503`. The active
+  controller drains a diversion that was already saved and completes a saved
+  withdrawal, so list the diversions before you retry.
 - A [safelist addition](#add-to-safelist) still answers `201`. It lists the
   mitigations it finished withdrawing and sets `withdrawal_error`.
 
