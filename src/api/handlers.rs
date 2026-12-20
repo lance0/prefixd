@@ -878,20 +878,13 @@ fn flowspec_rule_for_admission(
 }
 
 /// Replace database driver text in manual creation answers with a fixed
-/// message. `saved` is true only after the admission commit was confirmed.
-fn manual_creation_error(error: PrefixdError, saved: bool) -> PrefixdError {
+/// message.
+fn manual_creation_error(error: PrefixdError) -> PrefixdError {
     if matches!(
         error,
         PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded
     ) {
-        PrefixdError::Internal(
-            if saved {
-                crate::error::MANUAL_SAVED_UNCONFIRMED
-            } else {
-                crate::error::MANUAL_STORAGE_UNCONFIRMED
-            }
-            .into(),
-        )
+        PrefixdError::Internal(crate::error::MANUAL_STORAGE_UNCONFIRMED.into())
     } else {
         error
     }
@@ -984,17 +977,9 @@ async fn persist_new_mitigation(
                 "untracked local rule at the FlowSpec key; retiring the new row");
             let retired = async {
                 let binding = state.verified_speaker_binding()?;
-                let stored = repo
-                    .get_mitigation(mitigation.mitigation_id)
-                    .await?
-                    .ok_or_else(|| {
-                        PrefixdError::Internal(
-                            "admitted FlowSpec mitigation disappeared before retirement".into(),
-                        )
-                    })?;
                 let request = crate::domain::request_withdrawal_at(
                     repo,
-                    &stored,
+                    mitigation,
                     false,
                     "system",
                     "admission",
@@ -3508,7 +3493,7 @@ pub async fn create_mitigation(
                     .with_label_values(&[&reason])
                     .inc();
             }
-            return Ok(AppError(manual_creation_error(failure.error, false)).into_response());
+            return Ok(AppError(manual_creation_error(failure.error)).into_response());
         }
     };
 
@@ -3525,7 +3510,7 @@ pub async fn create_mitigation(
     {
         Ok(outcome) => outcome,
         Err(error) => {
-            return Ok(AppError(manual_creation_error(error, false)).into_response());
+            return Ok(AppError(manual_creation_error(error)).into_response());
         }
     };
 
@@ -3687,7 +3672,7 @@ async fn create_blackhole(
                     .with_label_values(&[blackhole_rejection_reason(violation)])
                     .inc();
             }
-            return AppError(manual_creation_error(error, false)).into_response();
+            return AppError(manual_creation_error(error)).into_response();
         }
     };
 

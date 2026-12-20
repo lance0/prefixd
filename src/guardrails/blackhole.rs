@@ -639,17 +639,9 @@ async fn admit_blackhole_with(
                 tracing::warn!(mitigation_id = %mitigation.mitigation_id, reason = reason.as_str(),
                     "untracked local route at the blackhole prefix; retiring the new row");
                 let retired = async {
-                    let stored = repo
-                        .get_mitigation(mitigation.mitigation_id)
-                        .await?
-                        .ok_or_else(|| {
-                            PrefixdError::Internal(
-                                "admitted blackhole disappeared before retirement".into(),
-                            )
-                        })?;
                     let request = request_withdrawal_at(
                         repo,
-                        &stored,
+                        &mitigation,
                         false,
                         "system",
                         "admission",

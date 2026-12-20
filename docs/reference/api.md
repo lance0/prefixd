@@ -1371,7 +1371,7 @@ increment guardrail rejection metrics. After the admission commit, a later
 timeout says the mitigation was saved and may be active; refresh the
 mitigation and audit before retrying and do not assume nothing was saved.
 A lost commit acknowledgment returns `500` without claiming whether the row
-was kept. COMMIT, speaker calls and speaker lock acknowledgments are outside
+was kept. Waiting for the lifecycle lock, COMMIT and speaker calls are outside
 this budget. Detector creation and the read-only preview keep their existing
 deadlines.
 
