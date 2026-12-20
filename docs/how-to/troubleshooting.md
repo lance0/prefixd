@@ -124,6 +124,7 @@ Peer            AS  Up/Down State       |#Received  Accepted
 | Idle | No route to peer | Check network/firewall |
 | Active | TCP connection failing | Firewall, wrong IP, or [Docker's extra hop](#ebgp-router-next-to-a-docker-host) |
 | OpenSent | Capability mismatch | Check AFI/SAFI config |
+| OpenSent, while the router says Active | The router's packets expire at the Docker host | See [Docker's extra hop](#ebgp-router-next-to-a-docker-host) |
 | OpenConfirm | Authentication failed | Check MD5 password |
 
 **Debug connectivity:**
@@ -139,7 +140,8 @@ iptables -L -n | grep 179
 #### eBGP router next to a Docker host
 
 With the published port, an eBGP session to a router on the host's own subnet
-never reaches `Established`. A capture on the host shows the connection open,
+never reaches `Established`. rustbgpd can stay at `OpenSent` while the router says
+`Active`. A capture on the host shows the connection open,
 then ICMP `time exceeded` sent to the router, because the router sends TTL 1
 and the published port is one hop more:
 

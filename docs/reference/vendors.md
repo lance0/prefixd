@@ -173,8 +173,8 @@ Junos evaluates a term; we did not test it. Before you commit, run
 - both blackhole terms also have `from community`;
 - `reject-all` is last.
 
-Then run `commit check` and `commit confirmed 5`, and confirm with `commit` within
-five minutes.
+Then run `commit check` and `commit confirmed 10`, and confirm with `commit` within
+ten minutes.
 
 **1. One import policy: a term per RIB, then reject everything else**
 

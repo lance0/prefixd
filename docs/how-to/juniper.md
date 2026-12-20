@@ -68,9 +68,9 @@ Upgrade, or choose one of these. We tested neither, so we give no configuration.
 
 ## 2. What you need
 
-- A Linux host with Git, Docker and Docker Compose, and a network port in the same
-  subnet as a router interface. The BGP speaker uses the host's own address there, and
-  nothing else on the host may use port 179.
+- A Linux host with Git, `curl`, Docker and Docker Compose, and a network port in the
+  same subnet as a router interface. The BGP speaker uses the host's own address there,
+  and nothing else on the host may use port 179.
 - A private or spare AS number for the speaker.
 - Two addresses in your own block that answer ping and that no customer uses: one to
   block, one as a control.
@@ -92,7 +92,9 @@ Docker Compose 2.24.4 or later. If the host has a firewall, allow TCP port 179 f
 router only.
 
 The stack also uses host ports 80, 9091, 3001 and, on loopback, 9179. If 80, 9091 or 3001
-is taken, see [host ports](../tutorials/quickstart.md#host-ports).
+is taken, change it in `docker-compose.override.yml` as in
+[host ports](../tutorials/quickstart.md#host-ports). Add that file to the end of the
+`COMPOSE_FILE` line, or Compose ignores it, and use your port in the commands below.
 
 Replace these example values with yours, here and on the router:
 
@@ -161,15 +163,15 @@ Do the router first.
    refuses any line, run `rollback 0` and start again.
 2. Do the short check that page describes. The lines accept rules only for single
    addresses inside your blocks.
-3. Commit with a safety timer. Use 10 minutes instead of 5, so there is time to start
-   prefixd:
+3. Commit with a safety timer, which leaves time to start prefixd:
 
    ```junos
    commit check
    commit confirmed 10
    ```
 
-4. Start prefixd and wait until `prefixd-rustbgpd` says `healthy`:
+4. Start prefixd and wait until the line whose NAME is `prefixd` says `healthy`. The
+   NAME `prefixd-rustbgpd` is the speaker:
 
    ```bash
    docker compose up -d --no-build
@@ -281,8 +283,8 @@ whole loop.
 ## Going to production
 
 1. **Dry run first.** prefixd then decides but sends nothing. Withdraw every active rule,
-   then follow [dry-run rollout](../cookbook/dry-run-rollout.md). Never switch to dry run
-   while rules are active.
+   then follow [dry-run rollout](../cookbook/dry-run-rollout.md). To check,
+   `pctl status` must say `Mode: dry-run`. Never switch to dry run while rules are active.
 2. **Keep the two address lists equal.** A block in `inventory.yaml` that is missing from
    the router's policy gets no protection, and prefixd does not notice.
 3. **Keep the router's limit above prefixd's quota.** The router allows 250 rules and
@@ -301,11 +303,12 @@ whole loop.
 
 | What you see | Cause and fix |
 | --- | --- |
-| Session never `Established` | Wrong AS on one side; speaker not in the router's subnet; or `docker-compose.router.yml` is not in `COMPOSE_FILE` |
+| Session never `Established` | Wrong AS on one side; or speaker not in the router's subnet |
+| Speaker stays at `OpenSent`, router says `Active` | [The router is next to a Docker host](troubleshooting.md#ebgp-router-next-to-a-docker-host). Add `docker-compose.router.yml` to `COMPOSE_FILE`, then run `docker compose up -d --no-build` |
 | Session stays `Idle` after router changes | With rustbgpd 0.88.0, each refused connection lengthens the speaker's wait, up to 5 minutes; `speaker neighbor 198.51.100.9 reset` ends it |
 | `accepted` with `"mitigation_id":null` | `confidence` is missing or below 0.5 |
 | `accepted_no_mitigation` | The address is not in `inventory.yaml` |
-| `accepted_no_playbook` | No playbook handles this attack type |
+| `accepted_no_playbook` | No playbook handles this attack type. A name prefixd does not know gets a `422` that lists the valid ones |
 | `no allowed ports for service` | The inventory limits that address to certain ports |
 | `too many ports` | A rule takes at most 5 destination ports, and nothing is blocked |
 | In prefixd, not in `inetflow.0` | Look for hidden routes with `show route table inetflow.0 hidden extensive`, then for `Prefix-limit dropped routes` in `show bgp neighbor 198.51.100.10` |
@@ -344,8 +347,8 @@ things are left.
 
    The restart can take a minute.
 
-2. Once `docker compose ps` says `healthy` again, create an Admin token that ends after
-   an hour:
+2. Once `docker compose ps` says `healthy` for `prefixd` again, create an Admin token
+   that ends after an hour:
 
    ```bash
    (umask 077; docker compose exec -T prefixd-rustbgpd prefixdctl tokens create \
@@ -389,8 +392,9 @@ Keep this order. Do not start by stopping prefixd.
    pctl mitigations withdraw <id> --reason "taking FlowSpec out"
    ```
 
-3. Check that nothing is left: `speaker flowspec` says `No FlowSpec routes`, and
-   `inetflow.0` and `inet6flow.0` are empty on the router.
+3. Check that nothing is left: the list in step 2 says `No mitigations found.`, which
+   covers blackholes too, `speaker flowspec` says `No FlowSpec routes`, and `inetflow.0`
+   and `inet6flow.0` are empty on the router.
 4. Remove the router configuration. Use your own interface name. The two
    `routing-options` lines delete **all** flow settings, so if you had others, delete only
    `term-order` and `interface-group`:
@@ -409,13 +413,17 @@ Keep this order. Do not start by stopping prefixd.
    commit
    ```
 
-5. Outside configuration mode, this must print nothing of prefixd's:
+5. Outside configuration mode, this must print nothing of prefixd's. An empty
+   `rib inet6.0;` can stay under `routing-options`; it is harmless:
 
    ```junos
    show configuration | display set | match "PREFIXD|flow|filter group"
    ```
 
-6. Stop the stack with `docker compose down`. Add `-v` to delete its data too.
+6. Stop the stack with `docker compose down`. To delete its data too, add `-v` and delete
+   `.prefixd/`, which holds the token files, and `.env`.
 
-If only prefixd stops, rustbgpd removes the FlowSpec rules within about a minute. **With
-the other supported speaker, GoBGP, they stay on the router with no time limit.**
+If only prefixd stops, rustbgpd removes the FlowSpec rules about a minute after prefixd
+has stopped; stopping can take another 30 seconds. Rules with time left come back when
+prefixd starts again. **With the other supported speaker, GoBGP, they stay on the router with no
+time limit.**

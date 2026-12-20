@@ -231,7 +231,30 @@ the same day, with rustbgpd 0.88.0 and FRR 10.7.1 as the router. No Junos was in
 Juniper documents the same [default TTL of 1](https://juniper.net/documentation/en_US/junos12.3/topics/reference/configuration-statement/multihop-edit-protocols-bgp.html)
 for eBGP sessions without `multihop`. The `macvlan` network had no physical parent
 interface in this check, so a real network card is not covered. The guide uses
-`docker-compose.router.yml`. It has not run with Junos or on a physical card.
+`docker-compose.router.yml`, which later ran [with virtual Junos](#second-run-the-guide-followed-literally).
 
 In the same run, events and the blackhole request went through the stack's own nginx
 proxy at `http://localhost`, called from inside its container.
+
+## Second run: the guide followed literally
+
+Added later on 2026-12-20. A first-time reader followed the
+[guide](../../how-to/juniper.md) word for word with vJunos-router 25.4R1.12. prefixd ran
+on a Docker host of its own with the shipped `docker-compose.router.yml`. Every step
+worked for IPv4 and IPv6, in about 18 minutes.
+
+| Session from Junos | Result |
+| --- | --- |
+| Without the overlay, IPv4 | None. 10 `ICMP time exceeded` in 75 s; speaker `OpenSent`, router `Active` |
+| With the overlay, IPv4 | `Established` after 6 s, all four families |
+| IPv6 session, an extra test | Refused without the overlay, `Established` with it |
+
+| Timing | Result |
+| --- | --- |
+| Ban to blocked, 8 runs | 0.1 to 1.0 s |
+| Unban to working, 8 runs | 0.6 to 1.4 s |
+| Rules gone after prefixd had stopped, 2 runs | 48 s and 56 s; stopping took another 30 s |
+| Expiry | About 4 s late |
+
+The control address lost nothing. A physical network card and a hardware router are
+still not tested.
