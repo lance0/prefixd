@@ -75,21 +75,6 @@ fn pending_ownership_keys(
         .collect()
 }
 
-/// Only failures a later pass can overcome may keep a requested full re-add
-/// open; a definitive ownership, configuration or rule error must not resend
-/// every leased rule on every pass.
-fn failure_may_keep_readd(error: &crate::error::PrefixdError) -> bool {
-    use crate::error::PrefixdError;
-    matches!(
-        error,
-        PrefixdError::Database(_)
-            | PrefixdError::DatabaseBudgetExceeded
-            | PrefixdError::BgpAnnouncementFailed(_)
-            | PrefixdError::BgpWithdrawalFailed(_)
-            | PrefixdError::BgpSessionError { .. }
-    )
-}
-
 #[derive(Default)]
 struct RepairFailures {
     last: Option<crate::error::PrefixdError>,
@@ -107,7 +92,16 @@ impl RepairFailures {
         if matches!(error, crate::error::PrefixdError::Standby) {
             return Err(error);
         }
-        self.forced |= forced && failure_may_keep_readd(&error);
+        // A lost renewal drops protection, so a failed forced row keeps the
+        // re-add open. Re-adding a route the speaker already holds changes
+        // nothing there, and a lasting error keeps failing every pass. An
+        // ownership mismatch is definitive: resending every healthy leased
+        // rule would not resolve it.
+        self.forced |= forced
+            && !matches!(
+                error,
+                crate::error::PrefixdError::InjectionOwnerMismatch { .. }
+            );
         self.last = Some(error);
         Ok(())
     }
@@ -7837,56 +7831,189 @@ mod tests {
         }
     }
 
-    /// Only a failure a later pass can overcome keeps a requested full re-add
-    /// pending; a lasting refusal reports every pass without resending healthy
-    /// leased routes.
+    /// A failed forced re-add keeps the full re-add pending, including the
+    /// errors the real rustbgpd announcer returns for `Unavailable` and
+    /// `DeadlineExceeded`; the next pass re-adds the rule still held under its
+    /// old lease.
+    #[cfg(all(feature = "bgp-rustbgpd", feature = "test-utils"))]
     #[tokio::test]
-    async fn only_retryable_failures_keep_a_full_readd_pending_over_three_passes() {
+    async fn a_failed_readd_keeps_the_full_readd_pending_with_a_real_speaker() {
+        use crate::bgp::leased_repair_speaker;
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for blackhole in [false, true] {
+            for code in [tonic::Code::Unavailable, tonic::Code::DeadlineExceeded] {
+                let (speaker, handle, server) = leased_repair_speaker().await;
+                let first = if blackhole {
+                    leased_row("192.0.2.1")
+                } else {
+                    leased_rule_row("192.0.2.10/32")
+                };
+                let second = if blackhole {
+                    leased_row("192.0.2.2")
+                } else {
+                    leased_rule_row("192.0.2.11/32")
+                };
+                let first_rule =
+                    (!blackhole).then(|| crate::domain::mitigation_rule(&first).unwrap());
+                let second_rule =
+                    (!blackhole).then(|| crate::domain::mitigation_rule(&second).unwrap());
+                let first_route = blackhole.then(|| frozen(&first));
+                let second_route = blackhole.then(|| frozen(&second));
+                handle.set_add_generation(7, 1);
+                if let (Some(first_route), Some(second_route)) = (&first_route, &second_route) {
+                    for route in [first_route, second_route] {
+                        speaker
+                            .blackhole()
+                            .unwrap()
+                            .announce_leased_blackhole(route, 60, crate::fence::fixture::auth())
+                            .await
+                            .unwrap();
+                    }
+                }
+                if let (Some(first_rule), Some(second_rule)) = (&first_rule, &second_rule) {
+                    for rule in [first_rule, second_rule] {
+                        speaker
+                            .announce_leased(rule, 60, crate::fence::fixture::auth())
+                            .await
+                            .unwrap();
+                    }
+                }
+                let repo = Arc::new(MockRepository::new());
+                // Mock active inventory is newest-first, so insert the failed
+                // row first to repair the successful row before it.
+                for row in [&second, &first] {
+                    repo.insert_mitigation(row).await.unwrap();
+                }
+                handle.set_add_generation(7, 2);
+                handle.fail_after_successes(
+                    1,
+                    crate::bgp::RetryPolicy::Durable.attempts() as usize,
+                    code,
+                    "temporary outage",
+                );
+                let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+                let speaker: Arc<dyn FlowSpecAnnouncer> = Arc::new(speaker);
+                let binding = crate::domain::VerifiedSpeakerBinding::new(
+                    "test".into(),
+                    uuid::Uuid::new_v4(),
+                    crate::domain::SpeakerTarget {
+                        backend: "rustbgpd",
+                        endpoint: "http://127.0.0.1:1".into(),
+                        namespace: "GLOBAL",
+                    },
+                );
+                let reconciler = ReconciliationLoop::new(
+                    repo,
+                    speaker.clone(),
+                    30,
+                    false,
+                    crate::fence::fixture::fence(),
+                )
+                .with_speaker_binding(binding)
+                .with_lease(lease.clone());
+                let error = reconciler.reconcile().await.unwrap_err().to_string();
+                let label = match code {
+                    tonic::Code::Unavailable => "Unavailable",
+                    tonic::Code::DeadlineExceeded => "DeadlineExceeded",
+                    _ => unreachable!(),
+                };
+                assert!(
+                    error.contains(label) && error.contains("rustbgpd:"),
+                    "blackhole={blackhole}, {label}: {error}"
+                );
+                if let (Some(first_route), Some(second_route)) = (&first_route, &second_route) {
+                    assert_eq!(
+                        handle.blackhole_adds(first_route),
+                        2,
+                        "blackhole={blackhole}, {label}: first re-add"
+                    );
+                    assert_eq!(
+                        handle.blackhole_adds(second_route),
+                        1,
+                        "blackhole={blackhole}, {label}: failed second re-add"
+                    );
+                    assert_eq!(
+                        handle.blackhole_generation(second_route),
+                        Some((7, 1)),
+                        "blackhole={blackhole}, {label}: the second rule is still under its old lease"
+                    );
+                    assert!(
+                        lease.take_readd(),
+                        "blackhole={blackhole}, {label}: the failed re-add stayed pending"
+                    );
+                    lease.retry_readd();
+                    let present = speaker
+                        .blackhole()
+                        .unwrap()
+                        .list_blackholes()
+                        .await
+                        .unwrap()
+                        .routes;
+                    assert!(
+                        present.contains(second_route),
+                        "blackhole={blackhole}, {label}: the second route is still present"
+                    );
+                    reconciler.reconcile().await.unwrap();
+                    assert_eq!(
+                        handle.blackhole_adds(second_route),
+                        2,
+                        "blackhole={blackhole}, {label}: the next pass re-added the present rule"
+                    );
+                    assert_eq!(handle.blackhole_generation(second_route), Some((7, 2)));
+                }
+                if let (Some(first_rule), Some(second_rule)) = (&first_rule, &second_rule) {
+                    assert_eq!(
+                        handle.flow_spec_adds(first_rule),
+                        2,
+                        "blackhole={blackhole}, {label}: first re-add"
+                    );
+                    assert_eq!(
+                        handle.flow_spec_adds(second_rule),
+                        1,
+                        "blackhole={blackhole}, {label}: failed second re-add"
+                    );
+                    assert_eq!(
+                        handle.flow_spec_generation(second_rule),
+                        Some((7, 1)),
+                        "blackhole={blackhole}, {label}: the second rule is still under its old lease"
+                    );
+                    assert!(
+                        lease.take_readd(),
+                        "blackhole={blackhole}, {label}: the failed re-add stayed pending"
+                    );
+                    lease.retry_readd();
+                    let present = speaker.reader().unwrap().list_active().await.unwrap();
+                    assert!(
+                        present
+                            .iter()
+                            .any(|rule| rule.nlri_hash() == second_rule.nlri_hash()),
+                        "blackhole={blackhole}, {label}: the second rule is still present"
+                    );
+                    reconciler.reconcile().await.unwrap();
+                    assert_eq!(
+                        handle.flow_spec_adds(second_rule),
+                        2,
+                        "blackhole={blackhole}, {label}: the next pass re-added the present rule"
+                    );
+                    assert_eq!(handle.flow_spec_generation(second_rule), Some((7, 2)));
+                }
+                assert!(!lease.take_readd(), "the completed re-add is not retried");
+                server.abort();
+            }
+        }
+    }
+
+    /// A lasting conflict on one rule keeps the full re-add open; the other
+    /// rules are sent again without changing the speaker and the pass fails.
+    #[tokio::test]
+    async fn a_lasting_conflict_keeps_a_full_readd_pending_and_resends_healthy_rules() {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         for blackhole in [false, true] {
             let repo = Arc::new(MockRepository::new());
             let speaker = Arc::new(FaultyBlackholes::default());
             let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
             let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
-            let row = if blackhole {
-                leased_row("192.0.2.1")
-            } else {
-                leased_rule_row("192.0.2.10/32")
-            };
-            repo.insert_mitigation(&row).await.unwrap();
-            let adds = || {
-                if blackhole {
-                    speaker.leased_adds.load(SeqCst)
-                } else {
-                    speaker.leased_flowspec_adds.load(SeqCst)
-                }
-            };
-            speaker.fail_adds.store(true, SeqCst);
-            for pass in 1..=3 {
-                assert!(
-                    reconciler.reconcile().await.is_err(),
-                    "blackhole={blackhole}, pass {pass}"
-                );
-                assert_eq!(adds(), pass, "blackhole={blackhole}, pass {pass}");
-                assert!(
-                    lease.take_readd(),
-                    "blackhole={blackhole}, pass {pass}: a speaker error keeps the re-add pending"
-                );
-                lease.retry_readd();
-            }
-            speaker.fail_adds.store(false, SeqCst);
-            reconciler.reconcile().await.unwrap();
-            assert_eq!(adds(), 4, "blackhole={blackhole}");
-            assert!(
-                !lease.take_readd(),
-                "blackhole={blackhole}: completed re-add"
-            );
-
-            let repo = Arc::new(MockRepository::new());
-            let speaker = Arc::new(FaultyBlackholes::default());
-            let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
-            let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
-            let (first, healthy) = if blackhole {
+            let (conflicting, healthy) = if blackhole {
                 (leased_row("192.0.2.2"), leased_row("192.0.2.3"))
             } else {
                 (
@@ -7894,9 +8021,9 @@ mod tests {
                     leased_rule_row("192.0.2.21/32"),
                 )
             };
-            let mut second = first.clone();
+            let mut second = conflicting.clone();
             second.mitigation_id = uuid::Uuid::new_v4();
-            for row in [&first, &second, &healthy] {
+            for row in [&conflicting, &second, &healthy] {
                 repo.insert_mitigation(row).await.unwrap();
             }
             let healthy_adds = || {
@@ -7913,32 +8040,37 @@ mod tests {
                 );
                 assert_eq!(
                     healthy_adds(),
-                    1,
-                    "blackhole={blackhole}, lasting pass {pass}"
+                    pass,
+                    "blackhole={blackhole}, lasting pass {pass}: healthy rule re-sent"
+                );
+                let installed = if blackhole {
+                    speaker.routes().await.len()
+                } else {
+                    speaker.inner.list_active().await.unwrap().len()
+                };
+                assert_eq!(
+                    installed, 1,
+                    "blackhole={blackhole}, lasting pass {pass}: speaker unchanged"
                 );
                 assert!(
-                    !lease.take_readd(),
-                    "blackhole={blackhole}, lasting pass {pass}: a lasting refusal must not keep the re-add pending"
+                    lease.take_readd(),
+                    "blackhole={blackhole}, lasting pass {pass}: the conflict kept the re-add open"
                 );
+                lease.retry_readd();
             }
         }
     }
 
-    /// Dry run still reports the blackhole repair it would do, without
+    /// Dry run reports missing, drifted and leased blackhole repairs without
     /// counting an attempt or sending a route.
     #[tokio::test]
-    async fn dry_run_logs_a_missing_blackhole_repair_without_counting_or_sending_it() {
-        use crate::observability::metrics::RECONCILIATION_REPAIRS;
+    async fn dry_run_reports_missing_drifted_and_leased_blackhole_repairs_without_sending() {
+        use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
-        let repo = Arc::new(MockRepository::new());
-        let speaker = Arc::new(FaultyBlackholes::default());
-        repo.insert_mitigation(&blackhole_row("192.0.2.1"))
-            .await
-            .unwrap();
-        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), true);
         let counts = || {
-            ["success", "error"]
-                .map(|status| RECONCILIATION_REPAIRS.with_label_values(&[status]).get())
+            [&LEASE_READDS, &RECONCILIATION_REPAIRS].map(|counter| {
+                ["success", "error"].map(|status| counter.with_label_values(&[status]).get())
+            })
         };
         let before = counts();
         let logs = CapturedLogs::default();
@@ -7948,16 +8080,66 @@ mod tests {
                 .with_writer(logs.clone())
                 .finish(),
         );
-        reconciler.reconcile().await.unwrap();
+        for (prefix, drifted, leased) in [
+            ("192.0.2.1", false, false),
+            ("192.0.2.2", true, false),
+            ("192.0.2.3", false, true),
+        ] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let row = if leased {
+                leased_row(prefix)
+            } else {
+                blackhole_row(prefix)
+            };
+            repo.insert_mitigation(&row).await.unwrap();
+            if drifted {
+                let mut drift = row.clone();
+                drift.action_params.blackhole.as_mut().unwrap().next_hop =
+                    "192.0.2.99".parse().unwrap();
+                speaker
+                    .inner
+                    .announce_blackhole(&frozen(&drift), crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
+            } else if leased {
+                speaker
+                    .inner
+                    .announce_leased_blackhole(&frozen(&row), 60, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
+            }
+            let config = crate::config::BlackholeConfig {
+                leased,
+                ..live_config()
+            };
+            let mut reconciler = blackhole_reconciler(repo, speaker.clone(), config, true);
+            if leased {
+                reconciler = reconciler.with_lease(Arc::new(crate::domain::LeaseKeeper::new(
+                    LEASE_OWNER.into(),
+                    60,
+                )));
+            }
+            reconciler.reconcile().await.unwrap();
+            assert_eq!(speaker.all_adds(), 0);
+            assert_eq!(speaker.all_deletes(), 0);
+        }
         let text = logs.text();
-        assert!(
-            text.lines().any(|line| {
-                line.contains("repairing local blackhole route")
-                    && line.contains("reason=\"missing\"")
-            }),
-            "{text}"
-        );
-        assert_eq!(speaker.adds.load(SeqCst), 0);
+        for (prefix, message, reason) in [
+            ("192.0.2.1/32", "repairing local blackhole route", "missing"),
+            ("192.0.2.2/32", "repairing local blackhole route", "drift"),
+            (
+                "192.0.2.3/32",
+                "re-adding leased blackhole route",
+                "lease re-add",
+            ),
+        ] {
+            let line = text
+                .lines()
+                .find(|line| line.contains(&format!("prefix={prefix}")) && line.contains(message))
+                .unwrap_or_else(|| panic!("missing {message} for {prefix}: {text}"));
+            assert!(line.contains(&format!("reason=\"{reason}\"")), "{line}");
+        }
         assert_eq!(counts(), before);
     }
 

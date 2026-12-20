@@ -451,10 +451,7 @@ async fn malformed_pending_key_after_inventory_blocks_forced_add() {
         drop(guard);
         assert!(pass.await.is_err());
     }
-    assert!(
-        !failed,
-        "a malformed saved pending key is a lasting refusal, not a retryable re-add"
-    );
+    assert!(failed);
     assert_eq!(speaker.all_adds(), 0);
     assert_eq!(speaker.all_deletes(), 0);
 }

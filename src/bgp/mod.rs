@@ -29,6 +29,8 @@ pub const RUSTBGPD_MAX_PORTS_PER_LIST: usize = 8;
 mod rustbgpd;
 #[cfg(feature = "bgp-rustbgpd")]
 pub use rustbgpd::RustBgpdAnnouncer;
+#[cfg(all(test, feature = "test-utils", feature = "bgp-rustbgpd"))]
+pub(crate) use rustbgpd::leased_repair_speaker;
 
 pub async fn speaker_factory(
     config: &crate::config::BgpConfig,
