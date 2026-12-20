@@ -1,0 +1,206 @@
+use super::{
+    Args, Report, compose, images,
+    policy::{Manifest, Upgrade},
+    version,
+};
+use crate::Client;
+use serde::Deserialize;
+use std::time::Duration;
+
+#[derive(Deserialize)]
+struct Detail {
+    version: String,
+    speaker: Speaker,
+    gobgp: Component,
+}
+#[derive(Deserialize)]
+struct Component {
+    status: String,
+}
+#[derive(Deserialize)]
+struct Speaker {
+    backend: String,
+    daemon: Daemon,
+}
+#[derive(Deserialize)]
+struct Daemon {
+    status: String,
+    version: Option<String>,
+    ready: Option<bool>,
+}
+
+async fn detail(client: &Client, offline: bool) -> Option<Detail> {
+    let url = reqwest::Url::parse(&client.base_url).ok()?;
+    if offline && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
+        return None;
+    }
+    let request = client
+        .request(reqwest::Method::GET, "/v1/health/detail")
+        .timeout(Duration::from_secs(5));
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > super::LIMIT - body.len() {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).ok()
+}
+
+fn speaker(detail: &Detail, profile: Option<&str>, minimum: &str) -> String {
+    let backend = detail.speaker.backend.as_str();
+    let daemon = &detail.speaker.daemon;
+    if profile.is_some_and(|p| p != backend) {
+        return "drift: speaker and Compose profile disagree".into();
+    }
+    match backend {
+        "gobgp" if detail.gobgp.status == "connected" => {
+            "GoBGP connected; daemon version unsupported, rustbgpd minimum not applicable".into()
+        }
+        "gobgp" => "GoBGP connection not confirmed".into(),
+        "rustbgpd" if daemon.status == "observed" => {
+            let Some(text) = daemon.version.as_deref() else {
+                return "rustbgpd version unknown".into();
+            };
+            let Some(actual) = version(text.strip_prefix('v').unwrap_or(text)) else {
+                return "rustbgpd version unknown".into();
+            };
+            let status = if Some(actual) < version(minimum) {
+                "below minimum"
+            } else if daemon.ready != Some(true) {
+                "readiness not confirmed"
+            } else {
+                "ready; meets minimum"
+            };
+            format!("rustbgpd {text}: {status}")
+        }
+        "rustbgpd" => "rustbgpd observation unavailable".into(),
+        _ => "unknown speaker backend".into(),
+    }
+}
+
+pub(super) async fn observe(
+    args: &Args,
+    controller: &Client,
+    manifest: &Manifest,
+    report: &mut Report,
+) {
+    let (health, platform) = tokio::join!(
+        detail(controller, args.bundle_dir.is_some()),
+        compose::platform()
+    );
+    let deployment = match platform {
+        Ok(p) if manifest.platforms.iter().any(|v| v == p) => {
+            report.platform = format!("{p} listed by target");
+            compose::inspect(&args.from_version, p).await
+        }
+        other => {
+            report.platform = other.err().unwrap_or("unsupported platform").into();
+            Err("unknown: no supported Docker platform")
+        }
+    };
+    let minimum = &manifest.speaker.rustbgpd.minimum_version;
+    let profile = deployment.as_ref().ok().map(|d| d.profile.as_str());
+    let (running, observation) = match health {
+        Some(detail) => {
+            let state = if detail.version == args.from_version {
+                "controller version matches"
+            } else {
+                "drift: controller version differs"
+            };
+            (state, speaker(&detail, profile, minimum))
+        }
+        None => (
+            "controller version unknown",
+            "health detail unavailable".into(),
+        ),
+    };
+    report.speaker = format!("rustbgpd minimum {minimum}; {observation}");
+    let layout = match &deployment {
+        Ok(d) => format!("Compose {}; {}", d.profile, images::source(args, d).await),
+        Err(error) if version(&args.from_version) < Some([0, 30, 0]) => {
+            format!("{error}; unverified source: release predates signed manifests")
+        }
+        Err(error) => (*error).into(),
+    };
+    report.host = format!("{running}; {layout}; image-only compatibility not established");
+}
+
+pub(super) fn plan(manifest: &Manifest, upgrade: &Upgrade) -> Vec<String> {
+    let mut steps = vec![format!("Manual guide: {}",upgrade.guide),
+        "Freeze writes, drain diversions and check pending withdrawals. Leases can lapse during restart; unleased rules can outlive TTL.".into()];
+    if upgrade.from == "0.29.1" && manifest.release.tag == "v0.30.0" {
+        steps.extend([
+            "Upgrade rustbgpd to 0.88.0 first if selected. Migration 028 runs before the speaker version check. Leave GoBGP and its shared network namespace running.",
+            "git status --short",
+            "Follow the guide to preserve local edits, check out v0.30.0 and save .env privately. Remove timers.quiet_period_after_withdraw_seconds. Set PREFIXD_PROFILE and PREFIXD_SERVICE for your deployment.",
+        ].map(String::from));
+    }
+    for (key, image) in [
+        ("PREFIXD_IMAGE", &manifest.images.controller),
+        ("PREFIXD_DASHBOARD_IMAGE", &manifest.images.dashboard),
+    ] {
+        let pin = format!("{}@{}", image.repository, image.index_digest);
+        steps.push(format!("Pin in .env, not the shell: {key}={pin}"));
+        steps.push(format!("docker pull {pin}"));
+    }
+    steps.extend([
+        "Use the guide's profile and service variables. Do not recreate containers during preflight.",
+        r#"docker compose --profile "$PREFIXD_PROFILE" run --rm --no-deps "$PREFIXD_SERVICE" --check"#,
+        "If preflight fails, stop here. Coordinate the stop of every controller sharing the database, standbys first. Take and verify the guide's private final backup before starting a new controller.",
+        r#"After all controllers stop, set a fresh private backup path per the guide. Run: ( umask 077; docker compose exec -T postgres pg_dump -U prefixd prefixd > "${backup:?set backup}" )"#,
+        r#"test -s "$backup" && grep -Fq 'PostgreSQL database dump' "$backup" && tail -n 20 "$backup" | grep -Fq 'PostgreSQL database dump complete'"#,
+        "Do not proceed if the dump or any check fails.",
+        "Follow the manual procedure for the change. Check readiness, version, schema, running image IDs, health detail, reconciliation and pending withdrawals before restarting standbys.",
+        "curl -fsS http://localhost/v1/ready",
+        "curl -fsS http://localhost/v1/health",
+        r#"docker compose --profile "$PREFIXD_PROFILE" exec -T "$PREFIXD_SERVICE" prefixdctl migrations"#,
+        "prefixdctl status",
+    ].map(String::from));
+    if upgrade.migration.kind == "one_way" {
+        steps.push("One-way migration: no rolling upgrade. Never start the old controller against the migrated database. Keep the verified backup and use the guide's recovery procedure.".into());
+    }
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn version_checks_require_matching_backend_observation_and_readiness() {
+        let mut detail = Detail {
+            version: "0.29.1".into(),
+            gobgp: Component {
+                status: "connected".into(),
+            },
+            speaker: Speaker {
+                backend: "rustbgpd".into(),
+                daemon: Daemon {
+                    status: "observed".into(),
+                    version: Some("0.88.0".into()),
+                    ready: Some(true),
+                },
+            },
+        };
+        let check = |d: &Detail| speaker(d, Some("rustbgpd"), "0.88.0");
+        assert!(check(&detail).contains("meets minimum"));
+        detail.speaker.daemon.ready = None;
+        assert!(check(&detail).contains("not confirmed"));
+        detail.speaker.daemon.version = Some("0.83.0".into());
+        assert!(check(&detail).contains("below minimum"));
+        detail.speaker.daemon.version = Some("private-canary".into());
+        assert_eq!(check(&detail), "rustbgpd version unknown");
+        detail.speaker.daemon.status = "error".into();
+        assert!(check(&detail).contains("unavailable"));
+        detail.speaker.backend = "gobgp".into();
+        assert!(check(&detail).contains("drift"));
+        assert!(speaker(&detail, Some("gobgp"), "0.88.0").contains("connected"));
+        detail.gobgp.status = "error".into();
+        assert!(speaker(&detail, Some("gobgp"), "0.88.0").contains("not confirmed"));
+    }
+}

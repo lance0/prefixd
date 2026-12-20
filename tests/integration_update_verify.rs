@@ -113,6 +113,10 @@ fn recorded_release_and_tampered_copies() {
     let text = output(tags(&mut offline(release)), 7);
     assert!(text.contains("one_way") && text.contains("27 → 28") && text.contains("manual only"));
     assert!(!text.contains(" up -d"));
+    assert!(text.contains("unverified source") && text.contains("observed unknown"));
+    assert!(text.contains("docker pull ghcr.io/lance0/prefixd@sha256:6bd9cf41"));
+    assert!(text.contains("docker pull ghcr.io/lance0/prefixd-dashboard@sha256:a47f1a2d"));
+    assert!(text.contains("--check") && text.contains("private final backup"));
     assert_eq!(refused(&mut offline(release), 8)["signature"], "verified");
     let bad_tags = dir.path().join("tags.json");
     fs::write(
@@ -149,6 +153,65 @@ fn recorded_release_and_tampered_copies() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires Docker Compose and independently installed cosign 3.1.6"]
+async fn authenticated_health_and_rendered_env_stay_private() {
+    use axum::{Json, Router, http::HeaderMap, routing::get};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/v1/health/detail", get(|headers: HeaderMap| async move {
+        assert!(headers["authorization"] == format!("Bearer {SECRET}"));
+        Json(serde_json::json!({
+            "version":"0.29.1", "pop":SECRET, "gobgp":{"status":"connected"},
+            "speaker":{"backend":"rustbgpd","daemon":{"version":"0.83.0","status":"observed","ready":true}}
+        }))
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cwd = tempfile::tempdir().unwrap();
+    let path = cwd.path();
+    let env = format!(
+        "COMPOSE_PROJECT_NAME=prefixd_verify_case\nCOMPOSE_PROFILES=rustbgpd\nPOSTGRES_PASSWORD={SECRET}\n"
+    );
+    fs::write(path.join(".env"), &env).unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.yml"),
+        path.join("docker-compose.yml"),
+    )
+    .unwrap();
+    fs::write(path.join("token"), SECRET).unwrap();
+    for format in ["json", "table"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
+        cmd.current_dir(path)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .args([
+                "--api",
+                &api,
+                "--token-file",
+                "token",
+                "update",
+                "verify",
+                "--to",
+                "v0.30.0",
+                "--from-version",
+                "0.29.1",
+                "-f",
+                format,
+                "--bundle-dir",
+                RELEASE,
+                "--trusted-root",
+            ])
+            .arg(Path::new(TRUST).join("trusted-root.json"));
+        let report = output(tags(&mut cmd), 7);
+        assert!(
+            report.contains("controller version matches") && report.contains("below minimum"),
+            "{report}"
+        );
+        assert!(report.contains("image selection disagrees"), "{report}");
+        assert_eq!(fs::read_to_string(path.join(".env")).unwrap(), env);
+    }
+    server.abort();
+}
 #[test]
 #[ignore = "requires network and independently installed cosign 3.1.6"]
 fn published_release() {
@@ -159,4 +222,17 @@ fn published_release() {
     assert_eq!(report["hop"], "listed");
     assert_eq!(report["status"], "manual only");
     assert!(report["schema"].as_str().unwrap().contains("one_way"));
+    assert!(report["speaker"].as_str().unwrap().contains("0.88.0"));
+    assert!(
+        report["host"]
+            .as_str()
+            .unwrap()
+            .contains("unverified source")
+    );
+    let plan = report["plan"].as_array().unwrap();
+    assert!(
+        plan.iter()
+            .any(|s| s.as_str().unwrap().contains("prefixdctl migrations"))
+    );
+    assert!(!plan.iter().any(|s| s.as_str().unwrap().contains(" up ")));
 }

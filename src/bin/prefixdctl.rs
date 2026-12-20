@@ -1036,10 +1036,18 @@ impl Client {
     /// does not need one, so fall back to a client that trusts none. It still
     /// checks certificates, so every HTTPS request fails.
     fn new(base_url: String, token: Option<String>) -> Result<Self, String> {
-        let (http, no_https) = match reqwest::Client::builder().build() {
+        Self::with_builder(base_url, token, reqwest::Client::builder)
+    }
+
+    fn with_builder(
+        base_url: String,
+        token: Option<String>,
+        builder: impl Fn() -> reqwest::ClientBuilder,
+    ) -> Result<Self, String> {
+        let (http, no_https) = match builder().build() {
             Ok(http) => (http, None),
             Err(error) => {
-                let http = reqwest::Client::builder()
+                let http = builder()
                     .tls_certs_only([])
                     .build()
                     .map_err(|e| format!("cannot build the HTTP client: {}", cause(&e)))?;
@@ -1261,7 +1269,7 @@ async fn main() -> ExitCode {
             | Commands::Tokens(_)
             | Commands::Migrations
             | Commands::Rollback { .. }
-            | Commands::Update(_)
+            | Commands::Update(UpdateCommands::Check)
     );
     let token = match &cli.token_file {
         Some(_) if no_token => None,
@@ -1276,8 +1284,18 @@ async fn main() -> ExitCode {
     };
     let (command, format) = (cli.command, cli.format);
     // Only commands that call the API build the client.
+    let verifying = matches!(command, Commands::Update(UpdateCommands::Verify(_)));
     let client = |api| {
-        let mut client = Client::new(api, token)?;
+        let mut client = if verifying {
+            Client::with_builder(api, token, || {
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+            })
+            .map_err(|_| "cannot initialize controller client".to_string())?
+        } else {
+            Client::new(api, token)?
+        };
         client.session_cookie = cli.session_cookie;
         Ok::<_, String>(client)
     };
@@ -1285,7 +1303,7 @@ async fn main() -> ExitCode {
     let result = async {
         match command {
             Commands::Update(UpdateCommands::Verify(args)) => {
-                return Ok(update::verify::run(args, format).await);
+                return Ok(update::verify::run(args, format, &client(cli.api)?).await);
             }
             Commands::Scrubbers(command) => cmd_scrubbers(&client(cli.api)?, command).await,
             Commands::Diversions(command) => cmd_diversions(&client(cli.api)?, command).await,

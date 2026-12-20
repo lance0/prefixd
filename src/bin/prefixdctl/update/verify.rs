@@ -10,6 +10,12 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
+#[path = "verify/compose.rs"]
+mod compose;
+#[path = "verify/host.rs"]
+mod host;
+#[path = "verify/images.rs"]
+mod images;
 #[path = "verify/policy.rs"]
 mod policy;
 #[path = "verify/signature.rs"]
@@ -290,7 +296,11 @@ fn versions(args: &Args) -> Result<(), Failure> {
     Ok(())
 }
 
-async fn check(args: &Args, report: &mut Report) -> Result<(), Failure> {
+async fn check(
+    args: &Args,
+    report: &mut Report,
+    controller: &crate::Client,
+) -> Result<(), Failure> {
     versions(args)?;
     let manifest = authenticate(args, &args.to, report).await?;
     report.hop = "unlisted";
@@ -301,17 +311,14 @@ async fn check(args: &Args, report: &mut Report) -> Result<(), Failure> {
         "{} → {} ({}); observed unknown",
         m.schema_before, m.schema_after, m.kind
     );
-    report.speaker = format!(
-        "rustbgpd minimum {}; observed unknown",
-        manifest.speaker.rustbgpd.minimum_version
-    );
-    report.plan.push(upgrade.guide.clone());
+    host::observe(args, controller, &manifest, report).await;
+    report.plan = host::plan(&manifest, upgrade);
     Ok(())
 }
 
-pub(crate) async fn run(args: Args, format: OutputFormat) -> ExitCode {
+pub(crate) async fn run(args: Args, format: OutputFormat, controller: &crate::Client) -> ExitCode {
     let mut report = Report::new();
-    let (code, status, reason) = match check(&args, &mut report).await {
+    let (code, status, reason) = match check(&args, &mut report, controller).await {
         Ok(()) => (
             7,
             "manual only",

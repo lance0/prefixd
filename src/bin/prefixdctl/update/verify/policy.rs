@@ -61,7 +61,7 @@ pub(super) struct Manifest {
 pub(super) struct RawRelease {
     repository: String,
     version: String,
-    tag: String,
+    pub(super) tag: String,
     pub(super) commit: String,
     channel: String,
 }
