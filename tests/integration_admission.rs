@@ -519,6 +519,13 @@ impl Delayed {
         }
     }
 
+    /// Returns once the server has answered the statement and the answer is held.
+    async fn holds(&self, case: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.answered.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{case}: the statement was never withheld"));
+    }
+
     /// The server state and statement limit of the connection once it is reused.
     async fn reused(&self, database: &sqlx::PgPool) -> (String, String) {
         let mut connection =
@@ -580,7 +587,7 @@ async fn a_cancelled_begin_never_leaves_a_pooled_transaction_open() {
             tokio::pin!(cancelled);
             tokio::select! {
                 done = &mut cancelled => panic!("{begin}: BEGIN was answered: {done:?}"),
-                () = delayed.answered.notified() => {}
+                () = delayed.holds(begin) => {}
             }
         }
         delayed.release.notify_one();
@@ -618,6 +625,10 @@ async fn a_bounded_read_deadline_covers_its_whole_setup() {
             ),
             "{stalled}: {outcome:?}"
         );
+        // An earlier step that used up the deadline would prove nothing here.
+        if occupied.is_none() {
+            delayed.holds(stalled).await;
+        }
         drop(occupied);
         delayed.release.notify_one();
         let reused = delayed.reused(&ctx.pool).await;
