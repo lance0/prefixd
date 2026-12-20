@@ -292,9 +292,12 @@ pub async fn withdraw_safelisted(
         "mitigation destination safelisted after admission; withdrawing");
     let withdrawn =
         execute_withdrawal(repo, announcer, dry_run, &request, binding, policy, turn).await?;
-    crate::observability::metrics::MITIGATIONS_WITHDRAWN
-        .with_label_values(&[withdrawn.action_type.as_str(), &withdrawn.pop, "safelisted"])
-        .inc();
+    // The completion stands; a controller whose turn ended does not count it.
+    if turn.ensure().is_ok() {
+        crate::observability::metrics::MITIGATIONS_WITHDRAWN
+            .with_label_values(&[withdrawn.action_type.as_str(), &withdrawn.pop, "safelisted"])
+            .inc();
+    }
     Ok(withdrawn)
 }
 

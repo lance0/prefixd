@@ -59,6 +59,12 @@ pub struct MockRepository {
     /// Runs once the next withdrawal completion committed, before it returns.
     #[cfg(test)]
     pub after_withdrawal_finish: MockHook,
+    /// Runs as the next read of one pending withdrawal starts.
+    #[cfg(test)]
+    pub on_pending_read: MockHook,
+    /// Runs as the next admission starts, before its checks.
+    #[cfg(test)]
+    pub before_admission: MockHook,
     /// Runs once the next admission committed, before it returns.
     #[cfg(test)]
     pub after_admission: MockHook,
@@ -363,6 +369,10 @@ impl MockRepository {
             before_withdrawal_finish: Default::default(),
             #[cfg(test)]
             after_withdrawal_finish: Default::default(),
+            #[cfg(test)]
+            on_pending_read: Default::default(),
+            #[cfg(test)]
+            before_admission: Default::default(),
             #[cfg(test)]
             after_admission: Default::default(),
             #[cfg(test)]
@@ -1374,6 +1384,8 @@ impl RepositoryTrait for MockRepository {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>> {
+        #[cfg(test)]
+        run_once(&self.on_pending_read);
         Ok(self
             .withdrawals
             .lock()
@@ -1468,6 +1480,8 @@ impl RepositoryTrait for MockRepository {
                 m.status
             )));
         }
+        #[cfg(test)]
+        run_once(&self.before_admission);
         // Snapshot before the admission locks, as PostgreSQL reads events inside its lock.
         let detector_events = self.detector_event_ids();
         let mut mitigations = self.mitigations.lock().unwrap();

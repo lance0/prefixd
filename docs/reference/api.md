@@ -4354,9 +4354,14 @@ the controller has taken the fence back:
 - A creation or detector ban whose intent committed answers `202` with its
   mitigation ID and `"announcement_outcome": "unconfirmed"`. It sends no
   further add and no creation notification. If nothing committed, the answer
-  is `503`.
+  is `503`, also for a refusal that was decided after the loss.
+- If the speaker refused the add and the new row's local retirement committed,
+  the answer stays `409`. For a detector event, the outcome is then not stored:
+  a resend with the same event ID gets `409` with `not_recorded` and the retired
+  mitigation's ID.
 - An unban or single withdrawal answers `503` or a withdrawal error. A recorded
-  request stays pending. Resend an unban with the same event ID.
+  request stays pending. Resend an unban with the same event ID. A single
+  withdrawal whose completion had already committed keeps its `200`.
 - A [bulk withdrawal](#bulk-withdraw-mitigations) still answers `200` with a
   result for each ID in order. The interrupted ID and the ones after it report
   `withdrawal failed`.

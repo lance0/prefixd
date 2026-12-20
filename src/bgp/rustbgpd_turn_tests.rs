@@ -1,5 +1,5 @@
 //! Every mutation checks its controller turn, and an add its expiry, right
-//! before each send, against a real tonic channel and server.
+//! before each send, against a real tonic channel and server in memory.
 
 use super::*;
 use crate::bgp::announcer::{Attempts, Stop};
@@ -48,6 +48,8 @@ impl Gate {
 #[derive(Clone, Default)]
 struct Daemon {
     sent: Arc<Mutex<Vec<String>>>,
+    /// Told once a mutation was recorded.
+    received: Arc<Notify>,
     errors: Arc<Mutex<VecDeque<Status>>>,
     replied: Arc<AtomicUsize>,
     reply: Gate,
@@ -58,6 +60,7 @@ struct Daemon {
 impl Daemon {
     async fn mutate(&self, operation: &str, key: String) -> std::result::Result<(), Status> {
         self.sent.lock().unwrap().push(format!("{operation} {key}"));
+        self.received.notify_one();
         self.reply.pass().await;
         self.replied.fetch_add(1, SeqCst);
         match self.errors.lock().unwrap().pop_front() {
@@ -168,12 +171,14 @@ impl Drop for Server {
     }
 }
 
-async fn listen(daemon: &Daemon) -> (std::net::SocketAddr, Server) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let incoming = futures_util::stream::unfold(listener, |listener| async {
-        Some((listener.accept().await.map(|(stream, _)| stream), listener))
-    });
+type Connections = tokio::sync::mpsc::UnboundedSender<std::io::Result<tokio::io::DuplexStream>>;
+
+/// The daemon without a socket. A paused clock moves only when no task can run.
+/// In memory that means every byte was delivered and handled; over a socket one
+/// could still be on its way when a timer fires.
+fn listen(daemon: &Daemon) -> (Connections, Server) {
+    let (connections, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+    let incoming = futures_util::stream::poll_fn(move |context| accepted.poll_recv(context));
     let server = tonic::transport::Server::builder()
         .add_service(pb::injection_service_server::InjectionServiceServer::new(
             daemon.clone(),
@@ -183,16 +188,27 @@ async fn listen(daemon: &Daemon) -> (std::net::SocketAddr, Server) {
         ))
         .serve_with_incoming(incoming);
     (
-        address,
+        connections,
         Server(tokio::spawn(async move { server.await.unwrap() })),
     )
 }
 
+fn dial(
+    connections: &Connections,
+) -> std::io::Result<hyper_util::rt::TokioIo<tokio::io::DuplexStream>> {
+    let (client, server) = tokio::io::duplex(1 << 16);
+    connections
+        .send(Ok(server))
+        .map_err(|_| std::io::ErrorKind::ConnectionRefused)?;
+    Ok(hyper_util::rt::TokioIo::new(client))
+}
+
 async fn speaker(daemon: &Daemon) -> (RustBgpdAnnouncer, Server) {
-    let (address, server) = listen(daemon).await;
-    let channel = Endpoint::from_shared(format!("http://{address}"))
-        .unwrap()
-        .connect()
+    let (connections, server) = listen(daemon);
+    let channel = Endpoint::from_static("http://speaker.invalid")
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            std::future::ready(dial(&connections))
+        }))
         .await
         .unwrap();
     (RustBgpdAnnouncer::new(channel, None), server)
@@ -460,9 +476,10 @@ async fn nothing_is_retried_once_the_authority_ended_during_a_backoff() {
             tokio::time::pause();
             let started = tokio::time::Instant::now();
             let call = scene.run(&speaker, op, false, None);
-            // Virtual time stands still until everything waits: 50 ms in, the
-            // reply has been handled and only the 100 ms backoff is pending.
+            // In memory, this timer can fire only once the reply was handled and
+            // the call itself waits: 50 ms into its 100 ms backoff.
             let end_during_backoff = async {
+                daemon.received.notified().await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 assert_eq!(daemon.replied.load(SeqCst), 1, "{case}");
                 end.apply(&scene);
@@ -649,7 +666,7 @@ async fn queued_channel(
     tokio::sync::oneshot::Sender<()>,
     Server,
 ) {
-    let (address, server) = listen(daemon).await;
+    let (connections, server) = listen(daemon);
     let entered = Arc::new(Notify::new());
     let (open, opened) = tokio::sync::oneshot::channel::<()>();
     let opened = Arc::new(Mutex::new(Some(opened)));
@@ -657,14 +674,13 @@ async fn queued_channel(
     let channel = Endpoint::from_static("http://speaker.invalid").connect_with_connector_lazy(
         tower::service_fn(move |_: tonic::transport::Uri| {
             let (connecting, opened) = (connecting.clone(), opened.lock().unwrap().take());
+            let connections = connections.clone();
             async move {
                 connecting.notify_one();
                 if let Some(opened) = opened {
                     let _ = opened.await;
                 }
-                tokio::net::TcpStream::connect(address)
-                    .await
-                    .map(hyper_util::rt::TokioIo::new)
+                dial(&connections)
             }
         }),
     );

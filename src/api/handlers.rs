@@ -900,6 +900,7 @@ async fn persist_new_mitigation(
         .repo
         .admit_mitigation(mitigation, &quotas, &state.settings.blackhole, actor)
         .await
+        .map_err(|error| turn.refuse(error))
         .inspect_err(|error| {
             let reason = match error {
                 PrefixdError::GuardrailViolation(GuardrailError::QuotaExceeded { .. }) => {
@@ -975,14 +976,16 @@ async fn persist_new_mitigation(
             .await;
             match retired {
                 Ok(_) => {}
-                // The row is committed and still active, or its local
-                // retirement is pending. Reconciliation settles either.
-                Err(PrefixdError::Standby) => {
-                    return Ok(Some(AnnouncementOutcome::Unconfirmed));
-                }
-                Err(error) => return Err(error),
+                Err(error) => match turn.refuse(error) {
+                    // The row is committed. It is still active, or the
+                    // controller that took over settles its retirement.
+                    PrefixdError::Standby => {
+                        return Ok(Some(AnnouncementOutcome::Unconfirmed));
+                    }
+                    error => return Err(error),
+                },
             }
-            return Err(PrefixdError::Conflict(format!(
+            return Err(PrefixdError::RetiredAtAdmission(format!(
                 "untracked local FlowSpec rule for {} ({reason}); nothing was added",
                 rule.nlri.dst_prefix
             )));
@@ -1740,6 +1743,9 @@ struct BanTrace {
     stored: bool,
     /// The guardrail label of a detector prefix refusal before storage.
     refusal: Option<String>,
+    /// The first rule whose new row was committed and then retired locally,
+    /// because the speaker refused its add.
+    retired: Option<String>,
     outcome: Option<EventOutcomeRecord>,
 }
 
@@ -1786,13 +1792,14 @@ pub(crate) async fn handle_ban(
         )
         .await;
     }
-    // A committed mitigation keeps its answer whatever happens to the fence. A
-    // refusal, or a decision to do nothing, read in a turn that ended is not
+    // A committed mitigation, also one already retired, keeps its answer
+    // whatever happens to the fence. A refusal, or a decision to do nothing, read in a turn that ended is not
     // this controller's to give: the detector resends it to the active one.
     let undecided = match &result {
         Ok((_, Json(response))) => response.mitigation_ids.is_empty(),
         Err(AppError(error)) => {
-            EventOutcome::of_refusal(error).is_some() || trace.refusal.is_some()
+            trace.retired.is_none()
+                && (EventOutcome::of_refusal(error).is_some() || trace.refusal.is_some())
         }
     };
     if undecided {
@@ -2657,6 +2664,10 @@ async fn admit_ban(
                 rules.push(outcome);
             }
             Err(error) => {
+                let error = turn.refuse(error);
+                if let PrefixdError::RetiredAtAdmission(message) = &error {
+                    trace.retired.get_or_insert_with(|| message.clone());
+                }
                 if matches!(
                     error,
                     PrefixdError::GuardrailViolation(GuardrailError::LifetimeCapExceeded { .. })
@@ -2742,6 +2753,14 @@ async fn admit_ban(
         };
         let error =
             selected.unwrap_or_else(|| PrefixdError::Internal("policy produced no rules".into()));
+        // The turn ended before a later rule. `Standby` would say that nothing
+        // was committed, and the retired row already uses up the event ID.
+        let error = match (error, &trace.retired) {
+            (PrefixdError::Standby, Some(message)) => {
+                PrefixdError::RetiredAtAdmission(message.clone())
+            }
+            (error, _) => error,
+        };
         if matches!(error, PrefixdError::GuardrailViolation(_)) {
             crate::observability::metrics::EVENTS_REJECTED
                 .with_label_values(&[event.source.as_str(), "guardrail"])
@@ -3347,6 +3366,10 @@ pub async fn create_mitigation(
     let mut mitigation = match admitted {
         Ok(mitigation) => mitigation,
         Err(failure) => {
+            // A check that failed in an ended turn refuses nothing.
+            if let Err(error) = turn.ensure() {
+                return Ok(AppError(error).into_response());
+            }
             // Preview runs the same checks without updating operational mutation metrics.
             let reason = match failure.check {
                 FlowSpecAdmissionCheck::Guardrails | FlowSpecAdmissionCheck::Lifetime => {
@@ -3430,7 +3453,7 @@ async fn admit_detector_blackhole(
         turn,
     )
     .await
-    .map_err(detector_admission_error)
+    .map_err(|error| turn.refuse(detector_admission_error(error)))
     .inspect_err(|error| {
         if let PrefixdError::GuardrailViolation(violation) = error {
             crate::observability::metrics::GUARDRAIL_REJECTIONS
@@ -3532,6 +3555,7 @@ async fn create_blackhole(
     {
         Ok(admission) => admission,
         Err(error) => {
+            let error = turn.refuse(error);
             if let PrefixdError::GuardrailViolation(violation) = &error {
                 crate::observability::metrics::GUARDRAIL_REJECTIONS
                     .with_label_values(&[blackhole_rejection_reason(violation)])

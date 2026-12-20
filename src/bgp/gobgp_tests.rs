@@ -404,8 +404,8 @@ struct Fake {
     deletes: Arc<Mutex<Vec<DeletePathRequest>>>,
     /// Accept the mutation and never answer, as a wedged daemon behaves.
     mute: Arc<std::sync::atomic::AtomicBool>,
-    /// What the next mutations answer, after they are recorded.
-    errors: Arc<Mutex<VecDeque<Status>>>,
+    /// Told once a mutation was recorded, before it is answered.
+    entered: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -511,15 +511,12 @@ impl tonic::server::UnaryService<AddPathRequest> for Fake {
     fn call(&mut self, request: Request<AddPathRequest>) -> Self::Future {
         self.adds.lock().unwrap().push(request.into_inner());
         let mute = self.mute.clone();
-        let error = self.errors.lock().unwrap().pop_front();
+        self.entered.notify_one();
         Box::pin(async move {
             if mute.load(SeqCst) {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
-            match error {
-                Some(status) => Err(status),
-                None => Ok(Response::new(AddPathResponse::default())),
-            }
+            Ok(Response::new(AddPathResponse::default()))
         })
     }
 }
@@ -530,15 +527,12 @@ impl tonic::server::UnaryService<DeletePathRequest> for Fake {
     fn call(&mut self, request: Request<DeletePathRequest>) -> Self::Future {
         self.deletes.lock().unwrap().push(request.into_inner());
         let mute = self.mute.clone();
-        let error = self.errors.lock().unwrap().pop_front();
+        self.entered.notify_one();
         Box::pin(async move {
             if mute.load(SeqCst) {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
-            match error {
-                Some(status) => Err(status),
-                None => Ok(Response::new(DeletePathResponse::default())),
-            }
+            Ok(Response::new(DeletePathResponse::default()))
         })
     }
 }
@@ -1477,6 +1471,38 @@ impl Scene {
             (false, true) => speaker.withdraw_bounded(&rule, &self.turn).await,
         }
     }
+
+    /// The retry loop under every mutation, with `rpc` in place of the network:
+    /// a pending call waits for `rpc`, the client or a backoff and nothing else.
+    async fn attempt<F: Future<Output = Result<()>>>(
+        &self,
+        speaker: &GoBgpAnnouncer,
+        add: bool,
+        policy: RetryPolicy,
+        mut rpc: impl FnMut(Duration) -> F,
+    ) -> Result<()> {
+        let mutation = if add {
+            Mutation::Add(AddAuth::new(&self.turn, self.expires_at, &self.clock))
+        } else {
+            Mutation::Delete(&self.turn)
+        };
+        speaker
+            .with_retry_policy("mutation", policy, mutation, |_, left| rpc(left))
+            .await
+    }
+}
+
+/// Has a client, so only the RPC itself decides what a call does.
+async fn connected() -> GoBgpAnnouncer {
+    let speaker = GoBgpAnnouncer::new("unused".into());
+    *speaker.client.write().await = Some(GoBgpServiceClient::new(
+        tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+    ));
+    speaker
+}
+
+fn first_failure() -> PrefixdError {
+    PrefixdError::BgpAnnouncementFailed("first failure".into())
 }
 
 /// A delete has no expiry.
@@ -1509,6 +1535,9 @@ async fn nothing_is_sent_after_a_client_wait_that_outlived_its_authority() {
                 drop(held);
                 let result = within(call).await;
                 assert_eq!(result.is_err(), stops(end, add), "{case}: {result:?}");
+                if matches!(end, End::Lost | End::Regained) {
+                    assert!(matches!(result, Err(PrefixdError::Standby)), "{case}");
+                }
                 assert_eq!(
                     adds.lock().unwrap().len() + deletes.lock().unwrap().len(),
                     usize::from(!stops(end, add)),
@@ -1549,66 +1578,58 @@ async fn a_bounded_client_wait_spends_the_whole_budget_once() {
 }
 
 /// The wait for the client and the RPC share one attempt deadline.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_bounded_rpc_gets_what_its_client_wait_left() {
-    let fake = Fake::default();
-    let adds = fake.adds.clone();
-    fake.mute.store(true, SeqCst);
-    let (speaker, _server) = serve(fake).await;
-    tokio::time::pause();
+    let speaker = connected().await;
     let scene = Scene::new();
+    let sent = Mutex::new(Vec::new());
     let held = speaker.client.write().await;
     let started = tokio::time::Instant::now();
-    let mut call = Box::pin(scene.run(&speaker, true, true));
+    let mut call = Box::pin(scene.attempt(&speaker, true, RetryPolicy::Bounded, |left| {
+        sent.lock().unwrap().push(left);
+        std::future::pending()
+    }));
     assert!(futures_util::poll!(&mut call).is_pending());
     tokio::time::advance(Duration::from_secs(2)).await;
     drop(held);
     assert!(within(call).await.is_err());
+    let deadline = crate::bgp::GUARDED_RPC_DEADLINE;
+    assert_eq!(*sent.lock().unwrap(), [deadline - Duration::from_secs(2)]);
     let elapsed = started.elapsed();
-    assert_eq!(adds.lock().unwrap().len(), 1);
     assert!(
-        elapsed <= crate::bgp::GUARDED_RPC_DEADLINE + Duration::from_millis(2),
+        elapsed <= deadline + Duration::from_millis(2),
         "{elapsed:?}"
     );
-    tokio::time::resume();
 }
 
 /// The first attempt fails and may have landed. If its authority ends during
 /// the backoff there is no second one, and the first error is kept. With live
 /// authority every failure is still retried, three attempts in all.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn nothing_is_retried_once_the_authority_ended_during_a_backoff() {
+    let speaker = connected().await;
     for add in [true, false] {
         for end in ENDS {
             let case = format!("add {add}, {end:?}");
-            let fake = Fake::default();
-            let (adds, deletes) = (fake.adds.clone(), fake.deletes.clone());
-            let sent = || adds.lock().unwrap().len() + deletes.lock().unwrap().len();
-            fake.errors
-                .lock()
-                .unwrap()
-                .extend((0..3).map(|_| Status::invalid_argument("first failure")));
-            let (speaker, _server) = serve(fake).await;
             let scene = Scene::new();
-            tokio::time::pause();
+            let sent = AtomicUsize::new(0);
             let started = tokio::time::Instant::now();
-            let call = scene.run(&speaker, add, false);
-            // Virtual time stands still until everything waits: 50 ms in, the
-            // reply has been handled and only the 100 ms backoff is pending.
-            let end_during_backoff = async {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                assert_eq!(sent(), 1, "{case}");
-                scene.end(end);
-            };
-            let (result, ()) = within(async { tokio::join!(call, end_during_backoff) }).await;
+            let mut call = Box::pin(scene.attempt(&speaker, add, RetryPolicy::Durable, |_| {
+                sent.fetch_add(1, SeqCst);
+                std::future::ready(Err(first_failure()))
+            }));
+            // The failure was handled in this poll: what is pending is the backoff.
+            assert!(futures_util::poll!(&mut call).is_pending(), "{case}");
+            assert_eq!(sent.load(SeqCst), 1, "{case}");
+            scene.end(end);
+            let error = within(call).await.unwrap_err().to_string();
             let elapsed = started.elapsed();
-            tokio::time::resume();
-            let error = result.unwrap_err().to_string();
             assert!(error.contains("first failure"), "{case}: {error}");
-            assert_eq!(sent(), if stops(end, add) { 1 } else { 3 }, "{case}");
+            let attempts = if stops(end, add) { 1 } else { 3 };
+            assert_eq!(sent.load(SeqCst), attempts, "{case}");
             // A lost turn ends the wait at once. A stepped clock is read at its end.
             let waited = match end {
-                End::Lost | End::Regained => 50,
+                End::Lost | End::Regained => 0,
                 _ if stops(end, add) => 100,
                 _ => 300,
             };
@@ -1621,27 +1642,20 @@ async fn nothing_is_retried_once_the_authority_ended_during_a_backoff() {
 }
 
 /// A failed client wait on a retry is not the outcome of the attempt before it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_failed_client_wait_never_hides_an_ambiguous_attempt() {
-    let fake = Fake::default();
-    let adds = fake.adds.clone();
-    fake.errors
-        .lock()
-        .unwrap()
-        .push_back(Status::unavailable("first failure"));
-    let (speaker, _server) = serve(fake).await;
+    let speaker = connected().await;
     let scene = Scene::new();
-    tokio::time::pause();
-    let call = scene.run(&speaker, true, false);
-    let disconnect = async {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        *speaker.client.write().await = None;
-    };
-    let (result, ()) = within(async { tokio::join!(call, disconnect) }).await;
-    tokio::time::resume();
-    let error = result.unwrap_err().to_string();
+    let sent = AtomicUsize::new(0);
+    let mut call = Box::pin(scene.attempt(&speaker, true, RetryPolicy::Durable, |_| {
+        sent.fetch_add(1, SeqCst);
+        std::future::ready(Err(first_failure()))
+    }));
+    assert!(futures_util::poll!(&mut call).is_pending());
+    *speaker.client.write().await = None;
+    let error = within(call).await.unwrap_err().to_string();
     assert!(error.contains("first failure"), "{error}");
-    assert_eq!(adds.lock().unwrap().len(), 1);
+    assert_eq!(sent.load(SeqCst), 1);
 }
 
 /// The daemon has the mutation and is silent: losing the turn ends the call at
@@ -1653,20 +1667,18 @@ async fn a_lost_turn_ends_a_held_rpc_as_unconfirmed() {
             let fake = Fake::default();
             let (adds, deletes) = (fake.adds.clone(), fake.deletes.clone());
             let sent = || adds.lock().unwrap().len() + deletes.lock().unwrap().len();
+            let entered = fake.entered.clone();
             fake.mute.store(true, SeqCst);
             let (speaker, _server) = serve(fake).await;
             let scene = Scene::new();
-            tokio::time::pause();
-            let started = tokio::time::Instant::now();
             let call = scene.run(&speaker, add, false);
             let lose = async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                entered.notified().await;
                 assert_eq!(sent(), 1);
                 scene.end(if regained { End::Regained } else { End::Lost });
             };
+            // Real time, and less of it than the 30 s attempt deadline.
             let (result, ()) = within(async { tokio::join!(call, lose) }).await;
-            let elapsed = started.elapsed();
-            tokio::time::resume();
             let error = result.unwrap_err();
             assert!(
                 matches!(
@@ -1678,7 +1690,6 @@ async fn a_lost_turn_ends_a_held_rpc_as_unconfirmed() {
             );
             assert!(error.to_string().contains("unconfirmed"), "{error}");
             assert_eq!(sent(), 1);
-            assert!(elapsed <= Duration::from_millis(1002), "{elapsed:?}");
         }
     }
 }

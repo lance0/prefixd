@@ -577,17 +577,19 @@ pub async fn admit_blackhole(
                 .await;
                 match retired {
                     Ok(_) => {}
-                    // The row is committed and still active, or its local
-                    // retirement is pending. Reconciliation settles either.
-                    Err(PrefixdError::Standby) => {
-                        return Ok(BlackholeAdmission {
-                            mitigation,
-                            unconfirmed: true,
-                        });
-                    }
-                    Err(error) => return Err(error),
+                    Err(error) => match turn.refuse(error) {
+                        // The row is committed. It is still active, or the
+                        // controller that took over settles its retirement.
+                        PrefixdError::Standby => {
+                            return Ok(BlackholeAdmission {
+                                mitigation,
+                                unconfirmed: true,
+                            });
+                        }
+                        error => return Err(error),
+                    },
                 }
-                return Err(PrefixdError::Conflict(format!(
+                return Err(PrefixdError::RetiredAtAdmission(format!(
                     "untracked local route for {prefix} ({reason}); nothing was added"
                 )));
             }
@@ -1839,7 +1841,10 @@ mod tests {
         let error = admit_leased(&repo, &speaker, Some(&lease), "203.0.113.20/32")
             .await
             .unwrap_err();
-        assert!(matches!(error, PrefixdError::Conflict(_)), "{error}");
+        assert!(
+            matches!(error, PrefixdError::RetiredAtAdmission(_)),
+            "{error}"
+        );
         assert_eq!(error.status_code(), axum::http::StatusCode::CONFLICT);
         assert!(error.to_string().contains("key_unowned"), "{error}");
         assert_eq!(repo.count_active_global().await.unwrap(), 0);

@@ -7,6 +7,7 @@ use super::*;
 use crate::bgp::{BlackholeSpeaker, FlowSpecReader};
 use crate::domain::MitigationStatus;
 use crate::observability::metrics::METRICS_TEST_LOCK;
+use futures_util::FutureExt as _;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -178,86 +179,314 @@ async fn a_request_that_waited_out_its_turn_writes_nothing() {
     }
 }
 
+/// `discard` and `blackhole` are one rule, `two` is two, and `refused` starts
+/// with a rule that the guardrails of `key_held_by_another` refuse.
+fn playbook(kind: &str) -> Playbooks {
+    let first = match kind {
+        "refused" => "{src_ports: [123], packet_length: {min: 1000, max: 1500}}",
+        _ => "{src_ports: [123]}",
+    };
+    let (vector, step) = match kind {
+        "two" | "refused" => (
+            "udp_amplification",
+            format!(
+                "ttl_seconds: 600, rules: [{{match: {first}, action: discard}}, {{match: {{src_ports: [11211]}}, action: discard}}]"
+            ),
+        ),
+        action => ("udp_flood", format!("action: {action}, ttl_seconds: 600")),
+    };
+    crate::config::parse_yaml(&format!(
+        "playbooks: [{{name: drop, match: {{vector: {vector}}}, steps: [{{{step}}}]}}]"
+    ))
+    .unwrap()
+}
+
+async fn detect(f: &Fixture, kind: &str, id: &str) -> Result<EventResponse, PrefixdError> {
+    let mut input = ban_input(id);
+    if matches!(kind, "two" | "refused") {
+        input.vector = crate::domain::AttackVector::UdpAmplification;
+    }
+    let grant = crate::api::auth::SourceGrant::for_test(SOURCE);
+    match handle_ban(f.state.clone(), &grant, input).await {
+        Ok((_, Json(body))) => Ok(body),
+        Err(AppError(error)) => Err(error),
+    }
+}
+
+/// A leased controller whose speaker already holds one unleased rule, at the key
+/// that the admission of `kind` uses: of `two` its first, of `refused` its last.
+async fn key_held_by_another(kind: &str) -> Fixture {
+    let adjust = |settings: &mut Settings| {
+        settings.http.auth.mode = crate::config::AuthMode::None;
+        settings.blackhole.enabled = true;
+        settings.blackhole.detector_sources = vec![SOURCE.into()];
+        settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+        settings.guardrails.allow_packet_length_match = false;
+    };
+    let mut f = fixture_with(0, 600, |settings| {
+        adjust(settings);
+        settings.bgp.rustbgpd = Some(crate::config::RustBgpdConfig {
+            leased_flowspec: true,
+            ..Default::default()
+        });
+        settings.blackhole.leased = true;
+    });
+    let lease = Arc::new(LeaseKeeper::new(LEASE_OWNER.into(), 60));
+    f.state = f.state.with_lease(lease).unwrap();
+    *f.state.playbooks.write().await = playbook(kind);
+    let auth = crate::fence::fixture::auth();
+    if kind == "blackhole" {
+        let route = crate::bgp::BlackholeRoute::new(
+            format!("{VICTIM}/32").parse().unwrap(),
+            "192.0.2.99".parse().unwrap(),
+            vec![],
+            vec![],
+        )
+        .unwrap();
+        let speaker = &f.speaker.inner;
+        speaker.announce_blackhole(&route, auth).await.unwrap();
+    } else {
+        // The same event, admitted by a controller without a lease.
+        let probe = fixture_with(0, 600, adjust);
+        *probe.state.playbooks.write().await = playbook(kind);
+        let answer = detect(&probe, kind, "probe").await.unwrap();
+        let mut created = answer
+            .rules
+            .iter()
+            .filter(|rule| rule.mitigation_id.is_some());
+        let created = created.next().unwrap();
+        let rules = probe.speaker.inner.list_active().await.unwrap();
+        let rule = rules
+            .iter()
+            .find(|rule| rule.nlri.src_ports == created.scope.src_ports)
+            .unwrap();
+        f.speaker.inner.announce(rule, auth).await.unwrap();
+    }
+    f
+}
+
 /// An unleased rule holds the key of a leased admission, so the speaker refuses
 /// the add. In a live turn the new row is retired and the answer is 409. If the
 /// turn ends before or while that is recorded, the row or its local retirement
-/// is left for reconciliation, and no delete is sent in any case.
+/// is left for reconciliation, and no delete is sent in any case. In a takeover
+/// the other controller finishes that retirement while this one reads.
 #[tokio::test]
 async fn a_refused_add_is_not_retired_by_an_ended_turn() {
-    for blackhole in [true, false] {
-        for step in ["live", "before the request", "before its completion"] {
-            let case = format!("blackhole {blackhole}, {step}");
-            let mut f = fixture_with(0, 600, |settings| {
-                settings.http.auth.mode = crate::config::AuthMode::None;
-                settings.bgp.rustbgpd = Some(crate::config::RustBgpdConfig {
-                    leased_flowspec: true,
-                    ..Default::default()
-                });
-                settings.blackhole.enabled = true;
-                settings.blackhole.leased = true;
-                settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
-            });
-            let lease = Arc::new(LeaseKeeper::new(LEASE_OWNER.into(), 60));
-            f.state = f.state.with_lease(lease).unwrap();
-            let auth = crate::fence::fixture::auth();
-            if blackhole {
-                let route = crate::bgp::BlackholeRoute::new(
-                    format!("{VICTIM}/32").parse().unwrap(),
-                    "192.0.2.99".parse().unwrap(),
-                    vec![],
-                    vec![],
-                )
-                .unwrap();
-                f.speaker
-                    .inner
-                    .announce_blackhole(&route, auth)
-                    .await
-                    .unwrap();
-            } else {
-                // The key the admission below uses, held by nobody's lease.
-                let probe = fixture_with(0, 600, |settings| {
-                    settings.http.auth.mode = crate::config::AuthMode::None;
-                });
-                create(&probe, "manual FlowSpec").await;
-                let rule = probe.speaker.inner.list_active().await.unwrap();
-                f.speaker.inner.announce(&rule[0], auth).await.unwrap();
-            }
-            match step {
-                "before the request" => {
-                    *f.repo.before_withdrawal_commit.lock().unwrap() =
-                        Some(Box::new(lose(&f, true)));
+    for kind in ["blackhole", "discard"] {
+        for origin in ["manual", "detector"] {
+            for step in [
+                "live",
+                "before the request",
+                "before its completion",
+                "takeover",
+            ] {
+                let case = format!("{origin} {kind}, {step}");
+                let f = key_held_by_another(kind).await;
+                let end = lose(&f, true);
+                match step {
+                    "before the request" => {
+                        *f.repo.before_withdrawal_commit.lock().unwrap() = Some(Box::new(end));
+                    }
+                    "before its completion" => {
+                        *f.repo.before_withdrawal_finish.lock().unwrap() = Some(Box::new(end));
+                    }
+                    "takeover" => {
+                        // Read by the completion, after the request was stored.
+                        let repo = f.repo.clone();
+                        *f.repo.on_pending_read.lock().unwrap() = Some(Box::new(move || {
+                            end();
+                            let stored = repo.pending_withdrawals(None);
+                            for request in stored.now_or_never().unwrap().unwrap() {
+                                let done = repo.finish_withdrawal(&request, None);
+                                done.now_or_never().unwrap().unwrap().unwrap();
+                            }
+                        }));
+                    }
+                    _ => {}
                 }
-                "before its completion" => {
-                    *f.repo.before_withdrawal_finish.lock().unwrap() =
-                        Some(Box::new(lose(&f, true)));
+                let (status, body) = match (origin, kind) {
+                    ("detector", _) => match detect(&f, kind, "b1").await {
+                        Ok(body) => (StatusCode::ACCEPTED, serde_json::to_value(body).unwrap()),
+                        Err(error) => (error.status_code(), Value::Null),
+                    },
+                    (_, "blackhole") => create(&f, "manual blackhole").await,
+                    _ => create(&f, "manual FlowSpec").await,
+                };
+                assert!(f.repo.on_pending_read.lock().unwrap().is_none(), "{case}");
+                let row = rows(&f).await.pop().unwrap();
+                let pending = f.repo.pending_withdrawals(None).await.unwrap().len();
+                let expected = if step == "live" {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::ACCEPTED
+                };
+                assert_eq!(status, expected, "{case}: {body}");
+                let active = matches!(step, "before the request" | "before its completion");
+                assert_eq!(row.is_active(), active, "{case}");
+                let left = usize::from(step == "before its completion");
+                assert_eq!(pending, left, "{case}");
+                if step != "live" {
+                    assert_eq!(body["announcement_outcome"], "unconfirmed", "{case}");
+                    assert_eq!(body["mitigation_id"], row.mitigation_id.to_string());
                 }
-                _ => {}
+                assert_eq!(f.speaker.all_deletes(), 0, "{case}");
+                assert_eq!(installed(&f).await, 1, "{case}: the other rule stays");
             }
-            let origin = if blackhole {
-                "manual blackhole"
+        }
+    }
+}
+
+/// The local retirement committed, then the turn ended. The answer stays the
+/// conflict, also when a later rule was not tried: 503 would say that nothing
+/// was committed. The outcome is left unrecorded, so a resend is a duplicate
+/// that names the retired row.
+#[tokio::test]
+async fn a_committed_retirement_stays_a_conflict_after_its_turn() {
+    for kind in ["discard", "blackhole", "two", "refused"] {
+        for end in [None, Some(false), Some(true)] {
+            let case = format!("{kind}, {end:?}");
+            let f = key_held_by_another(kind).await;
+            if let Some(regained) = end {
+                *f.repo.after_withdrawal_finish.lock().unwrap() =
+                    Some(Box::new(lose(&f, regained)));
+            }
+            let answer = detect(&f, kind, "b1").await;
+            assert!(f.repo.after_withdrawal_finish.lock().unwrap().is_none());
+            let mut retired = rows(&f).await;
+            retired.retain(|row| row.status == MitigationStatus::Withdrawn);
+            let [retired] = &retired[..] else {
+                panic!("{case}: one retired row")
+            };
+            let mut entries = audit(&f).await;
+            entries.retain(|entry| entry.action == "withdraw");
+            assert_eq!(entries.len(), 1, "{case}");
+            assert_eq!(f.speaker.all_deletes(), 0, "{case}");
+            let second = kind == "two" && end.is_none();
+            assert_eq!(installed(&f).await, 1 + usize::from(second), "{case}");
+            assert_eq!(rows(&f).await.len(), 1 + usize::from(second), "{case}");
+            if second {
+                let admitted = answer.unwrap().mitigation_ids;
+                assert_eq!(admitted.len(), 1, "{case}");
+                assert_ne!(admitted[0], retired.mitigation_id, "{case}");
+                continue;
+            }
+            let error = answer.unwrap_err();
+            if kind == "refused" {
+                // The first rule's own refusal, decided in the live turn.
+                let status = error.status_code();
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{case}: {error}");
             } else {
-                "manual FlowSpec"
+                assert_eq!(error.status_code(), StatusCode::CONFLICT, "{case}: {error}");
+                assert!(error.to_string().contains("nothing was added"), "{error}");
+            }
+
+            f.state.fence.set(true);
+            let Err(PrefixdError::DuplicateEvent { outcome, .. }) = detect(&f, kind, "b1").await
+            else {
+                panic!("{case}: the event ID is used")
             };
-            let (status, body) = create(&f, origin).await;
-            let row = rows(&f).await.pop().unwrap();
-            let pending = f.repo.pending_withdrawals(None).await.unwrap().len();
-            let (expected, live) = match step {
-                "live" => (StatusCode::CONFLICT, false),
-                _ => (StatusCode::ACCEPTED, true),
-            };
-            assert_eq!(status, expected, "{case}: {body}");
-            assert_eq!(row.is_active(), live, "{case}");
             assert_eq!(
-                pending,
-                usize::from(step == "before its completion"),
+                outcome.outcome_mitigation_ids,
+                [retired.mitigation_id],
                 "{case}"
             );
-            if live {
-                assert_eq!(body["announcement_outcome"], "unconfirmed", "{case}");
-                assert_eq!(body["mitigation_id"], row.mitigation_id.to_string());
-            }
-            assert_eq!(f.speaker.all_deletes(), 0, "{case}");
-            assert_eq!(installed(&f).await, 1, "{case}: the other rule stays");
+            let recorded = outcome.outcome != crate::domain::EventOutcome::NotRecorded;
+            assert_eq!(recorded, end.is_none(), "{case}");
+        }
+    }
+}
+
+/// The turn ends during the read that a refusal comes from. The refusal is then
+/// neither answered nor counted: the active controller decides.
+#[tokio::test]
+async fn a_refusal_read_in_an_ended_turn_is_not_given() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let counted = || {
+        crate::observability::metrics::GUARDRAIL_REJECTIONS
+            .with_label_values(&["BlackholeSafelisted"])
+            .get()
+    };
+    for origin in ["manual FlowSpec", "manual blackhole", "detector"] {
+        for lost in [false, true] {
+            let case = format!("{origin}, lost {lost}");
+            let f = key_held_by_another("blackhole").await;
+            f.repo.insert_safelist(VICTIM, "op", None).await.unwrap();
+            let end = lose(&f, true);
+            let end = move || {
+                if lost {
+                    end();
+                }
+            };
+            *f.repo.on_safelist_read.lock().unwrap() = Some(if origin == "detector" {
+                // The event reads it first, then the admission does.
+                let repo = f.repo.clone();
+                Box::new(move || {
+                    *repo.on_safelist_read.lock().unwrap() = Some(Box::new(end));
+                })
+            } else {
+                Box::new(end)
+            });
+            let before = counted();
+            let status = if origin == "detector" {
+                let answer = detect(&f, "blackhole", "b1").await;
+                answer.unwrap_err().status_code()
+            } else {
+                create(&f, origin).await.0
+            };
+            assert!(f.repo.on_safelist_read.lock().unwrap().is_none(), "{case}");
+            let expected = if lost {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            assert_eq!(status, expected, "{case}");
+            let blackhole = !lost && origin != "manual FlowSpec";
+            assert_eq!(counted() - before, f64::from(blackhole), "{case}");
+            assert!(rows(&f).await.is_empty(), "{case}");
+        }
+    }
+}
+
+/// Another admission takes the last quota slot, so the repository refuses this
+/// one. Only a live turn passes that refusal on.
+#[tokio::test]
+async fn a_refused_admission_is_not_answered_by_an_ended_turn() {
+    for origin in ["manual FlowSpec", "detector"] {
+        for lost in [false, true] {
+            let case = format!("{origin}, lost {lost}");
+            let f = fixture_with(0, 600, |settings| {
+                settings.http.auth.mode = crate::config::AuthMode::None;
+                settings.quotas.max_active_per_pop = 1;
+            });
+            let probe = fixture(0, 600);
+            ban(&probe, "other").await;
+            let mut other = only_row(&probe).await;
+            other.victim_ip = "203.0.113.11".into();
+            other.match_criteria.dst_prefix = "203.0.113.11/32".into();
+            other.scope_hash = other.match_criteria.compute_scope_hash();
+            let (repo, end) = (f.repo.clone(), lose(&f, true));
+            *f.repo.before_admission.lock().unwrap() = Some(Box::new(move || {
+                let inserted = repo.insert_mitigation(&other);
+                inserted.now_or_never().unwrap().unwrap();
+                if lost {
+                    end();
+                }
+            }));
+            let status = if origin == "detector" {
+                let answer = detect(&f, "discard", "b1").await;
+                answer.unwrap_err().status_code()
+            } else {
+                create(&f, origin).await.0
+            };
+            assert!(f.repo.before_admission.lock().unwrap().is_none(), "{case}");
+            let expected = if lost {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            assert_eq!(status, expected, "{case}");
+            assert!(rows(&f).await.is_empty(), "{case}");
+            assert_eq!(f.speaker.all_adds(), 0, "{case}");
         }
     }
 }
@@ -543,5 +772,36 @@ async fn a_safelist_addition_stops_withdrawing_at_the_end_of_its_turn() {
         for row in &covered {
             assert!(!stored(&f, row.mitigation_id).await.is_active());
         }
+    }
+}
+
+/// A withdrawal that the safelist caused is counted by the controller that still
+/// holds its turn, though the completion itself stands either way.
+#[tokio::test]
+async fn a_safelist_withdrawal_is_not_counted_after_its_turn() {
+    for lost in [false, true] {
+        // Its own POP label, so that no other test counts here.
+        let f = fixture_with(0, 600, |settings| {
+            settings.http.auth.mode = crate::config::AuthMode::None;
+            settings.pop = format!("safelist-turn-{lost}");
+            settings.blackhole.enabled = true;
+            settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+        });
+        create(&f, "manual blackhole").await;
+        let row = rows(&f).await.pop().unwrap();
+        if lost {
+            *f.repo.after_withdrawal_finish.lock().unwrap() = Some(Box::new(lose(&f, true)));
+        }
+        let body = json!({"prefix": NETWORK, "reason": "resolver"});
+        let (status, body) = post(&f, "/v1/safelist", &body).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        assert_eq!(
+            body["withdrawn_mitigation_ids"],
+            json!([row.mitigation_id.to_string()])
+        );
+        let counted = crate::observability::metrics::MITIGATIONS_WITHDRAWN
+            .with_label_values(&["blackhole", &f.state.settings.pop, "safelisted"])
+            .get();
+        assert_eq!(counted, if lost { 0.0 } else { 1.0 });
     }
 }

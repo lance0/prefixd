@@ -169,6 +169,18 @@ impl Turn {
         self.ensure()
     }
 
+    /// What to answer for a failed decision. A refusal read in a turn that
+    /// ended is not this controller's to give, so it becomes `Standby`. A
+    /// committed retirement, and an error that decided nothing, are kept.
+    pub fn refuse(&self, error: PrefixdError) -> PrefixdError {
+        if matches!(error, PrefixdError::RetiredAtAdmission(_))
+            || crate::domain::EventOutcome::of_refusal(&error).is_none()
+        {
+            return error;
+        }
+        self.ensure().err().unwrap_or(error)
+    }
+
     /// The same turn for a repository check before COMMIT.
     pub(crate) fn held(&self) -> HeldEpoch<'_> {
         (&self.fence, self.epoch)

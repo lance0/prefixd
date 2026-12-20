@@ -627,6 +627,9 @@ impl FlowSpecAnnouncer for FaultyBlackholes {
     fn export_observer(&self) -> Option<&dyn ExportObserver> {
         self.inner.export_observer()
     }
+    fn match_support(&self) -> FlowSpecMatchSupport {
+        self.inner.match_support()
+    }
 }
 
 #[cfg(test)]
@@ -843,13 +846,15 @@ impl MuteFlowSpec {
 #[cfg(test)]
 #[async_trait]
 impl crate::bgp::FlowSpecWriter for MuteFlowSpec {
-    async fn announce(&self, _rule: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+    async fn announce(&self, _rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+        auth.ensure()?;
         self.mute(&self.adds).await?;
         Err(crate::error::PrefixdError::BgpAnnouncementFailed(
             "no answer".into(),
         ))
     }
-    async fn withdraw(&self, _rule: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
+    async fn withdraw(&self, _rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
+        turn.ensure()?;
         self.mute(&self.deletes).await?;
         Err(crate::error::PrefixdError::BgpWithdrawalFailed(
             "no answer".into(),
@@ -880,6 +885,38 @@ impl FlowSpecAnnouncer for MuteFlowSpec {
 mod tests {
     use super::*;
     use crate::domain::{FlowSpecAction, FlowSpecNlri};
+
+    /// The silent speaker refuses an ended turn or lifetime before it counts an
+    /// attempt, as every other fake does.
+    #[tokio::test(start_paused = true)]
+    async fn a_mute_speaker_still_checks_its_authority() {
+        use crate::bgp::{AddAuth, FlowSpecWriter};
+        let rule = FlowSpecRule::new(FlowSpecNlri::default(), FlowSpecAction::discard());
+        let speaker = MuteFlowSpec::default();
+        let fence = std::sync::Arc::new(crate::fence::ControllerFence::new(true));
+        let turn = fence.begin_turn().unwrap();
+        let now = chrono::Utc::now();
+        let clock = crate::clock::ManualClock::new(now);
+        let expired = speaker.announce(&rule, AddAuth::new(&turn, now, &clock));
+        assert!(expired.await.unwrap_err().to_string().contains("not sent"));
+        fence.set(false);
+        fence.set(true);
+        let expires_at = now + chrono::TimeDelta::hours(1);
+        let stale = speaker.announce(&rule, AddAuth::new(&turn, expires_at, &clock));
+        assert!(matches!(
+            stale.await,
+            Err(crate::error::PrefixdError::Standby)
+        ));
+        let stale = speaker.withdraw(&rule, &turn);
+        assert!(matches!(
+            stale.await,
+            Err(crate::error::PrefixdError::Standby)
+        ));
+        let count = |calls: &std::sync::atomic::AtomicUsize| {
+            calls.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        assert_eq!(count(&speaker.adds) + count(&speaker.deletes), 0);
+    }
 
     #[tokio::test]
     async fn synthetic_historical_mark_cleanup_keeps_scope_owner_and_withdrawal_metadata() {
