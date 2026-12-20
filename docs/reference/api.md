@@ -380,14 +380,15 @@ sent no `confidence` (the field was missing or null), the reason adds
 - Too few sources: `No mitigation: 1 distinct source; minimum 2.` (`sources` when the count is not one)
 - Both: `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5; 1 distinct source; minimum 2.`
 
-An `awaiting_corroboration` ban is stored and recorded with no rules,
-announcement outcome, `error` or `warning`; it returns `202` on `/v1/events`
-and `/v1/signals/fastnetmon`, a `202` or `207` item on `/v1/events/batch`, and
-a `200` processed item on the Alertmanager and generic webhook endpoints. It
-counts as accepted for ingestion, not as a created rule. The event's stored
-outcome is `awaiting_corroboration` and its `outcome_reason` is the same text.
-It is a final outcome for that event ID: a resend returns `409` duplicate, and
-a later event that meets the thresholds has its own outcome.
+`awaiting_corroboration` records the event without creating or extending a
+rule. It has no `announcement_outcome`, `error` or `warning`. The single-event
+and FastNetMon routes return `202`. Batch counts it as accepted; Alertmanager
+and generic webhooks count it as processed. A sibling can still cause a batch
+`207` or adapter `503`.
+
+The event outcome, when saved, has the same status and `outcome_reason`.
+Resending that event ID to `/v1/events` returns `409`, not a fresh decision.
+A later qualifying event has its own outcome.
 
 **Database limit:** all rules of one ban share five seconds of database work
 under the lifecycle lock: the lookup by event ID, ownership, safelist and quota

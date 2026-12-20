@@ -951,28 +951,12 @@ or missing confidence contribute 0.0, as do events that sent an explicit 0.0.
 effective `confidence_threshold`, later decay below the threshold does not
 revoke authorization for that group's lifetime.
 
-When a ban is recorded in a group that is not yet `corroboration_met`, prefixd
-creates no mitigation and answers `status: "awaiting_corroboration"` with a
-`reason`. The reason compares the weighted, decay-adjusted group confidence
-with the effective minimum and the group's distinct source count with the
-effective minimum, naming whichever comparisons failed. When that event sent
-no confidence (missing or null), the reason adds
-`confidence not sent, counts as 0.0;` before the group confidence comparison; an
-explicit 0.0 is not described as not sent. Numbers use the shortest form that
-round-trips the stored `f32`, so values near a threshold are not rounded to two
-decimals. Examples:
-
-- `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.`
-- `No mitigation: group confidence 0.0 is below the minimum 0.5.`
-- `No mitigation: 1 distinct source; minimum 2.` (`sources` when the count is not one)
-- `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5; 1 distinct source; minimum 2.`
-
-The same text is stored as the event's `outcome_reason`. The event is final for
-its event ID; a resend returns a duplicate conflict. A later primary event that
-meets the thresholds has its own outcome. The shipped `min_sources: 1` and
-`confidence_threshold: 0.5` let one trusted detector qualify alone while
-preventing omitted, null or explicit zero confidence from mitigating; raise
-them globally or per playbook to require corroboration or a higher score.
+Until the group qualifies, a ban returns `awaiting_corroboration` with a
+[reason](api.md#ingest-attack-event) comparing the group's score or source
+count with the effective minimum. The defaults (`min_sources: 1`,
+`confidence_threshold: 0.5`) let one trusted detector qualify alone, but not
+on a first event with no score. Raise the source minimum to require more
+than one detector.
 
 #### Per-Playbook Correlation Overrides
 
