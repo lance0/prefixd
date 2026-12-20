@@ -311,8 +311,9 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
       return false
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Bulk withdraw failed")
+      const status = apiErrorStatus(error)
 
-      if (apiErrorStatus(error) === null) {
+      if (status === null || status === 502 || status === 504) {
         const nextOutcomes = new Map(bulkOutcomes)
 
         for (const id of idsToSend) nextOutcomes.set(id, { kind: "unknown" })
@@ -811,26 +812,28 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         trigger={bulkWithdrawTrigger}
         fallback={searchInput}
       >
-        {bulkOutcomeRows.length > 0 && (
-          <div className="mt-3" aria-live="polite" aria-atomic="true">
-            <p className="mb-1 text-sm font-medium">Withdrawal results</p>
-            <ul aria-label="Withdrawal results" className="max-h-48 space-y-1.5 overflow-y-auto text-sm">
-              {bulkOutcomeRows.map(({ target, outcome }) => (
-                <li key={target.mitigation_id} className="rounded-md border border-border bg-muted/30 px-2.5 py-2">
-                  <span className="block break-all font-mono font-medium">{bulkTargetLabel(target)}</span>
-                  <span className="block break-all font-mono text-xs text-muted-foreground">{target.mitigation_id}</span>
-                  <span className="mt-1 block">
-                    {outcome.kind === "withdrawn"
-                      ? "Completed locally"
-                      : outcome.kind === "failed"
-                        ? `Failed: ${outcome.error}`
-                        : "Outcome unknown"}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
+        <div className={bulkOutcomeRows.length > 0 ? "mt-3" : undefined} aria-live="polite" aria-atomic="true">
+          {bulkOutcomeRows.length > 0 && (
+            <>
+              <p className="mb-1 text-sm font-medium">Withdrawal results</p>
+              <ul aria-label="Withdrawal results" className="max-h-48 space-y-1.5 overflow-y-auto text-sm">
+                {bulkOutcomeRows.map(({ target, outcome }) => (
+                  <li key={target.mitigation_id} className="rounded-md border border-border bg-muted/30 px-2.5 py-2">
+                    <span className="block break-all font-mono font-medium">{bulkTargetLabel(target)}</span>
+                    <span className="block break-all font-mono text-xs text-muted-foreground">{target.mitigation_id}</span>
+                    <span className="mt-1 block">
+                      {outcome.kind === "withdrawn"
+                        ? "Completed locally"
+                        : outcome.kind === "failed"
+                          ? `Failed: ${outcome.error}`
+                          : "Outcome unknown"}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
+        </div>
         {bulkTargets.length > 0 && (
           <section className="mt-4">
             <div className="mb-1 flex items-center justify-between gap-2">
@@ -844,7 +847,9 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
             >
               {bulkTargets.map((target) => {
                 const live = liveById?.get(target.mitigation_id)
-                const change = liveById ? bulkTargetChange(target, live, now, formatTime) : null
+                const outcome = bulkOutcomes.get(target.mitigation_id)
+
+                const change = liveById && outcome?.kind !== "withdrawn" ? bulkTargetChange(target, live, now, formatTime) : null
 
                 return (
                   <li
