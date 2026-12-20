@@ -1192,6 +1192,18 @@ async fn rollback_requires_complete_application_schema() {
                 &f.t,
                 "ALTER TABLE public.signal_group_events ALTER COLUMN source_weight DROP DEFAULT",
             ),
+            (
+                &f.s,
+                "CREATE OR REPLACE TRIGGER speaker_target_identity_immutable
+                BEFORE UPDATE ON public.speaker_targets FOR EACH ROW WHEN (false)
+                EXECUTE FUNCTION public.preserve_speaker_target_identity()",
+            ),
+            (
+                &f.t,
+                "CREATE OR REPLACE TRIGGER withdrawal_target_immutable
+                BEFORE UPDATE OF target_id ON public.withdrawal_requests FOR EACH ROW WHEN (false)
+                EXECUTE FUNCTION public.preserve_withdrawal_target()",
+            ),
             (&f.t, "DROP INDEX public.idx_corr_signals_dims"),
             (&f.s, "DROP TABLE public.flowspec_announcements"),
             (&f.t, "DROP TABLE public.config_snapshots"),

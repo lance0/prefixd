@@ -347,6 +347,7 @@ const CATALOG: &str = r#"
 SELECT names.name,
        c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition
          AND NOT c.relhasrules
+         AND NOT EXISTS (SELECT FROM pg_trigger WHERE tgrelid=c.oid AND NOT tgisinternal AND tgqual IS NOT NULL)
          AND NOT EXISTS (SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid)
          AND NOT EXISTS (SELECT FROM pg_index WHERE indrelid=c.oid AND indisunique
                          AND NOT (indisvalid AND indisready AND indislive AND indimmediate))
