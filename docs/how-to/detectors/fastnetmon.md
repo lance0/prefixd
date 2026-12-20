@@ -157,9 +157,12 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat /etc/prefixd/hostgroup.tok
     }'
 ```
 
-An IPv4-mapped prefix is refused with `400`. To unban, post an event with
-`"action": "unban"` and the same `source` and `victim_ip`; prefixd withdraws
-the live mitigations that source created for that prefix.
+The `confidence: 0.9` lets one event meet the shipped `min_sources: 1` and
+`confidence_threshold: 0.5`; without it, missing confidence counts as 0.0 and
+the event is recorded as `awaiting_corroboration` with a reason. An IPv4-mapped
+prefix is refused with `400`. To unban, post an event with `"action": "unban"`
+and the same `source` and `victim_ip`; prefixd withdraws the live mitigations
+that source created for that prefix.
 
 ### Prefix police scope
 
@@ -398,9 +401,11 @@ signals. The `sources.fastnetmon.confidence_mapping` setting applies to
 `POST /v1/signals/fastnetmon`, not this script's `POST /v1/events` payload.
 
 Older copies of the script omit confidence. With correlation enabled, missing
-confidence counts as zero: the API can accept and record the event without
-creating a mitigation. Copy the updated script to the FastNetMon host when
-upgrading; updating only the prefixd container does not replace it.
+or null confidence counts as zero: the event is recorded as
+`awaiting_corroboration` with a null `mitigation_id` and a `reason` naming the
+missing confidence, and no mitigation is created. The script logs that status as
+`NO_MITIGATION` and does not retry. Copy the updated script to the FastNetMon
+host when upgrading; updating only the prefixd container does not replace it.
 
 The script distinguishes a recorded event from an admitted mitigation: a 2xx
 response without `mitigation_id` logs `NO_MITIGATION (<code>, status=...)`
@@ -410,8 +415,8 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 |------|------|---------|------------|
 | 202 | `accepted` with `mitigation_id` | mitigation created | `announcement_outcome` and speaker export state |
 | 202 | `extended` with `mitigation_id` | existing mitigation extended | — |
-| 202 | `warning` and `mitigation_id` | read `warning`: some rules failed with a server error or were not confirmed as created or extended. FastNetMon maps no destination ports, so destination splits and policy omissions do not occur here | the script logs `SUCCESS` and does not retry; create missing rules by hand or send a new event ID |
-| 202 | `accepted` without `mitigation_id` | correlation threshold or source count not met | effective `correlation.yaml`, confidence, group window |
+| 202 | `warning` and `mitigation_id` | Some rules were not confirmed as created or extended. FastNetMon maps no destination ports, so destination splits and policy omissions do not occur here | The script logs `SUCCESS` and does not retry; check active rules before creating missing ones by hand or sending a new event ID |
+| 202 | `awaiting_corroboration` without `mitigation_id` | Group below the effective source count or confidence threshold; `reason` names the failed comparisons | Check `correlation.yaml`, confidence sent by the detector and the group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
 | 400 | `error` | invalid event, or a VPN default scope refused a blackhole | error text; `default_scope`/`vpn_scopes` |
@@ -426,10 +431,12 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 `SUCCESS` means prefixd committed mitigation intent (created or extended) and
 returned its ID; it does not prove the speaker exported the rule or a router
 installed it. Check `announcement_outcome` and the speaker export state.
-`NO_MITIGATION` is a warning, not a retry: the script still exits 0 because
-retrying cannot change these gates. Peers being down does not suppress
-mitigation rows: prefixd records the intent and reports the announcement as
-`unconfirmed`.
+`NO_MITIGATION` is a warning: the script exits 0. Do not retry
+`awaiting_corroboration`. Read `reason`; older scripts that omit confidence
+produce `confidence not sent, counts as 0.0;`. A repeat with the same source
+and event ID gets `409` if prefixd saved the outcome. If the outcome write
+failed, the ban can be evaluated again. Down peers do not prevent prefixd
+from recording intent; check the announcement and export separately.
 
 The shipped safelist covers `10.0.0.0/8` and `192.168.0.0/16`; an owned victim
 inside either range is refused with 422. Use a real owned prefix for lab tests;
@@ -737,9 +744,10 @@ tail -f /var/log/prefixd-fastnetmon.log
    victim is not a 422: it returns `202 accepted_no_mitigation`.
 4. **No mitigation created**: Read the `NO_MITIGATION` or `SUCCESS` line in the
    script log and map its `status` with the table under [Ban Flow](#ban-flow).
-   A `202` with no `mitigation_id` can mean correlation is not met, the victim
-   is unowned, or no playbook matched; update older scripts that omit
-   confidence.
+   `awaiting_corroboration` means the group is below its thresholds and its
+   `reason` names which comparison failed; update older scripts that omit
+   confidence. `accepted_no_mitigation` means the victim is unowned and
+   `accepted_no_playbook` means no playbook matched.
 5. **Unban says `NO_MITIGATION`**: nothing that `fastnetmon` created for the
    victim is live on this POP; it may have expired, been withdrawn, or been
    created by another source.
