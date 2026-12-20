@@ -129,6 +129,15 @@ pub struct MockRepository {
     mitigation_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pending_reads: std::sync::atomic::AtomicUsize,
+    /// Expiry-window reads made by the fixed expiry tick, for controlled tests.
+    #[cfg(test)]
+    pub expiry_window_reads: std::sync::atomic::AtomicUsize,
+    /// Withdrawal intent write attempts, including seeded failures.
+    #[cfg(test)]
+    pub withdrawal_begin_attempts: std::sync::atomic::AtomicUsize,
+    /// Every bounded expiry-window read fails, as an unavailable database does.
+    #[cfg(test)]
+    pub fail_expiry_reads: std::sync::atomic::AtomicBool,
     /// How many times expired sign-ins were cleaned up, and how many of the
     /// first of those fail.
     #[cfg(test)]
@@ -376,6 +385,12 @@ impl MockRepository {
             mitigation_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             pending_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            expiry_window_reads: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            withdrawal_begin_attempts: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_expiry_reads: Default::default(),
             #[cfg(test)]
             oidc_cleanups: Default::default(),
             #[cfg(test)]
@@ -1406,6 +1421,9 @@ impl RepositoryTrait for MockRepository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest> {
+        #[cfg(test)]
+        self.withdrawal_begin_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
             return Err(PrefixdError::Internal("seeded intent write failure".into()));
         }
@@ -2327,6 +2345,41 @@ impl RepositoryTrait for MockRepository {
         Ok(mitigations
             .iter()
             .filter(|m| m.is_active() && m.expires_at <= now && pop.is_none_or(|pop| m.pop == pop))
+            .cloned()
+            .collect())
+    }
+
+    async fn expired_mitigations_between(
+        &self,
+        pop: Option<&str>,
+        after: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<Mitigation>> {
+        #[cfg(test)]
+        self.expiry_window_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(test)]
+        if self
+            .fail_expiry_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::Internal(
+                "expiry window unavailable".into(),
+            ));
+        }
+        let mitigations = self.mitigations.lock().unwrap();
+        let withdrawals = self.withdrawals.lock().unwrap();
+        Ok(mitigations
+            .iter()
+            .filter(|m| {
+                m.is_active()
+                    && m.expires_at > after
+                    && m.expires_at <= until
+                    && pop.is_none_or(|pop| m.pop == pop)
+                    && !withdrawals
+                        .iter()
+                        .any(|r| r.mitigation_id == m.mitigation_id && r.completed_at.is_none())
+            })
             .cloned()
             .collect())
     }

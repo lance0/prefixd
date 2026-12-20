@@ -2306,6 +2306,45 @@ impl RepositoryTrait for Repository {
         self.expired_mitigation_inventory(None, Utc::now()).await
     }
 
+    async fn expired_mitigations_between(
+        &self,
+        pop: Option<&str>,
+        after: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<Mitigation>> {
+        self.read_phase("expired_mitigations_between", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let rows = sqlx::query_as::<_, MitigationRow>(
+                r#"
+            SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.victim_ip,
+                   m.vector, m.match_json, m.action_type, m.action_params_json, m.status,
+                   m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
+                   m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
+                   m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
+                   m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+                   m.deferred_unban_event_id, m.deferred_unban_source,
+                   m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
+                   m.deferred_unban_at
+            FROM mitigations m
+            WHERE m.status IN ('active', 'escalated')
+              AND m.expires_at > $1 AND m.expires_at <= $2
+              AND ($3::text IS NULL OR m.pop = $3)
+              AND NOT EXISTS (
+                  SELECT 1 FROM withdrawal_requests w
+                  WHERE w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
+              )
+            "#,
+            )
+            .bind(after)
+            .bind(until)
+            .bind(pop)
+            .fetch_all(&mut *connection)
+            .await?;
+            rows.into_iter().map(Mitigation::from_row).collect()
+        })
+        .await
+    }
+
     async fn expired_mitigation_inventory(
         &self,
         pop: Option<&str>,

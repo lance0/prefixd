@@ -427,6 +427,19 @@ pub trait RepositoryTrait: Send + Sync {
             "strict expiry inventory is unsupported by this repository".into(),
         ))
     }
+    /// Live rows without an incomplete withdrawal whose expiry falls in
+    /// `(after, until]`, for the fixed one-second expiry tick. Implementations
+    /// should use a bounded read so PostgreSQL ends slow work itself.
+    async fn expired_mitigations_between(
+        &self,
+        _pop: Option<&str>,
+        _after: DateTime<Utc>,
+        _until: DateTime<Utc>,
+    ) -> Result<Vec<Mitigation>> {
+        Err(crate::error::PrefixdError::Internal(
+            "bounded expiry window reads are unsupported by this repository".into(),
+        ))
+    }
     /// Complete owner inventory, including pending rows, without a timestamp cursor.
     async fn active_mitigations_for_pop(&self, pop: &str) -> Result<Vec<Mitigation>>;
     /// Strict complete owner inventory; `None` requests all POPs for standalone reconciliation.

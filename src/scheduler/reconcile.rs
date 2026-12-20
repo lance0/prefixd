@@ -17,6 +17,16 @@ use tokio::sync::RwLock;
 
 /// Time allowed for all route-kind export reads in one reconciliation pass.
 const EXPORT_OBSERVATION_BUDGET: Duration = Duration::from_secs(10);
+/// Fixed expiry tick beside the normal reconciliation interval.
+const EXPIRY_TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// Short limit for one expiry-window read; the bounded repository transaction
+/// sets a shorter PostgreSQL statement deadline inside it.
+const EXPIRY_WINDOW_READ_BUDGET: Duration = Duration::from_millis(800);
+
+enum ExpiryTick {
+    Empty,
+    Processed(Option<anyhow::Error>),
+}
 
 enum ExportTarget {
     Blackhole(ipnet::IpNet),
@@ -341,22 +351,19 @@ impl ReconciliationLoop {
                     }
                 }
             }
+            let mut swept_until = self.clock().now();
+            let mut expiry_paused = false;
             self.record_run().await;
             let mut interval = tokio::time::interval_at(
                 tokio::time::Instant::now() + self.interval,
                 self.interval,
             );
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut expiry = tokio::time::interval(EXPIRY_TICK_INTERVAL);
+            expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
-                    _ = interval.tick() => self.record_run().await,
-                    // A lost lease is re-added at once, not on the next poll.
-                    _ = async {
-                        match self.lease() {
-                            Some(lease) => lease.readd_requested().await,
-                            None => std::future::pending().await,
-                        }
-                    } => self.record_run().await,
+                    biased;
                     // A fence change restarts the cycle: standby waits, a regained fence reconciles at once.
                     _ = async {
                         match fence.as_mut() {
@@ -369,6 +376,59 @@ impl ReconciliationLoop {
                     _ = shutdown.recv() => {
                         tracing::info!("reconciliation loop shutting down");
                         return;
+                    }
+                    _ = interval.tick() => {
+                        swept_until = self.clock().now();
+                        expiry_paused = false;
+                        self.record_run().await;
+                    }
+                    // A lost lease is re-added at once, not on the next poll.
+                    _ = async {
+                        match self.lease() {
+                            Some(lease) => lease.readd_requested().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        swept_until = self.clock().now();
+                        expiry_paused = false;
+                        self.record_run().await;
+                    }
+                    // Ready pass, lease, fence and shutdown branches go before this
+                    // branch; a long expiry run cannot skip the next normal pass.
+                    _ = expiry.tick() => {
+                        if expiry_paused {
+                            continue;
+                        }
+                        let now = self.clock().now();
+                        if now < swept_until {
+                            swept_until = now;
+                            continue;
+                        }
+                        if now == swept_until {
+                            continue;
+                        }
+                        match self.expire_due_between(swept_until, now).await {
+                            Ok(ExpiryTick::Empty) => swept_until = now,
+                            Ok(ExpiryTick::Processed(failure)) => {
+                                if let Some(error) = failure {
+                                    tracing::warn!(%error, "expiry tick left a row pending for the next reconciliation pass");
+                                }
+                                swept_until = now;
+                            }
+                            Err(error)
+                                if !self.fence.is_active()
+                                    || matches!(
+                                        error.downcast_ref::<crate::error::PrefixdError>(),
+                                        Some(crate::error::PrefixdError::Standby)
+                                    ) =>
+                            {
+                                break;
+                            }
+                            Err(error) => {
+                                expiry_paused = true;
+                                tracing::warn!(%error, "expiry tick failed; skipping expiry ticks until the next reconciliation pass");
+                            }
+                        }
                     }
                 }
             }
@@ -572,13 +632,63 @@ impl ReconciliationLoop {
             }
             Err(error) => failure = Some(error.into()),
         }
+        match self
+            .expire_candidates(&turn, binding, pop, now, candidates, failure)
+            .await?
+        {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// One fixed expiry tick: read only rows whose expiry falls in
+    /// `(after, until]` without a pending request, using a bounded read.
+    async fn expire_due_between(
+        &self,
+        after: chrono::DateTime<chrono::Utc>,
+        until: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<ExpiryTick> {
+        let turn = self.fence.begin_turn()?;
+        let binding = self.verified_speaker_binding()?;
+        let pop = self.owning_pop();
+        let deadline = tokio::time::Instant::now() + EXPIRY_WINDOW_READ_BUDGET;
+        let repo = self.repo.clone().for_bounded_reads(deadline)?;
+        let due = tokio::time::timeout_at(
+            deadline,
+            repo.expired_mitigations_between(pop, after, until),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("expiry window read timed out"))??;
+        if due.is_empty() {
+            return Ok(ExpiryTick::Empty);
+        }
+        let candidates = due
+            .into_iter()
+            .map(|mitigation| (mitigation.mitigation_id, None))
+            .collect();
+        let failure = self
+            .expire_candidates(&turn, binding, pop, until, candidates, None)
+            .await?;
+        Ok(ExpiryTick::Processed(failure))
+    }
+
+    /// Shared per-row withdrawal path for full-pass expiry and expiry-only ticks.
+    async fn expire_candidates(
+        &self,
+        turn: &Turn,
+        binding: Option<&crate::domain::VerifiedSpeakerBinding>,
+        pop: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
+        candidates: Vec<(uuid::Uuid, Option<WithdrawalRequest>)>,
+        mut failure: Option<anyhow::Error>,
+    ) -> anyhow::Result<Option<anyhow::Error>> {
         for (id, request) in candidates {
             let _guard = match &self.state {
                 Some(state) => Some(state.mitigation_lock.lock().await),
                 None => None,
             };
             // A stale pass stops here and before each persisted request.
-            let repo = self.candidate_repo(&turn)?;
+            let repo = self.candidate_repo(turn)?;
             let current = match repo.get_mitigation(id).await {
                 Ok(Some(mitigation))
                     if mitigation.is_active() && pop.is_none_or(|pop| mitigation.pop == pop) =>
@@ -667,7 +777,7 @@ impl ReconciliationLoop {
                 binding,
                 RetryPolicy::Durable,
                 self.clock().as_ref(),
-                &turn,
+                turn,
             )
             .await
             {
@@ -716,10 +826,7 @@ impl ReconciliationLoop {
             }
         }
         turn.ensure()?;
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
+        Ok(failure)
     }
 
     async fn sweep_corroborator_cache(&self) -> anyhow::Result<()> {
@@ -2003,6 +2110,7 @@ impl ReconciliationLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Clock;
     use crate::{
         bgp::{
             BlackholeSpeaker, ExportObserver, FaultyBlackholes, FlowSpecReader, FlowSpecWriter,
@@ -8112,6 +8220,733 @@ mod tests {
             assert_eq!(failures.forced, !exempt, "reason={reason}");
             assert!(failures.last.is_some(), "reason={reason}");
         }
+    }
+
+    struct CountingSpeaker {
+        inner: MockAnnouncer,
+        deletes: AtomicUsize,
+        inventories: AtomicUsize,
+        fail_delete: bool,
+    }
+
+    impl CountingSpeaker {
+        fn new(fail_delete: bool) -> Arc<Self> {
+            Arc::new(Self {
+                inner: MockAnnouncer::new(),
+                deletes: AtomicUsize::new(0),
+                inventories: AtomicUsize::new(0),
+                fail_delete,
+            })
+        }
+    }
+
+    impl FlowSpecAnnouncer for CountingSpeaker {
+        fn backend(&self) -> &'static str {
+            "mock"
+        }
+        fn reader(&self) -> Option<&dyn FlowSpecReader> {
+            Some(self)
+        }
+        fn match_support(&self) -> crate::bgp::FlowSpecMatchSupport {
+            self.inner.match_support()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FlowSpecWriter for CountingSpeaker {
+        async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+            self.inner.announce(rule, auth).await
+        }
+        async fn withdraw(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()> {
+            self.deletes.fetch_add(1, SeqCst);
+            if self.fail_delete {
+                return Err(PrefixdError::BgpWithdrawalFailed(
+                    "seeded delete failure".into(),
+                ));
+            }
+            self.inner.withdraw(rule, turn).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FlowSpecReader for CountingSpeaker {
+        async fn list_active(&self) -> Result<Vec<FlowSpecRule>> {
+            self.inventories.fetch_add(1, SeqCst);
+            self.inner.list_active().await
+        }
+    }
+
+    fn expiry_rule(ip: &str, expires_at: chrono::DateTime<chrono::Utc>) -> Mitigation {
+        let mut mitigation = expired_mitigation(ip);
+        mitigation.created_at = expires_at - chrono::Duration::seconds(30);
+        mitigation.updated_at = mitigation.created_at;
+        mitigation.expires_at = expires_at;
+        mitigation
+    }
+
+    async fn settle_expiry_loop() {
+        for _ in 0..80 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    struct ExpiryHarness {
+        state: Arc<AppState>,
+        clock: Arc<crate::clock::ManualClock>,
+        shutdown: broadcast::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl ExpiryHarness {
+        async fn advance_tokio(&self) {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            settle_expiry_loop().await;
+        }
+
+        async fn step(&self) {
+            self.clock.advance(chrono::Duration::seconds(1));
+            self.advance_tokio().await;
+        }
+
+        async fn seconds(&self, count: u64) {
+            for _ in 0..count {
+                self.step().await;
+            }
+        }
+
+        async fn stop(self) {
+            self.shutdown.send(()).unwrap();
+            self.task.await.unwrap();
+        }
+
+        fn scrape(&self) -> String {
+            self.state.fence.with_observation_epoch(|epoch| {
+                crate::observability::metrics::gather_controller_metrics(&self.state, epoch)
+            })
+        }
+    }
+
+    async fn start_expiry_harness(
+        repo: Arc<MockRepository>,
+        speaker: Arc<dyn FlowSpecAnnouncer>,
+        interval: u32,
+        start: chrono::DateTime<chrono::Utc>,
+        fence: Arc<crate::fence::ControllerFence>,
+    ) -> ExpiryHarness {
+        let clock = Arc::new(crate::clock::ManualClock::new(start));
+        let state = action_state(repo.clone(), speaker.clone())
+            .with_fence(fence.clone())
+            .unwrap()
+            .with_clock(clock.clone())
+            .unwrap();
+        let reconciler =
+            ReconciliationLoop::new(repo, speaker, interval, false, state.fence.clone())
+                .with_app_state(state.clone());
+        let (shutdown, rx) = broadcast::channel(1);
+        let task = tokio::spawn(async move { reconciler.run(rx).await });
+        settle_expiry_loop().await;
+        ExpiryHarness {
+            state,
+            clock,
+            shutdown,
+            task,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_tick_expires_at_deadline_without_a_full_pass_or_pass_metrics() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(10));
+        repo.insert_mitigation(&rule).await.unwrap();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        assert_eq!(speaker.inventories.load(SeqCst), 1);
+        let runs = || {
+            ["success", "error"].map(|status| {
+                crate::observability::metrics::RECONCILIATION_RUNS
+                    .with_label_values(&[status])
+                    .get()
+            })
+        };
+        let runs_before = runs();
+        let stamp = |text: &str| {
+            text.lines()
+                .find(|line| {
+                    line.starts_with("prefixd_reconciliation_last_completed_timestamp_seconds ")
+                })
+                .map(str::to_owned)
+        };
+        let stamp_before = stamp(&harness.scrape()).expect("initial pass timestamp");
+        harness.seconds(9).await;
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Active
+        );
+        harness.step().await;
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Expired
+        );
+        assert_eq!(
+            speaker.inventories.load(SeqCst),
+            1,
+            "expiry tick ran a full pass"
+        );
+        assert_eq!(runs(), runs_before, "expiry tick moved pass metrics");
+        assert_eq!(
+            stamp(&harness.scrape()).as_deref(),
+            Some(stamp_before.as_str()),
+            "expiry tick moved the completed-pass timestamp"
+        );
+        harness.seconds(20).await;
+        assert_eq!(
+            speaker.inventories.load(SeqCst),
+            2,
+            "normal pass was skipped"
+        );
+        assert_ne!(
+            stamp(&harness.scrape()).as_deref(),
+            Some(stamp_before.as_str())
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_tick_batches_same_deadline_rules_in_one_wake() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let deadline = start + chrono::Duration::seconds(10);
+        let rules: Vec<_> = ["192.0.2.1", "192.0.2.2", "192.0.2.3"]
+            .into_iter()
+            .map(|ip| expiry_rule(ip, deadline))
+            .collect();
+        for rule in &rules {
+            repo.insert_mitigation(rule).await.unwrap();
+        }
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        harness.seconds(9).await;
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        harness.step().await;
+        assert_eq!(speaker.deletes.load(SeqCst), 3);
+        for rule in &rules {
+            assert_eq!(
+                repo.get_mitigation(rule.mitigation_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                MitigationStatus::Expired
+            );
+        }
+        assert_eq!(speaker.inventories.load(SeqCst), 1);
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn overdue_row_whose_save_fails_is_attempted_once_between_passes() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(2));
+        repo.insert_mitigation(&rule).await.unwrap();
+        *repo.fail_withdrawal_begin.lock().unwrap() = Some(rule.mitigation_id);
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        assert_eq!(
+            repo.withdrawal_begin_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        harness.seconds(2).await;
+        assert_eq!(
+            repo.withdrawal_begin_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Active
+        );
+        harness.seconds(5).await;
+        assert_eq!(
+            repo.withdrawal_begin_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "overdue failed row triggered another expiry tick"
+        );
+        harness.seconds(23).await;
+        assert_eq!(
+            repo.withdrawal_begin_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "the next normal pass should retry the failed row"
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_tick_does_not_retry_pending_withdrawal_and_keeps_delete_attempts() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(true);
+        let start = chrono::Utc::now();
+        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(2));
+        repo.insert_mitigation(&rule).await.unwrap();
+        request_withdrawal(
+            repo.as_ref(),
+            &rule,
+            false,
+            "operator",
+            "alice",
+            "alice: fixture".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        assert_eq!(
+            speaker.deletes.load(SeqCst),
+            1,
+            "initial pass retries pending"
+        );
+        harness.seconds(2).await;
+        assert_eq!(
+            speaker.deletes.load(SeqCst),
+            1,
+            "expiry tick retried a pending withdrawal"
+        );
+        harness.seconds(28).await;
+        assert_eq!(
+            speaker.deletes.load(SeqCst),
+            2,
+            "the normal pass should retry the pending withdrawal"
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_tick_notices_a_two_second_rule_and_a_moved_deadline() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        repo.insert_mitigation(&rule).await.unwrap();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        harness.seconds(4).await;
+        let mut extended = rule.clone();
+        extended.expires_at = start + chrono::Duration::seconds(15);
+        repo.update_mitigation(&extended).await.unwrap();
+        harness.step().await;
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Active,
+            "extension happened before the old deadline"
+        );
+        harness.seconds(10).await;
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Expired
+        );
+        let now = harness.clock.now();
+        let new_rule = expiry_rule("192.0.2.2", now + chrono::Duration::seconds(2));
+        repo.insert_mitigation(&new_rule).await.unwrap();
+        harness.step().await;
+        assert_eq!(
+            repo.get_mitigation(new_rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Active
+        );
+        harness.step().await;
+        assert_eq!(
+            repo.get_mitigation(new_rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Expired
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_tick_handles_wall_clock_jumps_without_spinning() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(10));
+        repo.insert_mitigation(&rule).await.unwrap();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        harness.seconds(2).await;
+        harness.clock.set(start + chrono::Duration::seconds(32));
+        harness.advance_tokio().await;
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Expired,
+            "forward jump missed expiry"
+        );
+        assert_eq!(speaker.inventories.load(SeqCst), 1);
+        harness.stop().await;
+
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(10));
+        repo.insert_mitigation(&rule).await.unwrap();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        harness.seconds(5).await;
+        let reads = repo
+            .expiry_window_reads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        harness.clock.set(start + chrono::Duration::seconds(2));
+        for _ in 0..5 {
+            harness.advance_tokio().await;
+        }
+        assert_eq!(
+            repo.expiry_window_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            reads,
+            "backward clock triggered expiry reads"
+        );
+        harness.clock.set(start + chrono::Duration::seconds(10));
+        harness.advance_tokio().await;
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Expired,
+            "backward jump caused a missed expiry"
+        );
+        assert_eq!(speaker.inventories.load(SeqCst), 1);
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_database_error_logs_and_queries_once_until_the_next_pass() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(5));
+        repo.insert_mitigation(&rule).await.unwrap();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        let logs = CapturedLogs::default();
+        let _capture = capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
+        let reads = repo
+            .expiry_window_reads
+            .load(std::sync::atomic::Ordering::Relaxed);
+        repo.fail_expiry_reads.store(true, SeqCst);
+        harness.seconds(5).await;
+        assert_eq!(
+            repo.expiry_window_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            reads + 1,
+            "failed database read was repeated every second"
+        );
+        assert_eq!(
+            logs.text().matches("expiry tick failed").count(),
+            1,
+            "{}",
+            logs.text()
+        );
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Active
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn standby_expiry_tick_does_no_query() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(2));
+        repo.insert_mitigation(&rule).await.unwrap();
+        let fence = Arc::new(crate::fence::ControllerFence::new(false));
+        let harness = start_expiry_harness(repo.clone(), speaker.clone(), 30, start, fence).await;
+        harness.seconds(5).await;
+        assert_eq!(
+            repo.expiry_window_reads
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Active
+        );
+        harness.stop().await;
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn real_postgres_expiry_tick_expires_only_the_window_without_pending() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let repo: Arc<dyn RepositoryTrait> = Arc::new(crate::db::Repository::new(pool));
+        let speaker = Arc::new(MockAnnouncer::new());
+        let start = chrono::Utc::now();
+        let after = start;
+        let until = start + chrono::Duration::seconds(2);
+        let rule = expiry_rule("203.0.113.10", start + chrono::Duration::seconds(1));
+        let pending_rule = expiry_rule("203.0.113.11", start + chrono::Duration::seconds(1));
+        let mut foreign = expiry_rule("203.0.113.12", start + chrono::Duration::seconds(1));
+        foreign.pop = "other".into();
+        let outside = expiry_rule("203.0.113.13", start + chrono::Duration::seconds(10));
+        for mitigation in [&rule, &pending_rule, &foreign, &outside] {
+            repo.insert_mitigation(mitigation).await.unwrap();
+        }
+        speaker
+            .announce(
+                &crate::domain::mitigation_rule(&rule).unwrap(),
+                crate::fence::fixture::auth(),
+            )
+            .await
+            .unwrap();
+        request_withdrawal(
+            repo.as_ref(),
+            &pending_rule,
+            false,
+            "operator",
+            "alice",
+            "alice: fixture".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.pop = "test".into();
+        settings.bgp.mode = crate::config::BgpMode::Mock;
+        settings.http.auth.mode = crate::config::AuthMode::None;
+        settings.mode = crate::config::OperationMode::Enforced;
+        let clock = Arc::new(crate::clock::ManualClock::new(until));
+        let state = AppState::new(
+            settings,
+            crate::config::Inventory::new(vec![]),
+            crate::config::Playbooks { playbooks: vec![] },
+            repo.clone(),
+            speaker.clone(),
+            ".".into(),
+        )
+        .unwrap()
+        .with_clock(clock)
+        .unwrap();
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            state.fence.clone(),
+        )
+        .with_app_state(state);
+        let outcome = reconciler.expire_due_between(after, until).await.unwrap();
+        assert!(matches!(outcome, ExpiryTick::Processed(None)));
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MitigationStatus::Expired
+        );
+        assert!(speaker.list_active().await.unwrap().is_empty());
+        for mitigation in [&pending_rule, &foreign, &outside] {
+            assert_eq!(
+                repo.get_mitigation(mitigation.mitigation_id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                MitigationStatus::Active
+            );
+        }
+        assert_eq!(
+            repo.pending_withdrawals(Some("test")).await.unwrap().len(),
+            1
+        );
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn real_postgres_expiry_window_plan_uses_live_expiry_index() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        sqlx::raw_sql(
+            r#"
+            INSERT INTO mitigations (
+                mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type,
+                status, created_at, updated_at, expires_at, triggering_event_id, last_event_id, reason
+            )
+            SELECT gen_random_uuid(), 'terminal-' || lpad(g::text, 7, '0'), 'test-pop',
+                   '198.51.100.1', 'udp_flood', '{"dst_prefix":"198.51.100.1/32"}', 'discard',
+                   'withdrawn', now() - make_interval(secs => g / 1000),
+                   now(), now() - interval '1 hour', gen_random_uuid(), gen_random_uuid(),
+                   'terminal seed'
+            FROM generate_series(1, 1000000) g;
+            INSERT INTO mitigations (
+                mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type,
+                status, created_at, updated_at, expires_at, triggering_event_id, last_event_id, reason
+            )
+            SELECT gen_random_uuid(), 'active-' || lpad(g::text, 5, '0'), 'test-pop',
+                   '198.51.100.1', 'udp_flood', '{"dst_prefix":"198.51.100.1/32"}', 'discard',
+                   'active', now() - make_interval(secs => g), now(),
+                   now() + interval '10 minutes' + make_interval(secs => g),
+                   gen_random_uuid(), gen_random_uuid(),
+                   'active seed'
+            FROM generate_series(1, 200) g;
+            ANALYZE mitigations;
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let now = chrono::Utc::now();
+        let after = now;
+        let until = now + chrono::Duration::hours(1);
+        let plan: Vec<(String,)> = sqlx::query_as(
+            r#"
+            EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+            SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id,
+                   m.victim_ip, m.vector, m.match_json, m.action_type, m.action_params_json,
+                   m.status, m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
+                   m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
+                   m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
+                   m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+                   m.deferred_unban_event_id, m.deferred_unban_source,
+                   m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
+                   m.deferred_unban_at
+            FROM mitigations m
+            WHERE m.status IN ('active', 'escalated')
+              AND m.expires_at > $1 AND m.expires_at <= $2
+              AND ($3::text IS NULL OR m.pop = $3)
+              AND NOT EXISTS (
+                  SELECT 1 FROM withdrawal_requests w
+                  WHERE w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
+              )
+            "#,
+        )
+        .bind(after)
+        .bind(until)
+        .bind("test-pop")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let text = plan
+            .iter()
+            .map(|(line,)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        println!("EXPIRY WINDOW PLAN\n{text}");
+        assert!(text.contains("idx_mitigations_expires"), "{text}");
+        assert!(text.contains("rows=200"), "{text}");
     }
 
     #[cfg(feature = "test-utils")]
