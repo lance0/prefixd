@@ -233,6 +233,20 @@ function dispatchAuthExpired() {
 /** A decoded JSON value, for payloads the dashboard displays without interpreting. */
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
 
+/**
+ * A durable withdrawal request that has not completed. The controller saves it
+ * before the first speaker attempt; dry run, standby and rows of another POP
+ * are not retried by this controller.
+ */
+export interface WithdrawalPending {
+  requested_at: string
+  operation_id: string
+  /** Absent below the operator role. */
+  actor?: string
+  /** Absent below the operator role. */
+  reason?: string
+}
+
 export interface CorrelationContext {
   signal_group_id: string
   derived_confidence: number
@@ -316,6 +330,13 @@ export interface TcpFlagsMatch {
 export interface Mitigation {
   /** This creation request had no successful speaker reply; not persisted status. */
   announcement_outcome?: AnnouncementOutcome
+  /**
+   * A durable withdrawal that has not completed. `null` means the controller
+   * checked and none is pending; absent means the response or controller did
+   * not report the withdrawal state (unknown), including mutation responses
+   * and WebSocket mitigation messages.
+   */
+  withdrawal_pending?: WithdrawalPending | null
   mitigation_id: string
   scope_hash: string
   // Live statuses are active and legacy escalated. Stored pending and legacy
@@ -441,6 +462,11 @@ export interface HealthResponse {
   uptime_seconds: number
   bgp_sessions: Record<string, string>
   active_mitigations: number | null
+  withdrawal_backlog?: {
+    status: string
+    pending?: number
+    oldest_age_seconds?: number
+  }
   database: string
   gobgp: {
     status: string

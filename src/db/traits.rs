@@ -126,6 +126,36 @@ pub struct MitigationListParams {
     pub cursor: Option<MitigationCursor>,
     pub start: Option<DateTime<Utc>>,
     pub end: Option<DateTime<Utc>>,
+    /// Include rows matching the stored statuses or having a pending withdrawal
+    /// request; the API token `withdrawing` is a union with the status filter.
+    pub withdrawing: bool,
+}
+
+/// The recorded immutable fields of a pending withdrawal for API responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWithdrawal {
+    pub requested_at: DateTime<Utc>,
+    pub operation_id: Uuid,
+    pub actor: String,
+    pub reason: String,
+}
+
+impl From<&WithdrawalRequest> for PendingWithdrawal {
+    fn from(request: &WithdrawalRequest) -> Self {
+        Self {
+            requested_at: request.requested_at,
+            operation_id: request.operation_id,
+            actor: request.actor.clone(),
+            reason: request.reason.clone(),
+        }
+    }
+}
+
+/// One mitigation row and its still-pending withdrawal, when one exists.
+#[derive(Debug, Clone)]
+pub struct MitigationListRow {
+    pub mitigation: Mitigation,
+    pub withdrawal_pending: Option<PendingWithdrawal>,
 }
 
 #[async_trait]
@@ -381,6 +411,9 @@ pub trait RepositoryTrait: Send + Sync {
         ))
     }
     async fn get_mitigation(&self, id: Uuid) -> Result<Option<Mitigation>>;
+    /// One mitigation row and its incomplete withdrawal request, if any, in one
+    /// read so a completion between two reads cannot look like no pending request.
+    async fn get_mitigation_with_pending(&self, id: Uuid) -> Result<Option<MitigationListRow>>;
     async fn find_active_by_scope(&self, scope_hash: &str, pop: &str)
     -> Result<Option<Mitigation>>;
     /// Live mitigations for any spelling of `victim_ip` on `pop` whose triggering
@@ -392,6 +425,15 @@ pub trait RepositoryTrait: Send + Sync {
         pop: &str,
         source: &str,
     ) -> Result<Vec<Mitigation>>;
+    /// One page of mitigations with each row's pending withdrawal, in one query.
+    async fn list_mitigations_with_pending(
+        &self,
+        status_filter: Option<&[MitigationStatus]>,
+        customer_id: Option<&str>,
+        victim_ip: Option<&str>,
+        acknowledged: Option<bool>,
+        params: &MitigationListParams,
+    ) -> Result<Vec<MitigationListRow>>;
     async fn list_mitigations(
         &self,
         status_filter: Option<&[MitigationStatus]>,
@@ -399,7 +441,20 @@ pub trait RepositoryTrait: Send + Sync {
         victim_ip: Option<&str>,
         acknowledged: Option<bool>,
         params: &MitigationListParams,
-    ) -> Result<Vec<Mitigation>>;
+    ) -> Result<Vec<Mitigation>> {
+        Ok(self
+            .list_mitigations_with_pending(
+                status_filter,
+                customer_id,
+                victim_ip,
+                acknowledged,
+                params,
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.mitigation)
+            .collect())
+    }
     async fn acknowledge_mitigations(&self, ids: &[Uuid], operator_id: &str) -> Result<Vec<Uuid>>;
     async fn count_active_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_by_pop(&self, pop: &str) -> Result<u32>;
