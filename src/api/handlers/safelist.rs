@@ -194,7 +194,7 @@ pub async fn list_safelist(
         .repo
         .list_safelist()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
     Ok(Json(entries))
 }
 
