@@ -24,6 +24,10 @@ mod apply;
 #[path = "rollback/routes.rs"]
 mod routes;
 
+// Requires the separately built controller from scripts/test-rollback-old.sh.
+#[path = "rollback/old.rs"]
+mod old;
+
 pub const ADMIN_ID: &str = "33333333-3333-4333-8333-333333333333";
 pub const ADMIN_USERNAME: &str = "admin";
 pub const ADMIN_PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$N/4Gj/pDAxnEtUjPcbLPbA$1gHQ75OVU8khVxoFuPx5ZqcLP5BSvN1XrQwm9IwgFz8";
@@ -1405,4 +1409,12 @@ async fn rollback_restored_alert_ownership() {
     tokio::time::timeout(Duration::from_secs(240), case)
         .await
         .expect("rollback fixture deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires v0.29.1 binary from scripts/test-rollback-old.sh"]
+async fn rollback_old() {
+    tokio::time::timeout(Duration::from_secs(300), old::cases())
+        .await
+        .expect("old controller deadline");
 }
