@@ -342,18 +342,18 @@ mod tests {
     use super::*;
     use crate::config::{AuthMode, BgpMode, Inventory, Playbooks, Settings, parse_yaml};
     use crate::db::MockRepository;
+    use crate::test_support::{CapturedLogs, capture};
     use tracing::Instrument;
 
     /// A scrubber mutation runs in a spawned task. Its log lines keep the
     /// request's ID without entering the span on this thread.
     #[tokio::test]
     async fn detached_work_keeps_the_request_span() {
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let _subscriber = tracing::subscriber::set_default(
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
             tracing_subscriber::fmt()
                 .json()
-                .with_writer(Arc::new(log.reopen().unwrap()))
+                .with_writer(logs.clone())
                 .finish(),
         );
         let mut settings: Settings =
@@ -380,7 +380,7 @@ mod tests {
         .await;
         assert!(result.is_ok());
 
-        let output = std::fs::read_to_string(log.path()).unwrap();
+        let output = logs.text();
         let line = output
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())

@@ -1017,6 +1017,7 @@ pub async fn redirect_failures(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{CapturedLogs, capture};
     use serde_json::json;
 
     /// A start and a callback are refused at once when every slot of their kind
@@ -1080,13 +1081,14 @@ mod tests {
             let held = full.try_acquire_many(MAX_ISSUER_STEPS as u32).unwrap();
             assert_eq!(full.available_permits(), 0, "{path}: every slot is held");
 
-            let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let writer = logs.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .json()
-                .with_writer(move || LogWriter(writer.clone()))
-                .finish();
-            let guard = tracing::subscriber::set_default(subscriber);
+            let logs = CapturedLogs::default();
+            let guard = capture(
+                tracing_subscriber::fmt()
+                    .json()
+                    .with_writer(logs.clone())
+                    .finish(),
+            );
+            tracing::warn!("capture probe");
             let request = Request::get(&path)
                 .header(
                     "cookie",
@@ -1112,7 +1114,7 @@ mod tests {
                 "{path}"
             );
             // The HTTP rate limiter would log stage `request`.
-            let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+            let logs = logs.text();
             let failures: Vec<Value> = logs
                 .lines()
                 .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
@@ -1122,6 +1124,7 @@ mod tests {
             // is suppressed until the window opens again.
             if callback {
                 assert!(failures.is_empty(), "{path}: {logs}");
+                assert!(logs.contains("capture probe"), "{path}: {logs}");
             } else {
                 assert_eq!(failures.len(), 1, "{path}: {logs}");
                 assert_eq!(failures[0]["stage"], "provider", "{path}");
@@ -1137,15 +1140,13 @@ mod tests {
     async fn repeatable_failures_are_bounded_per_reason_and_real_ones_are_not() {
         use crate::api::ratelimit::REFUSAL_LOG_WINDOW;
 
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_writer(move || LogWriter(writer.clone()))
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let logs = CapturedLogs::default();
+        let guard = capture(
+            tracing_subscriber::fmt()
+                .json()
+                .with_writer(logs.clone())
+                .finish(),
+        );
         let failures = SignInFailures::default();
         let no_cookie = Failure::new(Code::LoginExpired, "claim_login", "no_cookie");
         for failure in [
@@ -1165,7 +1166,7 @@ mod tests {
         no_cookie.log(&failures);
         drop(guard);
 
-        let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+        let logs = logs.text();
         let failures: Vec<Value> = logs
             .lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap()["fields"].clone())
@@ -1182,18 +1183,6 @@ mod tests {
         assert_eq!(failures[6]["reason"], "no_mapped_role");
         assert_eq!(failures[7]["reason"], "no_cookie");
         assert_eq!(failures[7]["suppressed"], 1);
-    }
-
-    struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
     }
 
     fn rsa(modulus: Vec<u8>) -> CoreJsonWebKey {

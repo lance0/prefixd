@@ -551,6 +551,7 @@ mod tests {
     use crate::config::{AuthMode, BgpMode, Inventory, OperationMode, Playbooks, Settings};
     use crate::db::{ListParams, MitigationListParams, MockRepository, RepositoryTrait};
     use crate::domain::{FlowSpecRule, MitigationStatus};
+    use crate::test_support::{CapturedLogs, capture};
     use axum::body::Body;
     use axum::http::Request;
     use serde_json::{Value, json};
@@ -1486,19 +1487,6 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Default)]
-    struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for LogCapture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     #[tokio::test]
     async fn rate_refused_creation_logs_the_admission_rejection_once() {
         // The refusal increments `GUARDRAIL_REJECTIONS{NewMitigationRateExceeded}`.
@@ -1508,28 +1496,30 @@ mod tests {
         let mut settings = Fixture::settings();
         settings.quotas.max_new_per_minute = 0;
         let fixture = Fixture::new(settings, FlowSpecMatchSupport::ALL);
-        let capture = LogCapture::default();
-        let writer = capture.clone();
-        let _subscriber = tracing::subscriber::set_default(
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
             tracing_subscriber::fmt()
                 .json()
                 .without_time()
-                .with_writer(move || writer.clone())
+                .with_writer(logs.clone())
                 .finish(),
         );
+        tracing::warn!("capture probe");
         let (status, _) = fixture
             .post("/v1/mitigations/preview", &request("203.0.112.0/22"))
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let preview = logs.text();
         assert!(
-            !String::from_utf8_lossy(&capture.0.lock().unwrap()).contains("admission rejected"),
+            !preview.contains("admission rejected"),
             "preview must not log a mutation refusal"
         );
+        assert!(preview.contains("capture probe"), "{preview}");
         let (status, _) = fixture
             .post("/v1/mitigations", &request("203.0.112.0/22"))
             .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let output = logs.text();
         let events: Vec<Value> = output
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
