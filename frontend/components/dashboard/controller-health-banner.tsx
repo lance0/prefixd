@@ -9,6 +9,24 @@ interface ControllerHealthBannerProps {
   receiptAge: number | null
 }
 
+function routerDownWarning(health: HealthResponse): string | null {
+  const down = health.router_sessions?.down ?? []
+
+  if (health.status !== "degraded" || !health.reasons?.some(reason => reason.code === "router_session_down") || down.length === 0) {
+    return null
+  }
+
+  const names = down.map(peer => peer.description?.trim() || peer.peer)
+  const subject = names.length === 1 ? "Router" : "Routers"
+  const verb = names.length === 1 ? "is" : "are"
+
+  return `${subject} ${names.join(", ")} ${verb} not connected. Active rules are not applied there.`
+}
+
+function degradedWarning(health: HealthResponse): string | null {
+  return health.status === "degraded" && health.reasons?.length ? health.reasons[0].message : null
+}
+
 function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerProps): string | null {
   if (error) return "Controller health unavailable. Retrying automatically."
 
@@ -22,9 +40,13 @@ function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerP
 
   if (health.mode !== "enforced") return "Controller operation mode is unknown. Refresh health before acting."
 
+  const routerDown = routerDownWarning(health)
+
+  if (routerDown) return routerDown
+
   const lease = health.speaker?.lease
 
-  if (!lease || lease.has_leased_intent === false) return null
+  if (!lease || lease.has_leased_intent === false) return degradedWarning(health)
 
   if (lease.state === "renewal_failing" || (lease.state === "live" && lease.renewal_overdue === true)) {
     const remaining = lease.remaining_seconds
@@ -40,7 +62,7 @@ function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerP
   switch (lease.state) {
     case "none":
     case "live":
-      return null
+      return degradedWarning(health)
 
     case "expired":
       return "Injection lease expired. Leased mitigations may no longer be active."

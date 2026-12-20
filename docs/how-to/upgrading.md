@@ -54,6 +54,26 @@ Upgrade the controllers first. Then copy the new alert rules and operations
 dashboard into place and reload Prometheus. The new controller-based
 operational alerts stay silent against an old controller without the new gauges.
 
+### Review router session health
+
+Detailed health now reports `degraded` with a stable `reasons` list when an
+active enforced controller has active non-dry-run mitigations and any enabled
+router peer is not Established; previously a peer that read correctly while
+down did not affect health. One down peer among several is enough. Disabled
+peers do not count, and configured-but-never-up peers are ordinary
+non-Established rows. The response adds `router_sessions` (counts and a capped
+sorted list of down peers with their state/description) from the existing
+fresh bounded peer read; `unknown`, `error` and `no_peers` are distinct and
+counters are absent for `unknown`/`error`. With no active non-dry-run
+mitigations, status stays healthy but the dashboard and `prefixdctl status`
+show "No router session established". Standby and dry-run status rules are
+unchanged; `/v1/health` and `/v1/ready` are unchanged. Export evidence is marked
+historical/stale when a listed peer leaves Established after the read (with a
+two-second rounding/clock allowance toward continuity), and health may stay
+degraded until the next pass. Existing documented peer alert examples already
+use `for: 1m`; no new paging alert is added here. See
+[health detail](../reference/api.md#health-detail-authenticated).
+
 ### Check speaker support and blackhole playbooks
 
 Keep rustbgpd at 0.88.0 or later throughout the controller's lifetime, including

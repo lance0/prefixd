@@ -171,6 +171,41 @@ pub struct BlackholeExportEvidence {
     pub error: Option<String>,
 }
 
+fn evidence_peers_stale(
+    evidence: &BlackholeExportEvidence,
+    sessions: &[PeerStatus],
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(observed_at) = evidence.observed_at else {
+        return false;
+    };
+    let evidence_age = (now - observed_at).num_milliseconds() as f64 / 1000.0;
+    for listed in &evidence.peers {
+        let Some(current) = sessions
+            .iter()
+            .find(|session| {
+                session.address == listed.peer_address || session.name == listed.peer_address
+            })
+            .or_else(|| {
+                sessions
+                    .iter()
+                    .find(|session| session.name == listed.peer_address)
+            })
+        else {
+            return true;
+        };
+        if current.is_admin_disabled() || !current.state.is_established() {
+            return true;
+        }
+        if let Some(session_age) = current.session_age_seconds
+            && session_age + 2.0 < evidence_age
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl BlackholeExportEvidence {
     pub fn unobserved(status: ExportObservation) -> Self {
         Self {
@@ -415,6 +450,27 @@ impl ExportEvidenceStore {
         self.summarize(epoch, true)
     }
 
+    /// Health summary: a prior complete observation is no longer current when
+    /// a listed Established peer is now missing, disabled or not Established,
+    /// or its current session is younger than the evidence.
+    pub fn health_summary(
+        &self,
+        epoch: Option<u64>,
+        sessions: Option<&[PeerStatus]>,
+        now: DateTime<Utc>,
+    ) -> BlackholeExportSummary {
+        let mut summary = self.summarize(epoch, true);
+        if let Some(sessions) = sessions {
+            let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
+            let stale = snapshot
+                .routes
+                .values()
+                .any(|stored| evidence_peers_stale(&stored.evidence, sessions, now));
+            summary.historical |= stale;
+        }
+        summary
+    }
+
     /// Attempted read errors still count, but historical dispositions and
     /// warnings are not presented as current; ownership loss invents no RPC failure.
     pub fn current_summary(&self, epoch: Option<u64>) -> BlackholeExportSummary {
@@ -466,7 +522,75 @@ impl ExportEvidenceStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::SessionState;
+    use crate::bgp::{PeerAdminState, PeerStatus, SessionState};
+
+    fn health_summary_with_session(
+        observed_at: DateTime<Utc>,
+        now: DateTime<Utc>,
+        sessions: Option<Vec<PeerStatus>>,
+    ) -> BlackholeExportSummary {
+        let store = ExportEvidenceStore::default();
+        let id = Uuid::new_v4();
+        let evidence = BlackholeExportEvidence::from_read(
+            &Ok(Some(vec![peer(
+                "192.0.2.1",
+                ExportDisposition::Committed,
+                "",
+            )])),
+            None,
+            observed_at,
+        );
+        store.replace(
+            observed_at,
+            1,
+            HashMap::from([(id, ("192.0.2.1/32".to_string(), evidence))]),
+        );
+        store.health_summary(Some(1), sessions.as_deref(), now)
+    }
+
+    fn established_session(address: &str, age: Option<f64>) -> PeerStatus {
+        PeerStatus {
+            name: address.into(),
+            address: address.into(),
+            state: SessionState::Established,
+            session_age_seconds: age,
+            ..PeerStatus::default()
+        }
+    }
+
+    #[test]
+    fn health_summary_marks_listed_peer_left_or_too_young_as_stale() {
+        let now = Utc::now();
+        let observed_at = now - chrono::Duration::seconds(100);
+        // Continuous session (older than evidence) and sessions without continuity data are current.
+        for session in [
+            established_session("192.0.2.1", Some(200.0)),
+            established_session("192.0.2.1", None),
+        ] {
+            let summary = health_summary_with_session(observed_at, now, Some(vec![session]));
+            assert!(!summary.historical, "{summary:?}");
+        }
+        // The two-second allowance absorbs rounding/clock differences toward continuity;
+        // a clearly younger session is stale.
+        let within_tolerance = established_session("192.0.2.1", Some(99.0));
+        assert!(
+            !health_summary_with_session(observed_at, now, Some(vec![within_tolerance])).historical
+        );
+        for session in [
+            established_session("192.0.2.1", Some(97.0)),
+            PeerStatus {
+                state: SessionState::Active,
+                ..established_session("192.0.2.1", Some(200.0))
+            },
+            PeerStatus {
+                admin_state: PeerAdminState::AdminDisabled,
+                ..established_session("192.0.2.1", Some(200.0))
+            },
+        ] {
+            assert!(health_summary_with_session(observed_at, now, Some(vec![session])).historical);
+        }
+        assert!(health_summary_with_session(observed_at, now, Some(Vec::new())).historical);
+    }
 
     #[test]
     fn bound_interfaces_keep_percent_in_their_identity() {
@@ -474,6 +598,7 @@ mod tests {
             name: format!("interface:{interface}"),
             address: format!("interface:{interface}"),
             state: SessionState::Idle,
+            ..PeerStatus::default()
         });
         let evidence = BlackholeExportEvidence::from_read(
             &Ok(Some(vec![peer(
@@ -506,31 +631,37 @@ mod tests {
                 name: "eth0".into(),
                 address: "fe80::1%eth0".into(),
                 state: SessionState::Active,
+                ..PeerStatus::default()
             },
             PeerStatus {
                 name: "eth1".into(),
                 address: "fe80::1%eth1".into(),
                 state: SessionState::Established,
+                ..PeerStatus::default()
             },
             PeerStatus {
                 name: "stale".into(),
                 address: "192.0.2.99".into(),
                 state: SessionState::Idle,
+                ..PeerStatus::default()
             },
             PeerStatus {
                 name: "interface:swp1".into(),
                 address: "interface:swp1".into(),
                 state: SessionState::Idle,
+                ..PeerStatus::default()
             },
             PeerStatus {
                 name: "interface:eth0".into(),
                 address: "interface:eth0".into(),
                 state: SessionState::Idle,
+                ..PeerStatus::default()
             },
             PeerStatus {
                 name: "interface:eth1".into(),
                 address: "interface:eth1".into(),
                 state: SessionState::Idle,
+                ..PeerStatus::default()
             },
         ];
         for sessions in [None, Some(sessions.as_slice())] {
@@ -793,11 +924,13 @@ mod tests {
                 name: "192.0.2.1".into(),
                 address: "192.0.2.1".into(),
                 state: SessionState::Established,
+                ..PeerStatus::default()
             },
             PeerStatus {
                 name: "192.0.2.2".into(),
                 address: "192.0.2.2".into(),
                 state: SessionState::Active,
+                ..PeerStatus::default()
             },
         ];
         let now = Utc::now();

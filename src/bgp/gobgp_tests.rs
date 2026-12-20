@@ -1,6 +1,6 @@
 use super::super::apipb::{
     AddPathResponse, DeletePathResponse, Destination, ListPathResponse, ListPeerResponse, Peer,
-    PeerConf, PeerState,
+    PeerConf, PeerState, Timers, TimersState,
 };
 use super::*;
 use futures_util::{Stream, StreamExt};
@@ -881,6 +881,63 @@ async fn malformed_local_rows_never_return_partial_success() {
         let (speaker, _server) = serve(fake).await;
         assert!(speaker.list_active().await.is_err());
     }
+}
+
+#[tokio::test]
+async fn peer_rows_decode_description_admin_state_and_session_age() {
+    let now = chrono::Utc::now().timestamp();
+    let row = |address: &str,
+               conf_admin_down: bool,
+               session_state: i32,
+               admin_state: i32,
+               uptime_seconds: Option<i64>,
+               description: &str| ListPeerResponse {
+        peer: Some(Peer {
+            conf: Some(PeerConf {
+                neighbor_address: address.into(),
+                description: "conf edge".into(),
+                admin_down: conf_admin_down,
+                ..Default::default()
+            }),
+            state: Some(PeerState {
+                session_state,
+                admin_state,
+                description: description.into(),
+                ..Default::default()
+            }),
+            timers: Some(Timers {
+                state: Some(TimersState {
+                    uptime: uptime_seconds
+                        .map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    };
+    let fake = Fake {
+        peers: vec![
+            row("192.0.2.1", false, 6, 1, Some(now - 120), ""),
+            row("192.0.2.2", true, 1, 2, None, "configured edge"),
+            row("192.0.2.3", false, 1, 3, None, ""),
+            row("192.0.2.4", false, 6, 1, None, "state edge"),
+        ],
+        ..Default::default()
+    };
+    let (speaker, _server) = serve(fake).await;
+    let peers = speaker.session_status().await.unwrap();
+    assert_eq!(peers.len(), 4);
+    let first = &peers[0];
+    assert_eq!(first.description.as_deref(), Some("conf edge"));
+    assert_eq!(first.admin_state, PeerAdminState::Enabled);
+    assert!((first.session_age_seconds.unwrap() - 120.0).abs() < 3.0);
+    assert_eq!(peers[1].admin_state, PeerAdminState::AdminDisabled);
+    assert_eq!(peers[1].description.as_deref(), Some("configured edge"));
+    assert_eq!(peers[2].admin_state, PeerAdminState::PrefixCountLimit);
+    assert_eq!(peers[2].down_state(), "pfx_ct");
+    assert_eq!(peers[3].description.as_deref(), Some("state edge"));
+    assert_eq!(peers[3].session_age_seconds, None);
 }
 
 #[tokio::test]

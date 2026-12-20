@@ -268,6 +268,73 @@ pub struct PeerStatus {
     pub name: String,
     pub address: String,
     pub state: SessionState,
+    /// Speaker-configured human description, when reported.
+    pub description: Option<String>,
+    /// Administrative or latch state reported by the backend.
+    pub admin_state: PeerAdminState,
+    /// Age of the current session in seconds, when the backend reports it.
+    pub session_age_seconds: Option<f64>,
+}
+
+impl Default for PeerStatus {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            address: String::new(),
+            state: SessionState::Idle,
+            description: None,
+            admin_state: PeerAdminState::Enabled,
+            session_age_seconds: None,
+        }
+    }
+}
+
+impl PeerStatus {
+    pub fn is_admin_disabled(&self) -> bool {
+        self.admin_state.is_admin_disabled()
+    }
+
+    /// State shown for an enabled peer that is not Established.
+    pub fn down_state(&self) -> &'static str {
+        self.admin_state
+            .down_state_name()
+            .unwrap_or(match self.state {
+                SessionState::Idle => "idle",
+                SessionState::Connect => "connect",
+                SessionState::Active => "active",
+                SessionState::OpenSent => "opensent",
+                SessionState::OpenConfirm => "openconfirm",
+                SessionState::Established => "established",
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeerAdminState {
+    Enabled,
+    #[default]
+    Unspecified,
+    /// Disabled by an administrator, by configuration or at runtime.
+    AdminDisabled,
+    MaxPrefixLatched,
+    SessionCrashLatched,
+    /// GoBGP prefix-count limit hold-down (`ADMIN_STATE_PFX_CT`).
+    PrefixCountLimit,
+}
+
+impl PeerAdminState {
+    pub fn is_admin_disabled(self) -> bool {
+        matches!(self, Self::AdminDisabled)
+    }
+
+    pub fn down_state_name(self) -> Option<&'static str> {
+        match self {
+            Self::MaxPrefixLatched => Some("max_prefix_latched"),
+            Self::SessionCrashLatched => Some("session_crash_latched"),
+            Self::PrefixCountLimit => Some("pfx_ct"),
+            Self::Enabled | Self::Unspecified | Self::AdminDisabled => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

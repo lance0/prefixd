@@ -83,6 +83,44 @@ describe("controller health banner", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })
 
+  it("shows a down router with active rules using its description", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "An enabled router session is not Established; active rules are not applied there. See router_sessions." }]
+    served!.router_sessions = {
+      status: "observed",
+      configured: 2,
+      disabled: 0,
+      established: 1,
+      down: [{ peer: "192.0.2.1", state: "active", description: "edge-router" }],
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Router edge-router is not connected. Active rules are not applied there.")
+  })
+
+  it("shows the peer address when no router description exists", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "router down" }]
+    served!.router_sessions = {
+      status: "observed",
+      configured: 2,
+      disabled: 0,
+      established: 1,
+      down: [
+        { peer: "192.0.2.1", state: "active" },
+        { peer: "192.0.2.2", state: "idle" },
+      ],
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Routers 192.0.2.1, 192.0.2.2 are not connected. Active rules are not applied there.")
+  })
+
+  it("shows other degraded reasons when no lease warning applies", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "database_unavailable", message: "Active mitigation count could not be read; see database and the controller log." }]
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Active mitigation count could not be read")
+  })
+
   it("allows an enforced controller without leases", async () => {
     await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()

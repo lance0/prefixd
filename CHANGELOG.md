@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Review router session health](docs/how-to/upgrading.md#review-router-session-health).**
+  Active enforced controllers with active non-dry-run mitigations now report
+  `degraded` when any enabled router peer is not Established. Health detail
+  adds `router_sessions` and a stable `reasons` list; `prefixdctl status`
+  prints the reasons.
 - **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
@@ -49,6 +54,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Report router session gaps in health.** `/v1/health/detail` adds
+  `router_sessions` from the existing fresh bounded peer read and a stable
+  `reasons` list for every degraded condition. Active enforced non-dry-run
+  mitigations with any enabled peer not Established degrade health; disabled
+  peers are excluded and latch states are named. The dashboard banner and
+  `prefixdctl status` show down routers and "No router session established";
+  stale export evidence after a listed peer leaves Established uses the
+  existing historical degradation treatment. No new speaker read or paging
+  alert rule is added.
 - **Monitor withdrawal delays and stalled reconciliation.** The
   [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
   wait for a sample after the first pass before paging on old withdrawals.

@@ -2405,6 +2405,7 @@ mod tests {
                 name: "failed-peer-observation".into(),
                 address: "192.0.2.254".into(),
                 state: crate::bgp::SessionState::Established,
+                ..PeerStatus::default()
             }]),
             mode: AtomicUsize::new(0),
             announcements: AtomicUsize::new(0),
@@ -2778,6 +2779,7 @@ mod tests {
                 name: "failed-repair-peer".into(),
                 address: "192.0.2.254".into(),
                 state: crate::bgp::SessionState::Idle,
+                ..PeerStatus::default()
             }]),
             mode: AtomicUsize::new(3),
             announcements: AtomicUsize::new(0),
@@ -5211,6 +5213,7 @@ mod tests {
                 name: "192.0.2.10".into(),
                 address: "192.0.2.10".into(),
                 state: crate::bgp::SessionState::Established,
+                ..PeerStatus::default()
             };
             let speaker = Arc::new(PausedExportPrerequisite {
                 inner: MockAnnouncer::with_peers(vec![peer.clone()]),

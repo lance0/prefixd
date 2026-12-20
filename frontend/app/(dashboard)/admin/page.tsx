@@ -348,6 +348,21 @@ export default function AdminPage() {
                     ) : (
                       <p className="text-sm text-muted-foreground">No BGP peers configured</p>
                     )}
+                    {health.router_sessions?.status === "observed"
+                      && Math.max(0, (health.router_sessions.configured ?? 0) - (health.router_sessions.disabled ?? 0)) > 0
+                      && (health.router_sessions.established ?? 0) === 0 && (
+                        <p role="status" className="text-sm text-destructive">No router session established</p>
+                      )}
+                    {(health.router_sessions?.down ?? []).length > 0 && (
+                      <ul className="space-y-2 border-t pt-2 text-sm">
+                        {(health.router_sessions?.down ?? []).map(peer => (
+                          <li key={peer.peer} className="flex items-center justify-between gap-3">
+                            <span className="font-mono break-all">{peer.description?.trim() || peer.peer}</span>
+                            <StatusPill tone={healthTone(peer.state)}>{peer.state}</StatusPill>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
                   </CardContent>
                 </Card>
               ) : null}

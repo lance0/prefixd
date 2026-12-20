@@ -5024,6 +5024,7 @@ mod tests {
                 name: address.into(),
                 address: address.into(),
                 state,
+                ..PeerStatus::default()
             };
             let speaker = Arc::new(MockAnnouncer::with_peers(vec![
                 peer("192.0.2.10", SessionState::Established),
@@ -5077,6 +5078,9 @@ mod tests {
                 json!({"committed": 1, "withheld": 0, "pending": 0})
             );
             assert!(evidence["warning"].is_null());
+            // Keep this export test on an all-established current session set;
+            // router-session health has its own tests below.
+            speaker.set_peers(vec![peer("192.0.2.10", SessionState::Established)]);
             let (_, health) = get(&app, "/v1/health/detail").await;
             assert_eq!(health["status"], "healthy", "{health}");
             assert_eq!(health["speaker"]["capabilities"]["blackhole_export"], true);
@@ -5254,6 +5258,341 @@ mod tests {
             let app = crate::api::create_test_router(gobgp);
             let (_, detail) = get(&app, &path).await;
             assert_eq!(detail["export_evidence"]["status"], "unsupported");
+        }
+
+        fn active_mitigation(ip: &str, origin: Option<OperationMode>) -> crate::domain::Mitigation {
+            let mut mitigation = crate::domain::Mitigation::from_intent(
+                crate::domain::MitigationIntent {
+                    event_id: uuid::Uuid::new_v4(),
+                    customer_id: None,
+                    service_id: None,
+                    pop: "test1".into(),
+                    match_criteria: crate::domain::MatchCriteria {
+                        dst_prefix: format!("{ip}/32"),
+                        protocol: Some(17),
+                        dst_ports: vec![53],
+                        ..Default::default()
+                    },
+                    action_type: crate::domain::ActionType::Discard,
+                    action_params: crate::domain::ActionParams::default(),
+                    ttl_seconds: 600,
+                    reason: "health test".into(),
+                    unban_hold_seconds: 0,
+                },
+                ip.into(),
+                crate::domain::AttackVector::UdpFlood,
+            );
+            mitigation.activate();
+            mitigation.origin_mode = origin;
+            mitigation
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_distinguish_disabled_and_latched_peers() {
+            use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            let peer = |name: &str, description: &str, state, admin_state, age| PeerStatus {
+                name: name.into(),
+                address: name.into(),
+                state,
+                description: Some(description.into()),
+                admin_state,
+                session_age_seconds: age,
+            };
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![
+                peer(
+                    "192.0.2.10",
+                    "edge-a",
+                    SessionState::Established,
+                    PeerAdminState::Enabled,
+                    Some(1000.0),
+                ),
+                peer(
+                    "192.0.2.11",
+                    "edge-b",
+                    SessionState::Active,
+                    PeerAdminState::Enabled,
+                    None,
+                ),
+                peer(
+                    "192.0.2.12",
+                    "disabled",
+                    SessionState::Idle,
+                    PeerAdminState::AdminDisabled,
+                    None,
+                ),
+                peer(
+                    "192.0.2.13",
+                    "latched",
+                    SessionState::Idle,
+                    PeerAdminState::MaxPrefixLatched,
+                    None,
+                ),
+                peer(
+                    "192.0.2.14",
+                    "crashed",
+                    SessionState::Idle,
+                    PeerAdminState::SessionCrashLatched,
+                    None,
+                ),
+                peer(
+                    "192.0.2.15",
+                    "prefix-limit",
+                    SessionState::Active,
+                    PeerAdminState::PrefixCountLimit,
+                    None,
+                ),
+            ]));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker.clone(),
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state.clone());
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["reasons"], json!([]));
+            let sessions = &health["router_sessions"];
+            assert_eq!(sessions["status"], "observed");
+            assert_eq!(sessions["configured"], 6);
+            assert_eq!(sessions["disabled"], 1);
+            assert_eq!(sessions["established"], 1);
+            assert_eq!(
+                sessions["down"],
+                json!([
+                    {"peer": "192.0.2.11", "state": "active", "description": "edge-b"},
+                    {"peer": "192.0.2.13", "state": "max_prefix_latched", "description": "latched"},
+                    {"peer": "192.0.2.14", "state": "session_crash_latched", "description": "crashed"},
+                    {"peer": "192.0.2.15", "state": "pfx_ct", "description": "prefix-limit"}
+                ])
+            );
+
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.10",
+                Some(OperationMode::DryRun),
+            ))
+            .await
+            .unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(
+                health["status"], "healthy",
+                "dry-run rows do not degrade health"
+            );
+            assert_eq!(health["reasons"], json!([]));
+            assert_eq!(health["active_mitigations"], 1);
+
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.11",
+                Some(OperationMode::Enforced),
+            ))
+            .await
+            .unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            assert_eq!(health["reasons"].as_array().unwrap().len(), 1);
+            assert_eq!(health["reasons"][0]["code"], "router_session_down");
+            assert!(
+                health["reasons"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("router_sessions")
+            );
+            assert!(
+                !health["reasons"][0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("192.0.2.11")
+            );
+
+            state.fence.set(false);
+            let (_, standby) = get(&app, "/v1/health/detail").await;
+            assert_eq!(standby["status"], "standby");
+            assert_eq!(standby["reasons"], json!([]));
+            assert_eq!(standby["router_sessions"], sessions.clone());
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_no_peers_and_dry_run_mode() {
+            use crate::bgp::{MockAnnouncer, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            let empty = Arc::new(MockAnnouncer::with_peers(Vec::new()));
+            let enforced_state =
+                state(OperationMode::Enforced, repo.clone(), empty, AuthMode::None);
+            let app = crate::api::create_test_router(enforced_state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["reasons"], json!([]));
+            assert_eq!(
+                health["router_sessions"],
+                json!({
+                    "status": "no_peers",
+                    "configured": 0,
+                    "disabled": 0,
+                    "established": 0,
+                    "down": []
+                })
+            );
+
+            let repo = Arc::new(MockRepository::new());
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.10",
+                Some(OperationMode::Enforced),
+            ))
+            .await
+            .unwrap();
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.20".into(),
+                address: "192.0.2.20".into(),
+                state: SessionState::Active,
+                ..PeerStatus::default()
+            }]));
+            let state = state(OperationMode::DryRun, repo, speaker, AuthMode::None);
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["reasons"], json!([]));
+            assert_eq!(health["mode"], "dry-run");
+            assert_eq!(health["router_sessions"]["down"][0]["peer"], "192.0.2.20");
+        }
+
+        #[tokio::test]
+        async fn health_router_sessions_exclude_all_disabled_peers_and_cap_down_list() {
+            use crate::bgp::{MockAnnouncer, PeerAdminState, PeerStatus, SessionState};
+            let repo = Arc::new(MockRepository::new());
+            repo.insert_mitigation(&active_mitigation(
+                "203.0.113.10",
+                Some(OperationMode::Enforced),
+            ))
+            .await
+            .unwrap();
+            let disabled = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.1".into(),
+                address: "192.0.2.1".into(),
+                state: SessionState::Idle,
+                admin_state: PeerAdminState::AdminDisabled,
+                ..PeerStatus::default()
+            }]));
+            let disabled_state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                disabled,
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(disabled_state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["reasons"], json!([]));
+            assert_eq!(
+                health["router_sessions"],
+                json!({
+                    "status": "observed",
+                    "configured": 1,
+                    "disabled": 1,
+                    "established": 0,
+                    "down": []
+                })
+            );
+
+            let peers: Vec<_> = (1..=34)
+                .map(|index| PeerStatus {
+                    name: format!("peer-{index:02}"),
+                    address: format!("198.51.100.{index}"),
+                    state: SessionState::Idle,
+                    ..PeerStatus::default()
+                })
+                .collect();
+            let state = state(
+                OperationMode::Enforced,
+                repo,
+                Arc::new(MockAnnouncer::with_peers(peers)),
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            let sessions = &health["router_sessions"];
+            assert_eq!(sessions["configured"], 34);
+            assert_eq!(sessions["disabled"], 0);
+            assert_eq!(sessions["established"], 0);
+            let down = sessions["down"].as_array().unwrap();
+            assert_eq!(down.len(), 32);
+            assert_eq!(down[0]["peer"], "peer-01");
+            assert_eq!(down[31]["peer"], "peer-32");
+        }
+
+        #[tokio::test]
+        async fn health_marks_stale_export_after_listed_peer_leaves_established() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(3600.0),
+                ..PeerStatus::default()
+            }]));
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                speaker.clone(),
+                AuthMode::None,
+            );
+            let reconciler = crate::scheduler::ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                state.fence.clone(),
+            )
+            .with_app_state(state.clone());
+            let app = crate::api::create_test_router(state.clone());
+            let (status, created) = send(
+                &app,
+                "/v1/mitigations",
+                None,
+                create("203.0.113.10", Some("203.0.113.10")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{created}");
+            speaker.set_exports(
+                "203.0.113.10/32".parse().unwrap(),
+                Ok(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }]),
+            );
+            reconciler.reconcile().await.unwrap();
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["speaker"]["blackhole_exports"]["historical"], false);
+
+            // The listed peer leaves Established: the retained export snapshot is
+            // stale and uses the existing historical degradation treatment.
+            speaker.set_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Active,
+                ..PeerStatus::default()
+            }]);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            assert_eq!(health["speaker"]["blackhole_exports"]["historical"], true);
+            let codes: Vec<_> = health["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|reason| reason["code"].as_str().unwrap())
+                .collect();
+            assert!(codes.contains(&"router_session_down"), "{codes:?}");
+            assert!(codes.contains(&"blackhole_export_historical"), "{codes:?}");
         }
 
         fn state_with_gobgp(repo: Arc<MockRepository>) -> Arc<AppState> {

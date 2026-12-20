@@ -78,12 +78,26 @@ Health detail adds `speaker.backend` and availability booleans under
 object (`source_prefix`, `source_ports`, `fragment`, `packet_length`, `tcp_flags`). The export
 booleans are true when the adapter reads per-peer [export evidence](#export-evidence)
 for that kind, which only rustbgpd does. `blackhole_lease` reports backend
-support, even when leases are disabled. It is false for GoBGP. The legacy `gobgp`
-component reports `unsupported` without an error when peer observation is absent,
+support, even when leases are disabled. It is false for GoBGP. The legacy `gobgp` component reports `unsupported` without an error when peer observation is absent,
 `error` when it fails, and `connected` when it succeeds (even with zero peers).
-`bgp_sessions` remains the same peer-name/state map. Missing optional observation
-alone does not make overall health degraded. Health does not read the global
-RIB. Health detail reports local support for each configured VPN family under
+`bgp_sessions` remains the same peer-name/state map. Health detail also adds
+`router_sessions` from that same fresh bounded peer read (`GUARDED_RPC_DEADLINE`
+= 3 s, concurrent with the other post-auth reads inside the 5 s request
+deadline; health does not perform a second peer RPC for it). It reports
+`status` `observed`, `no_peers`, `unknown` or `error`, configured/disabled/
+established counts (absent for `unknown`/`error`), and a sorted bounded `down`
+list of enabled non-Established peers with their state and optional
+description. rustbgpd decodes `NeighborState.admin_state` and
+`NeighborConfig.description`/`uptime_seconds`; `OPERATOR_DISABLED` and
+`CONFIG_ADMIN_DOWN` are administratively disabled, while `MAX_PREFIX_LATCHED`
+and `SESSION_CRASH_LATCHED` are enabled down states named in `down.state`.
+GoBGP decodes `PeerConf.admin_down`/`PeerState.admin_state` (`ADMIN_STATE_DOWN`
+is disabled; `ADMIN_STATE_PFX_CT` is down as `pfx_ct`), description and
+`TimersState.uptime`. A configured peer that never came up is a normal
+non-Established row; there is no separate never-up flag. Missing optional
+observation alone does not make overall health degraded; `unknown`, `error` and
+`no_peers` are distinct states. Health does not read the global RIB. Health
+detail reports local support for each configured VPN family under
 [`speaker.vpn_families`](api.md#vpn-flowspec-admission).
 Rust's authenticated `GetHealth` supplies `speaker.daemon` version, process
 uptime, readiness and successful observation time. Missing version remains null;
@@ -904,7 +918,14 @@ cuts off reports an error. A failed or cut-off read keeps the blackhole's
 warning from its last complete read, so a transient error neither clears nor
 raises degraded health. The pass keeps the result in memory. The mitigation
 detail API, health detail and metrics read that snapshot and never call the
-speaker. The read is observation only: it sends no route mutation and adds no
+speaker. Health compares each listed Established peer with its existing fresh
+session read: if that peer is now missing, disabled or not Established, or its
+current session age is clearly younger than the evidence age (two-second
+allowance toward continuity for rounding/clock differences), the evidence is
+stale and uses the same historical degradation treatment; when the backend
+reports no session age only current state is used, so a short flap between
+passes is not visible. A short flap can therefore leave health degraded until
+the next pass. The read is observation only: it sends no route mutation and adds no
 writer behavior, and a standby controller reads nothing because it runs no
 reconciliation.
 

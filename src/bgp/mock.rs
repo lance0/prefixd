@@ -24,7 +24,7 @@ pub struct MockAnnouncer {
     rules: Arc<RwLock<Vec<FlowSpecRule>>>,
     blackholes: RwLock<Vec<BlackholeRoute>>,
     leases: std::sync::Mutex<MockLeases>,
-    peers: Vec<PeerStatus>,
+    peers: std::sync::Mutex<Vec<PeerStatus>>,
     /// Test seam: report no ADR 028 match support, like an adapter that has not opted in.
     no_match_support: bool,
     no_vpn_support: bool,
@@ -45,11 +45,12 @@ impl MockAnnouncer {
             rules: Arc::new(RwLock::new(Vec::new())),
             blackholes: RwLock::default(),
             leases: Default::default(),
-            peers: vec![PeerStatus {
+            peers: std::sync::Mutex::new(vec![PeerStatus {
                 name: "mock-peer".to_string(),
                 address: "127.0.0.1".to_string(),
                 state: SessionState::Established,
-            }],
+                ..PeerStatus::default()
+            }]),
             no_match_support: false,
             no_vpn_support: false,
             export_overrides: Default::default(),
@@ -58,12 +59,18 @@ impl MockAnnouncer {
         }
     }
 
+    /// Replace the peer rows reported by later reads, for health freshness tests.
+    #[cfg(test)]
+    pub fn set_peers(&self, peers: Vec<PeerStatus>) {
+        *self.peers.lock().unwrap() = peers;
+    }
+
     pub fn with_peers(peers: Vec<PeerStatus>) -> Self {
         Self {
             rules: Arc::new(RwLock::new(Vec::new())),
             blackholes: RwLock::default(),
             leases: Default::default(),
-            peers,
+            peers: std::sync::Mutex::new(peers),
             no_match_support: false,
             no_vpn_support: false,
             export_overrides: Default::default(),
@@ -444,6 +451,8 @@ impl ExportObserver for MockAnnouncer {
         }
         Ok(Some(
             self.peers
+                .lock()
+                .unwrap()
                 .iter()
                 .filter(|peer| !peer.address.starts_with("interface:"))
                 .map(|peer| PeerExport {
@@ -484,6 +493,8 @@ impl ExportObserver for MockAnnouncer {
         }
         Ok(Some(
             self.peers
+                .lock()
+                .unwrap()
                 .iter()
                 .filter(|peer| !peer.address.starts_with("interface:"))
                 .map(|peer| PeerExport {
@@ -509,7 +520,7 @@ impl ExportObserver for MockAnnouncer {
 #[async_trait]
 impl PeerObserver for MockAnnouncer {
     async fn session_status(&self) -> Result<Vec<PeerStatus>> {
-        Ok(self.peers.clone())
+        Ok(self.peers.lock().unwrap().clone())
     }
 }
 

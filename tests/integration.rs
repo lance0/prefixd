@@ -1790,6 +1790,7 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                     name: "router".into(),
                     address: "192.0.2.1".into(),
                     state: SessionState::Established,
+                    ..PeerStatus::default()
                 }]),
                 6 => std::future::pending().await,
                 _ => panic!("unsupported observer must not be called"),
@@ -1882,6 +1883,37 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
                 "healthy"
             }
         );
+        let reasons = json["reasons"].as_array().unwrap();
+        assert_eq!(reasons.is_empty(), json["status"] != "degraded");
+        let sessions = &json["router_sessions"];
+        match mode {
+            0 => {
+                assert_eq!(sessions["status"], "unknown");
+                assert!(sessions.get("configured").is_none());
+                assert!(sessions.get("disabled").is_none());
+                assert!(sessions.get("established").is_none());
+            }
+            1 | 6 => {
+                assert_eq!(sessions["status"], "error");
+                assert!(sessions.get("configured").is_none());
+                assert!(sessions.get("disabled").is_none());
+                assert!(sessions.get("established").is_none());
+            }
+            2 => {
+                assert_eq!(sessions["status"], "no_peers");
+                assert_eq!(sessions["configured"], 0);
+                assert_eq!(sessions["disabled"], 0);
+                assert_eq!(sessions["established"], 0);
+            }
+            3..=5 => {
+                assert_eq!(sessions["status"], "observed");
+                assert_eq!(sessions["configured"], 1);
+                assert_eq!(sessions["disabled"], 0);
+                assert_eq!(sessions["established"], 1);
+                assert_eq!(sessions["down"], serde_json::json!([]));
+            }
+            _ => unreachable!(),
+        }
         assert_eq!(json["gobgp"]["error"].is_string(), matches!(mode, 1 | 6));
         if mode == 6 {
             assert!(

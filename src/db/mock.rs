@@ -2273,6 +2273,26 @@ impl RepositoryTrait for MockRepository {
             .count() as u32)
     }
 
+    async fn count_active_health(&self) -> Result<super::ActiveMitigationCounts> {
+        #[cfg(test)]
+        if self
+            .stall_active_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return std::future::pending().await;
+        }
+        let mitigations = self.mitigations.lock().unwrap();
+        let total = mitigations.iter().filter(|m| m.is_active()).count();
+        let non_dry_run = mitigations
+            .iter()
+            .filter(|m| m.is_active() && !m.is_dry_run_origin())
+            .count();
+        Ok(super::ActiveMitigationCounts {
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+            non_dry_run: u32::try_from(non_dry_run).unwrap_or(u32::MAX),
+        })
+    }
+
     async fn count_active_global(&self) -> Result<u32> {
         #[cfg(test)]
         if self

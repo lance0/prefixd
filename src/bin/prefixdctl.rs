@@ -523,6 +523,39 @@ struct HealthResponse {
     /// Absent from controllers that predate the backlog read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     withdrawal_backlog: Option<WithdrawalBacklogHealth>,
+    /// Stable degraded reasons; empty unless `status` is degraded.
+    #[serde(default)]
+    reasons: Vec<HealthReason>,
+    /// Router session summary; absent from older controllers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    router_sessions: Option<RouterSessionsHealth>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct HealthReason {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RouterSessionsHealth {
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    configured: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disabled: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    established: Option<usize>,
+    #[serde(default)]
+    down: Vec<RouterDownPeer>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct RouterDownPeer {
+    peer: String,
+    state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1496,6 +1529,9 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
         }
         OutputFormat::Table => {
             println!("Status: {}", health.status);
+            for reason in &health.reasons {
+                println!("Reason: {}: {}", reason.code, reason.message);
+            }
             println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
             match health.active_mitigations {
                 Some(count) => println!("Active Mitigations: {count}"),
@@ -1570,6 +1606,38 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             }
             println!();
             println!("BGP Sessions:");
+            if let Some(sessions) = &health.router_sessions {
+                match sessions.status.as_str() {
+                    "observed" => {
+                        let configured = sessions.configured.unwrap_or(0);
+                        let disabled = sessions.disabled.unwrap_or(0);
+                        let established = sessions.established.unwrap_or(0);
+                        let enabled = configured.saturating_sub(disabled);
+                        println!(
+                            "  Router sessions: {established}/{enabled} established ({disabled} disabled)"
+                        );
+                        if enabled > 0 && established == 0 {
+                            println!("  No router session established");
+                        }
+                        for down in &sessions.down {
+                            let name = down
+                                .description
+                                .as_deref()
+                                .filter(|description| !description.is_empty())
+                                .unwrap_or(&down.peer);
+                            println!(
+                                "  ○ Router {} is not connected ({})",
+                                human_text(name),
+                                human_text(&down.state)
+                            );
+                        }
+                    }
+                    "no_peers" => println!("  No BGP peers configured"),
+                    "unknown" => println!("  Router session state unknown"),
+                    "error" => println!("  Router session state unavailable"),
+                    _ => println!("  Router session state unknown"),
+                }
+            }
             if let Err(error) = health.require_peer_observation() {
                 println!("  {error}");
             } else if health.bgp_sessions.is_empty() {
