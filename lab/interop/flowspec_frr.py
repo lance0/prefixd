@@ -26,15 +26,21 @@ FAMILIES = ("ipv4", "ipv6")
 SPEAKER_ADDRESS = "10.0.0.1"
 MATCH_FIELDS = ("to", "proto", "dstp")
 CONVERGE_SECONDS = 60
+# Six service-eligible UDP ports in detector order. The 5 Mbit/s step splits
+# the sorted set into 5 + 1 destination rules at 2.5 Mbit/s each.
+SIX_DESTINATION_PORTS = (443, 5353, 123, 53, 389, 161)
+SIX_DESTINATION_CHUNKS = ((53, 123, 161, 389, 443), (5353,))
+SPLIT_RATE_BPS = 5_000_000 // len(SIX_DESTINATION_CHUNKS)
 
 
 def rule(family, to, proto, dstp, rate_bytes):
     """One rule as FRR 10.7 renders it; discard is a zero traffic rate."""
+    ports = [dstp] if isinstance(dstp, int) else list(dstp)
     return {
         "family": family,
         "to": to,
         "proto": f"={proto}",
-        "dstp": f"={dstp}",
+        "dstp": ",".join(f"={port}" for port in ports),
         "action": f"FS:rate {rate_bytes:.6f}",
     }
 
@@ -218,6 +224,103 @@ class Lab:
     def status(self, mitigation_id):
         return self.api("GET", f"/v1/mitigations/{mitigation_id}")["status"]
 
+    def neighbor(self, label):
+        """Read FRR's neighbor state, save it under label and return it."""
+        state = json.loads(self.vtysh(f"show bgp neighbors {SPEAKER_ADDRESS} json"))[
+            SPEAKER_ADDRESS
+        ]
+        (self.receipt / "frr" / f"{label}-neighbor.json").write_text(
+            json.dumps(state, indent=2) + "\n"
+        )
+        return state
+
+    def session_fields(self, label, baseline=None):
+        """Assert the session stayed Established and did not reset or reconnect."""
+        state = self.neighbor(label)
+        fields = {
+            key: state.get(key)
+            for key in (
+                "bgpState",
+                "connectionsDropped",
+                "connectionsEstablished",
+                "lastResetDueTo",
+                "lastErrorCodeSubcode",
+                "lastNotificationReason",
+            )
+        }
+        assert fields["bgpState"] == "Established", (label, fields)
+        if baseline is not None:
+            assert fields == baseline, (label, baseline, fields)
+        return fields
+
+    def mitigation_snapshot(self, ids):
+        """Stable fields of existing rules, to prove unrelated intent stayed put."""
+        fields = (
+            "status",
+            "action_type",
+            "rate_bps",
+            "victim_ip",
+            "dst_prefix",
+            "protocol",
+            "dst_ports",
+            "src_ports",
+            "fragment",
+            "packet_length",
+            "scope_hash",
+            "created_at",
+            "updated_at",
+            "expires_at",
+        )
+        return {
+            str(mitigation_id): {field: detail.get(field) for field in fields}
+            for mitigation_id in ids
+            for detail in [self.api("GET", f"/v1/mitigations/{mitigation_id}")]
+        }
+
+    def six_port_ban(self, event_id, victim, prefix, ports, chunks, rate_bps):
+        """Ban six ports and assert the response has exactly the 5+1 split rules."""
+        event = self.api(
+            "POST",
+            "/v1/events",
+            {
+                "event_id": event_id,
+                "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                "source": "fastnetmon",
+                "victim_ip": victim,
+                "vector": "udp_flood",
+                "bps": 900_000_000,
+                "pps": 500_000,
+                "confidence": 0.9,
+                "top_dst_ports": list(ports),
+                "action": "ban",
+            },
+            expect=(202,),
+        )
+        assert event["status"] == "accepted", event
+        assert event.get("warning") is None, event
+        ids = event["mitigation_ids"]
+        found_rules = event["rules"]
+        assert len(ids) == len(found_rules) == len(chunks) == 2, event
+        assert event["mitigation_id"] == ids[0], event
+        for index, (found, expected_ports) in enumerate(zip(found_rules, chunks, strict=True)):
+            assert found["outcome"] == "created", found
+            assert found["action_type"] == "police", found
+            assert found["mitigation_id"] == ids[index], found
+            assert found.get("quota_type") is None, found
+            assert found.get("reason") is None, found
+            assert found["rate_bps"] == rate_bps, found
+            scope = found["scope"]
+            assert scope["dst_prefix"] == prefix, scope
+            assert scope["protocol"] == 17, scope
+            assert scope["dst_ports"] == list(expected_ports), scope
+            detail = self.api("GET", f"/v1/mitigations/{ids[index]}")
+            assert detail["status"] == "active", detail
+            assert detail["action_type"] == "police", detail
+            assert detail["rate_bps"] == rate_bps, detail
+            assert detail["dst_prefix"] == prefix, detail
+            assert detail["dst_ports"] == list(expected_ports), detail
+        return ids
+
     def wait_ready(self):
         deadline = time.monotonic() + 90
         while True:
@@ -387,6 +490,105 @@ class Lab:
             ),
             [police, detector, ipv6],
         )
+
+        split_rate_bps = SPLIT_RATE_BPS
+        split_bytes = split_rate_bps // 8
+        v4_split = [
+            rule("ipv4", "203.0.113.70/32", 17, ports, split_bytes)
+            for ports in SIX_DESTINATION_CHUNKS
+        ]
+        v6_split = [
+            rule("ipv6", "2001:db8:113::70/128/off 0", 17, ports, split_bytes)
+            for ports in SIX_DESTINATION_CHUNKS
+        ]
+        session_before = self.session_fields("six-port-before")
+        existing = (m_police, m_detector, m_ipv6)
+        existing_before = self.mitigation_snapshot(existing)
+
+        def check_split_context():
+            label = self.steps[-1]["step"]
+            self.steps[-1]["session"] = self.session_fields(label, session_before)
+            assert self.mitigation_snapshot(existing) == existing_before, (
+                "unrelated mitigation changed",
+                label,
+            )
+
+        v4_ids = self.step(
+            "six-port-ipv4",
+            lambda: self.six_port_ban(
+                "interop-six-ports-ipv4",
+                "203.0.113.70",
+                "203.0.113.70/32",
+                SIX_DESTINATION_PORTS,
+                SIX_DESTINATION_CHUNKS,
+                split_rate_bps,
+            ),
+            [police, detector, ipv6, *v4_split],
+        )
+        check_split_context()
+
+        v6_ids = self.step(
+            "six-port-ipv6",
+            lambda: self.six_port_ban(
+                "interop-six-ports-ipv6",
+                "2001:db8:113::70",
+                "2001:db8:113::70/128",
+                SIX_DESTINATION_PORTS,
+                SIX_DESTINATION_CHUNKS,
+                split_rate_bps,
+            ),
+            [police, detector, ipv6, *v4_split, *v6_split],
+        )
+        check_split_context()
+
+        def withdraw_v4_split():
+            unban = self.api(
+                "POST",
+                "/v1/events",
+                {
+                    "event_id": "interop-six-ports-ipv4",
+                    "timestamp": datetime.datetime.now(datetime.UTC).isoformat(),
+                    "source": "fastnetmon",
+                    "victim_ip": "203.0.113.70",
+                    "vector": "udp_flood",
+                    "action": "unban",
+                },
+                expect=(202,),
+            )
+            assert unban["status"] == "withdrawn", unban
+            assert sorted(unban["mitigation_ids"]) == sorted(v4_ids), unban
+            for mitigation in v4_ids:
+                assert self.status(mitigation) == "withdrawn", mitigation
+            return v4_ids
+
+        self.step(
+            "withdraw-six-port-ipv4",
+            withdraw_v4_split,
+            [police, detector, ipv6, *v6_split],
+        )
+        check_split_context()
+
+        def withdraw_v6_split():
+            for index, mitigation in enumerate(v6_ids):
+                self.api(
+                    "POST",
+                    f"/v1/mitigations/{mitigation}/withdraw",
+                    {"reason": "interop split withdrawal"},
+                )
+                self.wait_frr(
+                    f"{self.step_no:02d}-withdraw-six-port-ipv6-{index + 1}",
+                    [police, detector, ipv6, *v6_split[index + 1 :]],
+                )
+                self.session_fields(
+                    f"{self.step_no:02d}-withdraw-six-port-ipv6-{index + 1}",
+                    session_before,
+                )
+            for mitigation in v6_ids:
+                assert self.status(mitigation) == "withdrawn", mitigation
+            return v6_ids
+
+        self.step("withdraw-six-port-ipv6", withdraw_v6_split, [police, detector, ipv6])
+        check_split_context()
 
         def withdraw_all():
             for mitigation in (m_police, m_detector, m_ipv6):

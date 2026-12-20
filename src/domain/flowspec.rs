@@ -322,6 +322,8 @@ pub enum FlowSpecActionError {
     MissingPoliceRate,
     #[error("action 'police' requires rate_bps > 0")]
     ZeroPoliceRate,
+    #[error("police per-rule share is below the smallest encodable rate of 1 bps")]
+    PoliceShareTooSmall,
     #[error(
         "police rate_bps {0} cannot be represented exactly as an f32 bytes/second traffic rate"
     )]

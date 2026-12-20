@@ -1192,6 +1192,38 @@ async fn detector_prefix_amplification_polices_reflector_source_ports() {
 /// port is admitted first and the rest are refused one by one, in rank order,
 /// identically in dry run.
 #[tokio::test]
+async fn destination_prefix_budget_admits_the_ranked_chunk_in_both_modes() {
+    for mode in [OperationMode::DryRun, OperationMode::Enforced] {
+        let (state, repo, speaker) = amplification_state(mode, 1, 5);
+        let (status, body) = post(
+            state,
+            "/v1/events",
+            prefix_event("split", "203.0.113.0/24", &[6, 1, 2, 3, 4, 5]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["rules"][0]["scope"]["dst_ports"], json!([6]));
+        assert_eq!(body["rules"][0]["outcome"], "created");
+        assert_eq!(
+            body["rules"][1]["scope"]["dst_ports"],
+            json!([1, 2, 3, 4, 5])
+        );
+        assert_eq!(body["rules"][1]["quota_type"], "prefix_customer");
+        assert!(
+            body["warning"]
+                .as_str()
+                .unwrap()
+                .contains("refused [1, 2, 3, 4, 5]")
+        );
+        assert_eq!(repo.count_active_global().await.unwrap(), 1);
+        assert_eq!(
+            speaker.list_active().await.unwrap().len(),
+            usize::from(mode == OperationMode::Enforced)
+        );
+    }
+}
+
+#[tokio::test]
 async fn detector_prefix_amplification_budget_admits_the_dominant_chunk_in_both_modes() {
     async fn run(mode: OperationMode) -> (StatusCode, Vec<(String, Value, Option<String>)>, usize) {
         let (state, repo, speaker) = amplification_state(mode, 1, 5);

@@ -8260,6 +8260,7 @@ async fn post_webhook(
 
 fn port_rule_app() -> (axum::Router, Arc<MockAnnouncer>) {
     let mut settings = test_settings();
+    settings.guardrails.max_ports = 5;
     settings.mode = prefixd::config::OperationMode::Enforced;
     let mut adapter = basic_webhook_adapter("ports");
     adapter.fields.top_dst_ports = Some("$.ports".into());
@@ -8375,6 +8376,51 @@ async fn destination_port_repeats_are_removed_on_adapter_and_batch_ingest() {
         let rules = speaker.list_active().await.unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].nlri.dst_ports, [9001, 9002, 9003]);
+    }
+}
+
+#[tokio::test]
+async fn destination_split_visible_on_adapter_and_batch_ingest() {
+    use serde_json::json;
+    for batch in [false, true] {
+        let (app, speaker) = port_rule_app();
+        let ports = json!([9, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+        let answer = if batch {
+            let body = json!({"events":[{"source":"fastnetmon","victim_ip":"203.0.113.12",
+                "timestamp":"2026-01-16T14:00:00Z","vector":"udp_flood","top_dst_ports":ports}]});
+            let response = app
+                .oneshot(
+                    Request::post("/v1/events/batch")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        } else {
+            let body = json!({"id":"split","ip":"203.0.113.12","vector":"udp_flood","ports":ports});
+            let (status, result) = post_webhook(&app, "ports", &body.to_string(), &[]).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            result
+        };
+        let result = &answer["results"][0];
+        assert_eq!(
+            result["rules"][0]["scope"]["dst_ports"],
+            json!([7, 8, 9]),
+            "{answer}"
+        );
+        assert_eq!(
+            result["rules"][1]["scope"]["dst_ports"],
+            json!([2, 3, 4, 5, 6])
+        );
+        assert_eq!(result["rules"][1]["rate_bps"], 2_500_000);
+        assert!(result["warning"].as_str().unwrap().contains("[1]"));
+        assert_eq!(speaker.list_active().await.unwrap().len(), 2);
     }
 }
 

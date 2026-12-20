@@ -89,9 +89,9 @@ pub struct AttackEventInput {
     pub bps: Option<i64>,
     #[serde(default)]
     pub pps: Option<i64>,
-    /// Destination ports, stored in the order sent. The rule holds them sorted and without
-    /// repeats; more than `guardrails.max_ports` distinct ports after service filtering is
-    /// refused, not truncated.
+    /// Destination ports, stored as sent. Destination-based steps filter by service,
+    /// take the first eight distinct eligible ports in report order and split the sorted result
+    /// into rules of at most `guardrails.max_ports` ports (default five).
     #[serde(default)]
     pub top_dst_ports: Option<Vec<u16>>,
     /// UDP source ports ranked by descending share by the detector, at most 64. Policy uses only
@@ -290,8 +290,8 @@ pub struct EventOutcomeRecord {
     #[sqlx(try_from = "Option<String>")]
     #[serde(default)]
     pub outcome: EventOutcome,
-    /// Why the event did not mitigate, or the first refused rule of a partial
-    /// admission. Internal errors are summarized, never quoted.
+    /// Why the event did not mitigate, or details of partial admission and
+    /// destination policy omissions. Internal errors are summarized, never quoted.
     #[serde(default)]
     pub outcome_reason: Option<String>,
     /// Mitigations the event created, extended or withdrew.
