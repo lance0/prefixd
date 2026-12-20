@@ -269,6 +269,14 @@ pub trait RepositoryTrait: Send + Sync {
 
     // Events
     async fn insert_event(&self, event: &AttackEvent) -> Result<()>;
+    /// Persist an attack event with an optional fence epoch checked immediately
+    /// before COMMIT. Under a lifecycle budget, preparation shares the turn's
+    /// allowance and COMMIT stays outside the deadline.
+    async fn insert_event_fenced(
+        &self,
+        event: &AttackEvent,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
     /// Find the most recent ban event by external_event_id.
     /// Used for duplicate detection (ban) and correlation (unban).
     /// external_event_id should be unique per ban occurrence. This method returns
@@ -715,9 +723,18 @@ pub trait RepositoryTrait: Send + Sync {
 
     // Signal groups (correlation engine)
     /// Join the live group for this key or atomically expire its predecessor and insert.
-    async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup>;
+    /// `fence` is checked immediately before COMMIT, here and below.
+    async fn insert_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<SignalGroup>;
     /// Refresh open groups only. Resolution changes only status and wins over expiry.
-    async fn update_signal_group(&self, group: &SignalGroup) -> Result<()>;
+    async fn update_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
     /// Get a signal group by ID.
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>>;
     /// Find an open signal group matching (victim_ip, vector) whose window hasn't expired.
@@ -736,6 +753,7 @@ pub trait RepositoryTrait: Send + Sync {
         group_id: Uuid,
         event_id: Uuid,
         source_weight: f32,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<bool>;
     /// List events belonging to a signal group, with denormalized source/confidence/ingested_at.
     async fn list_signal_group_events(&self, group_id: Uuid) -> Result<Vec<SignalGroupEvent>>;
@@ -771,6 +789,16 @@ pub trait RepositoryTrait: Send + Sync {
         group_id: Uuid,
         signal: &crate::correlation::CorroboratingSignal,
     ) -> Result<bool>;
+    /// Attach cached corroborating signals to a signal group and record
+    /// `group_id` in each signal's `attached_group_ids`, all in one transaction
+    /// (ADR 038). Returns the source of every new membership. The
+    /// back-reference is also repaired where the membership already exists.
+    async fn attach_corroborators_to_group(
+        &self,
+        group_id: Uuid,
+        signals: &[crate::correlation::CorroboratingSignal],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Vec<String>>;
     /// Returns true if the group has at least one `is_corroborating=false`
     /// event (a primary event). Used to enforce the ADR 021 invariant that
     /// groups of only corroborators cannot trigger mitigations.
@@ -790,9 +818,6 @@ pub trait RepositoryTrait: Send + Sync {
         dims: &crate::correlation::EventDimensions,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<crate::correlation::CorroboratingSignal>>;
-    /// Record that a cached corroborating signal has been attached to a
-    /// signal group. Appends `group_id` to the signal's `attached_group_ids`.
-    async fn mark_corroborator_attached(&self, signal_id: Uuid, group_id: Uuid) -> Result<()>;
     /// Delete corroborating signals whose `expires_at` is in the past.
     /// Returns `CorroboratorSweepStats` so the scheduler can attribute
     /// `CORROBORATOR_EXPIRED_TOTAL` to signals that expired *without* ever

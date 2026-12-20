@@ -954,6 +954,17 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn insert_event(&self, event: &AttackEvent) -> Result<()> {
+        self.insert_event_fenced(event, None).await
+    }
+
+    async fn insert_event_fenced(
+        &self,
+        event: &AttackEvent,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         self.events.lock().unwrap().push(event.clone());
         #[cfg(test)]
         pause_once(&self.after_event_insert).await;
@@ -1234,8 +1245,17 @@ impl RepositoryTrait for MockRepository {
         record: &crate::domain::EventOutcomeRecord,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        // Stands in for PostgreSQL's limit on preparing this write.
         #[cfg(test)]
-        pause_once(&self.before_event_outcome).await;
+        if tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pause_once(&self.before_event_outcome),
+        )
+        .await
+        .is_err()
+        {
+            return Err(PrefixdError::DatabaseBudgetExceeded);
+        }
         if self
             .fail_event_outcomes
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -2904,7 +2924,14 @@ impl RepositoryTrait for MockRepository {
 
     // ── Signal groups ──────────────────────────────────────────────────
 
-    async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup> {
+    async fn insert_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<SignalGroup> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         let mut groups = self.signal_groups.lock().unwrap();
         let existing = groups.iter().position(|g| {
             g.victim_ip == group.victim_ip
@@ -2927,7 +2954,14 @@ impl RepositoryTrait for MockRepository {
         Ok(group.clone())
     }
 
-    async fn update_signal_group(&self, group: &SignalGroup) -> Result<()> {
+    async fn update_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         let mut groups = self.signal_groups.lock().unwrap();
         if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) {
             if group.status == SignalGroupStatus::Resolved {
@@ -2962,7 +2996,11 @@ impl RepositoryTrait for MockRepository {
         group_id: Uuid,
         event_id: Uuid,
         source_weight: f32,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<bool> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         let mut links = self.signal_group_events.lock().unwrap();
         if links
             .iter()
@@ -3106,6 +3144,33 @@ impl RepositoryTrait for MockRepository {
         Ok(true)
     }
 
+    async fn attach_corroborators_to_group(
+        &self,
+        group_id: Uuid,
+        signals: &[CorroboratingSignal],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Vec<String>> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut attached = Vec::new();
+        for signal in signals {
+            if self
+                .add_corroborator_event_to_group(group_id, signal)
+                .await?
+            {
+                attached.push(signal.source.clone());
+            }
+            let mut cache = self.corroborating_signals.lock().unwrap();
+            if let Some(cached) = cache.iter_mut().find(|s| s.signal_id == signal.signal_id)
+                && !cached.attached_group_ids.contains(&group_id)
+            {
+                cached.attached_group_ids.push(group_id);
+            }
+        }
+        Ok(attached)
+    }
+
     async fn group_has_primary_event(&self, group_id: Uuid) -> Result<bool> {
         let links = self.signal_group_events.lock().unwrap();
         Ok(links
@@ -3146,16 +3211,6 @@ impl RepositoryTrait for MockRepository {
             })
             .cloned()
             .collect())
-    }
-
-    async fn mark_corroborator_attached(&self, signal_id: Uuid, group_id: Uuid) -> Result<()> {
-        let mut cache = self.corroborating_signals.lock().unwrap();
-        if let Some(s) = cache.iter_mut().find(|s| s.signal_id == signal_id)
-            && !s.attached_group_ids.contains(&group_id)
-        {
-            s.attached_group_ids.push(group_id);
-        }
-        Ok(())
     }
 
     async fn delete_expired_corroborating_signals(
@@ -3327,6 +3382,35 @@ mod unban_plan_tests {
             hold_until: target.unban_hold_until.expect("the ban records the hold"),
             already_deferred: false,
         }
+    }
+
+    #[tokio::test]
+    async fn correlation_writes_refuse_a_stale_fence_like_postgres() {
+        let repo = MockRepository::new();
+        let group = crate::correlation::CorrelationEngine::create_group("203.0.113.1", "v", 300);
+        repo.insert_signal_group(&group, None).await.unwrap();
+        let fence = crate::fence::ControllerFence::new(true);
+        let stale = Some((&fence, fence.epoch().unwrap()));
+        fence.set(false);
+        fence.set(true);
+        let other = crate::correlation::CorrelationEngine::create_group("203.0.113.2", "v", 300);
+        let mut resolved = group.clone();
+        resolved.status = SignalGroupStatus::Resolved;
+        let id = group.group_id;
+        for error in [
+            repo.insert_signal_group(&other, stale).await.err(),
+            repo.update_signal_group(&resolved, stale).await.err(),
+            repo.add_event_to_group(id, Uuid::new_v4(), 1.0, stale)
+                .await
+                .err(),
+            repo.attach_corroborators_to_group(id, &[], stale)
+                .await
+                .err(),
+        ] {
+            assert!(matches!(error, Some(PrefixdError::Standby)), "{error:?}");
+        }
+        assert_eq!(repo.count_open_groups().await.unwrap(), 1);
+        assert!(repo.list_signal_group_events(id).await.unwrap().is_empty());
     }
 
     #[tokio::test]

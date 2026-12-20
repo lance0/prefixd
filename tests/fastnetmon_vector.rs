@@ -7,8 +7,11 @@
 //!
 //! The script is driven with a stub `curl` that records each call's argv and
 //! the config it reads on stdin, so no network or prefixd instance is
-//! required. PATH holds only the commands the script may use, including real
+//! required; one test instead runs it with real curl against a served
+//! controller. PATH holds only the commands the script may use, including real
 //! `jq`; a `python3` stub records forbidden calls.
+
+mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -51,6 +54,19 @@ struct Run {
     forbidden: String,
 }
 
+fn link_command(bin_dir: &Path, command: &str) {
+    let output = Command::new("bash")
+        .args(["-c", "command -v \"$1\"", "--", command])
+        .output()
+        .expect("locate command");
+    assert!(
+        output.status.success(),
+        "missing test prerequisite: {command}"
+    );
+    let target = String::from_utf8(output.stdout).expect("command path");
+    std::os::unix::fs::symlink(target.trim(), bin_dir.join(command)).expect("link command");
+}
+
 /// Link real commands, and make any unexpected Python dependency observable.
 fn link_commands(bin_dir: &Path, forbidden: &Path, without_jq: bool) {
     for command in [
@@ -60,16 +76,7 @@ fn link_commands(bin_dir: &Path, forbidden: &Path, without_jq: bool) {
         if command == "jq" && without_jq {
             continue;
         }
-        let output = Command::new("bash")
-            .args(["-c", "command -v \"$1\"", "--", command])
-            .output()
-            .expect("locate command");
-        assert!(
-            output.status.success(),
-            "missing test prerequisite: {command}"
-        );
-        let target = String::from_utf8(output.stdout).expect("command path");
-        std::os::unix::fs::symlink(target.trim(), bin_dir.join(command)).expect("link command");
+        link_command(bin_dir, command);
     }
     let stub = format!(
         "#!/bin/bash\nprintf '%s\\n' 'python3' >> '{}'\nexit 1\n",
@@ -124,8 +131,13 @@ exit "$curl_status"
         outcomes = outcomes_file.display()
     );
     let curl_path = bin_dir.join("curl");
-    fs::write(&curl_path, stub).expect("write curl stub");
-    fs::set_permissions(&curl_path, fs::Permissions::from_mode(0o755)).expect("chmod curl stub");
+    if envs.contains(&("TEST_REAL_CURL", "1")) {
+        link_command(&bin_dir, "curl");
+    } else {
+        fs::write(&curl_path, stub).expect("write curl stub");
+        fs::set_permissions(&curl_path, fs::Permissions::from_mode(0o755))
+            .expect("chmod curl stub");
+    }
     link_commands(
         &bin_dir,
         &forbidden,
@@ -292,6 +304,55 @@ async fn ban_confidence_creates_a_mitigation_with_shipped_correlation() {
             );
         }
     }
+}
+
+/// FastNetMon runs the script once per ban, so a ban that fails on the database
+/// must get an answer that the script retries.
+#[tokio::test]
+async fn ban_that_fails_on_the_database_is_retried_by_the_script() {
+    let ctx = common::TestContext::new().await;
+    // The first admission hits a lock timeout. The sequence survives its rollback.
+    sqlx::raw_sql(
+        "CREATE SEQUENCE admissions;
+         CREATE FUNCTION fail_first() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN IF nextval('admissions') = 1 THEN
+             RAISE EXCEPTION 'seeded lock timeout' USING ERRCODE = '55P03';
+           END IF; RETURN NEW; END $$;
+         CREATE TRIGGER fail_first BEFORE INSERT ON mitigations
+           FOR EACH ROW EXECUTE FUNCTION fail_first();",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let app = prefixd::api::create_test_router(ctx.state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let run = tokio::task::spawn_blocking(move || {
+        run_script(
+            "ban",
+            "203.0.113.10",
+            "Attack protocol: udp",
+            &[],
+            &[("TEST_REAL_CURL", "1"), ("PREFIXD_API", &api)],
+        )
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(run.ok, "{}", run.log);
+    assert!(
+        run.log.contains("http=503), attempt 1/3; retrying"),
+        "{}",
+        run.log
+    );
+    assert!(run.log.contains("SUCCESS (202"), "{}", run.log);
+    let rows: (i64, i64) =
+        sqlx::query_as("SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM mitigations)")
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, (1, 1), "one event and one rule: {}", run.log);
 }
 
 #[test]

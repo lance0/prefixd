@@ -115,6 +115,11 @@ pub enum PrefixdError {
     #[error("mitigation changed during detector admission; retry the event")]
     BanAdmissionChanged,
 
+    /// A detector ban failed on the database. The driver text is in the log;
+    /// a resend of the same event is safe.
+    #[error("detector ban storage unavailable")]
+    BanStorageUnavailable,
+
     /// The API token store could not be read. Distinct from 401 so a storage
     /// outage does not look like a credential problem.
     #[error("credential store unavailable; retry")]
@@ -295,11 +300,11 @@ pub type Result<T> = std::result::Result<T, PrefixdError>;
 
 impl PrefixdError {
     /// Operator-facing text for API answers. Database driver text stays in the
-    /// log; both database failure kinds share one message that does not claim
+    /// log; every database failure kind shares one message that does not claim
     /// that nothing was saved.
     pub fn public_message(&self) -> String {
         match self {
-            Self::Database(_) | Self::DatabaseBudgetExceeded => {
+            Self::Database(_) | Self::DatabaseBudgetExceeded | Self::BanStorageUnavailable => {
                 "The database could not complete the request; check the current state before retrying."
                     .to_string()
             }
@@ -320,7 +325,8 @@ impl PrefixdError {
             | Self::CredentialStoreUnavailable
             | Self::WithdrawalIncomplete(_)
             | Self::UnbanStorageUnavailable
-            | Self::BanAdmissionChanged => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::BanAdmissionChanged
+            | Self::BanStorageUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::DuplicateEvent { .. }
             | Self::Conflict(_)
             | Self::RetiredAtAdmission(_)
