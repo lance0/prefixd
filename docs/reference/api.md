@@ -358,8 +358,9 @@ is only in `rules`. The missing rules are not created by a resend of the same
 event; create them by hand or send a new event ID. For an event without an
 `event_id`, send the event again. A rule counted there may still exist, for
 example when only the commit acknowledgment was lost, so check the active
-mitigations first. The stored `outcome_reason` and a server warning say the
-same; a controller that lost its fence cannot update `outcome_reason`.
+mitigations first. A server warning says the same. So does the stored
+`outcome_reason`, if that write succeeds: it can fail with the same database,
+and a controller that lost its fence does not write it.
 `POST /v1/events/batch`, `POST /v1/signals/alertmanager` and
 `POST /v1/signals/webhook/{name}` return `warning` on each result.
 
@@ -370,15 +371,19 @@ last second is kept for the audit of a blackhole's add and for the event
 outcome. Authentication, waiting for the lifecycle lock, `COMMIT` and speaker
 calls are outside this limit. Audit entries for refused events and rules are
 written after the lock is released and together wait at most two seconds; a
-server warning reports any that were not confirmed.
+server warning reports any that were not confirmed. A timeout does not mean that
+the database connection is free again: a late statement can hold it until the
+server's own limit ends it.
 
 **Retrying a ban:** a ban that fails on the database before it created or
 extended a rule returns `503` on every ban route, whether the database failed or
-ran out of time. Send the same event ID again. If the answer is then `409`, the
-event already has a mitigation, for example because only the commit
-acknowledgment was lost. `POST /v1/events/batch` answers `207` instead and marks
-the item `rejected`; send that item again. A controller that loses its fence also
-returns `503`. A stored row that cannot be decoded returns `500` from
+ran out of time. Send the same event ID again. A `409` to that resend does not
+prove that the victim is protected: the event may have a mitigation, for example
+because only the commit acknowledgment was lost, but it may also belong to
+another POP, have been refused earlier, or name a rule that was withdrawn since.
+Check the active mitigations. `POST /v1/events/batch` answers `207` instead and
+marks the item `rejected`; send that item again. A controller that loses its
+fence also returns `503`. A stored row that cannot be decoded returns `500` from
 `POST /v1/events` and `POST /v1/signals/fastnetmon`, and a resend does not help.
 
 A sender without an `event_id` can resend after `503` too. Each attempt is a new

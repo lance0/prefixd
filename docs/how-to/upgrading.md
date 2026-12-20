@@ -77,9 +77,10 @@ fails on the database now answers `503` on every route; `/v1/events` and
 `/v1/signals/fastnetmon` used to answer `500`. Detectors should resend the same
 event ID on `503`. The bundled FastNetMon script already does; check any script
 of your own that expects `500`. If some rules were created and another one
-failed with a server error, the `202` answer has a new `warning` field, and the
-stored `outcome_reason` says the same. The missing rules are not created by a
-resend of the same event; create them by hand or send a new event ID.
+failed with a server error, the `202` answer has a new `warning` field. The
+stored `outcome_reason` says the same if that write succeeds. The missing rules
+are not created by a resend of the same event; create them by hand or send a new
+event ID.
 
 ## Earlier releases
 

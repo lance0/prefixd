@@ -650,7 +650,31 @@ async fn ban_correlation_timeouts_keep_corroboration_and_attach_atomically() {
     assert_eq!(memberships(&ban, signal.signal_id).await, (1, groups));
 }
 
-/// Each correlation write checks the turn's fence right before its COMMIT.
+/// Caches `count` signals that match every `udp_flood` ban of this fixture.
+async fn cache_signals(ban: &Ban, count: i32) {
+    sqlx::query(
+        "INSERT INTO corroborating_signals
+           (signal_id, source, vector, customer_id, confidence, weight, expires_at)
+         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid,
+                'telemetry-b', 'udp_flood', 'owner', 0.9, 1.0, now() + interval '1 hour'
+         FROM generate_series(1, $1) n",
+    )
+    .bind(count)
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+}
+
+fn lose_and_regain_fence(ban: &Ban) {
+    ban.state.fence.set(false);
+    ban.state.fence.set(true);
+}
+
+/// A lock on every group row that updates wait for and foreign keys do not.
+const GROUP_ROWS: &str = "SELECT group_id FROM signal_groups FOR NO KEY UPDATE";
+
+/// Each correlation write checks the turn's fence right before its COMMIT, also
+/// when it waited for a row lock while the fence was lost and taken again.
 #[tokio::test]
 async fn ban_that_loses_the_fence_in_correlation_stores_no_correlation_state() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
@@ -661,37 +685,35 @@ async fn ban_that_loses_the_fence_in_correlation_stores_no_correlation_state() {
          CREATE TRIGGER hold_group BEFORE INSERT ON signal_groups
            FOR EACH ROW EXECUTE FUNCTION hold_step('11');
          CREATE TRIGGER hold_member BEFORE INSERT ON signal_group_events
-           FOR EACH ROW EXECUTE FUNCTION hold_step('12');
-         CREATE TRIGGER hold_update BEFORE UPDATE ON signal_groups
-           FOR EACH ROW EXECUTE FUNCTION hold_step('13');",
+           FOR EACH ROW EXECUTE FUNCTION hold_step('12');",
     )
     .execute(&ban.pool)
     .await
     .unwrap();
     let body = udp_event("corr-fence", "203.0.113.22");
     // Groups, memberships and the sources counted on the group.
-    for (lock, pattern, stored) in [
+    const MEMBER: &str = "SELECT pg_advisory_xact_lock(743, 12)";
+    const MEMBER_INSERT: &str = "%INSERT INTO signal_group_events%";
+    for (lock, pattern, row_lock, stored) in [
         (
             "SELECT pg_advisory_xact_lock(743, 11)",
             "%INSERT INTO signal_groups%",
+            false,
             (0, 0, 0),
         ),
-        (
-            "SELECT pg_advisory_xact_lock(743, 12)",
-            "%INSERT INTO signal_group_events%",
-            (1, 0, 0),
-        ),
-        (
-            "SELECT pg_advisory_xact_lock(743, 13)",
-            "%UPDATE signal_groups%",
-            (1, 1, 0),
-        ),
+        (MEMBER, MEMBER_INSERT, false, (1, 0, 0)),
+        // The membership is stored, then the group's row lock holds the update.
+        (MEMBER, MEMBER_INSERT, true, (1, 1, 0)),
     ] {
-        let (held, pid) = hold(&ban.pool, lock).await;
+        let (mut held, pid) = hold(&ban.pool, lock).await;
         let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
         until_blocked(&ban, &mut call, pid, pattern).await;
-        ban.state.fence.set(false);
-        ban.state.fence.set(true);
+        if row_lock {
+            let (row, pid) = hold(&ban.pool, GROUP_ROWS).await;
+            std::mem::replace(&mut held, row).rollback().await.unwrap();
+            until_blocked(&ban, &mut call, pid, "%UPDATE signal_groups%").await;
+        }
+        lose_and_regain_fence(&ban);
         held.rollback().await.unwrap();
         let (status, answer) = finish(&mut call).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
@@ -704,12 +726,53 @@ async fn ban_that_loses_the_fence_in_correlation_stores_no_correlation_state() {
         .fetch_one(&ban.pool)
         .await
         .unwrap();
-        assert_eq!(rows, stored, "{pattern}");
+        assert_eq!(rows, stored, "{pattern} row lock {row_lock}");
     }
+
+    // A former controller does not resolve the group for its successor. The
+    // rule it admitted before the loss stays.
+    cache_signals(&ban, 1).await;
+    let (admission, pid) = hold(&ban.pool, ADMISSION_LOCK).await;
+    let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body));
+    until_blocked(&ban, &mut call, pid, "%1886545528%").await;
+    let (row, pid) = hold(&ban.pool, GROUP_ROWS).await;
+    admission.rollback().await.unwrap();
+    until_blocked(&ban, &mut call, pid, "%UPDATE signal_groups%").await;
+    lose_and_regain_fence(&ban);
+    row.rollback().await.unwrap();
+    let (status, answer) = finish(&mut call).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(ban.speaker.all_adds(), 1);
+    settled(&ban).await;
+    let group: String = sqlx::query_scalar("SELECT status FROM signal_groups")
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap();
+    assert_eq!(group, "open", "only the current controller resolves it");
+}
+
+/// Rows written by one transaction carry one `xmin`, and one transaction has
+/// one COMMIT to wait for under the lifecycle lock.
+#[tokio::test]
+async fn ban_attaches_its_cached_signals_with_one_commit() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    cache_signals(&ban, 3).await;
+    let body = udp_event("corr-commit", "203.0.113.24");
     let (status, answer) = post(&ban.app, "/v1/events", body).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-    let (_, outcome, _, _) = event_row(&ban.pool, "corr-fence").await.unwrap();
-    assert_eq!(outcome.as_deref(), Some("awaiting_corroboration"));
+    assert!(answer["mitigation_id"].is_string(), "{answer}");
+    let (rows, transactions): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(DISTINCT xid) FROM (
+           SELECT xmin::text AS xid FROM signal_group_events WHERE is_corroborating
+           UNION ALL
+           SELECT xmin::text FROM corroborating_signals
+           WHERE cardinality(attached_group_ids) = 1) written",
+    )
+    .fetch_one(&ban.pool)
+    .await
+    .unwrap();
+    assert_eq!((rows, transactions), (6, 1));
 }
 
 /// All matching corroborators are attached in one transaction, and 10,000 of
@@ -718,13 +781,9 @@ async fn ban_that_loses_the_fence_in_correlation_stores_no_correlation_state() {
 async fn ban_attaches_ten_thousand_corroborators_at_once_or_not_at_all() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let ban = fixture(correlated_settings()).await;
+    cache_signals(&ban, 10_000).await;
     sqlx::raw_sql(
-        "INSERT INTO corroborating_signals
-           (signal_id, source, vector, customer_id, confidence, weight, expires_at)
-         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid,
-                'telemetry-b', 'udp_flood', 'owner', 0.9, 1.0, now() + interval '1 hour'
-         FROM generate_series(1, 10000) n;
-         CREATE FUNCTION refuse_last() RETURNS trigger LANGUAGE plpgsql AS $$
+        "CREATE FUNCTION refuse_last() RETURNS trigger LANGUAGE plpgsql AS $$
            BEGIN PERFORM pg_advisory_xact_lock(743, 10); RETURN NEW; END $$;
          CREATE TRIGGER refuse_last BEFORE UPDATE ON corroborating_signals FOR EACH ROW
            WHEN (NEW.signal_id = '00000000-0000-4000-8000-000000010000')
@@ -747,8 +806,7 @@ async fn ban_attaches_ten_thousand_corroborators_at_once_or_not_at_all() {
     let (held, pid) = hold(&ban.pool, "SELECT pg_advisory_xact_lock(743, 10)").await;
     let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
     until_blocked(&ban, &mut call, pid, "%UPDATE corroborating_signals%").await;
-    ban.state.fence.set(false);
-    ban.state.fence.set(true);
+    lose_and_regain_fence(&ban);
     held.rollback().await.unwrap();
     let (status, answer) = finish(&mut call).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
@@ -1245,10 +1303,23 @@ async fn partial_ban_warning_leaves_out_refused_rules_and_fits_events_without_an
     assert_eq!(answer["rules"][1]["outcome"], "created", "{answer}");
     assert_eq!(answer["rules"][2]["quota_type"], "customer", "{answer}");
     assert_eq!(answer["warning"], RESEND_NOTICE, "{answer}");
-    sqlx::raw_sql("UPDATE mitigations SET status = 'withdrawn'")
-        .execute(&ban.pool)
-        .await
-        .unwrap();
+    let withdrawn = async || {
+        sqlx::raw_sql("UPDATE mitigations SET status = 'withdrawn'")
+            .execute(&ban.pool)
+            .await
+            .unwrap();
+    };
+    withdrawn().await;
+
+    // The compact Alertmanager result shows one mitigation, so it needs the warning.
+    let mut body = alertmanager_firing("partial-alert", "203.0.113.82");
+    body["alerts"][0]["annotations"]["top_src_ports"] = json!("123,389");
+    let (status, answer) = post(&ban.app, "/v1/signals/alertmanager", body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let result = &answer["results"][0];
+    assert!(result["mitigation_id"].is_string(), "{answer}");
+    assert_eq!(result["warning"], RESEND_NOTICE, "{answer}");
+    withdrawn().await;
 
     let mut body = amplification_event("unused", "203.0.113.81", &[123, 389]);
     body.as_object_mut().unwrap().remove("event_id");

@@ -3324,6 +3324,35 @@ mod unban_plan_tests {
     }
 
     #[tokio::test]
+    async fn correlation_writes_refuse_a_stale_fence_like_postgres() {
+        let repo = MockRepository::new();
+        let group = crate::correlation::CorrelationEngine::create_group("203.0.113.1", "v", 300);
+        repo.insert_signal_group(&group, None).await.unwrap();
+        let fence = crate::fence::ControllerFence::new(true);
+        let stale = Some((&fence, fence.epoch().unwrap()));
+        fence.set(false);
+        fence.set(true);
+        let other = crate::correlation::CorrelationEngine::create_group("203.0.113.2", "v", 300);
+        let mut resolved = group.clone();
+        resolved.status = SignalGroupStatus::Resolved;
+        let id = group.group_id;
+        for error in [
+            repo.insert_signal_group(&other, stale).await.err(),
+            repo.update_signal_group(&resolved, stale).await.err(),
+            repo.add_event_to_group(id, Uuid::new_v4(), 1.0, stale)
+                .await
+                .err(),
+            repo.attach_corroborators_to_group(id, &[], stale)
+                .await
+                .err(),
+        ] {
+            assert!(matches!(error, Some(PrefixdError::Standby)), "{error:?}");
+        }
+        assert_eq!(repo.count_open_groups().await.unwrap(), 1);
+        assert!(repo.list_signal_group_events(id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn pending_immutable_intent_wins_over_an_in_hold_deferral() {
         let repo = MockRepository::new();
         let now = chrono::Utc::now();

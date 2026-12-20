@@ -2895,7 +2895,7 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
         )
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(speaker.adds.load(SeqCst), 0);
     assert_eq!(speaker.deletes.load(SeqCst), 0);
     assert!(
@@ -5011,6 +5011,15 @@ async fn invalid_manual_actions_never_reach_postgres_or_the_speaker() {
     assert_eq!(speaker.adds.load(SeqCst), 2);
 }
 
+/// A detector resends on `503`; an operator checks the state after `500`.
+fn creation_failure_status(kind: &str) -> StatusCode {
+    if kind == "detector" {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
+}
+
 #[tokio::test]
 async fn test_creation_insert_failure_sends_no_rpc_and_retry_recovers_original_event() {
     use std::sync::{Arc, atomic::Ordering::SeqCst};
@@ -5035,7 +5044,7 @@ async fn test_creation_insert_failure_sends_no_rpc_and_retry_recovers_original_e
             .oneshot(creation_request(kind, "203.0.113.10", "failed-prepare"))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.status(), creation_failure_status(kind));
         assert_eq!(speaker.adds.load(SeqCst), 0, "kind={kind}");
         assert_eq!(context.repo.count_active_global().await.unwrap(), 0);
         while let Ok(message) = updates.try_recv() {
@@ -7277,7 +7286,7 @@ async fn test_creation_audit_is_atomic_with_admission() {
                 .unwrap();
             assert_eq!(
                 response.status(),
-                StatusCode::INTERNAL_SERVER_ERROR,
+                creation_failure_status(kind),
                 "{table}/{kind}"
             );
         }
@@ -7557,7 +7566,7 @@ async fn test_shared_quota_lock_wait_times_out_without_rpc_or_blocking_other_pop
     assert_eq!(withdrawn.status(), StatusCode::OK);
     assert_eq!(speaker_b.deletes.load(SeqCst), 1);
     let response = task.await.unwrap();
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(started.elapsed() < std::time::Duration::from_secs(7));
     assert_eq!(speaker_a.adds.load(SeqCst), 0);
     // This controller still holds its lifecycle mutex during admission, but releases
@@ -7624,7 +7633,7 @@ async fn test_shared_quota_count_failure_after_preflight_sends_no_rpc() {
     gate.commit().await.unwrap();
     assert_eq!(
         task.await.unwrap().status(),
-        StatusCode::INTERNAL_SERVER_ERROR
+        StatusCode::SERVICE_UNAVAILABLE
     );
     sqlx::query("ALTER TABLE hidden_quota_mitigations RENAME TO mitigations")
         .execute(&context.pool)

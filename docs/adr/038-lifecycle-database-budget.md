@@ -88,7 +88,8 @@ required corroboration. This covers storing the group, its dimensions and
 playbook, the event's membership, matching and attaching corroborators, reading
 the members and saving the confidence. All matching corroborators are attached
 in one transaction, or none. Resolving the group after an admission is best
-effort and only logged.
+effort and only logged, but it checks the fence too: a former controller does not
+resolve its successor's group.
 
 When a rule fails with a server error, the ban still tries the rules after it
 with the time that is left. Besides the database, that includes a lost fence and
@@ -96,11 +97,11 @@ a pending withdrawal at the rule's route. If at least one rule was created or
 extended, the answer stays `202` and the event ID stays a duplicate. The
 response, the stored outcome reason and a server warning give the number of
 rules that failed this way and say that a resend of the same event does not
-create them. Rules that a quota or guardrail refused are not counted. A
-controller that lost its fence cannot store the reason; the response and the
-warning still carry it. If no rule was created or extended, the ban fails and
-the same event ID can be sent again, unless a rule was saved and its commit
-acknowledgment was lost.
+create them. Rules that a quota or guardrail refused are not counted. The
+outcome write can fail with the same database, and a controller that lost its
+fence does not write it; the response and the warning still carry the notice. If
+no rule was created or extended, the ban fails and the same event ID can be sent
+again, unless a rule was saved and its commit acknowledgment was lost.
 
 Refusal audits are written after the mutex is released, under one limit of two
 seconds for all of them. They are best-effort evidence and the request waits
@@ -192,6 +193,10 @@ creation answered that the mitigation was saved or its outcome is unknown. A
 failure does not undo an earlier commit in the same turn. Keep per-item results
 and distinguish a preparation timeout from a missing commit acknowledgment in
 logs.
+
+A timeout does not free its pool connection at once. A late statement can hold
+it until the server's own limit ends it, so the next turn can still wait for a
+connection.
 
 A slow commit can still delay another writer. Speaker deadlines, retry policy,
 queue time and work outside the database also affect response time. No new
