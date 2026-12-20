@@ -434,7 +434,10 @@ class Lab:
         self.step(
             "operator-withdrawal",
             lambda: self.api(
-                "POST", f"/v1/mitigations/{m_discard}/withdraw", {"reason": "interop withdrawal"}
+                "POST",
+                f"/v1/mitigations/{m_discard}/withdraw",
+                {"reason": "interop withdrawal"},
+                expect=(200,),
             ),
             [police, detector],
         )
@@ -590,7 +593,10 @@ class Lab:
         def withdraw_all():
             for mitigation in (m_police, m_detector, m_ipv6):
                 self.api(
-                    "POST", f"/v1/mitigations/{mitigation}/withdraw", {"reason": "interop cleanup"}
+                    "POST",
+                    f"/v1/mitigations/{mitigation}/withdraw",
+                    {"reason": "interop cleanup"},
+                    expect=(200,),
                 )
 
         self.step("withdraw-all", withdraw_all, [])
