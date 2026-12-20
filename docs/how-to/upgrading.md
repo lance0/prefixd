@@ -72,12 +72,14 @@ Check enforced blackhole playbooks before upgrading:
   equal to `1`. These routes can outlive their TTL while prefixd is down.
 
 Detector bans now share five seconds of database work across all of their rules,
-including correlation. A slow database can fail a ban sooner with `500`, or
-`503` from the Alertmanager and webhook routes. Detectors should resend the
-same event ID. If some rules were created and another one failed on the
-database, the `202` answer has a new `warning` field, and the stored
-`outcome_reason` says the same. The missing rules are not created by a resend
-of the same event; create them by hand or send a new event ID.
+including correlation, so a slow database can fail a ban sooner. A ban that
+fails on the database now answers `503` on every route; `/v1/events` and
+`/v1/signals/fastnetmon` used to answer `500`. Detectors should resend the same
+event ID on `503`. The bundled FastNetMon script already does; check any script
+of your own that expects `500`. If some rules were created and another one
+failed with a server error, the `202` answer has a new `warning` field, and the
+stored `outcome_reason` says the same. The missing rules are not created by a
+resend of the same event; create them by hand or send a new event ID.
 
 ## Earlier releases
 

@@ -206,7 +206,7 @@ async fn normal_route_database_error_text_is_in_the_log_once_not_the_answer() {
     fail_mitigation_insert(&ctx, MARKER).await;
     let (logs, _capture) = capture();
     let (status, body) = send(&app, "/v1/events", event("normal-db-error")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], PUBLIC, "{body}");
     assert_seeded_text(&body, MARKER);
     assert_logged_once(&logs, MARKER);
@@ -371,7 +371,7 @@ playbooks:
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], PUBLIC, "{body}");
     for marker in [SOURCE, FRAGMENT] {
         assert!(!body.to_string().contains(marker), "{body}");
@@ -387,7 +387,7 @@ async fn guardrail_quota_read_failure_is_logged_once_for_one_rule() {
     fail_table_reads(&ctx, "scrubber_diversions", MARKER).await;
     let (logs, _capture) = capture();
     let (status, body) = send(&app, "/v1/events", event("quota-one-rule")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_seeded_text(&body, MARKER);
     assert_logged_once(&logs, MARKER);
     let text = logs.text();
@@ -440,7 +440,7 @@ playbooks:
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_seeded_text(&body, MARKER);
     let text = logs.text();
     assert_eq!(text.matches(MARKER).count(), 2, "{text}");
@@ -494,12 +494,42 @@ playbooks:
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], PUBLIC, "{body}");
     for marker in [FIRST, SECOND] {
         assert!(!body.to_string().contains(marker), "{body}");
         assert_logged_once(&logs, marker);
     }
+}
+
+/// FastNetMon's own JSON without an `attack_uuid` has no event ID to
+/// deduplicate by. Its resend after the `503` still leaves one rule.
+#[tokio::test]
+async fn fastnetmon_ban_database_error_is_retryable_without_an_event_id() {
+    let ctx = TestContext::new().await;
+    let app = trained_router(&ctx);
+    const MARKER: &str = "seeded driver fastnetmon detail";
+    fail_mitigation_insert(&ctx, MARKER).await;
+    let (logs, _capture) = capture();
+    let ban = json!({
+        "action": "ban",
+        "ip": "203.0.113.10",
+        "attack_details": { "incoming_udp_pps": 500_000, "total_incoming_pps": 500_000 }
+    });
+    let (status, body) = send(&app, "/v1/signals/fastnetmon", ban.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_seeded_text(&body, MARKER);
+    assert_logged_once(&logs, MARKER);
+    sqlx::raw_sql("DROP TRIGGER reject_mitigation_insert ON mitigations")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    for answered in ["accepted", "extended"] {
+        let (status, body) = send(&app, "/v1/signals/fastnetmon", ban.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], answered, "{body}");
+    }
+    assert_eq!(ctx.repo.count_active_global().await.unwrap(), 1);
 }
 
 #[tokio::test]

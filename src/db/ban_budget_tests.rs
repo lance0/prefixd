@@ -321,7 +321,7 @@ async fn ban_lookup_and_event_insert_share_one_budget_and_store_nothing() {
     until_blocked(&ban, &mut call, pid, "%FROM events%FOR UPDATE%").await;
     let lookup = ("find_ban_event_by_external_id", "prepare");
     let (status, answer) = expire(&mut call, SPENDABLE, lookup, &logs, held).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     assert_eq!(answer["error"], public_database_error(), "{answer}");
     settled(&ban).await;
     assert_eq!(row_counts(&ban.pool).await, (0, 0, 0));
@@ -441,11 +441,7 @@ async fn ban_whose_ownership_or_safelist_read_times_out_admits_nothing() {
         let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
         until_blocked(&ban, &mut call, pid, pattern).await;
         let (status, answer) = expire(&mut call, SPENDABLE, (operation, "read"), &logs, held).await;
-        assert_eq!(
-            status,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{case}: {answer}"
-        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {answer}");
         settled(&ban).await;
         let after = row_counts(&ban.pool).await;
         assert_eq!(after.0, before.0 + i64::from(stored), "{case}");
@@ -510,10 +506,10 @@ async fn ban_quota_and_correlation_calls_charge_the_lifecycle_budget() {
                     .count_active_detector_prefix_by_customer("owner")
                     .await
                     .map(drop),
-                "update_signal_group" => repo.update_signal_group(&group).await,
+                "update_signal_group" => repo.update_signal_group(&group, None).await,
                 "get_signal_group" => repo.get_signal_group(group.group_id).await.map(drop),
                 "add_event_to_group" => repo
-                    .add_event_to_group(group.group_id, Uuid::new_v4(), 1.0)
+                    .add_event_to_group(group.group_id, Uuid::new_v4(), 1.0, None)
                     .await
                     .map(drop),
                 "list_signal_group_events" => repo
@@ -553,7 +549,7 @@ async fn ban_correlation_timeouts_keep_corroboration_and_attach_atomically() {
     until_blocked(&ban, &mut call, pid, "%signal_groups%").await;
     let insert = ("insert_signal_group", "prepare");
     let (status, answer) = expire(&mut call, SPENDABLE, insert, &logs, held).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     settled(&ban).await;
     let (_, outcome, _, ids) = event_row(&ban.pool, "corr-group").await.unwrap();
     assert_eq!((outcome.as_deref(), ids.len()), (Some("failed"), 0));
@@ -605,9 +601,9 @@ async fn ban_correlation_timeouts_keep_corroboration_and_attach_atomically() {
     let (logs, _capture) = capture_timeouts();
     let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
     until_blocked(&ban, &mut call, pid, "%UPDATE corroborating_signals%").await;
-    let attach = ("attach_corroborator_to_group", "prepare");
+    let attach = ("attach_corroborators_to_group", "prepare");
     let (status, answer) = expire(&mut call, SPENDABLE, attach, &logs, held).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     settled(&ban).await;
     assert_eq!(memberships(&ban, signal.signal_id).await, (0, vec![]));
     let (_, outcome, _, _) = event_row(&ban.pool, "corr-attach").await.unwrap();
@@ -647,11 +643,137 @@ async fn ban_correlation_timeouts_keep_corroboration_and_attach_atomically() {
         .await
         .unwrap();
     let attached = Repository::new(ban.pool.clone())
-        .attach_corroborator_to_group(groups[0], &signal, None)
+        .attach_corroborators_to_group(groups[0], std::slice::from_ref(&signal), None)
         .await
         .unwrap();
-    assert!(!attached, "the membership is not new");
+    assert!(attached.is_empty(), "the membership is not new");
     assert_eq!(memberships(&ban, signal.signal_id).await, (1, groups));
+}
+
+/// Each correlation write checks the turn's fence right before its COMMIT.
+#[tokio::test]
+async fn ban_that_loses_the_fence_in_correlation_stores_no_correlation_state() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_step() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(743, TG_ARGV[0]::int); RETURN NEW; END $$;
+         CREATE TRIGGER hold_group BEFORE INSERT ON signal_groups
+           FOR EACH ROW EXECUTE FUNCTION hold_step('11');
+         CREATE TRIGGER hold_member BEFORE INSERT ON signal_group_events
+           FOR EACH ROW EXECUTE FUNCTION hold_step('12');
+         CREATE TRIGGER hold_update BEFORE UPDATE ON signal_groups
+           FOR EACH ROW EXECUTE FUNCTION hold_step('13');",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    let body = udp_event("corr-fence", "203.0.113.22");
+    // Groups, memberships and the sources counted on the group.
+    for (lock, pattern, stored) in [
+        (
+            "SELECT pg_advisory_xact_lock(743, 11)",
+            "%INSERT INTO signal_groups%",
+            (0, 0, 0),
+        ),
+        (
+            "SELECT pg_advisory_xact_lock(743, 12)",
+            "%INSERT INTO signal_group_events%",
+            (1, 0, 0),
+        ),
+        (
+            "SELECT pg_advisory_xact_lock(743, 13)",
+            "%UPDATE signal_groups%",
+            (1, 1, 0),
+        ),
+    ] {
+        let (held, pid) = hold(&ban.pool, lock).await;
+        let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
+        until_blocked(&ban, &mut call, pid, pattern).await;
+        ban.state.fence.set(false);
+        ban.state.fence.set(true);
+        held.rollback().await.unwrap();
+        let (status, answer) = finish(&mut call).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        settled(&ban).await;
+        let rows: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM signal_groups),
+                    (SELECT COUNT(*) FROM signal_group_events),
+                    (SELECT COALESCE(SUM(source_count), 0) FROM signal_groups)",
+        )
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap();
+        assert_eq!(rows, stored, "{pattern}");
+    }
+    let (status, answer) = post(&ban.app, "/v1/events", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let (_, outcome, _, _) = event_row(&ban.pool, "corr-fence").await.unwrap();
+    assert_eq!(outcome.as_deref(), Some("awaiting_corroboration"));
+}
+
+/// All matching corroborators are attached in one transaction, and 10,000 of
+/// them fit in a ban's budget with real time.
+#[tokio::test]
+async fn ban_attaches_ten_thousand_corroborators_at_once_or_not_at_all() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    sqlx::raw_sql(
+        "INSERT INTO corroborating_signals
+           (signal_id, source, vector, customer_id, confidence, weight, expires_at)
+         SELECT ('00000000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid,
+                'telemetry-b', 'udp_flood', 'owner', 0.9, 1.0, now() + interval '1 hour'
+         FROM generate_series(1, 10000) n;
+         CREATE FUNCTION refuse_last() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(743, 10); RETURN NEW; END $$;
+         CREATE TRIGGER refuse_last BEFORE UPDATE ON corroborating_signals FOR EACH ROW
+           WHEN (NEW.signal_id = '00000000-0000-4000-8000-000000010000')
+           EXECUTE FUNCTION refuse_last();",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    let attached = async || -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM signal_group_events WHERE is_corroborating),
+                    (SELECT COUNT(*) FROM corroborating_signals
+                     WHERE cardinality(attached_group_ids) = 1)",
+        )
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap()
+    };
+    let body = udp_event("corr-many", "203.0.113.23");
+    let (held, pid) = hold(&ban.pool, "SELECT pg_advisory_xact_lock(743, 10)").await;
+    let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
+    until_blocked(&ban, &mut call, pid, "%UPDATE corroborating_signals%").await;
+    ban.state.fence.set(false);
+    ban.state.fence.set(true);
+    held.rollback().await.unwrap();
+    let (status, answer) = finish(&mut call).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(attached().await, (0, 0), "a lost fence attaches nothing");
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION refuse_last() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN RAISE EXCEPTION 'seeded last attachment'; END $$;",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    let (status, answer) = post(&ban.app, "/v1/events", body.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+    assert_eq!(attached().await, (0, 0), "one failure attaches nothing");
+    assert_eq!(ban.speaker.all_adds(), 0);
+    sqlx::raw_sql("DROP TRIGGER refuse_last ON corroborating_signals")
+        .execute(&ban.pool)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (status, answer) = post(&ban.app, "/v1/events", body).await;
+    println!("ban with 10,000 corroborators: {:?}", started.elapsed());
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(attached().await, (10_000, 10_000));
+    assert_eq!(ban.speaker.all_adds(), 1);
 }
 
 #[tokio::test]
@@ -682,7 +804,7 @@ async fn ban_admission_and_extension_timeouts_are_retryable_and_keep_the_reserve
         until_blocked(&ban, &mut call, pid, pattern).await;
         let (status, answer) =
             expire(&mut call, SPENDABLE, (operation, "prepare"), &logs, held).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
         assert_eq!(ban.speaker.all_adds(), adds);
         settled(&ban).await;
         let (_, outcome, _, ids) = event_row(&ban.pool, case).await.unwrap();
@@ -754,7 +876,7 @@ async fn ban_with_a_full_pool_fails_within_the_budget() {
     assert!(futures_util::poll!(call.as_mut()).is_pending());
     let owner = ("pending_withdrawals", "read");
     let (status, answer) = expire(&mut call, SPENDABLE, owner, &logs, held).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     settled(&ban).await;
     assert_eq!(row_counts(&ban.pool).await, (0, 0, 0));
     assert_eq!(ban.speaker.all_adds(), 0);
@@ -840,7 +962,7 @@ async fn ban_lost_event_commit_reply_is_retryable_with_the_same_id() {
     assert!(polled.is_pending(), "the COMMIT was cut off: {polled:?}");
     lose_commit_reply(&ban, pid).await;
     let (status, answer) = finish(&mut call).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     let text = logs.text();
     assert!(text.contains("database commit outcome unknown"), "{text}");
     assert!(text.contains("operation=\"insert_event\""), "{text}");
@@ -888,11 +1010,7 @@ async fn ban_lost_rule_commit_reply_stays_a_duplicate() {
         };
         lose_commit_reply(&ban, pid).await;
         let (status, answer) = finish(&mut call).await;
-        assert_eq!(
-            status,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{case}: {answer}"
-        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {answer}");
         let text = logs.text();
         assert!(text.contains("database commit outcome unknown"), "{text}");
         assert!(
@@ -1006,6 +1124,151 @@ async fn partial_ban_reports_its_missing_rule_and_stays_a_duplicate() {
     );
     assert_eq!(result["warning"], RESEND_NOTICE, "{answer}");
     assert_eq!(ban.speaker.all_adds(), 5);
+}
+
+/// The lines that warn about a partial admission.
+fn partial_warnings(logs: &crate::test_support::CapturedLogs) -> Vec<String> {
+    logs.text()
+        .lines()
+        .filter(|line| line.contains("partial ban admission"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// A lost fence and a pending withdrawal leave rules out just like a database
+/// failure: the ban is accepted and a resend of its ID is a duplicate.
+#[tokio::test]
+async fn partial_ban_reports_a_lost_fence_and_a_pending_withdrawal() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(ban_settings()).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_rule() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN IF NEW.match_json LIKE '%1900%' THEN
+             PERFORM pg_advisory_xact_lock(743, 9); END IF; RETURN NEW; END $$;
+         CREATE TRIGGER hold_rule BEFORE INSERT ON mitigations
+           FOR EACH ROW EXECUTE FUNCTION hold_rule();",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    for (case, host, batch) in [
+        ("fence", "203.0.113.70", false),
+        ("fence-batch", "203.0.113.71", true),
+        ("pending", "203.0.113.72", false),
+        ("pending-batch", "203.0.113.73", true),
+    ] {
+        let body = amplification_event(case, host, &[123, 389, 1900]);
+        let (path, sent) = if batch {
+            ("/v1/events/batch", json!({ "events": [body.clone()] }))
+        } else {
+            ("/v1/events", body.clone())
+        };
+        let (logs, _capture) = capture_timeouts();
+        let (status, answer) = if case.starts_with("fence") {
+            // The fence is lost while the last of three rules is admitted.
+            let (held, pid) = hold(&ban.pool, "SELECT pg_advisory_xact_lock(743, 9)").await;
+            let mut call = std::pin::pin!(post(&ban.app, path, sent));
+            until_blocked(&ban, &mut call, pid, "%INSERT INTO mitigations%").await;
+            ban.state.fence.set(false);
+            held.rollback().await.unwrap();
+            let answered = finish(&mut call).await;
+            ban.state.fence.set(true);
+            answered
+        } else {
+            let seed = amplification_event(&format!("{case}-seed"), host, &[389]);
+            let (status, seeded) = post(&ban.app, "/v1/events", seed).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{seeded}");
+            let id = seeded["mitigation_id"].as_str().unwrap().parse().unwrap();
+            let repo = Repository::new(ban.pool.clone());
+            let row = repo.get_mitigation(id).await.unwrap().unwrap();
+            let request = crate::domain::WithdrawalRequest::new(
+                &row,
+                false,
+                "operator",
+                "test",
+                "pending".into(),
+                false,
+            )
+            .unwrap();
+            repo.begin_withdrawal(&request, None).await.unwrap();
+            post(&ban.app, path, sent).await
+        };
+        assert_eq!(status, StatusCode::ACCEPTED, "{case}: {answer}");
+        let result = if batch {
+            &answer["results"][0]
+        } else {
+            &answer
+        };
+        let created = result["mitigation_ids"].as_array().unwrap().len();
+        assert_eq!(created, 2, "{case}: {answer}");
+        assert_eq!(result["warning"], RESEND_NOTICE, "{case}: {answer}");
+        let warnings = partial_warnings(&logs);
+        assert_eq!(warnings.len(), 1, "{case}: {}", logs.text());
+        let cause = if case.starts_with("fence") {
+            "controller is in standby"
+        } else {
+            "mitigation changed during detector admission"
+        };
+        for part in [RESEND_NOTICE, cause] {
+            assert!(warnings[0].contains(part), "{case}: {part}: {warnings:?}");
+        }
+        settled(&ban).await;
+        // Without its fence the controller cannot write the outcome row.
+        let (_, _, reason, ids) = event_row(&ban.pool, case).await.unwrap();
+        assert_eq!(ids.len(), 2, "{case}");
+        assert_eq!(
+            reason.is_some_and(|reason| reason.contains(RESEND_NOTICE)),
+            case.starts_with("pending"),
+            "{case}"
+        );
+        let (status, answer) = post(&ban.app, "/v1/events", body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{case}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn partial_ban_warning_leaves_out_refused_rules_and_fits_events_without_an_id() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let mut settings = ban_settings();
+    settings.quotas.max_active_per_customer = 1;
+    let ban = fixture(settings).await;
+    let seed = "CREATE FUNCTION refuse_rule() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN IF NEW.match_json LIKE '%123%' THEN
+             RAISE EXCEPTION 'seeded rule failure'; END IF; RETURN NEW; END $$;
+         CREATE TRIGGER refuse_rule BEFORE INSERT ON mitigations
+           FOR EACH ROW EXECUTE FUNCTION refuse_rule();";
+    sqlx::raw_sql(seed).execute(&ban.pool).await.unwrap();
+    // One rule fails on the database, one is created and the quota refuses one.
+    let body = amplification_event("partial-quota", "203.0.113.80", &[123, 389, 1900]);
+    let (status, answer) = post(&ban.app, "/v1/events", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["rules"][1]["outcome"], "created", "{answer}");
+    assert_eq!(answer["rules"][2]["quota_type"], "customer", "{answer}");
+    assert_eq!(answer["warning"], RESEND_NOTICE, "{answer}");
+    sqlx::raw_sql("UPDATE mitigations SET status = 'withdrawn'")
+        .execute(&ban.pool)
+        .await
+        .unwrap();
+
+    let mut body = amplification_event("unused", "203.0.113.81", &[123, 389]);
+    body.as_object_mut().unwrap().remove("event_id");
+    let (status, answer) = post(&ban.app, "/v1/events", body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(
+        answer["warning"],
+        "1 rule(s) not confirmed as created or extended; create them by hand or send the event again",
+        "{answer}"
+    );
+    // What the notice says is true: the same event is admitted again.
+    sqlx::raw_sql(
+        "DROP TRIGGER refuse_rule ON mitigations; UPDATE mitigations SET status = 'withdrawn'",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    let (status, answer) = post(&ban.app, "/v1/events", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["rules"][0]["outcome"], "created", "{answer}");
 }
 
 #[tokio::test]

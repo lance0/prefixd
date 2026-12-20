@@ -286,8 +286,8 @@ pub struct AlertmanagerAlertResult {
     /// Error message (if processing failed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Present on partial multi-rule admission when at least one rule was not
-    /// created due to a database failure or budget timeout.
+    /// Present when a ban created or extended at least one rule and another one
+    /// failed with a server error. Says how many, and what a resend does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -893,7 +893,8 @@ fn classify_fastnetmon(
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
         (status = 422, description = "Guardrail refusal, including every detector prefix admission check"),
-        (status = 503, description = "An unban's delete failed or is ambiguous; the intent is pending and a resend is safe"),
+        (status = 500, description = "An unexpected server error, such as a stored row that cannot be decoded"),
+        (status = 503, description = "The database failed or ran out of time, the controller is in standby or draining, or an unban's delete is unconfirmed. A resend is safe"),
     )
 )]
 pub async fn ingest_fastnetmon(
@@ -1203,8 +1204,8 @@ pub struct WebhookEventResult {
     pub mitigation_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Present on partial multi-rule admission when at least one rule was not
-    /// created due to a database failure or budget timeout.
+    /// Present when a ban created or extended at least one rule and another one
+    /// failed with a server error. Says how many, and what a resend does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -1992,7 +1993,7 @@ async fn recompute_group_aggregates(state: &Arc<AppState>, group_id: Uuid) -> Re
     updated.corroboration_met = new_met;
     state
         .repo
-        .update_signal_group(&updated)
+        .update_signal_group(&updated, None)
         .await
         .map_err(AppError)?;
     Ok(())

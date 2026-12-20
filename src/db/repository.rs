@@ -293,34 +293,6 @@ impl Repository {
         Ok(())
     }
 
-    /// Returns whether the membership is new.
-    async fn insert_corroborator_on(
-        connection: &mut PgConnection,
-        group_id: Uuid,
-        signal: &CorroboratingSignal,
-    ) -> Result<bool> {
-        let result = sqlx::query(
-            r#"
-            INSERT INTO signal_group_events (
-                group_id, event_id, source_weight, is_corroborating,
-                corroborator_signal_id, corroborator_source, corroborator_confidence,
-                corroborator_ingested_at
-            )
-            VALUES ($1, $2, $3, true, $2, $4, $5, $6)
-            ON CONFLICT (group_id, event_id) DO NOTHING
-            "#,
-        )
-        .bind(group_id)
-        .bind(signal.signal_id)
-        .bind(signal.weight)
-        .bind(&signal.source)
-        .bind(signal.confidence)
-        .bind(signal.ingested_at)
-        .execute(connection)
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
-
     async fn insert_withdrawal_on(
         connection: &mut PgConnection,
         request: &WithdrawalRequest,
@@ -3283,7 +3255,11 @@ impl RepositoryTrait for Repository {
 
     // ── Signal groups ──────────────────────────────────────────────────
 
-    async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup> {
+    async fn insert_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<SignalGroup> {
         let (tx, current, expired) = self
             .prepare_write(
                 "insert_signal_group",
@@ -3358,7 +3334,7 @@ impl RepositoryTrait for Repository {
             "insert_signal_group",
             CommitContext::SignalGroup(current.group_id),
             tx,
-            None,
+            fence,
         )
         .await?;
         if let Some(group) = expired {
@@ -3367,7 +3343,11 @@ impl RepositoryTrait for Repository {
         Ok(current)
     }
 
-    async fn update_signal_group(&self, group: &SignalGroup) -> Result<()> {
+    async fn update_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
         let tx = self
             .prepare_write(
                 "update_signal_group",
@@ -3419,7 +3399,7 @@ impl RepositoryTrait for Repository {
             "update_signal_group",
             CommitContext::SignalGroup(group.group_id),
             tx,
-            None,
+            fence,
         )
         .await
     }
@@ -3467,6 +3447,7 @@ impl RepositoryTrait for Repository {
         group_id: Uuid,
         event_id: Uuid,
         source_weight: f32,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<bool> {
         let (tx, inserted) = self
             .prepare_write(
@@ -3495,7 +3476,7 @@ impl RepositoryTrait for Repository {
             "add_event_to_group",
             CommitContext::SignalGroup(group_id),
             tx,
-            None,
+            fence,
         )
         .await?;
         Ok(inserted)
@@ -3666,33 +3647,86 @@ impl RepositoryTrait for Repository {
         group_id: Uuid,
         signal: &CorroboratingSignal,
     ) -> Result<bool> {
-        Self::insert_corroborator_on(&mut *self.pool.acquire().await?, group_id, signal).await
+        let result = sqlx::query(
+            r#"
+            INSERT INTO signal_group_events (
+                group_id, event_id, source_weight, is_corroborating,
+                corroborator_signal_id, corroborator_source, corroborator_confidence,
+                corroborator_ingested_at
+            )
+            VALUES ($1, $2, $3, true, $2, $4, $5, $6)
+            ON CONFLICT (group_id, event_id) DO NOTHING
+            "#,
+        )
+        .bind(group_id)
+        .bind(signal.signal_id)
+        .bind(signal.weight)
+        .bind(&signal.source)
+        .bind(signal.confidence)
+        .bind(signal.ingested_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
     }
 
-    async fn attach_corroborator_to_group(
+    async fn attach_corroborators_to_group(
         &self,
         group_id: Uuid,
-        signal: &CorroboratingSignal,
+        signals: &[CorroboratingSignal],
         fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<bool> {
+    ) -> Result<Vec<String>> {
+        let ids: Vec<Uuid> = signals.iter().map(|s| s.signal_id).collect();
+        let weights: Vec<f32> = signals.iter().map(|s| s.weight).collect();
+        let sources: Vec<&str> = signals.iter().map(|s| s.source.as_str()).collect();
+        let confidences: Vec<Option<f32>> = signals.iter().map(|s| s.confidence).collect();
+        let ingested: Vec<_> = signals.iter().map(|s| s.ingested_at).collect();
         let (tx, attached) = self
             .prepare_write(
-                "attach_corroborator_to_group",
+                "attach_corroborators_to_group",
                 false,
                 "corroborator attachment timed out",
                 async |db| {
                     let mut tx = db.write_transaction(3000, 4000).await?;
-                    let attached = Self::insert_corroborator_on(&mut tx, group_id, signal).await?;
+                    // Both statements lock in signal order, so two controllers
+                    // that attach the same signals cannot deadlock.
+                    let attached: Vec<String> = sqlx::query_scalar(
+                        r#"
+                        INSERT INTO signal_group_events (
+                            group_id, event_id, source_weight, is_corroborating,
+                            corroborator_signal_id, corroborator_source, corroborator_confidence,
+                            corroborator_ingested_at
+                        )
+                        SELECT $1, s.id, s.weight, true, s.id, s.source, s.confidence, s.ingested_at
+                        FROM UNNEST($2::uuid[], $3::real[], $4::text[], $5::real[], $6::timestamptz[])
+                            AS s(id, weight, source, confidence, ingested_at)
+                        ORDER BY s.id
+                        ON CONFLICT (group_id, event_id) DO NOTHING
+                        RETURNING corroborator_source
+                        "#,
+                    )
+                    .bind(group_id)
+                    .bind(&ids)
+                    .bind(&weights)
+                    .bind(&sources)
+                    .bind(&confidences)
+                    .bind(&ingested)
+                    .fetch_all(&mut *tx)
+                    .await?;
                     // Also when the membership exists, so a retry repairs a
                     // back-reference that an earlier version left out.
                     sqlx::query(
                         r#"
-                        UPDATE corroborating_signals
-                        SET attached_group_ids = array_append(attached_group_ids, $2)
-                        WHERE signal_id = $1 AND NOT ($2 = ANY(attached_group_ids))
+                        WITH locked AS (
+                            SELECT signal_id FROM corroborating_signals
+                            WHERE signal_id = ANY($1) AND NOT ($2 = ANY(attached_group_ids))
+                            ORDER BY signal_id FOR UPDATE
+                        )
+                        UPDATE corroborating_signals cs
+                        SET attached_group_ids = array_append(cs.attached_group_ids, $2)
+                        FROM locked WHERE cs.signal_id = locked.signal_id
                         "#,
                     )
-                    .bind(signal.signal_id)
+                    .bind(&ids)
                     .bind(group_id)
                     .execute(&mut *tx)
                     .await?;
@@ -3701,7 +3735,7 @@ impl RepositoryTrait for Repository {
             )
             .await?;
         self.commit_prepared(
-            "attach_corroborator_to_group",
+            "attach_corroborators_to_group",
             CommitContext::SignalGroup(group_id),
             tx,
             fence,

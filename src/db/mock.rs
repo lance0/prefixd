@@ -2863,7 +2863,14 @@ impl RepositoryTrait for MockRepository {
 
     // ── Signal groups ──────────────────────────────────────────────────
 
-    async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup> {
+    async fn insert_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<SignalGroup> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         let mut groups = self.signal_groups.lock().unwrap();
         let existing = groups.iter().position(|g| {
             g.victim_ip == group.victim_ip
@@ -2886,7 +2893,14 @@ impl RepositoryTrait for MockRepository {
         Ok(group.clone())
     }
 
-    async fn update_signal_group(&self, group: &SignalGroup) -> Result<()> {
+    async fn update_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         let mut groups = self.signal_groups.lock().unwrap();
         if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) {
             if group.status == SignalGroupStatus::Resolved {
@@ -2921,7 +2935,11 @@ impl RepositoryTrait for MockRepository {
         group_id: Uuid,
         event_id: Uuid,
         source_weight: f32,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<bool> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         let mut links = self.signal_group_events.lock().unwrap();
         if links
             .iter()
@@ -3065,38 +3083,29 @@ impl RepositoryTrait for MockRepository {
         Ok(true)
     }
 
-    async fn attach_corroborator_to_group(
+    async fn attach_corroborators_to_group(
         &self,
         group_id: Uuid,
-        signal: &CorroboratingSignal,
+        signals: &[CorroboratingSignal],
         fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<bool> {
+    ) -> Result<Vec<String>> {
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
-        let mut links = self.signal_group_events.lock().unwrap();
-        let mut cache = self.corroborating_signals.lock().unwrap();
-        let attached = if links
-            .iter()
-            .any(|(gid, eid, _, _, _, _, _)| *gid == group_id && *eid == signal.signal_id)
-        {
-            false
-        } else {
-            links.push((
-                group_id,
-                signal.signal_id,
-                signal.weight,
-                true,
-                Some(signal.source.clone()),
-                signal.confidence,
-                Some(signal.ingested_at),
-            ));
-            true
-        };
-        if let Some(s) = cache.iter_mut().find(|s| s.signal_id == signal.signal_id)
-            && !s.attached_group_ids.contains(&group_id)
-        {
-            s.attached_group_ids.push(group_id);
+        let mut attached = Vec::new();
+        for signal in signals {
+            if self
+                .add_corroborator_event_to_group(group_id, signal)
+                .await?
+            {
+                attached.push(signal.source.clone());
+            }
+            let mut cache = self.corroborating_signals.lock().unwrap();
+            if let Some(cached) = cache.iter_mut().find(|s| s.signal_id == signal.signal_id)
+                && !cached.attached_group_ids.contains(&group_id)
+            {
+                cached.attached_group_ids.push(group_id);
+            }
         }
         Ok(attached)
     }

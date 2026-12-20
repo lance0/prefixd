@@ -351,12 +351,16 @@ each rule a ban evaluated, in admission priority order, with `outcome` `created`
 evaluated, for example on the unban path or with no playbook.
 
 `warning` is present when a ban created or extended at least one rule and
-another one failed on the database. It gives the number of rules that were not
-confirmed. The missing rules are not created by a resend of the same event;
-create them by hand or send a new event ID. A rule counted there may still
-exist, for example when only the commit acknowledgment was lost, so check the
-active mitigations first. The stored `outcome_reason` and a server warning say
-the same. `POST /v1/events/batch`, `POST /v1/signals/alertmanager` and
+another one failed with a server error: the database failed, a withdrawal is
+pending at the rule's route, or the controller lost its fence. It gives the
+number of rules that failed this way; a rule that a quota or guardrail refused
+is only in `rules`. The missing rules are not created by a resend of the same
+event; create them by hand or send a new event ID. For an event without an
+`event_id`, send the event again. A rule counted there may still exist, for
+example when only the commit acknowledgment was lost, so check the active
+mitigations first. The stored `outcome_reason` and a server warning say the
+same; a controller that lost its fence cannot update `outcome_reason`.
+`POST /v1/events/batch`, `POST /v1/signals/alertmanager` and
 `POST /v1/signals/webhook/{name}` return `warning` on each result.
 
 **Database limit:** all rules of one ban share five seconds of database work
@@ -364,13 +368,23 @@ under the lifecycle lock: the lookup by event ID, ownership, safelist and quota
 reads, the event insert, correlation, and creating or extending the rules. The
 last second is kept for the audit of a blackhole's add and for the event
 outcome. Authentication, waiting for the lifecycle lock, `COMMIT` and speaker
-calls are outside this limit. A ban that runs out of time before it created or
-extended a rule returns `500` (`503` from the Alertmanager and webhook routes)
-and announces nothing; send the same event ID again. If the answer is then
-`409`, the event already has a mitigation. A controller that loses its fence
-before the event is stored returns `503` and stores nothing. Audit entries for
-refused events and rules are written after the lock is released and together
-wait at most two seconds; a server warning reports any that were not confirmed.
+calls are outside this limit. Audit entries for refused events and rules are
+written after the lock is released and together wait at most two seconds; a
+server warning reports any that were not confirmed.
+
+**Retrying a ban:** a ban that fails on the database before it created or
+extended a rule returns `503` on every ban route, whether the database failed or
+ran out of time. Send the same event ID again. If the answer is then `409`, the
+event already has a mitigation, for example because only the commit
+acknowledgment was lost. `POST /v1/events/batch` answers `207` instead and marks
+the item `rejected`; send that item again. A controller that loses its fence also
+returns `503`. A stored row that cannot be decoded returns `500` from
+`POST /v1/events` and `POST /v1/signals/fastnetmon`, and a resend does not help.
+
+A sender without an `event_id` can resend after `503` too. Each attempt is a new
+event, which can be stored again and counts again in correlation, but it never
+creates a second rule for the same match: a rule that exists is extended. Send
+an `event_id` to avoid the extra events.
 
 #### UDP amplification
 
@@ -587,6 +601,8 @@ add reports `"announcement_outcome": "unconfirmed"` as above.
 | 409 | Duplicate event, or in enforced mode the rule is owned by a dry-run mitigation (when every rule is refused before admission, the event is not stored); for a blackhole, a pending withdrawal or an untracked local route at the prefix; for a FlowSpec rule, another injection owner, or none, holding its match at the speaker |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, blackhole source allowlist, VPN scope capability and victim checks, etc.) |
 | 429 | Rate limited |
+| 500 | An unexpected server error, such as a stored row that cannot be decoded |
+| 503 | A ban failed on the database, a mitigation or pending withdrawal changed during admission, the controller is in standby or draining, or an unban is incomplete. Resend the same event ID |
 
 A refused event that was stored records its [outcome](#event-outcomes). A
 guardrail or conflict refusal of a valid event, stored or not, also writes a
@@ -657,7 +673,7 @@ success: if some events fail, the rest are still processed. Each result's
 | Status | Meaning |
 |--------|---------|
 | 202 | All events accepted |
-| 207 | Partial success (some rejected) |
+| 207 | At least one event was rejected, also when its ban failed on the database; that item is marked `rejected` and can be sent again |
 | 400 | Empty batch or exceeds 100 event limit |
 | 401 | Authentication required |
 
@@ -784,7 +800,7 @@ rule of a partial admission and is otherwise `null`.
 | `not_recorded` | Stored before outcomes were recorded, by an older controller after a downgrade, or processing did not finish |
 
 A client-error reason repeats the error the detector received. A server error
-is summarized as its HTTP status, for example `500 Internal Server Error; see
+is summarized as its HTTP status, for example `503 Service Unavailable; see
 controller logs`, so storage and speaker details never reach the event list.
 An outcome value this controller does not recognize reads as `not_recorded`.
 
@@ -2180,7 +2196,7 @@ The response uses the same `EventResponse` shape as `POST /v1/events` for compat
 | 401 | Authentication required |
 | 403 | The credential is not bound to `fastnetmon` (host alert) or `fastnetmon-hostgroup` (total-hostgroup alert) |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, detector prefix admission) |
-| 503 | An unban's delete failed or is ambiguous; the intent is pending and a resend is safe |
+| 503 | A ban [failed on the database](#ingest-attack-event), the controller is in standby or draining, or an unban's delete failed or is ambiguous and its intent is pending. A resend is safe, also for a host alert without `attack_uuid` |
 
 **Total-hostgroup alerts:**
 

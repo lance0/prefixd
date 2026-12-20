@@ -2060,7 +2060,7 @@ async fn signal_group_sweep_and_insert_report_each_timeout_once() {
         };
         let mut old = CorrelationEngine::create_group("203.0.113.10", vector, 0);
         old.source_count = 3;
-        ctx.repo.insert_signal_group(&old).await.unwrap();
+        ctx.repo.insert_signal_group(&old, None).await.unwrap();
         let new = CorrelationEngine::create_group(&old.victim_ip, vector, 300);
         let new_id = new.group_id;
         let mut lock = ctx.pool.begin().await.unwrap();
@@ -2075,7 +2075,7 @@ async fn signal_group_sweep_and_insert_report_each_timeout_once() {
             tokio::spawn(async move {
                 if insert {
                     assert_eq!(
-                        repo.insert_signal_group(&new).await.unwrap().group_id,
+                        repo.insert_signal_group(&new, None).await.unwrap().group_id,
                         new_id
                     );
                 } else {
@@ -2091,7 +2091,7 @@ async fn signal_group_sweep_and_insert_report_each_timeout_once() {
         a.await.unwrap();
         b.await.unwrap();
         // A confidence refresh that read the old group before expiry must not reopen it.
-        ctx.repo.update_signal_group(&old).await.unwrap();
+        ctx.repo.update_signal_group(&old, None).await.unwrap();
         ctx.repo.expire_signal_groups().await.unwrap();
         assert_eq!(
             ctx.repo
@@ -2142,9 +2142,9 @@ async fn signal_group_deadline_uses_store_time_not_the_next_ban_timestamp() {
         &MockRepository::new() as &dyn RepositoryTrait,
     ] {
         let old = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
-        repo.insert_signal_group(&old).await.unwrap();
+        repo.insert_signal_group(&old, None).await.unwrap();
         // A duplicate primary key makes replacement fail. Expiry must roll back too.
-        assert!(repo.insert_signal_group(&old).await.is_err());
+        assert!(repo.insert_signal_group(&old, None).await.is_err());
         assert_eq!(
             repo.get_signal_group(old.group_id)
                 .await
@@ -2154,12 +2154,15 @@ async fn signal_group_deadline_uses_store_time_not_the_next_ban_timestamp() {
             SignalGroupStatus::Open
         );
         let current = CorrelationEngine::create_group(&old.victim_ip, &old.vector, 300);
-        repo.insert_signal_group(&current).await.unwrap();
+        repo.insert_signal_group(&current, None).await.unwrap();
         let mut ahead = CorrelationEngine::create_group(&old.victim_ip, &old.vector, 300);
         ahead.created_at += chrono::Duration::hours(1);
         ahead.window_expires_at += chrono::Duration::hours(1);
         assert_eq!(
-            repo.insert_signal_group(&ahead).await.unwrap().group_id,
+            repo.insert_signal_group(&ahead, None)
+                .await
+                .unwrap()
+                .group_id,
             current.group_id
         );
         assert_eq!(repo.count_open_groups().await.unwrap(), 1);
@@ -2181,7 +2184,7 @@ async fn slow_controller_gets_a_full_signal_group_window_on_the_database_clock()
         prefixd::correlation::CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
     proposal.created_at -= chrono::Duration::hours(1);
     proposal.window_expires_at -= chrono::Duration::hours(1);
-    let stored = ctx.repo.insert_signal_group(&proposal).await.unwrap();
+    let stored = ctx.repo.insert_signal_group(&proposal, None).await.unwrap();
     ctx.repo.expire_signal_groups().await.unwrap();
     assert_eq!(
         stored.window_expires_at - stored.created_at,
@@ -2208,7 +2211,7 @@ async fn test_signal_group_insert_and_find() {
     let group = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
     let inserted = ctx
         .repo
-        .insert_signal_group(&group)
+        .insert_signal_group(&group, None)
         .await
         .expect("Failed to insert signal group");
 
@@ -2247,13 +2250,13 @@ async fn test_signal_group_concurrent_insert_returns_existing() {
 
     let inserted1 = ctx
         .repo
-        .insert_signal_group(&group1)
+        .insert_signal_group(&group1, None)
         .await
         .expect("Failed to insert group 1");
 
     let inserted2 = ctx
         .repo
-        .insert_signal_group(&group2)
+        .insert_signal_group(&group2, None)
         .await
         .expect("Failed to insert group 2");
 
@@ -2283,7 +2286,7 @@ async fn test_signal_group_truly_concurrent_insert_no_500() {
         let repo = repo.clone();
         handles.push(tokio::spawn(async move {
             let group = CorrelationEngine::create_group("203.0.113.99", "udp_flood", 300);
-            repo.insert_signal_group(&group).await
+            repo.insert_signal_group(&group, None).await
         }));
     }
 
@@ -2364,19 +2367,19 @@ async fn test_signal_group_add_events_and_list() {
 
     // Create signal group
     let group = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
-    let group = ctx.repo.insert_signal_group(&group).await.unwrap();
+    let group = ctx.repo.insert_signal_group(&group, None).await.unwrap();
 
     // Add events to group
     let added1 = ctx
         .repo
-        .add_event_to_group(group.group_id, event1.event_id, 1.0)
+        .add_event_to_group(group.group_id, event1.event_id, 1.0, None)
         .await
         .unwrap();
     assert!(added1);
 
     let added2 = ctx
         .repo
-        .add_event_to_group(group.group_id, event2.event_id, 0.8)
+        .add_event_to_group(group.group_id, event2.event_id, 0.8, None)
         .await
         .unwrap();
     assert!(added2);
@@ -2384,7 +2387,7 @@ async fn test_signal_group_add_events_and_list() {
     // Duplicate add should return false
     let dup = ctx
         .repo
-        .add_event_to_group(group.group_id, event1.event_id, 1.0)
+        .add_event_to_group(group.group_id, event1.event_id, 1.0, None)
         .await
         .unwrap();
     assert!(!dup);
@@ -2425,7 +2428,7 @@ async fn signal_group_dimension_lookup_uses_database_time() {
             .primary_dimensions
             .customer_ids
             .push("customer".into());
-        ctx.repo.insert_signal_group(&group).await.unwrap();
+        ctx.repo.insert_signal_group(&group, None).await.unwrap();
         let found = ctx
             .repo
             .find_open_groups_by_dimensions(&Some(group.vector), &probe)
@@ -2451,11 +2454,11 @@ async fn expired_signal_group_ignores_stale_refresh() {
         &MockRepository::new() as &dyn RepositoryTrait,
     ] {
         let mut stale = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
-        repo.insert_signal_group(&stale).await.unwrap();
+        repo.insert_signal_group(&stale, None).await.unwrap();
         repo.expire_signal_groups().await.unwrap();
         stale.source_count = 7;
         stale.derived_confidence = 0.75;
-        repo.update_signal_group(&stale).await.unwrap();
+        repo.update_signal_group(&stale, None).await.unwrap();
         let stored = repo
             .get_signal_group(stale.group_id)
             .await
@@ -2479,7 +2482,7 @@ async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor
     ] {
         for replace in [false, true] {
             let mut stale = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
-            repo.insert_signal_group(&stale).await.unwrap();
+            repo.insert_signal_group(&stale, None).await.unwrap();
             let mut refreshed = stale.clone();
             refreshed.source_count = 3;
             refreshed.derived_confidence = 0.75;
@@ -2489,11 +2492,11 @@ async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor
                 .primary_dimensions
                 .customer_ids
                 .push("customer".into());
-            repo.update_signal_group(&refreshed).await.unwrap();
+            repo.update_signal_group(&refreshed, None).await.unwrap();
 
             let next = CorrelationEngine::create_group(&stale.victim_ip, &stale.vector, 300);
             if replace {
-                repo.insert_signal_group(&next).await.unwrap();
+                repo.insert_signal_group(&next, None).await.unwrap();
             } else {
                 repo.expire_signal_groups().await.unwrap();
             }
@@ -2504,9 +2507,9 @@ async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor
             );
             stale.status = SignalGroupStatus::Resolved;
             stale.playbook_name = Some("stale".into());
-            repo.update_signal_group(&stale).await.unwrap();
+            repo.update_signal_group(&stale, None).await.unwrap();
             stale.status = SignalGroupStatus::Open;
-            repo.update_signal_group(&stale).await.unwrap();
+            repo.update_signal_group(&stale, None).await.unwrap();
             let stored = read().await.unwrap().unwrap();
             assert_eq!(stored.status, SignalGroupStatus::Resolved);
             assert_eq!(stored.source_count, 3);
@@ -2535,18 +2538,21 @@ async fn test_signal_group_update_and_get() {
     let ctx = TestContext::new().await;
 
     let group = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
-    let group = ctx.repo.insert_signal_group(&group).await.unwrap();
+    let group = ctx.repo.insert_signal_group(&group, None).await.unwrap();
 
     // Update the group
     let mut updated = group.clone();
     updated.derived_confidence = 0.85;
     updated.source_count = 3;
     updated.corroboration_met = true;
-    ctx.repo.update_signal_group(&updated).await.unwrap();
+    ctx.repo.update_signal_group(&updated, None).await.unwrap();
 
     let mut resolution = group.clone();
     resolution.status = SignalGroupStatus::Resolved;
-    ctx.repo.update_signal_group(&resolution).await.unwrap();
+    ctx.repo
+        .update_signal_group(&resolution, None)
+        .await
+        .unwrap();
 
     // Verify via get
     let fetched = ctx
@@ -2571,13 +2577,13 @@ async fn test_signal_group_list_with_filters() {
 
     // Create groups with different vectors
     let g1 = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
-    ctx.repo.insert_signal_group(&g1).await.unwrap();
+    ctx.repo.insert_signal_group(&g1, None).await.unwrap();
 
     let g2 = CorrelationEngine::create_group("203.0.113.10", "syn_flood", 300);
-    ctx.repo.insert_signal_group(&g2).await.unwrap();
+    ctx.repo.insert_signal_group(&g2, None).await.unwrap();
 
     let g3 = CorrelationEngine::create_group("203.0.113.11", "udp_flood", 300);
-    ctx.repo.insert_signal_group(&g3).await.unwrap();
+    ctx.repo.insert_signal_group(&g3, None).await.unwrap();
 
     // List all open groups
     let all = ctx
@@ -2642,8 +2648,8 @@ async fn test_signal_group_different_vectors_separate() {
     let g1 = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
     let g2 = CorrelationEngine::create_group("203.0.113.10", "syn_flood", 300);
 
-    let inserted1 = ctx.repo.insert_signal_group(&g1).await.unwrap();
-    let inserted2 = ctx.repo.insert_signal_group(&g2).await.unwrap();
+    let inserted1 = ctx.repo.insert_signal_group(&g1, None).await.unwrap();
+    let inserted2 = ctx.repo.insert_signal_group(&g2, None).await.unwrap();
 
     // Should be different groups
     assert_ne!(inserted1.group_id, inserted2.group_id);
@@ -3430,7 +3436,11 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
     }
     let group =
         prefixd::correlation::CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
-    context.repo.insert_signal_group(&group).await.unwrap();
+    context
+        .repo
+        .insert_signal_group(&group, None)
+        .await
+        .unwrap();
     for (external_id, age_days) in [
         ("old-ingestion", 8),
         ("recent-ingestion", 1),
@@ -3467,7 +3477,7 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
             "old-group-event" => {
                 context
                     .repo
-                    .add_event_to_group(group.group_id, event.event_id, 1.0)
+                    .add_event_to_group(group.group_id, event.event_id, 1.0, None)
                     .await
                     .unwrap();
             }
@@ -5716,7 +5726,7 @@ async fn test_signal_group_reads_propagate_corrupt_dimensions() {
 
     let ctx = TestContext::new().await;
     let group = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 3600);
-    ctx.repo.insert_signal_group(&group).await.unwrap();
+    ctx.repo.insert_signal_group(&group, None).await.unwrap();
     sqlx::query("UPDATE signal_groups SET primary_dimensions = 'null'::jsonb WHERE group_id = $1")
         .bind(group.group_id)
         .execute(&ctx.pool)
@@ -5738,7 +5748,7 @@ async fn test_signal_group_reads_propagate_corrupt_dimensions() {
             .is_err()
     );
     // Joining a group must not manufacture dimensions.
-    assert!(ctx.repo.insert_signal_group(&group).await.is_err());
+    assert!(ctx.repo.insert_signal_group(&group, None).await.is_err());
     sqlx::query("UPDATE signal_groups SET window_expires_at = NOW() - interval '1 second' WHERE group_id = $1")
         .bind(group.group_id).execute(&ctx.pool).await.unwrap();
     assert!(ctx.repo.expire_signal_groups().await.is_err());
@@ -12170,7 +12180,7 @@ mod admission_retirement_tests {
             let response = app.oneshot(detector_request(event_id, ip)).await.unwrap();
             let status = response.status();
             let body = creation_json(response).await;
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{kind}: {body}");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {body}");
             assert_eq!(
                 body["error"],
                 "The database could not complete the request; check the current state before retrying.",

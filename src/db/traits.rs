@@ -668,9 +668,18 @@ pub trait RepositoryTrait: Send + Sync {
 
     // Signal groups (correlation engine)
     /// Join the live group for this key or atomically expire its predecessor and insert.
-    async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup>;
+    /// `fence` is checked immediately before COMMIT, here and below.
+    async fn insert_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<SignalGroup>;
     /// Refresh open groups only. Resolution changes only status and wins over expiry.
-    async fn update_signal_group(&self, group: &SignalGroup) -> Result<()>;
+    async fn update_signal_group(
+        &self,
+        group: &SignalGroup,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()>;
     /// Get a signal group by ID.
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>>;
     /// Find an open signal group matching (victim_ip, vector) whose window hasn't expired.
@@ -689,6 +698,7 @@ pub trait RepositoryTrait: Send + Sync {
         group_id: Uuid,
         event_id: Uuid,
         source_weight: f32,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<bool>;
     /// List events belonging to a signal group, with denormalized source/confidence/ingested_at.
     async fn list_signal_group_events(&self, group_id: Uuid) -> Result<Vec<SignalGroupEvent>>;
@@ -724,16 +734,16 @@ pub trait RepositoryTrait: Send + Sync {
         group_id: Uuid,
         signal: &crate::correlation::CorroboratingSignal,
     ) -> Result<bool>;
-    /// Atomically attach a cached corroborating signal to a signal group and
-    /// record `group_id` in the signal's `attached_group_ids` back-reference
-    /// in one transaction (ADR 038). Returns true when a new membership row
-    /// was inserted; the back-reference is always kept consistent on retry.
-    async fn attach_corroborator_to_group(
+    /// Attach cached corroborating signals to a signal group and record
+    /// `group_id` in each signal's `attached_group_ids`, all in one transaction
+    /// (ADR 038). Returns the source of every new membership. The
+    /// back-reference is also repaired where the membership already exists.
+    async fn attach_corroborators_to_group(
         &self,
         group_id: Uuid,
-        signal: &crate::correlation::CorroboratingSignal,
+        signals: &[crate::correlation::CorroboratingSignal],
         fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<bool>;
+    ) -> Result<Vec<String>>;
     /// Returns true if the group has at least one `is_corroborating=false`
     /// event (a primary event). Used to enforce the ADR 021 invariant that
     /// groups of only corroborators cannot trigger mitigations.

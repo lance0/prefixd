@@ -74,27 +74,40 @@ inventory, playbook and correlation configuration are in memory.
 
 The lookup by event ID locks the row so that a retry waits for an earlier
 admission's commit. It writes nothing and has no commit of its own. The event
-insert checks the fence immediately before `COMMIT`: a lost fence answers `503`
-and stores nothing. The outcome write limits its preparation, not its `COMMIT`.
+insert and every correlation write check the fence immediately before `COMMIT`:
+a lost fence answers `503` and does not store that step. The outcome write
+limits its preparation, not its `COMMIT`.
+
+A ban that fails on the database answers `503` on every route, like an unban.
+Detectors resend on `503` and may treat `500` as final. The bundled FastNetMon
+script does, and FastNetMon runs it once per ban. A stored row that cannot be
+decoded keeps `500` on `/v1/events` and FastNetMon, because a resend cannot help.
 
 A failed or timed-out correlation step fails the ban, so a ban never skips
 required corroboration. This covers storing the group, its dimensions and
 playbook, the event's membership, matching and attaching corroborators, reading
-the members and saving the confidence. Resolving the group after an admission
-is best effort and only logged.
+the members and saving the confidence. All matching corroborators are attached
+in one transaction, or none. Resolving the group after an admission is best
+effort and only logged.
 
-When a rule fails on the database, the ban still tries the rules after it with
-the time that is left. If at least one rule was created or extended, the answer
-stays `202` and the event ID stays a duplicate. The response, the stored
-outcome reason and a server warning give the number of rules that were not
-confirmed and say that a resend of the same event does not create them. If no
-rule was, the ban fails and the same event ID can be sent again, unless a rule
-was saved and its commit acknowledgment was lost.
+When a rule fails with a server error, the ban still tries the rules after it
+with the time that is left. Besides the database, that includes a lost fence and
+a pending withdrawal at the rule's route. If at least one rule was created or
+extended, the answer stays `202` and the event ID stays a duplicate. The
+response, the stored outcome reason and a server warning give the number of
+rules that failed this way and say that a resend of the same event does not
+create them. Rules that a quota or guardrail refused are not counted. A
+controller that lost its fence cannot store the reason; the response and the
+warning still carry it. If no rule was created or extended, the ban fails and
+the same event ID can be sent again, unless a rule was saved and its commit
+acknowledgment was lost.
 
 Refusal audits are written after the mutex is released, under one limit of two
 seconds for all of them. They are best-effort evidence and the request waits
 for them, so this limit is the one exception that also covers `COMMIT`. A
-warning reports entries that were not confirmed; they may still have landed.
+warning reports entries that were not confirmed; they may still have landed. An
+entry can also commit just after the fence is lost. That is accepted: the
+refusal happened while the fence was held, and the entry is append-only evidence.
 
 Keep stricter deadlines. Lifetime extension has five seconds from before it
 queues for the mutex through preparation. The scrubber's four-second pass

@@ -204,8 +204,8 @@ pub struct EventResponse {
     /// Omitted when no rule was evaluated.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<EventRuleOutcome>,
-    /// Present on partial multi-rule admission when at least one rule was not
-    /// created due to a database failure or budget timeout.
+    /// Present when a ban created or extended at least one rule and another one
+    /// failed with a server error. Says how many, and what a resend does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -811,6 +811,8 @@ pub struct WithdrawRequest {
         (status = 403, description = "The credential is not bound to the body `source`: an ingest token bound to another source, an Operator or a Viewer"),
         (status = 409, description = "Duplicate event"),
         (status = 422, description = "Guardrail rejection"),
+        (status = 500, description = "An unexpected server error, such as a stored row that cannot be decoded"),
+        (status = 503, description = "The database failed or ran out of time, the controller is in standby or draining, or an unban's delete is unconfirmed. Resend the same event ID"),
     )
 )]
 pub async fn ingest_event(
@@ -1826,7 +1828,8 @@ pub(crate) async fn handle_ban(
         &mut trace,
         &turn,
     )
-    .await;
+    .await
+    .map_err(|AppError(error)| AppError(ban_storage_error(error)));
     let Some(event) = &trace.event else {
         return result;
     };
@@ -1866,6 +1869,33 @@ pub(crate) async fn handle_ban(
         turn.ensure().map_err(AppError)?;
     }
     result
+}
+
+/// Detectors resend on `503` but may treat `500` as final, so a ban that fails
+/// on the database leaves here as `503`. A stored row that cannot be decoded
+/// will not decode on a resend either and keeps `500`. The driver error is
+/// logged here, once, because every answer hides it.
+fn ban_storage_error(error: PrefixdError) -> PrefixdError {
+    log_database_error(&error, "detector ban");
+    match error {
+        PrefixdError::Database(sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
+            PrefixdError::Internal("a stored row could not be decoded; see controller logs".into())
+        }
+        PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded => {
+            PrefixdError::BanStorageUnavailable
+        }
+        error => error,
+    }
+}
+
+/// The error a ban without an admitted rule answers: the first one that a resend
+/// can overcome, then the first server error, then the first refusal.
+fn ban_failure_rank(error: &PrefixdError) -> u8 {
+    match error.status_code() {
+        StatusCode::SERVICE_UNAVAILABLE => 0,
+        status if status.is_server_error() => 1,
+        _ => 2,
+    }
 }
 
 /// Audit an unban's guardrail or conflict refusal; other errors are not
@@ -2184,28 +2214,17 @@ async fn admit_ban(
     let mut owners = Vec::new();
     if let Ok(decision) = &decision {
         for intent in &decision.intents {
-            owners.push(rule_owner(&state, repo, intent).await);
+            let owner = rule_owner(&state, repo, intent).await;
+            owners.push(owner.map_err(ban_storage_error));
         }
-        if !owners.is_empty() && owners.iter().all(Result::is_err) {
-            // With no admitted rule, a transient refusal must remain retryable.
-            let index = owners
-                .iter()
-                .position(|owner| {
-                    owner
-                        .as_ref()
-                        .is_err_and(|error| error.status_code().is_server_error())
-                })
-                .unwrap_or(0);
-            if let Err(returned) = owners.swap_remove(index) {
-                for error in owners {
-                    if let Err(error) = error
-                        && error.status_code().is_server_error()
-                    {
-                        log_server_error(&error, "event rule owner lookup");
-                    }
-                }
-                return Err(AppError(returned));
-            }
+        // With no admitted rule, a transient refusal must remain retryable.
+        if owners.iter().all(Result::is_err)
+            && let Some(error) = owners
+                .drain(..)
+                .filter_map(Result::err)
+                .min_by_key(ban_failure_rank)
+        {
+            return Err(AppError(error));
         }
     }
 
@@ -2349,7 +2368,7 @@ async fn admit_ban(
         new_group.playbook_name = matching_playbook.map(|p| p.name.clone());
         turn.ensure().map_err(AppError)?;
         let group = repo
-            .insert_signal_group(&new_group)
+            .insert_signal_group(&new_group, Some(turn.held()))
             .await
             .map_err(AppError)?;
 
@@ -2381,7 +2400,9 @@ async fn admit_ban(
         }
         if dims_changed || playbook_changed {
             turn.ensure().map_err(AppError)?;
-            repo.update_signal_group(&group).await.map_err(AppError)?;
+            repo.update_signal_group(&group, Some(turn.held()))
+                .await
+                .map_err(AppError)?;
         }
 
         let is_new_group = group.group_id == new_group.group_id;
@@ -2395,13 +2416,18 @@ async fn admit_ban(
         let source_weight = correlation_config.source_weight(&event.source);
         turn.ensure().map_err(AppError)?;
         let _ = repo
-            .add_event_to_group(group.group_id, event.event_id, source_weight)
+            .add_event_to_group(
+                group.group_id,
+                event.event_id,
+                source_weight,
+                Some(turn.held()),
+            )
             .await
             .map_err(AppError)?;
 
         // Drain any cached corroborating signals whose dimensions match this
-        // event's dimensions and vector. Attach them to the group and record
-        // the back-reference on the signal in one transaction (ADR 038).
+        // event's dimensions and vector. Attach them all to the group and
+        // record the back-references in one transaction (ADR 038).
         let event_dims = {
             let mut d = crate::correlation::EventDimensions::default();
             d.add_pop(&state.settings.pop);
@@ -2417,31 +2443,28 @@ async fn admit_ban(
             d
         };
         if !event_dims.is_empty() {
-            let matches = repo
+            let mut matches = repo
                 .find_matching_corroborators(&vector_str, &event_dims, Utc::now())
                 .await
                 .map_err(AppError)?;
-            for sig in &matches {
-                let declared = correlation_config.match_dimensions(&sig.source);
-                if !CorrelationEngine::corroborator_matches_declared(
-                    sig,
-                    &group.vector,
-                    &event_dims,
-                    declared,
-                ) {
-                    continue;
-                }
-                if sig.attached_group_ids.contains(&group.group_id) {
-                    continue;
-                }
+            matches.retain(|sig| {
+                !sig.attached_group_ids.contains(&group.group_id)
+                    && CorrelationEngine::corroborator_matches_declared(
+                        sig,
+                        &group.vector,
+                        &event_dims,
+                        correlation_config.match_dimensions(&sig.source),
+                    )
+            });
+            if !matches.is_empty() {
                 turn.ensure().map_err(AppError)?;
                 let attached = repo
-                    .attach_corroborator_to_group(group.group_id, sig, Some(turn.held()))
+                    .attach_corroborators_to_group(group.group_id, &matches, Some(turn.held()))
                     .await
                     .map_err(AppError)?;
-                if attached {
+                for source in attached {
                     crate::observability::metrics::CORROBORATOR_ATTACHED_TOTAL
-                        .with_label_values(&[&sig.source])
+                        .with_label_values(&[&source])
                         .inc();
                 }
             }
@@ -2485,7 +2508,7 @@ async fn admit_ban(
         updated_group.source_count = source_count;
         updated_group.corroboration_met = corroboration_met;
         turn.ensure().map_err(AppError)?;
-        repo.update_signal_group(&updated_group)
+        repo.update_signal_group(&updated_group, Some(turn.held()))
             .await
             .map_err(AppError)?;
 
@@ -2621,10 +2644,7 @@ async fn admit_ban(
     // Each rule is admitted on its own, in policy priority order (ADR 028): every
     // admitted rule is narrower than the all-UDP alternative and stands alone.
     let mut rules = Vec::with_capacity(decision.intents.len());
-    let mut first_error = None;
-    let mut first_later_server_error = None;
-    let mut database_rule_failures = Vec::new();
-    let mut had_database_failure = false;
+    let mut errors = Vec::new();
     let mut created_any = false;
     for (intent, owner) in decision.intents.into_iter().zip(owners) {
         let scope = intent.match_criteria.clone();
@@ -2769,18 +2789,11 @@ async fn admit_ban(
                 rules.push(outcome);
             }
             Err(error) => {
-                let error = turn.refuse(error);
+                let error = ban_storage_error(turn.refuse(error));
                 if let PrefixdError::RetiredAtAdmission(message) = &error {
                     trace.retired.get_or_insert_with(|| message.clone());
                 }
                 let public_reason = error.public_message();
-                if matches!(error, PrefixdError::Database(_)) {
-                    database_rule_failures.push(error.to_string());
-                }
-                had_database_failure |= matches!(
-                    error,
-                    PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded
-                );
                 if matches!(
                     error,
                     PrefixdError::GuardrailViolation(GuardrailError::LifetimeCapExceeded { .. })
@@ -2843,11 +2856,7 @@ async fn admit_ban(
                     reason: Some(public_reason),
                     announcement_outcome: None,
                 });
-                if first_error.is_none() {
-                    first_error = Some(error);
-                } else if error.status_code().is_server_error() {
-                    first_later_server_error.get_or_insert(error);
-                }
+                errors.push(error);
             }
         }
     }
@@ -2855,12 +2864,10 @@ async fn admit_ban(
     let mitigation_ids: Vec<Uuid> = rules.iter().filter_map(|rule| rule.mitigation_id).collect();
     if mitigation_ids.is_empty() {
         // A later transient failure cannot be hidden by a permanent first refusal.
-        let selected = match first_error {
-            Some(error) if error.status_code().is_server_error() => Some(error),
-            first => first_later_server_error.or(first),
-        };
-        let error =
-            selected.unwrap_or_else(|| PrefixdError::Internal("policy produced no rules".into()));
+        let error = errors
+            .into_iter()
+            .min_by_key(ban_failure_rank)
+            .unwrap_or_else(|| PrefixdError::Internal("policy produced no rules".into()));
         // The turn ended before a later rule. `Standby` would say that nothing
         // was committed, and the retired row already uses up the event ID.
         let error = match (error, &trace.retired) {
@@ -2874,26 +2881,36 @@ async fn admit_ban(
                 .with_label_values(&[event.source.as_str(), "guardrail"])
                 .inc();
         }
-        let returned = matches!(error, PrefixdError::Database(_)).then(|| error.to_string());
-        log_rule_database_failures(database_rule_failures, returned.as_deref());
         return Err(AppError(error));
     }
-    log_rule_database_failures(database_rule_failures, None);
 
-    let first_reason = first_error
-        .as_ref()
+    let first_reason = errors
+        .first()
         .and_then(|error| EventOutcomeRecord::from_error(error, Vec::new()).outcome_reason);
-    let (outcome_reason, warning) = if had_database_failure {
-        let missing_rules = rules.len() - mitigation_ids.len();
+    // Only failures on this side. What a quota or guardrail refused is policy,
+    // and nobody should create it by hand.
+    let causes: Vec<String> = errors
+        .iter()
+        .filter(|error| error.status_code().is_server_error())
+        .map(PrefixdError::public_message)
+        .collect();
+    let missing_rules = causes.len();
+    let (outcome_reason, warning) = if missing_rules > 0 {
+        // An event without an ID has no duplicate, so its resend is admitted.
+        let remedy = if event.external_event_id.is_some() {
+            "the missing rules are not created by a resend of the same event; create them by hand or send a new event ID"
+        } else {
+            "create them by hand or send the event again"
+        };
         // "Confirmed", because a rule whose COMMIT reply was lost may exist.
-        let notice = format!(
-            "{missing_rules} rule(s) not confirmed as created or extended; the missing rules are not created by a resend of the same event; create them by hand or send a new event ID"
-        );
+        let notice =
+            format!("{missing_rules} rule(s) not confirmed as created or extended; {remedy}");
         tracing::warn!(
             event_id = %event.event_id,
             admitted_mitigation_ids = ?mitigation_ids,
             missing_rules,
-            "partial ban admission after a database failure: {notice}"
+            ?causes,
+            "partial ban admission after a server error: {notice}"
         );
         let reason = match first_reason {
             Some(base) => format!("{base}; {notice}"),
@@ -2922,7 +2939,7 @@ async fn admit_ban(
             match repo.get_signal_group(group_id).await {
                 Ok(Some(mut group)) if turn.ensure().is_ok() => {
                     group.status = crate::correlation::SignalGroupStatus::Resolved;
-                    if let Err(e) = repo.update_signal_group(&group).await {
+                    if let Err(e) = repo.update_signal_group(&group, Some(turn.held())).await {
                         tracing::warn!(error = %e, group_id = %group.group_id, "failed to mark signal group resolved");
                     }
                 }
@@ -4147,8 +4164,8 @@ pub struct BatchEventResult {
     mitigation_ids: Vec<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// Present on partial multi-rule admission when at least one rule was not
-    /// created due to a database failure or budget timeout.
+    /// Present when a ban created or extended at least one rule and another one
+    /// failed with a server error. Says how many, and what a resend does.
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
 }
@@ -4378,17 +4395,6 @@ pub(crate) fn internal_error(error: PrefixdError) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-fn log_rule_database_failures(failures: Vec<String>, returned: Option<&str>) {
-    let mut skipped = false;
-    for full_error in failures {
-        if !skipped && returned == Some(full_error.as_str()) {
-            skipped = true;
-            continue;
-        }
-        tracing::error!(error = %full_error, "event rule rejected: database request failed");
-    }
-}
-
 pub(crate) struct AppError(pub(crate) PrefixdError);
 
 impl IntoResponse for AppError {
@@ -4414,9 +4420,29 @@ impl IntoResponse for AppError {
 
 #[cfg(test)]
 mod error_response_tests {
-    use super::AppError;
+    use super::{AppError, ban_storage_error};
     use crate::error::PrefixdError;
     use axum::response::IntoResponse;
+
+    #[test]
+    fn ban_database_failures_are_retryable_but_an_undecodable_row_is_not() {
+        for (error, status) in [
+            (PrefixdError::Database(sqlx::Error::PoolTimedOut), 503),
+            (PrefixdError::DatabaseBudgetExceeded, 503),
+            (PrefixdError::Standby, 503),
+            (
+                PrefixdError::Database(sqlx::Error::Decode("bad row".into())),
+                500,
+            ),
+            (PrefixdError::Internal("invalid stored status".into()), 500),
+            (PrefixdError::Conflict("owner".into()), 409),
+        ] {
+            let name = format!("{error:?}");
+            let mapped = ban_storage_error(error);
+            assert_eq!(mapped.status_code().as_u16(), status, "{name}");
+            assert!(!mapped.public_message().contains("bad row"), "{name}");
+        }
+    }
 
     #[test]
     fn public_error_conversion_does_not_log_a_budget_timeout_again() {

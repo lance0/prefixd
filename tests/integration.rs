@@ -9896,28 +9896,31 @@ async fn test_late_corroborator_skips_when_playbook_name_is_stale() {
     // a playbook that has since been removed from config.
     let now = Utc::now();
     let group_id = Uuid::new_v4();
-    repo.insert_signal_group(&SignalGroup {
-        group_id,
-        victim_ip: "203.0.113.10".to_string(),
-        vector: "udp_flood".to_string(),
-        created_at: now,
-        window_expires_at: now + Duration::seconds(300),
-        derived_confidence: 0.7,
-        source_count: 1,
-        status: SignalGroupStatus::Open,
-        corroboration_met: false,
-        primary_dimensions: {
-            let mut d = PrimaryDimensions::default();
-            d.add_pop("test1".to_string());
-            d
+    repo.insert_signal_group(
+        &SignalGroup {
+            group_id,
+            victim_ip: "203.0.113.10".to_string(),
+            vector: "udp_flood".to_string(),
+            created_at: now,
+            window_expires_at: now + Duration::seconds(300),
+            derived_confidence: 0.7,
+            source_count: 1,
+            status: SignalGroupStatus::Open,
+            corroboration_met: false,
+            primary_dimensions: {
+                let mut d = PrimaryDimensions::default();
+                d.add_pop("test1".to_string());
+                d
+            },
+            playbook_name: Some("no_such_playbook".to_string()),
         },
-        playbook_name: Some("no_such_playbook".to_string()),
-    })
+        None,
+    )
     .await
     .unwrap();
     // Make has_primary=true so the corroborator path is even allowed
     // to consider the group.
-    repo.add_event_to_group(group_id, Uuid::new_v4(), 1.0)
+    repo.add_event_to_group(group_id, Uuid::new_v4(), 1.0, None)
         .await
         .unwrap();
 
@@ -10047,25 +10050,28 @@ async fn test_decay_refresh_lowers_derived_confidence() {
     .unwrap();
 
     let group_id = Uuid::new_v4();
-    repo.insert_signal_group(&SignalGroup {
-        group_id,
-        victim_ip: "203.0.113.10".to_string(),
-        vector: "udp_flood".to_string(),
-        created_at: aged_ingested_at,
-        window_expires_at: now + Duration::seconds(1800),
-        derived_confidence: 0.5, // pre-decay weighted average
-        source_count: 2,
-        status: SignalGroupStatus::Open,
-        corroboration_met: false,
-        primary_dimensions: PrimaryDimensions::default(),
-        playbook_name: None,
-    })
+    repo.insert_signal_group(
+        &SignalGroup {
+            group_id,
+            victim_ip: "203.0.113.10".to_string(),
+            vector: "udp_flood".to_string(),
+            created_at: aged_ingested_at,
+            window_expires_at: now + Duration::seconds(1800),
+            derived_confidence: 0.5, // pre-decay weighted average
+            source_count: 2,
+            status: SignalGroupStatus::Open,
+            corroboration_met: false,
+            primary_dimensions: PrimaryDimensions::default(),
+            playbook_name: None,
+        },
+        None,
+    )
     .await
     .unwrap();
-    repo.add_event_to_group(group_id, aged_id, 1.0)
+    repo.add_event_to_group(group_id, aged_id, 1.0, None)
         .await
         .unwrap();
-    repo.add_event_to_group(group_id, fresh_id, 1.0)
+    repo.add_event_to_group(group_id, fresh_id, 1.0, None)
         .await
         .unwrap();
 
@@ -10179,25 +10185,28 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
     .unwrap();
 
     let group_id = Uuid::new_v4();
-    repo.insert_signal_group(&SignalGroup {
-        group_id,
-        victim_ip: "203.0.113.10".to_string(),
-        vector: "udp_flood".to_string(),
-        created_at: aged_ingested_at,
-        window_expires_at: now + Duration::seconds(1800),
-        derived_confidence: 0.7, // was high when corroboration triggered
-        source_count: 2,
-        status: SignalGroupStatus::Open,
-        corroboration_met: true, // already triggered earlier
-        primary_dimensions: PrimaryDimensions::default(),
-        playbook_name: None,
-    })
+    repo.insert_signal_group(
+        &SignalGroup {
+            group_id,
+            victim_ip: "203.0.113.10".to_string(),
+            vector: "udp_flood".to_string(),
+            created_at: aged_ingested_at,
+            window_expires_at: now + Duration::seconds(1800),
+            derived_confidence: 0.7, // was high when corroboration triggered
+            source_count: 2,
+            status: SignalGroupStatus::Open,
+            corroboration_met: true, // already triggered earlier
+            primary_dimensions: PrimaryDimensions::default(),
+            playbook_name: None,
+        },
+        None,
+    )
     .await
     .unwrap();
-    repo.add_event_to_group(group_id, aged_id, 1.0)
+    repo.add_event_to_group(group_id, aged_id, 1.0, None)
         .await
         .unwrap();
-    repo.add_event_to_group(group_id, fresh_id, 1.0)
+    repo.add_event_to_group(group_id, fresh_id, 1.0, None)
         .await
         .unwrap();
 
@@ -10275,22 +10284,25 @@ async fn test_decay_disabled_does_not_touch_groups() {
     .unwrap();
 
     let group_id = Uuid::new_v4();
-    repo.insert_signal_group(&SignalGroup {
-        group_id,
-        victim_ip: "203.0.113.10".to_string(),
-        vector: "udp_flood".to_string(),
-        created_at: now - Duration::seconds(3600),
-        window_expires_at: now + Duration::seconds(7200),
-        derived_confidence: 0.85,
-        source_count: 1,
-        status: SignalGroupStatus::Open,
-        corroboration_met: false,
-        primary_dimensions: PrimaryDimensions::default(),
-        playbook_name: None,
-    })
+    repo.insert_signal_group(
+        &SignalGroup {
+            group_id,
+            victim_ip: "203.0.113.10".to_string(),
+            vector: "udp_flood".to_string(),
+            created_at: now - Duration::seconds(3600),
+            window_expires_at: now + Duration::seconds(7200),
+            derived_confidence: 0.85,
+            source_count: 1,
+            status: SignalGroupStatus::Open,
+            corroboration_met: false,
+            primary_dimensions: PrimaryDimensions::default(),
+            playbook_name: None,
+        },
+        None,
+    )
     .await
     .unwrap();
-    repo.add_event_to_group(group_id, event_id, 1.0)
+    repo.add_event_to_group(group_id, event_id, 1.0, None)
         .await
         .unwrap();
 
@@ -12565,6 +12577,14 @@ async fn test_openapi_creation_outcome_is_optional_and_manual_accepted_is_docume
         .await
         .unwrap();
     let document: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    for path in ["/v1/events", "/v1/signals/fastnetmon"] {
+        let responses = &document["paths"][path]["post"]["responses"];
+        for status in ["500", "503"] {
+            assert!(responses[status].is_object(), "{path} {status}");
+        }
+        let description = responses["503"]["description"].as_str().unwrap();
+        assert!(description.contains("database"), "{path}: {description}");
+    }
     assert!(document["paths"]["/v1/mitigations"]["post"]["responses"]["201"].is_object());
     assert!(document["paths"]["/v1/mitigations"]["post"]["responses"]["202"].is_object());
     assert!(document["paths"]["/v1/mitigations"]["post"]["responses"]["400"].is_object());
@@ -14397,7 +14417,7 @@ async fn test_public_list_cursor_mock_tuple_order_and_filters() {
         if id == 13 {
             group.status = SignalGroupStatus::Expired;
         }
-        repo.insert_signal_group(&group).await.unwrap();
+        repo.insert_signal_group(&group, None).await.unwrap();
     }
     let start = (timestamp - Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Nanos, true);
     let end = (timestamp + Duration::seconds(2)).to_rfc3339_opts(SecondsFormat::Nanos, true);
@@ -14581,7 +14601,7 @@ mod list_filter_validation {
             );
             group.group_id = Uuid::from_u128(id);
             group.created_at = at;
-            repo.insert_signal_group(&group).await.unwrap();
+            repo.insert_signal_group(&group, None).await.unwrap();
         }
         (router(repo, AuthMode::None), timestamp)
     }
@@ -14675,7 +14695,7 @@ mod list_filter_validation {
             group.group_id = Uuid::from_u128(index as u128 + 1);
             group.created_at = at;
             group.status = status;
-            repo.insert_signal_group(&group).await.unwrap();
+            repo.insert_signal_group(&group, None).await.unwrap();
         }
         let app = router(repo, AuthMode::None);
         for (endpoint, count) in [("mitigations", 6), ("signal-groups", 3)] {
@@ -15816,7 +15836,10 @@ mod query_router_validator_boundaries {
             group.group_id = Uuid::from_u128(id);
             group.created_at = now;
             assert_eq!(
-                repo.insert_signal_group(&group).await.unwrap().group_id,
+                repo.insert_signal_group(&group, None)
+                    .await
+                    .unwrap()
+                    .group_id,
                 group.group_id
             );
         }
