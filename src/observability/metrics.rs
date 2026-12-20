@@ -141,14 +141,23 @@ pub static ANNOUNCEMENTS_LATENCY: Lazy<HistogramVec> = Lazy::new(|| {
     .unwrap()
 });
 
-pub static BGP_SESSION_UP: Lazy<GaugeVec> = Lazy::new(|| {
-    register_gauge_vec!(
-        "prefixd_bgp_session_up",
-        "BGP session state (1 = established, 0 = down)",
-        &["backend", "peer"]
+pub(crate) fn peer_metrics(backend: &str, peers: &[crate::bgp::PeerStatus]) -> GaugeVec {
+    let gauge = GaugeVec::new(
+        prometheus::Opts::new(
+            "prefixd_bgp_session_up",
+            "BGP session state (1 = established, 0 = down)",
+        ),
+        &["backend", "peer"],
     )
-    .unwrap()
-});
+    .unwrap();
+    let backend = backend_label(backend);
+    for peer in peers {
+        gauge
+            .with_label_values(&[backend, &peer.name])
+            .set(f64::from(peer.state.is_established()));
+    }
+    gauge
+}
 
 pub static SPEAKER_CAPABILITY: Lazy<GaugeVec> = Lazy::new(|| {
     register_gauge_vec!(
@@ -619,12 +628,135 @@ pub static SIGNAL_GROUP_DECAY_REFRESHES_TOTAL: Lazy<Counter> = Lazy::new(|| {
     .unwrap()
 });
 
+/// Append only observed samples to this scrape. Registering zero-initialized
+/// global gauges would invent successes before the first read and on takeover.
+pub(crate) fn gather_controller_metrics(
+    state: &crate::state::AppState,
+    epoch: Option<u64>,
+) -> String {
+    use crate::scheduler::operations::{SpeakerSample, freshness};
+    use prometheus::proto::{Gauge, Metric, MetricFamily, MetricType};
+
+    CONTROLLER_FENCE_ACTIVE.set(f64::from(epoch.is_some()));
+    let mut families = prometheus::gather();
+    let mut gauge = |name: &str, help: &str, value: f64| {
+        let mut sample = Gauge::default();
+        sample.set_value(value);
+        let mut metric = Metric::default();
+        metric.set_gauge(sample);
+        let mut family = MetricFamily::default();
+        family.set_name(name.into());
+        family.set_help(help.into());
+        family.set_field_type(MetricType::GAUGE);
+        family.set_metric(vec![metric]);
+        families.push(family);
+    };
+    let draining = state.is_shutting_down();
+    gauge(
+        "prefixd_controller_draining",
+        "1 after shutdown was requested, 0 otherwise",
+        f64::from(draining),
+    );
+    gauge(
+        "prefixd_operational_monitoring_enabled",
+        "1 in enforced mode outside shutdown, 0 otherwise",
+        f64::from(!draining && !state.is_dry_run()),
+    );
+    gauge(
+        "prefixd_observation_freshness_seconds",
+        "Maximum gap between consecutive pass or peer observations",
+        freshness(state).as_secs_f64(),
+    );
+    if epoch.is_some() {
+        gauge(
+            "prefixd_operational_active_seconds",
+            "Seconds since this controller acquired the fence",
+            state.fence.active_duration().as_secs_f64(),
+        );
+    }
+    let snapshot = state.observations.current(epoch);
+    if let Some(ok) = snapshot.sample_success {
+        gauge(
+            "prefixd_withdrawal_sample_success",
+            "1 if the latest pending withdrawal read succeeded",
+            f64::from(ok),
+        );
+    }
+    if let Some(backlog) = snapshot.backlog {
+        gauge(
+            "prefixd_withdrawal_last_success_timestamp_seconds",
+            "Unix time of last successful pending withdrawal read",
+            backlog.timestamp as f64,
+        );
+        gauge(
+            "prefixd_withdrawals_pending",
+            "Pending requests at the last successful read",
+            backlog.pending as f64,
+        );
+        if let Some(age) = backlog.oldest_seconds {
+            gauge(
+                "prefixd_withdrawal_oldest_age_seconds",
+                "Oldest pending age at the last successful post-pass read, zero if empty",
+                age,
+            );
+        }
+    }
+    macro_rules! stream {
+        ($prefix:literal, $stream:expr) => {{
+            let stream = $stream;
+            gauge(
+                concat!($prefix, "_last_completed_timestamp_seconds"),
+                "Unix time of latest completion",
+                stream.completed as f64,
+            );
+            gauge(
+                concat!($prefix, "_consecutive_failures"),
+                "Consecutive failed completions since success or fence acquisition",
+                stream.failures as f64,
+            );
+            gauge(
+                concat!($prefix, "_failure_span_seconds"),
+                "Elapsed time between first and latest consecutive failure",
+                stream.failure_span(),
+            );
+        }};
+    }
+    if let Some(sample) = snapshot.speaker {
+        gauge(
+            "prefixd_speaker_observation_supported",
+            "1 if session observation was supported on the latest attempt",
+            f64::from(matches!(sample, SpeakerSample::Observed(_))),
+        );
+        match sample {
+            SpeakerSample::Unsupported(now) => gauge(
+                "prefixd_speaker_observation_last_completed_timestamp_seconds",
+                "Unix time of latest completion",
+                now as f64,
+            ),
+            SpeakerSample::Observed(observation) => {
+                stream!("prefixd_speaker_observation", observation)
+            }
+        }
+    }
+    if let Some(run) = snapshot.reconciliation {
+        stream!("prefixd_reconciliation", run);
+    }
+    if let Some(peers) = snapshot.peers {
+        use prometheus::core::Collector;
+        families.extend(peers.collect());
+    }
+    encode_metrics(&families)
+}
+
 /// Generate Prometheus metrics output
 pub fn gather_metrics() -> String {
+    encode_metrics(&prometheus::gather())
+}
+
+fn encode_metrics(metric_families: &[prometheus::proto::MetricFamily]) -> String {
     let encoder = TextEncoder::new();
-    let metric_families = prometheus::gather();
     let mut buffer = Vec::new();
-    encoder.encode(&metric_families, &mut buffer).unwrap();
+    encoder.encode(metric_families, &mut buffer).unwrap();
     String::from_utf8(buffer).unwrap()
 }
 
@@ -649,7 +781,6 @@ pub fn init_metrics(pop: &str) {
     Lazy::force(&UNBANS_DEFERRED);
     Lazy::force(&ANNOUNCEMENTS_TOTAL);
     Lazy::force(&ANNOUNCEMENTS_LATENCY);
-    Lazy::force(&BGP_SESSION_UP);
     Lazy::force(&SPEAKER_CAPABILITY);
     Lazy::force(&GUARDRAIL_REJECTIONS);
     Lazy::force(&EVENT_RULE_QUOTA_REJECTIONS);

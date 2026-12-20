@@ -136,8 +136,22 @@ describe("alerting panel options", () => {
     expect(screen.getByRole("checkbox", { name: "mitigation.created" })).toBeVisible()
     expect(screen.getByRole("checkbox", { name: "mitigation.withdrawn" })).toBeVisible()
     expect(screen.getByRole("checkbox", { name: "mitigation.expired" })).toBeVisible()
+    expect(screen.queryByRole("checkbox", { name: "mitigation.escalated" })).toBeNull()
     expect(screen.queryByRole("checkbox", { name: "config.reloaded" })).toBeNull()
     expect(screen.queryByRole("checkbox", { name: "guardrail.rejected" })).toBeNull()
+  })
+
+  it("shows the controller's guidance when a save is refused", async () => {
+    const guidance = "events[0]: `mitigation.escalated` was removed; list the events to keep or remove the destination."
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [] }))
+    controller.route("PUT", "/v1/config/alerting", () => json({ errors: [guidance] }, 400))
+    renderApp(<AlertingConfigPanel />)
+
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    fireEvent.click(screen.getByRole("checkbox", { name: "mitigation.created" }))
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+
+    expect(await screen.findByText(guidance)).toBeVisible()
   })
 
   it("labels the Slack channel as legacy-only with an explanation", async () => {

@@ -57,6 +57,8 @@ pub struct ControllerFence {
     active: watch::Sender<bool>,
     /// Changed under the watch's write lock, read under its read lock.
     loss_epoch: AtomicU64,
+    /// Monotonic start of this tenure, for first-sample monitoring grace.
+    active_since: std::sync::Mutex<tokio::time::Instant>,
 }
 
 impl ControllerFence {
@@ -65,6 +67,7 @@ impl ControllerFence {
         Self {
             active: watch::Sender::new(active),
             loss_epoch: AtomicU64::new(0),
+            active_since: std::sync::Mutex::new(tokio::time::Instant::now()),
         }
     }
 
@@ -93,6 +96,11 @@ impl ControllerFence {
         result
     }
 
+    /// Read only inside `with_observation_epoch` while the fence is held.
+    pub(crate) fn active_duration(&self) -> Duration {
+        self.active_since.lock().unwrap().elapsed()
+    }
+
     /// The epoch this ownership belongs to, for work that checks it again later.
     pub fn epoch(&self) -> Result<u64> {
         self.with_observation_epoch(|epoch| epoch)
@@ -113,13 +121,15 @@ impl ControllerFence {
     }
 
     pub(crate) fn set(&self, active: bool) {
-        crate::observability::metrics::CONTROLLER_FENCE_ACTIVE.set(f64::from(u8::from(active)));
         // Notify only on a transition, so the steady-state checks wake no one.
         if self.active.send_if_modified(|current| {
+            crate::observability::metrics::CONTROLLER_FENCE_ACTIVE.set(f64::from(active));
             if *current == active {
                 return false;
             }
-            if !active {
+            if active {
+                *self.active_since.lock().unwrap() = tokio::time::Instant::now();
+            } else {
                 self.loss_epoch.fetch_add(1, Ordering::Relaxed);
             }
             *current = active;
