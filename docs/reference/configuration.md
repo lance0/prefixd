@@ -707,6 +707,10 @@ timers:
   unban_hold_seconds: 0
 ```
 
+Expiry is checked once per reconciliation pass, so a rule can stay up to one
+`reconciliation_interval_seconds` after its TTL ends, plus the time the withdrawal
+takes: about 30 seconds with the defaults.
+
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban. An unban inside the hold does not withdraw the rule; the
 controller lowers the mitigation's expiry to the hold deadline and the existing

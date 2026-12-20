@@ -117,6 +117,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The default stack is unchanged, and installs with a working session need no
   action.
 
+### Documentation
+
+- **Juniper guide.** A [step-by-step guide](docs/how-to/juniper.md) takes a
+  Juniper MX router from first check to one blocked test address and back out
+  again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
+  covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
+  [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
+
 ## [0.30.0] - 2026-12-20
 
 prefixd 0.30.0 adds opt-in detector unban holds and a rollback command for

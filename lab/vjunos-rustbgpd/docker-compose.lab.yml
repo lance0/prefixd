@@ -1,0 +1,13 @@
+# Lab names, and the speaker inside the lab node's network namespace instead of on
+# the host's BGP port. A production install does not need this file.
+services:
+  init:
+    container_name: pfx-e2e-init
+  postgres:
+    container_name: pfx-e2e-postgres
+  prefixd-rustbgpd:
+    container_name: pfx-e2e-prefixd
+  rustbgpd:
+    container_name: pfx-e2e-rustbgpd
+    ports: !reset []
+    network_mode: "container:pfx-e2e-spkns"

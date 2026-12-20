@@ -124,6 +124,7 @@ Peer            AS  Up/Down State       |#Received  Accepted
 | Idle | No route to peer | Check network/firewall |
 | Active | TCP connection failing | Firewall, wrong IP, or [Docker's extra hop](#ebgp-router-next-to-a-docker-host) |
 | OpenSent | Capability mismatch | Check AFI/SAFI config |
+| OpenSent, while the router says Active | The router's packets expire at the Docker host | See [Docker's extra hop](#ebgp-router-next-to-a-docker-host) |
 | OpenConfirm | Authentication failed | Check MD5 password |
 
 **Debug connectivity:**
@@ -139,7 +140,8 @@ iptables -L -n | grep 179
 #### eBGP router next to a Docker host
 
 With the published port, an eBGP session to a router on the host's own subnet
-never reaches `Established`. A capture on the host shows the connection open,
+never reaches `Established`. rustbgpd can stay at `OpenSent` while the router says
+`Active`. A capture on the host shows the connection open,
 then ICMP `time exceeded` sent to the router, because the router sends TTL 1
 and the published port is one hop more:
 
@@ -208,7 +210,7 @@ completes on the first reconciliation pass after the speaker answers.
 
 ### Juniper (Junos / Junos Evolved)
 
-Tested on vJunos-router 25.4R1.12 with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run); earlier GoBGP lab report used cJunosEvolved 25.4R1.13-EVO.
+For setup and a short check table, see the [Juniper guide](juniper.md). Tested on vJunos-router 25.4R1.12 with prefixd 0.30.0 and rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-end-to-end-2026-12-20.md)); an earlier GoBGP lab report used cJunosEvolved 25.4R1.13-EVO.
 
 #### Check FlowSpec Routes
 
