@@ -138,6 +138,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **PagerDuty and Opsgenie incidents no longer reopen after they resolve.**
+  Withdrawing or expiring a mitigation stops pending `mitigation.created` retries
+  for that mitigation at each destination, and a resolve waits for a trigger
+  request already in flight before it sends. Chat and generic destinations keep
+  both messages unchanged. A timed-out trigger request may still arrive at the
+  provider after the resolve, and a configuration reload starts fresh ordering;
+  see [current limits](docs/how-to/alerting.md#current-limits).
 - **Bulk withdraw shows its targets and results.** `Withdraw selected (N)`
   lists each target's scope, action and expiry when the dialog opens and marks
   changes after a refresh. You can retry failed or unanswered targets with the
