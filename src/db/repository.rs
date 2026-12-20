@@ -2,7 +2,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::{FromRow, PgConnection, PgPool};
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
@@ -155,7 +157,8 @@ impl std::ops::DerefMut for ReadConnection {
 #[derive(Clone)]
 pub struct Repository {
     pool: PgPool,
-    read_deadline: Option<tokio::time::Instant>,
+    read_deadline: Option<Instant>,
+    budget: Option<Arc<super::DbBudget>>,
 }
 
 impl Repository {
@@ -399,7 +402,61 @@ impl Repository {
         Self {
             pool,
             read_deadline: None,
+            budget: None,
         }
+    }
+
+    fn at_deadline(&self, deadline: Instant) -> Self {
+        Self {
+            pool: self.pool.clone(),
+            read_deadline: Some(self.read_deadline.map_or(deadline, |d| d.min(deadline))),
+            budget: None,
+        }
+    }
+
+    async fn read_phase<T>(
+        &self,
+        operation: &str,
+        read: impl AsyncFnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let Some(budget) = &self.budget else {
+            return read(self).await;
+        };
+        let phase = budget.phase(false)?;
+        let view = self.at_deadline(phase.deadline);
+        phase.run(operation, "read", read(&view)).await
+    }
+
+    async fn prepare_write<T>(
+        &self,
+        operation: &str,
+        finishing: bool,
+        timeout: &str,
+        prepare: impl AsyncFnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let Some(budget) = &self.budget else {
+            return tokio::time::timeout(Duration::from_secs(5), prepare(self))
+                .await
+                .map_err(|_| PrefixdError::Internal(timeout.into()))?;
+        };
+        let phase = budget.phase(finishing)?;
+        let view = self.at_deadline(phase.deadline);
+        phase.run(operation, "prepare", prepare(&view)).await
+    }
+
+    async fn commit_prepared(
+        &self,
+        operation: &str,
+        mitigation_id: Uuid,
+        operation_id: Option<Uuid>,
+        tx: sqlx::Transaction<'_, sqlx::Postgres>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        Self::commit_held(tx, fence).await.inspect_err(|error| {
+            if self.budget.is_some() && matches!(error, PrefixdError::Database(_)) {
+                tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, "database commit outcome unknown");
+            }
+        })
     }
 
     /// Set the transaction's lock and statement limits in milliseconds, or less
@@ -790,14 +847,22 @@ impl RepositoryTrait for Repository {
         .map_err(|_| PrefixdError::Internal("scrubber save timed out".into()))??;
         Self::commit_held(tx, fence).await
     }
-    fn for_bounded_reads(
-        self: std::sync::Arc<Self>,
-        deadline: tokio::time::Instant,
-    ) -> Result<std::sync::Arc<dyn RepositoryTrait>> {
-        Ok(std::sync::Arc::new(Self {
+    fn for_lifecycle(self: Arc<Self>, budget: super::DbBudget) -> Result<Arc<dyn RepositoryTrait>> {
+        if self.read_deadline.is_some() || self.budget.is_some() {
+            return Err(PrefixdError::Config("repository already scoped".into()));
+        }
+        Ok(Arc::new(Self {
             pool: self.pool.clone(),
-            read_deadline: Some(deadline),
+            read_deadline: None,
+            budget: Some(Arc::new(budget)),
         }))
+    }
+
+    fn for_bounded_reads(self: Arc<Self>, deadline: Instant) -> Result<Arc<dyn RepositoryTrait>> {
+        if self.budget.is_some() {
+            return Err(PrefixdError::Config("repository already scoped".into()));
+        }
+        Ok(Arc::new(self.at_deadline(deadline)))
     }
 
     async fn register_speaker_target(
@@ -1328,7 +1393,8 @@ impl RepositoryTrait for Repository {
     }
 
     async fn active_mitigation_inventory(&self, pop: Option<&str>) -> Result<Vec<Mitigation>> {
-        let mut connection = self.bounded_read_connection().await?;
+        self.read_phase("active_mitigation_inventory", async |db| {
+        let mut connection = db.bounded_read_connection().await?;
         let rows = sqlx::query_as::<_, MitigationRow>(
             "SELECT * FROM mitigations WHERE ($1::text IS NULL OR pop = $1) AND status IN ('active', 'escalated')",
         )
@@ -1336,6 +1402,7 @@ impl RepositoryTrait for Repository {
         .fetch_all(&mut *connection)
         .await?;
         rows.into_iter().map(Mitigation::from_row).collect()
+        }).await
     }
 
     async fn begin_withdrawal(
@@ -1345,22 +1412,34 @@ impl RepositoryTrait for Repository {
     ) -> Result<WithdrawalRequest> {
         // Bound preparation, but never cancel an in-flight COMMIT. Until then a
         // dropped transaction records no withdrawal and the rule stays active.
-        let (tx, stored) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.write_transaction(5000, 5000).await?;
-            // Operator and scheduler withdrawals obey the same lock protocol as
-            // detector unbans and extensions, including when COMMIT outlives a caller.
-            sqlx::query(
-                "SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+        let (tx, stored) = self
+            .prepare_write(
+                "begin_withdrawal",
+                false,
+                "withdrawal request timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    // Operator and scheduler withdrawals obey the same lock protocol as
+                    // detector unbans and extensions, including when COMMIT outlives a caller.
+                    sqlx::query(
+                        "SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+                    )
+                    .bind(request.mitigation_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
+                    Ok::<_, PrefixdError>((tx, stored))
+                },
             )
-            .bind(request.mitigation_id)
-            .execute(&mut *tx)
             .await?;
-            let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
-            Ok::<_, PrefixdError>((tx, stored))
-        })
-        .await
-        .map_err(|_| PrefixdError::Internal("withdrawal request timed out".into()))??;
-        Self::commit_held(tx, fence).await?;
+        self.commit_prepared(
+            "begin_withdrawal",
+            stored.mitigation_id,
+            Some(stored.operation_id),
+            tx,
+            fence,
+        )
+        .await?;
         Ok(stored)
     }
 
@@ -1379,7 +1458,8 @@ impl RepositoryTrait for Repository {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>> {
-        let mut connection = self.bounded_read_connection().await?;
+        self.read_phase("pending_withdrawal", async |db| {
+        let mut connection = db.bounded_read_connection().await?;
         Ok(sqlx::query_as::<_, WithdrawalRequest>(
             "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND pop = $2 AND completed_at IS NULL",
         )
@@ -1387,6 +1467,7 @@ impl RepositoryTrait for Repository {
         .bind(pop)
         .fetch_optional(&mut *connection)
         .await?)
+        }).await
     }
 
     async fn finish_withdrawal(
@@ -1396,8 +1477,8 @@ impl RepositoryTrait for Repository {
     ) -> Result<Option<Mitigation>> {
         // Bound preparation, but never cancel an in-flight COMMIT. Until then a
         // dropped transaction keeps the request pending.
-        let prepared = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut transaction = self.write_transaction(5000, 5000).await?;
+        let prepared = self.prepare_write("finish_withdrawal", true, "withdrawal completion timed out", async |db| {
+            let mut transaction = db.write_transaction(5000, 5000).await?;
             let pending = sqlx::query_as::<_, WithdrawalRequest>(
                 "SELECT * FROM withdrawal_requests WHERE operation_id = $1 AND mitigation_id = $2 AND completed_at IS NULL AND pop = $3 AND target_id IS NOT DISTINCT FROM $4 FOR UPDATE",
             )
@@ -1445,13 +1526,18 @@ impl RepositoryTrait for Repository {
                 .execute(&mut *transaction)
                 .await?;
             Ok::<_, PrefixdError>(Some((transaction, mitigation)))
-        })
-        .await
-        .map_err(|_| PrefixdError::Internal("withdrawal completion timed out".into()))??;
+        }).await?;
         let Some((transaction, mitigation)) = prepared else {
             return Ok(None);
         };
-        Self::commit_held(transaction, fence).await?;
+        self.commit_prepared(
+            "finish_withdrawal",
+            request.mitigation_id,
+            Some(request.operation_id),
+            transaction,
+            fence,
+        )
+        .await?;
         Ok(Some(mitigation))
     }
 
@@ -1620,8 +1706,8 @@ impl RepositoryTrait for Repository {
         use crate::domain::LifetimeExtensionOutcome;
 
         // Bound preparation, but never cancel an in-flight COMMIT.
-        let (tx, outcome) = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.write_transaction(3000, 4000).await?;
+        let (tx, outcome) = self.prepare_write("extend_flowspec_lifetime", false, "lifetime update timed out; refresh mitigation and audit before retrying", async |db| {
+            let mut tx = db.write_transaction(3000, 4000).await?;
             // Protect both a registered row and the absent-row mock case from
             // registration/transfer while this bounded update is in progress.
             sqlx::query("LOCK TABLE speaker_pop_bindings IN SHARE MODE")
@@ -1731,17 +1817,23 @@ impl RepositoryTrait for Repository {
                 extended,
             };
             Ok::<_, PrefixdError>((tx, outcome))
-        }).await.map_err(|_| PrefixdError::Internal(
-            "lifetime update timed out; refresh mitigation and audit before retrying".into(),
-        ))??;
-        tx.commit().await?;
+        }).await?;
+        self.commit_prepared(
+            "extend_flowspec_lifetime",
+            request.expected.mitigation_id,
+            None,
+            tx,
+            Some((fence, request.fence_epoch)),
+        )
+        .await?;
         Ok(outcome)
     }
 
     async fn get_mitigation(&self, id: Uuid) -> Result<Option<Mitigation>> {
-        let mut connection = self.bounded_read_connection().await?;
-        let row = sqlx::query_as::<_, MitigationRow>(
-            r#"
+        self.read_phase("get_mitigation", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row = sqlx::query_as::<_, MitigationRow>(
+                r#"
             SELECT mitigation_id, scope_hash, pop, customer_id, service_id, victim_ip, vector,
                    match_json, action_type, action_params_json, status,
                    created_at, updated_at, expires_at, withdrawn_at,
@@ -1752,14 +1844,16 @@ impl RepositoryTrait for Repository {
                    deferred_unban_reason, deferred_unban_at
             FROM mitigations WHERE mitigation_id = $1
             "#,
-        )
-        .bind(id)
-        .fetch_optional(&mut *connection)
-        .await?;
-        match row {
-            Some(r) => Ok(Some(Mitigation::from_row(r)?)),
-            None => Ok(None),
-        }
+            )
+            .bind(id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            match row {
+                Some(r) => Ok(Some(Mitigation::from_row(r)?)),
+                None => Ok(None),
+            }
+        })
+        .await
     }
 
     async fn find_active_by_scope(
