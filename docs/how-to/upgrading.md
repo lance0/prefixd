@@ -685,7 +685,7 @@ with `max-size: "50m"` and `max-file: "4"` on every service (at most about
   `max-size` / `max-file` options are removed (drivers such as `journald`
   refuse `max-size` and fail to start containers). Run the check in
   [Log size](deployment.md#log-size) (it needs `jq`); it must print no
-  service names.
+  service names (`!reset null` and your own `!override` both pass).
 
 Existing containers receive the new log configuration only when recreated. The
 next plain `docker compose up -d` after updating the checkout recreates every
