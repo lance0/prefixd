@@ -109,9 +109,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   atomically to the restore while leaving the source read-only. Repeating it
   after success changes nothing, and a lost commit acknowledgment reports an
   unknown outcome instead of success or failure. `prefixdctl rollback verify`
-  is a read-only convergence check after the old controller starts, observing
-  its fences without taking locks. Receipts record the may-be-withdrawn-early
-  IDs for repeat checks. See
+  checks database convergence after old startup. It warns about retired POPs
+  without requiring their controllers to run. This procedure hasn't been
+  tested end to end with a live speaker yet. See
   [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291).
 - **Detector unban holds (ADR 036).** With `timers.unban_hold_seconds` or a
   playbook `unban_hold_seconds` above zero, an unban inside the hold is

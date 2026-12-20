@@ -2186,6 +2186,8 @@ routine undo step for a speaker switch.
 
 ### Rollback 0.30.0 to 0.29.1
 
+This procedure hasn't been tested end to end with a live speaker yet.
+
 `prefixdctl rollback` prepares a **restored copy** of the final 0.29.1 (schema
 027) backup for startup after 0.30.0 (schema 028). It compares the restored copy
 with the stopped 0.30.0 database, then either previews the changes, applies them
@@ -2358,16 +2360,26 @@ prefixdctl --format json rollback verify
 ```
 
 `verify` is a strictly read-only convergence check after a known successful
-commit and old startup. It requires the old 0.29.1 controllers to be running
-and holding their fences on T for the registered POPs; it observes those fences
-but never takes write locks, writes, repairs, advances sequences or inserts audit
-rows. Passing `--commit` before or after `verify` is a usage error, exit 2. If
-verification runs before startup or finds no matching receipt, it exits nonzero,
-names the step to run instead (`prefixdctl rollback --commit` when a known
-commit is still in question), and never suggests starting a controller.
+commit and old startup. At least one registered POP must hold its fence on T.
+Every POP with a deadline or pending operation in the receipt, a live rule,
+an unfinished withdrawal or an outstanding diversion must hold its fence.
+Check the controllers for any POPs reported as missing a required fence, then
+rerun `verify`. A retired POP can still have a binding. For bindings without
+work, `no active controller` is a warning, not a blocker. A held fence on S
+still blocks verification.
 
-Exit 0 means the database has converged; exit 1 means verification is pending or
-failed. Check the reported outstanding IDs and POPs, let the old controller
+`verify` observes fences but never takes write locks, writes, repairs,
+advances sequences or inserts audit rows. Passing `--commit` before or after
+`verify` is a usage error, exit 2. If there's no valid receipt and the commit
+outcome is unknown, keep both databases isolated and repeat
+`prefixdctl rollback --commit` before startup.
+
+Exit 0 confirms the required fences and database work. It does not mean the
+controller has run its first reconciliation pass against the speaker. Exit 1
+means verification is pending or failed. A restored diversion takes about two
+minutes to drain, so `pending` is normal during that time.
+
+Check the reported outstanding IDs and POPs, let the old controller
 retry, repair speaker connectivity or isolate the discrepancy, and rerun
 `verify`; do not repeat `--commit` to clear pending work. Verify checks the
 receipt and IDs, terminal states, no unresolved requests or outstanding
@@ -2403,10 +2415,13 @@ A directory deletion or advanced sign-in cutoff on S leaves a tombstone on T
 and removes the identity's preferences, even if the user signed in again on S.
 A fresh authorized sign-in can restore that identity. Deny access at the IdP
 for permanent removal. Test fresh authorized access and unchanged tokens.
-Reopen ingress and detector delivery only after database
-verification, speaker checks and access checks pass. Once T has started, do not
-switch back to S without a separate recovery decision. Retain the receipt, both
-backups and the evidence under the incident retention policy.
+
+Discard queued detector deliveries from before the rollback, even if no rules
+were listed as **may be withdrawn early**. Reopen ingress and detector delivery
+only after database verification, speaker checks and access checks pass.
+Once T has started, do not switch back to S without a separate recovery
+decision. Retain the receipt, both backups and the evidence under the incident
+retention policy.
 
 ---
 

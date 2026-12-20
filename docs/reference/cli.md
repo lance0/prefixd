@@ -596,6 +596,8 @@ prefixdctl migrations
 
 ### Roll back a database
 
+This procedure hasn't been tested end to end with a live speaker yet.
+
 `prefixdctl rollback` prepares a restored copy of the final 0.29.1 (schema 027)
 backup for startup after 0.30.0 (schema 028). The direct 028 → 027 pair is the
 only pair it handles. It never restores a backup, drops a database, runs
@@ -666,21 +668,24 @@ blockers clear, and refusing on a mismatched receipt.
 
 **Verify is read-only.** `verify` uses two bounded REPEATABLE READ READ ONLY
 snapshots on source and target. It is only the convergence check after a known
-successful commit and old-controller startup. It requires the old 0.29.1
-controllers to be running and holding their fences on the target for every
-registered POP. It checks `pg_locks` for those fences on the target and
-refuses a held source fence. A lock does not prove controller identity. Verify
+successful commit and old-controller startup. It checks `pg_locks`: at least
+one registered POP must hold its target fence, as must every POP with a
+deadline or pending operation in the receipt, a live rule, an unfinished
+withdrawal or an outstanding diversion. If a required fence is missing,
+check the named controllers and rerun `verify`. Other unfenced bindings
+appear in `warnings` with the POP and message `no active controller` and do
+not change the exit code. A held source fence blocks verification.
+A lock does not prove controller identity. Verify
 never takes a controller fence or write lock, repairs data, advances a sequence
-or inserts an audit row. The old controller may
-reconcile the target while verification runs. A missing or mismatched receipt,
-or verification before old startup, exits 1, names the step to run instead
-(`prefixdctl rollback --commit` for an unknown commit) and never suggests
-starting a controller. Rerun `verify` after convergence; do not use `--commit`
+or inserts an audit row. The old controller may reconcile the target while
+verification runs. A missing or mismatched receipt exits 1. For an unknown
+commit, repeat `prefixdctl rollback --commit` while both databases remain
+isolated and controllers stopped. Rerun `verify` after convergence; do not use `--commit`
 to clear pending work.
 
 **Output.** Table and JSON carry the same stable fields: `mode` (`preview`,
 `commit` or `verify`), `result`, `notice`, `activity`, `next_action`,
-`source_version`, `target_version`, `times`, `counts`, `blockers`,
+`source_version`, `target_version`, `times`, `counts`, `blockers`, `warnings`,
 `per_pop`, `desired`, `outstanding`, `may_be_withdrawn_early`,
 `sequence_floors` and `receipt_id`. Blockers carry a fixed safe message and an
 optional safe ID. `times` uses UTC at microsecond precision and includes the
