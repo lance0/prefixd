@@ -12,6 +12,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Check, Copy, FileText, AlertTriangle, Terminal, CheckCircle2, Info } from "lucide-react"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
+import { WithdrawalPendingCard, WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { OriginTag, StatusPill, Tag } from "@/components/dashboard/status-pill"
 import { Field, FieldList } from "@/components/dashboard/field"
@@ -213,6 +214,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
           meta={
             <>
               <StatusBadge status={mitigation.status} />
+              <WithdrawalPendingPill pending={mitigation.withdrawal_pending} now={now} />
               <OriginTag origin={mitigation.origin_mode} showUnknown />
               <DivertedIndicator host={mitigation.victim_ip} scope={mitigation.vpn_scope?.identity ?? null} pop={mitigation.pop} showUnknown />
               <ActionBadge actionType={mitigation.action_type} rateBps={mitigation.rate_bps} dscp={mitigation.dscp} />
@@ -440,6 +442,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
           </div>
 
           <div className="space-y-6">
+            <WithdrawalPendingCard pending={mitigation.withdrawal_pending} now={now} />
             <Card>
               <CardHeader>
                 <CardTitle>Customer</CardTitle>

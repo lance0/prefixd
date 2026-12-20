@@ -126,6 +126,35 @@ pub struct MitigationListParams {
     pub cursor: Option<MitigationCursor>,
     pub start: Option<DateTime<Utc>>,
     pub end: Option<DateTime<Utc>>,
+    /// Only rows with a still-pending withdrawal request; the API token `withdrawing`.
+    pub withdrawing: bool,
+}
+
+/// The recorded immutable fields of a pending withdrawal for API responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWithdrawal {
+    pub requested_at: DateTime<Utc>,
+    pub operation_id: Uuid,
+    pub actor: String,
+    pub reason: String,
+}
+
+impl From<&WithdrawalRequest> for PendingWithdrawal {
+    fn from(request: &WithdrawalRequest) -> Self {
+        Self {
+            requested_at: request.requested_at,
+            operation_id: request.operation_id,
+            actor: request.actor.clone(),
+            reason: request.reason.clone(),
+        }
+    }
+}
+
+/// One mitigation row and its still-pending withdrawal, when one exists.
+#[derive(Debug, Clone)]
+pub struct MitigationListRow {
+    pub mitigation: Mitigation,
+    pub withdrawal_pending: Option<PendingWithdrawal>,
 }
 
 #[async_trait]
@@ -392,6 +421,15 @@ pub trait RepositoryTrait: Send + Sync {
         pop: &str,
         source: &str,
     ) -> Result<Vec<Mitigation>>;
+    /// One page of mitigations with each row's pending withdrawal, in one query.
+    async fn list_mitigations_with_pending(
+        &self,
+        status_filter: Option<&[MitigationStatus]>,
+        customer_id: Option<&str>,
+        victim_ip: Option<&str>,
+        acknowledged: Option<bool>,
+        params: &MitigationListParams,
+    ) -> Result<Vec<MitigationListRow>>;
     async fn list_mitigations(
         &self,
         status_filter: Option<&[MitigationStatus]>,
@@ -399,7 +437,20 @@ pub trait RepositoryTrait: Send + Sync {
         victim_ip: Option<&str>,
         acknowledged: Option<bool>,
         params: &MitigationListParams,
-    ) -> Result<Vec<Mitigation>>;
+    ) -> Result<Vec<Mitigation>> {
+        Ok(self
+            .list_mitigations_with_pending(
+                status_filter,
+                customer_id,
+                victim_ip,
+                acknowledged,
+                params,
+            )
+            .await?
+            .into_iter()
+            .map(|row| row.mitigation)
+            .collect())
+    }
     async fn acknowledge_mitigations(&self, ids: &[Uuid], operator_id: &str) -> Result<Vec<Uuid>>;
     async fn count_active_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_by_pop(&self, pop: &str) -> Result<u32>;
@@ -457,6 +508,11 @@ pub trait RepositoryTrait: Send + Sync {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
+    /// Pending withdrawal for one mitigation; a failed read is an error.
+    async fn pending_withdrawal_for_mitigation(
+        &self,
+        mitigation_id: Uuid,
+    ) -> Result<Option<PendingWithdrawal>>;
     /// Pending withdrawal backlog for one POP on PostgreSQL's clock: total
     /// pending, oldest age clamped at zero, and
     /// whether any request time is ahead of the database clock. Fails on any

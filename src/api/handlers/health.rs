@@ -44,6 +44,23 @@ pub struct HealthResponse {
     speaker: SpeakerHealth,
     /// Authentication mode (none, bearer, credentials, mtls)
     auth_mode: String,
+    /// Pending durable withdrawals for this controller's POP, read through the
+    /// same backlog query as the scheduler sample. A failed read is `unknown`,
+    /// never zero or null.
+    withdrawal_backlog: WithdrawalBacklogHealth,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct WithdrawalBacklogHealth {
+    /// `observed` when the ledger read succeeded; `unknown` when it failed.
+    status: String,
+    /// Pending withdrawal requests for this POP; absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pending: Option<u64>,
+    /// Age in seconds of the oldest pending request; zero for an observed empty
+    /// queue, absent when unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    oldest_age_seconds: Option<f64>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -125,6 +142,41 @@ pub struct DaemonHealthObservation {
     ready: Option<bool>,
     /// Controller receipt time after a successful authenticated speaker RPC.
     observed_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl WithdrawalBacklogHealth {
+    fn unknown() -> Self {
+        Self {
+            status: "unknown".into(),
+            pending: None,
+            oldest_age_seconds: None,
+        }
+    }
+}
+
+async fn observe_withdrawal_backlog(state: &AppState) -> WithdrawalBacklogHealth {
+    let target = match state.verified_speaker_binding() {
+        Ok(binding) => binding.map(|binding| binding.target_id()),
+        Err(error) => {
+            tracing::warn!(%error, "withdrawal backlog health check failed");
+            return WithdrawalBacklogHealth::unknown();
+        }
+    };
+    match state
+        .repo
+        .withdrawal_backlog(&state.settings.pop, target)
+        .await
+    {
+        Ok(backlog) => WithdrawalBacklogHealth {
+            status: "observed".into(),
+            pending: Some(u64::try_from(backlog.pending).unwrap_or(0)),
+            oldest_age_seconds: Some(backlog.oldest_seconds),
+        },
+        Err(error) => {
+            tracing::warn!(%error, "withdrawal backlog health check failed");
+            WithdrawalBacklogHealth::unknown()
+        }
+    }
 }
 
 async fn observe_daemon_health(state: &AppState) -> DaemonHealthObservation {
@@ -306,7 +358,7 @@ pub async fn health_detail(
     require_auth(&principal)?;
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
-    let ((bgp_map, gobgp_health), daemon, count, scrubbers) = tokio::join!(
+    let ((bgp_map, gobgp_health), daemon, count, scrubbers, withdrawal_backlog) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
         tokio::time::timeout_at(deadline, async {
@@ -323,7 +375,8 @@ pub async fn health_detail(
             } else {
                 None
             }
-        }
+        },
+        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state))
     );
     let scrubbers_unavailable = state.settings.scrubber.enabled && scrubbers.is_none();
     let active = match count {
@@ -337,6 +390,10 @@ pub async fn health_detail(
             None
         }
     };
+    let withdrawal_backlog = withdrawal_backlog.unwrap_or_else(|_| {
+        tracing::warn!("withdrawal backlog health check timed out");
+        WithdrawalBacklogHealth::unknown()
+    });
     let vpn_families = observe_vpn_families(&state);
     // Read from the reconciler's snapshot: health never reads export itself.
     let blackhole_exports = state.announcer.export_observer().map(|_| {
@@ -378,6 +435,7 @@ pub async fn health_detail(
         || daemon.ready == Some(false)
         || export_degraded
         || lease_degraded
+        || withdrawal_backlog.status == "unknown"
     {
         "degraded"
     } else {
@@ -415,6 +473,7 @@ pub async fn health_detail(
             scrubbers_unavailable,
         },
         auth_mode: resolve_auth_mode(&state),
+        withdrawal_backlog,
     }))
 }
 

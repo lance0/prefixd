@@ -61,7 +61,7 @@ mod health;
 pub use health::{
     __path_health, __path_health_detail, __path_ready, ComponentHealth, DaemonHealthObservation,
     HealthResponse, PublicHealthResponse, ReadinessResponse, ReadinessStatus, SpeakerHealth,
-    health, health_detail, ready,
+    WithdrawalBacklogHealth, health, health_detail, ready,
 };
 
 mod manual_flowspec;
@@ -280,12 +280,46 @@ pub struct CorrelationContext {
     pub explanation: Option<String>,
 }
 
+/// A durable withdrawal request that has not completed yet. The controller
+/// keeps retrying the recorded deletion against the original speaker target.
+/// Failed-attempt text is not persisted in the ledger, so no `last_error`
+/// field is returned; its absence is not proof that every attempt succeeded.
+#[derive(Clone, Debug, Serialize, ToSchema)]
+pub struct WithdrawalPendingResponse {
+    /// When the operator, detector or scheduler first requested the deletion.
+    pub requested_at: String,
+    /// Immutable operation ID; the same ID survives every retry and restart.
+    pub operation_id: Uuid,
+    /// Who requested it (operator ID, detector source or `scheduler`).
+    pub actor: String,
+    /// The reason recorded with the request.
+    pub reason: String,
+}
+
+impl From<&crate::db::PendingWithdrawal> for WithdrawalPendingResponse {
+    fn from(pending: &crate::db::PendingWithdrawal) -> Self {
+        Self {
+            requested_at: pending.requested_at.to_rfc3339(),
+            operation_id: pending.operation_id,
+            actor: pending.actor.clone(),
+            reason: pending.reason.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct MitigationResponse {
     /// Present only when this creation request committed intent without a successful speaker reply.
     /// Omission is not evidence of enforcement; this outcome is not persisted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub announcement_outcome: Option<AnnouncementOutcome>,
+    /// Absent when the response did not read the withdrawal ledger (unknown),
+    /// `null` when the ledger was read and nothing is pending for this row, or
+    /// the durable withdrawal that is still awaiting a retry. A failed ledger
+    /// read is an error, never `null`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<WithdrawalPendingResponse>)]
+    pub withdrawal_pending: Option<Option<WithdrawalPendingResponse>>,
     /// Unique mitigation identifier
     pub mitigation_id: Uuid,
     /// Current status: active, expired or withdrawn for rows this version
@@ -419,6 +453,7 @@ impl From<&Mitigation> for MitigationResponse {
     fn from(m: &Mitigation) -> Self {
         Self {
             announcement_outcome: None,
+            withdrawal_pending: None,
             mitigation_id: m.mitigation_id,
             status: m.status.to_string(),
             customer_id: m.customer_id.clone(),
@@ -3090,7 +3125,7 @@ pub async fn list_events(
     path = "/v1/mitigations",
     tag = "mitigations",
     params(
-        ("status" = Option<String>, Query, description = "Comma-separated exact statuses: active, expired or withdrawn, the statuses this version stores. Legacy pending, escalated and rejected are accepted and match stored rows, but this version produces none of them; rejected is no longer produced since 0.20.0, and rows stored by 0.19 and earlier remain. Every token must be valid and nonempty"),
+        ("status" = Option<String>, Query, description = "Comma-separated exact statuses: active, expired or withdrawn, the statuses this version stores. Legacy pending, escalated and rejected are accepted and match stored rows, but this version produces none of them; rejected is no longer produced since 0.20.0, and rows stored by 0.19 and earlier remain. `withdrawing` selects rows with a still-pending durable withdrawal request whatever their stored status. It is a union with stored statuses: `withdrawing` alone selects only pending rows, and `active,withdrawing` selects active rows or pending rows. Every token must be valid and nonempty"),
         ("customer_id" = Option<String>, Query, description = "Filter by customer ID"),
         ("q" = Option<String>, Query, description = "Literal case-insensitive substring of target, vector, customer ID or mitigation UUID; maximum 256 UTF-8 bytes, no NUL. Empty matches every row."),
         ("victim_ip" = Option<String>, Query, description = "Filter by host IP or exact CIDR, compared in canonical form (any IPv6 spelling, IPv4-mapped hosts as IPv4); no containment matching. A value that is not an address is compared as sent"),
@@ -3113,20 +3148,25 @@ pub async fn list_mitigations(
 ) -> Result<axum::response::Response, StatusCode> {
     require_auth(&principal)?;
 
+    let mut withdrawing = false;
     let status_filter = match query
         .status
         .as_deref()
-        .map(|value| {
-            value
-                .split(',')
-                .map(str::parse)
-                .collect::<std::result::Result<Vec<MitigationStatus>, _>>()
+        .map(|value| -> std::result::Result<Vec<MitigationStatus>, String> {
+            value.split(',').try_fold(Vec::new(), |mut statuses, token| {
+                if token == "withdrawing" {
+                    withdrawing = true;
+                } else {
+                    statuses.push(token.parse::<MitigationStatus>()?);
+                }
+                Ok(statuses)
+            })
         })
         .transpose()
     {
-        Ok(status) => status,
+        Ok(statuses) => statuses.filter(|statuses| !statuses.is_empty()),
         Err(_) => return Ok(AppError(PrefixdError::InvalidRequest(
-            "invalid status filter; expected comma-separated active, expired or withdrawn (legacy pending, escalated and rejected are accepted)".into(),
+            "invalid status filter; expected comma-separated active, expired or withdrawn (legacy pending, escalated and rejected are accepted), or withdrawing for a still-pending withdrawal".into(),
         )).into_response()),
     };
 
@@ -3175,11 +3215,12 @@ pub async fn list_mitigations(
         cursor,
         start,
         end,
+        withdrawing,
     };
 
     let mut mitigations = state
         .repo
-        .list_mitigations(
+        .list_mitigations_with_pending(
             status_filter.as_deref(),
             query.customer_id.as_deref(),
             victim_filter.as_deref(),
@@ -3194,7 +3235,9 @@ pub async fn list_mitigations(
         mitigations.truncate(limit as usize);
     }
     let next_cursor = if has_more {
-        mitigations.last().map(encode_mitigation_cursor)
+        mitigations
+            .last()
+            .map(|row| encode_mitigation_cursor(&row.mitigation))
     } else {
         None
     };
@@ -3203,7 +3246,7 @@ pub async fn list_mitigations(
     // Collect signal group IDs and fetch group data for correlation summaries
     let group_ids: Vec<Uuid> = mitigations
         .iter()
-        .filter_map(|m| m.signal_group_id)
+        .filter_map(|row| row.mitigation.signal_group_id)
         .collect();
 
     let mut group_map = std::collections::HashMap::new();
@@ -3215,8 +3258,14 @@ pub async fn list_mitigations(
 
     let responses: Vec<_> = mitigations
         .iter()
-        .map(|m| {
+        .map(|row| {
+            let m = &row.mitigation;
             let mut resp = MitigationResponse::from(m);
+            resp.withdrawal_pending = Some(
+                row.withdrawal_pending
+                    .as_ref()
+                    .map(WithdrawalPendingResponse::from),
+            );
             // Add lightweight correlation summary for correlated mitigations
             if let Some(group_id) = m.signal_group_id {
                 if let Some(group) = group_map.get(&group_id) {
@@ -3271,6 +3320,15 @@ pub async fn get_mitigation(
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let mut response = MitigationResponse::from(&mitigation);
+    response.withdrawal_pending = Some(
+        state
+            .repo
+            .pending_withdrawal_for_mitigation(mitigation.mitigation_id)
+            .await
+            .map_err(internal_error)?
+            .as_ref()
+            .map(WithdrawalPendingResponse::from),
+    );
     if mitigation.is_active() && !mitigation.is_dry_run_origin() {
         use crate::domain::{BlackholeExportEvidence, ExportObservation};
         // The reconciler's last snapshot; this request never reads the speaker.

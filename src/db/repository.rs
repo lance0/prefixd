@@ -1,15 +1,15 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool, Row};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    ListParams, MitigationListParams, NotificationPreferences, RepositoryTrait, UnbanReplay,
-    WithdrawalBacklog,
+    ListParams, MitigationListParams, MitigationListRow, NotificationPreferences,
+    PendingWithdrawal, RepositoryTrait, UnbanReplay, WithdrawalBacklog,
 };
 use crate::config::{BlackholeConfig, QuotasConfig};
 use crate::correlation::engine::{
@@ -71,6 +71,37 @@ pub(super) fn check_new_mitigation_rate(current: u32, max: u32) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// A mitigation page row with optional pending-withdrawal columns from its LEFT JOIN.
+struct MitigationWithPendingRow {
+    mitigation: MitigationRow,
+    withdrawal_pending: Option<PendingWithdrawal>,
+}
+
+impl<'r> FromRow<'r, sqlx::postgres::PgRow> for MitigationWithPendingRow {
+    fn from_row(row: &'r sqlx::postgres::PgRow) -> std::result::Result<Self, sqlx::Error> {
+        let mitigation = <MitigationRow as FromRow<'r, sqlx::postgres::PgRow>>::from_row(row)?;
+        let requested_at: Option<DateTime<Utc>> = row.try_get("pending_requested_at")?;
+        let operation_id: Option<Uuid> = row.try_get("pending_operation_id")?;
+        let actor: Option<String> = row.try_get("pending_actor")?;
+        let reason: Option<String> = row.try_get("pending_reason")?;
+        let withdrawal_pending = match (requested_at, operation_id, actor, reason) {
+            (Some(requested_at), Some(operation_id), Some(actor), Some(reason)) => {
+                Some(PendingWithdrawal {
+                    requested_at,
+                    operation_id,
+                    actor,
+                    reason,
+                })
+            }
+            _ => None,
+        };
+        Ok(Self {
+            mitigation,
+            withdrawal_pending,
+        })
+    }
 }
 
 #[derive(Debug, FromRow)]
@@ -1507,6 +1538,32 @@ impl RepositoryTrait for Repository {
         }).await
     }
 
+    async fn pending_withdrawal_for_mitigation(
+        &self,
+        mitigation_id: Uuid,
+    ) -> Result<Option<PendingWithdrawal>> {
+        self.read_phase("pending_withdrawal_for_mitigation", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row: Option<(DateTime<Utc>, Uuid, String, String)> = sqlx::query_as(
+                "SELECT requested_at, operation_id, actor, reason
+                 FROM withdrawal_requests
+                 WHERE mitigation_id = $1 AND completed_at IS NULL",
+            )
+            .bind(mitigation_id)
+            .fetch_optional(&mut *connection)
+            .await?;
+            Ok(row.map(
+                |(requested_at, operation_id, actor, reason)| PendingWithdrawal {
+                    requested_at,
+                    operation_id,
+                    actor,
+                    reason,
+                },
+            ))
+        })
+        .await
+    }
+
     async fn withdrawal_backlog(
         &self,
         pop: &str,
@@ -1993,42 +2050,51 @@ impl RepositoryTrait for Repository {
         rows.into_iter().map(Mitigation::from_row).collect()
     }
 
-    async fn list_mitigations(
+    async fn list_mitigations_with_pending(
         &self,
         status_filter: Option<&[MitigationStatus]>,
         customer_id: Option<&str>,
         victim_ip: Option<&str>,
         acknowledged: Option<bool>,
         params: &MitigationListParams,
-    ) -> Result<Vec<Mitigation>> {
+    ) -> Result<Vec<MitigationListRow>> {
         let status_strings: Option<Vec<String>> =
             status_filter.map(|statuses| statuses.iter().map(|s| s.as_str().to_string()).collect());
 
-        let rows = sqlx::query_as::<_, MitigationRow>(
+        let rows = sqlx::query_as::<_, MitigationWithPendingRow>(
             r#"
-            SELECT mitigation_id, scope_hash, pop, customer_id, service_id, victim_ip, vector,
-                   match_json, action_type, action_params_json, status,
-                   created_at, updated_at, expires_at, withdrawn_at,
-                   triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
-                   acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
-                   unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
-                   deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                   deferred_unban_reason, deferred_unban_at
-            FROM mitigations
-            WHERE ($1::text[] IS NULL OR status = ANY($1))
-              AND ($2::text IS NULL OR customer_id = $2)
-              AND ($3::text IS NULL OR victim_ip = $3
-                   OR prefixd_victim_inet(victim_ip) = ANY($12::inet[]))
-              AND ($10::text IS NULL OR pop = $10)
-              AND ($11::text IS NULL OR strpos(lower(victim_ip), lower($11)) > 0
-                   OR strpos(lower(vector), lower($11)) > 0
-                   OR strpos(lower(customer_id), lower($11)) > 0
-                   OR strpos(mitigation_id::text, lower($11)) > 0)
-              AND ($4::timestamptz IS NULL OR (created_at, mitigation_id) < ($4, $9::uuid))
-              AND ($5::timestamptz IS NULL OR created_at >= $5)
-              AND ($6::timestamptz IS NULL OR created_at < $6)
-              AND ($7::bool IS NULL OR ($7 = true AND acknowledged_at IS NOT NULL) OR ($7 = false AND acknowledged_at IS NULL))
-            ORDER BY created_at DESC, mitigation_id DESC
+            SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.victim_ip,
+                   m.vector, m.match_json, m.action_type, m.action_params_json, m.status,
+                   m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
+                   m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
+                   m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
+                   m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+                   m.deferred_unban_event_id, m.deferred_unban_source,
+                   m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
+                   m.deferred_unban_at,
+                   w.requested_at AS pending_requested_at,
+                   w.operation_id AS pending_operation_id,
+                   w.actor AS pending_actor,
+                   w.reason AS pending_reason
+            FROM mitigations m
+            LEFT JOIN withdrawal_requests w
+              ON w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
+            WHERE ((NOT $13::bool AND $1::text[] IS NULL)
+                   OR ($1::text[] IS NOT NULL AND m.status = ANY($1))
+                   OR ($13::bool AND w.mitigation_id IS NOT NULL))
+              AND ($2::text IS NULL OR m.customer_id = $2)
+              AND ($3::text IS NULL OR m.victim_ip = $3
+                   OR prefixd_victim_inet(m.victim_ip) = ANY($12::inet[]))
+              AND ($10::text IS NULL OR m.pop = $10)
+              AND ($11::text IS NULL OR strpos(lower(m.victim_ip), lower($11)) > 0
+                   OR strpos(lower(m.vector), lower($11)) > 0
+                   OR strpos(lower(m.customer_id), lower($11)) > 0
+                   OR strpos(m.mitigation_id::text, lower($11)) > 0)
+              AND ($4::timestamptz IS NULL OR (m.created_at, m.mitigation_id) < ($4, $9::uuid))
+              AND ($5::timestamptz IS NULL OR m.created_at >= $5)
+              AND ($6::timestamptz IS NULL OR m.created_at < $6)
+              AND ($7::bool IS NULL OR ($7 = true AND m.acknowledged_at IS NOT NULL) OR ($7 = false AND m.acknowledged_at IS NULL))
+            ORDER BY m.created_at DESC, m.mitigation_id DESC
             LIMIT $8
             "#,
         )
@@ -2044,15 +2110,21 @@ impl RepositoryTrait for Repository {
         .bind(params.pop.as_deref())       // $10
         .bind(params.query.as_deref())     // $11
         .bind(victim_ip.map(crate::domain::victim_lookup_keys).unwrap_or_default()) // $12
+        .bind(params.withdrawing)          // $13
         .fetch_all(&self.pool)
         .await?;
 
         rows.into_iter()
             .map(|row| {
-                Mitigation::from_row(row).inspect_err(|error| {
-                    ROW_PARSE_ERRORS.with_label_values(&["mitigations"]).inc();
-                    tracing::error!(%error, "rejecting corrupted mitigation page");
-                })
+                Mitigation::from_row(row.mitigation)
+                    .map(|mitigation| MitigationListRow {
+                        mitigation,
+                        withdrawal_pending: row.withdrawal_pending,
+                    })
+                    .inspect_err(|error| {
+                        ROW_PARSE_ERRORS.with_label_values(&["mitigations"]).inc();
+                        tracing::error!(%error, "rejecting corrupted mitigation page");
+                    })
             })
             .collect()
     }

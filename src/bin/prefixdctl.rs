@@ -307,7 +307,7 @@ enum MitigationCommands {
 
     /// List mitigations, newest first, in every status unless --status is given
     List {
-        /// Filter by status (active, expired or withdrawn)
+        /// Filter by status (comma-separated; withdrawing selects pending withdrawals as a union)
         #[arg(short, long)]
         status: Option<String>,
 
@@ -507,6 +507,18 @@ struct HealthResponse {
     /// Operation mode, from `/v1/config/settings`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mode: Option<String>,
+    /// Absent from controllers that predate the backlog read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    withdrawal_backlog: Option<WithdrawalBacklogHealth>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct WithdrawalBacklogHealth {
+    status: String,
+    #[serde(default)]
+    pending: Option<u64>,
+    #[serde(default)]
+    oldest_age_seconds: Option<f64>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -584,6 +596,34 @@ struct MitigationResponse {
     /// Present only for a blackhole, which drops all traffic to the victim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blackhole: Option<BlackholeRoute>,
+    /// Absent when the controller did not read the withdrawal ledger,
+    /// `null` when the ledger was read and nothing is pending, or the durable
+    /// withdrawal still awaiting a retry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    withdrawal_pending: Option<Option<WithdrawalPending>>,
+}
+
+/// Keep a present JSON `null` distinct from an absent field.
+fn deserialize_present_option<'de, D, T>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct WithdrawalPending {
+    requested_at: String,
+    operation_id: String,
+    actor: String,
+    reason: String,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -593,6 +633,19 @@ struct PacketLength {
 }
 
 impl MitigationResponse {
+    /// One line describing the durable withdrawal state. Absent means the
+    /// controller did not report it, which is unknown rather than none.
+    fn pending_withdrawal_line(&self) -> Option<String> {
+        match &self.withdrawal_pending {
+            None => Some("withdrawal state unknown".into()),
+            Some(None) => None,
+            Some(Some(pending)) => Some(format!(
+                "withdrawal retrying since {} ({}): {}",
+                pending.requested_at, pending.actor, pending.reason
+            )),
+        }
+    }
+
     fn destination_label(&self) -> &str {
         if self.vpn_scope.is_some() && self.dst_prefix.as_deref() == Some("") {
             "any"
@@ -1454,6 +1507,23 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                     peer_indicator, health.gobgp.status
                 );
             }
+            if let Some(backlog) = &health.withdrawal_backlog {
+                if backlog.status == "observed" {
+                    let age = match backlog.pending {
+                        Some(0) => "none".to_string(),
+                        _ => backlog
+                            .oldest_age_seconds
+                            .map_or_else(|| "unknown".to_string(), |age| format!("{age:.1}s ago")),
+                    };
+                    println!(
+                        "  Pending withdrawals: {} (oldest: {})",
+                        backlog.pending.unwrap_or(0),
+                        age
+                    );
+                } else {
+                    println!("  Pending withdrawals: unknown");
+                }
+            }
             println!();
             println!("BGP Sessions:");
             if let Err(error) = health.require_peer_observation() {
@@ -1633,6 +1703,9 @@ async fn cmd_mitigations(
                             expires,
                             m.match_summary()
                         );
+                        if let Some(line) = m.pending_withdrawal_line() {
+                            println!("  {line}");
+                        }
                     }
 
                     println!();
@@ -1685,6 +1758,16 @@ async fn cmd_mitigations(
                     );
                     println!("Created:        {}", m.created_at);
                     println!("Expires:        {}", m.expires_at);
+                    match &m.withdrawal_pending {
+                        None => println!("Withdrawal:     state unknown"),
+                        Some(None) => {}
+                        Some(Some(pending)) => {
+                            println!("Withdrawal:     retrying since {}", pending.requested_at);
+                            println!("Requested by:   {}", pending.actor);
+                            println!("Operation:      {}", pending.operation_id);
+                            println!("Reason:         {}", pending.reason);
+                        }
+                    }
                     println!("Scope Hash:     {}", m.scope_hash);
                 }
             }
@@ -3442,6 +3525,53 @@ mod tests {
             );
             assert_eq!(*received.lock().unwrap(), paths);
         }
+    }
+
+    #[test]
+    fn withdrawal_pending_distinguishes_absent_null_and_pending() {
+        let base = serde_json::json!({
+            "mitigation_id": "m", "status": "active", "customer_id": null,
+            "victim_ip": "203.0.113.10", "vector": "udp_flood",
+            "action_type": "discard", "rate_bps": null, "created_at": "",
+            "expires_at": "", "scope_hash": "s"
+        });
+        let parse = |extra: serde_json::Value| {
+            let mut value = base.clone();
+            for (key, field) in extra.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            serde_json::from_value::<MitigationResponse>(value).unwrap()
+        };
+
+        let absent = parse(serde_json::json!({}));
+        assert!(absent.withdrawal_pending.is_none());
+        assert_eq!(
+            absent.pending_withdrawal_line().as_deref(),
+            Some("withdrawal state unknown")
+        );
+        let absent_json = serde_json::to_value(&absent).unwrap();
+        assert!(absent_json.get("withdrawal_pending").is_none());
+
+        let null = parse(serde_json::json!({ "withdrawal_pending": null }));
+        assert!(matches!(null.withdrawal_pending, Some(None)));
+        assert_eq!(null.pending_withdrawal_line(), None);
+        let null_json = serde_json::to_value(&null).unwrap();
+        assert!(null_json.get("withdrawal_pending").is_some());
+        assert!(null_json["withdrawal_pending"].is_null());
+
+        let pending = parse(serde_json::json!({
+            "withdrawal_pending": {
+                "requested_at": "2026-01-18T10:31:20Z",
+                "operation_id": "op",
+                "actor": "alice",
+                "reason": "false positive"
+            }
+        }));
+        assert!(matches!(pending.withdrawal_pending, Some(Some(_))));
+        assert_eq!(
+            pending.pending_withdrawal_line().as_deref(),
+            Some("withdrawal retrying since 2026-01-18T10:31:20Z (alice): false positive")
+        );
     }
 
     #[test]

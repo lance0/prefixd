@@ -791,7 +791,7 @@ Authorization: Bearer <token>
 
 | Param | Type | Description |
 |-------|------|-------------|
-| `status` | string | Filter by one or more statuses (comma-separated): `active`, `expired`, `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and match stored rows, but this version produces none of them. `rejected` is no longer produced since 0.20.0; rows stored by 0.19 and earlier remain. Live intent is `active` and `escalated`; a stored `pending` row is not live and cannot be withdrawn |
+| `status` | string | Filter by one or more statuses (comma-separated): `active`, `expired`, `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and match stored rows, but this version produces none of them. `rejected` is no longer produced since 0.20.0; rows stored by 0.19 and earlier remain. Live intent is `active` and `escalated`; a stored `pending` row is not live and cannot be withdrawn. `withdrawing` selects rows with a still-pending durable withdrawal request whatever their stored status. It is a union with stored statuses, like any other multi-value status filter: `status=withdrawing` alone selects only rows with a pending request, and `status=active,withdrawing` selects rows whose stored status is `active` or that have a pending request |
 | `customer_id` | string | Filter by customer |
 | `q` | string | Literal case-insensitive substring of target, vector, customer ID or mitigation UUID; at most 256 UTF-8 bytes and no NUL. Empty matches every row; `%`, `_` and backslash have no wildcard meaning |
 | `victim_ip` | string | Filter by target: host IP or exact CIDR, compared as an address, so every stored spelling matches (`2001:0db8::0010` and `2001:db8::10`, `::ffff:203.0.113.10` and `203.0.113.10`); no containment matching. A value that is not an address is compared as sent, so `victim_ip=any` matches source-only rules |
@@ -827,6 +827,32 @@ pages in this order, sends search and filters to the server, and renders
 one page at a time. Standard SWR caching retains visited pages for the app
 lifetime, with polling and shared WebSocket updates. Large-history memory
 qualification remains open.
+
+`withdrawal_pending` has three states. It is absent from responses that did not
+read the withdrawal ledger, including mitigation create, extend and withdraw
+responses and WebSocket mitigation messages, and means the withdrawal state is
+unknown. It is `null` when the ledger was read and no durable withdrawal request
+is outstanding. When set, the controller has persisted the original deletion
+intent and is retrying it against the original speaker target:
+
+```json
+"withdrawal_pending": {
+  "requested_at": "2026-01-18T10:31:20Z",
+  "operation_id": "1f8c3d0e-2b4a-4c6d-8e0f-1a2b3c4d5e6f",
+  "actor": "alice",
+  "reason": "false positive"
+}
+```
+
+The fields are the immutable values recorded on the first request and survive
+retries and restarts. The ledger does not persist failed-attempt text, so there
+is no `last_error` field; its absence is not evidence that every attempt
+succeeded. A stored row can remain `active` after its `expires_at` while this
+request is pending, so the object distinguishes a rule awaiting cleanup from one
+whose deletion is confirmed. A failure to read the withdrawal ledger fails the
+listing with `500`; it is never reported as `withdrawal_pending: null`. Each page
+reads its rows and pending requests in one query, not one query per row. The
+detail endpoint reads the ledger too and returns the same three-state field.
 
 The search input checks UTF-8 bytes before submitting typed or deep-linked
 queries. An invalid draft stays visible with an accessible error while results
@@ -897,6 +923,7 @@ and no partial CSV. CSV timestamps remain UTC.
       "origin_mode": "enforced",
       "unban_hold_until": null,
       "deferred_by": null,
+      "withdrawal_pending": null,
       "correlation": null
     }
   ],
@@ -1543,7 +1570,8 @@ reply outside this budget. A lost reply does not prove that the update failed.
 GET /v1/mitigations/{id}
 ```
 
-**Response:** Same as list item, including the `correlation` field when present. For correlated mitigations, the correlation object includes:
+**Response:** Same as list item, including the `correlation` field when present and
+`withdrawal_pending` while a durable deletion is waiting for a retry. For correlated mitigations, the correlation object includes:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -3148,6 +3176,11 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
+  "withdrawal_backlog": {
+    "status": "observed",
+    "pending": 1,
+    "oldest_age_seconds": 92.3
+  },
   "gobgp": {
     "status": "connected"
   },
@@ -3218,8 +3251,16 @@ unchanged.
 | Status | Meaning |
 |--------|---------|
 | `healthy` | Database and supported observations succeeded; observed daemon is ready |
-| `degraded` | Database or supported observation failed, observed daemon is not ready, active export evidence is historical, an active route is committed to no Established peer, or FlowSpec export observation fails or finds no local rule |
+| `degraded` | Database or supported observation failed, the withdrawal backlog could not be read, observed daemon is not ready, active export evidence is historical, an active route is committed to no Established peer, or FlowSpec export observation fails or finds no local rule |
 | `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values) |
+
+`withdrawal_backlog` reports this controller's POP, read through the same backlog
+query as the scheduler's withdrawal sample. `status` is `observed` when the read
+succeeds, with `pending` requests and the age in seconds of the oldest pending
+request (`0` for an empty queue), and `unknown` when the ledger cannot be read.
+`unknown` omits `pending` and `oldest_age_seconds` and makes the overall status
+`degraded`; it is never reported as zero or null. Public `/v1/health` liveness is
+unchanged.
 
 `speaker` is additive metadata: backend identity plus observation availability.
 Older daemons may omit it. Capabilities do not report recent read success or

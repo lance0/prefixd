@@ -51,6 +51,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   During shutdown, a separate alert reports a stalled drain. Slow failed
   passes still count toward repeated failures. Export evidence errors alone
   no longer count as failed passes.
+- **See pending withdrawals on mitigations.** Mitigation list and detail
+  responses include `withdrawal_pending` with the recorded request time,
+  operation ID, actor and reason. It is `null` when the ledger was read and
+  nothing is pending, and absent from responses that did not read the ledger
+  (create, extend, withdraw and WebSocket messages); failed-attempt text is not
+  persisted. The list accepts `status=withdrawing` as a union with stored
+  statuses, and `/v1/health/detail` reports the current POP's pending count and
+  oldest age through the backlog query. A failed ledger read is an API error and
+  health `unknown`, never zero or null. The dashboard list and detail show
+  "Withdrawal retrying since" (or "Withdrawal state unknown" when the field is
+  absent), and `prefixdctl mitigations list`/`get` and `status` show the same
+  state.
 
 ### Changed
 

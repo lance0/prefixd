@@ -11,7 +11,7 @@ use super::handlers::{
     IpHistoryResponse, LoginRequest, LoginResponse, MitigationResponse, MitigationsListResponse,
     OperatorInfo, OperatorListResponse, PublicHealthResponse, ReloadResponse,
     SignalGroupDetailResponse, SignalGroupsListResponse, TimeseriesResponse, WebhookEventResult,
-    WebhookResponse,
+    WebhookResponse, WithdrawalBacklogHealth, WithdrawalPendingResponse,
 };
 use crate::correlation::config::{CorrelationConfig, SourceConfig};
 use crate::correlation::engine::{
@@ -120,12 +120,14 @@ use crate::db::{GlobalStats, NotificationPreferences, PopInfo, PopStats, Safelis
             super::handlers::ExtendMitigationResponse,
             super::handlers::WithdrawRequest,
             MitigationResponse,
+            WithdrawalPendingResponse,
             BlackholeRouteResponse,
             MitigationsListResponse,
             PublicHealthResponse,
             super::handlers::SsoAccountListResponse,
             crate::domain::SsoAccount,
             HealthResponse,
+            WithdrawalBacklogHealth,
             super::handlers::ReadinessResponse,
             super::handlers::ReadinessStatus,
             super::handlers::SpeakerHealth,
@@ -527,6 +529,46 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&"observed_at".into())
+        );
+    }
+
+    #[test]
+    fn pending_withdrawal_response_is_documented() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let mitigation = &schemas["MitigationResponse"];
+        assert!(mitigation["properties"]["withdrawal_pending"].is_object());
+        assert!(
+            !mitigation["required"]
+                .as_array()
+                .unwrap()
+                .contains(&"withdrawal_pending".into()),
+            "withdrawal_pending is additive"
+        );
+        let pending = &schemas["WithdrawalPendingResponse"];
+        for field in ["requested_at", "operation_id", "actor", "reason"] {
+            assert!(pending["properties"][field].is_object(), "{field}");
+        }
+        assert!(
+            pending["properties"].get("last_error").is_none(),
+            "attempt errors are not persisted, so there is no last_error field"
+        );
+        let backlog = &schemas["WithdrawalBacklogHealth"];
+        for field in ["status", "pending", "oldest_age_seconds"] {
+            assert!(backlog["properties"][field].is_object(), "{field}");
+        }
+        let params = doc["paths"]["/v1/mitigations"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        let status = params
+            .iter()
+            .find(|param| param["name"] == "status")
+            .unwrap();
+        assert!(
+            status["description"]
+                .as_str()
+                .unwrap()
+                .contains("withdrawing")
         );
     }
 

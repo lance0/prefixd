@@ -233,6 +233,14 @@ function dispatchAuthExpired() {
 /** A decoded JSON value, for payloads the dashboard displays without interpreting. */
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue }
 
+/** A durable withdrawal request that has not completed; the controller keeps retrying it. */
+export interface WithdrawalPending {
+  requested_at: string
+  operation_id: string
+  actor: string
+  reason: string
+}
+
 export interface CorrelationContext {
   signal_group_id: string
   derived_confidence: number
@@ -316,6 +324,13 @@ export interface TcpFlagsMatch {
 export interface Mitigation {
   /** This creation request had no successful speaker reply; not persisted status. */
   announcement_outcome?: AnnouncementOutcome
+  /**
+   * A durable withdrawal still waiting for a retry. `null` means the controller
+   * checked and none is pending; absent means the response or controller did
+   * not report the withdrawal state (unknown), including mutation responses
+   * and WebSocket mitigation messages.
+   */
+  withdrawal_pending?: WithdrawalPending | null
   mitigation_id: string
   scope_hash: string
   // Live statuses are active and legacy escalated. Stored pending and legacy

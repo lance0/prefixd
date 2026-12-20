@@ -1545,7 +1545,15 @@ controller that shares the database in standby.
 
 Before changing the POP, backend, speaker endpoint or controller ownership, or
 downgrading to a binary that does not understand this queue, drain pending
-requests on the original target. Check PostgreSQL:
+requests on the original target. With the controller running, inspect the queue
+through its API instead of SQL: `GET /v1/mitigations?status=withdrawing` (or
+`prefixdctl mitigations list --status withdrawing`) lists each mitigation with a
+pending withdrawal and its `withdrawal_pending` object (`requested_at`, operation
+ID, actor and reason), and `GET /v1/health/detail` (or `prefixdctl status`)
+reports the current POP's pending count and oldest age. A failed ledger read is
+an API error and `withdrawal_backlog.status: unknown` in health, never an empty
+queue. When the controller is stopped or unavailable, or you need a
+database-only per-POP count, check PostgreSQL:
 
 ```sql
 SELECT pop, count(*) AS pending
