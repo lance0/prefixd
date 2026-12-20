@@ -116,6 +116,10 @@ fn manual_error(message: &str) -> String {
     format!("internal error: {message}")
 }
 
+fn public_database_error() -> String {
+    PrefixdError::DatabaseBudgetExceeded.public_message()
+}
+
 async fn table_counts(pool: &PgPool) -> (i64, i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM mitigations),
@@ -221,11 +225,7 @@ async fn manual_creation_blocked_reads_respect_reserve_and_release_lock() {
             StatusCode::INTERNAL_SERVER_ERROR,
             "{kind}: {answer}"
         );
-        assert_eq!(
-            answer["error"],
-            manual_error(crate::error::MANUAL_STORAGE_UNCONFIRMED),
-            "{kind}: {answer}"
-        );
+        assert_eq!(answer["error"], public_database_error(), "{kind}: {answer}");
         assert!(
             !answer.to_string().contains("database error"),
             "{kind}: raw database text leaked: {answer}"
@@ -324,10 +324,7 @@ async fn manual_creation_count_and_admission_share_one_budget() {
         std::task::Poll::Pending => panic!("the write got a fresh five-second budget"),
     };
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
-    assert_eq!(
-        answer["error"],
-        manual_error(crate::error::MANUAL_STORAGE_UNCONFIRMED)
-    );
+    assert_eq!(answer["error"], public_database_error());
     assert_timeout(&logs, "admit_mitigation", "prepare", "client_deadline");
     assert_eq!(table_counts(&pool).await, before);
     assert_eq!(speaker.all_adds(), 0);
@@ -1048,16 +1045,19 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
             .await
             .expect("terminated COMMIT returns");
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
-        assert_eq!(
-            answer["error"],
-            manual_error(crate::error::MANUAL_STORAGE_UNCONFIRMED),
-            "{answer}"
-        );
+        assert_eq!(answer["error"], public_database_error(), "{answer}");
         assert!(!answer.to_string().contains("database error"), "{answer}");
         wait_backend_gone(&pool, pid).await;
         let (id, status) = row_for(&pool, host).await.unwrap();
         assert_eq!(status, "active");
         let text = logs.text();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("database request failed"))
+                .count(),
+            1,
+            "{text}"
+        );
         let unknown: Vec<_> = text
             .lines()
             .filter(|line| line.contains("database commit outcome unknown"))
@@ -1126,14 +1126,17 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
             .await
             .expect("terminated COMMIT returns");
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
-        assert_eq!(
-            answer["error"],
-            manual_error(crate::error::MANUAL_STORAGE_UNCONFIRMED),
-            "{answer}"
-        );
+        assert_eq!(answer["error"], public_database_error(), "{answer}");
         wait_backend_gone(&pool, pid).await;
         barrier.rollback().await.unwrap();
         let text = logs.text();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("database request failed"))
+                .count(),
+            1,
+            "{text}"
+        );
         assert_eq!(
             text.lines()
                 .filter(|line| line.contains("database commit outcome unknown"))
@@ -1302,11 +1305,7 @@ async fn manual_storage_timeout_during_guardrail_reads_is_not_a_guardrail_refusa
         std::task::Poll::Pending => panic!("guardrail count read outlived the budget"),
     };
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
-    assert_eq!(
-        answer["error"],
-        manual_error(crate::error::MANUAL_STORAGE_UNCONFIRMED),
-        "{answer}"
-    );
+    assert_eq!(answer["error"], public_database_error(), "{answer}");
     assert!(
         !answer["error"].as_str().unwrap().contains("quota"),
         "{answer}"
@@ -1327,5 +1326,86 @@ async fn manual_storage_timeout_during_guardrail_reads_is_not_a_guardrail_refusa
     assert!(state.mitigation_lock.try_lock().is_ok());
     blocker.rollback().await.unwrap();
     wait_app_idle(&pool, MANUAL_APP).await;
+    original_pool_settings(&single).await;
+}
+
+#[tokio::test]
+async fn manual_routes_use_the_shared_database_error_answer_and_log_once() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, MANUAL_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = manual_state(&single, speaker.clone(), manual_settings());
+    let app = crate::api::create_test_router(state.clone());
+    let (logs, _capture) = capture_timeouts();
+    let cases = [
+        ("flowspec", "/v1/mitigations", flowspec_body("203.0.113.90")),
+        (
+            "vpn",
+            "/v1/vpn/mitigations",
+            json!({"scope": "TRANSIT", "rule": flowspec_body("203.0.113.91")}),
+        ),
+        (
+            "source-only",
+            "/v1/vpn/source-rules",
+            json!({
+                "scope": "TRANSIT",
+                "src_prefix": "198.51.100.91/32",
+                "protocol": "any",
+                "action": "discard",
+                "ttl_seconds": 30,
+                "reason": "shared database error",
+                "confirm_destination_any": true
+            }),
+        ),
+        (
+            "blackhole",
+            "/v1/mitigations",
+            blackhole_body("203.0.113.92"),
+        ),
+    ];
+    for (kind, path, body) in cases {
+        let marker = format!("manual-driver-failure-{kind}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION reject_manual_creation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; END $$; \
+             DROP TRIGGER IF EXISTS reject_manual_creation ON mitigations; \
+             CREATE TRIGGER reject_manual_creation BEFORE INSERT ON mitigations FOR EACH ROW EXECUTE FUNCTION reject_manual_creation();"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let before_adds = speaker.all_adds();
+        let (status, answer) = post(&app, path, body).await;
+        sqlx::raw_sql("DROP TRIGGER reject_manual_creation ON mitigations")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{kind}: {answer}"
+        );
+        assert_eq!(answer["error"], public_database_error(), "{kind}: {answer}");
+        assert!(
+            !answer.to_string().contains(&marker),
+            "{kind}: driver text leaked: {answer}"
+        );
+        assert!(
+            !answer["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("internal error:"),
+            "{kind}: wrapped database error: {answer}"
+        );
+        let text = logs.text();
+        let matching: Vec<_> = text.lines().filter(|line| line.contains(&marker)).collect();
+        assert_eq!(matching.len(), 1, "{kind}: {text}");
+        assert!(
+            matching[0].contains("database request failed"),
+            "{kind}: {matching:?}"
+        );
+        assert_eq!(speaker.all_adds(), before_adds, "{kind}: unexpected add");
+        assert_eq!(table_counts(&pool).await, (0, 0, 0), "{kind}");
+    }
     original_pool_settings(&single).await;
 }

@@ -877,19 +877,6 @@ fn flowspec_rule_for_admission(
     Ok(rule)
 }
 
-/// Replace database driver text in manual creation answers with a fixed
-/// message.
-fn manual_creation_error(error: PrefixdError) -> PrefixdError {
-    if matches!(
-        error,
-        PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded
-    ) {
-        PrefixdError::Internal(crate::error::MANUAL_STORAGE_UNCONFIRMED.into())
-    } else {
-        error
-    }
-}
-
 /// Caller holds the lifecycle mutex; commit desired state before any speaker mutation.
 /// The announcement makes one bounded attempt: a wedged speaker returns an
 /// unconfirmed outcome that reconciliation repairs from the persisted intent.
@@ -1003,10 +990,25 @@ async fn persist_new_mitigation(
                         return Ok(Some(AnnouncementOutcome::Unconfirmed));
                     }
                     error => {
+                        if let Some(message) = saved_error {
+                            match &error {
+                                PrefixdError::Database(_) => {
+                                    log_database_error(&error, "request");
+                                }
+                                PrefixdError::DatabaseBudgetExceeded => {
+                                    tracing::warn!(mitigation_id = %mitigation.mitigation_id,
+                                        "local FlowSpec retirement after admission failed");
+                                }
+                                _ => {
+                                    tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
+                                    "local FlowSpec retirement after admission failed")
+                                }
+                            }
+                            return Err(PrefixdError::Internal(message.into()));
+                        }
                         tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
                             "local FlowSpec retirement after admission failed");
-                        return Err(saved_error
-                            .map_or(error, |message| PrefixdError::Internal(message.into())));
+                        return Err(error);
                     }
                 },
             }
@@ -3493,7 +3495,7 @@ pub async fn create_mitigation(
                     .with_label_values(&[&reason])
                     .inc();
             }
-            return Ok(AppError(manual_creation_error(failure.error)).into_response());
+            return Ok(AppError(failure.error).into_response());
         }
     };
 
@@ -3510,7 +3512,7 @@ pub async fn create_mitigation(
     {
         Ok(outcome) => outcome,
         Err(error) => {
-            return Ok(AppError(manual_creation_error(error)).into_response());
+            return Ok(AppError(error).into_response());
         }
     };
 
@@ -3672,7 +3674,7 @@ async fn create_blackhole(
                     .with_label_values(&[blackhole_rejection_reason(violation)])
                     .inc();
             }
-            return AppError(manual_creation_error(error)).into_response();
+            return AppError(error).into_response();
         }
     };
 

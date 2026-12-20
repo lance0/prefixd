@@ -1681,7 +1681,7 @@ impl RepositoryTrait for Repository {
             )
             .await
             .map_err(|error| {
-                if matches!(error, PrefixdError::Internal(_)) {
+                if self.budget.is_none() && matches!(error, PrefixdError::Internal(_)) {
                     tracing::error!(
                         mitigation_id = %m.mitigation_id,
                         "mitigation admission timed out"
