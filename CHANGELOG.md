@@ -123,7 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   checks database convergence after old startup. It reports access failures
   even while routes are pending and rejects changes to finished diversions.
   It warns about retired POPs without requiring their controllers to run.
-  This procedure hasn't been tested end to end with a live speaker yet. See
+  Live tests covered the control plane on rustbgpd 0.88.0 and GoBGP 4.10.0,
+  not router enforcement or fresh directory sign-in. See
   [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291).
 - **Detector unban holds (ADR 036).** With `timers.unban_hold_seconds` or a
   playbook `unban_hold_seconds` above zero, an unban inside the hold is

@@ -5,9 +5,11 @@
 # ///
 """Rehearse 028 -> 027 and its disposable no-commit twin on an isolated Linux bridge.
 
-Run `uv run scripts/test-rollback-live.py rustbgpd` and repeat for `gobgp`.
-Requires local rootful Docker, the v0.29.1 tag, locked Rust toolchain dependencies
-and openssl. A success is control-plane evidence for this tree, not enforcement.
+Set PREFIXD_IMAGE to the local candidate controller image labeled prefixd.smoke.ref
+with its full Git commit. Run `uv run scripts/test-rollback-live.py rustbgpd` and
+repeat for `gobgp`. Requires local rootful Docker, the v0.29.1 tag and controller
+image, and openssl. The host must run the Linux binaries from both images.
+A success is control-plane evidence for this tree, not enforcement.
 The callback check covers a stale login, not a fresh directory sign-in, which
 requires a real identity provider.
 """
@@ -51,6 +53,9 @@ SPEAKER = "192.0.2.2"
 PEER = "192.0.2.3"
 FOREIGN = "203.0.113.250"
 OLD = "0022888f0df9bb32007564dba2e331e1f68898f7"
+OLD_IMAGE = (
+    "ghcr.io/lance0/prefixd@sha256:cc3d91fcdeda6567c873e6a36c5a52803b4ab19bdbd7186ffc2d429a074c3dca"
+)
 MARKER = b"\xff" * 16
 
 
@@ -405,7 +410,7 @@ def sha(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def command(log, *argv, stdin=None, timeout=60, env=None, cwd=ROOT, private=False):
+def command(log, *argv, stdin=None, timeout=60, env=None, private=False):
     args = list(map(str, argv))
     journal(log, command=args if not private else [args[0], "[private arguments]"])
     result = subprocess.run(
@@ -413,7 +418,7 @@ def command(log, *argv, stdin=None, timeout=60, env=None, cwd=ROOT, private=Fals
         input=stdin,
         capture_output=True,
         text=True,
-        cwd=cwd,
+        cwd=ROOT,
         timeout=timeout,
         env=env,
         check=False,
@@ -434,10 +439,13 @@ def fixture_versions(profile, evidence):
     for name in ("postgres", profile):
         require(re.fullmatch(r"[^ ]+@sha256:[a-f0-9]{64}", images[name]), f"unpinned image: {name}")
     if profile == "gobgp":
+        # Global fixture in tests/common/gobgp.rs, not the separate VPN comparator.
         return images, "4.10.0"
 
     minimum = json.loads((ROOT / "release/upgrades.json").read_text())["rustbgpd"]["minimum"]
     image_version = images[profile].split("@", 1)[0].rsplit(":", 1)[-1]
+    fixtures = json.loads((ROOT / "tests/fixtures/rustbgpd/releases.json").read_text())
+    require(images[profile] == fixtures[minimum]["image"], "Compose and fixture pins differ")
     log = evidence / "commands.jsonl"
     releases = json.loads(
         command(log, "git", "show", f"{OLD}:tests/fixtures/rustbgpd/releases.json")
@@ -464,64 +472,61 @@ def binaries(work, evidence, profile):
     tag = command(log, "git", "rev-parse", "--verify", "refs/tags/v0.29.1^{commit}")
     require(tag == OLD, "v0.29.1 tag moved")
     pins = fixture_versions(profile, evidence)
-    head = command(log, "git", "rev-parse", "HEAD")
-    require(
-        not command(
-            log,
-            "git",
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-            "--",
-            "Cargo.toml",
-            "Cargo.lock",
-            "build.rs",
-            "src",
-            "migrations",
-            "proto",
-        ),
-        "build inputs differ from the recorded candidate",
-    )
-    src = work / "source"
-    src.mkdir()
-    archive = work / "old.tar"
-    command(log, "git", "archive", "-o", archive, tag)
-    command(log, "tar", "-xf", archive, "-C", src)
-    for sql in (src / "migrations").glob("*.sql"):
-        require(sql.read_bytes() == (ROOT / "migrations" / sql.name).read_bytes(), sql.name)
-    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-    env = os.environ | {
-        "CARGO_TARGET_DIR": str(target),
-        "CARGO_INCREMENTAL": "0",
-        "CARGO_PROFILE_DEV_DEBUG": "0",
-    }
+    candidate = os.environ.get("PREFIXD_IMAGE")
+    require(candidate, "set PREFIXD_IMAGE to the candidate controller image")
     manifest = {
         "script": sha(Path(__file__)),
-        "rustc": command(log, "rustc", "-Vv"),
         "docker": command(log, "docker", "version", "--format", "{{json .Server.Version}}"),
         "python": sys.version,
         "grpc": grpc.__version__,
     }
-    for name, source, commit in [("old", src, tag), ("candidate", ROOT, head)]:
+    for name, image, label in (
+        ("old", OLD_IMAGE, "org.opencontainers.image.revision"),
+        ("candidate", candidate, "prefixd.smoke.ref"),
+    ):
+        metadata = json.loads(command(log, "docker", "image", "inspect", image))[0]
+        revision = (metadata["Config"]["Labels"] or {}).get(label, "")
+        if name == "old":
+            require(revision == tag, "old image revision differs from v0.29.1")
+        else:
+            require(re.fullmatch("[a-f0-9]{40}", revision), "missing candidate commit label")
+            command(
+                log,
+                "git",
+                "diff",
+                "--exit-code",
+                "--quiet",
+                revision,
+                "--",
+                "Cargo.toml",
+                "Cargo.lock",
+                "build.rs",
+                "Dockerfile",
+                "src",
+                "benches",
+                "migrations",
+                "proto",
+            )
+        # Resolve a mutable local tag only once. Copy from that exact image.
+        image_id = metadata["Id"]
+        manifest[name] = {"commit": revision, "image": image, "id": image_id}
         dest = work / name
         dest.mkdir()
-        command(
-            log,
-            "cargo",
-            "build",
-            "--locked",
-            "--bin",
-            "prefixd",
-            "--bin",
-            "prefixdctl",
-            env=env,
-            cwd=source,
-            timeout=1800,
-        )
-        manifest[name] = {"commit": commit}
-        for exe in ("prefixd", "prefixdctl"):
-            shutil.copy2(target / "debug" / exe, dest / exe)
-            manifest[name][exe] = sha(dest / exe)
+        cid = command(log, "docker", "create", "--network=none", image_id)
+        try:
+            for exe in ("prefixd", "prefixdctl"):
+                command(log, "docker", "cp", f"{cid}:/usr/local/bin/{exe}", dest / exe)
+                manifest[name][exe] = sha(dest / exe)
+        finally:
+            command(log, "docker", "rm", "-v", cid)
+
+    src = work / "source"
+    src.mkdir()
+    archive = work / "old.tar"
+    command(log, "git", "archive", "-o", archive, tag, "migrations")
+    command(log, "tar", "-xf", archive, "-C", src)
+    for sql in (src / "migrations").glob("*.sql"):
+        require(sql.read_bytes() == (ROOT / "migrations" / sql.name).read_bytes(), sql.name)
     (evidence / "build.json").write_text(json.dumps(manifest, indent=2))
     return pins
 
@@ -797,7 +802,7 @@ prefixd-test = "operator"''',
             {"image": images[self.profile], "expected": expected_version, "version": version},
         )
         require(
-            version == expected_version if self.rust else expected_version in version,
+            version == (expected_version if self.rust else f"gobgpd version {expected_version}"),
             f"expected {self.profile} {expected_version}, got {version}",
         )
 
