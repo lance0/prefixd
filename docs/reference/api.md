@@ -1309,8 +1309,10 @@ If the deadline passes during persistence, enforced creation retains the saved
 intent and returns the same `202`/`unconfirmed` outcome without attempting an
 announcement. Expiry cleanup retires it; reconciliation also rechecks expiry
 after awaited reads before attempting a repair. This prevents starting a new RPC
-after observed expiry, but cannot cancel a mutation already in flight or enforce
-TTL while the controller is stopped.
+after observed expiry. The expiry is checked again before every attempt, and an
+attempt still waiting at the expiry is canceled. Canceling cannot recall an add
+the speaker has already received, and nothing enforces an unleased rule's TTL
+while the controller is stopped.
 
 **Error Responses:**
 
@@ -4344,6 +4346,23 @@ validation:
 just before the controller lost its fence can also return `503`; its persisted
 withdrawal intent stays pending for the active controller. A creation admitted
 then reports an unconfirmed announcement. Retry against the active controller.
+
+A request belongs to the controller's hold on the fence when it arrived. If the
+controller loses the fence during the request, the request stops there, even if
+the controller has taken the fence back:
+
+- A creation or detector ban whose intent committed answers `202` with its
+  mitigation ID and `"announcement_outcome": "unconfirmed"`. It sends no
+  further add and no creation notification. If nothing committed, the answer
+  is `503`.
+- An unban or single withdrawal answers `503` or a withdrawal error. A recorded
+  request stays pending. Resend an unban with the same event ID.
+- A [bulk withdrawal](#bulk-withdraw-mitigations) still answers `200` with a
+  result for each ID in order. The interrupted ID and the ones after it report
+  `withdrawal failed`.
+- A [safelist addition](#add-to-safelist) still answers `201`. It lists the
+  mitigations it finished withdrawing and sets `withdrawal_error`.
+
 See
 [controller fence and rolling deploys](../how-to/upgrading.md#controller-fence-and-rolling-deploys).
 
