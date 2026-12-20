@@ -332,30 +332,22 @@ class Recorder(grpc.GenericRpcHandler):
         self.executor = executor
         self.stopped = False
 
-    def stop_server(self, *, required):
+    def stop_server(self):
         server, executor = self.server, self.executor
         if server is None:
             return
-        self.server = None
-        self.executor = None
-        stopped = False
+        self.server = self.executor = None
+        self.stopped = False
         try:
-            # Upstream calls have a 15 s limit, so this wait and the executor
-            # join are bounded, including for handlers accepted but not started.
-            stopped = server.stop(2).wait(timeout=20)
-            executor.shutdown(wait=True)
-        except Exception:
-            if required:
-                raise
-            return
+            self.stopped = server.stop(2).wait(timeout=20)
         finally:
-            self.stopped = stopped
-        if required:
-            require(stopped, "RPC recorder did not stop")
+            # Join only after a clean stop; upstream calls end within 15 s.
+            executor.shutdown(wait=self.stopped)
+        require(self.stopped, "RPC recorder did not stop")
 
     def close(self):
         with contextlib.suppress(Exception):
-            self.stop_server(required=False)
+            self.stop_server()
 
     def verify_closed(self):
         require(self.stopped, "RPC recorder did not stop")
@@ -1118,7 +1110,7 @@ prefixd-test = "operator"''',
             process.send_signal(signal.SIGINT)
             require(process.wait(timeout=30) == 0, "controller shutdown failed")
             self.process = None
-            self.rpc.stop_server(required=True)
+            self.rpc.stop_server()
         finally:
             self.reap()
             self.rpc.close()
