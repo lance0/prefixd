@@ -41,6 +41,7 @@ const PENDING_REASON_NOTE = "Cleanup may still be pending; a pending request ret
 
 type BulkWithdrawOutcome =
   | { kind: "withdrawn" }
+  | { kind: "inactive" }
   | { kind: "failed"; error: string }
   | { kind: "unknown" }
 
@@ -123,6 +124,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [bulkWithdrawOpen, setBulkWithdrawOpen] = useState(false)
   const [bulkWithdrawError, setBulkWithdrawError] = useState<string | null>(null)
+  const [bulkSummary, setBulkSummary] = useState("")
+  const pendingBulkSummary = useRef("")
   const [bulkTargets, setBulkTargets] = useState<Mitigation[]>([])
   const [bulkOutcomes, setBulkOutcomes] = useState<Map<string, BulkWithdrawOutcome>>(() => new Map())
   const bulkWithdrawTrigger = useRef<HTMLButtonElement | null>(null)
@@ -262,13 +265,11 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const handleBulkWithdraw = async (reason: string) => {
     if (bulkTargets.length === 0) return false
     setBulkWithdrawError(null)
-    const failedIds = bulkTargets.filter((target) => bulkOutcomes.get(target.mitigation_id)?.kind === "failed").map((target) => target.mitigation_id)
-    const unknownIds = bulkTargets.filter((target) => bulkOutcomes.get(target.mitigation_id)?.kind === "unknown").map((target) => target.mitigation_id)
 
-    const idsToSend = failedIds.length > 0
-      ? failedIds
-      : unknownIds.length > 0
-        ? unknownIds
+    const idsToSend = bulkFailedIds.length > 0
+      ? bulkFailedIds
+      : bulkUnknownIds.length > 0
+        ? bulkUnknownIds
         : bulkTargets.map((target) => target.mitigation_id)
 
     try {
@@ -283,22 +284,34 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
           nextOutcomes.set(id, { kind: "unknown" })
         } else if (item.status === "withdrawn") {
           nextOutcomes.set(id, { kind: "withdrawn" })
+        } else if (item.status === "error" && item.error === "not active") {
+          nextOutcomes.set(id, { kind: "inactive" })
         } else {
           nextOutcomes.set(id, { kind: "failed", error: item.error || "Withdrawal failed" })
         }
       }
 
       setBulkOutcomes(nextOutcomes)
-      setSelectedIds(new Set(bulkTargets
-        .filter((target) => nextOutcomes.get(target.mitigation_id)?.kind !== "withdrawn")
-        .map((target) => target.mitigation_id)))
+      const remaining = new Set<string>()
+      const counts = { withdrawn: 0, inactive: 0, failed: 0, unknown: 0 }
+
+      for (const [id, { kind }] of nextOutcomes) {
+        counts[kind]++
+
+        if (kind === "failed" || kind === "unknown") remaining.add(id)
+      }
+
+      setSelectedIds(remaining)
       mutate()
 
-      const completed = bulkTargets.filter((target) => nextOutcomes.get(target.mitigation_id)?.kind === "withdrawn").length
-      const failed = bulkTargets.filter((target) => nextOutcomes.get(target.mitigation_id)?.kind === "failed").length
-      const unknown = bulkTargets.filter((target) => nextOutcomes.get(target.mitigation_id)?.kind === "unknown").length
+      const { withdrawn: completed, inactive, failed, unknown } = counts
 
-      if (failed === 0 && unknown === 0) return true
+      if (remaining.size === 0) {
+        // Radix hides the page from screen readers until the dialog finishes closing.
+        pendingBulkSummary.current = `${completed} completed locally${inactive ? `, ${inactive} no longer active` : ""}.`
+
+        return true
+      }
 
       if (unknown > 0 && failed > 0) {
         setBulkWithdrawError(`${completed} completed locally, ${failed} failed, and ${unknown} have an unknown outcome.`)
@@ -318,8 +331,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
 
         for (const id of idsToSend) nextOutcomes.set(id, { kind: "unknown" })
         setBulkOutcomes(nextOutcomes)
-        const unknown = bulkTargets.filter((target) => nextOutcomes.get(target.mitigation_id)?.kind === "unknown").length
-        setBulkWithdrawError(`No response arrived from the controller. The outcome is unknown for ${unknown} target${unknown === 1 ? "" : "s"}; nothing is confirmed.`)
+        setBulkWithdrawError(`No response arrived from the controller. The outcome is unknown for ${idsToSend.length} target${idsToSend.length === 1 ? "" : "s"} in this attempt.`)
       } else {
         setBulkWithdrawError(error.message)
       }
@@ -364,6 +376,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
 
   return (
     <div className="space-y-4">
+      <p role="status" aria-label="Bulk withdrawal summary" className="text-sm text-muted-foreground empty:sr-only">{bulkSummary}</p>
       {permissions.canWithdraw && selectedIds.size > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card px-4 py-2 sm:gap-3">
           <span className="text-sm font-medium tabular-nums">
@@ -381,6 +394,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                 return mitigation ? [mitigation] : []
               })
 
+              setBulkSummary("")
               setBulkTargets(snapshot)
               setBulkOutcomes(new Map())
               setBulkWithdrawError(null)
@@ -807,6 +821,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         submitLabel={bulkSubmitLabel}
         pendingStatus="Waiting for local withdrawal completion..."
         onConfirm={handleBulkWithdraw}
+        reasonReadOnly={bulkOutcomes.size > 0}
+        onCompletedClose={() => setBulkSummary(pendingBulkSummary.current)}
         error={bulkWithdrawError}
         errorDetail={PENDING_REASON_NOTE}
         trigger={bulkWithdrawTrigger}
@@ -824,9 +840,11 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                     <span className="mt-1 block">
                       {outcome.kind === "withdrawn"
                         ? "Completed locally"
-                        : outcome.kind === "failed"
-                          ? `Failed: ${outcome.error}`
-                          : "Outcome unknown"}
+                        : outcome.kind === "inactive"
+                          ? "No longer active"
+                          : outcome.kind === "failed"
+                            ? `Failed: ${outcome.error}`
+                            : "Outcome unknown"}
                     </span>
                   </li>
                 ))}
@@ -849,7 +867,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                 const live = liveById?.get(target.mitigation_id)
                 const outcome = bulkOutcomes.get(target.mitigation_id)
 
-                const change = liveById && outcome?.kind !== "withdrawn" ? bulkTargetChange(target, live, now, formatTime) : null
+                const settled = outcome?.kind === "withdrawn" || outcome?.kind === "inactive"
+                const change = liveById && !settled ? bulkTargetChange(target, live, now, formatTime) : null
 
                 return (
                   <li
