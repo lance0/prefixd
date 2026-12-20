@@ -81,6 +81,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Preview a database rollback](docs/reference/cli.md#preview-a-database-rollback).**
+  `prefixdctl rollback` compares a stopped schema 028 database with a restored
+  0.29.1 backup. It reports blockers, proposed route and access changes, and
+  rules an older alert could withdraw early. It changes neither database and
+  cannot apply a rollback.
 - **Detector unban holds (ADR 036).** With `timers.unban_hold_seconds` or a
   playbook `unban_hold_seconds` above zero, an unban inside the hold is
   recorded as `unban_deferred` and the mitigation expires at the hold
