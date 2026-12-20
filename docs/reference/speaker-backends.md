@@ -626,6 +626,29 @@ bound complete mutation responses, including body and trailers, to 30 seconds
 per attempt, with at most three attempts, on the repair path: each reconciliation
 pass retries a failed announce or delete from the durable intent.
 
+### Scheduler database waits
+
+Expiry, pending withdrawals, repairs and orphan checks each get five seconds
+of database work per candidate under the lifecycle mutex. This is not a
+five-second limit on a pass, a speaker call or a commit. One second is kept
+for completion or a speaker audit. With the server cleanup margin, about
+3.5 seconds are available for database work before a delete.
+
+A failed read does not authorize a repair or cleanup. Other candidates get
+independent turns. A saved withdrawal resumes with the delete checks on the
+next pass. If even those checks take too long every time, the route can
+remain installed and every pass can fail. Check
+`prefixd_reconciliation_runs_total{status="error"}` and the `operation`, `phase`,
+`elapsed_ms` and `cause` in `database work timed out before commit`. Look for
+pool contention, lock waits and slow active-owner scans. A failed safelist read
+while checking a presented blackhole is a run error and does not increment
+`prefixd_reconciliation_repairs_total`: only a speaker mutation attempt counts
+as a repair. A missing commit reply is logged separately as `withdrawal
+completion not confirmed` with the mitigation and operation IDs; check the
+stored operation and audit. An orphan delete can succeed without an audit if
+recording it fails; check the local RIB before intervening. An audit failure
+does not undo an accepted add.
+
 ### Interactive speaker deadline
 
 A caller holding the lifecycle mutex cannot wait for that budget, so admission,

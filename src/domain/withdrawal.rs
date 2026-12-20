@@ -353,7 +353,7 @@ pub async fn request_withdrawal_at(
         // A simulation was never sent to the speaker, so its deletion stays local in any mode.
         speaker_delete_required && !mitigation.is_dry_run_origin(),
     )?;
-    persist_withdrawal_at(repo, request, binding, now, fence).await
+    persist_withdrawal_at(repo, request, None, binding, now, fence).await
 }
 
 /// Persist the immutable withdrawal intent a deferred unban decided at defer
@@ -383,7 +383,7 @@ pub async fn request_deferred_withdrawal(
     request.detector_source = Some(deferred.source.clone());
     // Shared-rule ownership protection must read the lifecycle clock that
     // selected this row for deletion, not wall time.
-    persist_withdrawal_at(repo, request, binding, now, fence).await
+    persist_withdrawal_at(repo, request, Some(mitigation), binding, now, fence).await
 }
 
 /// A detector's proposed immutable intent and its complete captured revision.
@@ -613,9 +613,12 @@ pub fn prepare_detector_withdrawal_at(
     })
 }
 
-async fn persist_withdrawal_at(
+/// The scheduler passes the row it read under the current lock. Other callers
+/// may hold an earlier snapshot, so fetch their current row before validation.
+pub(crate) async fn persist_withdrawal_at(
     repo: &dyn RepositoryTrait,
     mut request: WithdrawalRequest,
+    current: Option<&Mitigation>,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: DateTime<Utc>,
     fence: Option<HeldEpoch<'_>>,
@@ -624,7 +627,12 @@ async fn persist_withdrawal_at(
     if let Some(binding) = binding {
         binding.validate_request(&request.pop, request.target_id)?;
     }
-    check_withdrawal_owner_at(repo, &request, now).await?;
+    if current.is_some() {
+        let owners = repo.active_mitigations_for_pop(&request.pop).await?;
+        check_owner_in(&request, &owners, now)?;
+    } else {
+        check_withdrawal_owner_at(repo, &request, now).await?;
+    }
     // A pass that is already stale waits for no row lock. The repository
     // checks again after that wait.
     if let Some((fence, epoch)) = fence {
@@ -1038,6 +1046,26 @@ mod tests {
         );
         mitigation.activate();
         mitigation
+    }
+
+    /// A caller-supplied snapshot must still match the freshly read active
+    /// owners instead of being accepted on its own.
+    #[tokio::test]
+    async fn stale_caller_snapshot_is_checked_against_fresh_active_owners() {
+        let repo = MockRepository::new();
+        let mitigation = mitigation("192.0.2.1/32");
+        let request =
+            WithdrawalRequest::new(&mitigation, false, "operator", "alice", "test".into(), true)
+                .unwrap();
+        repo.insert_withdrawal_for_test(request.clone());
+        let error =
+            persist_withdrawal_at(&repo, request, Some(&mitigation), None, Utc::now(), None)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&error, PrefixdError::Conflict(message) if message == "withdrawal intent no longer matches mitigation"),
+            "{error}"
+        );
     }
 
     /// The audit entry keeps the request's actor kind, verb, reason and operation ID.

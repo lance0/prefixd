@@ -4122,6 +4122,354 @@ async fn malformed_guarded_rules_of_ours_still_fail_both_reads() {
     server.abort();
 }
 
+/// A small deterministic rustbgpd stand-in for scheduler lease re-add tests.
+/// It implements the minimal FlowSpec, blackhole and local-intent RPCs, and
+/// generates error statuses through the real announcer's RPC mapping.
+#[derive(Clone)]
+pub(crate) struct LeasedRepairHandle {
+    state: Arc<Mutex<LeasedRepairState>>,
+}
+
+struct LeasedRepairState {
+    flowspec: Vec<LeasedFlowSpec>,
+    blackholes: Vec<LeasedPath>,
+    add_generation: pb::LeaseGeneration,
+    failure: Option<LeasedFailure>,
+}
+
+struct LeasedFlowSpec {
+    request: pb::AddFlowSpecRequest,
+    owner: String,
+    generation: pb::LeaseGeneration,
+    adds: usize,
+}
+
+struct LeasedPath {
+    request: pb::AddPathRequest,
+    owner: String,
+    generation: pb::LeaseGeneration,
+    adds: usize,
+}
+
+struct LeasedFailure {
+    after: usize,
+    remaining: usize,
+    code: Code,
+    message: String,
+}
+
+fn leased_add_failure(state: &mut LeasedRepairState) -> Option<Status> {
+    let plan = state.failure.as_mut()?;
+    if plan.after > 0 {
+        plan.after -= 1;
+        return None;
+    }
+    if plan.remaining == 0 {
+        state.failure = None;
+        return None;
+    }
+    plan.remaining -= 1;
+    let status = Status::new(plan.code, plan.message.clone());
+    if plan.remaining == 0 {
+        state.failure = None;
+    }
+    Some(status)
+}
+
+pub(crate) async fn leased_repair_speaker() -> (
+    RustBgpdAnnouncer,
+    LeasedRepairHandle,
+    tokio::task::JoinHandle<()>,
+) {
+    let handle = LeasedRepairHandle {
+        state: Arc::new(Mutex::new(LeasedRepairState {
+            flowspec: Vec::new(),
+            blackholes: Vec::new(),
+            add_generation: pb::LeaseGeneration {
+                incarnation: 1,
+                sequence: 1,
+            },
+            failure: None,
+        })),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let incoming = futures_util::stream::unfold(listener, |listener| async {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    let service = handle.clone();
+    let server = tokio::spawn(async move {
+        tonic::transport::Server::builder()
+            .add_service(pb::injection_service_server::InjectionServiceServer::new(
+                service.clone(),
+            ))
+            .add_service(pb::rib_service_server::RibServiceServer::new(service))
+            .serve_with_incoming(incoming)
+            .await
+            .unwrap();
+    });
+    let config = RustBgpdConfig {
+        endpoint: format!("http://{address}"),
+        bearer_token_env: "unused".into(),
+        ..Default::default()
+    };
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    (speaker, handle, server)
+}
+
+impl LeasedRepairHandle {
+    pub(crate) fn set_add_generation(&self, incarnation: u64, sequence: u64) {
+        self.state.lock().unwrap().add_generation = pb::LeaseGeneration {
+            incarnation,
+            sequence,
+        };
+    }
+
+    pub(crate) fn fail_after_successes(
+        &self,
+        after: usize,
+        remaining: usize,
+        code: Code,
+        message: &str,
+    ) {
+        self.state.lock().unwrap().failure = Some(LeasedFailure {
+            after,
+            remaining,
+            code,
+            message: message.into(),
+        });
+    }
+
+    pub(crate) fn flow_spec_adds(&self, rule: &FlowSpecRule) -> usize {
+        let encoded = encode(rule).unwrap();
+        self.state
+            .lock()
+            .unwrap()
+            .flowspec
+            .iter()
+            .find(|entry| {
+                entry.request.afi_safi == encoded.afi_safi
+                    && entry.request.components == encoded.components
+            })
+            .map_or(0, |entry| entry.adds)
+    }
+
+    pub(crate) fn blackhole_adds(&self, route: &BlackholeRoute) -> usize {
+        let encoded = encode_blackhole(route);
+        self.state
+            .lock()
+            .unwrap()
+            .blackholes
+            .iter()
+            .find(|entry| {
+                entry.request.prefix == encoded.prefix
+                    && entry.request.prefix_length == encoded.prefix_length
+            })
+            .map_or(0, |entry| entry.adds)
+    }
+
+    pub(crate) fn flow_spec_generation(&self, rule: &FlowSpecRule) -> Option<(u64, u64)> {
+        let encoded = encode(rule).unwrap();
+        self.state
+            .lock()
+            .unwrap()
+            .flowspec
+            .iter()
+            .find(|entry| {
+                entry.request.afi_safi == encoded.afi_safi
+                    && entry.request.components == encoded.components
+            })
+            .map(|entry| (entry.generation.incarnation, entry.generation.sequence))
+    }
+
+    pub(crate) fn blackhole_generation(&self, route: &BlackholeRoute) -> Option<(u64, u64)> {
+        let encoded = encode_blackhole(route);
+        self.state
+            .lock()
+            .unwrap()
+            .blackholes
+            .iter()
+            .find(|entry| {
+                entry.request.prefix == encoded.prefix
+                    && entry.request.prefix_length == encoded.prefix_length
+            })
+            .map(|entry| (entry.generation.incarnation, entry.generation.sequence))
+    }
+}
+
+#[tonic::async_trait]
+impl pb::injection_service_server::InjectionService for LeasedRepairHandle {
+    async fn add_leased_flow_spec(
+        &self,
+        request: Request<pb::AddLeasedFlowSpecRequest>,
+    ) -> std::result::Result<Response<pb::AddLeasedFlowSpecResponse>, Status> {
+        auth(&request)?;
+        let request = request.into_inner();
+        let mut state = self.state.lock().unwrap();
+        if let Some(status) = leased_add_failure(&mut state) {
+            return Err(status);
+        }
+        let rule = request
+            .rule
+            .ok_or_else(|| Status::invalid_argument("missing rule"))?;
+        let owner = request.lease.map_or_else(String::new, |lease| lease.owner);
+        let generation = state.add_generation;
+        if let Some(entry) = state.flowspec.iter_mut().find(|entry| {
+            entry.request.afi_safi == rule.afi_safi && entry.request.components == rule.components
+        }) {
+            entry.request = rule;
+            entry.owner = owner;
+            entry.generation = generation;
+            entry.adds += 1;
+        } else {
+            state.flowspec.push(LeasedFlowSpec {
+                request: rule,
+                owner,
+                generation,
+                adds: 1,
+            });
+        }
+        Ok(Response::new(pb::AddLeasedFlowSpecResponse {
+            result: Some(pb::AddFlowSpecResponse {
+                outcome: pb::FlowSpecInjectOutcome::Created as i32,
+            }),
+            generation: Some(generation),
+        }))
+    }
+
+    async fn add_leased_path(
+        &self,
+        request: Request<pb::AddLeasedPathRequest>,
+    ) -> std::result::Result<Response<pb::AddLeasedPathResponse>, Status> {
+        auth(&request)?;
+        let request = request.into_inner();
+        let mut state = self.state.lock().unwrap();
+        if let Some(status) = leased_add_failure(&mut state) {
+            return Err(status);
+        }
+        let path = request
+            .path
+            .ok_or_else(|| Status::invalid_argument("missing path"))?;
+        let owner = request.lease.map_or_else(String::new, |lease| lease.owner);
+        let generation = state.add_generation;
+        if let Some(entry) = state.blackholes.iter_mut().find(|entry| {
+            entry.request.prefix == path.prefix && entry.request.prefix_length == path.prefix_length
+        }) {
+            entry.request = path;
+            entry.owner = owner;
+            entry.generation = generation;
+            entry.adds += 1;
+        } else {
+            state.blackholes.push(LeasedPath {
+                request: path,
+                owner,
+                generation,
+                adds: 1,
+            });
+        }
+        Ok(Response::new(pb::AddLeasedPathResponse {
+            result: Some(pb::AddPathResponse {
+                outcome: pb::PathInjectOutcome::Created as i32,
+            }),
+            generation: Some(generation),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl pb::rib_service_server::RibService for LeasedRepairHandle {
+    async fn list_flow_spec_routes(
+        &self,
+        request: Request<pb::ListFlowSpecRequest>,
+    ) -> std::result::Result<Response<pb::ListFlowSpecResponse>, Status> {
+        auth(&request)?;
+        let request = request.into_inner();
+        let state = self.state.lock().unwrap();
+        let received_routes: Vec<pb::ReceivedFlowSpecRouteEntry> = state
+            .flowspec
+            .iter()
+            .filter(|entry| entry.request.afi_safi == request.afi_safi)
+            .map(|entry| {
+                let mut components = entry.request.components.clone();
+                super::tests::read_back(&mut components);
+                let pb::flow_spec_action::Action::TrafficRate(rate) =
+                    &entry.request.actions[0].action.as_ref().expect("action")
+                else {
+                    panic!("expected rate action")
+                };
+                pb::ReceivedFlowSpecRouteEntry {
+                    route: Some(pb::FlowSpecRouteEntry {
+                        components,
+                        actions: entry.request.actions.clone(),
+                        peer_address: "0.0.0.0".into(),
+                        afi_safi: entry.request.afi_safi,
+                        extended_communities: vec![
+                            (0x8006_u64 << 48) | u64::from(rate.rate.to_bits()),
+                        ],
+                        injection_owner: entry.owner.clone(),
+                        lease_generation: Some(entry.generation),
+                        lease_remaining_ms: Some(59_000),
+                        ..Default::default()
+                    }),
+                    selected: false,
+                    validation: 3,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let total_count = received_routes.len() as u64;
+        Ok(Response::new(pb::ListFlowSpecResponse {
+            received_view: true,
+            received_routes,
+            total_count,
+            page_version: Some(pb::RoutePageVersion {
+                epoch: 1,
+                generation: 7,
+            }),
+            ..Default::default()
+        }))
+    }
+
+    async fn list_received_routes(
+        &self,
+        request: Request<pb::ListRoutesRequest>,
+    ) -> std::result::Result<Response<pb::ListRoutesResponse>, Status> {
+        auth(&request)?;
+        let request = request.into_inner();
+        let ipv4 = request.afi_safi == pb::AddressFamily::Ipv4Unicast as i32;
+        let state = self.state.lock().unwrap();
+        let routes: Vec<_> = state
+            .blackholes
+            .iter()
+            .filter(|entry| entry.request.prefix.contains('.') == ipv4)
+            .map(|entry| pb::Route {
+                prefix: entry.request.prefix.clone(),
+                prefix_length: entry.request.prefix_length,
+                next_hop: entry.request.next_hop.clone(),
+                peer_address: "0.0.0.0".into(),
+                communities: entry.request.communities.clone(),
+                large_communities: entry.request.large_communities.clone(),
+                injection_owner: entry.owner.clone(),
+                lease_generation: Some(entry.generation),
+                lease_remaining_ms: Some(59_000),
+                ..Default::default()
+            })
+            .collect();
+        Ok(Response::new(pb::ListRoutesResponse {
+            total_count: routes.len() as u64,
+            routes,
+            page_version: Some(pb::RoutePageVersion {
+                epoch: 1,
+                generation: 7,
+            }),
+            selection_release: Some(pb::SelectionReleaseState::default()),
+            ..Default::default()
+        }))
+    }
+}
+
 #[tokio::test]
 async fn historical_mark_scope_policy_never_blocks_exact_key_delete_rpc() {
     use crate::domain::{VpnFlowSpecFamily, VpnFlowSpecIdentity};

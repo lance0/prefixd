@@ -2,8 +2,8 @@
 
 ## Status
 
-Accepted 2026-12-20. The first implementation covers operator withdrawals
-and lifetime extensions. The other lifecycle paths remain design only.
+Accepted 2026-12-20. Implemented for operator withdrawals, lifetime extensions
+and scheduler mutations. The other lifecycle paths remain design only.
 
 ## Context
 
@@ -70,6 +70,29 @@ starting any deletes. If recording them stops partway, report the incomplete
 sweep. Only recorded requests are pending. When attaching a cached signal to
 a group, commit the membership and its back-reference together. Otherwise a
 retry can find the membership and skip the missing back-reference.
+
+### Scheduler turns
+
+Take the mutex and a fresh budget for each pending withdrawal, expiry,
+FlowSpec or blackhole repair candidate and possible orphan. Keep the original
+fence turn for the stage. A failed read authorizes neither an add nor a delete.
+Fail the run, keep incomplete lease re-adds pending and continue independent
+rows. Stop the stage on fence loss. Scans outside the mutex do not spend a
+candidate's allowance.
+
+Use the mitigation read under the mutex to request withdrawal. Still check
+active owners before recording it, then read the stored operation, mitigation
+and owners again before deletion. A retry of a saved request skips preparation
+of a new request. Reserve the last second for completion or a post-RPC audit.
+If an orphan delete succeeds but its audit fails, report the failure; there
+is no pending withdrawal to replay. A missing blackhole add audit does not
+undo the speaker's acceptance.
+
+The one-second reserve and half-second server cleanup margin leave about
+3.5 seconds for database work before deletion. If every attempt needs longer,
+every pass can fail even while PostgreSQL answers individual queries. Check
+reconciliation errors, timeout operation and phase, pool saturation, lock
+waits and the cost of ownership scans. Retrying does not raise the limit.
 
 ## Consequences
 
