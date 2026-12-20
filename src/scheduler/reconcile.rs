@@ -5302,7 +5302,17 @@ mod tests {
             state.fence.set(true);
             speaker.paused.store(false, SeqCst);
             speaker.proceed.notify_one();
-            pass.await.unwrap().unwrap();
+            let result = pass.await.unwrap();
+            if inventory {
+                // Inventory belongs to the fenced repair stage. Peer observation
+                // runs after that stage and only invalidates export evidence.
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<PrefixdError>(),
+                    Some(PrefixdError::Standby)
+                ));
+            } else {
+                result.unwrap();
+            }
 
             let retained = state.fence.with_observation_epoch(|epoch| {
                 state
