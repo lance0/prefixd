@@ -542,6 +542,8 @@ pub struct FaultyBlackholes {
     pub before_add: std::sync::Mutex<Option<BlackholeRoute>>,
     /// 1: a delete is rejected before removal; 2: removed, then the reply is lost.
     pub withdraw_fault: std::sync::atomic::AtomicUsize,
+    /// 1-based blackhole delete call to reject before removal; 0 disables.
+    pub fail_delete_at: std::sync::atomic::AtomicUsize,
     /// Well-formed local routes that are not prefixd-shaped.
     pub unrecognized: std::sync::Mutex<Vec<super::UnrecognizedRoute>>,
     /// Leased rows reported with no lease time left.
@@ -800,8 +802,13 @@ impl BlackholeSpeaker for FaultyBlackholes {
     ) -> Result<()> {
         turn.ensure()?;
         use std::sync::atomic::Ordering::SeqCst;
-        self.deletes.fetch_add(1, SeqCst);
+        let delete = self.deletes.fetch_add(1, SeqCst) + 1;
         self.delete_owners.lock().unwrap().push(owner.into());
+        if self.fail_delete_at.load(SeqCst) == delete {
+            return Err(crate::error::PrefixdError::BgpWithdrawalFailed(
+                "delete failed".into(),
+            ));
+        }
         self.pause_delete().await;
         let fault = self.withdraw_fault.load(SeqCst);
         if fault == 2 {

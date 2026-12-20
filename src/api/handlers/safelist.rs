@@ -39,138 +39,244 @@ pub struct AddSafelistRequest {
 
 #[derive(Serialize, ToSchema)]
 pub struct AddSafelistResponse {
-    /// Live blackholes and non-host FlowSpec rules on this POP overlapping the
-    /// entry that this request withdrew with `safelisted after admission`.
+    /// Live blackholes and overlapping non-host FlowSpec rules on this POP that
+    /// this request finished withdrawing with `safelisted after admission`.
+    /// Completions by reconciliation or an earlier operation are not listed.
     withdrawn_mitigation_ids: Vec<Uuid>,
-    /// Present when overlapping mitigations could not be found or withdrawn. The
-    /// entry is stored either way; reconciliation retries enforced routes.
+    /// Present when the lookup failed, recording stopped before every covered
+    /// intent committed, a covered row conflicted or had a malformed
+    /// destination, or a saved withdrawal did not finish. The entry is stored
+    /// either way; remaining requests stay pending for reconciliation.
     #[serde(skip_serializing_if = "Option::is_none")]
     withdrawal_error: Option<String>,
 }
 
 const NOT_WITHDRAWN: &str =
     "an overlapping mitigation was not withdrawn; reconciliation retries it";
+const RECORDING_INCOMPLETE: &str = "Safelist saved; withdrawal recording incomplete. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches.";
+const LOOKUP_FAILED: &str = "overlapping mitigation lookup failed; nothing was withdrawn";
 
-/// Caller holds the lifecycle mutex and has stored the entry. Withdraws every
-/// live blackhole or non-host FlowSpec rule on this POP overlapping `prefix`;
-/// host FlowSpec admission policy is unchanged. A failed lookup withdraws nothing,
-/// and neither does a controller whose `turn` has ended.
-async fn withdraw_covered_mitigations(
+fn append_withdrawal_error(response: &mut AddSafelistResponse, message: &str) {
+    match &mut response.withdrawal_error {
+        Some(existing) if existing.contains(message) => {}
+        Some(existing) => {
+            existing.push_str("; ");
+            existing.push_str(message);
+        }
+        None => response.withdrawal_error = Some(message.to_string()),
+    }
+}
+
+/// Caller holds the lifecycle mutex and has stored the entry. Verifies the
+/// binding, reads pending and active rows, and saves all covered intents in one
+/// transaction. Any conflict or malformed row is named without stopping others.
+async fn record_covered_mitigations(
     state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
     prefix: ipnet::IpNet,
     turn: &crate::fence::Turn,
-) -> AddSafelistResponse {
-    let mut response = AddSafelistResponse {
-        withdrawn_mitigation_ids: Vec::new(),
-        withdrawal_error: None,
-    };
-    let found = async {
-        let binding = state.verified_speaker_binding()?;
-        let pending = state
-            .repo
-            .pending_withdrawals(Some(&state.settings.pop))
-            .await?;
-        let now = chrono::Utc::now();
-        let covered = state
-            .repo
-            .active_mitigation_inventory(Some(&state.settings.pop))
-            .await?
-            .into_iter()
-            .filter(|mitigation| {
-                mitigation.pop == state.settings.pop
-                    && mitigation.is_active()
-                    && mitigation.expires_at > now
-                    && !pending
-                        .iter()
-                        .any(|request| request.mitigation_id == mitigation.mitigation_id)
-                    && mitigation
-                        .match_criteria
-                        .dst_prefix
-                        .parse::<ipnet::IpNet>()
-                        .is_ok_and(|destination| {
-                            (mitigation.action_type == crate::domain::ActionType::Blackhole
-                                || destination.prefix_len() < destination.max_prefix_len())
-                                && (prefix.contains(&destination) || destination.contains(&prefix))
-                        })
-            })
-            .collect::<Vec<_>>();
-        turn.ensure()?;
-        Ok::<_, PrefixdError>((binding, covered))
-    }
-    .await;
-    let (binding, covered) = match found {
-        Ok(found) => found,
+    response: &mut AddSafelistResponse,
+) -> Vec<crate::domain::WithdrawalRequest> {
+    let binding = match state.verified_speaker_binding() {
+        Ok(binding) => binding,
         Err(error) => {
             tracing::error!(target: "prefixd::api::handlers", %prefix, error = %error,
                 "overlapping mitigation lookup failed after safelist add; nothing withdrawn");
-            response.withdrawal_error =
-                Some("overlapping mitigation lookup failed; nothing was withdrawn".into());
-            return response;
+            append_withdrawal_error(response, LOOKUP_FAILED);
+            return Vec::new();
         }
     };
-    // After one failure in this lock hold, later rows record their intent only:
-    // reconciliation completes them, so one wedged speaker costs one deadline.
-    let mut deferred = false;
-    for mitigation in covered {
-        // Another controller decides what is left, deferred intents included.
-        if turn.ensure().is_err() {
-            response.withdrawal_error = Some(NOT_WITHDRAWN.into());
-            break;
-        }
-        if deferred {
-            let recorded = crate::domain::request_safelisted_withdrawal(
-                state.repo.as_ref(),
-                state.is_dry_run(),
-                &mitigation,
-                binding,
-                turn,
-            )
-            .await;
-            if let Err(error) = recorded {
+    let looked_up = async {
+        let pending = repo.pending_withdrawals(Some(&state.settings.pop)).await?;
+        let active = repo
+            .active_mitigation_inventory(Some(&state.settings.pop))
+            .await?;
+        Ok::<_, PrefixdError>((pending, active))
+    }
+    .await;
+    let (pending, active) = match looked_up {
+        Ok(found) => found,
+        Err(error) => {
+            if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
                 tracing::error!(target: "prefixd::api::handlers", %prefix,
-                    mitigation_id = %mitigation.mitigation_id, error = %error,
-                    "failed to record safelisted withdrawal");
+                    "overlapping mitigation lookup failed after safelist add; nothing withdrawn");
+            } else {
+                tracing::error!(target: "prefixd::api::handlers", %prefix, error = %error,
+                    "overlapping mitigation lookup failed after safelist add; nothing withdrawn");
             }
+            append_withdrawal_error(response, LOOKUP_FAILED);
+            return Vec::new();
+        }
+    };
+    if turn.ensure().is_err() {
+        append_withdrawal_error(response, RECORDING_INCOMPLETE);
+        return Vec::new();
+    }
+    let pending_ids: std::collections::HashSet<Uuid> = pending
+        .iter()
+        .map(|request| request.mitigation_id)
+        .collect();
+    let now = state.clock.now();
+    let mut requests = Vec::new();
+    for mitigation in &active {
+        if mitigation.pop != state.settings.pop
+            || !mitigation.is_active()
+            || mitigation.expires_at <= now
+            || pending_ids.contains(&mitigation.mitigation_id)
+        {
             continue;
         }
-        match crate::domain::withdraw_safelisted(
-            state.repo.as_ref(),
-            state.announcer.as_ref(),
-            state.is_dry_run(),
-            &mitigation,
-            binding,
-            crate::bgp::RetryPolicy::Bounded,
-            turn,
-        )
-        .await
+        // Source-only FlowSpec rows carry no destination to parse or overlap.
+        if mitigation.action_type != crate::domain::ActionType::Blackhole
+            && mitigation.match_criteria.dst_prefix.is_empty()
         {
-            Ok(withdrawn) => {
-                response
-                    .withdrawn_mitigation_ids
-                    .push(withdrawn.mitigation_id);
-                if turn.ensure().is_err() {
-                    continue;
-                }
-                let _ = state
-                    .ws_broadcast
-                    .send(crate::ws::WsMessage::MitigationWithdrawn {
-                        mitigation_id: withdrawn.mitigation_id.to_string(),
-                    });
-                let alerting = state.alerting.read().await;
-                if turn.ensure().is_ok() {
-                    alerting.notify(crate::alerting::Alert::mitigation_withdrawn(&withdrawn));
+            continue;
+        }
+        let destination = match mitigation.match_criteria.dst_prefix.parse::<ipnet::IpNet>() {
+            Ok(destination) => destination,
+            Err(_) => {
+                append_withdrawal_error(
+                    response,
+                    &format!(
+                        "mitigation {}: invalid stored destination prefix",
+                        mitigation.mitigation_id
+                    ),
+                );
+                continue;
+            }
+        };
+        let covered = (mitigation.action_type == crate::domain::ActionType::Blackhole
+            || destination.prefix_len() < destination.max_prefix_len())
+            && (prefix.contains(&destination) || destination.contains(&prefix));
+        if !covered {
+            continue;
+        }
+        let request = match crate::domain::safelisted_withdrawal_request(
+            mitigation,
+            state.is_dry_run(),
+            binding,
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                append_withdrawal_error(
+                    response,
+                    &format!("mitigation {}: {error}", mitigation.mitigation_id),
+                );
+                continue;
+            }
+        };
+        if let Err(error) = crate::domain::check_owner_in(&request, &active, now) {
+            append_withdrawal_error(
+                response,
+                &format!("mitigation {}: {error}", mitigation.mitigation_id),
+            );
+            continue;
+        }
+        requests.push(request);
+    }
+    if requests.is_empty() {
+        return Vec::new();
+    }
+    match repo
+        .begin_safelisted_withdrawals(&requests, Some(turn.held()))
+        .await
+    {
+        Ok(outcome) => {
+            for conflict in outcome.conflicts {
+                append_withdrawal_error(
+                    response,
+                    &format!(
+                        "mitigation {}: {}",
+                        conflict.mitigation_id, conflict.message
+                    ),
+                );
+            }
+            outcome.stored
+        }
+        Err(error) => {
+            if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
+                tracing::error!(target: "prefixd::api::handlers", %prefix,
+                    "failed to record safelisted withdrawals");
+            } else {
+                tracing::error!(target: "prefixd::api::handlers", %prefix, error = %error,
+                    "failed to record safelisted withdrawals");
+            }
+            append_withdrawal_error(response, RECORDING_INCOMPLETE);
+            Vec::new()
+        }
+    }
+}
+
+/// Finish each saved intent in its own lifecycle lock turn and budget. A
+/// request reconciliation already completed is skipped without claiming it.
+async fn finish_recorded_mitigations(
+    state: &AppState,
+    requests: Vec<crate::domain::WithdrawalRequest>,
+    response: &mut AddSafelistResponse,
+    turn: &crate::fence::Turn,
+) {
+    enum Completion {
+        Completed(Uuid),
+        Settled,
+        Failed,
+        Interrupted,
+    }
+    for request in requests {
+        if turn.ensure().is_err() {
+            append_withdrawal_error(response, NOT_WITHDRAWN);
+            break;
+        }
+        let outcome = {
+            let _mitigation_guard = state.mitigation_lock.lock().await;
+            if turn.ensure().is_err() {
+                Completion::Interrupted
+            } else {
+                match super::withdrawal_repo(state) {
+                    Err(error) => {
+                        tracing::error!(target: "prefixd::api::handlers",
+                            mitigation_id = %request.mitigation_id, error = %error,
+                            "failed to prepare safelisted withdrawal");
+                        Completion::Failed
+                    }
+                    Ok(repo) => {
+                        tracing::warn!(mitigation_id = %request.mitigation_id,
+                            operation_id = %request.operation_id,
+                            "mitigation destination safelisted after admission; withdrawing");
+                        match super::complete_withdrawal(state, repo.as_ref(), &request, turn).await
+                        {
+                            Ok(mitigation) => Completion::Completed(mitigation.mitigation_id),
+                            Err(PrefixdError::Conflict(message))
+                                if message == crate::domain::WITHDRAWAL_NO_LONGER_PENDING =>
+                            {
+                                // Reconciliation completed it between save and this turn.
+                                Completion::Settled
+                            }
+                            Err(error) => {
+                                if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
+                                    tracing::error!(target: "prefixd::api::handlers",
+                                        mitigation_id = %request.mitigation_id,
+                                        "failed to withdraw safelisted mitigation");
+                                } else {
+                                    tracing::error!(target: "prefixd::api::handlers",
+                                        mitigation_id = %request.mitigation_id, error = %error,
+                                        "failed to withdraw safelisted mitigation");
+                                }
+                                Completion::Failed
+                            }
+                        }
+                    }
                 }
             }
-            Err(error) => {
-                tracing::error!(target: "prefixd::api::handlers", %prefix,
-                    mitigation_id = %mitigation.mitigation_id, error = %error,
-                    "failed to withdraw safelisted mitigation");
-                response.withdrawal_error = Some(NOT_WITHDRAWN.into());
-                deferred = true;
+        };
+        match outcome {
+            Completion::Completed(id) => response.withdrawn_mitigation_ids.push(id),
+            Completion::Settled => {}
+            Completion::Failed | Completion::Interrupted => {
+                append_withdrawal_error(response, NOT_WITHDRAWN);
+                break;
             }
         }
     }
-    response
 }
 
 /// List safelisted prefixes
@@ -205,10 +311,12 @@ pub async fn list_safelist(
     tag = "safelist",
     request_body = AddSafelistRequest,
     responses(
-        (status = 201, description = "Safelist entry created; lists overlapping mitigations withdrawn", body = AddSafelistResponse),
+        (status = 201, description = "Safelist entry created; lists overlapping mitigations this request finished withdrawing and reports incomplete work in withdrawal_error", body = AddSafelistResponse),
         (status = 400, description = "Invalid prefix"),
         (status = 401, description = "Not authenticated"),
-        (status = 403, description = "Insufficient permissions")
+        (status = 403, description = "Insufficient permissions"),
+        (status = 500, description = "Storage error or unknown safelist commit outcome; check the safelist and active mitigations before retrying"),
+        (status = 503, description = "Standby controller or lost controller fence")
     )
 )]
 pub async fn add_safelist(
@@ -236,19 +344,45 @@ pub async fn add_safelist(
             .map_err(|_| StatusCode::BAD_REQUEST)?;
     }
 
-    let _mitigation_guard = state.mitigation_lock.lock().await;
-    turn.ensure().map_err(|error| error.status_code())?;
-    state
-        .repo
-        .insert_safelist(&req.prefix, &operator_id, req.reason.as_deref())
-        .await
-        .map_err(|e| {
-            tracing::error!(target: "prefixd::api::handlers", error = %e, "add_safelist failed");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-
-    tracing::info!(target: "prefixd::api::handlers", prefix = %req.prefix, operator = %operator_id, "safelist entry added");
-    let response = withdraw_covered_mitigations(&state, prefix, &turn).await;
+    let (mut response, saved) = {
+        let _mitigation_guard = state.mitigation_lock.lock().await;
+        turn.ensure().map_err(|error| error.status_code())?;
+        let repo = state
+            .repo
+            .clone()
+            .for_lifecycle(crate::db::DbBudget::new(None, std::time::Duration::ZERO))
+            .map_err(|error| {
+                tracing::error!(target: "prefixd::api::handlers", error = %error,
+                    "add_safelist storage unavailable");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        if let Err(error) = repo
+            .insert_safelist_fenced(
+                &req.prefix,
+                &operator_id,
+                req.reason.as_deref(),
+                turn.held(),
+            )
+            .await
+        {
+            if matches!(error, PrefixdError::Standby) {
+                return Err(error.status_code());
+            }
+            if !matches!(error, PrefixdError::DatabaseBudgetExceeded) {
+                tracing::error!(target: "prefixd::api::handlers", error = %error, "add_safelist failed");
+            }
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        tracing::info!(target: "prefixd::api::handlers", prefix = %req.prefix, operator = %operator_id, "safelist entry added");
+        let mut response = AddSafelistResponse {
+            withdrawn_mitigation_ids: Vec::new(),
+            withdrawal_error: None,
+        };
+        let saved =
+            record_covered_mitigations(&state, repo.as_ref(), prefix, &turn, &mut response).await;
+        (response, saved)
+    };
+    finish_recorded_mitigations(&state, saved, &mut response, &turn).await;
     Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
@@ -777,9 +911,9 @@ mod tests {
         assert_eq!(entry.details["reason"], SAFELISTED_AFTER_ADMISSION);
     }
 
-    /// One lock hold spends at most one failed speaker call: after the first
-    /// failed delete the remaining rows record their intent only, and
-    /// reconciliation completes every one with its original operation.
+    /// Every covered intent is recorded before the first delete. After the
+    /// first failed delete no further speaker call is made, and reconciliation
+    /// completes the remaining saved requests with their original operations.
     #[tokio::test]
     async fn after_one_failed_delete_the_rest_are_left_to_reconciliation() {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK

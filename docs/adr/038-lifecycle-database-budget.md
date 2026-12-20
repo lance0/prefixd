@@ -3,8 +3,8 @@
 ## Status
 
 Accepted 2026-12-20. Implemented for manual FlowSpec, VPN destination,
-source-only and blackhole creation, operator withdrawals, lifetime extensions
-and scheduler mutations. The safelist path remains design only.
+source-only and blackhole creation, operator withdrawals, lifetime extensions,
+scheduler mutations and safelist additions.
 
 ## Context
 
@@ -85,11 +85,22 @@ withdrawal on the strength of the speaker reply. If the commit result is
 unknown, the operator or reconciliation checks the stored state. The request
 handler does not issue another read after losing the commit reply.
 
-When adding a safelist entry, save all covered withdrawal requests before
-starting any deletes. If recording them stops partway, report the incomplete
-sweep. Only recorded requests are pending. When attaching a cached signal to
-a group, commit the membership and its back-reference together. Otherwise a
-retry can find the membership and skip the missing back-reference.
+When adding a safelist entry, save all covered withdrawal requests in one
+transaction before starting any deletes. Lock the covered mitigation rows in
+ID order and recheck each against the owners read under the same lock, current
+version, POP, speaker target and existing pending intent. A conflicting or
+malformed row is left out and named in `withdrawal_error`; the others are
+saved. Source-only rules are skipped before their destination is parsed, and a
+malformed destination on another applicable row is reported. If recording
+stops before all intents commit, report the incomplete sweep and attempt no
+deletes; only committed requests are pending. A lost commit reply is unknown,
+never reported as nothing saved. After recording commits, release the
+lifecycle mutex and finish each saved request in its own lock turn with its own
+budget. A request reconciliation completed in between is neither an error nor
+this request's completion. Stop after the first failed delete; the scheduler
+finishes the remaining requests. When attaching a cached signal to a group,
+commit the membership and its back-reference together. Otherwise a retry can
+find the membership and skip the missing back-reference.
 
 ### Scheduler turns
 
