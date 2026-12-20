@@ -3,6 +3,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
+use crate::bgp::AddAuth;
 use crate::domain::FlowSpecNlri;
 use crate::error::{PrefixdError, Result};
 
@@ -265,8 +266,9 @@ pub struct IssuedWindow {
     pub remaining_ms: u32,
 }
 
-/// No fallback to ordinary leased or unleased mutations. All writes, including
-/// renewal and window issuance, require the controller fence.
+/// Adds and renewals are tied to the turn and expiry that selected their rows.
+/// Window issuance is bounded authority spent only by those checked calls;
+/// deletes name the exact owner, rule and revision; reads change nothing.
 #[async_trait]
 pub trait GuardedFlowSpecSpeaker: Send + Sync {
     async fn issue_window(&self, owner: &str, seconds: u32) -> Result<IssuedWindow>;
@@ -275,6 +277,7 @@ pub trait GuardedFlowSpecSpeaker: Send + Sync {
         rule: &GuardedRule,
         window: GuardedStamp,
         seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<GuardedStamp>;
     async fn renew_guarded(
         &self,
@@ -282,6 +285,7 @@ pub trait GuardedFlowSpecSpeaker: Send + Sync {
         generation: GuardedStamp,
         window: GuardedStamp,
         seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<u32>;
     async fn delete_guarded(&self, rule: &GuardedRule) -> Result<()>;
     /// Complete dual-family retained inventory. Expired rows remain distinguishable.

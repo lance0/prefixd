@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{CapturedLogs, capture};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering::SeqCst},
@@ -1943,43 +1944,16 @@ fn every_connect_cause_is_documented() {
     }
 }
 
-/// Captured JSON log lines.
-#[derive(Clone, Default)]
-struct LogCapture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogCapture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl LogCapture {
-    fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-    }
-}
-
 /// A reconnect failure names its cause in the retry log and the final error,
 /// and neither carries endpoint userinfo, credential paths or the token.
 #[tokio::test]
 async fn reconnect_failure_names_the_cause_without_secrets() {
-    // With a single live dispatcher, tracing-core computes the interest of a
-    // callsite first reached on another test's thread from that thread's
-    // default, which disables it here too. A second live one makes it
-    // consult every live dispatcher.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let logs = LogCapture::default();
-    let writer = logs.clone();
-    let _guard = tracing::subscriber::set_default(
+    let logs = CapturedLogs::default();
+    let _guard = capture(
         tracing_subscriber::fmt()
             .json()
             .with_max_level(tracing::Level::DEBUG)
-            .with_writer(move || writer.clone())
+            .with_writer(logs.clone())
             .finish(),
     );
     // Every credential file sits under a canary path.

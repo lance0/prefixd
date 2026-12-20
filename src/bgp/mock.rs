@@ -533,6 +533,9 @@ pub struct FaultyBlackholes {
     /// Every FlowSpec read fails.
     pub fail_flowspec_reads: std::sync::atomic::AtomicBool,
     pub fail_flowspec_deletes: std::sync::atomic::AtomicBool,
+    pub block_deletes: std::sync::atomic::AtomicBool,
+    pub delete_entered: tokio::sync::Notify,
+    pub release_delete: tokio::sync::Notify,
     /// Every add fails without changing the speaker.
     pub fail_adds: std::sync::atomic::AtomicBool,
     /// A route to insert immediately before an add, simulating a writer racing admission.
@@ -570,6 +573,16 @@ pub struct FaultyBlackholes {
 
 #[cfg(test)]
 impl FaultyBlackholes {
+    async fn pause_delete(&self) {
+        if self
+            .block_deletes
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.delete_entered.notify_one();
+            self.release_delete.notified().await;
+        }
+    }
+
     fn reply<T>(&self, result: Result<T>) -> Result<T> {
         if let Some(fence) = self.flicker_before_reply.lock().unwrap().take() {
             fence.set(false);
@@ -716,6 +729,7 @@ impl FlowSpecWriter for FaultyBlackholes {
         {
             return Err(PrefixdError::BgpWithdrawalFailed("delete failed".into()));
         }
+        self.pause_delete().await;
         self.reply(self.inner.withdraw(rule, turn).await)
     }
 }
@@ -788,6 +802,7 @@ impl BlackholeSpeaker for FaultyBlackholes {
         use std::sync::atomic::Ordering::SeqCst;
         self.deletes.fetch_add(1, SeqCst);
         self.delete_owners.lock().unwrap().push(owner.into());
+        self.pause_delete().await;
         let fault = self.withdraw_fault.load(SeqCst);
         if fault == 2 {
             self.inner.withdraw_blackhole(prefix, owner, turn).await?;

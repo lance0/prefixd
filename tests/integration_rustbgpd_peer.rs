@@ -1597,10 +1597,13 @@ async fn released_return_leg_reaches_only_its_peers_with_exact_bytes() {
         };
         let ret = derive_return(&inbound, Some(&leg)).unwrap().unwrap();
         let window = speaker.issue_window(owner, 30).await.unwrap();
-        let generation = speaker.add_guarded(&ret, window.stamp, 30).await.unwrap();
+        let generation = speaker
+            .add_guarded(&ret, window.stamp, 30, authority::auth())
+            .await
+            .unwrap();
         assert_eq!(
             speaker
-                .add_guarded(&inbound, window.stamp, 30)
+                .add_guarded(&inbound, window.stamp, 30, authority::auth())
                 .await
                 .unwrap(),
             generation,
@@ -1706,7 +1709,7 @@ async fn released_return_leg_reaches_only_its_peers_with_exact_bytes() {
         let mut replacement = ret.clone();
         replacement.revision += 1;
         speaker
-            .add_guarded(&replacement, window.stamp, 30)
+            .add_guarded(&replacement, window.stamp, 30, authority::auth())
             .await
             .unwrap();
         assert!(
@@ -1722,7 +1725,7 @@ async fn released_return_leg_reaches_only_its_peers_with_exact_bytes() {
         foreign.owner = "other.tool".into();
         let foreign_window = speaker.issue_window(&foreign.owner, 30).await.unwrap();
         speaker
-            .add_guarded(&foreign, foreign_window.stamp, 30)
+            .add_guarded(&foreign, foreign_window.stamp, 30, authority::auth())
             .await
             .unwrap();
         let inventory = speaker.guarded_inventory().await.unwrap();

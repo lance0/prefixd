@@ -185,6 +185,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A blocked database no longer gets a fresh five seconds for each step of
+  an operator withdrawal or lifetime extension.** Each bulk withdrawal item
+  has its own budget. Speaker calls and commit acknowledgments can still take
+  longer. After a storage error, check the mitigation and audit before retrying.
 - **The nginx log check supports HTTPS files.** `scripts/test-nginx-logs.sh`
   now handles HTTPS configurations with a throwaway self-signed certificate
   and needs `openssl` for them.
@@ -225,6 +229,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the fence was held without a break since the change was decided. A call in
   flight is canceled when the fence is lost. A request already handed to the
   connection can still reach the speaker, and the next pass corrects it.
+  Adding and renewing a scrubber diversion is checked the same way, right
+  before each request is sent. Deleting one is not, because the delete names
+  the exact rule and revision. A new mitigation, a ban that extends one and
+  every scrubber diversion change are checked again right before they are
+  saved, so one that waited in the database past the loss is not stored and
+  the request answers `503`.
+- **A scrubber diversion that expires during a pass no longer disarms its
+  profile.** It was counted as a failure, which stopped the profile and
+  withdrew healthy diversions on it. The expired diversion now leaves through
+  its own withdrawal and the rest keep running.
 - **No add is started at or after its mitigation's expiry.** New rules and
   repairs, for FlowSpec and blackholes, check it after the last read and again
   before every attempt, so a capability probe, a wait for the connection or a

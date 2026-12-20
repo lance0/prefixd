@@ -296,6 +296,8 @@ fn foreign_match_never_normalizes_scoped_fields_into_global_occupancy() {
 #[cfg(feature = "test-utils")]
 mod deadlines {
     use super::*;
+    use crate::clock::ManualClock;
+    use crate::fence::{ControllerFence, Turn};
     use std::collections::{HashMap, VecDeque};
     use std::sync::{
         Arc,
@@ -324,6 +326,7 @@ mod deadlines {
         pages: Arc<std::sync::Mutex<HashMap<i32, VecDeque<Scripted>>>>,
         listed: Arc<std::sync::Mutex<Vec<pb::ListFlowSpecRequest>>>,
         stalled: Arc<Notify>,
+        probe_gate: Arc<Notify>,
     }
 
     type ListTamper = fn(&mut pb::ListFlowSpecResponse);
@@ -394,6 +397,7 @@ mod deadlines {
                 3 => return Err(tonic::Status::invalid_argument("unsupported family")),
                 4 => return Err(tonic::Status::unauthenticated("private diagnostic")),
                 5 => return Err(tonic::Status::unavailable("private diagnostic")),
+                7 => self.probe_gate.notified().await,
                 _ => {}
             }
             let received_routes: Vec<_> = self
@@ -548,9 +552,18 @@ mod deadlines {
         match kind {
             0 => speaker.validate_scope(rule.nlri.scope.as_ref()).await,
             1 => speaker.issue_window(&rule.owner, 30).await.map(|_| ()),
-            2 => speaker.add_guarded(rule, stamp(), 30).await.map(|_| ()),
+            2 => speaker
+                .add_guarded(rule, stamp(), 30, crate::fence::fixture::auth())
+                .await
+                .map(|_| ()),
             3 => speaker
-                .renew_guarded(&rule.owner, stamp(), stamp(), 30)
+                .renew_guarded(
+                    &rule.owner,
+                    stamp(),
+                    stamp(),
+                    30,
+                    crate::fence::fixture::auth(),
+                )
                 .await
                 .map(|_| ()),
             4 => speaker.delete_guarded(rule).await,
@@ -635,7 +648,10 @@ mod deadlines {
             incarnation: 6,
             sequence: 7,
         };
-        speaker.add_guarded(&rule, window, 30).await.unwrap();
+        speaker
+            .add_guarded(&rule, window, 30, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         assert_eq!(
             service.requests.lock().unwrap().pop(),
             Some(Received::Add(pb::AddGuardedFlowSpecRequest {
@@ -654,18 +670,31 @@ mod deadlines {
                 result: Some(pb::AddFlowSpecResponse { outcome }),
                 generation: Some(generation.into()),
             });
-            let result = speaker.add_guarded(&rule, window, 30).await;
+            let result = speaker
+                .add_guarded(&rule, window, 30, crate::fence::fixture::auth())
+                .await;
             assert_eq!(result.ok(), accepted.then_some(generation), "{outcome}");
         }
         service.replies.lock().unwrap().add = Some(pb::AddGuardedFlowSpecResponse {
             result: None,
             generation: Some(generation.into()),
         });
-        assert!(speaker.add_guarded(&rule, window, 30).await.is_err());
+        assert!(
+            speaker
+                .add_guarded(&rule, window, 30, crate::fence::fixture::auth())
+                .await
+                .is_err()
+        );
 
         assert_eq!(
             speaker
-                .renew_guarded(&rule.owner, stamp(), window, 30)
+                .renew_guarded(
+                    &rule.owner,
+                    stamp(),
+                    window,
+                    30,
+                    crate::fence::fixture::auth(),
+                )
                 .await
                 .unwrap(),
             30_000
@@ -690,7 +719,13 @@ mod deadlines {
                 lease_remaining_ms: remaining,
             });
             let result = speaker
-                .renew_guarded(&rule.owner, stamp(), window, 30)
+                .renew_guarded(
+                    &rule.owner,
+                    stamp(),
+                    window,
+                    30,
+                    crate::fence::fixture::auth(),
+                )
                 .await;
             assert_eq!(
                 result.ok(),
@@ -897,11 +932,169 @@ mod deadlines {
             service.mode.store(0, SeqCst);
             assert_eq!(
                 speaker
-                    .renew_guarded("unrelated-owner", stamp(), stamp(), 30)
+                    .renew_guarded(
+                        "unrelated-owner",
+                        stamp(),
+                        stamp(),
+                        30,
+                        crate::fence::fixture::auth(),
+                    )
                     .await
                     .unwrap(),
                 30_000
             );
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    fn guarded_auth(
+        lifetime: Duration,
+    ) -> (
+        Arc<ControllerFence>,
+        Turn,
+        ManualClock,
+        chrono::DateTime<chrono::Utc>,
+    ) {
+        let now = chrono::Utc::now();
+        let fence = Arc::new(ControllerFence::new(true));
+        let turn = fence.begin_turn().unwrap();
+        let clock = ManualClock::new(now);
+        (fence, turn, clock, now + lifetime)
+    }
+
+    #[tokio::test]
+    async fn lost_turn_before_guarded_probe_completes_sends_no_add_or_renew() {
+        for kind in ["add", "renew"] {
+            let (speaker, service, server) = fixture().await;
+            let rule = scoped_rule();
+            speaker.register_scope(rule.nlri.scope.as_ref()).unwrap();
+            service.mode.store(7, SeqCst);
+            let (fence, turn, clock, expires_at) = guarded_auth(Duration::from_secs(60));
+            let auth = AddAuth::new(&turn, expires_at, &clock);
+            let call = async {
+                if kind == "add" {
+                    speaker
+                        .add_guarded(&rule, stamp(), 30, auth)
+                        .await
+                        .map(drop)
+                } else {
+                    speaker
+                        .renew_guarded(&rule.owner, stamp(), stamp(), 30, auth)
+                        .await
+                        .map(drop)
+                }
+            };
+            let control = async {
+                service.probe_entered.notified().await;
+                fence.set(false);
+                fence.set(true);
+                service.probe_gate.notify_one();
+            };
+            let (outcome, ()) = tokio::join!(call, control);
+            assert!(
+                matches!(outcome, Err(PrefixdError::Standby)),
+                "{kind}: {outcome:?}"
+            );
+            assert_eq!(
+                service.guarded_mutations.load(SeqCst),
+                0,
+                "{kind}: a lost turn reached the mutation"
+            );
+            assert!(service.requests.lock().unwrap().is_empty(), "{kind}");
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_row_during_guarded_probe_is_not_sent() {
+        for kind in ["add", "renew"] {
+            let (speaker, service, server) = fixture().await;
+            let rule = scoped_rule();
+            speaker.register_scope(rule.nlri.scope.as_ref()).unwrap();
+            service.mode.store(7, SeqCst);
+            let (_fence, turn, clock, expires_at) = guarded_auth(Duration::from_secs(5));
+            let auth = AddAuth::new(&turn, expires_at, &clock);
+            let call = async {
+                if kind == "add" {
+                    speaker
+                        .add_guarded(&rule, stamp(), 30, auth)
+                        .await
+                        .map(drop)
+                } else {
+                    speaker
+                        .renew_guarded(&rule.owner, stamp(), stamp(), 30, auth)
+                        .await
+                        .map(drop)
+                }
+            };
+            let control = async {
+                service.probe_entered.notified().await;
+                clock.advance(chrono::Duration::seconds(10));
+                service.probe_gate.notify_one();
+            };
+            let (result, ()) = tokio::join!(call, control);
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    PrefixdError::BgpAnnouncementFailed(message)
+                        if message.contains("not sent: the mitigation expired")
+                ),
+                "{kind}: {error}"
+            );
+            assert_eq!(service.guarded_mutations.load(SeqCst), 0, "{kind}");
+            assert!(service.requests.lock().unwrap().is_empty(), "{kind}");
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    #[tokio::test]
+    async fn lost_turn_after_guarded_send_is_unconfirmed_and_never_retried() {
+        for kind in ["add", "renew"] {
+            let (speaker, service, server) = fixture().await;
+            let rule = decode_guarded(route(), 3).unwrap().rule;
+            service.mode.store(2, SeqCst);
+            let (fence, turn, clock, expires_at) = guarded_auth(Duration::from_secs(60));
+            let auth = AddAuth::new(&turn, expires_at, &clock);
+            let call = async {
+                if kind == "add" {
+                    speaker
+                        .add_guarded(&rule, stamp(), 30, auth)
+                        .await
+                        .map(drop)
+                } else {
+                    speaker
+                        .renew_guarded(&rule.owner, stamp(), stamp(), 30, auth)
+                        .await
+                        .map(drop)
+                }
+            };
+            let control = async {
+                service.mutation_entered.notified().await;
+                fence.set(false);
+                fence.set(true);
+            };
+            let (result, ()) = tokio::join!(call, control);
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    PrefixdError::BgpAnnouncementFailed(message)
+                        if message.contains("outcome unconfirmed")
+                            && message.contains("controller fence was lost")
+                ),
+                "{kind}: {error}"
+            );
+            assert_eq!(
+                service.guarded_mutations.load(SeqCst),
+                1,
+                "{kind}: guarded mutations are never retried"
+            );
+            assert_eq!(service.requests.lock().unwrap().len(), 1, "{kind}");
+            assert_eq!(service.completed_mutations.load(SeqCst), 0, "{kind}");
             server.abort();
             let _ = server.await;
         }
@@ -912,7 +1105,11 @@ mod deadlines {
         let (speaker, service, server) = fixture().await;
         service.mode.store(2, SeqCst);
         let rule = scoped_rule();
-        let caller = tokio::spawn(async move { speaker.add_guarded(&rule, stamp(), 30).await });
+        let caller = tokio::spawn(async move {
+            speaker
+                .add_guarded(&rule, stamp(), 30, crate::fence::fixture::auth())
+                .await
+        });
         service.probe_entered.notified().await;
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -964,7 +1161,10 @@ mod deadlines {
         let rule = scoped_rule();
         for mode in [3, 4, 5] {
             service.mode.store(mode, SeqCst);
-            let error = speaker.add_guarded(&rule, stamp(), 30).await.unwrap_err();
+            let error = speaker
+                .add_guarded(&rule, stamp(), 30, crate::fence::fixture::auth())
+                .await
+                .unwrap_err();
             assert_eq!(
                 matches!(error, PrefixdError::UnsupportedFlowSpecScope { .. }),
                 mode == 3
