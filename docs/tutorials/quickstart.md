@@ -3,7 +3,9 @@
 This walkthrough starts a local controller and dashboard with rustbgpd as the
 speaker. Docker Engine and Docker Compose with profiles are required. The default
 uses the controller and dashboard release pinned in `docker-compose.yml`; no Rust
-or JavaScript toolchain is needed. See
+or JavaScript toolchain is needed. For a production install,
+[verify the signed release manifest](../how-to/upgrading.md#verify-a-signed-release)
+and pin its image digests before starting. See
 [image publication](../how-to/deployment.md#image-publication-and-selection)
 for the architectures each release publishes. Run commands from the repository
 root.

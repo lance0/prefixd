@@ -226,8 +226,7 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("playbooks.yaml: {}", playbook_errors.join("; "));
     }
     config.playbooks.log_warnings(&config.settings);
-    // The lease probe is the capability check and recovers a live generation
-    // after a restart (ADR 027); it is asked only when the lease is configured.
+    // Recover a live generation before admitting leased writes (ADR 027).
     let blackhole = &config.settings.blackhole;
     let leased_flowspec = config
         .settings
@@ -248,14 +247,18 @@ async fn main() -> anyhow::Result<()> {
                 keeper.without_renewal()
             },
         );
-        if let Some(leases) = announcer.injection_leases() {
-            match keeper.recover(leases).await {
-                Ok(true) => tracing::info!(owner = %owner, generation = ?keeper.generation(),
-                    "speaker provides the injection lease"),
-                Ok(false) => tracing::warn!("speaker does not implement the injection lease"),
-                Err(error) => tracing::warn!(error = %error, "injection lease probe failed"),
-            }
-        }
+        let leases = announcer.injection_leases().ok_or_else(|| {
+            anyhow::anyhow!(
+                "configured injection leases (blackhole.leased or bgp.rustbgpd.leased_flowspec) \
+                 require a speaker that provides them; {} does not",
+                announcer.backend()
+            )
+        })?;
+        keeper.recover(leases).await.map_err(|error| {
+            anyhow::anyhow!("injection lease recovery failed for owner {owner}: {error}")
+        })?;
+        tracing::info!(owner = %owner, generation = ?keeper.generation(),
+            "injection lease recovered");
         Some(keeper)
     } else {
         None

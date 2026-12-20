@@ -488,12 +488,12 @@
     },
     {
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "description": "Capability availability only. Leases remain unconfirmed until the speaker answers the lease probe. This does not show current health or router installation.",
+      "description": "Backend support only. This does not show current health, lease state or router installation.",
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "thresholds" },
           "mappings": [
-            { "options": { "0": { "color": "gray", "index": 0, "text": "Unavailable / unconfirmed" }, "1": { "color": "blue", "index": 1, "text": "Available" } }, "type": "value" }
+            { "options": { "0": { "color": "gray", "index": 0, "text": "Unavailable" }, "1": { "color": "blue", "index": 1, "text": "Available" } }, "type": "value" }
           ],
           "thresholds": { "mode": "absolute", "steps": [{ "color": "gray", "value": null }, { "color": "blue", "value": 1 }] }
         },

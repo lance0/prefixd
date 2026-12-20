@@ -7,12 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Check speaker monitoring.** VPN family and lease capabilities now report
+  backend support, not successful RPCs. [Update log filters and health
+  checks](docs/how-to/upgrading.md#after-0300).
+- **Check enforced blackhole playbooks.** With no detector sources, a
+  blackhole step now passes startup validation on rustbgpd with
+  `blackhole.leased: true`, but save and reload refuse it with only FlowSpec
+  leased. With unleased blackholes enabled and detectors listed, startup
+  warns and `prefixd_blackhole_detector_unleased` reports `1` even when
+  FlowSpec is leased.
+- **Do not retry accepted VPN requests.** Preview can pass with the speaker
+  offline. Creation can save intent and return `202` for later reconciliation.
+- **Compose limits container logs with `json-file` by default.** Every service
+  in `docker-compose.yml` now sets `driver: json-file` (`max-size: "50m"`,
+  `max-file: "4"`; ~200 MB per service, ~1.6 GB per profile). The next plain
+  `docker compose up -d` after updating the checkout recreates every service,
+  including PostgreSQL and the speaker, so BGP sessions drop and routers lose
+  all of the speaker's rules, leased or not, until prefixd announces them
+  again; plan a maintenance window. If
+  `docker info --format '{{.LoggingDriver}}'` is not `json-file`, add the
+  `logging: !reset null` override (Docker Compose v2.24.4+) before recreating
+  containers. See
+  [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
+  and [Log size](docs/how-to/deployment.md#log-size).
+
 ### Changed
 
 - **Scheduler database waits are bounded per rule.** A slow lookup or write
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See
   [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
+- **rustbgpd replies must confirm the result.** Blackhole adds without an
+  outcome remain unconfirmed. A missing page version or inconsistent row
+  count fails the entire blackhole inventory read.
 
 ## [0.30.0] - 2026-12-20
 

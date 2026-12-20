@@ -1287,88 +1287,90 @@ Keep logs from filling the disk that PostgreSQL uses. prefixd limits its own
 too. For example, the shipped nginx logs every request, including those from
 clients without credentials.
 
-**Compose.** The shipped `docker-compose.yml` sets no log options, so each
-container uses the Docker host's logging driver. Docker's default, `json-file`,
-has no size limit. The `max-size` option works only with a driver that supports
-it, such as `json-file`. Docker refuses to create a container that passes it to
-`journald`. The overlay below therefore names `json-file`, which replaces any
-other driver that you configured for the host. Check yours first:
+**Compose.** The shipped `docker-compose.yml` configures Docker's `json-file`
+log rotation on every service (including the one-shot `init` container) with
+`max-size: "50m"` and `max-file: "4"`. That caps each service at about 200 MB
+of logs — at most about 1.6 GB across all 8 services in a profile (1.4 GB
+across the 7 long-running services; `init` exits after startup) — while keeping
+enough history for an incident review.
+
+Docker applies logging settings only when it creates a container. Existing
+containers from an earlier checkout keep their old logging configuration until
+recreated. The next `docker compose up -d` recreates every service whose log
+configuration changed, including PostgreSQL and the speaker (whose BGP sessions
+drop), and removes each recreated container's old log. Plan that recreation for
+a maintenance window or your next upgrade.
+
+Because `docker-compose.yml` names `driver: json-file`, it replaces a different
+logging driver configured for the Docker host (such as `journald`, `fluentd` or
+`syslog`). Check your host driver before recreating containers:
 
 ```bash
 docker info --format '{{.LoggingDriver}}'
 ```
 
-If it prints `json-file`, save this as `docker-compose.logging.yml` beside
-`docker-compose.yml`. It keeps at most about 200 MB for each service. For any
-other driver, set the limit in that driver or where it sends the logs.
+- **Host driver is `json-file`:** rotation works out of the box with no overlay.
+  To change the limits (for example `100m` and `5` files), add a small Compose
+  override file that sets `logging.options` for the services you want to adjust.
+- **Host driver is anything else (for example `journald` or `fluentd`):** keep
+  your host driver by clearing `logging` with `!reset null` (requires Docker
+  Compose v2.24.4 or newer). Plainly overriding `driver` without clearing
+  `options` can leave `max-size` or `max-file` attached, which drivers such as
+  `journald` reject at container creation. Save this as
+  `docker-compose.logging.yml` beside `docker-compose.yml` (or use
+  `logging: !override` with your chosen `driver` and `options` instead of
+  `!reset null` if you want to specify a driver in Compose):
 
 ```yaml
-x-logging: &logging
-  driver: json-file
-  options:
-    max-size: "50m"
-    max-file: "4"
-
 services:
   nginx:
-    logging: *logging
+    logging: !reset null
   init:
-    logging: *logging
+    logging: !reset null
   prefixd-rustbgpd:
-    logging: *logging
+    logging: !reset null
   prefixd-gobgp:
-    logging: *logging
+    logging: !reset null
   dashboard:
-    logging: *logging
+    logging: !reset null
   postgres:
-    logging: *logging
+    logging: !reset null
   rustbgpd:
-    logging: *logging
+    logging: !reset null
   gobgp:
-    logging: *logging
+    logging: !reset null
   prometheus:
-    logging: *logging
+    logging: !reset null
   grafana:
-    logging: *logging
+    logging: !reset null
 ```
 
-Then set `COMPOSE_FILE` in `.env`. If it is already set, append
-`:docker-compose.logging.yml` to its value. Do not replace the value: without
-`docker-compose.inventory.yml`, for example, the controller loses its
-[host-managed inventory](../tutorials/quickstart.md#host-managed-inventory).
-
-Without another overlay:
+Then set `COMPOSE_FILE` in `.env` (append `:docker-compose.logging.yml` if
+`COMPOSE_FILE` is already set, for example alongside
+`docker-compose.inventory.yml` — do not replace an existing value):
 
 ```dotenv
 COMPOSE_FILE=docker-compose.yml:docker-compose.logging.yml
 ```
 
-With the inventory overlay:
-
-```dotenv
-COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml:docker-compose.logging.yml
-```
-
-Check the result for your profile:
+Verify that no service of your profile (`rustbgpd` or `gobgp`) still has the
+shipped `max-size: "50m"` limit. This needs `jq`. Do not grep the whole `config`
+output: it also prints the top-level `x-logging` block, which stays.
 
 ```bash
-docker compose --profile rustbgpd config --quiet
+docker compose --profile rustbgpd config --format json | jq -r '.services | to_entries[] | select(.value.logging.options["max-size"] == "50m") | .key'
 ```
 
-Docker applies log options only when it creates a container. The next
-`docker compose up -d` therefore recreates every service, including PostgreSQL
-and the speaker, whose BGP sessions drop. Do this before the first start or in a
-maintenance window. Recreating a container also deletes its old log.
+Expect no output, for both `!reset null` and a `!override` with your own
+driver. A service name in the output still has the shipped limits; add it to the
+override file. Manage log retention in your host driver or
+log collector instead.
 
-The same options can go in `log-opts` in `/etc/docker/daemon.json`. There they
-are defaults for new containers that use the daemon's default driver and set no
-log options of their own. Docker must restart to read them, which stops the
-speaker unless the host uses live restore.
-
-With a limit, Docker deletes the oldest lines. `docker compose logs` still works
-and reads all the files that remain. Upgrade checks that search the whole log
-can miss a line that was already deleted, so run them soon after the start, and
-send logs elsewhere if you need a longer history.
+With `json-file` rotation enabled, Docker deletes the oldest lines when a
+service reaches its cap. `docker compose logs` still works and reads all the
+files that remain. Upgrade checks that search the whole log can miss a line that
+was already deleted, so run them soon after the start, and send logs elsewhere
+if you need a longer history.
 
 **systemd.** The shipped unit logs to the journal, which has its own limits. By
 default, systemd limits the persistent journal to 10% of its file system, and no
