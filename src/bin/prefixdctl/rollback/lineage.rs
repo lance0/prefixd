@@ -75,6 +75,10 @@ fn identity(history: &[Migration], bindings: &[Binding]) -> String {
     format!("v1:{}", hex::encode(hash.finalize()))
 }
 
+pub(super) async fn fingerprint(db: &mut PgConnection) -> Result<String> {
+    super::digest(&(targets(db).await?, safelist(db).await?))
+}
+
 pub(super) async fn compare(
     s: &mut PgConnection,
     t: &mut PgConnection,

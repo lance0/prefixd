@@ -1,7 +1,8 @@
 use prefixd::config::OperationMode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Duration;
+use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -58,7 +59,7 @@ SELECT operation_id, mitigation_id, pop, target_id, mitigation_updated_at,
        rule_kind, nlri_hash, rule_json, terminal_status, speaker_delete_required,
        actor_type, actor, reason, detector_source, requested_at, completed_at
 FROM public.withdrawal_requests
-ORDER BY operation_id
+ORDER BY mitigation_id
 "#;
 
 const DIVERSIONS: &str = r#"
@@ -77,7 +78,7 @@ pub(super) fn forced_deadline(expiry: Time, created: Time, transaction: Time) ->
 
 // Equality includes every stored 027 column. The two live-only projections
 // are NULL for finished history, including retained terminal deferrals.
-#[derive(sqlx::FromRow, PartialEq, Eq)]
+#[derive(sqlx::FromRow, PartialEq, Eq, Serialize)]
 struct MitigationRow {
     mitigation_id: Uuid,
     customer_id: Option<String>,
@@ -135,13 +136,13 @@ impl MitigationRow {
                 || (restored.reason.is_none() && self.reason.as_deref() == Some("")))
     }
 
-    fn parse(self) -> Option<Mitigation> {
+    fn parse(&self) -> Option<Mitigation> {
         let status: MitigationStatus = self.status.parse().ok()?;
         if status == MitigationStatus::Pending || status.as_str() != self.status {
             return None;
         }
-        let origin = match self.origin_mode {
-            Some(value) => Some(OperationMode::parse(&value)?),
+        let origin = match self.origin_mode.as_deref() {
+            Some(value) => Some(OperationMode::parse(value)?),
             None if status.is_active() => return None,
             None => None,
         };
@@ -154,20 +155,20 @@ impl MitigationRow {
         };
         validate_rule(action_type, &match_criteria, &action_params)?;
         Some(Mitigation {
-            pop: self.pop,
+            pop: self.pop.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
             expires_at: self.expires_at,
             status,
             origin,
-            scope_hash: self.scope_hash,
-            victim_ip: self.victim_ip,
+            scope_hash: self.scope_hash.clone(),
+            victim_ip: self.victim_ip.clone(),
             vector,
             match_criteria,
             action_params,
             action_type,
             last_event_id: self.last_event_id,
-            last_event_source: self.last_event_source,
+            last_event_source: self.last_event_source.clone(),
         })
     }
 }
@@ -274,7 +275,7 @@ fn flow_rule_eq(left: &FlowSpecRule, right: &FlowSpecRule) -> bool {
         && left.owner == right.owner
 }
 
-#[derive(sqlx::FromRow, PartialEq, Eq)]
+#[derive(sqlx::FromRow, PartialEq, Eq, Serialize)]
 struct Intent {
     operation_id: Uuid,
     mitigation_id: Uuid,
@@ -293,7 +294,7 @@ struct Intent {
     requested_at: Time,
 }
 
-#[derive(sqlx::FromRow, PartialEq, Eq)]
+#[derive(sqlx::FromRow, PartialEq, Eq, Serialize)]
 struct Withdrawal {
     #[sqlx(flatten)]
     intent: Intent,
@@ -326,7 +327,7 @@ impl Intent {
     }
 }
 
-#[derive(sqlx::FromRow, PartialEq, Eq)]
+#[derive(sqlx::FromRow, PartialEq, Eq, Serialize)]
 struct DiversionRow {
     id: Uuid,
     customer_id: String,
@@ -456,6 +457,131 @@ async fn inventory(db: &mut PgConnection, source: bool, out: &mut Report) -> Res
     Ok(inv)
 }
 
+async fn load_mitigations(db: &mut PgConnection, source: bool) -> Result<Vec<MitigationRow>> {
+    let query = if source {
+        SOURCE_MITIGATIONS
+    } else {
+        TARGET_MITIGATIONS
+    };
+    Ok(sqlx::query_as::<_, MitigationRow>(query)
+        .fetch_all(&mut *db)
+        .await?)
+}
+
+async fn load_withdrawals(db: &mut PgConnection) -> Result<Vec<Withdrawal>> {
+    Ok(sqlx::query_as::<_, Withdrawal>(WITHDRAWALS)
+        .fetch_all(&mut *db)
+        .await?)
+}
+
+async fn load_diversions(db: &mut PgConnection) -> Result<Vec<DiversionRow>> {
+    Ok(sqlx::query_as::<_, DiversionRow>(DIVERSIONS)
+        .fetch_all(&mut *db)
+        .await?)
+}
+
+pub(super) async fn fingerprint(db: &mut PgConnection, source: bool) -> Result<String> {
+    let mitigations = load_mitigations(db, source).await?;
+    let withdrawals = load_withdrawals(db).await?;
+    let diversions = load_diversions(db).await?;
+    super::digest(&(&mitigations, &withdrawals, &diversions))
+}
+
+async fn target_digest_with(
+    db: &mut PgConnection,
+    deadlines: &BTreeMap<Uuid, Time>,
+) -> Result<String> {
+    let mut mitigations = load_mitigations(db, false).await?;
+    for row in &mut mitigations {
+        if let Some(&deadline) = deadlines.get(&row.mitigation_id) {
+            row.expires_at = deadline;
+        }
+    }
+    let withdrawals = load_withdrawals(db).await?;
+    let diversions = load_diversions(db).await?;
+    super::digest(&(&mitigations, &withdrawals, &diversions))
+}
+
+#[derive(Serialize)]
+enum StableFrozen<'a> {
+    Valid(serde_json::Value),
+    Legacy {
+        status: &'a str,
+        snapshot_json: &'a str,
+    },
+}
+
+#[derive(Serialize)]
+struct StableDiversion<'a> {
+    id: Uuid,
+    customer_id: &'a str,
+    profile_id: &'a str,
+    profile_revision: &'a str,
+    pop: &'a str,
+    victim: &'a str,
+    bits: i32,
+    admission_revision: i64,
+    created_at: Time,
+    frozen: StableFrozen<'a>,
+}
+
+impl<'a> StableDiversion<'a> {
+    fn from_row(row: &'a DiversionRow) -> Result<Self> {
+        let frozen = match parse_diversion(row) {
+            Some(diversion) => {
+                StableFrozen::Valid(diversion.immutable_snapshot().map_err(|_| super::DIFFER)?)
+            }
+            None => StableFrozen::Legacy {
+                status: &row.status,
+                snapshot_json: &row.snapshot_json,
+            },
+        };
+        Ok(Self {
+            id: row.id,
+            customer_id: &row.customer_id,
+            profile_id: &row.profile_id,
+            profile_revision: &row.profile_revision,
+            pop: &row.pop,
+            victim: &row.victim,
+            bits: row.bits,
+            admission_revision: row.admission_revision,
+            created_at: row.created_at,
+            frozen,
+        })
+    }
+}
+
+// Mask only the old controller's allowed transitions. Completion moves the
+// original revision into the immutable request. Finished history stays exact.
+fn normalize_live(row: &mut MitigationRow, revision: Time) {
+    row.updated_at = revision;
+    row.withdrawn_at = None;
+    row.status.clear();
+    row.reason = None;
+    row.last_event_source = None;
+}
+
+fn stable_digest(mitigations: &[MitigationRow], diversions: &[DiversionRow]) -> Result<String> {
+    let mut projected = Vec::with_capacity(diversions.len());
+    for row in diversions {
+        projected.push(StableDiversion::from_row(row)?);
+    }
+    super::digest(&(&mitigations, &projected))
+}
+
+/// Invariant route state across legitimate expiry, pending completion and
+/// old-controller diversion drain. Deadlines and frozen rules stay exact.
+pub(super) async fn stable(db: &mut PgConnection) -> Result<String> {
+    let mut mitigations = load_mitigations(db, false).await?;
+    for row in &mut mitigations {
+        if is_live_status(&row.status) {
+            normalize_live(row, row.updated_at);
+        }
+    }
+    let diversions = load_diversions(db).await?;
+    stable_digest(&mitigations, &diversions)
+}
+
 fn validate(
     row: MitigationRow,
     request: Option<&Withdrawal>,
@@ -537,9 +663,12 @@ pub(super) async fn compare(
     now: Time,
     transaction: Time,
     out: &mut Report,
-) -> Result<()> {
+) -> Result<Plan> {
     let source = inventory(s, true, out).await?;
     let mut target = inventory(t, false, out).await?;
+    let mut updates = Vec::new();
+    let mut deadlines = BTreeMap::new();
+    let mut pending_operations = BTreeMap::new();
     compare_diversions(source.diversions, target.diversions, bindings, out);
     for key in [FORCED, SHORTENED, UNCHANGED, PENDING, ABSENT_ON_RESTORE] {
         out.count(key, 0);
@@ -619,8 +748,9 @@ pub(super) async fn compare(
         if !old.status.is_active() {
             continue;
         }
-        if restored.is_some_and(|w| w.completed_at.is_none()) {
+        if let Some(w) = restored.filter(|w| w.completed_at.is_none()) {
             out.route(&old.pop, PENDING);
+            pending_operations.insert(id, w.intent.operation_id);
         }
         if !new.status.is_active() {
             let Some(w) = request.filter(|w| w.completed_at.is_some()) else {
@@ -632,17 +762,20 @@ pub(super) async fn compare(
             }
         }
         if !new.status.is_active() || new.expires_at <= now || old.expires_at <= now {
+            let deadline = forced_deadline(old.expires_at, old.created_at, transaction);
             out.route(&old.pop, FORCED);
-            out.force(forced_deadline(old.expires_at, old.created_at, transaction));
+            out.force(deadline);
+            deadlines.insert(id, deadline);
+            if old.expires_at != deadline {
+                updates.push(Update::new(id, &old, deadline));
+            }
         } else {
-            out.route(
-                &old.pop,
-                if new.expires_at < old.expires_at {
-                    SHORTENED
-                } else {
-                    UNCHANGED
-                },
-            );
+            let shortened = new.expires_at < old.expires_at;
+            out.route(&old.pop, if shortened { SHORTENED } else { UNCHANGED });
+            if shortened {
+                deadlines.insert(id, new.expires_at);
+                updates.push(Update::new(id, &old, new.expires_at));
+            }
             // The host adapter selects by victim. Alertmanager and total-hostgroup
             // resolve one episode. A missing event cannot rule that out.
             if old.last_event_id != new.last_event_id
@@ -661,5 +794,393 @@ pub(super) async fn compare(
             validate(row, request, bindings, out);
         }
     }
+    let expected_target = if out.mode == super::Mode::Commit && out.blockers.is_empty() {
+        Some(target_digest_with(t, &deadlines).await?)
+    } else {
+        None
+    };
+    Ok(Plan {
+        deadlines,
+        pending_operations,
+        expected_target,
+        updates,
+    })
+}
+
+struct Update {
+    id: Uuid,
+    updated_at: Time,
+    old_expires_at: Time,
+    new_expires_at: Time,
+}
+
+impl Update {
+    fn new(id: Uuid, row: &Mitigation, new_expires_at: Time) -> Self {
+        Self {
+            id,
+            updated_at: row.updated_at,
+            old_expires_at: row.expires_at,
+            new_expires_at,
+        }
+    }
+}
+
+pub(super) struct Plan {
+    pub(super) deadlines: BTreeMap<Uuid, Time>,
+    pub(super) pending_operations: BTreeMap<Uuid, Uuid>,
+    expected_target: Option<String>,
+    updates: Vec<Update>,
+}
+
+impl Plan {
+    pub(super) async fn apply(&self, t: &mut PgConnection) -> Result<()> {
+        if self.updates.is_empty() {
+            return Ok(());
+        }
+        let mut ids = Vec::with_capacity(self.updates.len());
+        let mut updated = Vec::with_capacity(self.updates.len());
+        let mut old_expires = Vec::with_capacity(self.updates.len());
+        let mut new_expires = Vec::with_capacity(self.updates.len());
+        for update in &self.updates {
+            ids.push(update.id);
+            updated.push(update.updated_at);
+            old_expires.push(update.old_expires_at);
+            new_expires.push(update.new_expires_at);
+        }
+        let returned: Vec<Uuid> = sqlx::query_scalar::<_, Uuid>(
+            "UPDATE public.mitigations AS m SET expires_at = v.new_expires_at
+             FROM UNNEST($1::uuid[], $2::timestamptz[], $3::timestamptz[], $4::timestamptz[])
+                  AS v(id, updated_at, old_expires_at, new_expires_at)
+             WHERE m.mitigation_id = v.id
+               AND m.updated_at = v.updated_at
+               AND m.expires_at = v.old_expires_at
+               AND m.status IN ('active','escalated')
+               AND m.expires_at IS DISTINCT FROM v.new_expires_at
+             RETURNING mitigation_id",
+        )
+        .bind(&ids)
+        .bind(&updated)
+        .bind(&old_expires)
+        .bind(&new_expires)
+        .fetch_all(&mut *t)
+        .await?;
+        let expected: BTreeSet<Uuid> = ids.iter().copied().collect();
+        let returned_set: BTreeSet<Uuid> = returned.iter().copied().collect();
+        if returned.len() != expected.len() || returned_set != expected {
+            return Err(super::DIFFER);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn check(&self, t: &mut PgConnection) -> Result<()> {
+        if Some(fingerprint(t, false).await?) != self.expected_target {
+            return Err(super::DIFFER);
+        }
+        Ok(())
+    }
+}
+
+fn detail_count(details: &super::receipt::Details, key: &str) -> Result<u64> {
+    details.counts.get(key).copied().ok_or(super::DRIFT)
+}
+
+fn route_count(report: &Report, key: &str) -> Result<u64> {
+    report
+        .counts
+        .get(key)
+        .copied()
+        .map(|value| u64::try_from(value).map_err(|_| super::DRIFT))
+        .transpose()?
+        .ok_or(super::DRIFT)
+}
+
+fn is_live_status(status: &str) -> bool {
+    matches!(status, "active" | "escalated")
+}
+
+fn is_terminal_status(status: &str) -> bool {
+    matches!(status, "withdrawn" | "expired")
+}
+
+fn add_id(map: &mut BTreeMap<String, Vec<Uuid>>, pop: &str, id: Uuid) {
+    map.entry(pop.to_owned()).or_default().push(id);
+}
+
+fn finish_map(map: &mut BTreeMap<String, Vec<Uuid>>) {
+    for ids in map.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+}
+
+/// Validate the receipt and the untouched post-write target before old startup.
+/// The fixed comparison and transaction times come from the receipt.
+pub(super) async fn repeat(
+    s: &mut PgConnection,
+    t: &mut PgConnection,
+    bindings: &BTreeMap<String, Uuid>,
+    details: &super::receipt::Details,
+    out: &mut Report,
+) -> Result<()> {
+    let mut scratch = Report::default();
+    let plan = compare(
+        s,
+        t,
+        bindings,
+        details.comparison_time,
+        details.transaction_time,
+        &mut scratch,
+    )
+    .await?;
+    if !scratch.blockers.is_empty() {
+        return Err(super::DRIFT);
+    }
+    let comparison = details.comparison_time;
+    // At the original comparison instant, forced rows are still forced,
+    // shortened rows now compare equal, and no deadline needs a second write.
+    if !plan.updates.is_empty()
+        || plan.pending_operations != details.pending_operations
+        || plan
+            .deadlines
+            .iter()
+            .any(|(id, deadline)| details.deadlines.get(id) != Some(deadline))
+        || route_count(&scratch, UNCHANGED)?
+            != detail_count(details, UNCHANGED)?
+                .checked_add(detail_count(details, SHORTENED)?)
+                .ok_or(super::DRIFT)?
+    {
+        return Err(super::DRIFT);
+    }
+    for key in [
+        FORCED,
+        PENDING,
+        ABSENT_ON_RESTORE,
+        "withdrawals_absent_on_restore",
+        "acknowledgments_lost",
+        "diversions_absent_on_restore",
+    ] {
+        if route_count(&scratch, key)? != detail_count(details, key)? {
+            return Err(super::DRIFT);
+        }
+    }
+    let warnings: BTreeSet<Uuid> = scratch
+        .may_be_withdrawn_early
+        .iter()
+        .map(|warning| warning.id)
+        .collect();
+    if warnings != details.may_be_withdrawn_early {
+        return Err(super::DRIFT);
+    }
+    out.may_be_withdrawn_early = scratch.may_be_withdrawn_early;
+    out.per_pop = scratch.per_pop;
+    let source: BTreeMap<_, _> = load_mitigations(s, true)
+        .await?
+        .into_iter()
+        .filter(|row| details.deadlines.contains_key(&row.mitigation_id))
+        .map(|row| (row.mitigation_id, row.expires_at))
+        .collect();
+    let mut checked = 0;
+    for row in load_mitigations(t, false).await? {
+        let Some(&deadline) = details.deadlines.get(&row.mitigation_id) else {
+            continue;
+        };
+        if !is_live_status(&row.status) || row.expires_at != deadline {
+            return Err(super::DRIFT);
+        }
+        if deadline > comparison {
+            if source.get(&row.mitigation_id) != Some(&deadline) {
+                return Err(super::DRIFT);
+            }
+            let counts = out.per_pop.get_mut(&row.pop).ok_or(super::DRIFT)?;
+            let unchanged = counts.get_mut(UNCHANGED).ok_or(super::DRIFT)?;
+            *unchanged = unchanged.checked_sub(1).ok_or(super::DRIFT)?;
+            if *unchanged == 0 {
+                counts.remove(UNCHANGED);
+            }
+            *counts.entry(SHORTENED).or_default() += 1;
+        }
+        checked += 1;
+    }
+    if checked != details.deadlines.len() {
+        return Err(super::DRIFT);
+    }
     Ok(())
+}
+
+fn safe_pop<'a>(bindings: &BTreeMap<String, Uuid>, pop: &'a str) -> &'a str {
+    if bindings.contains_key(pop) {
+        pop
+    } else {
+        "(unbound)"
+    }
+}
+
+/// Read-only convergence check after old startup. T may legitimately expire,
+/// complete pending work and drain diversions; T may not drift from the receipt.
+pub(super) async fn verify(
+    s: &mut PgConnection,
+    t: &mut PgConnection,
+    bindings: &BTreeMap<String, Uuid>,
+    details: &super::receipt::Details,
+    now: Time,
+    out: &mut Report,
+) -> Result<()> {
+    let source = inventory(s, true, out).await?;
+    let mut target_rows = load_mitigations(t, false).await?;
+    let target_diversions = load_diversions(t).await?;
+    let mut requests: BTreeMap<_, _> = load_withdrawals(t)
+        .await?
+        .into_iter()
+        .map(|request| (request.intent.mitigation_id, request))
+        .collect();
+    let mut drift = false;
+    let mut missing = false;
+    let mut pending = false;
+
+    // The committed live set is exactly S live plus receipt deadlines. All
+    // other T rows and their completed requests must remain frozen history.
+    for row in &mut target_rows {
+        let id = row.mitigation_id;
+        let request = requests.remove(&id);
+        let Some(original) = source.mitigations.get(&id) else {
+            drift = true;
+            add_id(&mut out.outstanding, safe_pop(bindings, &row.pop), id);
+            continue;
+        };
+        let deadline = details.deadlines.get(&id).copied();
+        if !is_live_status(&original.status) && deadline.is_none() {
+            if request.as_ref() != source.requests.get(&id) || !row.finished() {
+                drift = true;
+            }
+            continue;
+        }
+        let pop = safe_pop(bindings, &row.pop);
+        let forced = deadline.is_some_and(|value| value < details.comparison_time);
+        let due = forced || row.expires_at <= now;
+        if !bindings.contains_key(&row.pop)
+            || deadline.is_some_and(|expected| row.expires_at != expected)
+            || (!forced && row.expires_at > original.expires_at)
+        {
+            drift = true;
+        }
+        let live = is_live_status(&row.status);
+        if live {
+            if due {
+                pending = true;
+                add_id(&mut out.outstanding, pop, id);
+            } else if request.is_none() && row.status == original.status {
+                add_id(&mut out.desired, pop, id);
+            } else {
+                drift = true;
+            }
+        } else if !is_terminal_status(&row.status) || !due {
+            drift = true;
+            add_id(&mut out.outstanding, pop, id);
+        }
+
+        let restored = details.pending_operations.get(&id);
+        let mut revision = row.updated_at;
+        if let Some(request) = request {
+            let intent = &request.intent;
+            if !due || intent.pop != row.pop || intent.target_id != bindings.get(&row.pop).copied()
+            {
+                drift = true;
+            }
+            if let Some(operation) = restored {
+                if *operation != intent.operation_id
+                    || source
+                        .requests
+                        .get(&id)
+                        .is_none_or(|source| source.intent != request.intent)
+                {
+                    drift = true;
+                }
+            } else {
+                // A new request on isolated 027 can only be a scheduler TTL
+                // expiry. A local-only retirement cannot prove an enforced
+                // rule drained; a dry-run row cannot authorize a send.
+                let route_matches = row.parse().is_some_and(|m| {
+                    intent.matches_route(&m) == Some(true)
+                        && intent.speaker_delete_required
+                            == (m.origin == Some(OperationMode::Enforced))
+                });
+                if !route_matches
+                    || intent.terminal_status != "expired"
+                    || intent.actor_type != "system"
+                    || intent.actor != "scheduler"
+                    || intent.reason != "TTL expired"
+                    || intent.detector_source.is_some()
+                {
+                    drift = true;
+                }
+            }
+            if let Some(completed) = request.completed_at {
+                if row.status != intent.terminal_status
+                    || row.withdrawn_at != Some(completed)
+                    || row.updated_at != completed
+                {
+                    drift = true;
+                }
+                revision = intent.mitigation_updated_at;
+            } else {
+                pending = true;
+                add_id(&mut out.outstanding, pop, intent.operation_id);
+                if !live || row.updated_at != intent.mitigation_updated_at {
+                    drift = true;
+                }
+            }
+        } else if restored.is_some() || !live {
+            missing = true;
+            add_id(&mut out.outstanding, pop, id);
+        }
+        normalize_live(row, revision);
+    }
+    if !requests.is_empty()
+        || (!missing && stable_digest(&target_rows, &target_diversions)? != details.routes_after)
+    {
+        drift = true;
+    }
+
+    for row in &target_diversions {
+        let pop = safe_pop(bindings, &row.pop);
+        if is_outstanding_status(&row.status) {
+            pending = true;
+            add_id(&mut out.outstanding, pop, row.id);
+            if parse_diversion(row).is_none() || !bindings.contains_key(&row.pop) {
+                drift = true;
+            }
+        } else if !matches!(row.status.as_str(), "withdrawn" | "simulated") {
+            drift = true;
+        }
+    }
+
+    for id in &details.may_be_withdrawn_early {
+        if let Some(row) = source.mitigations.get(id) {
+            out.warn(safe_pop(bindings, &row.pop), *id);
+        }
+    }
+
+    finish_map(&mut out.desired);
+    finish_map(&mut out.outstanding);
+    for (key, groups) in [("desired", &out.desired), ("outstanding", &out.outstanding)] {
+        let mut total = 0;
+        for (pop, ids) in groups {
+            total += ids.len();
+            out.per_pop
+                .entry(pop.clone())
+                .or_default()
+                .insert(key, ids.len());
+        }
+        out.counts.insert(key.to_owned(), total);
+    }
+
+    if drift {
+        Err(super::DRIFT)
+    } else if missing {
+        Err(super::FAILED)
+    } else if pending {
+        Err(super::PENDING)
+    } else {
+        Ok(())
+    }
 }

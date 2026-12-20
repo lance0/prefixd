@@ -1,4 +1,4 @@
-//! Offline preview of one specific restore pair. Do not initialize the repository:
+//! Rollback of one specific restore pair. Do not initialize the repository:
 //! its bootstrap would upgrade the very database we are trying to inspect.
 #[path = "rollback/access.rs"]
 mod access;
@@ -16,7 +16,7 @@ mod schema;
 #[path = "rollback/tests.rs"]
 mod tests;
 
-use std::{collections::BTreeMap, io::Write, time::Duration};
+use std::{collections::BTreeMap, io::Write};
 
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
@@ -32,6 +32,43 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 // credentials or a copy of the value the server refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Error(&'static str);
+
+const DIFFER: Error = Error("rollback counts or postconditions differ");
+const DRIFT: Error = Error("rollback state differs from receipt");
+const PENDING: Error = Error("rollback verification pending");
+const FAILED: Error = Error("rollback verification failed");
+const UNKNOWN: Error = Error("rollback commit outcome unknown");
+const RECOVER: &str = "Keep both databases isolated and all controllers stopped until the outcome is known. Repeat prefixdctl rollback --commit.";
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    #[default]
+    Preview,
+    Commit,
+    Verify,
+}
+
+fn digest(value: &impl Serialize) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    // JSON arrays and objects delimit typed values. Stream the canonical
+    // projection into the digest rather than retaining a second inventory.
+    struct Sink(Sha256, u64);
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.update(bytes);
+            self.1 += bytes.len() as u64;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut sink = Sink(Sha256::new().chain_update(b"prefixd.rollback.v1\0"), 0);
+    serde_json::to_writer(&mut sink, value).map_err(|_| DIFFER)?;
+    Ok(hex::encode(
+        sink.0.chain_update(sink.1.to_be_bytes()).finalize(),
+    ))
+}
 
 #[derive(Serialize)]
 struct Blocker {
@@ -49,10 +86,18 @@ type Counts = BTreeMap<&'static str, usize>;
 
 #[derive(Default, Serialize)]
 struct Report {
+    #[serde(skip)]
+    mode: Mode,
+    #[serde(skip)]
+    repeated: bool,
+    #[serde(skip)]
+    premature: bool,
+    desired: BTreeMap<String, Vec<Uuid>>,
+    outstanding: BTreeMap<String, Vec<Uuid>>,
     source_version: Option<i32>,
     target_version: Option<i32>,
     times: BTreeMap<&'static str, Option<String>>,
-    counts: Counts,
+    counts: BTreeMap<String, usize>,
     blockers: Vec<Blocker>,
     per_pop: BTreeMap<String, Counts>,
     may_be_withdrawn_early: Vec<Warning>,
@@ -73,7 +118,7 @@ impl Report {
         self.blockers.push(Blocker { message, id });
     }
     fn count(&mut self, key: &'static str, n: usize) {
-        self.counts.insert(key, n);
+        self.counts.insert(key.to_owned(), n);
     }
     fn floor(&mut self, key: &'static str, n: i64) {
         self.sequence_floors.insert(key, n);
@@ -85,7 +130,11 @@ impl Report {
         });
     }
     fn route(&mut self, pop: &str, key: &'static str) {
-        *self.counts.entry(key).or_default() += 1;
+        if let Some(n) = self.counts.get_mut(key) {
+            *n += 1;
+        } else {
+            self.count(key, 1);
+        }
         if let Some(counts) = self.per_pop.get_mut(pop) {
             *counts.entry(key).or_default() += 1;
         } else {
@@ -111,26 +160,57 @@ impl Report {
     }
 
     fn write(&self, format: OutputFormat, mut writer: impl Write) -> std::io::Result<()> {
-        let result = if self.blockers.is_empty() {
-            "no blockers found"
-        } else {
-            "blocked"
+        let (mode, notice) = match self.mode {
+            Mode::Preview => ("preview", "preview only; nothing changed"),
+            Mode::Commit => ("commit", "rollback commit"),
+            Mode::Verify => ("verify", "read-only database verification"),
         };
-        let notice = "preview only; nothing changed";
         let activity = "activity, not backup time";
-        let next_action = match (
-            self.blockers.is_empty(),
-            self.may_be_withdrawn_early.is_empty(),
-        ) {
-            (true, true) => {
-                "Keep both databases isolated. Confirm the final backup independently. This command cannot apply a rollback."
-            }
-            (false, true) => {
-                "Keep both databases isolated. Resolve blockers before repeating the preview."
-            }
-            (_, false) => {
-                "Keep both databases isolated and resolve any blockers. Watch the listed rules after reopening alert delivery. Create a manual rule if one is withdrawn while the attack continues."
-            }
+        let (result, next) = if self.blockers.iter().any(|b| b.message == UNKNOWN.0) {
+            (UNKNOWN.0, RECOVER)
+        } else if self.premature {
+            (
+                "blocked",
+                "Verification requires a known commit and active old controllers. If startup has not begun, keep both databases isolated and repeat prefixdctl rollback --commit. Never start the old controller on an unknown outcome.",
+            )
+        } else if !self.blockers.is_empty() {
+            (
+                "blocked",
+                match self.mode {
+                    Mode::Verify => {
+                        "Keep ingress closed. Investigate discrepancies and pending work. Repeat prefixdctl rollback verify after reconciliation."
+                    }
+                    _ => {
+                        "Keep both databases isolated. Resolve blockers before repeating the preview. Never start the old controller on an unknown outcome."
+                    }
+                },
+            )
+        } else if self.mode == Mode::Verify {
+            (
+                "rollback verified",
+                "Check speaker state and access in isolation before reopening. Database convergence does not prove enforcement.",
+            )
+        } else if self.repeated || self.mode == Mode::Commit {
+            (
+                if self.repeated {
+                    "already applied; 0 changes"
+                } else {
+                    "rollback applied"
+                },
+                "Confirm the receipt and clock gate on every host before old startup. Keep ingress closed through reconciliation and prefixdctl rollback verify.",
+            )
+        } else {
+            (
+                "no blockers found",
+                "Keep both databases isolated. Confirm the final backup independently before prefixdctl rollback --commit.",
+            )
+        };
+        let next_action = if self.may_be_withdrawn_early.is_empty() || !self.blockers.is_empty() {
+            std::borrow::Cow::Borrowed(next)
+        } else {
+            std::borrow::Cow::Owned(format!(
+                "{next} Watch the listed rules after reopening alert delivery. Create a manual rule if one is withdrawn while the attack continues."
+            ))
         };
         match format {
             OutputFormat::Json => {
@@ -140,18 +220,18 @@ impl Report {
                     result: &'static str,
                     notice: &'static str,
                     activity: &'static str,
-                    next_action: &'static str,
+                    next_action: &'a str,
                     #[serde(flatten)]
                     report: &'a Report,
                 }
                 serde_json::to_writer(
                     &mut writer,
                     &Output {
-                        mode: "preview",
+                        mode,
                         result,
                         notice,
                         activity,
-                        next_action,
+                        next_action: &next_action,
                         report: self,
                     },
                 )?;
@@ -179,6 +259,16 @@ impl Report {
                 for (name, n) in &self.sequence_floors {
                     writeln!(writer, "sequence floor {name}: {n}")?;
                 }
+                for (label, rows) in [
+                    ("desired", &self.desired),
+                    ("outstanding", &self.outstanding),
+                ] {
+                    for (pop, ids) in rows {
+                        for id in ids {
+                            writeln!(writer, "{label}: {pop} {id}")?;
+                        }
+                    }
+                }
                 if let Some(id) = self.receipt_id {
                     writeln!(writer, "receipt: {id}")?;
                 }
@@ -202,10 +292,11 @@ impl Report {
 async fn activity(db: &mut PgConnection, out: &mut Report) -> Result<()> {
     type Activity = (Option<Time>, Option<Time>, Option<Time>, Option<Time>);
     let (audit, ingestion, creation, update): Activity = sqlx::query_as(
-        "SELECT (SELECT max(timestamp) FROM public.audit_log),
+        "SELECT (SELECT max(timestamp) FROM public.audit_log WHERE audit_id IS DISTINCT FROM $1),
                 (SELECT max(ingested_at) FROM public.events),
                 max(created_at), max(updated_at) FROM public.mitigations",
     )
+    .bind(out.receipt_id)
     .fetch_one(db)
     .await?;
     out.time("target_audit", audit);
@@ -219,7 +310,36 @@ async fn activity(db: &mut PgConnection, out: &mut Report) -> Result<()> {
     Ok(())
 }
 
-async fn compare(s: &mut PgConnection, t: &mut PgConnection, out: &mut Report) -> Result<()> {
+async fn fingerprint(db: &mut PgConnection, source: bool, exclude: Option<Uuid>) -> Result<String> {
+    let activity: Option<(i64, Option<Time>, i64, Option<Time>)> = if source {
+        None
+    } else {
+        Some(
+            sqlx::query_as(
+                "SELECT count(*),max(timestamp),(SELECT count(*) FROM public.events),
+             (SELECT max(ingested_at) FROM public.events)
+             FROM public.audit_log WHERE audit_id IS DISTINCT FROM $1",
+            )
+            .bind(exclude)
+            .fetch_one(&mut *db)
+            .await?,
+        )
+    };
+    digest(&(
+        lineage::fingerprint(db).await?,
+        routes::fingerprint(db, source).await?,
+        access::fingerprint(db, source).await?,
+        activity,
+    ))
+}
+
+// Only a fresh, fully checked write returns an ID to the COMMIT boundary.
+// A receipt lookup, blocked comparison or preview always rolls back.
+async fn compare(
+    s: &mut PgConnection,
+    t: &mut PgConnection,
+    out: &mut Report,
+) -> Result<Option<Uuid>> {
     let now: Time = sqlx::query_scalar("SELECT clock_timestamp()")
         .fetch_one(&mut *s)
         .await?;
@@ -230,28 +350,105 @@ async fn compare(s: &mut PgConnection, t: &mut PgConnection, out: &mut Report) -
     let host = Utc::now();
     out.time("target_transaction", Some(transaction));
     let (bindings, key) = lineage::compare(s, t, out).await?;
-    out.receipt_id = receipt::read(t, &key).await?;
-    if out.receipt_id.is_some() {
-        // A previous apply needs postcondition verification, not a second plan.
-        // This preview-only binary cannot certify an applied database.
-        return Err(Error("rollback verification pending"));
-    }
+    let prior = receipt::read(t, &key).await.inspect_err(|error| {
+        out.premature = out.mode == Mode::Verify && *error == receipt::INVALID;
+    })?;
+    out.receipt_id = prior.as_ref().map(|(id, _)| *id);
     activity(t, out).await?;
-    routes::compare(s, t, &bindings, now, transaction, out).await?;
+    if let Some((id, details)) = prior {
+        out.latest = details.latest_forced_deadline;
+        out.check_clocks(now, clock, host);
+        out.time("comparison", Some(details.comparison_time));
+        out.time("source_clock", Some(now));
+        out.time("target_transaction", Some(details.transaction_time));
+        for key in ["scrubber_admission_revision", "oidc_sign_in_order"] {
+            out.floor(key, details.sequence_floors[key]);
+        }
+        if !out.blockers.is_empty()
+            || fingerprint(s, true, None).await? != details.source_fingerprint
+        {
+            return Err(DRIFT);
+        }
+        if out.mode == Mode::Verify {
+            if !database::controllers_active(s, t, &bindings).await? {
+                out.premature = true;
+                return Err(PENDING);
+            }
+            access::verify(s, t, &details, out).await?;
+            routes::verify(s, t, &bindings, &details, host.max(clock), out).await?;
+        } else {
+            if fingerprint(t, false, Some(id)).await? != details.target_after {
+                return Err(DRIFT);
+            }
+            access::repeat(s, t, &details, out).await?;
+            routes::repeat(s, t, &bindings, &details, out).await?;
+            out.counts = details
+                .counts
+                .into_iter()
+                .map(|(k, n)| Ok((k, usize::try_from(n).map_err(|_| DRIFT)?)))
+                .collect::<Result<_>>()?;
+            out.repeated = true;
+        }
+        return Ok(None);
+    }
+    if out.mode == Mode::Verify {
+        out.premature = true;
+        return Err(receipt::INVALID);
+    }
+    let routes = routes::compare(s, t, &bindings, now, transaction, out).await?;
     out.check_clocks(now, clock, host);
-    access::compare(s, t, out).await
+    let access = access::compare(s, t, transaction, out).await?;
+    if out.mode != Mode::Commit || !out.blockers.is_empty() {
+        return Ok(None);
+    }
+    let source_fingerprint = fingerprint(s, true, None).await?;
+    let target_before = fingerprint(t, false, None).await?;
+    routes.apply(t).await?;
+    access.apply(t).await?;
+    routes.check(t).await?;
+    access.check(t).await?;
+    let details = receipt::Details {
+        version: 1,
+        source_version: 28,
+        target_version: 27,
+        comparison_time: now,
+        transaction_time: transaction,
+        source_fingerprint,
+        target_before,
+        target_after: fingerprint(t, false, None).await?,
+        access_after: access::stable(t).await?,
+        routes_after: routes::stable(t).await?,
+        counts: out
+            .counts
+            .iter()
+            .map(|(key, n)| (key.clone(), *n as u64))
+            .collect(),
+        sequence_floors: out
+            .sequence_floors
+            .iter()
+            .map(|(&key, &n)| (key.to_owned(), n))
+            .collect(),
+        latest_forced_deadline: out.latest,
+        deadlines: routes.deadlines,
+        pending_operations: routes.pending_operations,
+        may_be_withdrawn_early: out.may_be_withdrawn_early.iter().map(|w| w.id).collect(),
+        checksum: String::new(),
+    };
+    receipt::insert(t, &key, details).await.map(Some)
 }
 
-pub(super) async fn preview(format: OutputFormat) -> Result<(), CliError> {
-    let mut out = Report::default();
-    if let Err(error) = tokio::time::timeout(Duration::from_secs(120), database::preview(&mut out))
-        .await
-        .unwrap_or(Err(Error("rollback timed out before commit")))
-    {
+pub(super) async fn run(mode: Mode, format: OutputFormat) -> Result<(), CliError> {
+    let mut out = Report {
+        mode,
+        ..Default::default()
+    };
+    if let Err(error) = database::run(&mut out).await {
         out.block(error.0, None);
     }
     out.write(format, std::io::stdout().lock())
-        .map_err(|_| CliError::failure("cannot write rollback result"))?;
+        .map_err(|_| CliError::failure(if mode == Mode::Commit {
+            "cannot write rollback result; keep both databases isolated and repeat prefixdctl rollback --commit"
+        } else { "cannot write rollback result" }))?;
     match out.blockers.first() {
         Some(blocker) => Err(CliError::failure(blocker.message)),
         None => Ok(()),

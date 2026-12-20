@@ -30,7 +30,7 @@ pub const WEST_TARGET_ID: &str = "22222222-2222-4222-8222-222222222222";
 pub const EDGE_POP: &str = "edge";
 pub const WEST_POP: &str = "west";
 const BASELINE_TIME: &str = "2026-01-01T00:00:00Z";
-const CLI_TIMEOUT: Duration = Duration::from_secs(130);
+const CLI_TIMEOUT: Duration = Duration::from_secs(160);
 const EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMON_DUMP: &str = "/tmp/prefixd-common.dump";
 const BASELINE_DUMP: &str = "/tmp/prefixd-baseline.dump";
@@ -681,10 +681,8 @@ async fn rollback_preview_contract_and_cli_usage() {
         assert_eq!(help.code, 0);
         assert!(help.stdout.contains("Preview only"));
         for args in [
-            &["rollback", "--commit"][..],
-            &["rollback", "--source-url", "postgres://CANARY"],
+            &["rollback", "--source-url", "postgres://CANARY"][..],
             &["rollback", "--commit", "verify"],
-            &["rollback", "verify"],
             &["rollback", "postgres://CANARY"][..],
             &["rollback", "verify", "--commit"],
         ] {

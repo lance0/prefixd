@@ -11,6 +11,12 @@ mod rollback;
 #[path = "prefixdctl/update.rs"]
 mod update;
 
+#[derive(Subcommand)]
+enum RollbackCommand {
+    /// Check database convergence after a confirmed commit and old-controller startup.
+    Verify,
+}
+
 #[derive(Parser)]
 #[command(name = "prefixdctl", about = "Control CLI for prefixd", version)]
 struct Cli {
@@ -97,9 +103,16 @@ enum Commands {
     /// Show applied database migrations (requires DATABASE_URL)
     Migrations,
 
-    /// Preview only: compare a stopped schema 028 source with a restored 027 database.
-    /// Reads PREFIXD_ROLLBACK_SOURCE_URL and DATABASE_URL. Does not apply a rollback.
-    Rollback,
+    /// Compare a stopped 028 source with a restored 027 database. Preview only by default.
+    /// Reads PREFIXD_ROLLBACK_SOURCE_URL and DATABASE_URL.
+    #[command(args_conflicts_with_subcommands = true)]
+    Rollback {
+        /// Apply the complete comparison atomically to the isolated target.
+        #[arg(long)]
+        commit: bool,
+        #[command(subcommand)]
+        command: Option<RollbackCommand>,
+    },
 
     /// Send a corroborating signal (ADR 021). Source must be configured
     /// with mode=corroborating in correlation.yaml.
@@ -1038,7 +1051,7 @@ async fn main() -> ExitCode {
         if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "rollback") {
             clap::Error::raw(
                 clap::error::ErrorKind::InvalidValue,
-                "invalid rollback arguments\n\nUsage: prefixdctl [OPTIONS] rollback\n",
+                "invalid rollback arguments\n\nUsage: prefixdctl [OPTIONS] rollback [--commit | verify]\n",
             )
             .exit();
         }
@@ -1091,7 +1104,7 @@ async fn main() -> ExitCode {
         Commands::Operators(_)
             | Commands::Tokens(_)
             | Commands::Migrations
-            | Commands::Rollback
+            | Commands::Rollback { .. }
             | Commands::Update(_)
     );
     let token = match &cli.token_file {
@@ -1129,7 +1142,16 @@ async fn main() -> ExitCode {
             }
             Commands::Reload => cmd_reload(&client(cli.api)?, format).await,
             Commands::Migrations => cmd_migrations(format).await,
-            Commands::Rollback => rollback::preview(format).await,
+            Commands::Rollback { commit, command } => {
+                let mode = if command.is_some() {
+                    rollback::Mode::Verify
+                } else if commit {
+                    rollback::Mode::Commit
+                } else {
+                    rollback::Mode::Preview
+                };
+                rollback::run(mode, format).await
+            }
             Commands::SendCorroborator {
                 source,
                 vector,
