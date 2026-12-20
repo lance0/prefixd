@@ -36,10 +36,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   load while it is present.
 - **Migration 028 is one-way, with or without holds.** Stop every controller
   that shares the database, back it up, then start the new release. 0.29.1
-  refuses the migrated database, so a downgrade means restoring that backup. No
-  row is rewritten, but validating a `CHECK` scans `mitigations` and blocks all
-  use of the table until it finishes; `lock_timeout` bounds only the wait for
-  the lock. Keep the stop inside the remaining lease. Follow
+  refuses the migrated database, so a downgrade means restoring that backup
+  into a separate database and following
+  [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291).
+  Keep both databases isolated until verification. A lost commit acknowledgment
+  is an unknown outcome, never permission to start 0.29.1; repeat
+  `prefixdctl rollback --commit`. Enforce the clock gate before each old
+  controller starts, and discard queued detector deliveries from before the
+  rollback. Migration 028 rewrites no rows, but validating a `CHECK` scans `mitigations`
+  and blocks all use of the table until it finishes; `lock_timeout` bounds only
+  the wait for the lock. Keep the stop inside the remaining lease. Follow
   [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300), which also lists
   what changes with holds off.
 - **Verify a signed release before installing it.** Releases now publish
@@ -102,11 +108,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **[Preview a database rollback](docs/reference/cli.md#preview-a-database-rollback).**
+- **[Apply and verify a database rollback](docs/reference/cli.md#roll-back-a-database).**
   `prefixdctl rollback` compares a stopped schema 028 database with a restored
-  0.29.1 backup. It reports blockers, proposed route and access changes, and
-  rules an older alert could withdraw early. It changes neither database and
-  cannot apply a rollback.
+  0.29.1 backup, reporting blockers, proposed route and access changes, and
+  rules an older alert could withdraw early. `prefixdctl rollback --commit`
+  applies the route, access, purge, sequence and audit-receipt changes
+  atomically to the restore while leaving the source read-only. Repeating it
+  after success changes nothing, and a lost commit acknowledgment reports an
+  unknown outcome instead of success or failure. `prefixdctl rollback verify`
+  checks database convergence after old startup. It reports access failures
+  even while routes are pending and rejects changes to finished diversions.
+  It warns about retired POPs without requiring their controllers to run.
+  This procedure hasn't been tested end to end with a live speaker yet. See
+  [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291).
 - **Detector unban holds (ADR 036).** With `timers.unban_hold_seconds` or a
   playbook `unban_hold_seconds` above zero, an unban inside the hold is
   recorded as `unban_deferred` and the mitigation expires at the hold

@@ -1,11 +1,11 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use prefixd::{db::migrate, domain::controller_owner, fence::fence_lock_key};
-use sqlx::{ConnectOptions, Connection, PgConnection, postgres::PgConnectOptions};
+use sqlx::{ConnectOptions, PgConnection, postgres::PgConnectOptions};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use super::{Error, Report, Result, schema};
+use super::{Error, Mode, Report, Result, UNKNOWN, schema};
 
 const CONNECT: Error = Error("cannot connect to rollback database");
 const PERMISSIONS: Error =
@@ -57,7 +57,7 @@ async fn try_lock(db: &mut PgConnection, key: i64, busy: Error) -> Result<()> {
     Ok(())
 }
 
-async fn lock(db: &mut PgConnection) -> Result<()> {
+async fn prepare(db: &mut PgConnection, verify: bool) -> Result<()> {
     // SHARE excludes writers but PostgreSQL does not allow it in READ ONLY.
     // No bind values from either database may appear in the server log.
     sqlx::raw_sql(
@@ -68,8 +68,9 @@ async fn lock(db: &mut PgConnection) -> Result<()> {
     .execute(&mut *db)
     .await?;
     if sqlx::query_scalar::<_, bool>(
-        "SELECT pg_is_in_recovery() OR current_setting('transaction_read_only') = 'on'",
+        "SELECT pg_is_in_recovery() OR (current_setting('transaction_read_only') = 'on') <> $1",
     )
+    .bind(verify)
     .fetch_one(&mut *db)
     .await?
     {
@@ -88,6 +89,9 @@ async fn lock(db: &mut PgConnection) -> Result<()> {
         )
         .execute(&mut *db)
         .await?;
+    }
+    if verify {
+        return Ok(());
     }
     try_lock(
         db,
@@ -134,42 +138,146 @@ async fn lock(db: &mut PgConnection) -> Result<()> {
     Ok(())
 }
 
-async fn freeze(db: &mut PgConnection) -> Result<()> {
-    sqlx::query("LOCK TABLE ONLY public.api_tokens, ONLY public.audit_log, ONLY public.config_snapshots,
+async fn freeze(db: &mut PgConnection, write: bool) -> Result<()> {
+    let mut lock = sqlx::QueryBuilder::new("LOCK TABLE ONLY public.api_tokens, ONLY public.audit_log, ONLY public.config_snapshots,
         ONLY public.corroborating_signals, ONLY public.events, ONLY public.flowspec_announcements,
         ONLY public.mitigations, ONLY public.notification_preferences, ONLY public.oidc_grants,
         ONLY public.oidc_identities, ONLY public.oidc_logins, ONLY public.operators, ONLY public.safelist,
         ONLY public.schema_migrations, ONLY public.scrubber_diversions, ONLY public.signal_group_events,
         ONLY public.signal_groups, ONLY public.withdrawal_requests, ONLY tower_sessions.session
-        IN SHARE MODE").execute(db).await?;
+        IN ");
+    lock.push(if write {
+        "SHARE ROW EXCLUSIVE MODE"
+    } else {
+        "SHARE MODE"
+    });
+    lock.build().execute(db).await?;
     Ok(())
 }
 
-pub(super) async fn preview(out: &mut Report) -> Result<()> {
+// A pristine post-commit database with no work to drain can look converged
+// before any controller starts. Observe the bigint fence keys, never acquire
+// them in verify. pg_locks is cluster-wide and not part of the MVCC snapshot.
+async fn held(db: &mut PgConnection) -> Result<BTreeSet<i64>> {
+    let keys: Vec<i64> = sqlx::query_scalar(
+        "SELECT (classid::bigint << 32) | objid::bigint FROM pg_locks
+         WHERE locktype='advisory' AND objsubid=1 AND granted AND mode='ExclusiveLock'
+         AND database=(SELECT oid FROM pg_database WHERE datname=current_database())",
+    )
+    .fetch_all(db)
+    .await?;
+    Ok(keys.into_iter().collect())
+}
+
+pub(super) async fn controllers_active(
+    s: &mut PgConnection,
+    t: &mut PgConnection,
+    bindings: &std::collections::BTreeMap<String, Uuid>,
+    required: &BTreeSet<&str>,
+    out: &mut Report,
+) -> Result<()> {
+    let source = held(s).await?;
+    let target = held(t).await?;
+    let mut active = false;
+    let mut missing = Vec::new();
+    for (pop, id) in bindings {
+        let key = fence_lock_key(&controller_owner(pop, *id));
+        if source.contains(&key) {
+            return Err(Error("controller fence held"));
+        }
+        if target.contains(&key) {
+            active = true;
+        } else if required.contains(pop.as_str()) {
+            missing.push(pop.as_str());
+        } else {
+            out.warnings.push(super::ControllerWarning {
+                pop: pop.clone(),
+                message: "no active controller",
+            });
+        }
+    }
+    if !missing.is_empty() {
+        out.fence_advice = Some(format!(
+            "Keep ingress closed. Check the controllers for these POPs: {}. Repeat prefixdctl rollback verify after they hold their fences.",
+            missing.join(", ")
+        ));
+    } else if bindings.is_empty() {
+        out.fence_advice = Some(
+            "Keep ingress closed. No POP is registered. Check the restored bindings and controller configuration before repeating prefixdctl rollback verify.".to_owned(),
+        );
+    } else if !active {
+        out.fence_advice = Some(format!(
+            "Keep ingress closed. At least one registered POP must hold its fence. Check the controllers for these POPs: {}. Repeat prefixdctl rollback verify.",
+            bindings
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    } else {
+        return Ok(());
+    }
+    Err(super::PENDING)
+}
+
+async fn precommit(out: &mut Report) -> Result<Option<(PgConnection, PgConnection, Uuid)>> {
     let source = options("PREFIXD_ROLLBACK_SOURCE_URL")?;
     let target = options("DATABASE_URL")?;
-    let mut source = connect(source).await?;
-    let mut target = connect(target).await?;
-    let mut s = source
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
-    let mut t = target
-        .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
-        .await?;
-    let result = async {
-        lock(&mut s).await?;
-        lock(&mut t).await?;
-        freeze(&mut s).await?;
-        freeze(&mut t).await?;
-        schema::validate(&mut s, &mut t).await?;
-        super::compare(&mut s, &mut t, out).await
+    let mut s = connect(source).await?;
+    let mut t = connect(target).await?;
+    let verify = out.mode == Mode::Verify;
+    let begin = if verify {
+        "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"
+    } else {
+        "BEGIN ISOLATION LEVEL READ COMMITTED"
+    };
+    // These sockets never enter a pool. A precommit error or cancellation
+    // drops both sessions, aborting any writes and releasing all locks.
+    sqlx::raw_sql(begin).execute(&mut s).await?;
+    sqlx::raw_sql(begin).execute(&mut t).await?;
+    prepare(&mut s, verify).await?;
+    prepare(&mut t, verify).await?;
+    if !verify {
+        freeze(&mut s, false).await?;
+        freeze(&mut t, out.mode == Mode::Commit).await?;
     }
+    schema::validate(&mut s, &mut t).await?;
+    let id = super::compare(&mut s, &mut t, out).await?;
+    if let Some(id) = id {
+        if out.mode != Mode::Commit || !out.blockers.is_empty() {
+            return Err(super::DIFFER);
+        }
+        // Last possible source liveness check. There is no distributed
+        // transaction: operators must keep the source offline throughout.
+        sqlx::query("SELECT 1").execute(&mut s).await?;
+        return Ok(Some((s, t, id)));
+    }
+    sqlx::raw_sql("ROLLBACK").execute(&mut t).await?;
+    sqlx::raw_sql("ROLLBACK").execute(&mut s).await?;
+    Ok(None)
+}
+
+pub(super) async fn run(out: &mut Report) -> Result<()> {
+    let Some((source, mut target, id)) =
+        timeout(Duration::from_secs(120), precommit(out))
+            .await
+            .map_err(|_| Error("rollback timed out before commit"))??
+    else {
+        return Ok(());
+    };
+    // From here on a transport failure or timeout cannot tell us whether
+    // postgres persisted COMMIT. Do not conflate it with precommit failure.
+    let result = timeout(
+        Duration::from_secs(30),
+        sqlx::raw_sql("COMMIT").execute(&mut target),
+    )
     .await;
-    // No pooled sessions. Cancellation also closes both sockets, rolling back
-    // and releasing all session locks. A lost connection cannot report success.
-    let (sr, tr) = tokio::join!(s.rollback(), t.rollback());
-    result?;
-    sr?;
-    tr?;
-    Ok(())
+    drop(source);
+    match result {
+        Ok(Ok(_)) => {
+            out.receipt_id = Some(id);
+            Ok(())
+        }
+        _ => Err(UNKNOWN),
+    }
 }

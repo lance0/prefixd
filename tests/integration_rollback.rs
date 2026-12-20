@@ -19,8 +19,14 @@ use uuid::Uuid;
 
 #[path = "rollback/access.rs"]
 mod access;
+#[path = "rollback/apply.rs"]
+mod apply;
 #[path = "rollback/routes.rs"]
 mod routes;
+
+// Requires the separately built controller from scripts/test-rollback-old.sh.
+#[path = "rollback/old.rs"]
+mod old;
 
 pub const ADMIN_ID: &str = "33333333-3333-4333-8333-333333333333";
 pub const ADMIN_USERNAME: &str = "admin";
@@ -30,7 +36,7 @@ pub const WEST_TARGET_ID: &str = "22222222-2222-4222-8222-222222222222";
 pub const EDGE_POP: &str = "edge";
 pub const WEST_POP: &str = "west";
 const BASELINE_TIME: &str = "2026-01-01T00:00:00Z";
-const CLI_TIMEOUT: Duration = Duration::from_secs(130);
+const CLI_TIMEOUT: Duration = Duration::from_secs(160);
 const EXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const COMMON_DUMP: &str = "/tmp/prefixd-common.dump";
 const BASELINE_DUMP: &str = "/tmp/prefixd-baseline.dump";
@@ -302,6 +308,13 @@ async fn run_cli(
         .await
         .expect("prefixdctl timed out")
         .expect("run prefixdctl");
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(
+            !text.contains("CANARY") && !text.contains(ADMIN_PASSWORD_HASH),
+            "rollback emitted fixture secrets"
+        );
+    }
     CliOutput {
         code: output.status.code().expect("prefixdctl exit"),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -388,35 +401,50 @@ impl Fixture {
     async fn start() -> Self {
         Self::restore(false).await
     }
-    async fn restore(alerts: bool) -> Self {
+    async fn empty() -> Self {
         let s_server = start_server().await;
         let t_server = start_server().await;
-        let s = connect_pool(&s_server.url).await;
-        let t = connect_pool(&t_server.url).await;
+        Self {
+            s: connect_pool(&s_server.url).await,
+            t: connect_pool(&t_server.url).await,
+            s_url: s_server.url.clone(),
+            t_url: t_server.url.clone(),
+            s_server,
+            t_server,
+        }
+    }
+    async fn restore(alerts: bool) -> Self {
+        let fixture = Self::empty().await;
+        let Self {
+            s_server,
+            t_server,
+            s,
+            ..
+        } = &fixture;
 
         // Dump 027 before upgrading the source. Restore that dump on another server.
         let tracking = MIGRATIONS
             .iter()
             .find(|(version, _, _)| *version == 4)
             .expect("tracking migration");
-        tokio::time::timeout(EXEC_TIMEOUT, apply_migration(&s, tracking))
+        tokio::time::timeout(EXEC_TIMEOUT, apply_migration(s, tracking))
             .await
             .expect("tracking migration timed out");
         for entry in &MIGRATIONS[..27] {
             if entry.0 != 4 {
-                tokio::time::timeout(EXEC_TIMEOUT, apply_migration(&s, entry))
+                tokio::time::timeout(EXEC_TIMEOUT, apply_migration(s, entry))
                     .await
                     .expect("migration timed out");
             }
         }
-        tokio::time::timeout(Duration::from_secs(15), seed_baseline(&s))
+        tokio::time::timeout(Duration::from_secs(15), seed_baseline(s))
             .await
             .expect("seed timed out");
         if alerts {
-            routes::before_dump(&s).await;
+            routes::before_dump(s).await;
         }
         let dump = container_exec(
-            &s_server,
+            s_server,
             "pg_dump -U postgres -d postgres --format=custom --no-owner --no-privileges \
              | base64 | tr -d '\\n'",
         )
@@ -425,15 +453,15 @@ impl Fixture {
             .iter()
             .find(|(version, _, _)| *version == 28)
             .expect("028 migration");
-        tokio::time::timeout(EXEC_TIMEOUT, apply_migration(&s, source_028))
+        tokio::time::timeout(EXEC_TIMEOUT, apply_migration(s, source_028))
             .await
             .expect("028 migration timed out");
         if alerts {
-            routes::after_upgrade(&s).await;
+            routes::after_upgrade(s).await;
         }
-        write_container_file(&t_server, COMMON_DUMP, &dump).await;
+        write_container_file(t_server, COMMON_DUMP, &dump).await;
         container_exec(
-            &t_server,
+            t_server,
             &format!(
                 "pg_restore -U postgres -d postgres --no-owner --no-privileges \
                  --single-transaction --exit-on-error {COMMON_DUMP} && rm -f {COMMON_DUMP}"
@@ -445,19 +473,9 @@ impl Fixture {
             "pg_dump -U postgres -d postgres --format=custom --no-owner --no-privileges \
              -f {BASELINE_DUMP}"
         );
-        container_exec(&s_server, &dump_command).await;
-        container_exec(&t_server, &dump_command).await;
-
-        let s_url = s_server.url.clone();
-        let t_url = t_server.url.clone();
-        Self {
-            s,
-            t,
-            s_url,
-            t_url,
-            s_server,
-            t_server,
-        }
+        container_exec(s_server, &dump_command).await;
+        container_exec(t_server, &dump_command).await;
+        fixture
     }
 
     async fn snapshot_all(&self) -> (DbSnapshot, DbSnapshot) {
@@ -491,6 +509,56 @@ impl Fixture {
             output.stdout, output.stderr
         );
         output
+    }
+
+    async fn commit(&self, code: i32) -> serde_json::Value {
+        let before = self.snapshot_all().await;
+        let output = run_cli(
+            Some(&self.s_url),
+            Some(&self.t_url),
+            "json",
+            &["rollback", "--commit"],
+            &[],
+        )
+        .await;
+        assert_eq!(output.code, code, "{output:?}");
+        let report = parse_json(&output);
+        assert_eq!(report["mode"], "commit");
+        assert_eq!(snapshot(&self.s).await, before.0);
+        if code != 0 || report["result"] == "already applied; 0 changes" {
+            assert_eq!(snapshot(&self.t).await, before.1);
+        }
+        report
+    }
+
+    async fn verify(&self, code: i32) -> serde_json::Value {
+        let bindings: Vec<(String, Uuid)> =
+            sqlx::query_as("SELECT pop,target_id FROM public.speaker_pop_bindings")
+                .fetch_all(&self.t)
+                .await
+                .unwrap();
+        let mut fences = Vec::new();
+        for (pop, id) in bindings {
+            fences.push(
+                hold_advisory_lock(&self.t_url, fence_lock_key(&controller_owner(&pop, id))).await,
+            );
+        }
+        let output = self
+            .cli(
+                Some(&self.s_url),
+                Some(&self.t_url),
+                "json",
+                &["rollback", "verify"],
+                &[],
+            )
+            .await;
+        for fence in fences {
+            fence.close().await.unwrap();
+        }
+        assert_eq!(output.code, code, "{output:?}");
+        let report = parse_json(&output);
+        assert_eq!(report["mode"], "verify");
+        report
     }
 
     pub async fn preview(&self, code: i32) -> serde_json::Value {
@@ -681,10 +749,8 @@ async fn rollback_preview_contract_and_cli_usage() {
         assert_eq!(help.code, 0);
         assert!(help.stdout.contains("Preview only"));
         for args in [
-            &["rollback", "--commit"][..],
-            &["rollback", "--source-url", "postgres://CANARY"],
+            &["rollback", "--source-url", "postgres://CANARY"][..],
             &["rollback", "--commit", "verify"],
-            &["rollback", "verify"],
             &["rollback", "postgres://CANARY"][..],
             &["rollback", "verify", "--commit"],
         ] {
@@ -765,6 +831,7 @@ async fn rollback_locks_are_checked_on_both_databases() {
             let before = f.snapshot_all().await;
             let mut hold = hold_advisory_lock(url, key).await;
             let out = run_cli(Some(&f.s_url), Some(&f.t_url), "json", &["rollback"], &[]).await;
+            assert_blocker(&f.commit(1).await, message);
             sqlx::query("SELECT pg_advisory_unlock($1)")
                 .bind(key)
                 .execute(&mut hold)
@@ -813,7 +880,13 @@ async fn rollback_locks_are_checked_on_both_databases() {
                 writer.commit().await.unwrap();
             };
             let (out, ()) = tokio::join!(
-                run_cli(Some(&f.s_url), Some(&f.t_url), "json", &["rollback"], &[]),
+                run_cli(
+                    Some(&f.s_url),
+                    Some(&f.t_url),
+                    "json",
+                    &["rollback", "--commit"],
+                    &[]
+                ),
                 release
             );
             assert_blocked_output(&out, "rollback would leave no usable local Admin");
@@ -1086,7 +1159,15 @@ async fn rollback_canaries_never_reach_output() {
             ADMIN_PASSWORD_HASH.to_owned(),
         ];
         let serialized = serde_json::to_string(&json).expect("serialize preview");
+        let applied = f.commit(0).await.to_string();
+        let receipt: String = sqlx::query_scalar(
+            "SELECT details_json FROM public.audit_log WHERE action='rollback.apply'",
+        )
+        .fetch_one(&f.t)
+        .await
+        .unwrap();
         for canary in canaries.drain(..) {
+            assert!(!applied.contains(&canary) && !receipt.contains(&canary));
             assert!(!stdout.contains(&canary), "table leaked {canary}: {stdout}");
             assert!(!stderr.contains(&canary), "table leaked {canary}: {stderr}");
             assert!(
@@ -1167,6 +1248,15 @@ async fn rollback_canaries_never_reach_output() {
 }
 
 #[tokio::test]
+async fn rollback_apply_access() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        access::apply_cases(&Fixture::start().await).await;
+    })
+    .await
+    .expect("access deadline");
+}
+
+#[tokio::test]
 async fn rollback_access_module_cases() {
     let case = async {
         let f = Fixture::start().await;
@@ -1191,6 +1281,18 @@ async fn rollback_requires_complete_application_schema() {
             (
                 &f.t,
                 "ALTER TABLE public.signal_group_events ALTER COLUMN source_weight DROP DEFAULT",
+            ),
+            (
+                &f.s,
+                "CREATE OR REPLACE TRIGGER speaker_target_identity_immutable
+                BEFORE UPDATE ON public.speaker_targets FOR EACH ROW WHEN (false)
+                EXECUTE FUNCTION public.preserve_speaker_target_identity()",
+            ),
+            (
+                &f.t,
+                "CREATE OR REPLACE TRIGGER withdrawal_target_immutable
+                BEFORE UPDATE OF target_id ON public.withdrawal_requests FOR EACH ROW WHEN (false)
+                EXECUTE FUNCTION public.preserve_withdrawal_target()",
             ),
             (&f.t, "DROP INDEX public.idx_corr_signals_dims"),
             (&f.s, "DROP TABLE public.flowspec_announcements"),
@@ -1266,12 +1368,53 @@ async fn rollback_routes_module_cases() {
 }
 
 #[tokio::test]
+async fn rollback_apply_routes() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        routes::apply_cases(&Fixture::start().await).await;
+    })
+    .await
+    .expect("route deadline");
+}
+
+#[tokio::test]
 async fn rollback_restored_alert_ownership() {
     let case = async {
         let f = Fixture::restore(true).await;
         routes::warnings(&f).await;
+        let applied = f.commit(0).await;
+        let warnings = &applied["may_be_withdrawn_early"];
+        let expected: BTreeSet<_> = [1302, 1303, 1305]
+            .map(Uuid::from_u128)
+            .into_iter()
+            .collect();
+        let details: String = sqlx::query_scalar(
+            "SELECT details_json FROM public.audit_log WHERE action='rollback.apply'",
+        )
+        .fetch_one(&f.t)
+        .await
+        .unwrap();
+        let receipt: serde_json::Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(
+            receipt["may_be_withdrawn_early"],
+            serde_json::json!(expected)
+        );
+        for report in [f.commit(0).await, f.verify(0).await] {
+            assert_eq!(&report["may_be_withdrawn_early"], warnings);
+            assert_eq!(report["receipt_id"], applied["receipt_id"]);
+        }
+        sqlx::query("UPDATE public.events SET source='fastnetmon' WHERE event_id=(SELECT last_event_id FROM public.mitigations WHERE mitigation_id=$1)")
+            .bind(Uuid::from_u128(1302)).execute(&f.t).await.unwrap();
+        assert_blocker(&f.commit(1).await, "rollback state differs from receipt");
     };
     tokio::time::timeout(Duration::from_secs(240), case)
         .await
         .expect("rollback fixture deadline");
+}
+
+#[tokio::test]
+#[ignore = "requires v0.29.1 binary from scripts/test-rollback-old.sh"]
+async fn rollback_old() {
+    tokio::time::timeout(Duration::from_secs(300), old::cases())
+        .await
+        .expect("old controller deadline");
 }
