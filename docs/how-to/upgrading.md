@@ -2,6 +2,14 @@
 
 ## After 0.30.0
 
+### Check webhook port formats
+
+Check `fields.top_dst_ports` and `fields.top_src_ports` against a real ban
+before upgrading. Each JSONPath must select one array of integers from 0 to
+65535, not text or several values. An invalid list now rejects that ban
+instead of losing the port restriction. Check `results[].error` even on HTTP
+200. See the [generic webhook example](detectors/generic-webhook.md).
+
 ### Remove escalation filters
 
 For upgrades past 0.30.0, check the inline `alerting` section of `prefixd.yaml`

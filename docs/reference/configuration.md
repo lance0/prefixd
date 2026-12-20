@@ -1042,8 +1042,8 @@ correlation:
 | `fields.bps` / `fields.pps` | no | JSONPath | Numbers |
 | `fields.confidence` | no | JSONPath | Number; scaled via `confidence_scale`, clamped to `[0,1]` |
 | `fields.source_id` | no | JSONPath | String/number; becomes `event_id` with optional prefix |
-| `fields.top_dst_ports` | no | JSONPath | Array of port numbers |
-| `fields.top_src_ports` | no | JSONPath | Array of UDP source ports (0–65535, at most 64), ranked by the detector. Read on bans only; any other value is a per-event error. Policy keeps ports in the [reflector-port library](#amplification) |
+| `fields.top_dst_ports` | no | JSONPath | On bans, select one array of integer destination ports (0–65535). Missing, `null` or `[]` means no ports reported. A bad entry or multiple matches reject the event. Ignored on unban. |
+| `fields.top_src_ports` | no | JSONPath | Same format and ban-only checks as `top_dst_ports`. Report at most 64 UDP source ports in detector rank order. Policy keeps ports in the [reflector-port library](#amplification) |
 | `fields.action` | no | JSONPath | `ban` (default) or `unban` |
 | `vector_map` | no | map | Raw detector string → prefixd vector name (`udp_flood`, `udp_amplification`, `syn_flood`, `ack_flood`, `icmp_flood`, `unknown`) |
 | `default_vector` | no | string | Fallback when vector missing or not in map |
