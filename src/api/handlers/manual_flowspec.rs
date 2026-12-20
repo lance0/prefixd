@@ -76,8 +76,9 @@ pub struct FlowSpecAdmissionPreview {
     pub checked_at: DateTime<Utc>,
     /// The controller's configured operation mode, not evidence of enforcement.
     pub mode: String,
-    /// Candidate state remains unobserved. VPN preview probes family capability,
-    /// but cannot establish candidate ownership, acceptance, export or enforcement.
+    /// Candidate state remains unobserved. VPN preview checks backend scope
+    /// support locally, but cannot establish candidate ownership, acceptance,
+    /// export or enforcement.
     pub speaker_state: String,
     /// Present after input and inventory preparation, even if admission is refused.
     pub candidate: Option<FlowSpecAdmissionCandidate>,
@@ -443,8 +444,8 @@ pub(super) async fn validate_manual_flowspec_on(
         turn.ensure().map_err(AdmissionFailure::at(Capability))?;
     }
     state
-        .precheck_scope(rule.nlri.scope.as_ref())
-        .await
+        .announcer
+        .register_scope(rule.nlri.scope.as_ref())
         .map_err(AdmissionFailure::at(Capability))?;
     Ok(mitigation)
 }
@@ -454,7 +455,7 @@ pub(super) async fn validate_manual_flowspec_on(
     post,
     path = "/v1/mitigations/preview",
     tag = "mitigations",
-    description = "Side-effect-free manual discard/police admission snapshot. Requires Operator. Uses creation's preparation and safety checks. No capacity reservation, saved intent, audit or event. A global preview sends no speaker RPC; a VPN-scoped preview runs at most one read-only family capability probe, skipped while a supported result from the last 10 s is cached. Creation rechecks. This is not speaker acceptance, export or router enforcement. Like creation, requires the active controller.",
+    description = "Side-effect-free manual discard/police admission snapshot. Requires Operator. Uses creation's preparation and safety checks. No capacity reservation, saved intent, audit or event. A preview sends no speaker RPC; a VPN scope is checked locally for backend scope support. Creation rechecks. This is not speaker acceptance, export or router enforcement. Like creation, requires the active controller.",
     request_body = CreateMitigationRequest,
     responses(
         (status = 200, description = "Controller-side checks passed at checked_at; nothing was saved", body = FlowSpecAdmissionPreview),
@@ -594,12 +595,6 @@ mod tests {
         ) -> crate::error::Result<()> {
             Ok(())
         }
-        async fn validate_scope(
-            &self,
-            _scope: Option<&crate::domain::VpnFlowSpecIdentity>,
-        ) -> crate::error::Result<()> {
-            Ok(())
-        }
         async fn announce(
             &self,
             _rule: &FlowSpecRule,
@@ -631,10 +626,10 @@ mod tests {
     }
     #[async_trait::async_trait]
     impl InjectionLeases for NoRpcSpeaker {
-        async fn live_lease(
-            &self,
-            _owner: &str,
-        ) -> crate::error::Result<Option<Option<LeaseGeneration>>> {
+        async fn incarnation(&self) -> crate::error::Result<u64> {
+            self.rpc()
+        }
+        async fn live_lease(&self, _owner: &str) -> crate::error::Result<Option<LeaseGeneration>> {
             self.rpc()
         }
         async fn renew_lease(
@@ -644,9 +639,6 @@ mod tests {
             _lease_seconds: u32,
         ) -> crate::error::Result<bool> {
             self.rpc()
-        }
-        fn lease_confirmed(&self) -> bool {
-            false
         }
     }
 
@@ -1441,7 +1433,12 @@ mod tests {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
             .await;
-        let labels = ["unknown", "TtlOutOfBounds", "NewMitigationRateExceeded"];
+        let labels = [
+            "unknown",
+            "InvalidSourceOnly",
+            "TtlOutOfBounds",
+            "NewMitigationRateExceeded",
+        ];
         let values = || {
             labels.map(|label| {
                 crate::observability::metrics::GUARDRAIL_REJECTIONS
@@ -1607,6 +1604,19 @@ mod tests {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
             .await;
+        let labels = [
+            "unknown",
+            "InvalidSourceOnly",
+            "Safelisted",
+            "SrcPrefixNotAllowed",
+        ];
+        let counts = || {
+            labels.map(|label| {
+                crate::observability::metrics::GUARDRAIL_REJECTIONS
+                    .with_label_values(&[label])
+                    .get()
+            })
+        };
         for case in [
             "scope",
             "optin",
@@ -1667,9 +1677,29 @@ mod tests {
                     .unwrap();
                 fixture.seeded_safelist.fetch_add(1, SeqCst);
             }
+            let before = counts();
+            fixture.post("/v1/vpn/source-rules/preview", &body).await;
+            assert_eq!(counts(), before, "preview changed counters: {case}");
             let (status, result) = fixture.post("/v1/vpn/source-rules", &body).await;
             assert!(status.is_client_error(), "{case}: {status} {result}");
             fixture.assert_no_mutations().await;
+            let refused = match case {
+                "optin" | "own" | "infrastructure" | "prefix" | "ttl-zero" | "ttl-long"
+                | "family" => {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {result}");
+                    Some("InvalidSourceOnly")
+                }
+                "safelist" | "configured-safelist" => Some("Safelisted"),
+                "source-optin" => Some("SrcPrefixNotAllowed"),
+                _ => None,
+            };
+            for (index, label) in labels.iter().enumerate() {
+                assert_eq!(
+                    counts()[index],
+                    before[index] + f64::from(u8::from(Some(*label) == refused)),
+                    "{case}: {label}"
+                );
+            }
         }
     }
 

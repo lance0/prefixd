@@ -2,6 +2,11 @@
 
 ## Status
 
+**Amendment, 2026-12-20.** After prefixd 0.30.0, the rustbgpd 0.88.0
+minimum replaces the VPN family probe described below. Scope registration
+is local and has no RPC deadline. The ordinary and guarded inventory reads
+still have deadlines and can fail during a startup selection release.
+
 Accepted; refreshed 2026-10-18. Updates [ADR 001](001-gobgp-sidecar.md).
 The minimum controller version rose to rustbgpd v0.79.0 on 2026-10-20, to
 v0.80.0 on 2026-10-26 and to v0.81.0 on 2026-11-02.

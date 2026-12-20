@@ -888,13 +888,13 @@ async fn persist_new_mitigation(
     mitigation: &mut Mitigation,
     actor: &CreationActor,
     turn: &Turn,
-    saved_error: Option<&'static str>,
+    saved_error: Option<fn(Uuid) -> PrefixdError>,
 ) -> crate::error::Result<Option<AnnouncementOutcome>> {
     let rule = flowspec_rule_for_admission(state, mitigation)?;
     turn.ensure()?;
     state
-        .precheck_scope(rule.nlri.scope.as_ref())
-        .await
+        .announcer
+        .register_scope(rule.nlri.scope.as_ref())
         .map_err(|error| turn.refuse(error))?;
     let mut quotas = state.settings.quotas.clone();
     if mitigation.match_criteria.dst_prefix.is_empty() {
@@ -990,10 +990,10 @@ async fn persist_new_mitigation(
                         return Ok(Some(AnnouncementOutcome::Unconfirmed));
                     }
                     error => {
-                        if let Some(message) = saved_error {
+                        if let Some(saved_error) = saved_error {
                             tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
                                 "local FlowSpec retirement after admission failed");
-                            return Err(PrefixdError::Internal(message.into()));
+                            return Err(saved_error(mitigation.mitigation_id));
                         }
                         return Err(error);
                     }
@@ -1005,9 +1005,6 @@ async fn persist_new_mitigation(
             )));
         }
         Err(error) => {
-            if let Some(scope) = &rule.nlri.scope {
-                state.vpn_probes.invalidate(scope.family);
-            }
             tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
                 "mitigation intent retained after unconfirmed BGP announcement");
             return Ok(Some(AnnouncementOutcome::Unconfirmed));
@@ -2081,8 +2078,9 @@ async fn admit_ban(
                 "VPN default scope cannot originate a global blackhole".into(),
             )));
         }
-        // Creation probes once before persistence; extensions and decisions that
-        // produce no intent must not hold the lifecycle lock for a speaker read.
+        // Scope support is checked locally on the selected backend before
+        // persistence; extensions and decisions that produce no intent perform
+        // no speaker read.
         for intent in &mut decision.intents {
             intent.match_criteria.scope = Some(scope.clone());
         }
@@ -3368,7 +3366,7 @@ pub async fn get_mitigation(
         (status = 403, description = "A blackhole requires the Admin role; operator tokens map to Operator"),
         (status = 409, description = "Conflicting owner, pending withdrawal, an untracked local blackhole route at the prefix, or a FlowSpec match held at the speaker by another injection owner or by none"),
         (status = 422, description = "Guardrail rejection, including destination prefix bounds, any safelist overlap, match invariants, source-prefix/fragment/packet-length opt-ins, port-list limits, blackhole eligibility, TTL and quota checks"),
-        (status = 500, description = "Database work timed out or its outcome is unknown; a timeout before commit saved and sent nothing, while a later timeout says the mitigation was saved and may be active. Refresh the mitigation and audit before retrying"),
+        (status = 500, description = "Database work timed out or its outcome is unknown; a timeout before commit saved and sent nothing, while a later failure names the mitigation that was saved and may be active. Refresh the mitigation and audit before retrying"),
     )
 )]
 pub async fn create_mitigation(
@@ -3464,6 +3462,11 @@ pub async fn create_mitigation(
                         .unwrap_or("unknown")
                         .to_string(),
                 ),
+                // Only the source-only safeguards refuse with 400 at this check;
+                // a storage or configuration error refuses nothing.
+                (FlowSpecAdmissionCheck::Guardrails, PrefixdError::InvalidRequest(_)) => {
+                    Some("InvalidSourceOnly".into())
+                }
                 (
                     FlowSpecAdmissionCheck::CreationRate,
                     PrefixdError::GuardrailViolation(GuardrailError::NewMitigationRateExceeded {
@@ -3493,7 +3496,7 @@ pub async fn create_mitigation(
         &mut mitigation,
         &actor,
         &turn,
-        Some(crate::error::MANUAL_SAVED_UNCONFIRMED),
+        Some(crate::error::manual_saved_unconfirmed),
     )
     .await
     {
@@ -5770,7 +5773,8 @@ mod tests {
         }
 
         /// The unleased opt-in: an enforced detector blackhole adds the frozen route,
-        /// health reports it unleased, and the unban deletes it.
+        /// health reports it unleased even though the backend supports leases, and
+        /// the unban deletes it.
         #[tokio::test]
         async fn enforced_detector_blackhole_runs_unleased_when_opted_in() {
             let _metrics = METRICS_TEST_LOCK.lock().await;
@@ -5782,7 +5786,7 @@ mod tests {
             let (status, health) = get(&app, "/v1/health/detail").await;
             assert_eq!(status, StatusCode::OK, "{health}");
             assert_eq!(health["speaker"]["detector_unleased"], true);
-            assert_eq!(health["speaker"]["capabilities"]["blackhole_lease"], false);
+            assert_eq!(health["speaker"]["capabilities"]["blackhole_lease"], true);
             let (status, body) = send(
                 &app,
                 "/v1/events",
@@ -5812,13 +5816,10 @@ mod tests {
         /// authenticated health reports the lease instead of `detector_unleased`.
         #[tokio::test]
         async fn enforced_detector_blackhole_uses_the_lease_and_health_reports_it() {
-            use crate::bgp::InjectionLeases;
             let _metrics = METRICS_TEST_LOCK.lock().await;
             let repo = Arc::new(MockRepository::new());
             let speaker = Arc::new(FaultyBlackholes::default());
             let owner = "prefixd.test1.0123456789abcdef";
-            // The startup probe confirms the capability.
-            speaker.live_lease(owner).await.unwrap();
             let mut state =
                 detector_state(OperationMode::Enforced, repo.clone(), speaker.clone()).await;
             Arc::get_mut(&mut state).unwrap().settings.blackhole.leased = true;

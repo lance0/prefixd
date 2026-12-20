@@ -27,8 +27,6 @@ struct Fake {
     guarded_rows: Arc<Mutex<Vec<pb::FlowSpecRouteEntry>>>,
 }
 
-/// FlowSpec fake modes for the lease: a rolled-back daemon, and leased rows with no time left.
-const FLOWSPEC_LEASE_UNIMPLEMENTED: usize = 30;
 const FLOWSPEC_LEASE_EXPIRED: usize = 31;
 
 impl Fake {
@@ -64,7 +62,6 @@ impl pb::control_service_server::ControlService for Fake {
     ) -> std::result::Result<Response<pb::CheckLivenessResponse>, Status> {
         auth(&request)?;
         match self.mode.load(SeqCst) {
-            40 => Err(Status::unimplemented("secret upstream diagnostic")),
             41 => Err(Status::permission_denied("secret upstream diagnostic")),
             42 => Ok(Response::new(pb::CheckLivenessResponse { incarnation: 0 })),
             _ => Ok(Response::new(pb::CheckLivenessResponse {
@@ -211,7 +208,7 @@ async fn authenticated_daemon_metadata_preserves_missing_zero_and_failed_observa
         assert_eq!(fake.health_calls.load(SeqCst), before + expected_attempts);
         assert!(!error.contains("secret"));
     }
-    for (mode, expected) in [(0, Some(0xfeed)), (40, None), (42, Some(0))] {
+    for (mode, expected) in [(0, 0xfeed), (42, 0)] {
         fake.mode.store(mode, SeqCst);
         assert_eq!(speaker.incarnation().await.unwrap(), expected);
     }
@@ -284,9 +281,6 @@ impl pb::injection_service_server::InjectionService for Fake {
         auth(&request)?;
         if let Some(status) = self.refusal.lock().unwrap().clone() {
             return Err(status);
-        }
-        if self.mode.load(SeqCst) == FLOWSPEC_LEASE_UNIMPLEMENTED {
-            return Err(Status::unimplemented("older daemon"));
         }
         let request = request.into_inner();
         self.leased.lock().unwrap().push(request.clone());
@@ -569,8 +563,13 @@ async fn authenticated_controller_rpc_contract() {
             expected.actions[0].action_type
         );
     }
-    assert!(fake.families.lock().unwrap().contains(&3));
-    assert!(fake.families.lock().unwrap().contains(&4));
+    assert!(
+        fake.families
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|family| matches!(family, 3 | 4))
+    );
     let replacement = rule("192.0.2.231/32", 8_000);
     speaker
         .announce(&replacement, crate::fence::fixture::auth())
@@ -2090,8 +2089,7 @@ const DELETE_INTERNAL: usize = 4;
 const LIST_UNIMPLEMENTED: usize = 5;
 const VERSION_CHANGES: usize = 6;
 const REPEATED_TOKEN: usize = 7;
-/// A daemon rolled back below 0.79.0 after startup: every lease RPC is UNIMPLEMENTED.
-const LEASE_UNIMPLEMENTED: usize = 8;
+const WRONG_TOTAL: usize = 8;
 /// Ownership refusals on adds and deletes; renewal of a dead generation.
 const PRECONDITION: usize = 9;
 /// Leased rows and the lease report no time left.
@@ -2106,6 +2104,8 @@ const ADD_UNKNOWN_VALUE: usize = 13;
 const DELETE_UNSPECIFIED: usize = 14;
 /// Route pages carry no `page_version`.
 const NO_PAGE_VERSION: usize = 15;
+const ZERO_TOTAL: usize = 16;
+const TOTAL_CHANGES: usize = 17;
 const FOREIGN_BASE: usize = 100;
 
 fn same_key(left: &pb::AddPathRequest, prefix: &str, length: u32) -> bool {
@@ -2151,13 +2151,13 @@ impl pb::injection_service_server::InjectionService for UnicastFake {
         request: Request<pb::AddPathRequest>,
     ) -> std::result::Result<Response<pb::AddPathResponse>, Status> {
         auth(&request)?;
+        self.plain_adds.fetch_add(1, SeqCst);
         if let Some(status) = self.refusal.lock().unwrap().clone() {
             return Err(status);
         }
         if self.mode.load(SeqCst) == PRECONDITION {
             return Err(Status::failed_precondition("key is held by owner"));
         }
-        self.plain_adds.fetch_add(1, SeqCst);
         Ok(Response::new(self.insert(request.into_inner())))
     }
 
@@ -2169,10 +2169,8 @@ impl pb::injection_service_server::InjectionService for UnicastFake {
         if let Some(status) = self.refusal.lock().unwrap().clone() {
             return Err(status);
         }
-        match self.mode.load(SeqCst) {
-            LEASE_UNIMPLEMENTED => return Err(Status::unimplemented("older daemon")),
-            PRECONDITION => return Err(Status::failed_precondition("key is held by no owner")),
-            _ => {}
+        if self.mode.load(SeqCst) == PRECONDITION {
+            return Err(Status::failed_precondition("key is held by no owner"));
         }
         let request = request.into_inner();
         self.leased.lock().unwrap().push(request.clone());
@@ -2196,14 +2194,10 @@ impl pb::injection_service_server::InjectionService for UnicastFake {
         if let Some(status) = self.refusal.lock().unwrap().clone() {
             return Err(status);
         }
-        match self.mode.load(SeqCst) {
-            LEASE_UNIMPLEMENTED => return Err(Status::unimplemented("older daemon")),
-            PRECONDITION => {
-                return Err(Status::failed_precondition(
-                    "lease generation is not live; re-add the owner's desired state",
-                ));
-            }
-            _ => {}
+        if self.mode.load(SeqCst) == PRECONDITION {
+            return Err(Status::failed_precondition(
+                "lease generation is not live; re-add the owner's desired state",
+            ));
         }
         let request = request.into_inner();
         self.renewals.lock().unwrap().push(request.clone());
@@ -2218,8 +2212,8 @@ impl pb::injection_service_server::InjectionService for UnicastFake {
         request: Request<pb::ListInjectionLeasesRequest>,
     ) -> std::result::Result<Response<pb::ListInjectionLeasesResponse>, Status> {
         auth(&request)?;
-        if self.mode.load(SeqCst) == LEASE_UNIMPLEMENTED {
-            return Err(Status::unimplemented("older daemon"));
+        if let Some(status) = self.refusal.lock().unwrap().clone() {
+            return Err(status);
         }
         let owner = request.into_inner().owner;
         let held = self.owners.lock().unwrap().values().any(|o| *o == owner);
@@ -2361,7 +2355,12 @@ impl pb::rib_service_server::RibService for UnicastFake {
         Ok(Response::new(pb::ListRoutesResponse {
             routes,
             next_page_token,
-            total_count: family.len() as u64,
+            total_count: match mode {
+                ZERO_TOTAL => 0,
+                WRONG_TOTAL => family.len() as u64 + 1,
+                TOTAL_CHANGES if index == 0 => family.len() as u64 + 1,
+                _ => family.len() as u64,
+            },
             page_version: (mode != NO_PAGE_VERSION).then_some(pb::RoutePageVersion {
                 epoch: 1,
                 generation: if mode == VERSION_CHANGES {
@@ -2483,6 +2482,28 @@ fn blackhole(prefix: &str, next_hop: &str, extra: u32) -> BlackholeRoute {
     .unwrap()
 }
 
+#[tokio::test]
+async fn inventory_reads_only_registered_vpn_families() {
+    let (speaker, fake, server) = flowspec_speaker().await;
+    for (family, expected) in [
+        (None, &[3, 4][..]),
+        (Some(VpnFlowSpecFamily::Ipv6), &[3, 4, 14]),
+        (Some(VpnFlowSpecFamily::Ipv4), &[3, 4, 13, 14]),
+    ] {
+        if let Some(family) = family {
+            speaker
+                .register_scope(Some(&VpnFlowSpecIdentity::new(family, "64500:40").unwrap()))
+                .unwrap();
+        }
+        speaker.list_active().await.unwrap();
+        assert_eq!(
+            std::mem::take(&mut *fake.families.lock().unwrap()),
+            expected
+        );
+    }
+    server.abort();
+}
+
 /// Two IPv4 and three IPv6 host routes, served one per page.
 async fn seed_blackholes(speaker: &RustBgpdAnnouncer) -> Vec<BlackholeRoute> {
     let routes = vec![
@@ -2591,16 +2612,24 @@ async fn blackhole_read_is_served_while_a_release_holds_unopted_reads() {
     server.abort();
 }
 
-/// A paged walk without page versions has no fence and fails; an unpaged
-/// empty view without one is complete.
 #[tokio::test]
-async fn blackhole_paged_read_without_page_versions_is_an_error() {
+async fn blackhole_read_requires_exact_counts_even_on_an_empty_table() {
+    let (speaker, fake, server) = unicast_speaker().await;
+    fake.mode.store(WRONG_TOTAL, SeqCst);
+    assert!(speaker.list_blackholes().await.is_err());
+    seed_blackholes(&speaker).await;
+    for mode in [WRONG_TOTAL, ZERO_TOTAL, TOTAL_CHANGES] {
+        fake.mode.store(mode, SeqCst);
+        assert!(speaker.list_blackholes().await.is_err(), "mode {mode}");
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn blackhole_read_requires_versions_even_on_an_empty_table() {
     let (speaker, fake, server) = unicast_speaker().await;
     fake.mode.store(NO_PAGE_VERSION, SeqCst);
-    assert_eq!(
-        speaker.list_blackholes().await.unwrap(),
-        crate::bgp::BlackholeInventory::default()
-    );
+    assert!(speaker.list_blackholes().await.is_err());
     seed_blackholes(&speaker).await;
     let pages = fake.pages.load(SeqCst);
     let error = speaker.list_blackholes().await.unwrap_err();
@@ -2782,35 +2811,21 @@ async fn blackhole_adds_report_the_daemon_outcome() {
             (live(), outcome)
         );
     }
-    // No outcome is still an accepted add; an undefined value is an error.
-    fake.mode.store(ADD_UNSPECIFIED, SeqCst);
-    assert_eq!(
-        speaker
-            .announce_blackhole(&route, crate::fence::fixture::auth())
-            .await
-            .unwrap(),
-        AddOutcome::Unknown
-    );
-    assert_eq!(
-        speaker
-            .announce_leased_blackhole(&leased, 60, crate::fence::fixture::auth())
-            .await
-            .unwrap(),
-        (live(), AddOutcome::Unknown)
-    );
-    fake.mode.store(ADD_UNKNOWN_VALUE, SeqCst);
-    assert!(
-        speaker
-            .announce_blackhole(&route, crate::fence::fixture::auth())
-            .await
-            .is_err()
-    );
-    assert!(
-        speaker
-            .announce_leased_blackhole(&leased, 60, crate::fence::fixture::auth())
-            .await
-            .is_err()
-    );
+    for mode in [ADD_UNSPECIFIED, ADD_UNKNOWN_VALUE] {
+        fake.mode.store(mode, SeqCst);
+        assert!(
+            speaker
+                .announce_blackhole(&route, crate::fence::fixture::auth())
+                .await
+                .is_err()
+        );
+        assert!(
+            speaker
+                .announce_leased_blackhole(&leased, 60, crate::fence::fixture::auth())
+                .await
+                .is_err()
+        );
+    }
     server.abort();
 }
 
@@ -2951,10 +2966,9 @@ async fn leased_blackhole_add_read_renew_and_delete_carry_the_owner() {
 
     assert_eq!(
         speaker.live_lease(LEASE_OWNER).await.unwrap(),
-        Some(Some(generation))
+        Some(generation)
     );
-    assert!(speaker.lease_confirmed());
-    assert_eq!(speaker.live_lease("other.owner").await.unwrap(), Some(None));
+    assert_eq!(speaker.live_lease("other.owner").await.unwrap(), None);
     assert!(
         speaker
             .renew_lease(LEASE_OWNER, generation, 45)
@@ -2982,37 +2996,19 @@ async fn leased_blackhole_add_read_renew_and_delete_carry_the_owner() {
 }
 
 #[tokio::test]
-async fn older_daemon_leased_rpcs_create_nothing_and_never_fall_back() {
-    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
-        .lock()
-        .await;
-    use crate::observability::metrics::{SPEAKER_CAPABILITY, update_speaker_metrics};
+async fn failed_lease_rpcs_never_imply_absence_or_fall_back_to_add_path() {
     let (speaker, fake, server) = unicast_speaker().await;
-    let lease_capability = SPEAKER_CAPABILITY.with_label_values(&["rustbgpd", "blackhole_lease"]);
-    update_speaker_metrics(&speaker);
-    assert_eq!(lease_capability.get(), 0.0);
     let route = blackhole("192.0.2.1/32", "192.0.2.66", 1).with_owner(LEASE_OWNER);
-    // Confirmed by a successful probe, then the daemon is rolled back.
-    assert_eq!(speaker.live_lease(LEASE_OWNER).await.unwrap(), Some(None));
-    assert!(speaker.lease_confirmed());
-    update_speaker_metrics(&speaker);
-    assert_eq!(lease_capability.get(), 1.0);
-    fake.mode.store(LEASE_UNIMPLEMENTED, SeqCst);
+    *fake.refusal.lock().unwrap() = Some(Status::permission_denied("denied"));
     assert!(
         speaker
             .announce_leased_blackhole(&route, 60, crate::fence::fixture::auth())
             .await
             .is_err()
     );
-    assert!(
-        !speaker.lease_confirmed(),
-        "UNIMPLEMENTED withdraws the capability"
-    );
-    update_speaker_metrics(&speaker);
-    assert_eq!(lease_capability.get(), 0.0);
     assert_eq!(fake.plain_adds.load(SeqCst), 0, "no AddPath fallback");
     assert!(fake.paths.lock().unwrap().is_empty());
-    assert_eq!(speaker.live_lease(LEASE_OWNER).await.unwrap(), None);
+    assert!(speaker.live_lease(LEASE_OWNER).await.is_err());
     assert!(speaker.renew_lease(LEASE_OWNER, live(), 60).await.is_err());
     server.abort();
 }
@@ -3221,7 +3217,6 @@ async fn typed_refusals_round_trip_over_grpc_without_mutating_routes() {
     }
     assert!(fake.paths.lock().unwrap().is_empty());
     assert!(fake.leased.lock().unwrap().is_empty());
-    assert_eq!(fake.plain_adds.load(SeqCst), 0);
     assert!(flow_fake.rules.lock().unwrap().is_empty());
     assert!(flow_fake.leased.lock().unwrap().is_empty());
     server.abort();
@@ -3241,7 +3236,7 @@ async fn leased_read_back_reports_expired_rows_and_rejects_partial_lease_fields(
     assert!(inventory.routes.is_empty());
     assert_eq!(inventory.expired, [route]);
     // An expired lease is not adoptable: it cannot be renewed.
-    assert_eq!(speaker.live_lease(LEASE_OWNER).await.unwrap(), Some(None));
+    assert_eq!(speaker.live_lease(LEASE_OWNER).await.unwrap(), None);
     fake.mode.store(LEASE_INCONSISTENT, SeqCst);
     assert!(speaker.list_blackholes().await.is_err());
     server.abort();
@@ -3522,9 +3517,9 @@ async fn leased_flowspec_adds_reads_and_deletes_under_the_recorded_owner() {
 }
 
 #[tokio::test]
-async fn older_daemon_leased_flowspec_creates_nothing_and_never_falls_back() {
+async fn failed_leased_flowspec_never_falls_back_to_add_flowspec() {
     let (speaker, fake, server) = flowspec_speaker().await;
-    fake.mode.store(FLOWSPEC_LEASE_UNIMPLEMENTED, SeqCst);
+    *fake.refusal.lock().unwrap() = Some(Status::permission_denied("denied"));
     let leased = rule("192.0.2.1/32", 0).with_owner(LEASE_OWNER);
     assert!(
         speaker

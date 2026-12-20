@@ -158,7 +158,11 @@ Safety limits that prevent accidental broad impact.
 - **Mandatory TTL** - Every mitigation must have an expiration
 - **Min/max bounds** - Configurable `min_ttl_seconds` and `max_ttl_seconds`
 - **Auto-expiry** - The running reconciliation loop requests withdrawal and
-  retries failed cleanup; the speaker has no controller TTL lease
+  retries failed cleanup. The shipped rustbgpd config enables
+  `bgp.rustbgpd.leased_flowspec` (and `blackhole.leased` is available on
+  rustbgpd), so rustbgpd withdraws leased rules within one lease if prefixd
+  stops; unleased rules, including every GoBGP rule, still require the running
+  controller to withdraw them
 
 ### Quotas
 
@@ -328,8 +332,8 @@ Opt-in VPNv4 and VPNv6 FlowSpec scopes
 targets for a mitigation. Global FlowSpec stays the default until
 `bgp.vpn_scopes` is configured:
 
-- **rustbgpd 0.88.0 or later only.** Each configured scope needs a successful
-  read-only probe of its family (13 or 14). GoBGP refuses VPN requests before
+- **rustbgpd 0.88.0 or later only.** Both VPN families are supported.
+  GoBGP refuses VPN requests before
   any RPC, and no refused VPN operation falls back to global FlowSpec.
 - **Frozen scope identity.** Admission snapshots the scope name, family, exact
   RD and RTs, which withdrawal, retries and recovery keep. An optional
@@ -515,7 +519,6 @@ Push notifications to external systems on mitigation lifecycle events.
 | Event Type | Severity | Trigger |
 |---|---|---|
 | `mitigation.created` | Warning | New desired mitigation persisted |
-| `mitigation.escalated` | Critical | Escalation format; automatic escalation is not wired into the current event path |
 | `mitigation.withdrawn` | Info | Manual or detector-driven cleanup completed locally |
 | `mitigation.expired` | Info | TTL cleanup completed locally |
 
@@ -662,7 +665,7 @@ cleanup until terminal transition. Successful announcement counters acknowledge
 local RPCs, not router enforcement. Unsupported or failed peer observations must
 not be interpreted as confirmed absence. Announcement and session series identify
 the selected backend. A bounded capability gauge reports observation, injection,
-lease and match support; an unprobed lease remains unconfirmed. See the
+lease and match support, not whether a lease is live. See the
 [speaker series](docs/reference/api.md#speaker-series) for labels and retained
 peer observation semantics.
 

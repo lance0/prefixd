@@ -1493,13 +1493,10 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
 
     #[async_trait::async_trait]
     impl InjectionLeases for LeaseTransport {
-        async fn incarnation(&self) -> prefixd::error::Result<Option<u64>> {
+        async fn incarnation(&self) -> prefixd::error::Result<u64> {
             self.inner.incarnation().await
         }
-        async fn live_lease(
-            &self,
-            owner: &str,
-        ) -> prefixd::error::Result<Option<Option<LeaseGeneration>>> {
+        async fn live_lease(&self, owner: &str) -> prefixd::error::Result<Option<LeaseGeneration>> {
             self.inner.live_lease(owner).await
         }
         async fn renew_lease(
@@ -1514,9 +1511,6 @@ async fn health_reports_lease_failures_mode_and_standby_precedence() {
                 ));
             }
             self.inner.renew_lease(owner, generation, seconds).await
-        }
-        fn lease_confirmed(&self) -> bool {
-            self.inner.lease_confirmed()
         }
     }
 
@@ -1989,7 +1983,6 @@ async fn test_config_settings_endpoint() {
 
 #[tokio::test]
 async fn metrics_remain_unauthenticated_on_the_private_api_listener() {
-    use prefixd::bgp::InjectionLeases;
     prefixd::observability::init_metrics("test-pop");
     let speaker = Arc::new(MockAnnouncer::new());
     let mut state = AppState::new(
@@ -1997,7 +1990,7 @@ async fn metrics_remain_unauthenticated_on_the_private_api_listener() {
         test_inventory(),
         test_playbooks(),
         Arc::new(MockRepository::new()),
-        speaker.clone(),
+        speaker,
         std::path::PathBuf::from("."),
     )
     .unwrap();
@@ -2036,33 +2029,11 @@ async fn metrics_remain_unauthenticated_on_the_private_api_listener() {
     assert!(scrape.contains("prefixd_reconciliation_runs_total{status=\"success\"}"));
     assert!(
         scrape.contains(
-            r#"prefixd_speaker_capability{backend="mock",capability="blackhole_lease"} 0"#
+            r#"prefixd_speaker_capability{backend="mock",capability="blackhole_lease"} 1"#
         )
     );
     assert!(
         scrape.contains(r#"prefixd_speaker_capability{backend="mock",capability="rule_reader"} 1"#)
-    );
-    assert!(
-        !speaker.lease_confirmed(),
-        "metrics must not probe the daemon"
-    );
-    speaker.live_lease("metrics-test").await.unwrap();
-    let response = app
-        .oneshot(
-            Request::builder()
-                .uri("/metrics")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    assert!(
-        std::str::from_utf8(&body).unwrap().contains(
-            r#"prefixd_speaker_capability{backend="mock",capability="blackhole_lease"} 1"#
-        )
     );
 }
 
@@ -2942,20 +2913,97 @@ async fn test_update_alerting_validation_error() {
 async fn test_update_alerting_invalid_json() {
     let dir = tempfile::tempdir().unwrap();
     let app = setup_app_with_config_dir(dir.path().to_path_buf()).await;
+    let logs = log_capture::CapturedLogs::default();
+    let _subscriber = log_capture::capture(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    for body in [
+        "not-json-secret",
+        r#"{"destinations":"wrong-shape-secret"}"#,
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/config/alerting")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let text = logs.text();
+    assert_eq!(text.matches("invalid alerting config payload").count(), 2);
+    assert!(!text.contains("-secret"));
+}
 
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri("/v1/config/alerting")
-                .header("content-type", "application/json")
-                .body(Body::from("not json"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+#[tokio::test]
+async fn update_alerting_refuses_removed_escalated_event_with_guidance() {
+    const CANARY: &str = "hunter2-canary";
+    let dir = tempfile::tempdir().unwrap();
+    let app = setup_app_with_config_dir(dir.path().to_path_buf()).await;
+    let uri = "/v1/config/alerting";
+    let path = dir.path().join("alerting.yaml");
+    let (status, before) = correlation_config_request(&app, "GET", uri, "").await;
+    assert_eq!(status, StatusCode::OK);
 
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    for (body, expected_path) in [
+        (
+            serde_json::json!({"events": ["mitigation.escalated"]}),
+            "events[0]:",
+        ),
+        (
+            serde_json::json!({"events": ["mitigation.created", "mitigation.escalated"]}),
+            "events[1]:",
+        ),
+        (
+            serde_json::json!({
+                "destinations": [{
+                    "type": "generic",
+                    "url": "https://example.invalid/hook",
+                    "secret": CANARY,
+                    "events": ["mitigation.created", "mitigation.escalated"],
+                }],
+                "events": [],
+            }),
+            "destinations[0].events[1]:",
+        ),
+    ] {
+        let (status, response) =
+            correlation_config_request(&app, "PUT", uri, &body.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+        let errors = response["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{response}");
+        let error = errors[0].as_str().unwrap();
+        assert!(error.starts_with(expected_path), "{error}");
+        assert!(
+            error.contains("`mitigation.escalated` was removed"),
+            "{error}"
+        );
+        assert!(
+            error.contains("empty global list matches all events"),
+            "{error}"
+        );
+        assert!(!error.contains(CANARY), "{error}");
+        assert!(!path.exists(), "rejected PUT wrote alerting.yaml");
+        let (_, current) = correlation_config_request(&app, "GET", uri, "").await;
+        assert_eq!(current, before, "rejected PUT changed running alerting");
+    }
+
+    // Control: the same endpoint saves a valid configuration afterwards.
+    let valid = serde_json::json!({
+        "destinations": [{"type": "generic", "url": "https://example.invalid/hook"}],
+        "events": ["mitigation.created"],
+    });
+    let (status, body) = correlation_config_request(&app, "PUT", uri, &valid.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(path.exists());
 }
 
 #[tokio::test]
@@ -4257,7 +4305,7 @@ destinations:
     url: "https://example.com/critical"
     events:
       - mitigation.created
-      - mitigation.escalated
+      - mitigation.expired
 events:
   - mitigation.created
   - mitigation.withdrawn
@@ -4359,28 +4407,126 @@ async fn test_notification_preferences_put_invalid_event() {
 }
 
 #[tokio::test]
-async fn test_notification_preferences_put_accepts_legacy_escalated_event() {
-    let (app, cookie) = admin_session_app().await;
-
-    let body = serde_json::json!({
-        "muted_events": ["mitigation.escalated"],
-        "quiet_hours_start": null,
-        "quiet_hours_end": null,
-    });
-
-    let response = app
-        .oneshot(
-            Request::builder()
-                .header("cookie", &cookie)
-                .method("PUT")
-                .uri("/v1/preferences")
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
+async fn notification_preferences_strip_removed_mute_and_refuse_it_on_put() {
+    let (app, cookie, repo, operator) = admin_session_fixture().await;
+    let stored = prefixd::db::NotificationPreferences {
+        muted_events: vec!["mitigation.escalated".into(), "mitigation.expired".into()],
+        quiet_hours_start: Some(22),
+        quiet_hours_end: Some(6),
+    };
+    repo.upsert_notification_preferences(operator.operator_id, &stored)
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+
+    async fn send(
+        app: &axum::Router,
+        method: &str,
+        cookie: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri("/v1/preferences")
+            .header("cookie", cookie);
+        let body = match body {
+            Some(body) => {
+                request = request.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        (status, json)
+    }
+
+    // GET omits only the removed mute and preserves quiet hours and other mutes.
+    let (status, json) = send(&app, "GET", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let expected_stored_view = serde_json::json!({
+        "muted_events": ["mitigation.expired"],
+        "quiet_hours_start": 22,
+        "quiet_hours_end": 6,
+    });
+    assert_eq!(json, expected_stored_view);
+
+    // Both escalation-only and mixed PUTs are refused with guidance, and the
+    // stored preferences (including the legacy entry) remain.
+    for muted_events in [
+        vec!["mitigation.escalated"],
+        vec!["mitigation.created", "mitigation.escalated"],
+    ] {
+        let (status, body) = send(
+            &app,
+            "PUT",
+            &cookie,
+            Some(serde_json::json!({
+                "muted_events": muted_events,
+                "quiet_hours_start": 2,
+                "quiet_hours_end": 8,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let errors = body["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{body}");
+        assert!(
+            errors[0]
+                .as_str()
+                .unwrap()
+                .contains("remove it from `muted_events`"),
+            "{body}"
+        );
+        let (_, still) = send(&app, "GET", &cookie, None).await;
+        assert_eq!(still, expected_stored_view);
+        let persisted = repo
+            .get_notification_preferences(operator.operator_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.muted_events, stored.muted_events,
+            "refused PUT changed stored mutes"
+        );
+        assert_eq!(persisted.quiet_hours_start, Some(22));
+        assert_eq!(persisted.quiet_hours_end, Some(6));
+    }
+
+    // A save from the sanitized GET output replaces the legacy row and keeps
+    // the other mutes and quiet hours.
+    let updated = serde_json::json!({
+        "muted_events": ["mitigation.created", "mitigation.expired"],
+        "quiet_hours_start": 22,
+        "quiet_hours_end": 6,
+    });
+    let (status, body) = send(&app, "PUT", &cookie, Some(updated.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, json) = send(&app, "GET", &cookie, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json, updated);
+    let persisted = repo
+        .get_notification_preferences(operator.operator_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        persisted.muted_events,
+        vec!["mitigation.created", "mitigation.expired"]
+    );
+    assert_eq!(persisted.quiet_hours_start, Some(22));
+    assert_eq!(persisted.quiet_hours_end, Some(6));
 }
 
 #[tokio::test]
@@ -7553,6 +7699,104 @@ async fn reload_log_redacts_secret_file_loader_errors() {
     assert!(output.contains("visible-playbook-detail"), "{output}");
 }
 
+/// Reload refuses the removed escalation event in `alerting.yaml` and in the
+/// inline `alerting` section. Every refusal keeps running alerting, keeps the
+/// detail in the secret-safe log with its key path, and never echoes a secret.
+#[tokio::test]
+async fn reload_refuses_removed_escalated_event_in_alerting_and_inline_settings() {
+    const CANARY: &str = "hunter2-canary";
+    let capture = log_capture::CapturedLogs::default();
+    let _subscriber = log_capture::capture(
+        tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(capture.clone())
+            .finish(),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let (status, before) = correlation_config_request(&app, "GET", "/v1/config/alerting", "").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let alerting = directory.path().join("alerting.yaml");
+    for (yaml, expected_path) in [
+        (
+            "events:\n  - mitigation.escalated\n".to_string(),
+            "alerting.yaml: events[0]:",
+        ),
+        (
+            format!(
+                "destinations:\n  - type: generic\n    url: https://example.invalid/hook\n    \
+                 secret: {CANARY}\n    events:\n      - mitigation.created\n      \
+                 - mitigation.escalated\n"
+            ),
+            "alerting.yaml: destinations[0].events[1]:",
+        ),
+    ] {
+        capture.clear();
+        std::fs::write(&alerting, yaml).unwrap();
+        let (status, rejection) =
+            correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejection}");
+        assert_eq!(
+            rejection["error"],
+            "reload failed: alerting.yaml is invalid; running configuration unchanged; see controller log"
+        );
+        assert!(!rejection.to_string().contains(CANARY));
+        let output = capture.text();
+        assert!(!output.contains(CANARY), "{output}");
+        assert!(output.contains(expected_path), "{expected_path}: {output}");
+        assert!(
+            output.contains("`mitigation.escalated` was removed"),
+            "{output}"
+        );
+        assert!(
+            output.contains("empty global list matches all events"),
+            "{output}"
+        );
+        let (_, current) = correlation_config_request(&app, "GET", "/v1/config/alerting", "").await;
+        assert_eq!(current, before, "refused reload changed alerting");
+        std::fs::remove_file(&alerting).unwrap();
+    }
+
+    let mut document = serde_json::to_value(test_settings()).unwrap();
+    document["alerting"] = serde_json::json!({
+        "destinations": [{
+            "type": "generic",
+            "url": "https://example.invalid/hook",
+            "secret": CANARY,
+            "events": ["mitigation.created", "mitigation.escalated"],
+        }],
+    });
+    let prefixd = directory.path().join("prefixd.yaml");
+    std::fs::write(&prefixd, serde_saphyr::to_string(&document).unwrap()).unwrap();
+    capture.clear();
+    let (status, rejection) =
+        correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{rejection}");
+    assert_eq!(
+        rejection["error"],
+        "reload failed: prefixd.yaml is invalid; running configuration unchanged; see controller log"
+    );
+    assert!(!rejection.to_string().contains(CANARY));
+    let output = capture.text();
+    assert!(!output.contains(CANARY), "{output}");
+    assert!(
+        output.contains("prefixd.yaml: alerting.destinations[0].events[1]:"),
+        "{output}"
+    );
+    assert!(
+        output.contains("`mitigation.escalated` was removed"),
+        "{output}"
+    );
+    assert!(
+        output.contains("empty global list matches all events"),
+        "{output}"
+    );
+    let (_, current) = correlation_config_request(&app, "GET", "/v1/config/alerting", "").await;
+    assert_eq!(current, before, "refused inline reload changed alerting");
+}
+
 /// Reload ignores unknown keys as startup does and warns about each with
 /// structured file and key fields, never the value beside it.
 #[tokio::test]
@@ -10279,9 +10523,14 @@ async fn test_list_operators() {
     assert!(json["operators"].is_array());
 }
 
-/// Credentials mode with a signed-in Admin session: operator accounts and
-/// passwords are identity management, which needs a session.
-async fn admin_session_app() -> (axum::Router, String) {
+/// Credentials mode with a signed-in Admin session, plus the repository and
+/// operator the session belongs to.
+async fn admin_session_fixture() -> (
+    axum::Router,
+    String,
+    Arc<MockRepository>,
+    prefixd::domain::Operator,
+) {
     use argon2::{Argon2, PasswordHasher};
     let repo = Arc::new(MockRepository::new());
     let hash = Argon2::default()
@@ -10291,22 +10540,23 @@ async fn admin_session_app() -> (axum::Router, String) {
     // The login throttle counts per username across tests, so each fixture
     // signs in as its own operator.
     let username = format!("session-admin-{}", uuid::Uuid::new_v4().simple());
-    repo.create_operator(
-        &username,
-        &hash,
-        OperatorRole::Admin,
-        None,
-        &prefixd::domain::AccessWriter::LocalCli,
-    )
-    .await
-    .unwrap();
+    let operator = repo
+        .create_operator(
+            &username,
+            &hash,
+            OperatorRole::Admin,
+            None,
+            &prefixd::domain::AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
     let mut settings = test_settings();
     settings.http.auth.mode = AuthMode::Credentials;
     let state = AppState::new(
         settings,
         test_inventory(),
         test_playbooks(),
-        repo,
+        repo.clone(),
         Arc::new(MockAnnouncer::new()),
         ".".into(),
     )
@@ -10333,6 +10583,13 @@ async fn admin_session_app() -> (axum::Router, String) {
         .next()
         .unwrap()
         .to_owned();
+    (app, cookie, repo, operator)
+}
+
+/// Credentials mode with a signed-in Admin session: operator accounts and
+/// passwords are identity management, which needs a session.
+async fn admin_session_app() -> (axum::Router, String) {
+    let (app, cookie, _, _) = admin_session_fixture().await;
     (app, cookie)
 }
 

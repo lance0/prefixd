@@ -188,7 +188,7 @@ completes on the first reconciliation pass after the speaker answers.
 
 ### Juniper (Junos / Junos Evolved)
 
-Verified with cJunosEvolved 25.4R1.13-EVO (PTX10002-36QDD).
+Tested on vJunos-router 25.4R1.12 with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run); earlier GoBGP lab report used cJunosEvolved 25.4R1.13-EVO.
 
 #### Check FlowSpec Routes
 
@@ -220,9 +220,12 @@ show route receive-protocol bgp 10.10.0.10 table inetflow.0
 
 **Open Message Error (subcode 7) - session won't establish:**
 
-This is the most common issue. Junos rejects the BGP session because GoBGP advertises
-`inet-unicast` alongside `inet-flow`. Junos sees the unicast capability as unsupported
-and sends a NOTIFICATION.
+The address families configured on the router and on the speaker must match. This
+error was seen when the Junos neighbor had only `family inet flow` while GoBGP
+advertised `inet-unicast` alongside `inet-flow`; with rustbgpd and all four
+families configured on the router (as in the
+[guarded Junos recipe](../reference/vendors.md#juniper-junos--guarded-recipe)),
+this did not happen.
 
 ```
 show log messages | match bgp
@@ -230,7 +233,9 @@ show log messages | match bgp
 # NOTIFICATION sent: code 2 subcode 7 (unsupported capability)
 ```
 
-**Fix:** Configure the GoBGP neighbor with **only** `ipv4-flowspec`:
+**Fix:** Match the configured families on both sides. If you run GoBGP with a
+FlowSpec-only Junos neighbor, configure the GoBGP neighbor with **only**
+`ipv4-flowspec`:
 
 ```toml
 # configs/gobgp.conf - neighbor must have ONLY flowspec family
@@ -251,31 +256,37 @@ recreate the namespace-sharing controller together as described in the
 
 **"License key missing; requires 'BGP' license":**
 
-This warning appears on cJunosEvolved but FlowSpec still works. It's cosmetic only.
+This warning appears on cJunosEvolved. Import, discard and blackhole routes worked
+with it, but the container did not enforce rate limits. Do not assume the warning is
+harmless.
 
 **FlowSpec validation rejecting routes:**
 ```junos
 # Check validation status
 show route table inetflow.0 extensive | match "validation"
 
-# Disable validation (required for eBGP FlowSpec)
-set protocols bgp group FLOWSPEC neighbor 10.10.0.10 family inet flow no-validate FLOWSPEC-IMPORT
+# Disable validation only on the dedicated session to prefixd's speaker
+set protocols bgp group PREFIXD neighbor 198.51.100.10 family inet flow no-validate PREFIXD-IN
 ```
 
-**No import policy:**
-```junos
-# Add FlowSpec import policy
-set policy-options policy-statement FLOWSPEC-IMPORT term accept-all then accept
-set protocols bgp group FLOWSPEC import FLOWSPEC-IMPORT
-```
+**Missing or overly broad import policy:**
 
-**FlowSpec not applied to forwarding:**
+Do not use `term accept-all then accept` in production. Use the host-only import policy, `prefix-limit drop-excess` cap, and `interface-group exclude` in the [guarded Junos recipe](../reference/vendors.md#juniper-junos--guarded-recipe).
+
+**Rule appears in `inetflow.0` ("installed") but counters stay at zero:**
 ```junos
-# Enable FlowSpec forwarding
-set routing-options flow validation
+# Inspect per-rule packet/byte counters in the dynamic PFE filter
+show firewall filter __flowspec_default_inet__
+
+# Ensure RFC 8955 term order is active
 set routing-options flow term-order standard
 commit
+
+# Check PFE filter programming on the affected FPC
+start shell pfe network fpc0
+show filter
 ```
+Common causes: failed unicast validation (`show route table inetflow.0 extensive`), the ingress interface is in an excluded `interface-group`, an earlier firewall filter or legacy term order matched first, or PFE TCAM exhaustion / `NOT CONSISTENT` filter state.
 
 #### cJunosEvolved Lab Issues
 
@@ -316,86 +327,44 @@ commit
 
 ### Arista (EOS)
 
-#### Check FlowSpec Routes
+We have no tested EOS recipe. See the
+[import checklist](../reference/vendors.md#arista-eos--import-checklist-no-tested-recipe)
+for what the import must do and the known traps.
 
 ```eos
-! Show FlowSpec table
+! FlowSpec rules received over BGP
 show bgp flow-spec ipv4
 
-! Detailed view
-show bgp flow-spec ipv4 detail
-
-! Check counters
-show flow-spec ipv4 counters
+! Installed rules and counters
+show flow-spec ipv4
 ```
 
-#### Check BGP Session
+If a rule is received but not installed, check that FlowSpec is enabled on the
+interface and that the TCAM profile includes FlowSpec. If the BGP session closed,
+check whether the peer went above `maximum-routes`.
 
-```eos
-! Session status
-show bgp neighbor 10.10.0.10
+### Cisco IOS XR
 
-! FlowSpec capability
-show bgp neighbor 10.10.0.10 | include flow-spec
-```
-
-#### Common Arista Issues
-
-**FlowSpec not enabled:**
-```eos
-router bgp 65000
-  address-family flow-spec ipv4
-    neighbor 10.10.0.10 activate
-```
-
-**TCAM exhausted:**
-```eos
-! Check TCAM usage
-show hardware capacity
-
-! May need to adjust TCAM profile
-```
-
-### Cisco IOS-XR
-
-#### Check FlowSpec Routes
+We have no tested IOS XR recipe. See the
+[import checklist](../reference/vendors.md#cisco-ios-xr--import-checklist-no-tested-recipe)
+for what the import must do and the known traps.
 
 ```cisco
-! Show FlowSpec table
+! FlowSpec rules received over BGP
 show bgp ipv4 flowspec
+show bgp vpnv4 flowspec
 
-! Detailed view
-show bgp ipv4 flowspec detail
-
-! Check applied rules
+! Installed rules and counters
 show flowspec summary
+show flowspec ipv4 detail
+show flowspec vrf <name> ipv4 detail
 ```
 
-#### Check BGP Session
-
-```cisco
-! Session status
-show bgp ipv4 flowspec neighbor 10.10.0.10
-
-! Capability exchange
-show bgp ipv4 flowspec neighbor 10.10.0.10 | include capability
-```
-
-#### Common IOS-XR Issues
-
-**FlowSpec not enabled:**
-```cisco
-router bgp 65000
-  neighbor 10.10.0.10
-    address-family ipv4 flowspec
-```
-
-**No service policy:**
-```cisco
-flowspec
-  address-family ipv4
-    service-policy type pbr FLOWSPEC-POLICY
-```
+If a rule is received but not installed, check that local installation is enabled for
+that address family or VRF, that the line card supports FlowSpec, and that the
+interface has no PBR or MAP-E configuration. If no rule is received, check the route
+policy and FlowSpec validation. If the BGP session closed, check whether the peer went
+above `maximum-prefix`.
 
 ---
 

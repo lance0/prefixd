@@ -566,8 +566,7 @@ async fn released_vpn_http_rules_reach_only_negotiated_peers_with_exact_scope() 
     })).unwrap();
     for (name, scope) in &settings.bgp.vpn_scopes {
         speaker
-            .validate_scope(Some(&scope.snapshot(name).unwrap().identity))
-            .await
+            .register_scope(Some(&scope.snapshot(name).unwrap().identity))
             .unwrap();
     }
     let repo = Arc::new(MockRepository::new());

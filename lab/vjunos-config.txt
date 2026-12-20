@@ -52,6 +52,7 @@ routing-options {
 }
 
 policy-options {
+    /* Lab only, never production: this policy accepts every FlowSpec rule */
     policy-statement FLOWSPEC-IMPORT {
         term accept-all {
             then accept;
