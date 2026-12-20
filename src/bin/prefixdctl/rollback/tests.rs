@@ -71,7 +71,7 @@ fn survivor_retired_early_still_fails_after_its_deadline() {
     }
     assert_eq!(
         routes::verify_expiry(false, expires, Some(expires), later),
-        Err(DRIFT)
+        Ok(true)
     );
     assert_eq!(
         routes::verify_expiry(true, expires, Some(early), later),

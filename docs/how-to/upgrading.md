@@ -2322,8 +2322,11 @@ hour. Other rules keep the earlier of the two expiries. It never extends a rule
 or changes its revision, status or pending request. The old controller finishes
 restored pending operations under their original IDs. Otherwise the old audit
 records TTL expiry, not the actor who withdrew the rule on S. Keep S for that
-history. The receipt records the affected IDs, deadlines, counts and next
-sequence values, not a copy of the rules or credentials.
+history. The receipt records the affected IDs, deadlines, counts, next
+sequence values and checksums, not a copy of the rules or credentials.
+Verification allows only diversions outstanding at commit to drain. Finished
+diversions must stay unchanged. A live mitigation keeps its reason until a
+withdrawal completes. Expiry preserves the original reason.
 
 If the connection is lost after COMMIT is sent, the outcome is **unknown**, not
 success or failure. The command exits 1 and reports `rollback commit outcome
@@ -2361,8 +2364,9 @@ prefixdctl --format json rollback verify
 
 `verify` is a strictly read-only convergence check after a known successful
 commit and old startup. At least one registered POP must hold its fence on T.
-Every POP with a deadline or pending operation in the receipt, a live rule,
-an unfinished withdrawal or an outstanding diversion must hold its fence.
+Every POP with a live rule, unfinished withdrawal or outstanding diversion
+must hold its fence. The same applies to any POP with a deadline, pending
+operation or diversion to drain in the receipt, even after that work finishes.
 Check the controllers for any POPs reported as missing a required fence, then
 rerun `verify`. A retired POP can still have a binding. For bindings without
 work, `no active controller` is a warning, not a blocker. A held fence on S
@@ -2378,6 +2382,8 @@ Exit 0 confirms the required fences and database work. It does not mean the
 controller has run its first reconciliation pass against the speaker. Exit 1
 means verification is pending or failed. A restored diversion takes about two
 minutes to drain, so `pending` is normal during that time.
+If `verify` also reports an access failure, investigate it now. Waiting for
+a fence or a diversion to drain will not fix it.
 
 Check the reported outstanding IDs and POPs, let the old controller
 retry, repair speaker connectivity or isolate the discrepancy, and rerun

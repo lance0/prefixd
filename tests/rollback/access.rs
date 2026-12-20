@@ -1459,6 +1459,49 @@ async fn apply_repeat_and_verify_drift(f: &Fixture) {
     assert_eq!(verified["result"], "blocked");
     assert!(has_blocker(&verified, VERIFY_FAILED, rotated), "{verified}");
 
+    // The changed verifier is a per-account blocker even without a controller.
+    let output = f
+        .cli(
+            Some(&f.s_url),
+            Some(&f.t_url),
+            "json",
+            &["rollback", "verify"],
+            &[],
+        )
+        .await;
+    let both = super::assert_blocked_output(&output, "rollback verification pending");
+    assert!(has_blocker(&both, VERIFY_FAILED, rotated), "{both}");
+    let advice = both["next_action"].as_str().unwrap();
+    assert!(advice.contains("access") && advice.contains(super::EDGE_POP));
+    assert!(advice.contains("controllers") && !advice.contains("--commit"));
+
+    // A restored diversion legitimately takes time to drain. A session does not.
+    f.reset().await;
+    let diversion_id = id(0x2302);
+    let now = Utc::now();
+    for (pool, status) in [
+        (&f.s, DiversionStatus::Withdrawn),
+        (&f.t, DiversionStatus::Active),
+    ] {
+        let row = diversion(diversion_id, super::EDGE_POP, 32, status, now, 102);
+        insert_diversion(pool, &row, 32).await;
+    }
+    f.commit(0).await;
+    insert_session(&f.t, "unexpected-session", b"session-data").await;
+    let both = f.verify(1).await;
+    assert!(
+        has_message(&both, "rollback verification pending"),
+        "{both}"
+    );
+    assert!(has_message(&both, VERIFY_FAILED), "{both}");
+    assert_eq!(both["counts"]["sessions_remaining"], 1);
+    assert_eq!(
+        both["outstanding"][super::EDGE_POP][0],
+        diversion_id.to_string()
+    );
+    let advice = both["next_action"].as_str().unwrap();
+    assert!(advice.contains("access") && advice.contains("reconciliation"));
+
     // Source-side verifier drift is also a private-memory mismatch.
     f.reset().await;
     insert_operator(&f.s, rotated, "rotated", "viewer", &new_hash).await;

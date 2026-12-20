@@ -1908,6 +1908,19 @@ async fn seed_apply(f: &Fixture, at: DateTime<Utc>) -> Seeded {
         true,
     )
     .await;
+    request.reason = "withdrawal recorded after admission".into();
+    sqlx::query("UPDATE public.withdrawal_requests SET reason=$1 WHERE operation_id=$2")
+        .bind(&request.reason)
+        .bind(request.operation_id)
+        .execute(&f.s)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE public.mitigations SET reason=$1 WHERE mitigation_id=$2")
+        .bind(&request.reason)
+        .bind(pending_id)
+        .execute(&f.s)
+        .await
+        .unwrap();
     request.completed_at = None;
     insert_withdrawal(&f.t, &request).await;
     forced.push((
@@ -2009,10 +2022,15 @@ async fn converge(f: &Fixture, seed: &Seeded) {
     .await
     .expect("complete pending mitigation");
 
-    let mut drained = seed.diversion.clone();
+    drain_diversion(f, seed.diversion.clone()).await;
+}
+
+pub(super) async fn drain_diversion(f: &Fixture, mut drained: Diversion) {
     drained.status = DiversionStatus::Withdrawn;
-    drained.withdrawal_reason = Some("startup drain".into());
-    drained.withdrawal_actor = Some("system".into());
+    // The old startup drain supplies a reason, not a new operator.
+    drained.withdrawal_reason = Some(
+        "readiness, lifetime, ownership or configuration no longer authorizes diversion".into(),
+    );
     sqlx::query(
         "UPDATE public.scrubber_diversions SET status='withdrawn', snapshot_json=$2 WHERE id=$1",
     )
@@ -2219,6 +2237,55 @@ pub(super) async fn apply_cases(f: &Fixture) {
     converge(f, &seed).await;
     assert_verify_converged(f).await;
 
+    for (victim, edit) in [
+        (
+            id(2006),
+            "UPDATE public.mitigations SET reason='edited while active' WHERE mitigation_id=$1",
+        ),
+        (
+            id(2006),
+            "UPDATE public.mitigations SET withdrawn_at=now() WHERE mitigation_id=$1",
+        ),
+        (
+            id(2001),
+            "UPDATE public.mitigations SET reason='edited after TTL expiry' WHERE mitigation_id=$1",
+        ),
+        (
+            seed.pending.0,
+            "UPDATE public.mitigations SET reason='not the request reason' WHERE mitigation_id=$1",
+        ),
+    ] {
+        let seeded = prepare_committed(f, now()).await;
+        converge(f, &seeded).await;
+        sqlx::query(edit).bind(victim).execute(&f.t).await.unwrap();
+        let blocked = f.verify(1).await;
+        assert!(
+            blocker_has(&blocked, "rollback state differs from receipt"),
+            "{edit}: {blocked}"
+        );
+    }
+
+    // An already finished diversion has no startup transition to authorize.
+    f.reset().await;
+    let mut history = diversion(id(2011), "edge", 32, DiversionStatus::Withdrawn, now(), 42);
+    for pool in [&f.s, &f.t] {
+        insert_diversion(pool, &history, 32).await;
+    }
+    f.commit(0).await;
+    f.verify(0).await;
+    history.withdrawal_reason = Some("rewritten history".into());
+    sqlx::query("UPDATE public.scrubber_diversions SET snapshot_json=$1 WHERE id=$2")
+        .bind(serde_json::to_string(&history).unwrap())
+        .bind(history.id)
+        .execute(&f.t)
+        .await
+        .unwrap();
+    let blocked = f.verify(1).await;
+    assert!(
+        blocker_has(&blocked, "rollback state differs from receipt"),
+        "{blocked}"
+    );
+
     // A local-only TTL retirement or a different revision is not evidence
     // that the controller withdrew the restored enforced rule.
     for sql in [
@@ -2345,8 +2412,8 @@ pub(super) async fn apply_cases(f: &Fixture) {
         "{early}"
     );
 
-    // The controller clock is ahead of the verifier. Equality is too
-    // early for the old strict expiry query; one microsecond later is valid.
+    // The controller clock is ahead of the verifier. The old recheck
+    // permits expiry at the deadline, but not one microsecond earlier.
     let expiry = seed.unchanged[0].1.expires_at;
     let completed = expiry + Duration::seconds(1);
     sqlx::query(
@@ -2357,7 +2424,11 @@ pub(super) async fn apply_cases(f: &Fixture) {
     .execute(&f.t)
     .await
     .unwrap();
-    for (requested, code) in [(expiry, 1), (expiry + Duration::microseconds(1), 0)] {
+    for (requested, code) in [
+        (expiry - Duration::microseconds(1), 1),
+        (expiry, 0),
+        (expiry + Duration::microseconds(1), 0),
+    ] {
         sqlx::query("UPDATE public.withdrawal_requests SET requested_at=$2, completed_at=$3 WHERE mitigation_id=$1")
             .bind(id(2006)).bind(requested).bind(completed).execute(&f.t).await.unwrap();
         let report = f.verify(code).await;

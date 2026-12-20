@@ -12,6 +12,20 @@ pub(super) const INVALID: Error = Error("rollback receipt missing or invalid");
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct Live {
+    pub(super) before_completion: String,
+    pub(super) reason: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Drain {
+    pub(super) status: prefixd::scrubber::DiversionStatus,
+    pub(super) had_reason: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Details {
     pub(super) version: u32,
     pub(super) source_version: i32,
@@ -23,6 +37,8 @@ pub(super) struct Details {
     pub(super) target_after: String,
     pub(super) access_after: String,
     pub(super) routes_after: String,
+    pub(super) live: BTreeMap<Uuid, Live>,
+    pub(super) draining: BTreeMap<Uuid, Drain>,
     pub(super) counts: BTreeMap<String, u64>,
     pub(super) sequence_floors: BTreeMap<String, i64>,
     pub(super) latest_forced_deadline: Option<Time>,
@@ -65,6 +81,12 @@ impl Details {
             ]
             .into_iter()
             .all(|s| digest(s))
+            || self
+                .live
+                .values()
+                .any(|v| !digest(&v.before_completion) || !digest(&v.reason))
+            || self.draining.values().any(|d| !d.status.outstanding())
+            || self.deadlines.keys().any(|id| !self.live.contains_key(id))
             || self.sequence_floors.len() != 2
             || ["scrubber_admission_revision", "oidc_sign_in_order"]
                 .iter()
@@ -168,7 +190,8 @@ mod tests {
                 "sequence_floors":{"oidc_sign_in_order":6,"scrubber_admission_revision":2},
                 "latest_forced_deadline":"2026-12-01T00:00:00.000000Z",
                 "deadlines":{Uuid::from_u128(2).to_string():"2026-12-01T00:00:00.000000Z"},
-                "pending_operations":{}
+                "pending_operations":{}, "draining":{},
+                "live":{Uuid::from_u128(2).to_string():{"before_completion":"b".repeat(64),"reason":"c".repeat(64)}}
             })
             .to_string(),
         };
@@ -188,6 +211,13 @@ mod tests {
         let forced = Uuid::from_u128(2);
         let shortened = Uuid::from_u128(3);
         let operation = Uuid::from_u128(4);
+        details.live.insert(
+            shortened,
+            Live {
+                before_completion: "b".repeat(64),
+                reason: "c".repeat(64),
+            },
+        );
         details.deadlines.insert(
             shortened,
             details.comparison_time + chrono::Duration::minutes(1),
@@ -205,6 +235,15 @@ mod tests {
     fn latest_forced_deadline_excludes_shortened_survivors() {
         let mut details: Details = serde_json::from_str(&row("unused").details_json).unwrap();
         let earlier = details.comparison_time - chrono::Duration::hours(2);
+        for id in [3, 4] {
+            details.live.insert(
+                Uuid::from_u128(id),
+                Live {
+                    before_completion: "b".repeat(64),
+                    reason: "c".repeat(64),
+                },
+            );
+        }
         details.deadlines.insert(Uuid::from_u128(3), earlier);
         details.deadlines.insert(
             Uuid::from_u128(4),

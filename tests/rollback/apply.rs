@@ -313,17 +313,24 @@ async fn rollback_retired_pop_fences() {
 
         f.reset().await;
         use prefixd::scrubber::DiversionStatus;
-        for (pool, status) in [
-            (&f.s, DiversionStatus::Withdrawn),
-            (&f.t, DiversionStatus::Active),
-        ] {
-            let diversion = routes::diversion(Uuid::from_u128(714), WEST_POP, 32, status, at, 102);
-            routes::insert_diversion(pool, &diversion, 32).await;
-        }
+        let diversion =
+            |status| routes::diversion(Uuid::from_u128(714), WEST_POP, 32, status, at, 102);
+        let restored = diversion(DiversionStatus::Active);
+        routes::insert_diversion(&f.s, &diversion(DiversionStatus::Withdrawn), 32).await;
+        routes::insert_diversion(&f.t, &restored, 32).await;
         f.commit(0).await;
         let edge = hold_advisory_lock(&f.t_url, edge_key).await;
         let blocked = assert_blocked_output(&verify("json").await, "rollback verification pending");
         assert!(blocked["next_action"].as_str().unwrap().contains(WEST_POP));
+        edge.close().await.unwrap();
+
+        // The diversion was west's only work. Draining it does not retire west.
+        routes::drain_diversion(&f, restored).await;
+        f.verify(0).await;
+        let edge = hold_advisory_lock(&f.t_url, edge_key).await;
+        let blocked = assert_blocked_output(&verify("json").await, "rollback verification pending");
+        assert!(blocked["next_action"].as_str().unwrap().contains(WEST_POP));
+        assert_eq!(blocked["warnings"], serde_json::json!([]));
         edge.close().await.unwrap();
 
         f.reset().await;
