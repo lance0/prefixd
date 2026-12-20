@@ -1951,10 +1951,11 @@ async fn admit_ban(
     // host path's guardrail refusals.
     let refusal = &mut trace.refusal;
     let mut refuse = |error: PrefixdError, reason: Option<&str>| {
-        // Neither counted nor given by a controller whose turn ended.
-        match turn.refuse(error) {
-            PrefixdError::Standby => AppError(PrefixdError::Standby),
-            error => refuse_prefix_event(&event.source, &event.victim_ip, error, reason, refusal),
+        // Neither counted nor given by a controller whose turn ended. Every
+        // error here is a refusal, also one that `Turn::refuse` would keep.
+        match turn.ensure() {
+            Err(ended) => AppError(ended),
+            Ok(()) => refuse_prefix_event(&event.source, &event.victim_ip, error, reason, refusal),
         }
     };
     if is_prefix {

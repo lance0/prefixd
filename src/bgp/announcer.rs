@@ -87,12 +87,14 @@ impl<'a> AddAuth<'a> {
         }
     }
 
-    pub(crate) fn turn(&self) -> &'a Turn {
+    /// The turn that selected this add, to check that it is of the right fence.
+    pub fn turn(&self) -> &'a Turn {
         self.turn
     }
 
-    /// For a speaker that applies the add without waiting.
-    pub(crate) fn ensure(&self) -> Result<()> {
+    /// Refuses an add whose turn ended or whose mitigation expired. Call it
+    /// right before each attempt.
+    pub fn ensure(&self) -> Result<()> {
         self.turn.ensure()?;
         if self.expires_at <= self.clock.now() {
             return Err(Stop::Expired.error(Mutation::Add(*self), "add", false));

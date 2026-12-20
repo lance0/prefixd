@@ -904,6 +904,62 @@ async fn a_detector_refusal_is_not_counted_by_an_ended_turn() {
     }
 }
 
+/// The turn ends while a prefix ban waits for the inventory, where no single
+/// customer owns the prefix. That refusal is an invalid request, not one of the
+/// stored refusal outcomes, and still belongs to the turn.
+#[tokio::test]
+async fn a_prefix_ownership_refusal_is_not_counted_by_an_ended_turn() {
+    use crate::observability::metrics::{EVENTS_REJECTED, GUARDRAIL_REJECTIONS};
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for lost in [false, true] {
+        // Its own source label, so that no other test counts here.
+        let source = format!("refused-ownership-{lost}");
+        let f = fixture_with(0, 600, |settings| {
+            settings.guardrails.allow_detector_prefix = true;
+            settings.guardrails.detector_prefix_sources = vec![source.clone()];
+        });
+        let mut input = ban_input("b1");
+        input.source = source.clone();
+        input.victim_ip = "198.18.0.0/24".into();
+        let looked_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reached = looked_up.clone();
+        *f.repo.on_ban_lookup.lock().unwrap() = Some(Box::new(move || reached.store(true, SeqCst)));
+        let rejections = GUARDRAIL_REJECTIONS.with_label_values(&["PrefixOwnership"]);
+        let events = EVENTS_REJECTED.with_label_values(&[source.as_str(), "guardrail"]);
+        let before = rejections.get();
+
+        let grant = crate::api::auth::SourceGrant::for_test(&source);
+        let turn = f.state.fence.begin_turn().unwrap();
+        let mut trace = BanTrace::default();
+        let inventory = f.state.inventory.write().await;
+        let mut request = Box::pin(admit_ban(f.state.clone(), &grant, input, &mut trace, &turn));
+        // Past the event lookup, only the inventory is left to wait for.
+        while !looked_up.load(SeqCst) {
+            assert!(futures_util::poll!(&mut request).is_pending(), "{lost}");
+        }
+        if lost {
+            lose(&f, true)();
+        }
+        drop(inventory);
+        let Err(AppError(error)) = request.await else {
+            panic!("lost {lost}: refused")
+        };
+        let seen = (
+            error.status_code(),
+            rejections.get() - before,
+            events.get(),
+            trace.refusal.as_deref(),
+        );
+        let expected = if lost {
+            (StatusCode::SERVICE_UNAVAILABLE, 0.0, 0.0, None)
+        } else {
+            (StatusCode::BAD_REQUEST, 1.0, 1.0, Some("PrefixOwnership"))
+        };
+        assert_eq!(seen, expected, "lost {lost}: {error}");
+        assert!(rows(&f).await.is_empty(), "lost {lost}");
+    }
+}
+
 /// The last capability check before a VPN rule is saved, and the target check of
 /// a blackhole that waited for the lifecycle lock.
 #[tokio::test]
