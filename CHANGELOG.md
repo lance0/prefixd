@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Compose limits container logs with `json-file` by default.** Every service
+  in `docker-compose.yml` (including `init`) now sets `driver: json-file` with
+  `max-size: "50m"` and `max-file: "4"` (up to about 200 MB per service, 1.6 GB
+  per profile). Existing containers pick up the limit only when recreated.
+  Check `docker info --format '{{.LoggingDriver}}'`: if your Docker host uses a
+  different logging driver (such as `journald` or `fluentd`), add the
+  `logging: !reset null` override (Docker Compose v2.24.4+) before recreating
+  containers so `json-file` and its `max-size`/`max-file` options do not replace
+  or break your host driver. See
+  [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
+  and [Log size](docs/how-to/deployment.md#log-size).
+
 ### Changed
 
 - **Scheduler database waits are bounded per rule.** A slow lookup or write

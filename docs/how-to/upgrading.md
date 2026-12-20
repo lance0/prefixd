@@ -652,6 +652,62 @@ build.
 Use matching version tags or digests for the controller and dashboard in a
 controlled deployment.
 
+## Compose container log limits
+
+`docker-compose.yml` now sets Docker's `json-file` logging driver with
+`max-size: "50m"` and `max-file: "4"` on every service (at most about 200 MB
+per service, or about 1.6 GB across all 8 services in a profile).
+
+- **Who is affected:** Compose deployments whose Docker daemon uses a logging
+  driver other than `json-file` (for example `journald`, `fluentd` or `syslog`).
+  Naming `driver: json-file` in `docker-compose.yml` overrides the host daemon's
+  default driver when containers are recreated.
+- **How to check:** run `docker info --format '{{.LoggingDriver}}'`. If it
+  prints `json-file`, no override is needed (and you can retire any custom
+  `docker-compose.logging.yml` that only added those limits).
+- **How to keep another host logging driver:** before recreating containers,
+  add a `docker-compose.logging.yml` override file using `logging: !reset null`
+  (requires Docker Compose v2.24.4 or newer) so both `driver: json-file` and
+  its `max-size` / `max-file` options are removed (drivers such as `journald`
+  refuse `max-size` and fail to start containers):
+
+```yaml
+services:
+  nginx:
+    logging: !reset null
+  init:
+    logging: !reset null
+  prefixd-rustbgpd:
+    logging: !reset null
+  prefixd-gobgp:
+    logging: !reset null
+  dashboard:
+    logging: !reset null
+  postgres:
+    logging: !reset null
+  rustbgpd:
+    logging: !reset null
+  gobgp:
+    logging: !reset null
+  prometheus:
+    logging: !reset null
+  grafana:
+    logging: !reset null
+```
+
+Append `:docker-compose.logging.yml` to `COMPOSE_FILE` in `.env` (or set
+`COMPOSE_FILE=docker-compose.yml:docker-compose.logging.yml` if unset), then
+confirm with `docker compose --profile rustbgpd config | grep -n -E 'logging:|max-size|max-file'`
+(or `--profile gobgp`) that no `logging:` block or `max-size` option remains.
+To name a specific driver and options in Compose instead of inheriting the host
+daemon default, use `logging: !override` with your `driver` and `options`. See
+[Log size](deployment.md#log-size).
+
+Existing containers receive the new log configuration only when recreated. The
+next `docker compose up -d` recreates every service whose logging configuration
+changed, including PostgreSQL and the speaker (dropping BGP sessions) and
+clearing each recreated container's old logs.
+
 ## Source-bound ingest tokens
 
 The shared bearer token is removed. Named, hashed, revocable API tokens replace
