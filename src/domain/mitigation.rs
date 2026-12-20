@@ -730,8 +730,14 @@ impl Mitigation {
     }
 
     pub fn activate(&mut self) {
+        self.activate_at(Utc::now());
+    }
+
+    /// Activate at the lifecycle clock's instant so `created_at`, `updated_at`
+    /// and expiry share one clock reading.
+    pub fn activate_at(&mut self, now: DateTime<Utc>) {
         self.status = MitigationStatus::Active;
-        self.updated_at = Utc::now();
+        self.updated_at = now;
     }
 }
 

@@ -1,4 +1,4 @@
-use prefixd::bgp::{FlowSpecReader, FlowSpecWriter, PeerObserver};
+use prefixd::bgp::{BlackholeSpeaker, FlowSpecReader, FlowSpecWriter, PeerObserver};
 mod common;
 
 use axum::body::Body;
@@ -4630,6 +4630,48 @@ impl prefixd::bgp::FlowSpecAnnouncer for CreationSpeaker {
     }
     fn peer_observer(&self) -> Option<&dyn prefixd::bgp::PeerObserver> {
         Some(self)
+    }
+    fn blackhole(&self) -> Option<&dyn prefixd::bgp::BlackholeSpeaker> {
+        Some(self)
+    }
+}
+
+#[async_trait::async_trait]
+impl prefixd::bgp::BlackholeSpeaker for CreationSpeaker {
+    async fn announce_blackhole(
+        &self,
+        route: &prefixd::bgp::BlackholeRoute,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<prefixd::bgp::AddOutcome> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.announce_blackhole(route, auth).await
+    }
+
+    async fn announce_leased_blackhole(
+        &self,
+        route: &prefixd::bgp::BlackholeRoute,
+        lease_seconds: u32,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<(prefixd::bgp::LeaseGeneration, prefixd::bgp::AddOutcome)> {
+        self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .announce_leased_blackhole(route, lease_seconds, auth)
+            .await
+    }
+
+    async fn withdraw_blackhole(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
+        self.deletes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.withdraw_blackhole(prefix, owner, turn).await
+    }
+
+    async fn list_blackholes(&self) -> prefixd::error::Result<prefixd::bgp::BlackholeInventory> {
+        self.inner.list_blackholes().await
     }
 }
 
@@ -11635,4 +11677,413 @@ async fn unban_hold_is_capped_by_ttl_and_never_raises_expiry_postgres() {
     assert_eq!(row.expires_at, ttl_deadline, "the hold never raises expiry");
     assert_eq!(row.unban_hold_until, Some(ttl_deadline));
     assert!(row.deferred_by.is_some());
+}
+
+mod admission_retirement_tests {
+    use super::*;
+    use prefixd::config::{AuthMode, BgpMode, OperationMode, Playbooks};
+    use prefixd::db::RepositoryTrait;
+    use prefixd::domain::{
+        ActionParams, ActionType, AttackVector, LeaseKeeper, MatchCriteria, Mitigation,
+        MitigationIntent, MitigationStatus,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    const START: &str = "2030-01-01T00:00:00.123456789Z";
+    const LEASE_OWNER: &str = "prefixd.test-pop.0123456789abcdef";
+
+    fn start() -> chrono::DateTime<chrono::Utc> {
+        START.parse().unwrap()
+    }
+
+    fn retirement_state(
+        context: &TestContext,
+        speaker: Arc<CreationSpeaker>,
+        blackhole: bool,
+    ) -> Arc<prefixd::AppState> {
+        let mut settings = context.state.settings.clone();
+        settings.pop = "test-pop".into();
+        settings.mode = OperationMode::Enforced;
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings.http.auth.mode = AuthMode::None;
+        settings.correlation.enabled = false;
+        settings.safelist.prefixes.clear();
+        settings.blackhole.enabled = true;
+        settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+        settings.blackhole.next_hop_ipv6 = Some("2001:db8:ffff::66".parse().unwrap());
+        settings.blackhole.communities = vec!["64512:1".into()];
+        settings.blackhole.detector_sources = vec!["creation-test".into()];
+        settings.blackhole.leased = blackhole;
+        settings.blackhole.lease_seconds = 60;
+        let yaml = if blackhole {
+            "playbooks:\n  - name: rtbh\n    match: {vector: udp_flood}\n    steps:\n      - {action: blackhole, ttl_seconds: 60}\n"
+        } else {
+            "playbooks:\n  - name: drop\n    match: {vector: udp_flood}\n    steps:\n      - {action: discard, ttl_seconds: 60}\n"
+        };
+        let playbooks = Playbooks::from_yaml(yaml).unwrap();
+        let start = start();
+        assert_ne!(
+            start.timestamp_subsec_nanos() % 1000,
+            0,
+            "the in-memory timestamp must carry nanoseconds PostgreSQL drops"
+        );
+        let state = prefixd::AppState::new(
+            settings,
+            common::test_inventory(),
+            playbooks,
+            Arc::new(prefixd::db::Repository::new(context.pool.clone())),
+            speaker,
+            ".".into(),
+        )
+        .unwrap()
+        .with_clock(Arc::new(prefixd::clock::ManualClock::new(start)))
+        .unwrap();
+        if blackhole {
+            state
+                .with_lease(Arc::new(LeaseKeeper::new(LEASE_OWNER.into(), 60)))
+                .unwrap()
+        } else {
+            state
+        }
+    }
+
+    fn foreign_flowspec(ip: &str) -> prefixd::domain::FlowSpecRule {
+        let intent = MitigationIntent {
+            event_id: uuid::Uuid::new_v4(),
+            customer_id: Some("cust_integration".into()),
+            service_id: None,
+            pop: "test-pop".into(),
+            match_criteria: MatchCriteria {
+                dst_prefix: format!("{ip}/32"),
+                protocol: Some(17),
+                dst_ports: vec![53],
+                ..Default::default()
+            },
+            action_type: ActionType::Discard,
+            action_params: ActionParams::default(),
+            ttl_seconds: 60,
+            unban_hold_seconds: 0,
+            reason: "other owner".into(),
+        };
+        let row = Mitigation::from_intent(intent, ip.into(), AttackVector::UdpFlood);
+        prefixd::domain::mitigation_rule(&row)
+            .unwrap()
+            .with_owner("other")
+    }
+
+    fn foreign_blackhole(ip: &str) -> prefixd::bgp::BlackholeRoute {
+        prefixd::bgp::BlackholeRoute::new(
+            format!("{ip}/32").parse().unwrap(),
+            "192.0.2.99".parse().unwrap(),
+            vec![],
+            vec![],
+        )
+        .unwrap()
+        .with_owner("other")
+    }
+
+    fn manual_request(ip: &str, blackhole: bool) -> Request<Body> {
+        let payload = if blackhole {
+            json!({
+                "victim_ip": ip,
+                "action": "blackhole",
+                "confirm_victim_ip": ip,
+                "ttl_seconds": 60,
+                "reason": "admission retirement fixture"
+            })
+        } else {
+            json!({
+                "victim_ip": ip,
+                "protocol": "udp",
+                "dst_ports": [53],
+                "action": "discard",
+                "ttl_seconds": 60,
+                "reason": "admission retirement fixture"
+            })
+        };
+        Request::builder()
+            .method("POST")
+            .uri("/v1/mitigations")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    }
+
+    fn detector_request(event_id: &str, ip: &str) -> Request<Body> {
+        let payload = json!({
+            "event_id": event_id,
+            "timestamp": chrono::Utc::now(),
+            "source": "creation-test",
+            "victim_ip": ip,
+            "vector": "udp_flood",
+            "pps": 50_000,
+            "top_dst_ports": [53],
+            "confidence": 0.9
+        });
+        Request::builder()
+            .method("POST")
+            .uri("/v1/events")
+            .header("content-type", "application/json")
+            .body(Body::from(payload.to_string()))
+            .unwrap()
+    }
+
+    async fn assert_owner_refusal_retires(kind: &str, detector: bool, ip: &str, event_id: &str) {
+        let context = TestContext::new().await;
+        let speaker = Arc::new(CreationSpeaker::new(context.repo.clone(), 0));
+        let blackhole = kind == "blackhole";
+        let foreign_rule = if blackhole {
+            None
+        } else {
+            let rule = foreign_flowspec(ip);
+            speaker
+                .inner
+                .announce_leased(&rule, 60, common::authority::auth())
+                .await
+                .unwrap();
+            Some(rule)
+        };
+        let foreign_route = if blackhole {
+            let route = foreign_blackhole(ip);
+            speaker
+                .inner
+                .announce_leased_blackhole(&route, 60, common::authority::auth())
+                .await
+                .unwrap();
+            Some(route)
+        } else {
+            None
+        };
+        let app = prefixd::api::create_test_router(retirement_state(
+            &context,
+            speaker.clone(),
+            blackhole,
+        ));
+        let request = if detector {
+            detector_request(event_id, ip)
+        } else {
+            manual_request(ip, blackhole)
+        };
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = creation_json(response).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{kind}/{detector}: {body}");
+        let expected = if blackhole {
+            format!("untracked local route for {ip}/32 (owner_mismatch); nothing was added")
+        } else {
+            format!("untracked local FlowSpec rule for {ip}/32 (owner_mismatch); nothing was added")
+        };
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|message| message.contains(&expected)),
+            "{kind}/{detector}: {body}"
+        );
+
+        let (id, row_status, created_at, updated_at): (
+            uuid::Uuid,
+            String,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        ) = sqlx::query_as(
+            "SELECT mitigation_id, status, created_at, updated_at
+             FROM mitigations WHERE victim_ip = $1",
+        )
+        .bind(ip)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(row_status, "withdrawn", "{kind}/{detector}");
+        let inserted = start();
+        assert_eq!(
+            created_at.timestamp_micros(),
+            inserted.timestamp_micros(),
+            "{kind}/{detector}"
+        );
+        assert_ne!(created_at, inserted, "{kind}/{detector}");
+        assert_eq!(created_at.timestamp_subsec_nanos() % 1000, 0);
+        assert_eq!(
+            updated_at.timestamp_subsec_nanos() % 1000,
+            0,
+            "{kind}/{detector}"
+        );
+
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM withdrawal_requests
+             WHERE mitigation_id = $1 AND completed_at IS NULL",
+        )
+        .bind(id)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(pending, 0, "{kind}/{detector}: pending withdrawal");
+        let operations: (i64, i64, bool) = sqlx::query_as(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE completed_at IS NOT NULL),
+                    COALESCE(BOOL_AND(speaker_delete_required), false)
+             FROM withdrawal_requests WHERE mitigation_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(operations, (1, 1, false), "{kind}/{detector}");
+        let request_updated: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+            "SELECT mitigation_updated_at FROM withdrawal_requests
+             WHERE mitigation_id = $1 AND completed_at IS NOT NULL",
+        )
+        .bind(id)
+        .fetch_one(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            request_updated.timestamp_micros(),
+            inserted.timestamp_micros(),
+            "{kind}/{detector}: updated_at did not use the lifecycle clock"
+        );
+        assert_ne!(request_updated, inserted, "{kind}/{detector}");
+        assert_eq!(request_updated.timestamp_subsec_nanos() % 1000, 0);
+
+        let withdraw_audits: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT actor_type, actor_id, details_json FROM audit_log
+             WHERE target_id = $1 AND action = 'withdraw'",
+        )
+        .bind(id.to_string())
+        .fetch_all(&context.pool)
+        .await
+        .unwrap();
+        assert_eq!(withdraw_audits.len(), 1, "{kind}/{detector}");
+        assert_eq!(withdraw_audits[0].0, "system");
+        assert_eq!(withdraw_audits[0].1, "admission");
+        let details: serde_json::Value = serde_json::from_str(&withdraw_audits[0].2).unwrap();
+        assert_eq!(
+            details["reason"], "untracked local route at admission (owner_mismatch)",
+            "{kind}/{detector}"
+        );
+
+        assert_eq!(speaker.deletes.load(SeqCst), 0, "{kind}/{detector}");
+        if let Some(rule) = foreign_rule {
+            let rules = speaker.inner.list_active().await.unwrap();
+            assert_eq!(rules.len(), 1, "{kind}/{detector}");
+            assert_eq!(
+                serde_json::to_string(&rules[0]).unwrap(),
+                serde_json::to_string(&rule).unwrap(),
+                "{kind}/{detector}: the other owner's FlowSpec rule changed"
+            );
+        }
+        if let Some(route) = foreign_route {
+            assert_eq!(
+                speaker.inner.list_blackholes().await.unwrap().routes,
+                vec![route],
+                "{kind}/{detector}: the other owner's blackhole route changed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_flowspec_owner_refusal_retires_nanosecond_row() {
+        assert_owner_refusal_retires("flowspec", false, "203.0.113.10", "manual-fs").await;
+    }
+
+    #[tokio::test]
+    async fn detector_flowspec_owner_refusal_retires_nanosecond_row() {
+        assert_owner_refusal_retires("flowspec", true, "203.0.113.11", "detector-fs").await;
+    }
+
+    #[tokio::test]
+    async fn manual_blackhole_owner_refusal_retires_nanosecond_row() {
+        assert_owner_refusal_retires("blackhole", false, "203.0.113.20", "manual-bh").await;
+    }
+
+    #[tokio::test]
+    async fn detector_blackhole_owner_refusal_retires_nanosecond_row() {
+        assert_owner_refusal_retires("blackhole", true, "203.0.113.21", "detector-bh").await;
+    }
+
+    #[tokio::test]
+    async fn withdrawal_intent_conflicts_when_the_row_changes_later() {
+        let context = TestContext::new().await;
+        let repo = prefixd::db::Repository::new(context.pool.clone());
+        let start = start();
+        let mut mitigation = Mitigation::from_intent_at(
+            MitigationIntent {
+                event_id: uuid::Uuid::new_v4(),
+                customer_id: Some("cust_integration".into()),
+                service_id: None,
+                pop: "test-pop".into(),
+                match_criteria: MatchCriteria {
+                    dst_prefix: "203.0.113.30/32".into(),
+                    protocol: Some(17),
+                    dst_ports: vec![53],
+                    ..Default::default()
+                },
+                action_type: ActionType::Discard,
+                action_params: ActionParams::default(),
+                ttl_seconds: 60,
+                unban_hold_seconds: 0,
+                reason: "later change fixture".into(),
+            },
+            "203.0.113.30".into(),
+            AttackVector::UdpFlood,
+            start,
+        );
+        mitigation.activate_at(start);
+        mitigation.origin_mode = Some(OperationMode::Enforced);
+        repo.insert_mitigation(&mitigation).await.unwrap();
+        let stored = repo
+            .get_mitigation(mitigation.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.updated_at.timestamp_micros(),
+            start.timestamp_micros()
+        );
+        assert_eq!(stored.updated_at.timestamp_subsec_nanos() % 1000, 0);
+        assert_ne!(stored.updated_at, start);
+        sqlx::query(
+            "UPDATE mitigations SET updated_at = updated_at + interval '1 microsecond'
+             WHERE mitigation_id = $1",
+        )
+        .bind(stored.mitigation_id)
+        .execute(&context.pool)
+        .await
+        .unwrap();
+        let error = prefixd::domain::request_withdrawal_at(
+            &repo,
+            &stored,
+            false,
+            "operator",
+            "alice",
+            "withdraw".into(),
+            false,
+            None,
+            chrono::Utc::now(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                prefixd::error::PrefixdError::Conflict(message)
+                    if message == "withdrawal intent no longer matches mitigation"
+            ),
+            "{error}"
+        );
+        assert!(
+            repo.pending_withdrawals(Some("test-pop"))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let current = repo
+            .get_mitigation(stored.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.status, MitigationStatus::Active);
+    }
 }

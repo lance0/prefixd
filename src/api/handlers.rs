@@ -899,7 +899,7 @@ async fn persist_new_mitigation(
         quotas.source_only_limit = Some(policy.max_source_only_active);
     }
     turn.ensure()?;
-    mitigation.activate();
+    mitigation.activate_at(state.clock.now());
     mitigation.origin_mode = Some(state.settings.mode);
     state
         .repo
