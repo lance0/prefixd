@@ -322,7 +322,10 @@ impl PrefixdError {
     /// that nothing was saved.
     pub fn public_message(&self) -> String {
         match self {
-            Self::Database(_) | Self::DatabaseBudgetExceeded | Self::StorageUnavailable => {
+            Self::Database(_)
+            | Self::WithdrawalCommitUnknown(_)
+            | Self::DatabaseBudgetExceeded
+            | Self::StorageUnavailable => {
                 "The database could not complete the request; check the current state before retrying."
                     .to_string()
             }
@@ -376,6 +379,12 @@ mod tests {
         let driver = PrefixdError::Database(sqlx::Error::Protocol(seeded.into()));
         assert!(driver.to_string().contains(seeded));
         let public = driver.public_message();
+        let unknown = PrefixdError::WithdrawalCommitUnknown(sqlx::Error::Protocol(seeded.into()));
+        assert_eq!(unknown.public_message(), public);
+        assert_eq!(
+            unknown.status_code(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
         assert_eq!(
             public,
             PrefixdError::DatabaseBudgetExceeded.public_message()

@@ -224,6 +224,11 @@ pub(super) fn paused_reason(control: &AutomationControl) -> String {
     )
 }
 
+struct WithdrawalStart {
+    request: WithdrawalRequest,
+    inserted: bool,
+}
+
 /// Safe identifiers for a COMMIT whose reply is unknown. No ID is invented
 /// when the operation has no mitigation (safelist upsert or a batch).
 enum CommitContext<'a> {
@@ -607,11 +612,14 @@ impl Repository {
     async fn begin_withdrawal_on(
         connection: &mut PgConnection,
         request: &WithdrawalRequest,
-    ) -> Result<WithdrawalRequest> {
-        if let Some(inserted) = Self::insert_withdrawal_on(connection, request).await? {
-            return Ok(inserted);
+    ) -> Result<WithdrawalStart> {
+        if let Some(request) = Self::insert_withdrawal_on(connection, request).await? {
+            return Ok(WithdrawalStart {
+                request,
+                inserted: true,
+            });
         }
-        sqlx::query_as::<_, WithdrawalRequest>(
+        let request = sqlx::query_as::<_, WithdrawalRequest>(
             "SELECT * FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL AND pop = $2 AND target_id IS NOT DISTINCT FROM $3",
         )
         .bind(request.mitigation_id)
@@ -623,6 +631,10 @@ impl Repository {
             crate::error::PrefixdError::Conflict(
                 "mitigation changed before withdrawal was persisted".into(),
             )
+        })?;
+        Ok(WithdrawalStart {
+            request,
+            inserted: false,
         })
     }
 
@@ -1542,7 +1554,8 @@ impl RepositoryTrait for Repository {
         }
         let mut requests = Vec::with_capacity(targets.len() + deferrals.len());
         for target in targets {
-            requests.push(Self::begin_withdrawal_on(&mut tx, &target.request).await?);
+            let start = Self::begin_withdrawal_on(&mut tx, &target.request).await?;
+            requests.push(start.request);
         }
         let mut deferred_ids = Vec::with_capacity(deferrals.len());
         let mut updated_rows = Vec::with_capacity(deferrals.len());
@@ -2044,7 +2057,7 @@ impl RepositoryTrait for Repository {
     ) -> Result<WithdrawalRequest> {
         // Bound preparation, but never cancel an in-flight COMMIT. Until then a
         // dropped transaction records no withdrawal and the rule stays active.
-        let (tx, stored) = self
+        let (tx, start) = self
             .prepare_write(
                 "begin_withdrawal",
                 false,
@@ -2059,14 +2072,15 @@ impl RepositoryTrait for Repository {
                     .bind(request.mitigation_id)
                     .execute(&mut *tx)
                     .await?;
-                    let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
-                    Ok::<_, PrefixdError>((tx, stored))
+                    let start = Self::begin_withdrawal_on(&mut tx, request).await?;
+                    Ok::<_, PrefixdError>((tx, start))
                 },
             )
             .await?;
-        // A conflicting insert returned an already committed request. No write
-        // to confirm, and a lost reply must not turn known intent into unknown.
-        if stored.operation_id != request.operation_id {
+        // Deferred unbans reuse the operation ID. Only INSERT RETURNING
+        // distinguishes a new write from an already committed request.
+        let stored = start.request;
+        if !start.inserted {
             return Ok(stored);
         }
         self.commit_prepared(
@@ -5162,6 +5176,28 @@ mod unban_plan_under_lock {
             .unwrap();
         assert_eq!(replay.target_ids, vec![target.mitigation_id]);
         assert_eq!(replay.deferred_ids, vec![target.mitigation_id]);
+
+        // A deferred retry reuses the operation ID. Use a stale epoch as a
+        // tripwire at the commit boundary: only a new insert must reach it.
+        let request = crate::domain::deferred_withdrawal_request(&row, false).unwrap();
+        let fence = ControllerFence::new(true);
+        let epoch = fence.epoch().unwrap();
+        fence.set(false);
+        assert!(matches!(
+            repo.begin_withdrawal(&request, Some((&fence, epoch))).await,
+            Err(PrefixdError::Standby)
+        ));
+        let saved = repo.begin_withdrawal(&request, None).await.unwrap();
+        let mut retry = request;
+        retry.reason = "retry must not replace stored intent".into();
+        let existing = repo
+            .begin_withdrawal(&retry, Some((&fence, epoch)))
+            .await
+            .expect("reading existing intent must not require another commit");
+        assert_eq!(existing.operation_id, item.deferred.operation_id);
+        assert_eq!(existing.reason, saved.reason);
+        assert_eq!(existing.actor, saved.actor);
+        assert_eq!(existing.requested_at, saved.requested_at);
 
         // An operator withdrawal that timed out has immutable intent already
         // stored. The in-hold unban may only retry it: no deferral, and none
