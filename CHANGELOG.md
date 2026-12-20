@@ -110,6 +110,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Alert destinations no longer delay or drop each other.** Each configured
+  destination has its own in-flight delivery queue, and an alert fans out to
+  destinations concurrently. A slow or failing destination no longer holds up
+  the other destinations, and a full destination drops only its own deliveries,
+  counted by `prefixd_alerts_dropped_total{destination}` and logged; the test
+  endpoint reports the full destination as an error for that destination.
+  The log line, counter and error for a dropped delivery never include the
+  destination's URL, token or configured name.
 - **Request IDs now cover every response and the work it starts.** A `429`
   from the rate limiter, an early `413` for an oversized body, and a directory
   callback refused before its session is saved now echo `x-request-id` and log

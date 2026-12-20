@@ -3991,6 +3991,21 @@ prefixd_http_requests_total{method="POST",route="/v1/events",status_class="2xx"}
 prefixd_http_rate_limited_total{class="ingest"} 12
 ```
 
+### Alerting series
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `prefixd_alerts_sent_total` | `destination`, `status` | Final delivery outcomes (`success` or `error`) per destination type; one per delivery, not per attempt |
+| `prefixd_alerts_dropped_total` | `destination` | Deliveries dropped because that destination's alert queue was full. `destination` is the fixed platform type (`slack`, `discord`, `teams`, `telegram`, `pagerduty`, `opsgenie`, `generic`) |
+
+Each configured destination has its own in-flight limit of
+`max(1, 64 / configured destinations)` deliveries, keeping total in-flight
+deliveries at or below 64, or one per destination when more than 64 are
+configured. A full destination drops only that alert's delivery to it; other
+destinations still receive the alert. The log line and counter for a dropped
+delivery never include the destination's URL, token or configured name. A test
+alert reports a full destination as an error for that destination.
+
 ### Speaker series
 
 Speaker metrics keep their existing names and add a `backend` label. Its bounded

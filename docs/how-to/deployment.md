@@ -1249,6 +1249,8 @@ scrape_configs:
 | `prefixd_corroboration_met_total` | Groups that met corroboration threshold |
 | `prefixd_corroboration_timeout_total` | Groups that expired without corroboration |
 | `prefixd_correlation_confidence` | Derived confidence distribution |
+| `prefixd_alerts_sent_total` | Webhook alert delivery outcomes by destination type and status |
+| `prefixd_alerts_dropped_total` | Webhook alert deliveries dropped because a destination queue was full |
 
 ### Alerting
 

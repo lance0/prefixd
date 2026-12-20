@@ -609,13 +609,14 @@ Opsgenie success/status JSON is bounded to 16 KiB and never echoed on failure.
 | `429` | The platform is rate limiting; see below |
 | `... request failed: ...` | prefixd could not connect; check DNS, egress firewall and proxies from the controller host |
 
-A proxy in front of prefixd can give up first. Destinations are tested one
-after another, and each can take up to 36 seconds, or 66 for PagerDuty and
-Opsgenie, while it retries. A full test can therefore outlast a 60-second
-upstream read timeout, nginx's default, and the client sees `504` while the
-controller is still sending. The shipped nginx configuration allows longer.
-Raise the proxy's read timeout for `/v1/`, or read each destination's outcome
-under `alert delivery failed` in the controller log.
+A proxy in front of prefixd can give up first. Destinations are tested
+concurrently, and each can take up to 36 seconds, or 66 for PagerDuty and
+Opsgenie, while it retries. A full test therefore waits for the slowest
+destination and can outlast a 60-second upstream read timeout, nginx's default,
+and the client sees `504` while the controller is still sending. The shipped
+nginx configuration allows longer. Raise the proxy's read timeout for `/v1/`,
+or read each destination's outcome under `alert delivery failed` in the
+controller log.
 
 ### Nothing arrives
 
@@ -624,9 +625,14 @@ under `alert delivery failed` in the controller log.
 - Check the event filters for the event you expected. Withdrawal and expiry go
   only to destinations that list them, or to all when no filter applies.
 - Search the controller log for `alert delivery failed`, which names the
-  destination and the error, and for `alert worker queue is saturated`.
+  destination type and the error, and for
+  `dropping alert delivery because destination queue is saturated`.
 - Watch `prefixd_alerts_sent_total{destination,status}`, where `status` is
-  `success` or `error`. It counts each final outcome, not each attempt.
+  `success` or `error`, and `prefixd_alerts_dropped_total{destination}`. The
+  sent counter counts each final delivery outcome, not each attempt; the
+  dropped counter counts deliveries refused because that destination's queue
+  was full. Labels name only the platform type, never its URL, token or
+  configured name.
 - A Slack app webhook ignores `channel`; look in the channel it was created for.
 - prefixd names each key it does not know in a startup or reload warning and
   ignores it, so a misspelled optional key, such as `event:` for `events:`,
@@ -654,10 +660,15 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
   a 10-second timeout; an Opsgenie test also retries a confirmation timeout.
   Any other 4xx, and a secret whose environment variable is unset or empty,
   fails at once. Opsgenie bounds each action to 10 seconds, including the
-  test's polling; a test has two actions. After that the alert is
-  dropped and logged. Alerts waiting in memory are lost when the controller
-  restarts, and above 64 alerts in flight new ones are dropped. A durable
-  outbox with retry and dead-letter visibility is planned.
+  test's polling; a test has two actions. After that the delivery is dropped
+  and logged. Each configured destination has its own in-flight limit of
+  `max(1, 64 / configured destinations)` deliveries, keeping total in-flight
+  deliveries at or below 64, or one per destination when more than 64 are
+  configured. A full destination drops only that alert's delivery to it,
+  counted by `prefixd_alerts_dropped_total{destination}` and logged; other
+  destinations still receive the alert. Alerts waiting in memory are lost when
+  the controller restarts. A durable outbox with retry and dead-letter
+  visibility is planned.
 - **No actor in the payload.** Alerts do not say which operator, detector or
   controller task caused the change. Use the audit log; naming the origin and
   actor in alerts is planned.

@@ -622,7 +622,11 @@ pub fn gather_metrics() -> String {
 /// replacement.
 pub fn init_metrics(pop: &str) {
     // Touch all lazy statics to initialize them
-    Lazy::force(&crate::alerting::ALERTS_SENT);
+    std::sync::LazyLock::force(&crate::alerting::ALERTS_SENT);
+    std::sync::LazyLock::force(&crate::alerting::ALERTS_DROPPED);
+    for destination in crate::alerting::DESTINATION_TYPES {
+        crate::alerting::ALERTS_DROPPED.with_label_values(&[destination]);
+    }
     Lazy::force(&EVENTS_INGESTED);
     Lazy::force(&EVENTS_REJECTED);
     Lazy::force(&MITIGATIONS_ACTIVE);
@@ -710,6 +714,20 @@ mod tests {
         super::init_metrics("init-zero-pop");
         let expected = r#"prefixd_blackhole_replaced_total{pop="init-zero-pop"} 0"#;
         assert!(super::gather_metrics().lines().any(|line| line == expected));
+    }
+
+    #[test]
+    fn init_exports_every_dropped_alert_destination_type() {
+        super::init_metrics("init-zero-pop");
+        let scrape = super::gather_metrics();
+        for destination in crate::alerting::DESTINATION_TYPES {
+            let prefix =
+                format!(r#"prefixd_alerts_dropped_total{{destination="{destination}"}} "#,);
+            assert!(
+                scrape.lines().any(|line| line.starts_with(&prefix)),
+                "missing gathered sample for {destination}"
+            );
+        }
     }
 
     #[tokio::test]
