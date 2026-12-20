@@ -384,6 +384,8 @@ async fn test_repair_yields_to_operator_and_rechecks_stale_candidate() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             format!("203.0.113.{suffix}"),
             AttackVector::UdpFlood,
@@ -576,6 +578,8 @@ async fn test_authenticated_single_and_bulk_withdrawals_record_session_actor() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             format!("203.0.113.{suffix}"),
             AttackVector::UdpFlood,
@@ -738,6 +742,8 @@ async fn test_foreign_pop_cannot_delete_local_rule_or_receive_local_repair() {
             action_params: ActionParams::default(),
             ttl_seconds: 600,
             reason: "local".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.10".into(),
         AttackVector::UdpFlood,
@@ -917,6 +923,8 @@ async fn test_disjoint_detector_ports_reject_without_mutating_mitigations_or_spe
                             action_params: ActionParams::default(),
                             ttl_seconds: 30,
                             reason: "existing owner".into(),
+
+                            unban_hold_seconds: 0,
                         },
                         "203.0.113.10".into(),
                         vector,
@@ -1019,6 +1027,8 @@ async fn test_canonical_owner_preflight_preserves_existing_rule_and_reuses_detec
             action_params: ActionParams::default(),
             ttl_seconds: 30,
             reason: "original".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.10".into(),
         AttackVector::UdpFlood,
@@ -1179,7 +1189,7 @@ fn test_settings() -> Settings {
             min_ttl_seconds: 30,
             max_ttl_seconds: 1800,
             reconciliation_interval_seconds: 30,
-            quiet_period_after_withdraw_seconds: 120,
+            unban_hold_seconds: 0,
         },
         storage: StorageConfig {
             connection_string: "postgres://unused:unused@localhost/unused".to_string(),
@@ -1230,6 +1240,7 @@ fn test_playbooks() -> Playbooks {
                 scope: Default::default(),
             },
             correlation: None,
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Police),
                 rate_bps: Some(5_000_000),
@@ -2604,6 +2615,39 @@ async fn test_update_playbooks_validation_error_returns_400() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
+/// The editor applies the hold checks startup and reload apply (ADR 036 §7),
+/// and keeps an accepted override.
+#[tokio::test]
+async fn test_update_playbooks_checks_and_keeps_the_unban_hold() {
+    let directory = tempfile::tempdir().unwrap();
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let put = async |hold: u32| {
+        let body = serde_json::json!({"playbooks": [{
+            "name": "held", "match": {"vector": "syn_flood", "require_top_ports": true},
+            "unban_hold_seconds": hold,
+            "steps": [{"action": "discard", "ttl_seconds": 240}],
+        }]});
+        correlation_config_request(&app, "PUT", "/v1/config/playbooks", &body.to_string()).await
+    };
+    let file = directory.path().join("playbooks.yaml");
+    let (status, refused) = put(241).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert!(
+        refused["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("unban_hold_seconds 241"),
+        "{refused}"
+    );
+    assert!(!file.exists());
+    let (status, body) = put(240).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, saved) = correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
+    assert_eq!(saved["playbooks"][0]["unban_hold_seconds"], 240, "{saved}");
+    let written = prefixd::config::Playbooks::load(&file).unwrap();
+    assert_eq!(written.playbooks[0].unban_hold_seconds, Some(240));
+}
+
 #[tokio::test]
 async fn test_update_playbooks_invalid_json_returns_400() {
     let app = setup_app().await;
@@ -3304,6 +3348,8 @@ async fn test_mitigation_cursor_preserves_ties_and_nanosecond_positions() {
                 action_params: ActionParams::default(),
                 ttl_seconds: 300,
                 reason: "cursor fixture".into(),
+
+                unban_hold_seconds: 0,
             },
             "203.0.113.10".into(),
             AttackVector::UdpFlood,
@@ -9448,6 +9494,7 @@ async fn test_late_corroborator_finalizes_with_playbook_override() {
                 confidence_threshold: Some(0.5),
                 ..Default::default()
             }),
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Police),
                 rate_bps: Some(5_000_000),
@@ -14203,6 +14250,8 @@ mod list_filter_validation {
                 action_params: ActionParams::default(),
                 ttl_seconds: 300,
                 reason: "filter fixture".into(),
+
+                unban_hold_seconds: 0,
             },
             ip,
             AttackVector::UdpFlood,
@@ -14899,6 +14948,8 @@ mod reason_and_bulk_validation {
                         action_params: ActionParams::default(),
                         ttl_seconds: 300,
                         reason: "seed reason".into(),
+
+                        unban_hold_seconds: 0,
                     },
                     ip,
                     AttackVector::UdpFlood,
@@ -15454,6 +15505,8 @@ mod query_router_validator_boundaries {
                     action_params: ActionParams::default(),
                     ttl_seconds: 300,
                     reason: "query boundary fixture".into(),
+
+                    unban_hold_seconds: 0,
                 },
                 "203.0.113.10".into(),
                 AttackVector::UdpFlood,
@@ -16336,6 +16389,8 @@ fn dry_run_row(ttl_seconds: u32) -> prefixd::domain::Mitigation {
             action_params: ActionParams::default(),
             ttl_seconds,
             reason: "simulated".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.10".into(),
         AttackVector::UdpFlood,
@@ -16629,6 +16684,8 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
             action_params: ActionParams::default(),
             ttl_seconds: 600,
             reason: "manual blackhole".into(),
+
+            unban_hold_seconds: 0,
         },
         AttackVector::Unknown,
         None,
@@ -16636,6 +16693,7 @@ async fn prefixdctl_lists_gets_and_withdraws_a_blackhole() {
         speaker.as_ref(),
         None,
         None,
+        &prefixd::clock::SystemClock,
     )
     .await
     .unwrap()
@@ -17475,12 +17533,17 @@ mod manual_destination_cidr {
 
         let mut edited = state.settings.clone();
         edited.timers.reconciliation_interval_seconds += 1;
+        edited.timers.unban_hold_seconds += 60;
         edited.alerting.events = vec![prefixd::alerting::AlertEventType::MitigationCreated];
         edited.correlation.min_sources += 1;
         write(&edited);
         assert_eq!(
             state.reload_config().await.unwrap().restart_required,
-            ["alerting.events", "timers.reconciliation_interval_seconds"]
+            [
+                "alerting.events",
+                "timers.reconciliation_interval_seconds",
+                "timers.unban_hold_seconds"
+            ]
         );
         std::fs::write(
             dir.path().join("alerting.yaml"),
@@ -17489,7 +17552,10 @@ mod manual_destination_cidr {
         .unwrap();
         assert_eq!(
             state.reload_config().await.unwrap().restart_required,
-            ["timers.reconciliation_interval_seconds"]
+            [
+                "timers.reconciliation_interval_seconds",
+                "timers.unban_hold_seconds"
+            ]
         );
         // Nothing restart-only was applied.
         assert_ne!(

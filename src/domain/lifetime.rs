@@ -47,13 +47,7 @@ impl LifetimeExtension {
     }
 
     pub(crate) fn ensure_fence(&self, fence: &crate::fence::ControllerFence) -> Result<()> {
-        fence.with_observation_epoch(|epoch| {
-            if epoch == Some(self.fence_epoch) {
-                Ok(())
-            } else {
-                Err(PrefixdError::Standby)
-            }
-        })
+        fence.ensure_epoch(self.fence_epoch)
     }
 
     pub(crate) fn audit(&self, updated: &Mitigation) -> AuditEntry {
@@ -114,10 +108,7 @@ pub async fn extend_flowspec_lifetime(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let (_guard, request) = tokio::time::timeout_at(deadline, async {
         let guard = state.mitigation_lock.lock().await;
-        let fence_epoch = state
-            .fence
-            .with_observation_epoch(|epoch| epoch)
-            .ok_or(PrefixdError::Standby)?;
+        let fence_epoch = state.fence.epoch()?;
         if state.settings.mode != OperationMode::Enforced {
             return Err(PrefixdError::Conflict(
                 "lifetime extension requires enforced mode; simulations cannot be extended".into(),
@@ -213,7 +204,8 @@ pub async fn extend_flowspec_lifetime(
             action_params: expected.action_params.clone(),
             ttl_seconds,
             reason: expected.reason.clone(),
-        };
+
+            unban_hold_seconds: 0,};
         let guardrails = crate::guardrails::Guardrails::with_timers(
             state.settings.guardrails.clone(),
             state.settings.quotas.clone(),
@@ -305,6 +297,8 @@ mod tests {
                 },
                 ttl_seconds: 120,
                 reason: "original detector reason".into(),
+
+                unban_hold_seconds: 0,
             },
             prefix.split('/').next().unwrap().into(),
             AttackVector::UdpFlood,
@@ -389,6 +383,61 @@ mod tests {
             lease.health().renew_until,
             Some(outcome.mitigation.expires_at)
         );
+    }
+
+    /// ADR 036 §3, as `operator_extend_clears_the_hold_deferral_postgres`: the
+    /// extension that raises expiry clears and audits the deferral; one that
+    /// changes nothing leaves it.
+    #[tokio::test]
+    async fn only_an_extension_that_raises_expiry_clears_a_deferral() {
+        let repo = Arc::new(MockRepository::new());
+        let state = state(repo.clone(), Arc::new(MockAnnouncer::new()), |_| {});
+        let mut m = rule("203.0.113.10/32");
+        m.unban_hold_until = Some(m.expires_at);
+        let deferred = crate::domain::DeferredUnban {
+            operation_id: Uuid::new_v4(),
+            event_id: Uuid::new_v4(),
+            source: "detector".into(),
+            actor_type: "detector".into(),
+            actor: "detector".into(),
+            reason: "Detector unban: detector".into(),
+            deferred_at: Utc::now(),
+        };
+        m.deferred_by = Some(deferred.clone());
+        repo.insert_mitigation(&m).await.unwrap();
+        let extend = |ttl| {
+            extend_flowspec_lifetime(
+                &state,
+                m.mitigation_id,
+                ttl,
+                "alice".into(),
+                "ongoing".into(),
+            )
+        };
+        let noop = extend(30).await.unwrap();
+        assert!(!noop.extended);
+        assert_eq!(noop.mitigation.deferred_by, Some(deferred.clone()));
+        assert!(audits(&repo).await.is_empty());
+
+        let outcome = extend(600).await.unwrap();
+        assert!(outcome.extended);
+        let stored = repo.get_mitigation(m.mitigation_id).await.unwrap().unwrap();
+        assert_eq!(stored, outcome.mitigation);
+        assert!(stored.deferred_by.is_none());
+        assert_eq!(stored.unban_hold_until, m.unban_hold_until);
+        let audits = audits(&repo).await;
+        assert_eq!(audits.len(), 2);
+        let cleared = audits
+            .iter()
+            .find(|entry| entry.action == "unban_deferral_cleared")
+            .expect("cleared deferral audit");
+        assert_eq!(cleared.actor_type, ActorType::Operator);
+        assert_eq!(cleared.actor_id.as_deref(), Some("alice"));
+        assert_eq!(
+            cleared.details["operation_id"],
+            deferred.operation_id.to_string()
+        );
+        assert_eq!(cleared.details["cleared_by"], "operator_extend");
     }
 
     #[tokio::test]
@@ -631,6 +680,7 @@ mod tests {
                             true,
                         )
                         .unwrap(),
+                        None,
                     )
                     .await
                     .unwrap();

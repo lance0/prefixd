@@ -8,7 +8,6 @@ use crate::correlation::{CorrelationEngine, SignalGroupStatus};
 use crate::db::RepositoryTrait;
 use crate::domain::{
     ActionType, FlowSpecRule, MitigationRoute, MitigationStatus, execute_withdrawal, ownership_key,
-    request_withdrawal,
 };
 use crate::state::AppState;
 use crate::ws::WsMessage;
@@ -97,6 +96,9 @@ pub struct ReconciliationLoop {
     last_cache_sources: tokio::sync::Mutex<std::collections::HashSet<String>>,
     /// Rotate export reads so the fixed pass budget cannot always cut off the same rows.
     export_cursor: std::sync::atomic::AtomicUsize,
+    /// Lifecycle clock for expiry and hold decisions (ADR 036 §8). When shared
+    /// application state is wired, its clock wins.
+    clock: Arc<dyn crate::clock::Clock>,
 }
 
 impl ReconciliationLoop {
@@ -118,7 +120,43 @@ impl ReconciliationLoop {
             lease: None,
             last_cache_sources: tokio::sync::Mutex::new(std::collections::HashSet::new()),
             export_cursor: std::sync::atomic::AtomicUsize::new(0),
+            clock: Arc::new(crate::clock::SystemClock),
         }
+    }
+
+    /// Install a clock for standalone fixtures. With application state, its
+    /// clock is always used instead.
+    pub fn with_clock(mut self, clock: Arc<dyn crate::clock::Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    fn clock(&self) -> Arc<dyn crate::clock::Clock> {
+        self.state
+            .as_ref()
+            .map_or_else(|| self.clock.clone(), |state| state.clock.clone())
+    }
+
+    /// The fence epoch a stage's reads belong to; `None` without application state.
+    fn stage_epoch(&self) -> crate::error::Result<Option<u64>> {
+        self.state
+            .as_ref()
+            .map(|state| state.fence.epoch())
+            .transpose()
+    }
+
+    /// Stops a stage whose controller lost the fence since `epoch`, even if it
+    /// took it back: another controller may have changed what the stage read.
+    fn ensure_stage(&self, epoch: Option<u64>) -> crate::error::Result<()> {
+        match self.stage_fence(epoch) {
+            Some((fence, epoch)) => fence.ensure_epoch(epoch),
+            None => Ok(()),
+        }
+    }
+
+    /// The same check for a withdrawal request, run as it is persisted.
+    fn stage_fence(&self, epoch: Option<u64>) -> Option<crate::fence::HeldEpoch<'_>> {
+        Some((self.state.as_ref()?.fence.as_ref(), epoch?))
     }
 
     /// Standalone fixtures; with application state, its lease is used.
@@ -145,12 +183,22 @@ impl ReconciliationLoop {
         let Some(lease) = self.lease() else {
             return Ok(());
         };
+        // Sample before the inventory read: a deferral committed while it is
+        // in flight invalidates this snapshot and publishes its lower bound.
+        let generation = lease.intent_generation();
         let rows = self
             .repo
             .active_mitigation_inventory(self.owning_pop())
             .await?;
-        // Publish only a complete read, including zero. An unreadable database
-        // must not erase evidence needed to alert on lost renewal.
+        // Publish only a complete, current read, including zero. An unreadable
+        // database must not erase evidence needed to alert on lost renewal,
+        // and a pre-deferral snapshot must not restore the old deadline.
+        if !lease.observe_intent_expiry_if(
+            generation,
+            crate::domain::leased_expiry(&rows, lease.owner()),
+        ) {
+            return Ok(());
+        }
         if let Some(pop) = self.owning_pop() {
             let count = rows
                 .iter()
@@ -160,7 +208,6 @@ impl ReconciliationLoop {
                 .with_label_values(&[pop])
                 .set(count as f64);
         }
-        lease.observe_intent_expiry(crate::domain::leased_expiry(&rows, lease.owner()));
         Ok(())
     }
 
@@ -393,7 +440,9 @@ impl ReconciliationLoop {
     }
 
     async fn expire_mitigations(&self) -> anyhow::Result<()> {
+        let epoch = self.stage_epoch()?;
         let binding = self.verified_speaker_binding()?;
+        let now = self.clock().now();
         let pop = self.owning_pop();
         let pending = self.repo.pending_withdrawals(pop).await?;
         let mut candidates: Vec<_> = pending
@@ -401,7 +450,7 @@ impl ReconciliationLoop {
             .map(|request| (request.mitigation_id, Some(request)))
             .collect();
         let mut failure = None;
-        match self.repo.expired_mitigation_inventory(pop).await {
+        match self.repo.expired_mitigation_inventory(pop, now).await {
             Ok(expired) => {
                 for mitigation in expired {
                     if pop.is_none_or(|pop| mitigation.pop == pop)
@@ -420,6 +469,8 @@ impl ReconciliationLoop {
                 Some(state) => Some(state.mitigation_lock.lock().await),
                 None => None,
             };
+            // A stale pass stops here and before each persisted request.
+            self.ensure_stage(epoch)?;
             let current = match self.repo.get_mitigation(id).await {
                 Ok(Some(mitigation))
                     if mitigation.is_active() && pop.is_none_or(|pop| mitigation.pop == pop) =>
@@ -434,8 +485,32 @@ impl ReconciliationLoop {
             };
             let request = match request {
                 Some(request) => request,
-                None if current.expires_at > chrono::Utc::now() => continue,
-                None => match request_withdrawal(
+                None if current.expires_at > now => continue,
+                // A deferred unban owns the withdrawal: expiry completes it
+                // with the detector's identity instead of a TTL expiry
+                // (ADR 036 §2).
+                None if current.deferred_by.is_some() => {
+                    match crate::domain::request_deferred_withdrawal(
+                        self.repo.as_ref(),
+                        &current,
+                        !self.dry_run,
+                        binding,
+                        now,
+                        self.stage_fence(epoch),
+                    )
+                    .await
+                    {
+                        Ok(request) => request,
+                        Err(error @ crate::error::PrefixdError::Standby) => {
+                            return Err(error.into());
+                        }
+                        Err(error) => {
+                            failure = Some(error.into());
+                            continue;
+                        }
+                    }
+                }
+                None => match crate::domain::request_withdrawal_at(
                     self.repo.as_ref(),
                     &current,
                     true,
@@ -444,23 +519,27 @@ impl ReconciliationLoop {
                     "TTL expired".into(),
                     !self.dry_run,
                     binding,
+                    now,
+                    self.stage_fence(epoch),
                 )
                 .await
                 {
                     Ok(request) => request,
+                    Err(error @ crate::error::PrefixdError::Standby) => return Err(error.into()),
                     Err(error) => {
                         failure = Some(error.into());
                         continue;
                     }
                 },
             };
-            let mitigation = match execute_withdrawal(
+            let mitigation = match crate::domain::finish_withdrawal_request(
                 self.repo.as_ref(),
-                self.announcer.as_ref(),
+                Some(self.announcer.as_ref()),
                 self.dry_run,
                 &request,
                 binding,
                 RetryPolicy::Durable,
+                self.clock().as_ref(),
             )
             .await
             {
@@ -667,6 +746,7 @@ impl ReconciliationLoop {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
 
+        let epoch = self.stage_epoch()?;
         self.verified_speaker_binding()?;
         // An unreadable withdrawal ledger cannot safely authorize a repair.
         let pop = self.owning_pop();
@@ -739,7 +819,7 @@ impl ReconciliationLoop {
             }
         }
 
-        let now = chrono::Utc::now();
+        let now = self.clock().now();
         // Simulations are never desired speaker state, even after a mode switch.
         // Blackholes reconcile in their own stage against their own read.
         active.retain(|mitigation| {
@@ -870,12 +950,13 @@ impl ReconciliationLoop {
                 Some(state) => Some(state.mitigation_lock.lock().await),
                 None => None,
             };
+            self.ensure_stage(epoch)?;
             let mitigation = match self.repo.get_mitigation(candidate.mitigation_id).await {
                 Ok(Some(mitigation))
                     if mitigation.mitigation_id == candidate.mitigation_id
                         && mitigation.pop == candidate.pop
                         && mitigation.is_active()
-                        && mitigation.expires_at > chrono::Utc::now()
+                        && mitigation.expires_at > self.clock().now()
                         && pop.is_none_or(|pop| mitigation.pop == pop) =>
                 {
                     mitigation
@@ -923,7 +1004,7 @@ impl ReconciliationLoop {
                 }
             };
             self.verified_speaker_binding()?;
-            if mitigation.expires_at <= chrono::Utc::now() {
+            if mitigation.expires_at <= self.clock().now() {
                 continue;
             }
             if source_only {
@@ -947,7 +1028,7 @@ impl ReconciliationLoop {
                         continue;
                     }
                 };
-                let remaining = mitigation.expires_at - chrono::Utc::now();
+                let remaining = mitigation.expires_at - self.clock().now();
                 let minimum = state
                     .settings
                     .guardrails
@@ -967,6 +1048,8 @@ impl ReconciliationLoop {
                     action_params: mitigation.action_params.clone(),
                     ttl_seconds,
                     reason: mitigation.reason.clone(),
+
+                    unban_hold_seconds: 0,
                 };
                 let validation = if safelisted {
                     Err(crate::error::PrefixdError::InvalidRequest(
@@ -996,7 +1079,7 @@ impl ReconciliationLoop {
                         continue;
                     }
                     let binding = self.verified_speaker_binding()?;
-                    let withdrawal = match request_withdrawal(
+                    let withdrawal = match crate::domain::request_withdrawal_at(
                         self.repo.as_ref(),
                         &mitigation,
                         false,
@@ -1005,6 +1088,8 @@ impl ReconciliationLoop {
                         format!("source-only rule no longer passes source protection: {error}"),
                         true,
                         binding,
+                        self.clock().now(),
+                        self.stage_fence(epoch),
                     )
                     .await
                     {
@@ -1066,6 +1151,7 @@ impl ReconciliationLoop {
                         continue;
                     }
                     let binding = self.verified_speaker_binding()?;
+                    self.ensure_stage(epoch)?;
                     let withdrawal = if safelisted {
                         crate::domain::withdraw_safelisted(
                             self.repo.as_ref(),
@@ -1074,10 +1160,11 @@ impl ReconciliationLoop {
                             &mitigation,
                             binding,
                             RetryPolicy::Durable,
+                            self.stage_fence(epoch),
                         )
                         .await
                     } else {
-                        match request_withdrawal(
+                        match crate::domain::request_withdrawal_at(
                             self.repo.as_ref(),
                             &mitigation,
                             false,
@@ -1086,6 +1173,8 @@ impl ReconciliationLoop {
                             "destination prefix ownership changed after admission".into(),
                             true,
                             binding,
+                            self.clock().now(),
+                            self.stage_fence(epoch),
                         )
                         .await
                         {
@@ -1113,6 +1202,12 @@ impl ReconciliationLoop {
                     }
                     continue;
                 }
+            }
+            // The rechecks above read the database. From here to the add there is
+            // no await, so an expired rule is never sent again; expiry withdraws it.
+            self.ensure_stage(epoch)?;
+            if mitigation.expires_at <= self.clock().now() {
+                continue;
             }
             let targets = match wire_route_targets(&rule) {
                 Ok(targets) => targets,
@@ -1228,6 +1323,7 @@ impl ReconciliationLoop {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
 
+        let epoch = self.stage_epoch()?;
         let binding = self.verified_speaker_binding()?;
         let pop = self.owning_pop();
         let pending = self.repo.pending_withdrawals(pop).await?;
@@ -1240,7 +1336,7 @@ impl ReconciliationLoop {
             .collect();
         let mut owner_counts = HashMap::<String, usize>::new();
         let mut desired = Vec::new();
-        let now = chrono::Utc::now();
+        let now = self.clock().now();
         for mitigation in self.repo.active_mitigation_inventory(pop).await? {
             if mitigation.action_type != ActionType::Blackhole
                 || mitigation.is_dry_run_origin()
@@ -1328,7 +1424,7 @@ impl ReconciliationLoop {
                     "blackhole route of another injection owner; left untouched");
                 continue;
             }
-            match self.withdraw_orphan(speaker, route, pop).await {
+            match self.withdraw_orphan(speaker, route, pop, epoch).await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
@@ -1401,11 +1497,12 @@ impl ReconciliationLoop {
                 Some(state) => Some(state.mitigation_lock.lock().await),
                 None => None,
             };
+            self.ensure_stage(epoch)?;
             let mitigation = match self.repo.get_mitigation(candidate.mitigation_id).await {
                 Ok(Some(mitigation))
                     if mitigation.pop == candidate.pop
                         && mitigation.is_active()
-                        && mitigation.expires_at > chrono::Utc::now()
+                        && mitigation.expires_at > self.clock().now()
                         && !mitigation.is_dry_run_origin()
                         && pop.is_none_or(|pop| mitigation.pop == pop) =>
                 {
@@ -1430,6 +1527,7 @@ impl ReconciliationLoop {
                 continue;
             }
             self.verified_speaker_binding()?;
+            self.ensure_stage(epoch)?;
             if present {
                 if self.dry_run {
                     continue;
@@ -1441,6 +1539,7 @@ impl ReconciliationLoop {
                     &mitigation,
                     binding,
                     RetryPolicy::Durable,
+                    self.stage_fence(epoch),
                 )
                 .await
                 {
@@ -1483,6 +1582,8 @@ impl ReconciliationLoop {
                 binding,
                 lease,
                 RetryPolicy::Durable,
+                self.clock().as_ref(),
+                self.stage_fence(epoch),
             )
             .await
             {
@@ -1502,6 +1603,7 @@ impl ReconciliationLoop {
                 Ok(crate::domain::BlackholeAnnouncement::Withdrawn(withdrawn)) => {
                     self.notify_withdrawn(&withdrawn).await
                 }
+                Ok(crate::domain::BlackholeAnnouncement::Expired) => {}
                 Err(error) => {
                     attempts.with_label_values(&["error"]).inc();
                     tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
@@ -1551,6 +1653,7 @@ impl ReconciliationLoop {
         speaker: &dyn crate::bgp::BlackholeSpeaker,
         route: &crate::bgp::BlackholeRoute,
         pop: Option<&str>,
+        epoch: Option<u64>,
     ) -> crate::error::Result<bool> {
         if self.dry_run {
             return Ok(false);
@@ -1592,6 +1695,7 @@ impl ReconciliationLoop {
             return Ok(false);
         };
         self.verified_speaker_binding()?;
+        self.ensure_stage(epoch)?;
         speaker
             .withdraw_blackhole(&route.prefix(), route.owner())
             .await?;
@@ -1680,7 +1784,7 @@ impl ReconciliationLoop {
                 mitigation.action_type != ActionType::Blackhole
                     && mitigation.is_active()
                     && !mitigation.is_dry_run_origin()
-                    && mitigation.expires_at > chrono::Utc::now()
+                    && mitigation.expires_at > self.clock().now()
                     && pop.is_none_or(|pop| mitigation.pop == pop)
             })
             .map(|mitigation| {
@@ -1847,7 +1951,7 @@ mod tests {
         db::MockRepository,
         domain::{
             ActionParams, ActionType, AttackVector, FlowSpecAction, MatchCriteria, Mitigation,
-            MitigationIntent,
+            MitigationIntent, request_withdrawal,
         },
         error::{PrefixdError, Result},
     };
@@ -1967,6 +2071,8 @@ mod tests {
                 action_params: ActionParams::default(),
                 ttl_seconds: 30,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             ip.into(),
             AttackVector::UdpFlood,
@@ -3624,7 +3730,7 @@ mod tests {
             if malformed {
                 pending.rule_json = "{".into();
             }
-            repo.begin_withdrawal(&pending).await.unwrap();
+            repo.begin_withdrawal(&pending, None).await.unwrap();
             let mut observed = crate::domain::mitigation_rule(&owner).unwrap();
             observed.actions = vec![FlowSpecAction::police(7)];
             speaker.inner.announce(&observed).await.unwrap();
@@ -3964,7 +4070,7 @@ mod tests {
         )
         .unwrap();
         request.rule_kind = "blackhole".into();
-        repo.begin_withdrawal(&request).await.unwrap();
+        repo.begin_withdrawal(&request, None).await.unwrap();
         speaker.inner.withdraw(&announced[0]).await.unwrap();
         assert!(reconciler.reconcile().await.is_err());
         assert_eq!(speaker.announcements.load(SeqCst), 1);
@@ -4014,6 +4120,8 @@ mod tests {
                 },
                 ttl_seconds: 600,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             ip.into(),
             AttackVector::Unknown,
@@ -5895,6 +6003,129 @@ mod tests {
         task.await.unwrap();
     }
 
+    /// ADR 036: the active controller lowers a row's expiry, and the database
+    /// goes away. A standby that read since then stops at the hold. One that
+    /// did not keeps the expiry it last read, so the original TTL and its
+    /// margin still bound its renewal, and nothing later does.
+    #[tokio::test(start_paused = true)]
+    async fn a_standby_that_missed_a_deferral_is_bounded_by_the_original_ttl() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for read_before_outage in [false, true] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let fence = Arc::new(crate::fence::ControllerFence::new(false));
+            let state = action_state(repo.clone(), speaker.clone())
+                .with_fence(fence.clone())
+                .unwrap();
+            let lease = Arc::new(
+                crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60)
+                    .with_reconcile_interval(30)
+                    .with_fence(fence),
+            );
+            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
+                .with_app_state(state)
+                .with_lease(lease.clone());
+            let start = chrono::Utc::now();
+            let mut row = leased_rule_row("192.0.2.10/32");
+            let original = start + chrono::Duration::seconds(600);
+            let hold = start + chrono::Duration::seconds(300);
+            row.expires_at = original;
+            row.unban_hold_until = Some(hold);
+            // The active controller added the rule; the standby adopted its lease.
+            let rule = crate::domain::mitigation_rule(&row).unwrap();
+            lease.take_readd();
+            lease.observe_add(speaker.announce_leased(&rule, 60).await.unwrap());
+            repo.insert_mitigation(&row).await.unwrap();
+            let (shutdown, rx) = broadcast::channel(1);
+            let task = tokio::spawn(async move { reconciler.run(rx).await });
+            let settle = || async {
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            settle().await;
+            assert_eq!(lease.health().renew_until, Some(original));
+
+            // The active controller commits the deferral one second before the
+            // standby's next read.
+            tokio::time::advance(Duration::from_secs(29)).await;
+            settle().await;
+            let unban = crate::domain::AttackEvent::from_input(
+                serde_json::from_value(serde_json::json!({
+                    "event_id": "u1", "timestamp": start, "source": "detector",
+                    "victim_ip": row.victim_ip, "vector": "udp_flood", "action": "unban",
+                }))
+                .unwrap(),
+            );
+            let deferral = crate::domain::prepare_detector_deferral(
+                std::slice::from_ref(&row),
+                &row,
+                &unban.source,
+                "detector",
+                &unban.source,
+                "Detector unban: detector".into(),
+                unban.event_id,
+                hold,
+                None,
+                start,
+            )
+            .unwrap();
+            repo.begin_unban_plan(
+                &unban,
+                &row.pop,
+                &[],
+                &[deferral],
+                &[row.mitigation_id],
+                start,
+                None,
+            )
+            .await
+            .unwrap();
+            let deferred = repo
+                .get_mitigation(row.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(deferred.expires_at, hold);
+            assert!(deferred.deferred_by.is_some());
+            if read_before_outage {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                settle().await;
+                repo.fail_active_reads.store(true, SeqCst);
+            } else {
+                repo.fail_active_reads.store(true, SeqCst);
+                tokio::time::advance(Duration::from_secs(1)).await;
+                settle().await;
+            }
+            // The paused clock leaves the wall clock at the start, so a bound
+            // read 30 s in falls due 30 s later on the test clock.
+            let (bound, seconds) = if read_before_outage {
+                (hold, 330)
+            } else {
+                (original, 600)
+            };
+            let mut last_renewed = 30;
+            for elapsed in (40..=900).step_by(10) {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                settle().await;
+                assert_eq!(lease.health().renew_until, Some(bound));
+                let before = speaker.renewals.load(SeqCst);
+                lease.renew_once(speaker.as_ref()).await;
+                if speaker.renewals.load(SeqCst) > before {
+                    last_renewed = elapsed;
+                }
+            }
+            // Margin 60 s; a renewal starts only if its 20 s deadline fits.
+            assert!(
+                (seconds + 30..=seconds + 40).contains(&last_renewed),
+                "read before outage: {read_before_outage}, last renewal: {last_renewed}"
+            );
+            assert_eq!(lease.health().renewal_stopped, Some("ttl_bound"));
+            shutdown.send(()).unwrap();
+            task.await.unwrap();
+        }
+    }
+
     /// As at admission, only an unleased repair add that replaced a different
     /// local route counts, once, on the configured POP.
     #[tokio::test]
@@ -6826,5 +7057,199 @@ mod tests {
                 .origin_mode,
             None
         );
+    }
+
+    /// The deadline passes during the last read before a repair add. Both route
+    /// kinds then leave the row to expiry. One second earlier they still add it.
+    #[tokio::test]
+    async fn repair_never_adds_a_route_that_expired_during_its_last_read() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for blackhole in [true, false] {
+            for (early, adds) in [(1, 1), (0, 0)] {
+                let repo = Arc::new(MockRepository::new());
+                let speaker = Arc::new(FaultyBlackholes::default());
+                let (reconciler, row) = if blackhole {
+                    (
+                        blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false),
+                        blackhole_row("192.0.2.1"),
+                    )
+                } else {
+                    let prefix = "203.0.112.0/22";
+                    let state =
+                        destination_prefix_state(repo.clone(), speaker.clone(), &[prefix]).await;
+                    (
+                        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
+                            .with_app_state(state),
+                        destination_prefix_mitigation(prefix),
+                    )
+                };
+                repo.insert_mitigation(&row).await.unwrap();
+                let clock = Arc::new(crate::clock::ManualClock::new(row.created_at));
+                let mut reconciler = reconciler;
+                let state = reconciler.state.take().unwrap();
+                reconciler.state = Some(state.with_clock(clock.clone()).unwrap());
+                let crossed = row.expires_at - chrono::Duration::seconds(early);
+                *repo.on_safelist_read.lock().unwrap() = Some(Box::new(move || clock.set(crossed)));
+                reconciler.reconcile().await.unwrap();
+                assert!(repo.on_safelist_read.lock().unwrap().is_none());
+                assert_eq!(
+                    speaker.adds.load(SeqCst) + speaker.flowspec_adds.load(SeqCst),
+                    adds,
+                    "blackhole {blackhole}, {early} s early"
+                );
+                assert_eq!(status(&repo, &row).await, MitigationStatus::Active);
+            }
+        }
+    }
+
+    /// A repair or orphan delete that waited for the lifecycle lock belongs to
+    /// the fence epoch it read in. Losing the fence meanwhile stops it, even
+    /// when the controller has taken it back.
+    #[tokio::test]
+    async fn a_stale_repair_stage_sends_nothing() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for stage in ["flowspec", "blackhole", "orphan"] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let mut row = if stage == "flowspec" {
+                action_mitigation("192.0.2.1/32", FlowSpecAction::discard())
+            } else {
+                blackhole_row("192.0.2.1")
+            };
+            if stage == "orphan" {
+                speaker
+                    .inner
+                    .announce_blackhole(&frozen(&row))
+                    .await
+                    .unwrap();
+                row.status = MitigationStatus::Withdrawn;
+            }
+            repo.insert_mitigation(&row).await.unwrap();
+            let reconciler =
+                blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+            let state = reconciler.state.clone().unwrap();
+            let sent = || {
+                speaker.adds.load(SeqCst)
+                    + speaker.flowspec_adds.load(SeqCst)
+                    + speaker.deletes.load(SeqCst)
+            };
+            {
+                let guard = state.mitigation_lock.lock().await;
+                let mut pass = Box::pin(async {
+                    if stage == "flowspec" {
+                        reconciler.sync_announcements().await
+                    } else {
+                        reconciler
+                            .sync_blackholes_with(&mut false, &mut false, &mut None)
+                            .await
+                    }
+                });
+                assert!(futures_util::poll!(&mut pass).is_pending(), "{stage}");
+                state.fence.set(false);
+                state.fence.set(true);
+                drop(guard);
+                assert!(pass.await.is_err(), "{stage}");
+            }
+            assert_eq!(sent(), 0, "{stage}");
+            reconciler.reconcile().await.unwrap();
+            assert_eq!(sent(), 1, "{stage}: the next pass repairs it");
+        }
+    }
+
+    /// Every repair that withdraws instead of adding stores its intent only if
+    /// the pass still holds the fence epoch it read in, checked last.
+    #[tokio::test]
+    async fn a_stale_repair_stores_no_withdrawal() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for repair in [
+            "source safety",
+            "ownership",
+            "safelisted FlowSpec",
+            "safelisted blackhole, installed",
+            "safelisted blackhole, missing",
+        ] {
+            for regained in [false, true] {
+                let case = format!("{repair}, regained {regained}");
+                let repo = Arc::new(MockRepository::new());
+                let speaker = Arc::new(FaultyBlackholes::default());
+                let blackhole = repair.contains("blackhole");
+                let prefix = "203.0.112.0/22";
+                let (reconciler, row, protected) = if blackhole {
+                    (
+                        blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false),
+                        blackhole_row("192.0.2.1"),
+                        "192.0.2.1/32",
+                    )
+                } else {
+                    let (state, row, protected) = if repair == "source safety" {
+                        let family = crate::domain::VpnFlowSpecFamily::Ipv4;
+                        let state = source_only_state(repo.clone(), speaker.clone(), family);
+                        let row = source_only_mitigation(&state, "A", "198.51.100.0/24");
+                        (state, row, "198.51.100.10/32")
+                    } else {
+                        let owned = match repair {
+                            "ownership" => "203.0.116.0/22",
+                            _ => prefix,
+                        };
+                        (
+                            destination_prefix_state(repo.clone(), speaker.clone(), &[owned]).await,
+                            destination_prefix_mitigation(prefix),
+                            "203.0.113.10/32",
+                        )
+                    };
+                    (
+                        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
+                            .with_app_state(state),
+                        row,
+                        protected,
+                    )
+                };
+                repo.insert_mitigation(&row).await.unwrap();
+                if repair != "ownership" {
+                    repo.insert_safelist(protected, "test", None).await.unwrap();
+                }
+                // A missing route is read again and withdrawn inside the add.
+                if repair == "safelisted blackhole, installed" {
+                    speaker
+                        .inner
+                        .announce_blackhole(&frozen(&row))
+                        .await
+                        .unwrap();
+                }
+                let fence = reconciler.state.as_ref().unwrap().fence.clone();
+                let lost = fence.clone();
+                *repo.before_withdrawal_commit.lock().unwrap() = Some(Box::new(move || {
+                    lost.set(false);
+                    lost.set(regained);
+                }));
+                assert!(reconciler.reconcile().await.is_err(), "{case}");
+                assert!(
+                    repo.before_withdrawal_commit.lock().unwrap().is_none(),
+                    "{case}: the repair reached its commit"
+                );
+                assert!(
+                    repo.pending_withdrawals(None).await.unwrap().is_empty(),
+                    "{case}"
+                );
+                assert_eq!(status(&repo, &row).await, MitigationStatus::Active);
+                assert_eq!(
+                    speaker.adds.load(SeqCst)
+                        + speaker.flowspec_adds.load(SeqCst)
+                        + speaker.deletes.load(SeqCst)
+                        + speaker.flowspec_delete_owners.lock().unwrap().len(),
+                    0,
+                    "{case}"
+                );
+                fence.set(true);
+                // This speaker cannot encode a source-only delete, so that intent
+                // stays pending; the others complete.
+                let result = reconciler.reconcile().await;
+                assert!(
+                    status(&repo, &row).await == MitigationStatus::Withdrawn
+                        || !repo.pending_withdrawals(None).await.unwrap().is_empty(),
+                    "{case}: the next pass stores it: {result:?}"
+                );
+            }
+        }
     }
 }

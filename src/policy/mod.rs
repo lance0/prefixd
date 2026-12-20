@@ -18,10 +18,17 @@ pub struct PolicyDecision {
     pub intents: Vec<MitigationIntent>,
 }
 
+struct IntentTimers {
+    ttl_seconds: u32,
+    unban_hold_seconds: u32,
+}
+
 pub struct PolicyEngine {
     playbooks: Playbooks,
     pop: String,
     default_ttl: u32,
+    /// Global `timers.unban_hold_seconds` (ADR 036); a playbook may override it.
+    unban_hold_seconds: u32,
     reflector_ports: Vec<u16>,
     max_ports: usize,
 }
@@ -32,6 +39,7 @@ impl PolicyEngine {
             playbooks,
             pop,
             default_ttl,
+            unban_hold_seconds: 0,
             reflector_ports: AmplificationConfig::default().library_ports(),
             max_ports: crate::config::default_max_ports(),
         }
@@ -42,6 +50,12 @@ impl PolicyEngine {
     pub fn with_amplification(mut self, reflector_ports: Vec<u16>, max_ports: usize) -> Self {
         self.reflector_ports = reflector_ports;
         self.max_ports = max_ports;
+        self
+    }
+
+    /// Set the global detector-unban hold; a playbook override wins (ADR 036).
+    pub fn with_unban_hold(mut self, seconds: u32) -> Self {
+        self.unban_hold_seconds = seconds;
         self
     }
 
@@ -137,9 +151,14 @@ impl PolicyEngine {
                 dst_prefix,
                 ..Default::default()
             };
-            return Ok(Some(vec![
-                self.intent(event, context, host, action, step, reason)?,
-            ]));
+            return Ok(Some(vec![self.intent(
+                event,
+                context,
+                host,
+                action,
+                self.timers(playbook, step),
+                reason,
+            )?]));
         }
 
         // Compute allowed ports intersection
@@ -166,7 +185,7 @@ impl PolicyEngine {
             context,
             match_criteria,
             action,
-            step,
+            self.timers(playbook, step),
             reason,
         )?]))
     }
@@ -232,7 +251,7 @@ impl PolicyEngine {
                     context,
                     rule.match_for(dst_prefix.clone(), ports),
                     rule.flowspec_action(),
-                    step,
+                    self.timers(playbook, step),
                     reason,
                 )?;
                 let original = intents.len();
@@ -280,13 +299,26 @@ impl PolicyEngine {
         canonical_ports(&kept)
     }
 
+    fn timers(&self, playbook: &Playbook, step: &PlaybookStep) -> IntentTimers {
+        IntentTimers {
+            ttl_seconds: if step.ttl_seconds > 0 {
+                step.ttl_seconds
+            } else {
+                self.default_ttl
+            },
+            unban_hold_seconds: playbook
+                .unban_hold_seconds
+                .unwrap_or(self.unban_hold_seconds),
+        }
+    }
+
     fn intent(
         &self,
         event: &AttackEvent,
         context: Option<&IpContext>,
         match_criteria: MatchCriteria,
         action: FlowSpecAction,
-        step: &PlaybookStep,
+        timers: IntentTimers,
         reason: String,
     ) -> Result<MitigationIntent> {
         if action.action_type != ActionType::Blackhole {
@@ -294,11 +326,6 @@ impl PolicyEngine {
                 PrefixdError::GuardrailViolation(GuardrailError::InvalidAction(error))
             })?;
         }
-        let ttl = if step.ttl_seconds > 0 {
-            step.ttl_seconds
-        } else {
-            self.default_ttl
-        };
         Ok(MitigationIntent {
             event_id: event.event_id,
             customer_id: context.map(|c| c.customer_id.clone()),
@@ -310,7 +337,8 @@ impl PolicyEngine {
                 rate_bps: action.rate_bps,
                 ..Default::default()
             },
-            ttl_seconds: ttl,
+            ttl_seconds: timers.ttl_seconds,
+            unban_hold_seconds: timers.unban_hold_seconds,
             reason,
         })
     }
@@ -399,6 +427,7 @@ mod tests {
                         scope: Default::default(),
                     },
                     correlation: None,
+                    unban_hold_seconds: None,
                     steps: vec![PlaybookStep {
                         action: Some(PlaybookAction::Police),
                         rate_bps: Some(5_000_000),
@@ -416,6 +445,7 @@ mod tests {
                         scope: Default::default(),
                     },
                     correlation: None,
+                    unban_hold_seconds: None,
                     steps: vec![PlaybookStep {
                         action: Some(PlaybookAction::Discard),
                         rate_bps: None,
@@ -468,6 +498,7 @@ mod tests {
                 scope: crate::config::EventScope::Prefix,
             },
             correlation: None,
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Discard),
                 rate_bps: None,
@@ -499,6 +530,7 @@ mod tests {
                 scope: crate::config::EventScope::Prefix,
             },
             correlation: None,
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Police),
                 rate_bps: Some(50_000_000),
@@ -533,6 +565,7 @@ mod tests {
                 scope: crate::config::EventScope::Prefix,
             },
             correlation: None,
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Discard),
                 rate_bps: None,
@@ -561,6 +594,7 @@ mod tests {
                 scope: crate::config::EventScope::Prefix,
             },
             correlation: None,
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Blackhole),
                 rate_bps: None,
@@ -912,6 +946,7 @@ mod tests {
                     scope: Default::default(),
                 },
                 correlation: None,
+                unban_hold_seconds: None,
                 steps: vec![PlaybookStep {
                     action: Some(PlaybookAction::Discard),
                     rate_bps: None,

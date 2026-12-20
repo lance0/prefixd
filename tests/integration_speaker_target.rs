@@ -89,6 +89,8 @@ fn mitigation(pop: &str, ip: &str) -> Mitigation {
             action_params: ActionParams::default(),
             ttl_seconds: 600,
             reason: "ownership test".into(),
+
+            unban_hold_seconds: 0,
         },
         ip.into(),
         AttackVector::UdpFlood,

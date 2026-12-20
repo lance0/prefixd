@@ -9,6 +9,7 @@ pub mod alerting;
 pub mod api;
 pub mod auth;
 pub mod bgp;
+pub mod clock;
 pub mod config;
 pub mod correlation;
 pub mod db;

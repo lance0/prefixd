@@ -316,6 +316,15 @@ export interface Mitigation {
   reason: string
   acknowledged_at: string | null
   acknowledged_by: string | null
+  /** A detector unban before this time is deferred (ADR 036); null without a hold. */
+  unban_hold_until?: string | null
+  /** The detector unban that will withdraw this active mitigation at `expires_at`. */
+  deferred_by?: {
+    operation_id: string
+    event_id: string
+    source: string
+    deferred_at: string
+  } | null
   /** Mode that admitted this row; null (or absent from older controllers) is unknown, not enforced. */
   origin_mode?: "dry-run" | "enforced" | null
   /** Correlation context (present when mitigation was created via corroboration) */
@@ -357,7 +366,7 @@ export interface Event {
 export const EVENT_OUTCOMES = [
   "mitigated", "extended", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
   "not_owned", "awaiting_corroboration", "conflict", "failed", "withdrawn",
-  "no_active_mitigation", "not_recorded",
+  "no_active_mitigation", "unban_deferred", "not_recorded",
 ] as const
 
 export type EventOutcome = (typeof EVENT_OUTCOMES)[number]
@@ -1426,6 +1435,8 @@ export interface ConfigPlaybook {
     confidence_threshold?: number | null
     confidence_decay_half_life_seconds?: number | null
   } | null
+  /** Per-playbook detector unban hold; null inherits `timers.unban_hold_seconds`, `0` turns it off. */
+  unban_hold_seconds?: number | null
   steps: PlaybookStep[]
 }
 

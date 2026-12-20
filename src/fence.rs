@@ -47,6 +47,10 @@ pub fn fence_lock_key(owner: &str) -> i64 {
     i64::from_be_bytes(key)
 }
 
+/// The fence and the epoch some work read its inputs in, for a check right
+/// before that work is committed.
+pub type HeldEpoch<'a> = (&'a ControllerFence, u64);
+
 /// Whether this process holds the fence, shared by the API, scheduler and speaker writer.
 #[derive(Debug)]
 pub struct ControllerFence {
@@ -87,6 +91,25 @@ impl ControllerFence {
         let result = observe(epoch);
         drop(active);
         result
+    }
+
+    /// The epoch this ownership belongs to, for work that checks it again later.
+    pub fn epoch(&self) -> Result<u64> {
+        self.with_observation_epoch(|epoch| epoch)
+            .ok_or(PrefixdError::Standby)
+    }
+
+    /// Refuses work from an earlier epoch. A controller that lost the fence and
+    /// took it back passes [`Self::ensure_active`], but another controller may
+    /// have changed what the work read.
+    pub fn ensure_epoch(&self, epoch: u64) -> Result<()> {
+        self.with_observation_epoch(|current| {
+            if current == Some(epoch) {
+                Ok(())
+            } else {
+                Err(PrefixdError::Standby)
+            }
+        })
     }
 
     pub(crate) fn set(&self, active: bool) {

@@ -88,6 +88,7 @@ fn prefix_state(
             require_persistence_seconds: None,
             rules: Vec::new(),
         }],
+        unban_hold_seconds: None,
     });
     let state = AppState::new(
         settings,
@@ -926,6 +927,8 @@ async fn detector_prefix_police_never_renews_a_saved_portless_discard() {
             action_params: ActionParams::default(),
             ttl_seconds: 120,
             reason: "manual portless discard".into(),
+
+            unban_hold_seconds: 0,
         },
         "203.0.113.0/24".into(),
         AttackVector::UdpFlood,

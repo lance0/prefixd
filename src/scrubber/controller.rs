@@ -739,6 +739,8 @@ impl ScrubberController {
             action_params: ActionParams::default(),
             ttl_seconds: req.ttl_seconds,
             reason: req.reason.clone(),
+
+            unban_hold_seconds: 0,
         };
         crate::guardrails::Guardrails::with_timers(
             state.settings.guardrails.clone(),
