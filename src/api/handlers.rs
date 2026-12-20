@@ -884,11 +884,14 @@ fn flowspec_rule_for_admission(
 /// an unconfirmed outcome too, and nothing more is sent or retired.
 async fn persist_new_mitigation(
     state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
     mitigation: &mut Mitigation,
     actor: &CreationActor,
     turn: &Turn,
+    saved_error: Option<fn(Uuid) -> PrefixdError>,
 ) -> crate::error::Result<Option<AnnouncementOutcome>> {
     let rule = flowspec_rule_for_admission(state, mitigation)?;
+    turn.ensure()?;
     state
         .announcer
         .register_scope(rule.nlri.scope.as_ref())
@@ -901,33 +904,31 @@ async fn persist_new_mitigation(
     turn.ensure()?;
     mitigation.activate_at(state.clock.now());
     mitigation.origin_mode = Some(state.settings.mode);
-    state
-        .repo
-        .admit_mitigation(
-            mitigation,
-            &quotas,
-            &state.settings.blackhole,
-            actor,
-            Some(turn.held()),
-        )
-        .await
-        .map_err(|error| turn.refuse(error))
-        .inspect_err(|error| {
-            let reason = match error {
-                PrefixdError::GuardrailViolation(GuardrailError::QuotaExceeded { .. }) => {
-                    "QuotaExceeded"
-                }
-                PrefixdError::GuardrailViolation(GuardrailError::NewMitigationRateExceeded {
-                    ..
-                }) => "NewMitigationRateExceeded",
-                _ => return,
-            };
-            crate::observability::metrics::GUARDRAIL_REJECTIONS
-                .with_label_values(&[reason])
-                .inc();
-            tracing::warn!(error = %error, pop = %mitigation.pop, reason,
+    repo.admit_mitigation(
+        mitigation,
+        &quotas,
+        &state.settings.blackhole,
+        actor,
+        Some(turn.held()),
+    )
+    .await
+    .map_err(|error| turn.refuse(error))
+    .inspect_err(|error| {
+        let reason = match error {
+            PrefixdError::GuardrailViolation(GuardrailError::QuotaExceeded { .. }) => {
+                "QuotaExceeded"
+            }
+            PrefixdError::GuardrailViolation(GuardrailError::NewMitigationRateExceeded {
+                ..
+            }) => "NewMitigationRateExceeded",
+            _ => return,
+        };
+        crate::observability::metrics::GUARDRAIL_REJECTIONS
+            .with_label_values(&[reason])
+            .inc();
+        tracing::warn!(error = %error, pop = %mitigation.pop, reason,
                 "admission rejected new mitigation");
-        })?;
+    })?;
     // A post-commit refusal (InjectionOwnerMismatch) leaves this raised bound in
     // the keeper until the next read; it is bounded by this row's TTL and never
     // re-adds anything.
@@ -964,7 +965,7 @@ async fn persist_new_mitigation(
             let retired = async {
                 let binding = state.verified_speaker_binding()?;
                 let request = crate::domain::request_withdrawal_at(
-                    state.repo.as_ref(),
+                    repo,
                     mitigation,
                     false,
                     "system",
@@ -976,13 +977,8 @@ async fn persist_new_mitigation(
                     Some(turn.held()),
                 )
                 .await?;
-                crate::domain::complete_local_withdrawal(
-                    state.repo.as_ref(),
-                    &request,
-                    binding,
-                    Some(turn.held()),
-                )
-                .await
+                crate::domain::complete_local_withdrawal(repo, &request, binding, Some(turn.held()))
+                    .await
             }
             .await;
             match retired {
@@ -993,7 +989,14 @@ async fn persist_new_mitigation(
                     PrefixdError::Standby => {
                         return Ok(Some(AnnouncementOutcome::Unconfirmed));
                     }
-                    error => return Err(error),
+                    error => {
+                        if let Some(saved_error) = saved_error {
+                            tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
+                                "local FlowSpec retirement after admission failed");
+                            return Err(saved_error(mitigation.mitigation_id));
+                        }
+                        return Err(error);
+                    }
                 },
             }
             return Err(PrefixdError::RetiredAtAdmission(format!(
@@ -2673,8 +2676,15 @@ async fn admit_ban(
                     state.settings.guardrails.max_lifetime_seconds,
                 )?;
                 mitigation.signal_group_id = signal_group_id;
-                let announcement_outcome =
-                    persist_new_mitigation(&state, &mut mitigation, &actor, turn).await?;
+                let announcement_outcome = persist_new_mitigation(
+                    &state,
+                    state.repo.as_ref(),
+                    &mut mitigation,
+                    &actor,
+                    turn,
+                    None,
+                )
+                .await?;
                 (mitigation, announcement_outcome)
             };
 
@@ -3356,6 +3366,7 @@ pub async fn get_mitigation(
         (status = 403, description = "A blackhole requires the Admin role; operator tokens map to Operator"),
         (status = 409, description = "Conflicting owner, pending withdrawal, an untracked local blackhole route at the prefix, or a FlowSpec match held at the speaker by another injection owner or by none"),
         (status = 422, description = "Guardrail rejection, including destination prefix bounds, any safelist overlap, match invariants, source-prefix/fragment/packet-length opt-ins, port-list limits, blackhole eligibility, TTL and quota checks"),
+        (status = 500, description = "Database work timed out or its outcome is unknown; a timeout before commit saved and sent nothing, while a later failure names the mitigation that was saved and may be active. Refresh the mitigation and audit before retrying"),
     )
 )]
 pub async fn create_mitigation(
@@ -3408,9 +3419,28 @@ pub async fn create_mitigation(
         return Ok(create_blackhole(&state, operator_id, req, &turn).await);
     }
     let _mitigation_guard = state.mitigation_lock.lock().await;
+    if let Err(error) = turn.ensure() {
+        return Ok(AppError(error).into_response());
+    }
+    let repo = match state
+        .repo
+        .clone()
+        .for_lifecycle(crate::db::DbBudget::new(None, std::time::Duration::ZERO))
+    {
+        Ok(repo) => repo,
+        Err(error) => return Ok(AppError(error).into_response()),
+    };
     let prepared = manual_flowspec::prepare_manual_flowspec(&state, req, &operator_id).await;
     let admitted = match prepared {
-        Ok(prepared) => manual_flowspec::validate_manual_flowspec(&state, prepared).await,
+        Ok(prepared) => {
+            manual_flowspec::validate_manual_flowspec_on(
+                &state,
+                prepared,
+                repo.as_ref(),
+                Some(&turn),
+            )
+            .await
+        }
         Err(error) => Err(error),
     };
     let mut mitigation = match admitted {
@@ -3421,25 +3451,28 @@ pub async fn create_mitigation(
                 return Ok(AppError(error).into_response());
             }
             // Preview runs the same checks without updating operational mutation metrics.
-            let reason = match failure.check {
-                FlowSpecAdmissionCheck::Guardrails | FlowSpecAdmissionCheck::Lifetime => {
-                    Some(match &failure.error {
-                        PrefixdError::GuardrailViolation(violation) => format!("{violation:?}")
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or("unknown")
-                            .to_string(),
-                        _ => "unknown".into(),
-                    })
+            let reason = match (&failure.check, &failure.error) {
+                (
+                    FlowSpecAdmissionCheck::Guardrails | FlowSpecAdmissionCheck::Lifetime,
+                    PrefixdError::GuardrailViolation(violation),
+                ) => Some(
+                    format!("{violation:?}")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("unknown")
+                        .to_string(),
+                ),
+                // Only the source-only safeguards refuse with 400 at this check;
+                // a storage or configuration error refuses nothing.
+                (FlowSpecAdmissionCheck::Guardrails, PrefixdError::InvalidRequest(_)) => {
+                    Some("InvalidSourceOnly".into())
                 }
-                FlowSpecAdmissionCheck::CreationRate
-                    if matches!(
-                        failure.error,
-                        PrefixdError::GuardrailViolation(
-                            GuardrailError::NewMitigationRateExceeded { .. }
-                        )
-                    ) =>
-                {
+                (
+                    FlowSpecAdmissionCheck::CreationRate,
+                    PrefixdError::GuardrailViolation(GuardrailError::NewMitigationRateExceeded {
+                        ..
+                    }),
+                ) => {
                     // The same event as the persistence-time recheck.
                     tracing::warn!(error = %failure.error, pop = %state.settings.pop,
                         reason = "NewMitigationRateExceeded", "admission rejected new mitigation");
@@ -3457,11 +3490,21 @@ pub async fn create_mitigation(
     };
 
     let actor = CreationActor::Operator(operator_id);
-    let announcement_outcome =
-        match persist_new_mitigation(&state, &mut mitigation, &actor, &turn).await {
-            Ok(outcome) => outcome,
-            Err(error) => return Ok(AppError(error).into_response()),
-        };
+    let announcement_outcome = match persist_new_mitigation(
+        &state,
+        repo.as_ref(),
+        &mut mitigation,
+        &actor,
+        &turn,
+        Some(crate::error::manual_saved_unconfirmed),
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Ok(AppError(error).into_response());
+        }
+    };
 
     let mut response = MitigationResponse::from(&mitigation);
     publish_mitigation_created(&state, &mitigation, response.clone(), &turn).await;
@@ -3565,6 +3608,16 @@ async fn create_blackhole(
     }
 
     let _mitigation_guard = state.mitigation_lock.lock().await;
+    if let Err(error) = turn.ensure() {
+        return AppError(error).into_response();
+    }
+    let repo = match state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
+        None,
+        std::time::Duration::from_secs(1),
+    )) {
+        Ok(repo) => repo,
+        Err(error) => return AppError(error).into_response(),
+    };
     let binding = match state.verified_speaker_binding() {
         Ok(binding) => binding,
         Err(error) => return AppError(turn.refuse(error)).into_response(),
@@ -3587,8 +3640,8 @@ async fn create_blackhole(
     // Do not hold the inventory RwLock across speaker RPCs. The lifecycle mutex
     // serializes inventory replacement with this admission.
     let inventory = state.inventory.read().await.clone();
-    let admission = match crate::guardrails::admit_blackhole(
-        state.repo.as_ref(),
+    let admission = match crate::guardrails::admit_manual_blackhole(
+        repo.as_ref(),
         &state.settings,
         &inventory,
         intent,
@@ -4381,9 +4434,11 @@ mod tests {
                 );
                 let result = persist_new_mitigation(
                     &state,
+                    state.repo.as_ref(),
                     &mut mitigation,
                     &CreationActor::detector("test"),
                     &state.fence.begin_turn().unwrap(),
+                    None,
                 )
                 .await;
                 let persisted = repo.get_mitigation(mitigation.mitigation_id).await.unwrap();
@@ -4474,9 +4529,11 @@ mod tests {
                     checked.unwrap();
                     let outcome = persist_new_mitigation(
                         &state,
+                        state.repo.as_ref(),
                         &mut mitigation,
                         &CreationActor::detector("test"),
                         &state.fence.begin_turn().unwrap(),
+                        None,
                     )
                     .await
                     .unwrap();
@@ -7570,9 +7627,11 @@ mod wedged_speaker_tests {
             let mut mitigation = intent(&state.settings.pop, &format!("192.0.2.{suffix}/32"));
             let outcome = persist_new_mitigation(
                 &state,
+                state.repo.as_ref(),
                 &mut mitigation,
                 &CreationActor::detector("amp-test"),
                 &state.fence.begin_turn().unwrap(),
+                None,
             )
             .await
             .unwrap();
@@ -8790,9 +8849,11 @@ mod unban_hold_tests {
         f.clock.set(late.expires_at);
         let outcome = persist_new_mitigation(
             &f.state,
+            f.state.repo.as_ref(),
             &mut late,
             &CreationActor::Operator("admin".into()),
             &f.state.fence.begin_turn().unwrap(),
+            None,
         )
         .await
         .unwrap();

@@ -1352,12 +1352,28 @@ while the controller is stopped.
 | 403 | A blackhole was requested without the Admin role, including by an operator or ingest token |
 | 409 | Scope already has an active canonical owner or pending withdrawal, or an untracked local route holds a blackhole's prefix, or another injection owner, or none, holds a FlowSpec rule's match |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, amplification match invariants and opt-ins, blackhole disabled, victim, TTL and quota checks, etc.) |
+| 500 | Database work timed out before commit (nothing was saved or sent), its outcome is unknown, or retiring a saved mitigation failed after an ownership refusal (the error names it); refresh the mitigation and audit before retrying |
 
 A rustbgpd ownership refusal includes `owner_mismatch`, `key_unowned` or
 `unspecified` in the `409` error text and the new row's local retirement audit
 reason. The route at the speaker is untouched; prefixd never retries the add
 without its lease. See
 [speaker ownership refusals](speaker-backends.md#blackhole-lifecycle-and-reconciliation).
+
+Manual FlowSpec, VPN destination and source-only creation share one five-second
+database budget after taking the lifecycle lock. Ownership and safelist reads,
+active quota and new-mitigation rate counts, and admission preparation all
+spend it. A timeout before the admission commit returns `500`, saves no
+mitigation, writes no audit and sends nothing to the speaker. A database
+timeout is never reported as a quota or safelist refusal and does not
+increment guardrail rejection metrics. After the admission commit, a later
+database failure returns `500` with the ID of the mitigation that was saved and
+may be active. Refresh that mitigation and its audit before retrying; do not
+assume nothing was saved.
+A lost commit acknowledgment returns `500` without claiming whether the row
+was kept. Waiting for the lifecycle lock, COMMIT and speaker calls are outside
+this budget. Detector creation and the read-only preview keep their existing
+deadlines.
 
 Canonical ownership ignores equivalent IPv6 spelling and duplicate destination
 ports. A duplicate manual request is rejected before speaker mutation, preserving
@@ -1401,9 +1417,17 @@ than FlowSpec:
 
 Dry-run saves and audits the blackhole and sends nothing. Enforced mode saves
 it, rechecks the safelist and adds the route; the same `201`/`202`
-`announcement_outcome` rules apply as above. Without `blackhole.leased`, a
-manual blackhole is unleased: it stays on the speaker if prefixd stops, until
-prefixd returns and expires it or an Admin deletes it on the speaker. With
+`announcement_outcome` rules apply as above. Manual blackhole creation gets the
+same five-second database budget with one second reserved for the post-add
+audit. A failed post-admission safelist read sends nothing and returns `202`
+with `"announcement_outcome": "unconfirmed"` and the saved mitigation. If that
+audit write fails after an accepted add, the route and saved intent stand, the
+response remains `201`, and the controller logs that the add was accepted but
+its audit was not confirmed. A failed local retirement after an owner-mismatch
+refusal returns `500` with the mitigation ID; check the mitigation and audit
+before retrying. Without `blackhole.leased`, a manual blackhole is unleased: it
+stays on the speaker if prefixd stops, until prefixd returns and expires it or
+an Admin deletes it on the speaker. With
 [leased blackholes](configuration.md#leased-blackholes) the speaker removes it
 within one lease, and a route held by another injection owner, or by none,
 returns `409` with nothing added. The response carries the saved route:
@@ -4665,8 +4689,14 @@ and `reason`; creation also requires the Administrator role and
 `confirm_destination_any: true`. Destination
 fields are refused. A preview acknowledges `destination: "any"` and `vpn_scope`.
 Source-only supports discard/police with the configured source safeguards,
-short TTL and quota; it never creates a global rule. Preview is available to
-Operators; creation requires Administrator. See the
+short TTL and quota; it never creates a global rule. A creation those
+safeguards refuse with `400` (scope not opted in, wrong address family, own or
+infrastructure address space, too broad a source, TTL) increments
+`prefixd_guardrail_rejections_total` with `reason` `InvalidSourceOnly`. VPN
+destination and source-only creation use the same five-second lifecycle
+database budget and `500` storage behavior as
+[Create Mitigation](#create-mitigation). Preview is available to Operators;
+creation requires Administrator. See the
 [VPN procedure](../how-to/vpn-flowspec.md) for complete examples and boundaries.
 
 Authenticated `speaker.vpn_families` health entries report `family`, a

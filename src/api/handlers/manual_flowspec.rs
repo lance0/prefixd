@@ -323,17 +323,11 @@ pub(super) async fn prepare_manual_flowspec(
 
 /// Shared controller-side admission. It neither reserves capacity nor reads or
 /// mutates speaker routes. Atomic persistence and owner-protected RPC remain later.
-pub(super) async fn validate_manual_flowspec(
-    state: &AppState,
-    prepared: PreparedManualFlowSpec,
-) -> Result<Mitigation, AdmissionFailure> {
-    validate_manual_flowspec_on(state, prepared, state.repo.as_ref()).await
-}
-
-async fn validate_manual_flowspec_on(
+pub(super) async fn validate_manual_flowspec_on(
     state: &AppState,
     prepared: PreparedManualFlowSpec,
     repo: &dyn crate::db::RepositoryTrait,
+    turn: Option<&crate::fence::Turn>,
 ) -> Result<Mitigation, AdmissionFailure> {
     use FlowSpecAdmissionCheck::{
         Capability, CreationRate, Guardrails as Safety, Lifetime, Ownership, Safelist,
@@ -446,6 +440,9 @@ async fn validate_manual_flowspec_on(
     .map_err(AdmissionFailure::at(Lifetime))?;
     let rule = super::flowspec_rule_for_admission(state, &mut mitigation)
         .map_err(AdmissionFailure::at(Capability))?;
+    if let Some(turn) = turn {
+        turn.ensure().map_err(AdmissionFailure::at(Capability))?;
+    }
     state
         .announcer
         .register_scope(rule.nlri.scope.as_ref())
@@ -492,7 +489,7 @@ pub async fn preview_manual_flowspec(
             .clone()
             .for_bounded_reads(deadline)
             .map_err(AdmissionFailure::at(FlowSpecAdmissionCheck::Ownership))?;
-        validate_manual_flowspec_on(&state, prepared, repo.as_ref())
+        validate_manual_flowspec_on(&state, prepared, repo.as_ref(), None)
             .await
             .map(|_| ())
     })
@@ -1156,10 +1153,15 @@ mod tests {
                 .await
                 .ok()
                 .unwrap();
-                let mut mitigation = validate_manual_flowspec(&fixture.state, prepared)
-                    .await
-                    .ok()
-                    .unwrap();
+                let mut mitigation = validate_manual_flowspec_on(
+                    &fixture.state,
+                    prepared,
+                    fixture.state.repo.as_ref(),
+                    None,
+                )
+                .await
+                .ok()
+                .unwrap();
                 mitigation.activate();
                 fixture.repo.insert_mitigation(&mitigation).await.unwrap();
             }
@@ -1188,10 +1190,15 @@ mod tests {
         .await
         .ok()
         .unwrap();
-        let mut historical = validate_manual_flowspec(&fixture.state, prepared)
-            .await
-            .ok()
-            .unwrap();
+        let mut historical = validate_manual_flowspec_on(
+            &fixture.state,
+            prepared,
+            fixture.state.repo.as_ref(),
+            None,
+        )
+        .await
+        .ok()
+        .unwrap();
         historical.action_type = ActionType::Blackhole;
         historical.status = MitigationStatus::Withdrawn;
         fixture.repo.insert_mitigation(&historical).await.unwrap();
@@ -1223,10 +1230,15 @@ mod tests {
         .await
         .ok()
         .unwrap();
-        let mut mitigation = validate_manual_flowspec(&fixture.state, prepared)
-            .await
-            .ok()
-            .unwrap();
+        let mut mitigation = validate_manual_flowspec_on(
+            &fixture.state,
+            prepared,
+            fixture.state.repo.as_ref(),
+            None,
+        )
+        .await
+        .ok()
+        .unwrap();
         mitigation.activate();
         fixture.repo.insert_mitigation(&mitigation).await.unwrap();
         crate::domain::request_withdrawal(
@@ -1421,7 +1433,12 @@ mod tests {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
             .await;
-        let labels = ["unknown", "TtlOutOfBounds", "NewMitigationRateExceeded"];
+        let labels = [
+            "unknown",
+            "InvalidSourceOnly",
+            "TtlOutOfBounds",
+            "NewMitigationRateExceeded",
+        ];
         let values = || {
             labels.map(|label| {
                 crate::observability::metrics::GUARDRAIL_REJECTIONS
@@ -1430,7 +1447,7 @@ mod tests {
             })
         };
         for (failure, expected_label) in [
-            ("guardrail_read", Some("unknown")),
+            ("guardrail_read", None),
             ("ttl", Some("TtlOutOfBounds")),
             ("cap", Some("TtlOutOfBounds")),
             ("rate", Some("NewMitigationRateExceeded")),
@@ -1587,6 +1604,19 @@ mod tests {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
             .await;
+        let labels = [
+            "unknown",
+            "InvalidSourceOnly",
+            "Safelisted",
+            "SrcPrefixNotAllowed",
+        ];
+        let counts = || {
+            labels.map(|label| {
+                crate::observability::metrics::GUARDRAIL_REJECTIONS
+                    .with_label_values(&[label])
+                    .get()
+            })
+        };
         for case in [
             "scope",
             "optin",
@@ -1647,9 +1677,29 @@ mod tests {
                     .unwrap();
                 fixture.seeded_safelist.fetch_add(1, SeqCst);
             }
+            let before = counts();
+            fixture.post("/v1/vpn/source-rules/preview", &body).await;
+            assert_eq!(counts(), before, "preview changed counters: {case}");
             let (status, result) = fixture.post("/v1/vpn/source-rules", &body).await;
             assert!(status.is_client_error(), "{case}: {status} {result}");
             fixture.assert_no_mutations().await;
+            let refused = match case {
+                "optin" | "own" | "infrastructure" | "prefix" | "ttl-zero" | "ttl-long"
+                | "family" => {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {result}");
+                    Some("InvalidSourceOnly")
+                }
+                "safelist" | "configured-safelist" => Some("Safelisted"),
+                "source-optin" => Some("SrcPrefixNotAllowed"),
+                _ => None,
+            };
+            for (index, label) in labels.iter().enumerate() {
+                assert_eq!(
+                    counts()[index],
+                    before[index] + f64::from(u8::from(Some(*label) == refused)),
+                    "{case}: {label}"
+                );
+            }
         }
     }
 

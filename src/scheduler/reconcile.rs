@@ -516,11 +516,13 @@ impl ReconciliationLoop {
             Some(turn.held()),
         )
         .await?;
-        if actor == crate::domain::SAFELIST_RECHECK_ACTOR {
+        // After a lost commit reply the saved request can have another actor.
+        let safelisted = request.withdrawn_metric_reason() == "safelisted";
+        if safelisted {
             tracing::warn!(
                 mitigation_id = %row.mitigation_id,
                 operation_id = %request.operation_id,
-                actor = %actor,
+                actor = %request.actor,
                 "mitigation destination safelisted after admission; withdrawing"
             );
         }
@@ -536,7 +538,7 @@ impl ReconciliationLoop {
         )
         .await?;
         turn.ensure()?;
-        if actor == crate::domain::SAFELIST_RECHECK_ACTOR {
+        if safelisted {
             crate::observability::metrics::MITIGATIONS_WITHDRAWN
                 .with_label_values(&[withdrawn.action_type.as_str(), &withdrawn.pop, "safelisted"])
                 .inc();
@@ -4629,6 +4631,68 @@ mod tests {
             assert_eq!(counter(reason), before + 1.0, "{actor_type}");
             assert_eq!(counter(other), untouched, "{actor_type}");
         }
+        // A recheck that finds another actor's saved request, after a lost commit
+        // reply, reports that request and not its own reason. An operator or a
+        // detector may have the recheck's name.
+        let recheck = crate::domain::SAFELIST_RECHECK_ACTOR;
+        let mut reported = Vec::new();
+        for (prefix, actor_type, saved, source, caller) in [
+            (
+                "192.0.2.76/32",
+                "system",
+                recheck,
+                None,
+                "inventory-recheck",
+            ),
+            (
+                "192.0.2.77/32",
+                "system",
+                "inventory-recheck",
+                None,
+                recheck,
+            ),
+            ("192.0.2.78/32", "operator", recheck, None, recheck),
+            ("192.0.2.79/32", "detector", recheck, Some(recheck), recheck),
+        ] {
+            let mitigation = action_mitigation(prefix, FlowSpecAction::discard());
+            repo.insert_mitigation(&mitigation).await.unwrap();
+            let mitigation = repo
+                .get_mitigation(mitigation.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut request =
+                WithdrawalRequest::new(&mitigation, false, actor_type, saved, "test".into(), true)
+                    .unwrap();
+            request.detector_source = source.map(Into::into);
+            repo.begin_withdrawal(&request, None).await.unwrap();
+            let logs = CapturedLogs::default();
+            let _capture = capture(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+            let before = counter("safelisted");
+            let turn = reconciler.fence.begin_turn().unwrap();
+            reconciler
+                .withdraw_unsafe_rule(repo.as_ref(), &mitigation, caller, "test".into(), &turn)
+                .await
+                .unwrap();
+            let warned = logs
+                .text()
+                .contains("destination safelisted after admission");
+            reported.push((prefix, counter("safelisted") - before, warned));
+        }
+        assert_eq!(
+            reported,
+            [
+                ("192.0.2.76/32", 1.0, true),
+                ("192.0.2.77/32", 0.0, false),
+                ("192.0.2.78/32", 0.0, false),
+                ("192.0.2.79/32", 0.0, false),
+            ]
+        );
     }
 
     #[tokio::test]

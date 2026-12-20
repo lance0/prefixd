@@ -1592,8 +1592,11 @@ impl RepositoryTrait for Repository {
     }
 
     async fn check_new_mitigation_rate(&self, pop: &str, max: u32) -> Result<()> {
-        Self::check_new_mitigation_rate_on(&mut *self.bounded_read_connection().await?, pop, max)
-            .await
+        self.read_phase("check_new_mitigation_rate", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            Self::check_new_mitigation_rate_on(&mut connection, pop, max).await
+        })
+        .await
     }
 
     async fn admit_mitigation(
@@ -1613,8 +1616,13 @@ impl RepositoryTrait for Repository {
         // Bound pool acquisition, lock wait, quota checks and insert. The server bounds also
         // limit residual work while SQLx drives rollback after cancellation. COMMIT stays
         // outside the deadline: once sent, cancelling it cannot prove the row was not kept.
-        let tx = tokio::time::timeout(Duration::from_secs(5), async {
-            let mut tx = self.write_transaction(5000, 5000).await?;
+        let tx = self
+            .prepare_write(
+                "admit_mitigation",
+                false,
+                "mitigation admission timed out",
+                async |db| {
+            let mut tx = db.write_transaction(5000, 5000).await?;
             // Fixed two-key namespace: prefixd / quota admission. This serializes only
             // new admissions; lifecycle updates and withdrawals do not take this lock.
             sqlx::query("SELECT pg_advisory_xact_lock(1886545528, 1903522164)")
@@ -1678,14 +1686,20 @@ impl RepositoryTrait for Repository {
             Self::insert_mitigation_on(&mut tx, m).await?;
             Self::record_ban_mitigation_on(&mut tx, m).await?;
             Ok::<_, PrefixdError>(tx)
-        }).await.map_err(|_| {
-            tracing::error!(
-                mitigation_id = %m.mitigation_id,
-                "mitigation admission timed out"
-            );
-            PrefixdError::Internal("mitigation admission timed out".into())
-        })??;
-        Self::commit_held(tx, fence).await
+                },
+            )
+            .await
+            .map_err(|error| {
+                if self.budget.is_none() && matches!(error, PrefixdError::Internal(_)) {
+                    tracing::error!(
+                        mitigation_id = %m.mitigation_id,
+                        "mitigation admission timed out"
+                    );
+                }
+                error
+            })?;
+        self.commit_prepared("admit_mitigation", m.mitigation_id, None, None, tx, fence)
+            .await
     }
 
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()> {
@@ -2093,35 +2107,44 @@ impl RepositoryTrait for Repository {
     }
 
     async fn count_active_flowspec_by_customer(&self, customer_id: &str) -> Result<u32> {
-        let mut connection = self.bounded_read_connection().await?;
-        let row: (i64,) = sqlx::query_as(
-            concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND customer_id = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE customer_id = $1 AND status IN ('pending','active','withdrawing'))"),
-        )
-        .bind(customer_id)
-        .fetch_one(&mut *connection)
-        .await?;
-        Ok(row.0 as u32)
+        self.read_phase("count_active_flowspec_by_customer", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row: (i64,) = sqlx::query_as(
+                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND customer_id = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE customer_id = $1 AND status IN ('pending','active','withdrawing'))"),
+            )
+            .bind(customer_id)
+            .fetch_one(&mut *connection)
+            .await?;
+            Ok(row.0 as u32)
+        })
+        .await
     }
 
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32> {
-        let mut connection = self.bounded_read_connection().await?;
-        let row: (i64,) = sqlx::query_as(
-            concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE pop = $1 AND status IN ('pending','active','withdrawing'))"),
-        )
-        .bind(pop)
-        .fetch_one(&mut *connection)
-        .await?;
-        Ok(row.0 as u32)
+        self.read_phase("count_active_flowspec_by_pop", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row: (i64,) = sqlx::query_as(
+                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND pop = $1 AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE pop = $1 AND status IN ('pending','active','withdrawing'))"),
+            )
+            .bind(pop)
+            .fetch_one(&mut *connection)
+            .await?;
+            Ok(row.0 as u32)
+        })
+        .await
     }
 
     async fn count_active_flowspec_global(&self) -> Result<u32> {
-        let mut connection = self.bounded_read_connection().await?;
-        let row: (i64,) = sqlx::query_as(
-            concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing'))"),
-        )
-        .fetch_one(&mut *connection)
-        .await?;
-        Ok(row.0 as u32)
+        self.read_phase("count_active_flowspec_global", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row: (i64,) = sqlx::query_as(
+                concat!("SELECT (SELECT COUNT(*) FROM mitigations WHERE action_type != 'blackhole' AND status IN ('active', 'escalated')) + (SELECT ", diversion_rules!(), " FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing'))"),
+            )
+            .fetch_one(&mut *connection)
+            .await?;
+            Ok(row.0 as u32)
+        })
+        .await
     }
 
     async fn count_active_detector_prefix_by_customer(&self, customer_id: &str) -> Result<u32> {

@@ -2,8 +2,9 @@
 
 ## Status
 
-Accepted 2026-12-20. Implemented for operator withdrawals, lifetime extensions
-and scheduler mutations. The other lifecycle paths remain design only.
+Accepted 2026-12-20. Implemented for manual FlowSpec, VPN destination,
+source-only and blackhole creation, operator withdrawals, lifetime extensions
+and scheduler mutations. The safelist path remains design only.
 
 ## Context
 
@@ -32,6 +33,33 @@ acquisition, transaction setup, lock waits, statements and fetching results.
 Pass the scoped repository through nested calls. Never restart the allowance
 on a retry or the next row. A failed read cannot establish that a rule has no
 owner, that a withdrawal is absent or that a quota has room.
+
+### Manual creation
+
+Manual FlowSpec, VPN destination and source-only creation get the full five
+seconds as their reserve is zero. Manual blackhole creation reserves the last
+second for the audit written after the speaker accepts the add. Ownership,
+safelist, FlowSpec quota and new-mitigation rate reads and admission
+preparation all spend the same budget. Detector creation and the preview keep
+their existing deadlines and do not take this budget.
+
+A failure before the admission commit sends nothing and saves nothing. After
+the admission commit, a later timeout is answered as a saved mitigation that
+may be active; refresh the mitigation and audit before retrying, and never
+assume the admission was absent. A confirmed owner mismatch still retires the
+row locally and answers `409`. A timeout during that local retirement is not a
+clean refusal: the row stays saved and active. If the withdrawal request was
+already saved, reconciliation finishes it locally without a speaker call. If
+it was not, the row is still wanted intent. Reconciliation reports the owner
+mismatch while the foreign rule exists and announces our rule if that rule
+disappears before the TTL ends. At expiry it records a request that includes
+a speaker delete under our own owner. rustbgpd refuses that delete while the
+foreign rule remains, so the request stays pending and the foreign rule stays
+in place.
+
+A post-admission safelist read failure sends nothing and retains blackhole
+intent as unconfirmed. A post-add audit timeout is logged as an unconfirmed
+audit and does not turn the accepted add into a failure.
 
 Keep stricter deadlines. Lifetime extension has five seconds from before it
 queues for the mutex through preparation. The scrubber's four-second pass
@@ -98,9 +126,11 @@ waits and the cost of ownership scans. Retrying does not raise the limit.
 
 A blocked query can now fail before the pool or server would have given up.
 Operators may see a storage error sooner. They should refresh the mitigation
-and audit before retrying an uncertain write. A failure does not undo an
-earlier commit in the same turn. Keep per-item results and distinguish a
-preparation timeout from a missing commit acknowledgment in logs.
+and audit before retrying an uncertain write, especially after a manual
+creation answered that the mitigation was saved or its outcome is unknown. A
+failure does not undo an earlier commit in the same turn. Keep per-item results
+and distinguish a preparation timeout from a missing commit acknowledgment in
+logs.
 
 A slow commit can still delay another writer. Speaker deadlines, retry policy,
 queue time and work outside the database also affect response time. No new

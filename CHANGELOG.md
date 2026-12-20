@@ -51,6 +51,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
+  database reads and write preparation.** Blackholes keep one second of that
+  for the audit after the add. COMMIT is not limited and can hold the lifecycle
+  lock longer. A timeout before COMMIT saves and sends nothing; a lost COMMIT
+  reply is reported as unknown. If the speaker refuses the add over route
+  ownership and retiring the saved mitigation fails, the `500` names that
+  mitigation; refresh it and its audit before retrying. For blackholes, a failed
+  safelist read after admission returns `202`, and a failed audit after an
+  accepted add keeps `201`. Detector creation and preview keep their existing
+  deadlines. In `prefixd_guardrail_rejections_total`, storage errors during
+  manual creation no longer count, and source-only refusals answered with `400`
+  count as `reason="InvalidSourceOnly"`; both were `unknown`. Update alerts that
+  match that label.
 - **Scheduler database waits are bounded per rule.** A slow lookup or write
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See

@@ -169,7 +169,8 @@ pub trait RepositoryTrait: Send + Sync {
     }
     /// One lifecycle acquisition. Bounds get_mitigation, active inventory,
     /// pending withdrawal lists and operations, safelist checks, victim history,
-    /// and preparation of begin/finish withdrawal, speaker audit and lifetime
+    /// FlowSpec quota and rate reads, mitigation admission preparation, and
+    /// preparation of begin/finish withdrawal, speaker audit and lifetime
     /// extension. A COMMIT is never part of a cancellable phase.
     fn for_lifecycle(
         self: Arc<Self>,
