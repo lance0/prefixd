@@ -18,6 +18,38 @@ order without repeats. Events keep the list as the detector sent it. Existing
 rules keep their original terms even when extended, so the controller can
 withdraw the exact route it announced. No database rewrite is needed.
 
+### Destination-port splitting and rates
+
+A detector ban whose selected playbook step is an explicit `discard` or `police`
+action with destination ports now splits the list into rules of at most
+`guardrails.max_ports` ports. prefixd selects the first eight distinct ports in
+the detector's reported order before intersecting with service `allowed_ports`;
+ports after the first eight are omitted by policy, with no backfill from the
+ninth after service filtering. An empty intersection still refuses, and
+`guardrails.max_ports: 0` refuses a nonempty list. Manual requests and static
+source-port lists are unchanged and still return `422` above the cap.
+
+For a `police` step, `rate_bps` is divided across the planned destination
+chunks. Each chunk gets the quotient rounded down to a positive exactly
+representable wire rate, and a refused chunk does not reallocate its share.
+Existing rules keep their original scope and rate when extended. New events or
+changed port lists can leave old chunks live while new ones are created, so
+rules from different events can together exceed one step rate; there is no
+cross-event rule or rate budget. Every chunk shares the existing quotas,
+creation rate, prefix safeguards and single ban database budget.
+
+Review scripts and dashboards that parse event responses. Rule outcomes now
+include destination chunks and each successful `police` rule's actual
+`rate_bps`; `/v1/events/batch` and generic webhook results include `rules[]`
+alongside single-event responses. `warning` and stored `outcome_reason` can now
+report omitted ports with
+`destination ports omitted by policy (first 8 distinct ports only): [..]`,
+partial destination-group admission, and any server-error notice appended to
+one string. Existing rules and events, including legacy destination lists above
+the current `max_ports`, are not rewritten and keep their scopes, rates and
+withdrawal intent; no migration is needed. No new router or FRR qualification
+is claimed; keep `max_ports` within what every receiving router accepts.
+
 ### Check webhook port formats
 
 Check `fields.top_dst_ports` and `fields.top_src_ports` against a real ban

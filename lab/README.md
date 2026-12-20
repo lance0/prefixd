@@ -43,7 +43,12 @@ path must be FRR's valid best path from the speaker. The steps are:
    reconciliation restores both active rules, and its
    `prefixd_reconciliation_repairs_total{status="success"}` counter rises by at least two.
 7. IPv6 discard: UDP/53 to 2001:db8:113::10/128.
-8. Withdraw everything. Both tables end empty.
+8. Report six UDP destination ports for 203.0.113.70 and 2001:db8:113::70.
+   Each report must yield a five-port rule and a one-port rule at 2.5 Mbit/s
+   each, without a session reset or change to the other mitigations.
+9. Unban both IPv4 rules together. Withdraw the IPv6 rules one at a time,
+   checking the remaining rule after the first withdrawal.
+10. Withdraw everything. Both tables end empty.
 
 On a mismatch, the step fails and prints a unified diff of the expected and
 observed rules. Run it locally with Docker and containerlab:
@@ -161,8 +166,8 @@ steps are:
    family. Near-miss expectations (another port set, an extra rule, no
    fragment rule) must not match.
 2. Detector unban withdraws both rules per family.
-3. Negative result: at the lab configuration's `max_ports: 8`, deliberately
-   above prefixd's default of 5, a 20-port report gives
+3. Negative result: restart prefixd with a copy of the configuration at
+   `max_ports: 8`, above the default of 5. A 20-port report gives
    8-value source-port rules. FRR 10.7.1 accepts at most five values per
    component, so it resets the session (NOTIFICATION 3/9), then the step
    unbans.

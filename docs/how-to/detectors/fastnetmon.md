@@ -410,7 +410,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 |------|------|---------|------------|
 | 202 | `accepted` with `mitigation_id` | mitigation created | `announcement_outcome` and speaker export state |
 | 202 | `extended` with `mitigation_id` | existing mitigation extended | — |
-| 202 | `warning` and `mitigation_id` | some rules are in place, others failed with a server error | the script logs `SUCCESS` and does not retry; create the missing rules by hand |
+| 202 | `warning` and `mitigation_id` | read `warning`: destination ports were omitted by policy, a destination split was partially admitted, or some rules failed with a server error | the script logs `SUCCESS` and does not retry; address the omitted ports or missing rules by hand, or with a new event ID |
 | 202 | `accepted` without `mitigation_id` | correlation threshold or source count not met | effective `correlation.yaml`, confidence, group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |

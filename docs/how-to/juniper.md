@@ -310,7 +310,7 @@ whole loop.
 | `accepted_no_mitigation` | The address is not in `inventory.yaml` |
 | `accepted_no_playbook` | No playbook handles this attack type. A name prefixd does not know gets a `422` that lists the valid ones |
 | `no allowed ports for service` | The inventory limits that address to certain ports |
-| `too many ports` | A rule takes at most 5 destination ports, and nothing is blocked |
+| `too many ports` | A manual or static rule takes at most 5 ports per list, and nothing is blocked; detector destination lists are split instead |
 | In prefixd, not in `inetflow.0` | Look for hidden routes with `show route table inetflow.0 hidden extensive`, then for `Prefix-limit dropped routes` in `show bgp neighbor 198.51.100.10` |
 | Hidden: `Rejected by import policy` | The block is missing from the router's policy |
 | Hidden: `Flow-route fails validation` | The `no-validate` line is missing for that family |

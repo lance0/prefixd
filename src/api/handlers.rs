@@ -204,8 +204,8 @@ pub struct EventResponse {
     /// Omitted when no rule was evaluated.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<EventRuleOutcome>,
-    /// Present when a ban created or extended at least one rule and another one
-    /// failed with a server error. Says how many, and what a resend does.
+    /// Partial destination coverage, ports omitted by policy, or an unconfirmed
+    /// admission. Resend advice applies only to unconfirmed rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -246,6 +246,9 @@ pub struct EventRuleOutcome {
     pub scope_hash: String,
     pub scope: MatchCriteria,
     pub action_type: ActionType,
+    /// Actual police rate, including the original rate of an extended rule.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_bps: Option<u64>,
     /// The exhausted quota, when this rule was refused by an active quota.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_type: Option<String>,
@@ -2175,6 +2178,7 @@ async fn admit_ban(
         Err(
             error @ PrefixdError::GuardrailViolation(
                 GuardrailError::NoAllowedPorts
+                | GuardrailError::TooManyPorts { .. }
                 | GuardrailError::DestinationPortsRequired
                 | GuardrailError::InvalidAction(_),
             ),
@@ -2188,6 +2192,9 @@ async fn admit_ban(
                 }
                 PrefixdError::GuardrailViolation(GuardrailError::DestinationPortsRequired) => {
                     "DestinationPortsRequired"
+                }
+                PrefixdError::GuardrailViolation(GuardrailError::TooManyPorts { .. }) => {
+                    "TooManyPorts"
                 }
                 _ => "InvalidAction",
             };
@@ -2758,6 +2765,7 @@ async fn admit_ban(
                     scope_hash: scope_hash.clone(),
                     scope: scope.clone(),
                     action_type: existing.action_type,
+                    rate_bps: existing.action_params.rate_bps,
                     quota_type: None,
                     mitigation_id: Some(existing.mitigation_id),
                     reason: None,
@@ -2824,6 +2832,7 @@ async fn admit_ban(
                 scope_hash: scope_hash.clone(),
                 scope: scope.clone(),
                 action_type,
+                rate_bps: mitigation.action_params.rate_bps,
                 quota_type: None,
                 mitigation_id: Some(mitigation.mitigation_id),
                 reason: None,
@@ -2899,6 +2908,7 @@ async fn admit_ban(
                     scope_hash,
                     scope,
                     action_type,
+                    rate_bps: None,
                     quota_type,
                     mitigation_id: None,
                     reason: Some(public_reason),
@@ -2943,7 +2953,7 @@ async fn admit_ban(
         .map(PrefixdError::public_message)
         .collect();
     let missing_rules = causes.len();
-    let (outcome_reason, warning) = if missing_rules > 0 {
+    let mut warning = if missing_rules > 0 {
         // An event without an ID has no duplicate, so its resend is admitted.
         let remedy = if event.external_event_id.is_some() {
             "the missing rules are not created by a resend of the same event; create them by hand or send a new event ID"
@@ -2960,13 +2970,48 @@ async fn admit_ban(
             ?causes,
             "partial ban admission after a server error: {notice}"
         );
-        let reason = match first_reason {
-            Some(base) => format!("{base}; {notice}"),
-            None => notice.clone(),
-        };
-        (Some(reason), Some(notice))
+        Some(notice)
     } else {
-        (first_reason, None)
+        None
+    };
+    if !decision.omitted_dst_ports.is_empty()
+        || (!errors.is_empty() && rules.iter().any(|rule| !rule.scope.dst_ports.is_empty()))
+    {
+        let mut parts = Vec::new();
+        let mut refusals = errors.iter();
+        for rule in &rules {
+            let status = match rule.outcome {
+                RuleOutcome::Created => "created",
+                RuleOutcome::Extended => "extended",
+                RuleOutcome::Rejected
+                    if refusals
+                        .next()
+                        .is_some_and(|e| e.status_code().is_server_error()) =>
+                {
+                    "unconfirmed"
+                }
+                RuleOutcome::Rejected => "refused",
+            };
+            parts.push(format!("{status} {:?}", rule.scope.dst_ports));
+        }
+        let mut coverage = format!("destination ports: {}", parts.join(", "));
+        if let Some(notice) = warning {
+            coverage.push_str("; ");
+            coverage.push_str(&notice);
+        }
+        if !decision.omitted_dst_ports.is_empty() {
+            coverage.push_str(&format!(
+                "; destination ports omitted by policy (first {} distinct ports only): {:?}",
+                crate::policy::MAX_DETECTOR_DESTINATIONS,
+                decision.omitted_dst_ports
+            ));
+        }
+        warning = Some(coverage);
+    }
+    let outcome_reason = match (first_reason, &warning) {
+        (Some(reason), Some(notice)) => Some(format!("{reason}; {notice}")),
+        (reason, None) => reason,
+        (None, notice) => notice.clone(),
     };
 
     trace.outcome = Some(EventOutcomeRecord::new(
@@ -4234,10 +4279,12 @@ pub struct BatchEventResult {
     /// Every mitigation the event created, extended or withdrew; see `EventResponse`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mitigation_ids: Vec<Uuid>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<EventRuleOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// Present when a ban created or extended at least one rule and another one
-    /// failed with a server error. Says how many, and what a resend does.
+    /// Partial destination coverage, ports omitted by policy, or an unconfirmed
+    /// admission. Resend advice applies only to unconfirmed rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     warning: Option<String>,
 }
@@ -4313,6 +4360,7 @@ pub async fn ingest_events_batch(
                     status: "rejected".to_string(),
                     mitigation_id: None,
                     mitigation_ids: Vec::new(),
+                    rules: Vec::new(),
                     error: Some(error.to_string()),
                     warning: None,
                 });
@@ -4341,6 +4389,7 @@ pub async fn ingest_events_batch(
                 status: "rejected".to_string(),
                 mitigation_id: None,
                 mitigation_ids: Vec::new(),
+                rules: Vec::new(),
                 error: Some(err.public_message()),
                 warning: None,
             });
@@ -4358,6 +4407,7 @@ pub async fn ingest_events_batch(
                 status: "rejected".to_string(),
                 mitigation_id: None,
                 mitigation_ids: Vec::new(),
+                rules: Vec::new(),
                 error: Some("source exceeds maximum length".into()),
                 warning: None,
             });
@@ -4383,6 +4433,7 @@ pub async fn ingest_events_batch(
                     status: resp.status,
                     mitigation_id: resp.mitigation_id,
                     mitigation_ids: resp.mitigation_ids,
+                    rules: resp.rules,
                     error: None,
                     warning: resp.warning,
                 });
@@ -4397,6 +4448,7 @@ pub async fn ingest_events_batch(
                     status: "rejected".to_string(),
                     mitigation_id: None,
                     mitigation_ids: Vec::new(),
+                    rules: Vec::new(),
                     error: Some(err.public_message()),
                     warning: None,
                 });
