@@ -158,7 +158,11 @@ Safety limits that prevent accidental broad impact.
 - **Mandatory TTL** - Every mitigation must have an expiration
 - **Min/max bounds** - Configurable `min_ttl_seconds` and `max_ttl_seconds`
 - **Auto-expiry** - The running reconciliation loop requests withdrawal and
-  retries failed cleanup; the speaker has no controller TTL lease
+  retries failed cleanup. The shipped rustbgpd config enables
+  `bgp.rustbgpd.leased_flowspec` (and `blackhole.leased` is available on
+  rustbgpd), so rustbgpd withdraws leased rules within one lease if prefixd
+  stops; unleased rules, including every GoBGP rule, still require the running
+  controller to withdraw them
 
 ### Quotas
 
