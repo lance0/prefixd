@@ -1,0 +1,157 @@
+use super::{
+    BUNDLE, Command, Evidence, Failure, MANIFEST, Operational, Path, REPO, Refused, capture, fs,
+};
+
+const ISSUER: &str = "https://token.actions.githubusercontent.com";
+const REQUIRED: Failure = Refused("install cosign 3.1.6; no other version is accepted");
+
+fn cosign() -> Command {
+    // Do not inherit alternate Sigstore authorities, flags or API credentials.
+    let mut cmd = Command::new("cosign");
+    cmd.env_clear();
+    for key in ["PATH", "HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    cmd
+}
+
+fn require_version(bytes: &[u8]) -> Result<(), Failure> {
+    #[derive(serde::Deserialize)]
+    struct Version {
+        #[serde(rename = "gitVersion")]
+        version: String,
+    }
+    match serde_json::from_slice::<Version>(bytes) {
+        Ok(v) if v.version == "v3.1.6" => Ok(()),
+        _ => Err(REQUIRED),
+    }
+}
+
+fn claims(cmd: &mut Command, event: &str, reference: &str, commit: &str) {
+    cmd.args([
+        "--certificate-oidc-issuer",
+        ISSUER,
+        "--certificate-github-workflow-repository",
+        REPO,
+        "--certificate-github-workflow-name",
+        "Release",
+        "--certificate-github-workflow-sha",
+        commit,
+        "--certificate-github-workflow-trigger",
+        event,
+        "--certificate-github-workflow-ref",
+        reference,
+        "--certificate-identity",
+        &format!("https://github.com/{REPO}/.github/workflows/release.yml@{reference}"),
+    ]);
+}
+
+fn snapshot(dir: &Path, name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, Failure> {
+    let file = dir.join(name);
+    fs::write(&file, bytes).map_err(|_| Operational("cannot stage release evidence"))?;
+    Ok(file)
+}
+
+pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Result<(), Failure> {
+    let mut version = cosign();
+    version.args(["version", "--json"]);
+    require_version(&capture(version).await.map_err(|_| REQUIRED)?)?;
+    // Use the same bytes for parsing and verification, even on a mutable mount.
+    let dir =
+        tempfile::tempdir().map_err(|_| Operational("cannot create verification directory"))?;
+    let manifest = snapshot(dir.path(), MANIFEST, &evidence.manifest)?;
+    let bundle = snapshot(dir.path(), BUNDLE, &evidence.bundle)?;
+    let root = evidence
+        .root
+        .as_deref()
+        .map(|data| snapshot(dir.path(), "trusted_root.json", data))
+        .transpose()?;
+    for (event, reference) in [
+        ("workflow_run", "refs/heads/main"),
+        ("push", &format!("refs/tags/{tag}")),
+    ] {
+        let mut cmd = cosign();
+        cmd.args(["verify-blob", "--bundle"]).arg(&bundle);
+        if let Some(root) = &root {
+            cmd.arg("--trusted-root").arg(root);
+        }
+        claims(&mut cmd, event, reference, commit);
+        cmd.arg(&manifest);
+        match capture(cmd).await {
+            Ok(_) => return Ok(()),
+            Err("command failed") => continue,
+            Err(_) => return Err(Operational("cosign did not complete verification")),
+        }
+    }
+    Err(Refused(
+        "signature, trusted root or required Release workflow identity claims invalid",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_cosign_version() {
+        assert_eq!(require_version(br#"{"gitVersion":"v3.1.6"}"#), Ok(()));
+        for value in ["v3.1.60", "v3.1.6-rc1", "v3.1.5", ""] {
+            assert_eq!(
+                require_version(format!(r#"{{"gitVersion":"{value}"}}"#).as_bytes()),
+                Err(REQUIRED)
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires independently installed cosign 3.1.6"]
+    async fn recorded_certificate_rejects_each_wrong_claim() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let release = fixtures.join("update");
+        let manifest = release.join(MANIFEST);
+        let signed = super::super::policy::parse(&fs::read(&manifest).unwrap(), "v0.30.0").unwrap();
+        let mut flags = cosign();
+        claims(
+            &mut flags,
+            "workflow_run",
+            "refs/heads/main",
+            &signed.release.commit,
+        );
+        let verify = |wrong: &str| {
+            let mut cmd = cosign();
+            cmd.args(["verify-blob", "--bundle"])
+                .arg(release.join(BUNDLE))
+                .arg("--trusted-root")
+                .arg(fixtures.join("update-trust/trusted-root.json"));
+            let mut replaced = wrong.is_empty();
+            let mut args = flags.as_std().get_args();
+            while let Some(flag) = args.next() {
+                let value = args.next().unwrap();
+                cmd.arg(flag);
+                if flag == wrong {
+                    cmd.arg("mismatched");
+                    replaced = true;
+                } else {
+                    cmd.arg(value);
+                }
+            }
+            assert!(replaced, "required claim omitted: {wrong}");
+            cmd.arg(&manifest);
+            capture(cmd)
+        };
+        verify("").await.unwrap();
+        for flag in [
+            "--certificate-identity",
+            "--certificate-oidc-issuer",
+            "--certificate-github-workflow-trigger",
+            "--certificate-github-workflow-ref",
+            "--certificate-github-workflow-name",
+            "--certificate-github-workflow-repository",
+            "--certificate-github-workflow-sha",
+        ] {
+            assert_eq!(verify(flag).await, Err("command failed"), "{flag}");
+        }
+    }
+}

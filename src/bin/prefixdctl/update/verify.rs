@@ -1,0 +1,326 @@
+//! Verify immutable release evidence before printing any operator instructions.
+use super::{LIMIT, OutputFormat, version};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    process::{ExitCode, Stdio},
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+
+#[path = "verify/policy.rs"]
+mod policy;
+#[path = "verify/signature.rs"]
+mod signature;
+
+const MANIFEST: &str = "prefixd-release-manifest.json";
+const BUNDLE: &str = "prefixd-release-manifest.sigstore.json";
+const REPO: &str = "lance0/prefixd";
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    /// Stable release tag, including the leading v
+    #[arg(long)]
+    to: String,
+    /// Installed stable version without a leading v
+    #[arg(long)]
+    from_version: String,
+    /// Read the manifest and bundle locally instead of downloading them
+    #[arg(long)]
+    bundle_dir: Option<PathBuf>,
+    /// Independent Sigstore trusted_root.json for offline verification
+    #[arg(long, requires = "bundle_dir")]
+    trusted_root: Option<PathBuf>,
+    /// Independent JSON object mapping release tags to full source commit IDs
+    #[arg(long, requires = "bundle_dir")]
+    tags: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct Report {
+    status: &'static str,
+    reason: &'static str,
+    signature: &'static str,
+    tag: &'static str,
+    hop: &'static str,
+    schema: String,
+    speaker: String,
+    platform: String,
+    host: String,
+    plan: Vec<String>,
+}
+
+impl Report {
+    fn new() -> Self {
+        Self {
+            status: "not checked",
+            reason: "",
+            signature: "not checked",
+            tag: "not checked",
+            hop: "not checked",
+            schema: "unknown".into(),
+            speaker: "unknown".into(),
+            platform: "unknown".into(),
+            host: "unknown".into(),
+            plan: Vec::new(),
+        }
+    }
+
+    fn print(&self, format: OutputFormat) {
+        if matches!(format, OutputFormat::Json) {
+            println!(
+                "{}",
+                serde_json::to_string(self).expect("serializable verification report")
+            );
+            return;
+        }
+        println!("{}: {}", self.status, self.reason);
+        println!(
+            "Signature: {}\nTag: {}\nHop: {}\nSchema: {}\nSpeaker: {}\nPlatform: {}\nHost: {}",
+            self.signature, self.tag, self.hop, self.schema, self.speaker, self.platform, self.host
+        );
+        for step in &self.plan {
+            println!("{step}");
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    Refused(&'static str),
+    Incomplete(&'static str),
+    Operational(&'static str),
+    Transport,
+    Usage,
+}
+use Failure::*;
+
+impl Failure {
+    fn outcome(self) -> (u8, &'static str, &'static str) {
+        match self {
+            Refused(reason) => (7, "refused", reason),
+            Incomplete(reason) => (8, "incomplete verification", reason),
+            Operational(reason) => (1, "error", reason),
+            Transport => (3, "error", "release download failed in transport"),
+            Usage => (2, "usage", "expected --to vX.Y.Z and --from-version A.B.C"),
+        }
+    }
+}
+
+// Never relay child output or stderr: even a diagnostic can include credentials.
+async fn capture(mut cmd: Command) -> Result<Vec<u8>, &'static str> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "command unavailable")?;
+    let mut pipe = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take(LIMIT as u64 + 1);
+    timeout(Duration::from_secs(20), async {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "command output unavailable")?;
+        if bytes.len() > LIMIT {
+            return Err("command output too large");
+        }
+        if !child.wait().await.is_ok_and(|status| status.success()) {
+            return Err("command failed");
+        }
+        Ok(bytes)
+    })
+    .await
+    .map_err(|_| "command timed out")?
+}
+
+fn local(path: &Path) -> Option<Vec<u8>> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take(LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= LIMIT && !bytes.is_empty()).then_some(bytes)
+}
+
+fn independent(dir: &Path, path: Option<&Path>) -> Option<Vec<u8>> {
+    let path = path?.canonicalize().ok()?;
+    if path.starts_with(dir.canonicalize().ok()?) {
+        return None;
+    }
+    local(&path)
+}
+
+fn release_http() -> Result<reqwest::Client, Failure> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .user_agent("prefixdctl")
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::limited(4))
+        .build()
+        .map_err(|_| Operational("cannot initialize release HTTPS client"))
+}
+
+async fn download(request: reqwest::RequestBuilder) -> Result<Vec<u8>, Failure> {
+    let mut response = request.send().await.map_err(|_| Transport)?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(Refused("release manifest or signature missing"));
+    }
+    if !response.status().is_success() {
+        return Err(Operational("release server returned an error"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Transport)? {
+        if chunk.len() > LIMIT - bytes.len() {
+            return Err(Refused("release evidence exceeds 1 MiB"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+struct Evidence {
+    manifest: Vec<u8>,
+    bundle: Vec<u8>,
+    root: Option<Vec<u8>>,
+    commit: Option<String>,
+}
+
+impl Evidence {
+    async fn load(args: &Args, tag: &str) -> Result<Self, Failure> {
+        if let Some(dir) = &args.bundle_dir {
+            let manifest =
+                local(&dir.join(MANIFEST)).ok_or(Refused("missing or invalid release manifest"))?;
+            let bundle =
+                local(&dir.join(BUNDLE)).ok_or(Refused("missing or invalid signature bundle"))?;
+            let root = independent(dir, args.trusted_root.as_deref()).ok_or(Incomplete(
+                "supply --trusted-root outside the release directory",
+            ))?;
+            let commit = independent(dir, args.tags.as_deref()).and_then(|data| {
+                let mut tags: std::collections::BTreeMap<String, String> =
+                    serde_json::from_slice(&data).ok()?;
+                tags.remove(tag)
+            });
+            return Ok(Self {
+                manifest,
+                bundle,
+                root: Some(root),
+                commit,
+            });
+        }
+        let http = release_http()?;
+        let base = format!("https://github.com/{REPO}/releases/download/{tag}");
+        let (manifest, bundle) = tokio::try_join!(
+            download(http.get(format!("{base}/{MANIFEST}"))),
+            download(http.get(format!("{base}/{BUNDLE}")))
+        )?;
+        #[derive(Deserialize)]
+        struct Commit {
+            sha: String,
+        }
+        let url = format!("https://api.github.com/repos/{REPO}/commits/refs/tags/{tag}");
+        let commit = download(http.get(url))
+            .await
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Commit>(&data).ok())
+            .map(|c| c.sha);
+        Ok(Self {
+            manifest,
+            bundle,
+            root: None,
+            commit,
+        })
+    }
+}
+
+fn binding(commit: Option<&str>, signed: &str) -> Result<(), Failure> {
+    let Some(commit) = commit.filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    else {
+        return Err(Incomplete(
+            "cannot confirm tag-to-commit mapping; offline supply independent --tags",
+        ));
+    };
+    if commit != signed {
+        return Err(Refused("tag resolves to a different commit"));
+    }
+    Ok(())
+}
+
+async fn authenticate(
+    args: &Args,
+    tag: &str,
+    report: &mut Report,
+) -> Result<policy::Manifest, Failure> {
+    report.signature = "not verified";
+    let evidence = Evidence::load(args, tag).await?;
+    let manifest = policy::parse(&evidence.manifest, tag).map_err(Refused)?;
+    signature::verify(&evidence, tag, &manifest.release.commit).await?;
+    report.signature = "verified";
+    report.tag = "unconfirmed";
+    binding(evidence.commit.as_deref(), &manifest.release.commit)?;
+    report.tag = "verified";
+    Ok(manifest)
+}
+
+fn hop<'a>(manifest: &'a policy::Manifest, from: &str) -> Result<&'a policy::Upgrade, Failure> {
+    manifest
+        .upgrades
+        .iter()
+        .find(|u| u.from == from)
+        .ok_or(Refused("no signed direct upgrade from this version"))
+}
+
+fn versions(args: &Args) -> Result<(), Failure> {
+    let from = version(&args.from_version).ok_or(Usage)?;
+    let to = args.to.strip_prefix('v').and_then(version).ok_or(Usage)?;
+    if from >= to {
+        return Err(Refused("target version must increase"));
+    }
+    Ok(())
+}
+
+async fn check(args: &Args, report: &mut Report) -> Result<(), Failure> {
+    versions(args)?;
+    let manifest = authenticate(args, &args.to, report).await?;
+    report.hop = "unlisted";
+    let upgrade = hop(&manifest, &args.from_version)?;
+    report.hop = "listed";
+    let m = &upgrade.migration;
+    report.schema = format!(
+        "{} → {} ({}); observed unknown",
+        m.schema_before, m.schema_after, m.kind
+    );
+    report.speaker = format!(
+        "rustbgpd minimum {}; observed unknown",
+        manifest.speaker.rustbgpd.minimum_version
+    );
+    report.plan.push(upgrade.guide.clone());
+    Ok(())
+}
+
+pub(crate) async fn run(args: Args, format: OutputFormat) -> ExitCode {
+    let mut report = Report::new();
+    let (code, status, reason) = match check(&args, &mut report).await {
+        Ok(()) => (
+            7,
+            "manual only",
+            "no signed image-only Compose qualification",
+        ),
+        Err(error) => error.outcome(),
+    };
+    report.status = status;
+    report.reason = reason;
+    report.print(format);
+    ExitCode::from(code)
+}

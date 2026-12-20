@@ -1,4 +1,6 @@
-//! Advisory release checks. No authenticated controller client or installation path.
+//! Advisory checks and read-only signed release verification.
+#[path = "update/verify.rs"]
+pub(super) mod verify;
 use super::{CliError, OutputFormat};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};

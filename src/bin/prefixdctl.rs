@@ -151,6 +151,8 @@ enum Commands {
 enum UpdateCommands {
     /// Check GitHub for a stable release; print notes and upgrade steps without installing
     Check,
+    /// Verify a signed release and its direct upgrade path without installing
+    Verify(update::verify::Args),
 }
 
 #[derive(Subcommand)]
@@ -1282,6 +1284,9 @@ async fn main() -> ExitCode {
 
     let result = async {
         match command {
+            Commands::Update(UpdateCommands::Verify(args)) => {
+                return Ok(update::verify::run(args, format).await);
+            }
             Commands::Scrubbers(command) => cmd_scrubbers(&client(cli.api)?, command).await,
             Commands::Diversions(command) => cmd_diversions(&client(cli.api)?, command).await,
             Commands::Status => cmd_status(&client(cli.api)?, format).await,
@@ -1328,12 +1333,13 @@ async fn main() -> ExitCode {
                 )
                 .await
             }
-        }
+        }?;
+        Ok::<_, CliError>(ExitCode::SUCCESS)
     }
     .await;
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("error: {}", e);
             e.exit_code()
