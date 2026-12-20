@@ -26,15 +26,28 @@ export function BgpSessionStatus() {
   const daemon = error ? undefined : health?.speaker?.daemon
   const daemonAvailable = daemon?.status === "observed" && !stale
 
+  const observed = error || stale ? undefined : health
+  const router = observed?.router_sessions
+  const routerConfigured = router?.configured ?? 0
+  const routerDisabled = router?.disabled ?? 0
+  const routerEnabled = Math.max(0, routerConfigured - routerDisabled)
+  const routerEstablished = router?.established ?? 0
+  const routerDown = router?.down ?? []
+
   const status = error ? "error"
     : stale ? "stale"
     : !health ? "loading"
-    : health.speaker?.capabilities.peer_observer === false || health.gobgp.status === "unsupported" ? "unsupported"
-    : health.gobgp.status !== "connected" ? "error"
-    : Object.keys(health.bgp_sessions).length === 0 ? "no peers"
-    : health.bgp_session_up ? "up" : "down"
+    : router
+      ? router.status === "unknown" ? "unknown"
+      : router.status === "error" ? "error"
+      : router.status === "no_peers" ? "no peers"
+      : routerEnabled === 0 ? "disabled"
+      : routerEnabled === routerEstablished && routerDown.length === 0 ? "up" : "down"
+      : health.speaker?.capabilities.peer_observer === false || health.gobgp.status === "unsupported" ? "unsupported"
+      : health.gobgp.status !== "connected" ? "error"
+      : Object.keys(health.bgp_sessions).length === 0 ? "no peers"
+      : health.bgp_session_up ? "up" : "down"
 
-  const observed = error || stale ? undefined : health
   const peers = observed ? Object.values(observed.bgp_sessions) : []
   const established = peers.filter(state => state === "established").length
 
@@ -57,8 +70,18 @@ export function BgpSessionStatus() {
       ) : (
         <>
           <span className="text-muted-foreground">
-            Sessions <span className="text-foreground tabular-nums">{status === "unsupported" || status === "error" || status === "stale" ? "unavailable" : `${established}/${peers.length} established`}</span>
+            Sessions <span className="text-foreground tabular-nums">{status === "unsupported" || status === "unknown" || status === "error" || status === "stale" ? "unavailable" : router ? `${routerEstablished}/${routerEnabled} established${routerDisabled > 0 ? ` (${routerDisabled} disabled)` : ""}` : `${established}/${peers.length} established`}</span>
           </span>
+          {router?.status === "observed" && routerEnabled > 0 && routerEstablished === 0 && (
+            <span role="status" className="text-destructive">No router session established</span>
+          )}
+          {router?.status === "observed" && routerDown.length > 0 && (
+            <span className="text-muted-foreground">
+              Not connected: <span className="text-foreground">{routerDown.map(peer => `${peer.description?.trim() || peer.peer} (${peer.state})`).join(", ")}</span>
+            </span>
+          )}
+          {router?.status === "unknown" && <span role="status" className="text-muted-foreground">Router session state unknown</span>}
+          {router?.status === "error" && <span role="status" className="text-destructive">Router session state unavailable</span>}
           <span className="text-muted-foreground">
             Daemon <span className={cn(daemonAvailable && "font-mono", daemonAvailable && daemon?.ready === false ? "text-destructive" : "text-foreground")}>{daemonAvailable ? daemon.version ?? "version unavailable" : daemon?.status === "unsupported" ? "unsupported" : "unavailable"}</span>
             {daemonAvailable && <>{" · up "}<span className="text-foreground tabular-nums">{daemon.uptime_seconds === null ? "unavailable" : formatControllerUptime(daemon.uptime_seconds)}</span>{" · "}<span className={daemon.ready === false ? "font-medium text-destructive" : undefined}>{daemon.ready === true ? "ready" : daemon.ready === false ? "not ready" : "readiness unavailable"}</span>{daemon.observed_at && <>{" · observed "}<time dateTime={daemon.observed_at} className="tabular-nums">{formatTime(daemon.observed_at)}</time></>}</>}

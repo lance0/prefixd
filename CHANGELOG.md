@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Accept the new ban status `paused`.** Scripts that read the status of a ban
   or the outcome of an event must treat it as received and not acted on, and must
   not resend it.
+- **[Review router session health](docs/how-to/upgrading.md#review-router-session-health).**
+  Active enforced controllers with active non-dry-run mitigations now report
+  `degraded` when any enabled router peer is not Established. Health detail
+  adds `router_sessions` and a stable `reasons` list; `prefixdctl status`
+  prints the reasons.
 - **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
@@ -77,6 +82,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself. Health detail and `prefixdctl status` show the pause, the Events page
   shows paused bans and can filter them, `prefixd_automation_paused` reports it,
   and a new alert fires after 30 minutes.
+- **Report router session gaps in health.** `/v1/health/detail` adds
+  `router_sessions` from the existing fresh bounded peer read and a stable
+  `reasons` list for every degraded condition. Active enforced non-dry-run
+  mitigations with any enabled peer not Established degrade health; disabled
+  peers are excluded and latch states are named. The dashboard banner and
+  `prefixdctl status` show down routers and "No router session established";
+  stale export evidence after a listed peer leaves Established uses the
+  existing historical degradation treatment. No new speaker read or paging
+  alert rule is added.
 - **Expire rules close to their TTL.** While active, a one-second expiry check
   withdraws this POP's due rules from the speaker without a full
   reconciliation. Normally they are withdrawn from the speaker within about two
@@ -98,6 +112,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Retention-only peers no longer affect `prefixd_bgp_session_up`.** The
+  scheduler excludes retention-only neighbor rows from its peer observation,
+  matching health.
 - **Detector bans can now create several rules instead of failing with `422`.**
   prefixd [splits the first eight distinct service-allowed ports](docs/reference/api.md#destination-ports-and-splitting)
   and divides the police rate across the rules. [Review quotas and alerts](docs/how-to/upgrading.md#destination-port-splitting-and-rates).

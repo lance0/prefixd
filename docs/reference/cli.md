@@ -176,6 +176,7 @@ prefixdctl status
 #   Automatic mitigations: active
 #
 # BGP Sessions:
+#   Router sessions: 2/2 established (0 disabled)
 #   ● 192.0.2.1 - established
 #   ● 192.0.2.2 - established
 ```
@@ -198,6 +199,18 @@ If the active count is unknown, `status` prints `Active Mitigations: unavailable
 and JSON reports `active_mitigations: null`.
 `Scrubber readiness: unavailable` means the enabled scrubber's profile
 read timed out, not that every profile is unready.
+
+When health is `degraded`, status prints one `Reason: <code>: <message>` line
+for each entry in the health response's stable `reasons` list (for example
+`router_session_down` when active rules reach no Established enabled router).
+`router_sessions` prints enabled/disabled/established counts and each down
+enabled peer's name or description and state, including latch states such as
+`max_prefix_latched`, `session_crash_latched` and `pfx_ct`. When enabled peers
+exist but none is Established, status prints `No router session established`.
+`unknown` and `error` router-session reads print distinct unavailable/unknown
+lines. The `-f json` output includes the additive `reasons` and
+`router_sessions` fields. A successful health read still exits 0 when status is
+`degraded`; exit codes describe request success, not health.
 
 ### Check for Updates
 

@@ -524,6 +524,25 @@ export interface PublicHealthResponse {
   auth_mode: string
 }
 
+export interface HealthReason {
+  code: string
+  message: string
+}
+
+export interface RouterDownPeer {
+  peer: string
+  state: string
+  description?: string
+}
+
+export interface RouterSessionsHealth {
+  status: "observed" | "no_peers" | "unknown" | "error"
+  configured?: number
+  disabled?: number
+  established?: number
+  down?: RouterDownPeer[]
+}
+
 export interface HealthResponse {
   status: string
   mode?: "dry-run" | "enforced"
@@ -596,6 +615,10 @@ export interface HealthResponse {
       unexported: ({ mitigation_id: string; prefix: string } & ExportWarning)[]
     }
   }
+  /** Stable degraded causes; empty unless status is degraded. */
+  reasons?: HealthReason[]
+  /** Configured router session summary from the same fresh peer read. */
+  router_sessions?: RouterSessionsHealth
   // True only after successful observation of at least one peer, all established.
   bgp_session_up: boolean
 }
@@ -746,10 +769,18 @@ export async function getHealth(): Promise<PublicHealthResponse> {
 export async function getHealthDetail(): Promise<HealthResponse> {
   const data = await fetchApi<Omit<HealthResponse, 'bgp_session_up'>>("/v1/health/detail")
   const sessions = Object.values(data.bgp_sessions ?? {})
+  const router = data.router_sessions
+
+  const bgpSessionUp = router
+    ? router.status === "observed"
+      && (router.configured ?? 0) - (router.disabled ?? 0) > 0
+      && (router.established ?? 0) === (router.configured ?? 0) - (router.disabled ?? 0)
+      && (router.down ?? []).length === 0
+    : data.gobgp.status === "connected" && sessions.length > 0 && sessions.every((s) => s === "established")
 
   return {
     ...data,
-    bgp_session_up: data.gobgp.status === "connected" && sessions.length > 0 && sessions.every((s) => s === "established"),
+    bgp_session_up: bgpSessionUp,
   }
 }
 
