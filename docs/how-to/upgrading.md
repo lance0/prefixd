@@ -18,6 +18,13 @@ order without repeats. Events keep the list as the detector sent it. Existing
 rules keep their original terms even when extended, so the controller can
 withdraw the exact route it announced. No database rewrite is needed.
 
+### Destination-port splitting and rates
+
+Detector bans that got `422 too many ports` and installed nothing can now get `202` and install
+up to `ceil(8 / max_ports)` rules (two quota slots by default, eight at `max_ports: 1`).
+Review alerts on `422`, `prefixd_guardrail_rejections_total{reason="TooManyPorts"}` and
+`prefixd_events_rejected_total{reason="guardrail"}`: these [split bans](../reference/api.md#destination-ports-and-splitting) no longer count as port-limit rejections.
+
 ### Check webhook port formats
 
 Check `fields.top_dst_ports` and `fields.top_src_ports` against a real ban
