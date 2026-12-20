@@ -10789,6 +10789,7 @@ async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_post
 
 /// An unban stored before migration 028 has no deferral set, and one that
 /// withdrew at once has an empty set. A later unban's deferral answers neither.
+#[cfg(feature = "test-utils")]
 #[tokio::test]
 async fn a_replay_without_its_own_deferral_is_a_conflict_postgres() {
     let f = hold_fixture(300, 600).await;
