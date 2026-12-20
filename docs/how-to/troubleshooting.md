@@ -188,7 +188,7 @@ completes on the first reconciliation pass after the speaker answers.
 
 ### Juniper (Junos / Junos Evolved)
 
-Verified with cJunosEvolved 25.4R1.13-EVO (PTX10002-36QDD).
+Tested on vJunos-router 25.4R1.12 with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run); earlier GoBGP lab report used cJunosEvolved 25.4R1.13-EVO.
 
 #### Check FlowSpec Routes
 
@@ -220,9 +220,12 @@ show route receive-protocol bgp 10.10.0.10 table inetflow.0
 
 **Open Message Error (subcode 7) - session won't establish:**
 
-This is the most common issue. Junos rejects the BGP session because GoBGP advertises
-`inet-unicast` alongside `inet-flow`. Junos sees the unicast capability as unsupported
-and sends a NOTIFICATION.
+The address families configured on the router and on the speaker must match. This
+error was seen when the Junos neighbor had only `family inet flow` while GoBGP
+advertised `inet-unicast` alongside `inet-flow`; with rustbgpd and all four
+families configured on the router (as in the
+[guarded Junos recipe](../reference/vendors.md#juniper-junos--guarded-recipe)),
+this did not happen.
 
 ```
 show log messages | match bgp
@@ -230,7 +233,9 @@ show log messages | match bgp
 # NOTIFICATION sent: code 2 subcode 7 (unsupported capability)
 ```
 
-**Fix:** Configure the GoBGP neighbor with **only** `ipv4-flowspec`:
+**Fix:** Match the configured families on both sides. If you run GoBGP with a
+FlowSpec-only Junos neighbor, configure the GoBGP neighbor with **only**
+`ipv4-flowspec`:
 
 ```toml
 # configs/gobgp.conf - neighbor must have ONLY flowspec family
@@ -259,12 +264,12 @@ This warning appears on cJunosEvolved but FlowSpec still works. It's cosmetic on
 show route table inetflow.0 extensive | match "validation"
 
 # Disable validation only on the dedicated session to prefixd's speaker
-set protocols bgp group PREFIXD-FS neighbor 198.51.100.10 family inet flow no-validate PREFIXD-FS-IN
+set protocols bgp group PREFIXD neighbor 198.51.100.10 family inet flow no-validate PREFIXD-IN
 ```
 
 **Missing or overly broad import policy:**
 
-Do not use `term accept-all then accept` in production. Use the host-only import policy, `prefix-limit drop-excess` cap, and `interface-group exclude` for `fxp0` in the [guarded Junos recipe](../reference/vendors.md#juniper-junos--junos-evolved--guarded-recipe-from-vendor-documentation-not-yet-tested).
+Do not use `term accept-all then accept` in production. Use the host-only import policy, `prefix-limit drop-excess` cap, and `interface-group exclude` in the [guarded Junos recipe](../reference/vendors.md#juniper-junos--guarded-recipe).
 
 **Rule appears in `inetflow.0` ("installed") but counters stay at zero:**
 ```junos
@@ -326,12 +331,10 @@ For the full guarded peering, `multi-agent`, TCAM profile and interface opt-in r
 
 ```eos
 ! Show FlowSpec BGP table
-show bgp flow-spec ipv4
 show bgp flow-spec ipv4 detail
 
 ! Show installed rules, applied interfaces and counters
 show flow-spec ipv4
-show flow-spec ipv6
 ```
 
 #### Check BGP Session
@@ -348,7 +351,7 @@ show bgp neighbor 198.51.100.10 | include flow-spec
 
 **FlowSpec received in BGP but not applied on traffic:**
 
-EOS requires `service routing protocols model multi-agent`, a FlowSpec-capable TCAM profile on Jericho platforms, and per-interface opt-in (`interface Ethernet1` -> `flow-spec ipv4`); leaving `Management1` without it keeps management traffic unaffected.
+EOS requires `service routing protocols model multi-agent` (changing to `multi-agent` requires a reboot), a FlowSpec-capable TCAM profile on Jericho platforms, and per-interface opt-in (`interface Ethernet1` -> `flow-spec ipv4 ipv6`); leaving `Management1` without it keeps management traffic unaffected.
 
 **BGP session resets when hitting `maximum-routes`:**
 
@@ -420,7 +423,7 @@ Because prefixd's speaker does not originate customer unicast routes, set `valid
 
 **BGP session tears down at `maximum-prefix`:**
 
-Omitting a non-teardown option under `maximum-prefix` resets the BGP session and withdraws all active rules. `discard-extra-paths` is documented for unicast only (and cannot coexist with `soft-reconfiguration inbound`), and `warning-only` warns without dropping excess routes. Confirm non-teardown behavior on your IOS XR release before enabling `maximum-prefix` under FlowSpec.
+Omitting a non-teardown option under `maximum-prefix` resets the BGP session and withdraws all active rules. `discard-extra-paths` is shown for FlowSpec on NCS 5500, unverified on ASR 9000 (and cannot coexist with `soft-reconfiguration inbound`), and `warning-only` warns without dropping excess routes. Confirm non-teardown behavior on your IOS XR release before enabling `maximum-prefix` under FlowSpec.
 
 ---
 

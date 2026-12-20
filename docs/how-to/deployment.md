@@ -517,20 +517,20 @@ sudo gobgpd -f /etc/gobgp/gobgp.conf --api-hosts=127.0.0.1:50051 \
 Do not use accept-all FlowSpec import policies in production. Every receiving router session toward prefixd's speaker should:
 
 - restrict imported FlowSpec destination prefixes to host routes (`/32` IPv4, `/128` IPv6) inside your own customer prefixes by default (widen only if you enable manual destination CIDRs, detector prefix rules, source-only rules or scrubber diversion return rules);
-- set BGP prefix/route limits slightly above `quotas.max_active_per_pop` (default `200`, for example `250`) and check what your router does at the limit: default limits tear down the BGP session and withdraw every active rule at once, `drop-excess` (Junos) drops excess routes, `discard-extra-paths` (IOS XR) is documented for unicast only, and `warning-only` (EOS/IOS XR) only warns without capping excess routes (so prefixd's own quota remains the limit on EOS);
+- set BGP prefix/route limits slightly above `quotas.max_active_per_pop` (default `200`, for example `250`) and check what your router does at the limit: default limits tear down the BGP session and withdraw every active rule at once, `drop-excess` (Junos) drops excess routes (dropped rules do not return by themselves until `soft-inbound`), `discard-extra-paths` (IOS XR) is shown for FlowSpec on NCS 5500, unverified on ASR 9000, and `warning-only` (EOS/IOS XR) only warns without capping excess routes (so prefixd's own quota remains the limit on EOS);
 - exclude out-of-band management and scrubber-return interfaces from FlowSpec enforcement;
 - disable [RFC 8955](https://www.rfc-editor.org/info/rfc8955) unicast validation **only** on the dedicated session to your trusted prefixd speaker ([RFC 9117](https://www.rfc-editor.org/info/rfc9117));
 - keep blackhole (RTBH) import policies separate and strictly host-only, matching `65535:666` ([RFC 7999](https://www.rfc-editor.org/info/rfc7999)).
 
 The full guarded recipes, hardware-state checks, RTBH import filters and testing status live in one place — [Router Import Recipes](../reference/vendors.md#router-import-recipes):
 
-- [Cisco IOS XR (ASR 9000, 7.7.x example)](../reference/vendors.md#cisco-ios-xr-asr-9000-77x-example--from-vendor-documentation-not-yet-tested) — from vendor documentation, not yet tested with prefixd
-- [Juniper Junos / Junos Evolved](../reference/vendors.md#juniper-junos--junos-evolved--guarded-recipe-from-vendor-documentation-not-yet-tested) — guarded recipe from vendor documentation, not yet tested (historical GoBGP-only cJunosEvolved report without qualification receipt in [Tested Environments](../reference/vendors.md#juniper--verified-gobgp-lab))
-- [Arista EOS](../reference/vendors.md#arista-eos--guarded-recipe-from-vendor-documentation-not-yet-tested) — guarded recipe from vendor documentation, not yet tested (includes the EOS FlowSpec NLRI prefix-list limitation)
+- [Cisco IOS XR (ASR 9000, 7.7.x example)](../reference/vendors.md#cisco-ios-xr-asr-9000-77x-example--from-vendor-documentation-not-yet-tested) — from vendor documentation, not yet tested on a device (use `commit confirmed`)
+- [Juniper Junos](../reference/vendors.md#juniper-junos--guarded-recipe) — guarded recipe tested on virtual routers with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run; hardware unproven; historical GoBGP-only report in [Tested Environments](../reference/vendors.md#juniper--reported-gobgp-lab))
+- [Arista EOS](../reference/vendors.md#arista-eos--guarded-recipe-from-vendor-documentation-not-yet-tested) — guarded recipe from vendor documentation, not yet tested on a device (includes the EOS FlowSpec NLRI prefix-list limitation)
 - [Nokia SR OS](../reference/vendors.md#nokia-sr-os--no-recipe-provided-untestable) — no recipe provided (untestable without SR-SIM); SR Linux does not support FlowSpec
 - [FRR (control-plane interop lab)](../reference/vendors.md#frr--verified-control-plane) — dated CI receipts for rustbgpd and GoBGP
 
-> **GoBGP + Junos note:** When peering GoBGP with Junos, advertise **only** the negotiated FlowSpec address families (do not advertise `ipv4-unicast` on a FlowSpec-only Junos neighbor, or Junos rejects the session with Open Message Error subcode 7).
+> **Junos address-family matching note:** The address families configured on the router and on the speaker must match. Open Message Error subcode 7 was seen when a Junos neighbor configured only `family inet flow` peered with GoBGP advertising `inet-unicast`; with rustbgpd and all four families configured on the router (see the [guarded Junos recipe](../reference/vendors.md#juniper-junos--guarded-recipe)), this did not happen. When running GoBGP with a FlowSpec-only Junos neighbor, advertise only the configured FlowSpec families.
 
 ---
 
