@@ -560,6 +560,31 @@ fn run(directory: &Path, check: bool) -> Output {
         .unwrap()
 }
 
+#[test]
+fn check_refuses_invalid_playbook_correlation_overrides() {
+    let directory = tempfile::tempdir().unwrap();
+    write_directory(directory.path(), BASE);
+    for (field, value) in [
+        ("min_sources", "0"),
+        ("confidence_threshold", ".nan"),
+        ("confidence_threshold", "-0.1"),
+        ("confidence_threshold", "1.1"),
+    ] {
+        std::fs::write(
+            directory.path().join("playbooks.yaml"),
+            format!("playbooks: [{{name: check-edge, match: {{vector: udp_flood}}, \
+                     correlation: {{{field}: {value}}}, steps: [{{action: discard, ttl_seconds: 60}}]}}]"),
+        ).unwrap();
+        let result = run(directory.path(), true);
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(1), "{field}: {value}: {message}");
+        assert!(
+            message.contains("check-edge") && message.contains(field),
+            "{message}"
+        );
+    }
+}
+
 /// Every configuration startup refuses before it contacts PostgreSQL or the
 /// speaker also fails the check, with the same reason. Each fixture changes
 /// one thing in a base the check accepts (the negative control), and both

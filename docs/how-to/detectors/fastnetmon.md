@@ -431,13 +431,12 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 `SUCCESS` means prefixd committed mitigation intent (created or extended) and
 returned its ID; it does not prove the speaker exported the rule or a router
 installed it. Check `announcement_outcome` and the speaker export state.
-`NO_MITIGATION` is a warning, not a retry: the script still exits 0 because
-retrying cannot change these gates. For `awaiting_corroboration`, read the
-response `reason`; an old script that omits confidence shows the
-`confidence not sent, counts as 0.0;` clause. A later qualifying event needs its
-own event ID; resending the same one returns a duplicate conflict. Peers being
-down does not suppress mitigation rows: prefixd records the intent and reports
-the announcement as `unconfirmed`.
+`NO_MITIGATION` is a warning: the script exits 0. Do not retry
+`awaiting_corroboration`. Read `reason`; older scripts that omit confidence
+produce `confidence not sent, counts as 0.0;`. A repeat with the same source
+and event ID gets `409` if prefixd saved the outcome. If the outcome write
+failed, the ban can be evaluated again. Down peers do not prevent prefixd
+from recording intent; check the announcement and export separately.
 
 The shipped safelist covers `10.0.0.0/8` and `192.168.0.0/16`; an owned victim
 inside either range is refused with 422. Use a real owned prefix for lab tests;

@@ -8310,6 +8310,36 @@ async fn test_correlation_non_finite_yaml_reload_preserves_config() {
     }
 }
 
+#[tokio::test]
+async fn reload_refuses_invalid_playbook_correlation_overrides() {
+    let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let (_, before) = correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
+    for (field, value) in [
+        ("min_sources", "0"),
+        ("confidence_threshold", ".nan"),
+        ("confidence_threshold", "-0.1"),
+        ("confidence_threshold", "1.1"),
+    ] {
+        std::fs::write(
+            directory.path().join("playbooks.yaml"),
+            format!("playbooks: [{{name: reload-edge, match: {{vector: udp_flood}}, \
+                     correlation: {{{field}: {value}}}, steps: [{{action: discard, ttl_seconds: 60}}]}}]"),
+        ).unwrap();
+        let (status, body) =
+            correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let message = body["error"].as_str().unwrap();
+        assert!(
+            message.contains("reload-edge") && message.contains(field),
+            "{message}"
+        );
+        let (_, after) = correlation_config_request(&app, "GET", "/v1/config/playbooks", "").await;
+        assert_eq!(after["playbooks"], before["playbooks"]);
+    }
+}
+
 /// A failed reload names the file. `prefixd.yaml` loader text can quote
 /// secret values, so only inventory and playbook detail is echoed.
 #[tokio::test]

@@ -993,7 +993,7 @@ that file is absent).
 | Override Field | Type | Description |
 |----------------|------|-------------|
 | `min_sources` | integer | Override global min_sources for this playbook; must be at least 1 |
-| `confidence_threshold` | float | Override global confidence_threshold for this playbook; 0.0 admits omitted, null or explicit zero confidence |
+| `confidence_threshold` | float | Finite minimum from 0.0 through 1.0; 0.0 admits omitted, null or explicit zero confidence |
 | `confidence_decay_half_life_seconds` | integer (optional) | Override global half-life. `0` explicitly disables decay for this playbook even when the global is non-zero; omit to inherit the global value. |
 
 #### Hot Reload

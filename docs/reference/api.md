@@ -473,9 +473,11 @@ and FastNetMon routes return `202`. Batch counts it as accepted; Alertmanager
 and generic webhooks count it as processed. A sibling can still cause a batch
 `207` or adapter `503`.
 
-The event outcome, when saved, has the same status and `outcome_reason`.
-Resending that event ID to `/v1/events` returns `409`, not a fresh decision.
-A later qualifying event has its own outcome.
+Do not retry `awaiting_corroboration`. When prefixd saves that outcome, it
+records the same `reason` as `outcome_reason`. Repeating the same source and
+event ID on `/v1/events` then returns `409`. A `202` does not guarantee that
+the outcome write succeeded. If it failed, prefixd can re-evaluate the ban.
+Without a stable ID, a repeat counts as a new observation.
 
 **Database limit:** all rules of one ban share five seconds of database work
 under the lifecycle lock: the lookup by event ID, ownership, safelist and quota

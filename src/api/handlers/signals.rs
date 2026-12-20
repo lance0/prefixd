@@ -1329,11 +1329,12 @@ async fn ingest_webhook_inner(
                     event_id: None,
                     mitigation_id: None,
                     error: Some(format!(
-                        "adapter '{}': an unban from an HMAC adapter needs fields.source_id to resolve to an ID",
+                        "adapter '{}': an unban from an HMAC adapter needs \
+                         fields.source_id to resolve to an ID",
                         adapter.name
                     )),
                     reason: None,
-                warning: None,
+                    warning: None,
                 });
             }
             Ok(input) => match input.action.as_str() {

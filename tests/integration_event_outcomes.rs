@@ -559,6 +559,38 @@ async fn corroboration_missing_and_null_explain_zero_and_later_equal_score_quali
 }
 
 #[tokio::test]
+async fn corroboration_explicit_zero_does_not_extend_a_live_rule() {
+    let (state, repo) = correlated(None);
+    // Seed the identical scope without creating an already-qualified group.
+    state.correlation_config.write().await.enabled = false;
+    let (_, created) = post(&state, event("live", "203.0.113.10", "udp_flood")).await;
+    let id = created["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let mut live = repo.get_mitigation(id).await.unwrap().unwrap();
+    live.expires_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+    repo.update_mitigation(&live).await.unwrap();
+
+    state.correlation_config.write().await.enabled = true;
+    let mut zero = event("zero-first", "203.0.113.10", "udp_flood");
+    zero["confidence"] = json!(0.0);
+    let (status, answer) = post(&state, zero).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "awaiting_corroboration");
+    assert_eq!(
+        answer["reason"],
+        "No mitigation: group confidence 0.0 is below the minimum 0.5."
+    );
+    assert_eq!(answer["mitigation_ids"], json!([]));
+    assert_eq!(
+        listed(&state, "zero-first").await["outcome_reason"],
+        answer["reason"]
+    );
+    let after = repo.get_mitigation(id).await.unwrap().unwrap();
+    assert_eq!(after.expires_at, live.expires_at);
+    assert_eq!(after.last_event_id, live.last_event_id);
+    assert_eq!(repo.count_active_global().await.unwrap(), 1);
+}
+
+#[tokio::test]
 async fn corroboration_uses_group_not_input_and_preserves_near_misses() {
     let (state, _) = correlated(None);
     let mut first = event("near", "203.0.113.10", "udp_flood");
@@ -601,8 +633,9 @@ async fn corroboration_reports_both_playbook_shortfalls() {
         confidence_threshold: Some(0.99),
         ..Default::default()
     }));
-    assert_waiting(&state, event("both", "203.0.113.10", "udp_flood"),
-        "No mitigation: group confidence 0.95 is below the minimum 0.99; 1 distinct source; minimum 3.").await;
+    let reason = "No mitigation: group confidence 0.95 is below the minimum 0.99; \
+                  1 distinct source; minimum 3.";
+    assert_waiting(&state, event("both", "203.0.113.10", "udp_flood"), reason).await;
 }
 
 #[tokio::test]

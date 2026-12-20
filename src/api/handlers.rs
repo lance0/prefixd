@@ -3070,6 +3070,9 @@ fn corroboration_reason(
         if sources < min_sources {
             reason.push_str("; ");
         }
+    } else if sources >= min_sources {
+        // An unordered score fails the >= gate without being below the minimum.
+        reason.push_str("group confidence could not be compared with the minimum");
     }
     if sources < min_sources {
         let noun = if sources == 1 { "source" } else { "sources" };
@@ -4511,6 +4514,16 @@ mod tests {
     use crate::db::ListCursor;
     use chrono::{DateTime, Utc};
     use uuid::Uuid;
+
+    #[test]
+    fn unordered_corroboration_score_has_an_explanation() {
+        for (score, threshold) in [(0.5, f32::NAN), (f32::NAN, 0.5)] {
+            assert_eq!(
+                super::corroboration_reason(false, score, threshold, 1, 1),
+                "No mitigation: group confidence could not be compared with the minimum."
+            );
+        }
+    }
 
     #[test]
     fn test_cursor_encoding_known_value() {

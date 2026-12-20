@@ -193,7 +193,7 @@ Do the router first.
    event() {
      printf 'header = "Authorization: Bearer %s"\n' "$(cat .prefixd/fastnetmon.token)" |
        curl -sS -K - http://localhost/v1/events -H 'Content-Type: application/json' \
-         -d '{"timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","source":"fastnetmon","victim_ip":"'"$2"'","vector":"icmp_flood","confidence":0.9,"action":"'"$1"'"}'"
+         -d '{"timestamp":"'"$(date -u +%Y-%m-%dT%H:%M:%SZ)"'","source":"fastnetmon","victim_ip":"'"$2"'","vector":"icmp_flood","confidence":0.9,"action":"'"$1"'"}'
      echo
    }
    ```
@@ -233,7 +233,10 @@ Look for a `mitigation_id` in the answer (shortened here):
 {"status":"accepted","mitigation_id":"2c7917f1-...","rules":[{"outcome":"created", ...}]}
 ```
 
-**`accepted` alone is not enough.** With `"mitigation_id":null`, nothing was blocked. An `awaiting_corroboration` answer has `"mitigation_id":null` and a `reason` naming the source-count or confidence comparison that failed; the event was recorded, but it created no rule.
+`accepted` means prefixd created a mitigation. Check the pings to verify the
+router is filtering traffic. `awaiting_corroboration` means prefixd recorded
+the event without creating or extending a rule. Read `reason` to see which
+threshold the group missed.
 
 In our tests the ping stopped within 6 seconds. The control address must keep
 answering. The rule ends by itself after 5 minutes.
