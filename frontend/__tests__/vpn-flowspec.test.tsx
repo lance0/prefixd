@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { FlowSpecRuleDialog, validateRule, toRequest, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
-import { createSourceOnlyVpn, createVpnFlowSpec, parseFlowSpecAdmissionPreview, type JsonValue, type VpnScopeSnapshot } from "@/lib/api"
+import { createSourceOnlyVpn, createVpnFlowSpec, DEFAULT_REQUEST_TIMEOUT_MS, parseFlowSpecAdmissionPreview, type JsonValue, type VpnScopeSnapshot } from "@/lib/api"
 import { formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
-import { json, renderApp, settle, useFakeController } from "./support/fake-controller"
+import { deferred, json, renderApp, settle, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const pointerApis = ["hasPointerCapture", "releasePointerCapture", "scrollIntoView"] as const
@@ -91,6 +91,62 @@ describe("VPN admission boundary", () => {
     const body = JSON.parse(controller.calls("POST", "/v1/vpn/source-rules")[0].body ?? "")
     expect(body).toEqual({ ...request, confirm_destination_any: true })
     expect(body).not.toHaveProperty("victim_ip")
+  })
+
+  async function openVpnRule() {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { bgp: { default_scope: "TRANSIT", vpn_scopes: { TRANSIT: policy } } }, loaded_at: "2026-11-08T12:00:00Z" }))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Routing scope" }), { key: "Enter" })
+    fireEvent.click(await screen.findByRole("option", { name: "TRANSIT (VPNv4)" }))
+    fireEvent.change(screen.getByLabelText("Destination IP or CIDR"), { target: { value: "203.0.113.10" } })
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "pilot attack" } })
+  }
+
+  it("shows a refused VPN admission reason and sends no create", async () => {
+    controller.route("POST", "/v1/vpn/mitigations/preview", () => json({
+      outcome: "refused", checked_at: "2026-11-08T12:00:00Z", mode: "enforced", speaker_state: "unobserved",
+      candidate: null, failed_check: "guardrails", reason: "VPN admission refused: scope is not permitted",
+    }, 422))
+    await openVpnRule()
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("VPN admission refused: scope is not permitted")
+    expect(alert).not.toHaveTextContent("The outcome is unknown")
+    expect(controller.calls("POST", "/v1/vpn/mitigations")).toHaveLength(0)
+  })
+
+  it("shows a mismatched VPN scope acknowledgement and sends no create", async () => {
+    controller.route("POST", "/v1/vpn/mitigations/preview", () => json(preview({ ...scope, name: "OTHER" })))
+    await openVpnRule()
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("did not acknowledge the requested VPN scope")
+    expect(alert).not.toHaveTextContent("The outcome is unknown")
+    expect(controller.calls("POST", "/v1/vpn/mitigations")).toHaveLength(0)
+  })
+
+  it("shows a preview timeout as its own reason and sends no create", async () => {
+    await openVpnRule()
+    vi.useFakeTimers()
+    const timeout = timeoutWithTestClock()
+
+    try {
+      const pending = deferred<Response>()
+      controller.route("POST", "/v1/vpn/mitigations/preview", () => pending.promise)
+      fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+      await act(async () => {})
+      expect(controller.calls("POST", "/v1/vpn/mitigations/preview")).toHaveLength(1)
+      await act(() => vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS))
+      const alert = screen.getByRole("alert")
+      expect(alert).toHaveTextContent("The controller did not answer before the request deadline.")
+      expect(alert).not.toHaveTextContent("The outcome is unknown")
+      expect(controller.calls("POST", "/v1/vpn/mitigations")).toHaveLength(0)
+    } finally {
+      timeout.mockRestore()
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
   })
 })
 

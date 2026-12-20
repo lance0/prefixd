@@ -28,6 +28,14 @@ export function bulkWithdrawalTimeoutMs(targetCount: number): number {
 export const REQUEST_OUTCOME_UNKNOWN_MESSAGE =
   "The controller did not answer. The outcome is unknown; refresh before retrying."
 
+/** A request whose complete response never arrived, so its outcome is unknown. */
+export class UnansweredRequestError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "UnansweredRequestError"
+  }
+}
+
 const REQUEST_TIMEOUT_READ = "The controller did not answer before the request deadline."
 
 const REQUEST_TIMEOUT_MUTATION =
@@ -545,11 +553,13 @@ export function apiErrorStatus(error: Error): number | null {
   return match ? Number(match[1]) : null
 }
 
-/** A request with no status, proxy failure or timeout may have reached the controller. */
+/** Only an unanswered request or a proxy failure can leave a mutation's outcome unknown. */
 export function requestOutcomeUnknown(error: Error): boolean {
   const status = apiErrorStatus(error)
 
-  return status === null || status === 502 || status === 504
+  if (status !== null) return status === 502 || status === 504
+
+  return error instanceof UnansweredRequestError
 }
 
 /** One wording for single and bulk withdrawals whose outcome is unknown. */
@@ -563,34 +573,53 @@ export function isNotFound(error: Error): boolean {
 }
 
 async function doFetch<T>(url: string, options: RequestInit): Promise<T> {
+  const method = options.method || "GET"
+  const mutation = method !== "GET" && method !== "HEAD"
+  const timeoutMessage = mutation ? REQUEST_TIMEOUT_MUTATION : REQUEST_TIMEOUT_READ
+  let res: Response
+
   try {
-    const res = await fetch(url, {
+    res = await fetch(url, {
       ...options,
       credentials: "include", // Send session cookies for hybrid auth
     })
+  } catch (error) {
+    if (options.signal?.aborted === true) throw new UnansweredRequestError(timeoutMessage)
+    throw new UnansweredRequestError(error instanceof Error && error.message ? error.message : timeoutMessage)
+  }
 
-    if (!res.ok) {
-      if (res.status === 401 && typeof window !== "undefined") {
-        dispatchAuthExpired()
-      }
-
-      const error = await res.text()
-      throw new Error(`API error ${res.status}: ${error}`)
+  if (!res.ok) {
+    if (res.status === 401 && typeof window !== "undefined") {
+      dispatchAuthExpired()
     }
 
-    const text = await res.text()
+    let error = "response body unreadable"
 
+    try {
+      error = await res.text()
+    } catch {
+      // Keep the status-derived error even when the error body cannot be read.
+    }
+
+    throw new Error(`API error ${res.status}: ${error}`)
+  }
+
+  let text: string
+
+  try {
+    text = await res.text()
+  } catch {
+    if (mutation) throw new UnansweredRequestError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+    throw new Error("Could not read the controller response.")
+  }
+
+  try {
     // SAFETY: T is the controller's documented response type for this endpoint. The
     // dashboard trusts its own controller and does not re-validate responses.
     return (text.trim() ? JSON.parse(text) : null) as T
-  } catch (error) {
-    if (options.signal?.aborted === true) {
-      const method = options.method || "GET"
-
-      throw new Error(method === "GET" || method === "HEAD" ? REQUEST_TIMEOUT_READ : REQUEST_TIMEOUT_MUTATION)
-    }
-
-    throw error
+  } catch {
+    if (mutation) throw new UnansweredRequestError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+    throw new Error("Could not parse the controller response.")
   }
 }
 
@@ -1014,7 +1043,14 @@ export async function createMitigation(request: CreateFlowSpecRequest): Promise<
   // Older controllers ignore unknown request fields. Never send a source
   // constraint unless a fresh capability read confirms it will be preserved.
   if (request.src_prefix !== undefined) {
-    const health = await getHealthDetail()
+    let health: HealthResponse
+
+    try {
+      health = await getHealthDetail()
+    } catch (error) {
+      const reason = error instanceof Error && error.message ? error.message : "capability check failed"
+      throw new Error(`Could not check source prefix support: ${reason}`)
+    }
 
     if (health.speaker?.capabilities.flowspec_match?.source_prefix !== true) {
       throw new Error("This controller does not support source prefix matching. Upgrade the controller before creating this rule.")

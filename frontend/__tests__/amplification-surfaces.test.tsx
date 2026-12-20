@@ -227,6 +227,34 @@ describe("manual rule dialog", () => {
     fireEvent.change(screen.getByLabelText(label), { target: { value } })
   }
 
+  it("shows an unsupported source prefix reason and sends no create", async () => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8, allow_src_prefix_match: true } }, loaded_at: createdAt }))
+    controller.route("GET", "/v1/health/detail", () => json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: false } } } }))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Source prefix/, "198.51.100.0/24")
+    fill(/^Reason/, "source filtered")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("This controller does not support source prefix matching.")
+    expect(alert).not.toHaveTextContent("The outcome is unknown")
+    expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it("reports a network failure on the create itself as unknown", async () => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
+    controller.route("POST", "/v1/mitigations", () => Promise.reject(new TypeError("network offline")))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Reason/, "network lost")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent("network offline")
+  })
+
   it("reports an unanswered create as unknown and lets the operator close the dialog", async () => {
     controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
     const pending = deferred<Response>()

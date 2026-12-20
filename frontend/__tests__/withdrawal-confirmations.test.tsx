@@ -258,6 +258,20 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     }
   })
 
+  it("reports an unreadable 200 response as an unknown outcome and keeps the dialog open", async () => {
+    withdrawals(() => new Response("{not-json", { status: 200 }))
+    await renderView(view)
+    const { dialog } = await openSingle(view)
+    const reason = within(dialog).getByLabelText("Withdrawal reason")
+    fireEvent.change(reason, { target: { value: "attack resolved" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    const alert = await waitFor(() => within(dialog).getByRole("alert"))
+    expect(alert).toHaveTextContent("No response arrived from the controller. The outcome is unknown for 1 target in this attempt.")
+    expect(alert).not.toHaveTextContent(/unexpected|json|failed|withdrawn/i)
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled()
+    expect(reason).toBeEnabled()
+  })
+
   it("announces rejection and preserves the reason for a retry", async () => {
     const pending = deferred<void>()
     withdrawals(() => pending.promise.then(() => completed()), completed)
