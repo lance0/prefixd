@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Replace `mitigation.escalated` filters before upgrading.** Check both
+  `prefixd.yaml` and `alerting.yaml`. If this was the only event, choose
+  specific events or remove the destination. Clearing the list can enable
+  delivery. [Upgrade steps](docs/how-to/upgrading.md#remove-escalation-filters).
+- **Group Prometheus targets by fence domain.** When monitoring several
+  POPs or speaker targets, set `fence_domain` on each scrape target before
+  loading the [availability rules](docs/how-to/grafana.md#availability-alerts).
 - **Check speaker monitoring.** VPN family and lease capabilities now report
   backend support, not successful RPCs. [Update log filters and health
   checks](docs/how-to/upgrading.md#after-0300).
@@ -32,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   containers. See
   [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
   and [Log size](docs/how-to/deployment.md#log-size).
+
+### Added
+
+- **Monitor withdrawal delays and stalled reconciliation.** The
+  [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
+  wait for a sample after the first pass before paging on old withdrawals.
+  During shutdown, a separate alert reports a stalled drain. Slow failed
+  passes still count toward repeated failures. Export evidence errors alone
+  no longer count as failed passes.
 
 ### Changed
 

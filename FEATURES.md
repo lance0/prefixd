@@ -519,7 +519,6 @@ Push notifications to external systems on mitigation lifecycle events.
 | Event Type | Severity | Trigger |
 |---|---|---|
 | `mitigation.created` | Warning | New desired mitigation persisted |
-| `mitigation.escalated` | Critical | Escalation format; automatic escalation is not wired into the current event path |
 | `mitigation.withdrawn` | Info | Manual or detector-driven cleanup completed locally |
 | `mitigation.expired` | Info | TTL cleanup completed locally |
 

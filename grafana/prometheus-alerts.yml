@@ -1,6 +1,12 @@
-# prefixd availability alerts. TTL expiry, withdrawals and reconciliation need
-# a running controller that holds its POP's fence; routes already announced
-# may lapse when leased or remain when unleased. See docs/how-to/grafana.md.
+# prefixd availability and operational alerts. TTL expiry, withdrawals and
+# reconciliation need a running controller that holds its POP's fence; routes
+# already announced may lapse when leased or remain when unleased.
+#
+# Multi-POP grouping uses the trusted static scrape label fence_domain, never
+# the application pop label. Give each deployment/POP/speaker target one
+# fence_domain value; active and standby controllers for that target share it.
+# Rules group by (job, fence_domain). A deployment without the label remains
+# one legacy single-domain group. See docs/how-to/grafana.md.
 groups:
   - name: prefixd-availability
     rules:
@@ -16,6 +22,29 @@ groups:
             and withdrawals stop while it is down. Leased routes may lapse;
             unleased routes can remain on the speaker.
 
+      # A planned shutdown stops publishing operational samples while the
+      # fence is still held and operational monitoring reads 0, so stale and
+      # stalled operational rules stay quiet. A drain that hangs must still be
+      # noticed. The default 30 second drain plus up to 30 seconds of closing
+      # finishes before the hold; longer custom drain timeouts need tuning.
+      - alert: PrefixdDrainStalled
+        expr: |
+          up{job="prefixd"} == 1
+          and on (job, instance, fence_domain)
+          (prefixd_controller_draining == 1)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "prefixd shutdown drain is stalled"
+          description: >-
+            {{ $labels.instance }} has been draining for 2 minutes after a
+            shutdown signal while still reporting up. The default 30 second
+            drain plus up to 30 seconds of closing finishes well before this;
+            a controller with a longer custom drain timeout needs this hold
+            tuned. Check for an operational task or speaker call stuck holding
+            the fence.
+
       # Keep the last complete leased count through failed scrapes. Explicit
       # zero samples prevent an old mitigation from firing after it ended.
       # A healthy process checks renewal time on each scrape even if its
@@ -23,13 +52,13 @@ groups:
       - alert: PrefixdLeasedMitigationsAtRisk
         expr: |
           last_over_time(prefixd_leased_mitigations_active{job="prefixd"}[1h]) > 0
-          and on (job, instance)
+          and on (job, instance, fence_domain)
           (
             up{job="prefixd"} == 0
             or
             (
               up{job="prefixd"} == 1
-              and on (job, instance) prefixd_injection_lease_renewal_overdue == 1
+              and on (job, instance, fence_domain) prefixd_injection_lease_renewal_overdue == 1
             )
           )
         for: 15s
@@ -46,7 +75,7 @@ groups:
             intent and renewal evidence, not proof of router enforcement.
 
       - alert: PrefixdNotReady
-        expr: max by (job) (prefixd_controller_fence_active) == 0
+        expr: max by (job, fence_domain) (prefixd_controller_fence_active) == 0
         for: 2m
         labels:
           severity: critical
@@ -55,6 +84,25 @@ groups:
           description: >-
             Every scraped prefixd process is in standby: none holds the fence,
             so nothing expires, withdraws or reconciles.
+
+      # An up target with no fence sample is unknown, not standby. Check each
+      # target so a healthy controller in the same domain cannot hide it.
+      - alert: PrefixdFenceSeriesMissing
+        expr: |
+          (up{job="prefixd"} == 1)
+          unless on (job, instance, fence_domain)
+          prefixd_controller_fence_active
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "prefixd fence series is missing"
+          description: >-
+            {{ $labels.instance }} is up and scraped but reports no
+            prefixd_controller_fence_active sample. Its active or standby state
+            is unknown, not zero; no controller is confirmed active for this
+            target, and a healthy controller in the same domain does not hide
+            it. Check the prefixd version and metrics handler.
 
       # The blackhole count at the last moment a controller was active, once no
       # controller is up and active. The gauge counts database state, not routes.
@@ -65,14 +113,15 @@ groups:
       - alert: PrefixdBlackholesWhileDegraded
         expr: |
           (
-            max by (job) (up{job="prefixd"}) == 0
-            or on (job) max by (job) (prefixd_controller_fence_active) == 0
+            max by (job, fence_domain) (up{job="prefixd"}) == 0
+            or on (job, fence_domain)
+            max by (job, fence_domain) (prefixd_controller_fence_active) == 0
           )
-          and on (job)
+          and on (job, fence_domain)
           (
-            last_over_time((timestamp(sum by (job) (prefixd_mitigations_active{action_type="blackhole"}) > 0))[3d:5m])
-            >= on (job)
-            last_over_time((timestamp(max by (job) (prefixd_controller_fence_active) == 1))[3d:5m]) - 300
+            last_over_time((timestamp(sum by (job, fence_domain) (prefixd_mitigations_active{action_type="blackhole"}) > 0))[3d:5m])
+            >= on (job, fence_domain)
+            last_over_time((timestamp(max by (job, fence_domain) (prefixd_controller_fence_active) == 1))[3d:5m]) - 300
           )
         for: 2m
         labels:
@@ -88,6 +137,232 @@ groups:
             terminal rows. If you withdraw by hand on the speaker, also
             withdraw in prefixd once it returns, or reconciliation re-announces
             blackholes whose TTL has not passed.
+
+  # Operational monitoring from the active controller. Controller-derived rules
+  # below are gated on operational_monitoring_enabled == 1 (enforced mode, not
+  # dry run, and not during a shutdown drain) and on the same scrape target
+  # being up and holding the fence. PrefixdTargetMissing uses an independently
+  # configured expected series and applies in every mode. Withdrawal and
+  # stream gauges are sparse, absent on standby and before the first
+  # sample/observation; missing is unknown, never zero. A database error
+  # retains last-good withdrawal values with sample_success == 0, so overdue
+  # relies on a successful sample timestamp within 60 seconds rather than the
+  # latest sample's success. The controller withholds
+  # prefixd_withdrawal_oldest_age_seconds until a successful backlog sample
+  # begun after the first completed reconciliation pass of this tenure, so a
+  # pre-pass sample cannot page after that pass drains the queue and later
+  # passes do not reset the gate. A short hold stops a transient fresh sample
+  # from paging.
+  - name: prefixd-operations
+    rules:
+      - alert: PrefixdTargetMissing
+        expr: |
+          (prefixd_expected_controller == 1)
+          unless on (job, fence_domain)
+          max by (job, fence_domain) (up{job="prefixd"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Expected prefixd target is missing from scrapes"
+          description: >-
+            No prefixd scrape series exists for expected fence domain
+            {{ $labels.fence_domain }} in job {{ $labels.job }}. A target removed
+            from discovery does not report up=0, so missing is unknown, not
+            zero; TTL expiry, withdrawals or reconciliation may have stopped.
+            Restore the target and its scrape configuration.
+
+      # Same group and evaluation as the alerts. Keep the scrape labels.
+      - record: prefixd:operational_active
+        expr: |
+          (prefixd_operational_monitoring_enabled == 1)
+          and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1)
+          and on (job, instance, fence_domain) (up{job="prefixd"} == 1)
+
+      - alert: PrefixdWithdrawalsOverdue
+        expr: |
+          prefixd:operational_active
+          and on (job, instance, fence_domain)
+          (prefixd_withdrawal_oldest_age_seconds >= 120)
+          and on (job, instance, fence_domain)
+          (time() - prefixd_withdrawal_last_success_timestamp_seconds <= 60)
+          and on (job, instance, fence_domain)
+          (prefixd_reconciliation_last_completed_timestamp_seconds > 0)
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Withdrawals are overdue on an active controller"
+          description: >-
+            Active enforced prefixd on {{ $labels.instance }} has pending
+            withdrawals past the overdue threshold and a successful database
+            sample within the last 60 seconds, with the oldest pending request
+            at least 120 seconds old. Pending withdrawals may leave routes
+            installed until retried; check the controller and database.
+
+      - alert: PrefixdWithdrawalSampleStale
+        expr: |
+          prefixd:operational_active
+          and on (job, instance, fence_domain)
+          (time() - prefixd_withdrawal_last_success_timestamp_seconds > 60)
+          and on (job, instance, fence_domain)
+          (prefixd_withdrawal_last_success_timestamp_seconds > 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: "Withdrawal database sample is stale"
+          description: >-
+            Last successful withdrawal database sample on
+            {{ $labels.instance }} is over 60 seconds old. Last-good withdrawal
+            counts may be retained but are stale; a failed sample, database
+            outage, pool starvation or stalled task can stop updates. Check
+            database connectivity and the operational task.
+
+      - alert: PrefixdWithdrawalSampleMissing
+        expr: |
+          (
+            prefixd:operational_active
+            unless on (job, instance, fence_domain)
+            (prefixd_withdrawal_last_success_timestamp_seconds > 0)
+          )
+          and on (job, instance, fence_domain)
+          (prefixd_operational_active_seconds > 60)
+        labels:
+          severity: critical
+        annotations:
+          summary: "No successful withdrawal sample since start"
+          description: >-
+            Active enforced prefixd on {{ $labels.instance }} has run for over
+            60 seconds since this active epoch began without a successful
+            withdrawal database sample. The withdrawal aggregate has no usable
+            evidence; a retained older success is reported as stale instead.
+            Check database connectivity, migrations and the operational task.
+
+      - alert: PrefixdSpeakerObservationFailing
+        expr: |
+          prefixd:operational_active
+          and on (job, instance, fence_domain)
+          (prefixd_speaker_observation_supported == 1)
+          and on (job, instance, fence_domain)
+          (prefixd_speaker_observation_consecutive_failures >= 2)
+          and on (job, instance, fence_domain)
+          (prefixd_speaker_observation_failure_span_seconds >= 60)
+        labels:
+          severity: critical
+        annotations:
+          summary: "Speaker observation failing"
+          description: >-
+            Supported speaker observation on {{ $labels.instance }} failed at
+            least 2 consecutive times spanning 60 seconds or more. Retained
+            peer session gauges may be stale; this does not prove the speaker
+            daemon is down, peers are down or forwarding failed.
+
+      - alert: PrefixdSpeakerObservationMissing
+        expr: |
+          (
+            prefixd:operational_active
+            unless on (job, instance, fence_domain)
+            (prefixd_speaker_observation_last_completed_timestamp_seconds > 0)
+          )
+          and on (job, instance, fence_domain)
+          (
+            prefixd_operational_active_seconds
+            > on (job, instance, fence_domain)
+            prefixd_observation_freshness_seconds
+          )
+        labels:
+          severity: critical
+        annotations:
+          summary: "No speaker observation since start"
+          description: >-
+            Active enforced prefixd on {{ $labels.instance }} has completed no
+            speaker observation after running active longer than the
+            observation freshness limit. Observation status is unknown;
+            missing evidence is not a healthy or unsupported result.
+
+      - alert: PrefixdSpeakerObservationStalled
+        expr: |
+          prefixd:operational_active
+          and on (job, instance, fence_domain)
+          (prefixd_speaker_observation_supported == 1)
+          and on (job, instance, fence_domain)
+          (
+            (time() - prefixd_speaker_observation_last_completed_timestamp_seconds)
+            > on (job, instance, fence_domain)
+            prefixd_observation_freshness_seconds
+          )
+          and on (job, instance, fence_domain)
+          (prefixd_speaker_observation_last_completed_timestamp_seconds > 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: "Speaker observation stalled"
+          description: >-
+            Last completed speaker observation on {{ $labels.instance }} is
+            older than the observation freshness limit. Supported observations
+            have stalled; retained peer session gauges may be stale and
+            observation status is unknown.
+
+      - alert: PrefixdReconciliationFailing
+        expr: |
+          prefixd:operational_active
+          and on (job, instance, fence_domain)
+          (prefixd_reconciliation_consecutive_failures >= 3)
+          and on (job, instance, fence_domain)
+          (prefixd_reconciliation_failure_span_seconds >= 60)
+        labels:
+          severity: critical
+        annotations:
+          summary: "Reconciliation failing repeatedly"
+          description: >-
+            Active enforced prefixd on {{ $labels.instance }} completed at
+            least 3 consecutive reconciliation passes with errors spanning 60
+            seconds or more. TTL expiry, withdrawals or repairs may be failing;
+            inspect logs and speaker connectivity.
+
+      - alert: PrefixdReconciliationMissing
+        expr: |
+          (
+            prefixd:operational_active
+            unless on (job, instance, fence_domain)
+            (prefixd_reconciliation_last_completed_timestamp_seconds > 0)
+          )
+          and on (job, instance, fence_domain)
+          (
+            prefixd_operational_active_seconds
+            > on (job, instance, fence_domain)
+            prefixd_observation_freshness_seconds
+          )
+        labels:
+          severity: critical
+        annotations:
+          summary: "No reconciliation pass since start"
+          description: >-
+            Active enforced prefixd on {{ $labels.instance }} has completed no
+            reconciliation pass after running active longer than the
+            observation freshness limit. Mitigation expiry, withdrawals and
+            repairs may not have run; missing passes are unknown, not zero.
+
+      - alert: PrefixdReconciliationStalled
+        expr: |
+          prefixd:operational_active
+          and on (job, instance, fence_domain)
+          (
+            (time() - prefixd_reconciliation_last_completed_timestamp_seconds)
+            > on (job, instance, fence_domain)
+            prefixd_observation_freshness_seconds
+          )
+          and on (job, instance, fence_domain)
+          (prefixd_reconciliation_last_completed_timestamp_seconds > 0)
+        labels:
+          severity: critical
+        annotations:
+          summary: "Reconciliation pass stalled"
+          description: >-
+            Last completed reconciliation pass on {{ $labels.instance }} is
+            older than the observation freshness limit. TTL expiry,
+            withdrawals or repairs may be stalled; health liveness alone does
+            not prove progress.
 
   # Export evidence (rustbgpd only): committed means the route is in a peer's
   # Adj-RIB-Out, so this rule detects missing export and never proves
