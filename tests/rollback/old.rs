@@ -1204,12 +1204,9 @@ async fn old_tag_restore_and_expiry(f: &Fixture) {
         serde_json::from_str(no_controller.stdout.trim()).expect("verify refusal JSON");
     assert_ne!(json["result"], "rollback verified");
     assert_blocker_message(&json, "rollback verification pending");
-    assert!(
-        json["next_action"]
-            .as_str()
-            .expect("next action")
-            .contains("rollback --commit")
-    );
+    let advice = json["next_action"].as_str().expect("next action");
+    assert!(advice.contains("controllers") && advice.contains(super::EDGE_POP));
+    assert!(!advice.contains("--commit"));
 }
 
 async fn access_cookie_token_and_receipt(f: &Fixture) {

@@ -1033,6 +1033,27 @@ pub(super) async fn verify(
         .into_iter()
         .map(|request| (request.intent.mitigation_id, request))
         .collect();
+    // Bindings survive POP retirement. A receipt still requires its POP's
+    // controller even after every forced expiry and pending operation drains.
+    let mut required = BTreeSet::new();
+    for row in &target_rows {
+        if is_live_status(&row.status)
+            || details.deadlines.contains_key(&row.mitigation_id)
+            || details.pending_operations.contains_key(&row.mitigation_id)
+        {
+            required.insert(row.pop.as_str());
+        }
+    }
+    for request in requests.values().filter(|r| r.completed_at.is_none()) {
+        required.insert(request.intent.pop.as_str());
+    }
+    for row in &target_diversions {
+        if is_outstanding_status(&row.status) {
+            required.insert(row.pop.as_str());
+        }
+    }
+    super::database::controllers_active(s, t, bindings, &required, out).await?;
+
     let mut drift = false;
     let mut missing = false;
     let mut pending = false;

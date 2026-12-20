@@ -82,6 +82,12 @@ struct Warning {
     id: Uuid,
 }
 
+#[derive(Serialize)]
+struct ControllerWarning {
+    pop: String,
+    message: &'static str,
+}
+
 type Counts = BTreeMap<&'static str, usize>;
 
 #[derive(Default, Serialize)]
@@ -91,7 +97,10 @@ struct Report {
     #[serde(skip)]
     repeated: bool,
     #[serde(skip)]
-    premature: bool,
+    missing_receipt: bool,
+    #[serde(skip)]
+    fence_advice: Option<String>,
+    warnings: Vec<ControllerWarning>,
     desired: BTreeMap<String, Vec<Uuid>>,
     outstanding: BTreeMap<String, Vec<Uuid>>,
     source_version: Option<i32>,
@@ -168,7 +177,9 @@ impl Report {
         let activity = "activity, not backup time";
         let (result, next) = if self.blockers.iter().any(|b| b.message == UNKNOWN.0) {
             (UNKNOWN.0, RECOVER)
-        } else if self.premature {
+        } else if let Some(advice) = self.fence_advice.as_deref() {
+            ("blocked", advice)
+        } else if self.missing_receipt {
             (
                 "blocked",
                 "Verification requires a known commit and active old controllers. If startup has not begun, keep both databases isolated and repeat prefixdctl rollback --commit. Never start the old controller on an unknown outcome.",
@@ -279,6 +290,9 @@ impl Report {
                     }
                     writeln!(writer)?;
                 }
+                for warning in &self.warnings {
+                    writeln!(writer, "warning: POP {}: {}", warning.pop, warning.message)?;
+                }
                 for w in &self.may_be_withdrawn_early {
                     writeln!(writer, "may be withdrawn early: {} {}", w.pop, w.id)?;
                 }
@@ -351,7 +365,7 @@ async fn compare(
     out.time("target_transaction", Some(transaction));
     let (bindings, key) = lineage::compare(s, t, out).await?;
     let prior = receipt::read(t, &key).await.inspect_err(|error| {
-        out.premature = out.mode == Mode::Verify && *error == receipt::INVALID;
+        out.missing_receipt = out.mode == Mode::Verify && *error == receipt::INVALID;
     })?;
     out.receipt_id = prior.as_ref().map(|(id, _)| *id);
     activity(t, out).await?;
@@ -370,12 +384,8 @@ async fn compare(
             return Err(DRIFT);
         }
         if out.mode == Mode::Verify {
-            if !database::controllers_active(s, t, &bindings).await? {
-                out.premature = true;
-                return Err(PENDING);
-            }
-            access::verify(s, t, &details, out).await?;
             routes::verify(s, t, &bindings, &details, host.max(clock), out).await?;
+            access::verify(s, t, &details, out).await?;
         } else {
             if fingerprint(t, false, Some(id)).await? != details.target_after {
                 return Err(DRIFT);
@@ -392,7 +402,7 @@ async fn compare(
         return Ok(None);
     }
     if out.mode == Mode::Verify {
-        out.premature = true;
+        out.missing_receipt = true;
         return Err(receipt::INVALID);
     }
     let routes = routes::compare(s, t, &bindings, now, transaction, out).await?;

@@ -250,6 +250,135 @@ async fn rollback_first_diversion_after_restore() {
 }
 
 #[tokio::test]
+async fn rollback_retired_pop_fences() {
+    let case = async {
+        let f = Fixture::start().await;
+        let at = chrono::Utc::now();
+        let mut west = routes::live(
+            Uuid::from_u128(713),
+            WEST_POP,
+            "203.0.113.101/32",
+            at,
+            at + chrono::Duration::hours(1),
+        );
+        let edge_key = fence_lock_key(&controller_owner(EDGE_POP, fixed_uuid(EDGE_TARGET_ID)));
+        let west_key = fence_lock_key(&controller_owner(WEST_POP, fixed_uuid(WEST_TARGET_ID)));
+        let verify = |format| {
+            f.cli(
+                Some(&f.s_url),
+                Some(&f.t_url),
+                format,
+                &["rollback", "verify"],
+                &[],
+            )
+        };
+
+        routes::insert_source(&f.s, &west).await;
+        routes::insert_target(&f.t, &west).await;
+        f.commit(0).await;
+        let edge = hold_advisory_lock(&f.t_url, edge_key).await;
+        let blocked = assert_blocked_output(&verify("json").await, "rollback verification pending");
+        let advice = blocked["next_action"].as_str().unwrap();
+        assert!(advice.contains("controllers") && advice.contains(WEST_POP));
+        assert!(!advice.contains("--commit") && !advice.contains(EDGE_POP));
+        assert_eq!(blocked["warnings"], serde_json::json!([]));
+        edge.close().await.unwrap();
+
+        // Even a completed forced expiry still names this POP in the receipt.
+        f.reset().await;
+        let mut due = west.clone();
+        due.expires_at = at;
+        routes::insert_source(&f.s, &due).await;
+        routes::insert_target(&f.t, &west).await;
+        f.commit(0).await;
+        let mut expiry = WithdrawalRequest::new(
+            &west,
+            true,
+            "system",
+            "scheduler",
+            "TTL expired".into(),
+            true,
+        )
+        .unwrap();
+        expiry.target_id = Some(fixed_uuid(WEST_TARGET_ID));
+        expiry.completed_at = Some(at);
+        routes::insert_withdrawal(&f.t, &expiry).await;
+        sqlx::query("UPDATE public.mitigations SET status='expired', withdrawn_at=$1, updated_at=$1 WHERE mitigation_id=$2")
+            .bind(at).bind(west.mitigation_id).execute(&f.t).await.unwrap();
+        f.verify(0).await;
+        let edge = hold_advisory_lock(&f.t_url, edge_key).await;
+        let blocked = assert_blocked_output(&verify("json").await, "rollback verification pending");
+        assert!(blocked["next_action"].as_str().unwrap().contains(WEST_POP));
+        edge.close().await.unwrap();
+
+        f.reset().await;
+        use prefixd::scrubber::DiversionStatus;
+        for (pool, status) in [
+            (&f.s, DiversionStatus::Withdrawn),
+            (&f.t, DiversionStatus::Active),
+        ] {
+            let diversion = routes::diversion(Uuid::from_u128(714), WEST_POP, 32, status, at, 102);
+            routes::insert_diversion(pool, &diversion, 32).await;
+        }
+        f.commit(0).await;
+        let edge = hold_advisory_lock(&f.t_url, edge_key).await;
+        let blocked = assert_blocked_output(&verify("json").await, "rollback verification pending");
+        assert!(blocked["next_action"].as_str().unwrap().contains(WEST_POP));
+        edge.close().await.unwrap();
+
+        f.reset().await;
+        west.status = MitigationStatus::Expired;
+        west.expires_at = at;
+        west.withdrawn_at = Some(at);
+        west.updated_at = at;
+        routes::insert_source(&f.s, &west).await;
+        routes::insert_target(&f.t, &west).await;
+        f.commit(0).await;
+        let edge = hold_advisory_lock(&f.t_url, edge_key).await;
+        let output = verify("json").await;
+        assert_eq!(output.code, 0, "{output:?}");
+        let verified = parse_json(&output);
+        assert_eq!(verified["result"], "rollback verified");
+        assert_eq!(
+            verified["warnings"],
+            serde_json::json!([{"pop":WEST_POP,"message":"no active controller"}])
+        );
+        let table = verify("table").await;
+        assert_eq!(table.code, 0, "{table:?}");
+        assert!(
+            table
+                .stdout
+                .contains("warning: POP west: no active controller")
+        );
+        let source = hold_advisory_lock(&f.s_url, west_key).await;
+        assert_blocked_output(&verify("json").await, "controller fence held");
+        source.close().await.unwrap();
+        edge.close().await.unwrap();
+
+        f.reset().await;
+        for pool in [&f.s, &f.t] {
+            sqlx::query("DELETE FROM public.speaker_pop_bindings")
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        f.commit(0).await;
+        let unrelated = hold_advisory_lock(&f.t_url, edge_key).await;
+        let blocked = assert_blocked_output(&verify("json").await, "rollback verification pending");
+        assert!(
+            blocked["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("No POP is registered")
+        );
+        unrelated.close().await.unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(240), case)
+        .await
+        .expect("retired POP verification deadline");
+}
+
+#[tokio::test]
 async fn rollback_commit_race_and_verify_gate() {
     let case = async {
         let f = Fixture::start().await;
@@ -293,30 +422,11 @@ async fn rollback_commit_race_and_verify_gate() {
                 &[],
             )
             .await;
-        let premature = assert_blocked_output(&no_fence, "rollback verification pending");
-        assert!(
-            premature["next_action"]
-                .as_str()
-                .unwrap()
-                .contains("rollback --commit")
-        );
-        let one = hold_advisory_lock(
-            &f.t_url,
-            fence_lock_key(&controller_owner(EDGE_POP, fixed_uuid(EDGE_TARGET_ID))),
-        )
-        .await;
-        let incomplete = f
-            .cli(
-                Some(&f.s_url),
-                Some(&f.t_url),
-                "table",
-                &["rollback", "verify"],
-                &[],
-            )
-            .await;
-        assert_eq!(incomplete.code, 1);
-        assert!(incomplete.stdout.contains("rollback verification pending"));
-        one.close().await.unwrap();
+        let pending = assert_blocked_output(&no_fence, "rollback verification pending");
+        let advice = pending["next_action"].as_str().unwrap();
+        assert!(advice.contains("At least one registered POP"));
+        assert!(advice.contains(EDGE_POP) && advice.contains(WEST_POP));
+        assert!(!advice.contains("--commit"));
         let table = f
             .cli(
                 Some(&f.s_url),

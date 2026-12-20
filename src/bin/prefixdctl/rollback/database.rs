@@ -173,18 +173,51 @@ pub(super) async fn controllers_active(
     s: &mut PgConnection,
     t: &mut PgConnection,
     bindings: &std::collections::BTreeMap<String, Uuid>,
-) -> Result<bool> {
+    required: &BTreeSet<&str>,
+    out: &mut Report,
+) -> Result<()> {
     let source = held(s).await?;
     let target = held(t).await?;
-    let mut ready = !bindings.is_empty();
+    let mut active = false;
+    let mut missing = Vec::new();
     for (pop, id) in bindings {
         let key = fence_lock_key(&controller_owner(pop, *id));
         if source.contains(&key) {
             return Err(Error("controller fence held"));
         }
-        ready &= target.contains(&key);
+        if target.contains(&key) {
+            active = true;
+        } else if required.contains(pop.as_str()) {
+            missing.push(pop.as_str());
+        } else {
+            out.warnings.push(super::ControllerWarning {
+                pop: pop.clone(),
+                message: "no active controller",
+            });
+        }
     }
-    Ok(ready)
+    if !missing.is_empty() {
+        out.fence_advice = Some(format!(
+            "Keep ingress closed. Check the controllers for these POPs: {}. Repeat prefixdctl rollback verify after they hold their fences.",
+            missing.join(", ")
+        ));
+    } else if bindings.is_empty() {
+        out.fence_advice = Some(
+            "Keep ingress closed. No POP is registered. Check the restored bindings and controller configuration before repeating prefixdctl rollback verify.".to_owned(),
+        );
+    } else if !active {
+        out.fence_advice = Some(format!(
+            "Keep ingress closed. At least one registered POP must hold its fence. Check the controllers for these POPs: {}. Repeat prefixdctl rollback verify.",
+            bindings
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    } else {
+        return Ok(());
+    }
+    Err(super::PENDING)
 }
 
 async fn precommit(out: &mut Report) -> Result<Option<(PgConnection, PgConnection, Uuid)>> {
