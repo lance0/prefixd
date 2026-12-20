@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
-use super::announcer::{Attempts, Mutation, Stop};
+use super::announcer::{Attempts, Mutation, Stop, bounded_peer_description};
 use super::apipb::{
     AddPathRequest, Attribute, DeletePathRequest, ExtendedCommunitiesAttribute, ExtendedCommunity,
     Family, FlowSpecComponent, FlowSpecComponentItem, FlowSpecIpPrefix,
@@ -17,8 +17,8 @@ use super::apipb::{
 };
 use super::apipb::{attribute, extended_community, flow_spec_rule, nlri};
 use super::{
-    AddAuth, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, PeerObserver,
-    PeerStatus, RetryPolicy, SessionState,
+    AddAuth, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter,
+    PeerAdminState, PeerObserver, PeerStatus, RetryPolicy, SessionState,
 };
 #[cfg(test)]
 use crate::domain::ActionType;
@@ -700,10 +700,13 @@ impl PeerObserver for GoBgpAnnouncer {
                 let peer = resp
                     .peer
                     .ok_or_else(|| PrefixdError::Internal("GoBGP peer row has no peer".into()))?;
-                let state = peer.state.ok_or_else(|| {
+                let conf = peer.conf.ok_or_else(|| {
+                    PrefixdError::Internal("GoBGP peer has no configuration".into())
+                })?;
+                let peer_state = peer.state.ok_or_else(|| {
                     PrefixdError::Internal("GoBGP peer has no session state".into())
                 })?;
-                let state = match state.session_state {
+                let state = match peer_state.session_state {
                     1 => SessionState::Idle,
                     2 => SessionState::Connect,
                     3 => SessionState::Active,
@@ -712,12 +715,37 @@ impl PeerObserver for GoBgpAnnouncer {
                     6 => SessionState::Established,
                     _ => return Err(PrefixdError::Internal("GoBGP unknown peer state".into())),
                 };
-                let name = peer
-                    .conf
-                    .ok_or_else(|| {
-                        PrefixdError::Internal("GoBGP peer has no configuration".into())
-                    })?
-                    .neighbor_address;
+                let admin_state = if conf.admin_down {
+                    PeerAdminState::AdminDisabled
+                } else {
+                    match peer_state.admin_state {
+                        0 => PeerAdminState::Unspecified,
+                        1 => PeerAdminState::Enabled,
+                        2 => PeerAdminState::AdminDisabled,
+                        3 => PeerAdminState::PrefixCountLimit,
+                        _ => PeerAdminState::AdminStateUnknown,
+                    }
+                };
+                let description = bounded_peer_description(if !peer_state.description.is_empty() {
+                    &peer_state.description
+                } else {
+                    &conf.description
+                });
+                let session_age_seconds = peer
+                    .timers
+                    .as_ref()
+                    .and_then(|timers| timers.state.as_ref())
+                    .and_then(|timers| timers.uptime.as_ref())
+                    .and_then(|uptime| {
+                        if uptime.seconds <= 0 {
+                            return None;
+                        }
+                        let now = chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0;
+                        let then =
+                            uptime.seconds as f64 + f64::from(uptime.nanos) / 1_000_000_000.0;
+                        (now >= then).then_some(now - then)
+                    });
+                let name = conf.neighbor_address;
                 if name.is_empty() || !identities.insert(name.clone()) {
                     return Err(PrefixdError::Internal(
                         "GoBGP missing or duplicate peer identity".into(),
@@ -727,6 +755,9 @@ impl PeerObserver for GoBgpAnnouncer {
                     name: name.clone(),
                     address: name,
                     state,
+                    description,
+                    admin_state,
+                    session_age_seconds,
                 });
             }
 

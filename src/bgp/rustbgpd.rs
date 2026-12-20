@@ -2,9 +2,9 @@ use super::{
     AddAuth, AddOutcome, BlackholeInventory, BlackholeRoute, BlackholeSpeaker, DaemonHealth,
     DaemonHealthObserver, ExportDisposition, ExportObserver, FlowSpecAnnouncer,
     FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, GUARDED_RPC_DEADLINE, InjectionLeases,
-    LeaseGeneration, PeerExport, PeerObserver, PeerStatus, RetryPolicy, SessionState,
-    UnrecognizedRoute,
-    announcer::{Attempts, Mutation, Stop},
+    LeaseGeneration, PeerAdminState, PeerExport, PeerObserver, PeerStatus, RetryPolicy,
+    SessionState, UnrecognizedRoute,
+    announcer::{Attempts, Mutation, Stop, bounded_peer_description},
     rustbgpd_pb as pb,
 };
 use crate::{
@@ -2120,6 +2120,15 @@ fn decode_peer_status(peer: pb::NeighborState) -> Result<PeerStatus> {
     let config = peer
         .config
         .ok_or_else(|| invalid("missing peer configuration"))?;
+    let description = bounded_peer_description(&config.description);
+    let admin_state = match peer.admin_state {
+        0 => PeerAdminState::Unspecified,
+        1 => PeerAdminState::Enabled,
+        2 | 3 => PeerAdminState::AdminDisabled,
+        4 => PeerAdminState::MaxPrefixLatched,
+        5 => PeerAdminState::SessionCrashLatched,
+        _ => PeerAdminState::AdminStateUnknown,
+    };
     let state = match peer.state {
         1 => SessionState::Idle,
         2 => SessionState::Connect,
@@ -2164,6 +2173,9 @@ fn decode_peer_status(peer: pb::NeighborState) -> Result<PeerStatus> {
         name,
         address,
         state,
+        description,
+        admin_state,
+        session_age_seconds: Some(peer.uptime_seconds as f64),
     })
 }
 
@@ -2172,6 +2184,7 @@ fn decode_peer_statuses(peers: Vec<pb::NeighborState>) -> Result<Vec<PeerStatus>
     let mut addresses = std::collections::HashSet::new();
     peers
         .into_iter()
+        .filter(|peer| peer.retention_only != Some(true))
         .map(|peer| {
             let peer = decode_peer_status(peer)?;
             if !names.insert(peer.name.clone()) || !addresses.insert(peer.address.clone()) {

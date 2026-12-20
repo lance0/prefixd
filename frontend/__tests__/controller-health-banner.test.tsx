@@ -83,6 +83,75 @@ describe("controller health banner", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })
 
+  it("shows a down router with active rules using its description", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "An enabled router session is not Established; active rules are not applied there. See router_sessions." }]
+    served!.router_sessions = {
+      status: "observed",
+      configured: 2,
+      disabled: 0,
+      established: 1,
+      down: [{ peer: "192.0.2.1", state: "active", description: "edge-router" }],
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Router edge-router is not connected. Active rules are not applied there.")
+  })
+
+  it("shows the peer address when no router description exists", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "router down" }]
+    served!.router_sessions = {
+      status: "observed",
+      configured: 2,
+      disabled: 0,
+      established: 1,
+      down: [
+        { peer: "192.0.2.1", state: "active" },
+        { peer: "192.0.2.2", state: "idle" },
+      ],
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Routers 192.0.2.1, 192.0.2.2 are not connected. Active rules are not applied there.")
+  })
+
+  it("shows a lease expiry before a down router", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "router down" }]
+    served!.router_sessions = {
+      status: "observed",
+      configured: 2,
+      disabled: 0,
+      established: 1,
+      down: [{ peer: "192.0.2.1", state: "active" }],
+    }
+    lease("expired", 0)
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Injection lease expired")
+    expect(screen.getByRole("status")).not.toHaveTextContent("not connected")
+  })
+
+  it("says how many down routers are hidden", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "router_session_down", message: "router down" }]
+    served!.router_sessions = {
+      status: "observed",
+      configured: 36,
+      disabled: 0,
+      established: 1,
+      down: Array.from({ length: 32 }, (_, index) => ({ peer: `192.0.2.${index + 1}`, state: "active" })),
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Routers 192.0.2.1, 192.0.2.2, 192.0.2.3, 192.0.2.4, 192.0.2.5, 192.0.2.6, 192.0.2.7, 192.0.2.8, 192.0.2.9, 192.0.2.10, 192.0.2.11, 192.0.2.12, 192.0.2.13, 192.0.2.14, 192.0.2.15, 192.0.2.16, 192.0.2.17, 192.0.2.18, 192.0.2.19, 192.0.2.20, 192.0.2.21, 192.0.2.22, 192.0.2.23, 192.0.2.24, 192.0.2.25, 192.0.2.26, 192.0.2.27, 192.0.2.28, 192.0.2.29, 192.0.2.30, 192.0.2.31, 192.0.2.32, 3 more are not connected.")
+  })
+
+  it("shows other degraded reasons without API field paths", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "database_unavailable", message: "Active mitigation count could not be read; see database and the controller log." }]
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Active mitigation count could not be read")
+    expect(screen.getByRole("status")).not.toHaveTextContent("see database")
+  })
+
   it("allows an enforced controller without leases", async () => {
     await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()

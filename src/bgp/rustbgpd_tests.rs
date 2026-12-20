@@ -464,6 +464,55 @@ impl pb::neighbor_service_server::NeighborService for Fake {
     }
 }
 
+#[test]
+fn peer_status_decodes_description_admin_state_and_uptime() {
+    let neighbor = |admin_state: i32, retention_only: Option<bool>| pb::NeighborState {
+        config: Some(pb::NeighborConfig {
+            address: "192.0.2.1".into(),
+            description: "edge-a".into(),
+            ..Default::default()
+        }),
+        state: 6,
+        uptime_seconds: 90,
+        admin_state,
+        retention_only,
+        ..Default::default()
+    };
+    let peer = decode_peer_status(neighbor(1, None)).unwrap();
+    assert_eq!(peer.description.as_deref(), Some("edge-a"));
+    assert_eq!(peer.admin_state, PeerAdminState::Enabled);
+    assert_eq!(peer.session_age_seconds, Some(90.0));
+    for (raw, expected) in [
+        (0, PeerAdminState::Unspecified),
+        (2, PeerAdminState::AdminDisabled),
+        (3, PeerAdminState::AdminDisabled),
+        (4, PeerAdminState::MaxPrefixLatched),
+        (5, PeerAdminState::SessionCrashLatched),
+        (6, PeerAdminState::AdminStateUnknown),
+    ] {
+        assert_eq!(
+            decode_peer_status(neighbor(raw, None)).unwrap().admin_state,
+            expected
+        );
+    }
+    let unknown = decode_peer_status(neighbor(6, None)).unwrap();
+    assert!(!unknown.is_admin_disabled());
+    assert_eq!(unknown.down_state(), "admin_state_unknown");
+    let mut long = neighbor(1, None);
+    long.config.as_mut().unwrap().description = "é".repeat(70);
+    assert_eq!(
+        decode_peer_status(long)
+            .unwrap()
+            .description
+            .unwrap()
+            .chars()
+            .count(),
+        64
+    );
+    let peers = decode_peer_statuses(vec![neighbor(1, Some(true)), neighbor(1, None)]).unwrap();
+    assert_eq!(peers.len(), 1);
+}
+
 fn rule(prefix: &str, rate: u64) -> FlowSpecRule {
     FlowSpecRule::new(
         FlowSpecNlri {

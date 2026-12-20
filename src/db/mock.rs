@@ -168,6 +168,11 @@ pub struct MockRepository {
     pub fail_active_reads: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) stall_active_count: std::sync::atomic::AtomicBool,
+    /// Delay the health active-mitigation count read for a peer-time test.
+    #[cfg(test)]
+    pub health_count_delay: Mutex<std::time::Duration>,
+    #[cfg(test)]
+    pub health_count_started: tokio::sync::Notify,
     /// Every withdrawal-ledger read fails, as an unavailable database does.
     #[cfg(test)]
     pub fail_pending_reads: std::sync::atomic::AtomicBool,
@@ -490,6 +495,10 @@ impl MockRepository {
             fail_token_reads: Default::default(),
             #[cfg(test)]
             lookup_delay: Default::default(),
+            #[cfg(test)]
+            health_count_delay: Default::default(),
+            #[cfg(test)]
+            health_count_started: Default::default(),
             #[cfg(test)]
             fail_token_touches: Default::default(),
             mitigations: Mutex::new(Vec::new()),
@@ -2323,6 +2332,34 @@ impl RepositoryTrait for MockRepository {
             .iter()
             .filter(|m| m.pop == pop && m.is_active())
             .count() as u32)
+    }
+
+    async fn count_active_health(&self, pop: &str) -> Result<super::ActiveMitigationCounts> {
+        #[cfg(test)]
+        if self
+            .stall_active_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return std::future::pending().await;
+        }
+        #[cfg(test)]
+        {
+            let delay = *self.health_count_delay.lock().unwrap();
+            if !delay.is_zero() {
+                self.health_count_started.notify_one();
+                tokio::time::sleep(delay).await;
+            }
+        }
+        let mitigations = self.mitigations.lock().unwrap();
+        let total = mitigations.iter().filter(|m| m.is_active()).count();
+        let non_dry_run = mitigations
+            .iter()
+            .filter(|m| m.is_active() && m.pop == pop && !m.is_dry_run_origin())
+            .count();
+        Ok(super::ActiveMitigationCounts {
+            total: u32::try_from(total).unwrap_or(u32::MAX),
+            non_dry_run: u32::try_from(non_dry_run).unwrap_or(u32::MAX),
+        })
     }
 
     async fn count_active_global(&self) -> Result<u32> {

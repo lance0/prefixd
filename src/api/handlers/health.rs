@@ -48,6 +48,90 @@ pub struct HealthResponse {
     /// same backlog query as the scheduler sample. A failed read is `unknown`,
     /// never zero or null.
     withdrawal_backlog: WithdrawalBacklogHealth,
+    /// Enabled/disabled router session summary from health's fresh peer read.
+    router_sessions: RouterSessionsHealth,
+    /// Every cause currently making `status` degraded; empty otherwise.
+    reasons: Vec<HealthReason>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct HealthReason {
+    /// Stable short reason code listed in the API reference.
+    code: String,
+    /// Operator guidance; never contains speaker error text, credentials or URLs.
+    message: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RouterSessionsHealth {
+    /// `observed`, `no_peers`, `unknown` or `error`.
+    status: &'static str,
+    /// All configured peers reported by the speaker; absent for `unknown`/`error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configured: Option<usize>,
+    /// Configured peers administratively disabled; absent for `unknown`/`error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    disabled: Option<usize>,
+    /// Established enabled peers; absent for `unknown`/`error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    established: Option<usize>,
+    /// Enabled peers that are not Established, sorted by peer and capped at 32.
+    down: Vec<RouterDownPeer>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct RouterDownPeer {
+    peer: String,
+    state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+}
+
+impl RouterSessionsHealth {
+    fn unavailable(status: &'static str) -> Self {
+        Self {
+            status,
+            configured: None,
+            disabled: None,
+            established: None,
+            down: Vec::new(),
+        }
+    }
+
+    fn from_peers(peers: &[crate::bgp::PeerStatus]) -> Self {
+        let configured = peers.len();
+        let disabled = peers.iter().filter(|peer| peer.is_admin_disabled()).count();
+        let established = peers
+            .iter()
+            .filter(|peer| !peer.is_admin_disabled() && peer.is_up())
+            .count();
+        let mut down: Vec<_> = peers
+            .iter()
+            .filter(|peer| !peer.is_admin_disabled() && !peer.is_up())
+            .map(|peer| RouterDownPeer {
+                peer: peer.name.clone(),
+                state: peer.down_state().to_string(),
+                description: peer
+                    .description
+                    .as_deref()
+                    .filter(|description| !description.is_empty())
+                    .map(|description| description.chars().take(64).collect()),
+            })
+            .collect();
+        down.sort_by(|left, right| left.peer.cmp(&right.peer));
+        down.truncate(32);
+        Self {
+            status: if configured == 0 {
+                "no_peers"
+            } else {
+                "observed"
+            },
+            configured: Some(configured),
+            disabled: Some(disabled),
+            established: Some(established),
+            down,
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -127,7 +211,7 @@ fn observe_vpn_families(state: &AppState) -> Vec<VpnFamilyCapability> {
             Some(VpnFamilyCapability {
                 family,
                 status,
-                observed_at: chrono::Utc::now(),
+                observed_at: state.clock.now(),
             })
         })
         .collect()
@@ -196,7 +280,7 @@ async fn observe_daemon_health(state: &AppState) -> DaemonHealthObservation {
             version: health.version,
             uptime_seconds: Some(health.uptime_seconds),
             ready: Some(health.ready),
-            observed_at: Some(chrono::Utc::now()),
+            observed_at: Some(state.clock.now()),
         },
         _ => DaemonHealthObservation {
             status: "error".into(),
@@ -225,9 +309,18 @@ fn resolve_auth_mode(state: &AppState) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-async fn observe_peers(
-    state: &AppState,
-) -> (std::collections::HashMap<String, String>, ComponentHealth) {
+struct PeerObservation {
+    bgp_map: std::collections::HashMap<String, String>,
+    gobgp: ComponentHealth,
+    router_sessions: RouterSessionsHealth,
+    fresh: Option<Vec<crate::bgp::PeerStatus>>,
+    observed_at: chrono::DateTime<chrono::Utc>,
+}
+
+async fn observe_peers(state: &AppState) -> PeerObservation {
+    // Session age is sampled before the speaker answers. Using the request
+    // start widens the export freshness allowance toward fresh by the read time.
+    let observed_at = state.clock.now();
     let observation = match state.announcer.peer_observer() {
         // Interactive read: the adapter's durable retry budget would hold the request.
         Some(observer) => Some(
@@ -242,39 +335,48 @@ async fn observe_peers(
         ),
         None => None,
     };
-    let (sessions, gobgp_health) = match observation {
-        None => (
-            vec![],
-            ComponentHealth {
+    match observation {
+        None => PeerObservation {
+            bgp_map: std::collections::HashMap::new(),
+            gobgp: ComponentHealth {
                 status: "unsupported".into(),
                 error: None,
             },
-        ),
-        Some(Ok(s)) => (
-            s,
-            ComponentHealth {
-                status: "connected".to_string(),
-                error: None,
-            },
-        ),
-        Some(Err(e)) => {
-            super::log_database_error(&e, "health peer observation");
-            (
-                vec![],
-                ComponentHealth {
-                    status: "error".to_string(),
-                    error: Some(e.public_message()),
+            router_sessions: RouterSessionsHealth::unavailable("unknown"),
+            fresh: None,
+            observed_at,
+        },
+        Some(Ok(sessions)) => {
+            let router_sessions = RouterSessionsHealth::from_peers(&sessions);
+            let bgp_map = sessions
+                .iter()
+                .map(|peer| (peer.name.clone(), peer.state.to_string()))
+                .collect();
+            PeerObservation {
+                bgp_map,
+                gobgp: ComponentHealth {
+                    status: "connected".to_string(),
+                    error: None,
                 },
-            )
+                router_sessions,
+                fresh: Some(sessions),
+                observed_at,
+            }
         }
-    };
-
-    let bgp_map: std::collections::HashMap<_, _> = sessions
-        .into_iter()
-        .map(|s| (s.name, s.state.to_string()))
-        .collect();
-
-    (bgp_map, gobgp_health)
+        Some(Err(error)) => {
+            super::log_database_error(&error, "health peer observation");
+            PeerObservation {
+                bgp_map: std::collections::HashMap::new(),
+                gobgp: ComponentHealth {
+                    status: "error".to_string(),
+                    error: Some(error.public_message()),
+                },
+                router_sessions: RouterSessionsHealth::unavailable("error"),
+                fresh: None,
+                observed_at,
+            }
+        }
+    }
 }
 
 /// Public health endpoint: minimal info safe for unauthenticated access
@@ -358,14 +460,15 @@ pub async fn health_detail(
     require_auth(&principal)?;
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
-    let ((bgp_map, gobgp_health), daemon, count, scrubbers, withdrawal_backlog) = tokio::join!(
+    let health_pop = state.settings.pop.clone();
+    let (peers, daemon, count, scrubbers, withdrawal_backlog) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
         tokio::time::timeout_at(deadline, async {
             // Bound server work too: dropping the SQLx future alone can
             // leave the pool's release ping waiting for a blocked COUNT.
             let repo = state.repo.clone().for_bounded_reads(deadline)?;
-            repo.count_active_global().await
+            repo.count_active_health(&health_pop).await
         }),
         async {
             if state.settings.scrubber.enabled {
@@ -379,8 +482,8 @@ pub async fn health_detail(
         tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state))
     );
     let scrubbers_unavailable = state.settings.scrubber.enabled && scrubbers.is_none();
-    let active = match count {
-        Ok(Ok(count)) => Some(count),
+    let active_counts = match count {
+        Ok(Ok(counts)) => Some(counts),
         Ok(Err(error)) => {
             tracing::warn!(%error, "database health check failed");
             None
@@ -390,55 +493,146 @@ pub async fn health_detail(
             None
         }
     };
+    let active_mitigations = active_counts.map(|counts| counts.total);
     let withdrawal_backlog = withdrawal_backlog.unwrap_or_else(|_| {
         tracing::warn!("withdrawal backlog health check timed out");
         WithdrawalBacklogHealth::unknown()
     });
     let vpn_families = observe_vpn_families(&state);
+    let now = peers.observed_at;
+    let fresh_sessions = peers.fresh.as_deref();
     // Read from the reconciler's snapshot: health never reads export itself.
+    // Compare listed peers with the fresh session read so stale export is not
+    // presented as current health.
     let blackhole_exports = state.announcer.export_observer().map(|_| {
-        state
-            .fence
-            .with_observation_epoch(|epoch| state.export_evidence.summary(epoch))
+        state.fence.with_observation_epoch(|epoch| {
+            state
+                .export_evidence
+                .health_summary(epoch, fresh_sessions, now)
+        })
     });
     let flowspec_exports = state.announcer.flowspec_export_observer().map(|_| {
         state.fence.with_observation_epoch(|epoch| {
             crate::domain::FlowSpecExportSummary::from(
-                state.flowspec_export_evidence.summary(epoch),
+                state
+                    .flowspec_export_evidence
+                    .health_summary(epoch, fresh_sessions, now),
             )
         })
     });
-    // Historical export cannot establish current health after ownership returns.
-    let export_degraded = blackhole_exports
-        .as_ref()
-        .is_some_and(|exports| exports.historical || !exports.unexported.is_empty())
-        || flowspec_exports.as_ref().is_some_and(|exports| {
-            exports.historical
-                || exports.errors > 0
-                || exports.no_local_route > 0
-                || !exports.unexported.is_empty()
-        });
     let lease = state.lease.as_ref().map(|lease| lease.health());
-    let lease_degraded = lease.as_ref().is_some_and(|lease| {
-        lease.has_leased_intent != Some(false)
-            && (matches!(
-                lease.state,
-                crate::domain::LeaseState::RenewalFailing | crate::domain::LeaseState::Expired
-            ) || lease.renewal_overdue)
-    });
-    let status = if !state.fence.is_active() {
+    let mut reasons = Vec::new();
+    let fence_active = state.fence.is_active();
+    if fence_active {
+        if active_mitigations.is_none() {
+            reasons.push(HealthReason {
+                code: "database_unavailable".into(),
+                message: "Active mitigation count could not be read; see database and the controller log.".into(),
+            });
+        }
+        if scrubbers_unavailable {
+            reasons.push(HealthReason {
+                code: "scrubbers_unavailable".into(),
+                message: "Enabled scrubber profiles could not be read; see speaker.scrubbers_unavailable and the controller log.".into(),
+            });
+        }
+        if peers.gobgp.status == "error" {
+            reasons.push(HealthReason {
+                code: "peer_observation_failed".into(),
+                message: "Router peer observation failed; see gobgp and the controller log.".into(),
+            });
+        }
+        if daemon.status == "error" {
+            reasons.push(HealthReason {
+                code: "daemon_observation_failed".into(),
+                message: "Speaker daemon metadata could not be read; see speaker.daemon and the controller log.".into(),
+            });
+        }
+        if daemon.ready == Some(false) {
+            reasons.push(HealthReason {
+                code: "daemon_not_ready".into(),
+                message: "The speaker daemon reported not ready; see speaker.daemon.ready.".into(),
+            });
+        }
+        if let Some(exports) = &blackhole_exports {
+            if exports.historical {
+                reasons.push(HealthReason {
+                    code: "blackhole_export_historical".into(),
+                    message: "Blackhole export evidence is historical or a listed peer left Established after it was read; see speaker.blackhole_exports.".into(),
+                });
+            }
+            if !exports.unexported.is_empty() {
+                reasons.push(HealthReason {
+                    code: "blackhole_export_unexported".into(),
+                    message: "An active blackhole is committed to no Established peer; see speaker.blackhole_exports.unexported.".into(),
+                });
+            }
+        }
+        if let Some(exports) = &flowspec_exports {
+            if exports.historical {
+                reasons.push(HealthReason {
+                    code: "flowspec_export_historical".into(),
+                    message: "FlowSpec export evidence is historical or a listed peer left Established after it was read; see speaker.flowspec_exports.".into(),
+                });
+            }
+            if exports.errors > 0 {
+                reasons.push(HealthReason {
+                    code: "flowspec_export_error".into(),
+                    message: "FlowSpec export evidence is incomplete or failed; see speaker.flowspec_exports.errors.".into(),
+                });
+            }
+            if exports.no_local_route > 0 {
+                reasons.push(HealthReason {
+                    code: "flowspec_export_no_local_route".into(),
+                    message: "The speaker holds no local FlowSpec route for an active rule; see speaker.flowspec_exports.no_local_route.".into(),
+                });
+            }
+            if !exports.unexported.is_empty() {
+                reasons.push(HealthReason {
+                    code: "flowspec_export_unexported".into(),
+                    message: "An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported.".into(),
+                });
+            }
+        }
+        if let Some(lease) = &lease
+            && lease.has_leased_intent != Some(false)
+        {
+            match lease.state {
+                crate::domain::LeaseState::RenewalFailing => reasons.push(HealthReason {
+                    code: "lease_renewal_failing".into(),
+                    message: "Injection lease renewal is failing; see speaker.lease.".into(),
+                }),
+                crate::domain::LeaseState::Expired => reasons.push(HealthReason {
+                    code: "lease_expired".into(),
+                    message: "Injection lease expired; see speaker.lease.".into(),
+                }),
+                _ => {}
+            }
+            if lease.renewal_overdue {
+                reasons.push(HealthReason {
+                    code: "lease_renewal_overdue".into(),
+                    message: "Injection lease renewal is overdue; see speaker.lease.".into(),
+                });
+            }
+        }
+        if state.settings.mode.as_str() == "enforced"
+            && active_counts.is_some_and(|counts| counts.non_dry_run > 0)
+            && peers.gobgp.status == "connected"
+            && peers.router_sessions.status == "observed"
+            && !peers.router_sessions.down.is_empty()
+        {
+            reasons.push(HealthReason {
+                code: "router_session_down".into(),
+                message: "An enabled router session is not Established; active rules are not applied there. See router_sessions.".into(),
+            });
+        }
+    }
+    let status = if !fence_active {
         "standby"
-    } else if active.is_none()
-        || scrubbers_unavailable
-        || gobgp_health.status == "error"
-        || daemon.status == "error"
-        || daemon.ready == Some(false)
-        || export_degraded
-        || lease_degraded
-    {
-        "degraded"
-    } else {
+    } else if reasons.is_empty() {
         "healthy"
+    } else {
+        "degraded"
     };
 
     Ok(Json(HealthResponse {
@@ -447,15 +641,15 @@ pub async fn health_detail(
         version: env!("CARGO_PKG_VERSION").to_string(),
         pop: state.settings.pop.clone(),
         uptime_seconds: state.start_time.elapsed().as_secs(),
-        bgp_sessions: bgp_map,
-        active_mitigations: active,
-        database: if active.is_some() {
+        bgp_sessions: peers.bgp_map,
+        active_mitigations,
+        database: if active_mitigations.is_some() {
             "connected"
         } else {
             "error: unavailable"
         }
         .into(),
-        gobgp: gobgp_health,
+        gobgp: peers.gobgp,
         speaker: SpeakerHealth {
             vpn_families,
             backend: state.announcer.backend(),
@@ -473,6 +667,8 @@ pub async fn health_detail(
         },
         auth_mode: resolve_auth_mode(&state),
         withdrawal_backlog,
+        router_sessions: peers.router_sessions,
+        reasons,
     }))
 }
 
@@ -512,7 +708,7 @@ async fn health_count_releases_the_only_connection_while_mitigations_stays_locke
         .unwrap();
     let response = while_waiting(
         &observer,
-        "SELECT COUNT(*) FROM mitigations%",
+        "SELECT COUNT(*)%FROM mitigations%",
         app.oneshot(
             Request::get("/v1/health/detail")
                 .body(Body::empty())
@@ -540,4 +736,77 @@ async fn health_count_releases_the_only_connection_while_mitigations_stays_locke
     .expect("blocked health count still occupies the pool")
     .unwrap();
     lock.rollback().await.unwrap();
+}
+
+#[cfg(all(test, feature = "test-utils"))]
+#[tokio::test]
+async fn health_count_query_plan_uses_live_expiry_index_with_finished_rows() {
+    use crate::db::RepositoryTrait;
+    use crate::db::turn_tests::postgres;
+    let (_container, pool) = postgres().await;
+    sqlx::raw_sql(
+        r#"
+        INSERT INTO mitigations (
+            mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type,
+            status, created_at, updated_at, expires_at, triggering_event_id, last_event_id,
+            reason, origin_mode
+        )
+        SELECT gen_random_uuid(), 'terminal-' || lpad(g::text, 7, '0'), 'test-pop',
+               '198.51.100.1', 'udp_flood', '{"dst_prefix":"198.51.100.1/32"}', 'discard',
+               'withdrawn', now() - make_interval(secs => g / 1000),
+               now(), now() - interval '1 hour', gen_random_uuid(), gen_random_uuid(),
+               'terminal seed', 'enforced'
+        FROM generate_series(1, 1000000) g;
+        INSERT INTO mitigations (
+            mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type,
+            status, created_at, updated_at, expires_at, triggering_event_id, last_event_id,
+            reason, origin_mode
+        )
+        SELECT gen_random_uuid(), 'active-' || lpad(g::text, 5, '0'), 'test-pop',
+               '198.51.100.1', 'udp_flood', '{"dst_prefix":"198.51.100.1/32"}', 'discard',
+               'active', now() - make_interval(secs => g), now(),
+               now() + interval '10 minutes',
+               gen_random_uuid(), gen_random_uuid(), 'active seed',
+               CASE WHEN g <= 10 THEN 'dry-run' ELSE 'enforced' END
+        FROM generate_series(1, 200) g;
+        INSERT INTO mitigations (
+            mitigation_id, scope_hash, pop, victim_ip, vector, match_json, action_type,
+            status, created_at, updated_at, expires_at, triggering_event_id, last_event_id,
+            reason, origin_mode
+        )
+        SELECT gen_random_uuid(), 'other-pop-' || lpad(g::text, 3, '0'), 'other-pop',
+               '198.51.100.1', 'udp_flood', '{"dst_prefix":"198.51.100.1/32"}', 'discard',
+               'active', now(), now(), now() + interval '10 minutes',
+               gen_random_uuid(), gen_random_uuid(), 'other POP active seed', 'enforced'
+        FROM generate_series(1, 5) g;
+        ANALYZE mitigations;
+        "#,
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let repo = crate::db::Repository::new(pool.clone());
+    let counts = repo.count_active_health("test-pop").await.unwrap();
+    assert_eq!(counts.total, 205);
+    assert_eq!(counts.non_dry_run, 190);
+    let plan: Vec<(String,)> = sqlx::query_as(
+        r#"
+        EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)
+        SELECT COUNT(*), COUNT(*) FILTER (WHERE pop = $1 AND origin_mode IS DISTINCT FROM 'dry-run')
+        FROM mitigations
+        WHERE status IN ('active', 'escalated')
+        "#,
+    )
+    .bind("test-pop")
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let text = plan
+        .iter()
+        .map(|(line,)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    println!("HEALTH COUNT PLAN\n{text}");
+    assert!(text.contains("idx_mitigations_expires"), "{text}");
+    assert!(!text.contains("Seq Scan on mitigations"), "{text}");
 }

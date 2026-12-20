@@ -268,6 +268,86 @@ pub struct PeerStatus {
     pub name: String,
     pub address: String,
     pub state: SessionState,
+    /// Speaker-configured human description, when reported.
+    pub description: Option<String>,
+    /// Administrative or latch state reported by the backend.
+    pub admin_state: PeerAdminState,
+    /// Age of the current session in seconds, when the backend reports it.
+    pub session_age_seconds: Option<f64>,
+}
+
+impl Default for PeerStatus {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            address: String::new(),
+            state: SessionState::Idle,
+            description: None,
+            admin_state: PeerAdminState::Enabled,
+            session_age_seconds: None,
+        }
+    }
+}
+
+impl PeerStatus {
+    pub fn is_admin_disabled(&self) -> bool {
+        self.admin_state.is_admin_disabled()
+    }
+
+    /// Established and not held down by a latch or an unknown admin state.
+    pub fn is_up(&self) -> bool {
+        self.state.is_established() && self.admin_state.down_state_name().is_none()
+    }
+
+    /// State shown for an enabled peer that is not up.
+    pub fn down_state(&self) -> &'static str {
+        self.admin_state
+            .down_state_name()
+            .unwrap_or(match self.state {
+                SessionState::Idle => "idle",
+                SessionState::Connect => "connect",
+                SessionState::Active => "active",
+                SessionState::OpenSent => "opensent",
+                SessionState::OpenConfirm => "openconfirm",
+                SessionState::Established => "established",
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeerAdminState {
+    Enabled,
+    #[default]
+    Unspecified,
+    /// Disabled by an administrator, by configuration or at runtime.
+    AdminDisabled,
+    MaxPrefixLatched,
+    SessionCrashLatched,
+    /// GoBGP prefix-count limit hold-down (`ADMIN_STATE_PFX_CT`).
+    PrefixCountLimit,
+    /// The backend reported an admin state this controller does not know.
+    AdminStateUnknown,
+}
+
+/// Bound a speaker-provided peer description for health responses.
+pub(crate) fn bounded_peer_description(description: &str) -> Option<String> {
+    (!description.is_empty()).then(|| description.chars().take(64).collect())
+}
+
+impl PeerAdminState {
+    pub fn is_admin_disabled(self) -> bool {
+        matches!(self, Self::AdminDisabled)
+    }
+
+    pub fn down_state_name(self) -> Option<&'static str> {
+        match self {
+            Self::MaxPrefixLatched => Some("max_prefix_latched"),
+            Self::SessionCrashLatched => Some("session_crash_latched"),
+            Self::PrefixCountLimit => Some("pfx_ct"),
+            Self::AdminStateUnknown => Some("admin_state_unknown"),
+            Self::Enabled | Self::Unspecified | Self::AdminDisabled => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
