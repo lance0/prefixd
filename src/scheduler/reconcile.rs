@@ -7,7 +7,8 @@ use crate::bgp::{AddAuth, FlowSpecAnnouncer, RetryPolicy};
 use crate::correlation::CorrelationEngine;
 use crate::db::RepositoryTrait;
 use crate::domain::{
-    ActionType, FlowSpecRule, MitigationRoute, MitigationStatus, execute_withdrawal, ownership_key,
+    ActionType, FlowSpecRule, Mitigation, MitigationRoute, MitigationStatus, WithdrawalRequest,
+    ownership_key,
 };
 use crate::fence::Turn;
 use crate::state::AppState;
@@ -72,6 +73,51 @@ fn pending_ownership_keys(
         .iter()
         .map(crate::domain::WithdrawalRequest::ownership_key)
         .collect()
+}
+
+#[derive(Default)]
+struct RepairFailures {
+    last: Option<crate::error::PrefixdError>,
+    forced: bool,
+}
+
+impl RepairFailures {
+    fn record(
+        &mut self,
+        turn: &Turn,
+        forced: bool,
+        error: crate::error::PrefixdError,
+    ) -> crate::error::Result<()> {
+        turn.ensure()?;
+        if matches!(error, crate::error::PrefixdError::Standby) {
+            return Err(error);
+        }
+        // A lost renewal drops protection, so a failed forced row keeps the
+        // re-add open. Re-adding a route the speaker already holds changes
+        // nothing there, and a lasting error keeps failing every pass. Only a
+        // definitive ownership refusal means resending healthy leased rules
+        // would not help; an unspecified refusal stays pending.
+        self.forced |= forced
+            && !matches!(
+                error,
+                crate::error::PrefixdError::InjectionOwnerMismatch {
+                    reason: crate::error::InjectionRefusalReason::OwnerMismatch
+                        | crate::error::InjectionRefusalReason::KeyUnowned,
+                    ..
+                }
+            );
+        self.last = Some(error);
+        Ok(())
+    }
+}
+
+fn blocked_by_pending(
+    pending: &[WithdrawalRequest],
+    row: &Mitigation,
+    key: &str,
+) -> crate::error::Result<bool> {
+    Ok(pending_ownership_keys(pending)?.contains(key)
+        || pending.iter().any(|r| r.mitigation_id == row.mitigation_id))
 }
 
 pub struct ReconciliationLoop {
@@ -427,6 +473,71 @@ impl ReconciliationLoop {
         }
     }
 
+    /// One allowance per acquired lifecycle guard, not per stage or query.
+    fn candidate_repo(&self, turn: &Turn) -> crate::error::Result<Arc<dyn RepositoryTrait>> {
+        turn.ensure()?;
+        self.repo
+            .clone()
+            .for_lifecycle(crate::db::DbBudget::new(None, Duration::from_secs(1)))
+    }
+
+    async fn withdraw_unsafe_rule(
+        &self,
+        repo: &dyn RepositoryTrait,
+        row: &Mitigation,
+        actor: &str,
+        reason: String,
+        turn: &Turn,
+    ) -> crate::error::Result<()> {
+        turn.ensure()?;
+        let binding = self.verified_speaker_binding()?;
+        let clock = self.clock();
+        let request = WithdrawalRequest::new(
+            row,
+            false,
+            "system",
+            actor,
+            reason,
+            !row.is_dry_run_origin(),
+        )?;
+        let request = crate::domain::persist_withdrawal_at(
+            repo,
+            request,
+            Some(row),
+            binding,
+            clock.now(),
+            Some(turn.held()),
+        )
+        .await?;
+        if actor == crate::domain::SAFELIST_RECHECK_ACTOR {
+            tracing::warn!(
+                mitigation_id = %row.mitigation_id,
+                operation_id = %request.operation_id,
+                actor = %actor,
+                "mitigation destination safelisted after admission; withdrawing"
+            );
+        }
+        let withdrawn = crate::domain::finish_withdrawal_request(
+            repo,
+            self.announcer.as_ref(),
+            false,
+            &request,
+            binding,
+            RetryPolicy::Durable,
+            clock.as_ref(),
+            turn,
+        )
+        .await?;
+        turn.ensure()?;
+        if actor == crate::domain::SAFELIST_RECHECK_ACTOR {
+            crate::observability::metrics::MITIGATIONS_WITHDRAWN
+                .with_label_values(&[withdrawn.action_type.as_str(), &withdrawn.pop, "safelisted"])
+                .inc();
+        }
+        self.notify_withdrawn(&withdrawn, turn).await;
+        turn.ensure()
+    }
+
     async fn expire_mitigations(&self) -> anyhow::Result<()> {
         let turn = self.fence.begin_turn()?;
         let binding = self.verified_speaker_binding()?;
@@ -458,8 +569,8 @@ impl ReconciliationLoop {
                 None => None,
             };
             // A stale pass stops here and before each persisted request.
-            turn.ensure()?;
-            let current = match self.repo.get_mitigation(id).await {
+            let repo = self.candidate_repo(&turn)?;
+            let current = match repo.get_mitigation(id).await {
                 Ok(Some(mitigation))
                     if mitigation.is_active() && pop.is_none_or(|pop| mitigation.pop == pop) =>
                 {
@@ -467,6 +578,10 @@ impl ReconciliationLoop {
                 }
                 Ok(_) => continue,
                 Err(error) => {
+                    turn.ensure()?;
+                    if matches!(error, crate::error::PrefixdError::Standby) {
+                        return Err(error.into());
+                    }
                     failure = Some(error.into());
                     continue;
                 }
@@ -479,7 +594,7 @@ impl ReconciliationLoop {
                 // (ADR 036 §2).
                 None if current.deferred_by.is_some() => {
                     match crate::domain::request_deferred_withdrawal(
-                        self.repo.as_ref(),
+                        repo.as_ref(),
                         &current,
                         !self.dry_run,
                         binding,
@@ -493,35 +608,50 @@ impl ReconciliationLoop {
                             return Err(error.into());
                         }
                         Err(error) => {
+                            turn.ensure()?;
                             failure = Some(error.into());
                             continue;
                         }
                     }
                 }
-                None => match crate::domain::request_withdrawal_at(
-                    self.repo.as_ref(),
-                    &current,
-                    true,
-                    "system",
-                    "scheduler",
-                    "TTL expired".into(),
-                    !self.dry_run,
-                    binding,
-                    now,
-                    Some(turn.held()),
-                )
-                .await
-                {
-                    Ok(request) => request,
-                    Err(error @ crate::error::PrefixdError::Standby) => return Err(error.into()),
-                    Err(error) => {
-                        failure = Some(error.into());
-                        continue;
+                None => {
+                    let expiry = WithdrawalRequest::new(
+                        &current,
+                        true,
+                        "system",
+                        "scheduler",
+                        "TTL expired".into(),
+                        !self.dry_run && !current.is_dry_run_origin(),
+                    );
+                    let result = match expiry {
+                        Ok(request) => {
+                            crate::domain::persist_withdrawal_at(
+                                repo.as_ref(),
+                                request,
+                                Some(&current),
+                                binding,
+                                now,
+                                Some(turn.held()),
+                            )
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    };
+                    match result {
+                        Ok(request) => request,
+                        Err(error @ crate::error::PrefixdError::Standby) => {
+                            return Err(error.into());
+                        }
+                        Err(error) => {
+                            turn.ensure()?;
+                            failure = Some(error.into());
+                            continue;
+                        }
                     }
-                },
+                }
             };
             let mitigation = match crate::domain::finish_withdrawal_request(
-                self.repo.as_ref(),
+                repo.as_ref(),
                 self.announcer.as_ref(),
                 self.dry_run,
                 &request,
@@ -533,8 +663,10 @@ impl ReconciliationLoop {
             .await
             {
                 Ok(mitigation) => mitigation,
+                Err(error @ crate::error::PrefixdError::Standby) => return Err(error.into()),
                 Err(error) => {
-                    tracing::warn!(mitigation_id = %request.mitigation_id, error = %error, "withdrawal remains pending");
+                    turn.ensure()?;
+                    tracing::warn!(mitigation_id = %request.mitigation_id, operation_id = %request.operation_id, error = %error, "withdrawal completion not confirmed");
                     failure = Some(error.into());
                     continue;
                 }
@@ -574,6 +706,7 @@ impl ReconciliationLoop {
                 alerting.notify(alert);
             }
         }
+        turn.ensure()?;
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -809,6 +942,7 @@ impl ReconciliationLoop {
                 lease.generation().is_none()
                     && announced.iter().any(|rule| rule.owner == lease.owner())
             });
+        *readd_failed = readd;
         let mut announced_actions = HashMap::new();
         // Complete validation precedes every repair, including unknown local rows.
         for rule in &announced {
@@ -823,14 +957,15 @@ impl ReconciliationLoop {
         }
 
         // Upsert only uniquely owned missing or differing-attribute intent.
-        let mut repair_error = None;
-        let mut forced_failure = false;
+        let mut failures = RepairFailures::default();
         for candidate in &active {
+            let forced = readd && !candidate.action_params.injection_owner.is_empty();
+            let mut fail = |error| failures.record(&turn, forced, error);
             // A non-FlowSpec row fails its own repair; other rows still repair.
             let candidate_rule = match self.build_flowspec_rule(candidate) {
                 Ok(rule) => rule,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
@@ -845,28 +980,27 @@ impl ReconciliationLoop {
             if owner_counts[&key] != 1 {
                 tracing::warn!(mitigation_id = %candidate.mitigation_id,
                     "announcement repair blocked by multiple active owners");
-                repair_error = Some(crate::error::PrefixdError::Conflict(
+                fail(crate::error::PrefixdError::Conflict(
                     "FlowSpec rule has multiple active owners".into(),
-                ));
+                ))?;
                 continue;
             }
             let action = match wire_action(&candidate_rule) {
                 Ok(action) => action,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
             let targets = match wire_route_targets(&candidate_rule) {
                 Ok(targets) => targets,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
             let source_only = candidate_rule.nlri.dst_prefix.is_empty();
-            // A full leased re-add treats every leased rule as missing.
-            let forced = readd && !candidate_rule.owner.is_empty();
+
             if let Some((observed, observed_action, observed_targets)) =
                 announced_actions.get(&nlri_hash)
             {
@@ -876,19 +1010,19 @@ impl ReconciliationLoop {
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        repair_error = Some(crate::error::PrefixdError::Conflict(
+                        fail(crate::error::PrefixdError::Conflict(
                             "observed FlowSpec match differs from the saved backend match".into(),
-                        ));
+                        ))?;
                         continue;
                     }
                     Err(error) => {
-                        repair_error = Some(error);
+                        fail(error)?;
                         continue;
                     }
                 }
                 // Another owner's rule, or an unowned one where ours is leased, is never touched.
                 if observed.owner != candidate_rule.owner {
-                    repair_error = Some(crate::error::PrefixdError::InjectionOwnerMismatch {
+                    fail(crate::error::PrefixdError::InjectionOwnerMismatch {
                         reason: if observed.owner.is_empty() {
                             crate::error::InjectionRefusalReason::KeyUnowned
                         } else {
@@ -898,7 +1032,7 @@ impl ReconciliationLoop {
                             "FlowSpec rule for {} has a different injection owner",
                             candidate_rule.nlri.dst_prefix
                         ),
-                    });
+                    })?;
                     continue;
                 }
                 if !forced
@@ -914,8 +1048,19 @@ impl ReconciliationLoop {
                 Some(state) => Some(state.mitigation_lock.lock().await),
                 None => None,
             };
-            turn.ensure()?;
-            let mitigation = match self.repo.get_mitigation(candidate.mitigation_id).await {
+            let repo = self.candidate_repo(&turn)?;
+            // Read pending withdrawals before the mitigation. If a completion
+            // commits between the two reads, seeing the pending row first blocks
+            // the add; if it was already complete, the later mitigation read sees
+            // its terminal state.
+            let pending = match repo.pending_withdrawals(pop).await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    fail(error)?;
+                    continue;
+                }
+            };
+            let mitigation = match repo.get_mitigation(candidate.mitigation_id).await {
                 Ok(Some(mitigation))
                     if mitigation.mitigation_id == candidate.mitigation_id
                         && mitigation.pop == candidate.pop
@@ -927,14 +1072,14 @@ impl ReconciliationLoop {
                 }
                 Ok(_) => continue,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
             let rule = match self.build_flowspec_rule(&mitigation) {
                 Ok(rule) => rule,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
@@ -948,22 +1093,22 @@ impl ReconciliationLoop {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             }
-            let current_pending = self.repo.pending_withdrawals(pop).await?;
-            if pending_ownership_keys(&current_pending)?.contains(&key)
-                || current_pending
-                    .iter()
-                    .any(|request| request.mitigation_id == mitigation.mitigation_id)
-            {
-                continue;
+            match blocked_by_pending(&pending, &mitigation, &key) {
+                Ok(true) => continue,
+                Ok(false) => turn.ensure()?,
+                Err(error) => {
+                    fail(error)?;
+                    continue;
+                }
             }
             let action = match wire_action(&rule) {
                 Ok(action) => action,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
@@ -973,22 +1118,22 @@ impl ReconciliationLoop {
             }
             if source_only {
                 let Some(state) = &self.state else {
-                    repair_error = Some(crate::error::PrefixdError::Conflict(
+                    fail(crate::error::PrefixdError::Conflict(
                         "source-only repair requires current scope and source protection policy"
                             .into(),
-                    ));
+                    ))?;
                     continue;
                 };
                 let Some(source) = rule.nlri.src_prefix.as_deref() else {
-                    repair_error = Some(crate::error::PrefixdError::InvalidRequest(
+                    fail(crate::error::PrefixdError::InvalidRequest(
                         "source-only repair requires a source prefix".into(),
-                    ));
+                    ))?;
                     continue;
                 };
-                let safelisted = match self.repo.is_safelisted(source).await {
+                let safelisted = match repo.is_safelisted(source).await {
                     Ok(safelisted) => safelisted,
                     Err(error) => {
-                        repair_error = Some(error);
+                        fail(error)?;
                         continue;
                     }
                 };
@@ -1036,44 +1181,23 @@ impl ReconciliationLoop {
                         crate::error::PrefixdError::InvalidRequest(_)
                             | crate::error::PrefixdError::GuardrailViolation(_)
                     ) {
-                        repair_error = Some(error);
+                        fail(error)?;
                         continue;
                     }
                     if self.dry_run {
                         continue;
                     }
-                    let binding = self.verified_speaker_binding()?;
-                    let withdrawal = match crate::domain::request_withdrawal_at(
-                        self.repo.as_ref(),
-                        &mitigation,
-                        false,
-                        "system",
-                        "source-safety-recheck",
-                        format!("source-only rule no longer passes source protection: {error}"),
-                        true,
-                        binding,
-                        self.clock().now(),
-                        Some(turn.held()),
-                    )
-                    .await
+                    if let Err(error) = self
+                        .withdraw_unsafe_rule(
+                            repo.as_ref(),
+                            &mitigation,
+                            "source-safety-recheck",
+                            format!("source-only rule no longer passes source protection: {error}"),
+                            &turn,
+                        )
+                        .await
                     {
-                        Ok(request) => {
-                            execute_withdrawal(
-                                self.repo.as_ref(),
-                                self.announcer.as_ref(),
-                                false,
-                                &request,
-                                binding,
-                                RetryPolicy::Durable,
-                                &turn,
-                            )
-                            .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match withdrawal {
-                        Ok(withdrawn) => self.notify_withdrawn(&withdrawn, &turn).await,
-                        Err(error) => repair_error = Some(error),
+                        fail(error)?;
                     }
                     continue;
                 }
@@ -1083,10 +1207,10 @@ impl ReconciliationLoop {
             // speaker already has the desired action. The lifecycle mutex
             // serializes safelist insertion and inventory replacement.
             if let Some(destination) = destination_prefix {
-                let safelisted = match self.repo.is_safelisted(&destination.to_string()).await {
+                let safelisted = match repo.is_safelisted(&destination.to_string()).await {
                     Ok(safelisted) => safelisted,
                     Err(error) => {
-                        repair_error = Some(error);
+                        fail(error)?;
                         continue;
                     }
                 };
@@ -1098,7 +1222,7 @@ impl ReconciliationLoop {
                     let owner = match state.inventory.read().await.lookup_prefix(&destination) {
                         Ok(owner) => owner,
                         Err(error) => {
-                            repair_error = Some(error);
+                            fail(error)?;
                             continue;
                         }
                     };
@@ -1106,65 +1230,38 @@ impl ReconciliationLoop {
                         mitigation.customer_id.as_deref() != Some(owner.customer_id.as_str())
                     })
                 } else {
-                    repair_error = Some(crate::error::PrefixdError::Conflict(
+                    fail(crate::error::PrefixdError::Conflict(
                         "destination prefix repair requires current customer inventory".into(),
-                    ));
+                    ))?;
                     continue;
                 };
                 if safelisted || ownership_lost {
                     if self.dry_run {
                         continue;
                     }
-                    let binding = self.verified_speaker_binding()?;
-                    turn.ensure()?;
-                    let withdrawal = if safelisted {
-                        crate::domain::withdraw_safelisted(
-                            self.repo.as_ref(),
-                            self.announcer.as_ref(),
-                            false,
+                    let (actor, reason) = if safelisted {
+                        (
+                            crate::domain::SAFELIST_RECHECK_ACTOR,
+                            crate::domain::SAFELISTED_AFTER_ADMISSION,
+                        )
+                    } else {
+                        (
+                            "inventory-recheck",
+                            "destination prefix ownership changed after admission",
+                        )
+                    };
+                    if let Err(error) = self
+                        .withdraw_unsafe_rule(
+                            repo.as_ref(),
                             &mitigation,
-                            binding,
-                            RetryPolicy::Durable,
+                            actor,
+                            reason.into(),
                             &turn,
                         )
                         .await
-                    } else {
-                        match crate::domain::request_withdrawal_at(
-                            self.repo.as_ref(),
-                            &mitigation,
-                            false,
-                            "system",
-                            "inventory-recheck",
-                            "destination prefix ownership changed after admission".into(),
-                            true,
-                            binding,
-                            self.clock().now(),
-                            Some(turn.held()),
-                        )
-                        .await
-                        {
-                            Ok(request) => {
-                                execute_withdrawal(
-                                    self.repo.as_ref(),
-                                    self.announcer.as_ref(),
-                                    false,
-                                    &request,
-                                    binding,
-                                    RetryPolicy::Durable,
-                                    &turn,
-                                )
-                                .await
-                            }
-                            Err(error) => Err(error),
-                        }
-                    };
-                    match withdrawal {
-                        Ok(withdrawn) => self.notify_withdrawn(&withdrawn, &turn).await,
-                        Err(error) => {
-                            tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
-                                "failed to withdraw destination prefix after safety recheck");
-                            repair_error = Some(error);
-                        }
+                    {
+                        tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error, "failed to withdraw destination prefix after safety recheck");
+                        fail(error)?;
                     }
                     continue;
                 }
@@ -1178,7 +1275,7 @@ impl ReconciliationLoop {
             let targets = match wire_route_targets(&rule) {
                 Ok(targets) => targets,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
@@ -1221,14 +1318,14 @@ impl ReconciliationLoop {
                         Err(error) => Err(error),
                     };
                     if let Err(e) = announced {
-                        forced_failure |= forced;
+                        turn.ensure()?;
                         attempts.with_label_values(&["error"]).inc();
                         tracing::error!(
                             mitigation_id = %mitigation.mitigation_id,
                             error = %e,
                             "failed to re-announce"
                         );
-                        repair_error = Some(e);
+                        fail(e)?;
                     } else {
                         let backend =
                             crate::observability::metrics::backend_label(self.announcer.backend());
@@ -1244,7 +1341,8 @@ impl ReconciliationLoop {
             }
         }
 
-        *readd_failed = forced_failure;
+        turn.ensure()?;
+        *readd_failed = failures.forced;
         // Alert on unknown routes (routes in BGP not tracked by us), including
         // another injection owner's rule at a desired key.
         let desired_hashes: HashSet<_> = active
@@ -1270,7 +1368,7 @@ impl ReconciliationLoop {
             .with_label_values(&["flowspec"])
             .set(unknown);
 
-        match repair_error {
+        match failures.last {
             Some(error) => Err(error.into()),
             None => Ok(()),
         }
@@ -1292,7 +1390,7 @@ impl ReconciliationLoop {
         use std::collections::{HashMap, HashSet};
 
         let turn = self.fence.begin_turn()?;
-        let binding = self.verified_speaker_binding()?;
+        self.verified_speaker_binding()?;
         let pop = self.owning_pop();
         let pending = self.repo.pending_withdrawals(pop).await?;
         let pending_keys = pending_ownership_keys(&pending)?;
@@ -1375,10 +1473,11 @@ impl ReconciliationLoop {
         {
             *readd = true;
         }
+        *readd_failed = *readd;
         let identity =
             |prefix: &ipnet::IpNet| crate::domain::blackhole_identity(&prefix.to_string());
-        let mut repair_error = None;
-        let mut forced_failure = false;
+        let mut failures = RepairFailures::default();
+        let mut complete = true;
         let mut unknown = 0.0;
         for route in &inventory.routes {
             // Another owner's row is reported, never modified, even at a key we hold.
@@ -1396,8 +1495,10 @@ impl ReconciliationLoop {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(prefix = %route.prefix(), error = %error, "orphaned blackhole route not withdrawn");
-                    repair_error = Some(error);
+                    tracing::warn!(prefix = %route.prefix(), error = %error, "orphan check, deletion or audit failed");
+                    failures.record(&turn, false, error)?;
+                    complete = false;
+                    continue;
                 }
             }
             unknown += 1.0;
@@ -1408,25 +1509,35 @@ impl ReconciliationLoop {
             tracing::warn!(prefix = %row.prefix, reason = row.reason,
                 "unrecognized local unicast route; left untouched");
         }
-        crate::observability::metrics::UNKNOWN_LOCAL_ROUTES
-            .with_label_values(&["blackhole"])
-            .set(unknown);
+        turn.ensure()?;
+        if complete {
+            crate::observability::metrics::UNKNOWN_LOCAL_ROUTES
+                .with_label_values(&["blackhole"])
+                .set(unknown);
+        }
 
         for (key, candidate) in &desired {
+            let forced = *readd
+                && candidate
+                    .action_params
+                    .blackhole
+                    .as_ref()
+                    .is_some_and(|rule| !rule.owner.is_empty());
+            let mut fail = |error| failures.record(&turn, forced, error);
             // A row without a usable frozen route fails its own repair; others continue.
             let (rule, wanted) = match crate::domain::blackhole_rule(candidate)
                 .and_then(|rule| Ok((rule.route()?, rule)))
             {
                 Ok((route, rule)) => (rule, route),
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
             if owner_counts[key] != 1 {
-                repair_error = Some(crate::error::PrefixdError::Conflict(
+                fail(crate::error::PrefixdError::Conflict(
                     "blackhole route has multiple active owners".into(),
-                ));
+                ))?;
                 continue;
             }
             // An unrecognized row may hold the same key; it is never overwritten.
@@ -1435,17 +1546,17 @@ impl ReconciliationLoop {
                 .iter()
                 .any(|row| row.prefix == rule.prefix)
             {
-                repair_error = Some(crate::error::PrefixdError::Conflict(format!(
+                fail(crate::error::PrefixdError::Conflict(format!(
                     "unrecognized local route at desired blackhole {}",
                     rule.prefix
-                )));
+                )))?;
                 continue;
             }
             // A present route is withdrawn once its victim is safelisted, for
             // entries seeded from configuration or written to the database
             // directly. A failed lookup takes no action. A full leased re-add
             // treats every leased route as missing.
-            let forced = *readd && !rule.owner.is_empty();
+
             let present = !forced && inventory.routes.contains(&wanted);
             if present {
                 match self
@@ -1456,7 +1567,7 @@ impl ReconciliationLoop {
                     Ok(true) => {}
                     Ok(false) => continue,
                     Err(error) => {
-                        repair_error = Some(error);
+                        fail(error)?;
                         continue;
                     }
                 }
@@ -1465,8 +1576,19 @@ impl ReconciliationLoop {
                 Some(state) => Some(state.mitigation_lock.lock().await),
                 None => None,
             };
-            turn.ensure()?;
-            let mitigation = match self.repo.get_mitigation(candidate.mitigation_id).await {
+            let repo = self.candidate_repo(&turn)?;
+            // Read pending withdrawals before the mitigation. If a completion
+            // commits between the two reads, seeing the pending row first blocks
+            // the add; if it was already complete, the later mitigation read sees
+            // its terminal state.
+            let pending = match repo.pending_withdrawals(pop).await {
+                Ok(pending) => pending,
+                Err(error) => {
+                    fail(error)?;
+                    continue;
+                }
+            };
+            let mitigation = match repo.get_mitigation(candidate.mitigation_id).await {
                 Ok(Some(mitigation))
                     if mitigation.pop == candidate.pop
                         && mitigation.is_active()
@@ -1478,7 +1600,7 @@ impl ReconciliationLoop {
                 }
                 Ok(_) => continue,
                 Err(error) => {
-                    repair_error = Some(error);
+                    fail(error)?;
                     continue;
                 }
             };
@@ -1486,40 +1608,15 @@ impl ReconciliationLoop {
             if crate::domain::blackhole_rule(&mitigation).ok().as_ref() != Some(&rule) {
                 continue;
             }
-            let current_pending = self.repo.pending_withdrawals(pop).await?;
-            if pending_ownership_keys(&current_pending)?.contains(key)
-                || current_pending
-                    .iter()
-                    .any(|request| request.mitigation_id == mitigation.mitigation_id)
-            {
-                continue;
-            }
-            self.verified_speaker_binding()?;
-            turn.ensure()?;
-            if present {
-                if self.dry_run {
+            match blocked_by_pending(&pending, &mitigation, key) {
+                Ok(true) => continue,
+                Ok(false) => turn.ensure()?,
+                Err(error) => {
+                    fail(error)?;
                     continue;
                 }
-                match crate::domain::withdraw_safelisted(
-                    self.repo.as_ref(),
-                    self.announcer.as_ref(),
-                    false,
-                    &mitigation,
-                    binding,
-                    RetryPolicy::Durable,
-                    &turn,
-                )
-                .await
-                {
-                    Ok(withdrawn) => self.notify_withdrawn(&withdrawn, &turn).await,
-                    Err(error) => {
-                        tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
-                            "failed to withdraw safelisted blackhole route");
-                        repair_error = Some(error);
-                    }
-                }
-                continue;
             }
+            self.verified_speaker_binding()?;
             // As for FlowSpec: forced, but not read back as wanted, is a repair.
             let held = inventory.routes.contains(&wanted);
             let (reason, attempts) = if held {
@@ -1533,21 +1630,58 @@ impl ReconciliationLoop {
             } else {
                 ("missing", &RECONCILIATION_REPAIRS)
             };
-            if held {
-                tracing::info!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
-                    reason, "re-adding leased blackhole route");
-            } else {
-                tracing::warn!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
-                    reason, "repairing local blackhole route");
-            }
+            let log_repair = || {
+                if held {
+                    tracing::info!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
+                        reason, "re-adding leased blackhole route");
+                } else {
+                    tracing::warn!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
+                        reason, "repairing local blackhole route");
+                }
+            };
             if self.dry_run {
+                // Match the pre-budget dry-run path: report the repair without
+                // counting an attempt or sending a route.
+                if !present {
+                    log_repair();
+                }
                 continue;
             }
-            match crate::domain::announce_blackhole(
-                self.repo.as_ref(),
+            // The pre-lock filter is not authority to delete: the entry may have gone away.
+            let protected = match repo.is_safelisted(&rule.prefix.addr().to_string()).await {
+                Ok(value) => value,
+                Err(error) => {
+                    fail(error)?;
+                    continue;
+                }
+            };
+            turn.ensure()?;
+            if protected {
+                if let Err(error) = self
+                    .withdraw_unsafe_rule(
+                        repo.as_ref(),
+                        &mitigation,
+                        crate::domain::SAFELIST_RECHECK_ACTOR,
+                        crate::domain::SAFELISTED_AFTER_ADMISSION.into(),
+                        &turn,
+                    )
+                    .await
+                {
+                    tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error, "failed to withdraw safelisted blackhole route");
+                    fail(error)?;
+                }
+                continue;
+            }
+            if present {
+                continue;
+            }
+            log_repair();
+            match crate::domain::add_checked_blackhole(
+                repo.as_ref(),
                 self.announcer.as_ref(),
                 &mitigation,
-                binding,
+                &rule,
+                &wanted,
                 lease,
                 RetryPolicy::Durable,
                 self.clock().as_ref(),
@@ -1555,7 +1689,8 @@ impl ReconciliationLoop {
             )
             .await
             {
-                Ok(crate::domain::BlackholeAnnouncement::Announced(outcome)) => {
+                Ok(Some(outcome)) => {
+                    turn.ensure()?;
                     attempts.with_label_values(&["success"]).inc();
                     // As at admission (ADR 027 §5): an unleased replace overwrote
                     // a different local route at the prefix. Leased adds refuse
@@ -1568,28 +1703,20 @@ impl ReconciliationLoop {
                             "blackhole repair replaced a different local route at the prefix");
                     }
                 }
-                Ok(crate::domain::BlackholeAnnouncement::Withdrawn(withdrawn)) => {
-                    self.notify_withdrawn(&withdrawn, &turn).await
-                }
-                Ok(crate::domain::BlackholeAnnouncement::Expired) => {}
+                Ok(None) => {}
                 Err(error) => {
+                    turn.ensure()?;
                     attempts.with_label_values(&["error"]).inc();
                     tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
                         "failed to re-announce blackhole route");
-                    // An ownership refusal will not clear by re-adding everything
-                    // again: report it each pass without re-triggering the re-add.
-                    forced_failure |= forced
-                        && !matches!(
-                            error,
-                            crate::error::PrefixdError::InjectionOwnerMismatch { .. }
-                        );
-                    repair_error = Some(error);
+                    fail(error)?;
                 }
             }
         }
         // A partial re-add stays pending, so the next pass re-adds everything again.
-        *readd_failed = forced_failure;
-        match repair_error {
+        turn.ensure()?;
+        *readd_failed = failures.forced;
+        match failures.last {
             Some(error) => Err(error.into()),
             None => Ok(()),
         }
@@ -1633,12 +1760,12 @@ impl ReconciliationLoop {
             Some(state) => Some(state.mitigation_lock.lock().await),
             None => None,
         };
+        let repo = self.candidate_repo(turn)?;
         // Fresh ledger checks under the lifecycle mutex.
         let key = crate::domain::blackhole_identity(&route.prefix().to_string());
-        let pending = self.repo.pending_withdrawals(pop).await?;
+        let pending = repo.pending_withdrawals(pop).await?;
         if pending_ownership_keys(&pending)?.contains(&key)
-            || self
-                .repo
+            || repo
                 .active_mitigation_inventory(pop)
                 .await?
                 .iter()
@@ -1647,8 +1774,7 @@ impl ReconciliationLoop {
             return Ok(false);
         }
         // ponytail: the newest 100 rows for the victim; an older match is only reported.
-        let history = self
-            .repo
+        let history = repo
             .list_mitigations_by_ip(&route.prefix().addr().to_string(), 100)
             .await?;
         let Some(row) = history.into_iter().find(|row| {
@@ -1674,20 +1800,22 @@ impl ReconciliationLoop {
         deleted?;
         tracing::warn!(mitigation_id = %row.mitigation_id, prefix = %route.prefix(),
             "withdrew blackhole route orphaned after controller downtime");
-        self.repo
-            .insert_audit(&crate::observability::AuditEntry::new(
-                crate::observability::ActorType::System,
-                Some("reconciler".into()),
-                "withdraw",
-                Some("mitigation"),
-                Some(row.mitigation_id.to_string()),
-                serde_json::json!({
-                    "reason": ORPHANED_AFTER_DOWNTIME,
-                    "prefix": route.prefix().to_string(),
-                    "next_hop": route.next_hop().to_string(),
-                }),
-            ))
-            .await?;
+        let audit = crate::observability::AuditEntry::new(
+            crate::observability::ActorType::System,
+            Some("reconciler".into()),
+            "withdraw",
+            Some("mitigation"),
+            Some(row.mitigation_id.to_string()),
+            serde_json::json!({
+                "reason": ORPHANED_AFTER_DOWNTIME,
+                "prefix": route.prefix().to_string(),
+                "next_hop": route.next_hop().to_string(),
+            }),
+        );
+        repo.insert_speaker_audit(&audit, row.mitigation_id, turn.held()).await.inspect_err(|error| {
+            tracing::error!(mitigation_id = %row.mitigation_id, %error, "orphan delete accepted but audit not confirmed");
+        })?;
+        turn.ensure()?;
         Ok(true)
     }
 
@@ -1924,7 +2052,7 @@ mod tests {
         db::MockRepository,
         domain::{
             ActionParams, ActionType, AttackVector, FlowSpecAction, MatchCriteria, Mitigation,
-            MitigationIntent, request_withdrawal,
+            MitigationIntent, execute_withdrawal, request_withdrawal,
         },
         error::{PrefixdError, Result},
         test_support::{CapturedLogs, capture},
@@ -4430,7 +4558,7 @@ mod tests {
 
     /// A POP-scoped loop whose current configuration is `config`.
     fn blackhole_reconciler(
-        repo: Arc<MockRepository>,
+        repo: Arc<dyn RepositoryTrait>,
         speaker: Arc<dyn FlowSpecAnnouncer>,
         config: crate::config::BlackholeConfig,
         dry_run: bool,
@@ -5193,7 +5321,17 @@ mod tests {
             state.fence.set(true);
             speaker.paused.store(false, SeqCst);
             speaker.proceed.notify_one();
-            pass.await.unwrap().unwrap();
+            let result = pass.await.unwrap();
+            if inventory {
+                // Inventory belongs to the fenced repair stage. Peer observation
+                // runs after that stage and only invalidates export evidence.
+                assert!(matches!(
+                    result.unwrap_err().downcast_ref::<PrefixdError>(),
+                    Some(PrefixdError::Standby)
+                ));
+            } else {
+                result.unwrap();
+            }
 
             let retained = state.fence.with_observation_epoch(|epoch| {
                 state
@@ -5874,7 +6012,7 @@ mod tests {
         assert!(speaker.routes().await.is_empty());
         assert!(status(&repo, &missing).await.is_active());
         assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
-        assert_eq!(errors.get(), before + 1.0);
+        assert_eq!(errors.get(), before);
         // Negative control: once the lookup works, the same row is repaired.
         repo.fail_safelist.store(false, SeqCst);
         reconciler.reconcile().await.unwrap();
@@ -7656,6 +7794,391 @@ mod tests {
             }
         }
     }
+
+    /// Losing the fence while the blackhole add reply is in flight stops the
+    /// stage before it counts or logs an add error.
+    #[tokio::test]
+    async fn a_blackhole_repair_that_lost_its_turn_is_not_counted_as_an_error() {
+        use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for leased in [false, true] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+            let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease);
+            let row = if leased {
+                leased_row("192.0.2.1")
+            } else {
+                blackhole_row("192.0.2.1")
+            };
+            repo.insert_mitigation(&row).await.unwrap();
+            let fence = reconciler.state.as_ref().unwrap().fence.clone();
+            *speaker.flicker_before_reply.lock().unwrap() = Some(fence);
+            let errors = || {
+                [&LEASE_READDS, &RECONCILIATION_REPAIRS]
+                    .map(|counter| counter.with_label_values(&["error"]).get())
+            };
+            let before = errors();
+            let logs = CapturedLogs::default();
+            let _subscriber = capture(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(logs.clone())
+                    .finish(),
+            );
+            assert!(reconciler.reconcile().await.is_err(), "leased={leased}");
+            assert_eq!(speaker.routes().await.len(), 1, "leased={leased}");
+            assert_eq!(errors(), before, "leased={leased}");
+            let text = logs.text();
+            assert!(
+                !text.contains("failed to re-announce blackhole route"),
+                "leased={leased}: {text}"
+            );
+        }
+    }
+
+    /// A failed forced re-add keeps the full re-add pending, including the
+    /// errors the real rustbgpd announcer returns for `Unavailable` and
+    /// `DeadlineExceeded`; the next pass re-adds the rule still held under its
+    /// old lease.
+    #[cfg(all(feature = "bgp-rustbgpd", feature = "test-utils"))]
+    #[tokio::test]
+    async fn a_failed_readd_keeps_the_full_readd_pending_with_a_real_speaker() {
+        use crate::bgp::leased_repair_speaker;
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for blackhole in [false, true] {
+            for code in [tonic::Code::Unavailable, tonic::Code::DeadlineExceeded] {
+                let (speaker, handle, server) = leased_repair_speaker().await;
+                let first = if blackhole {
+                    leased_row("192.0.2.1")
+                } else {
+                    leased_rule_row("192.0.2.10/32")
+                };
+                let second = if blackhole {
+                    leased_row("192.0.2.2")
+                } else {
+                    leased_rule_row("192.0.2.11/32")
+                };
+                let first_rule =
+                    (!blackhole).then(|| crate::domain::mitigation_rule(&first).unwrap());
+                let second_rule =
+                    (!blackhole).then(|| crate::domain::mitigation_rule(&second).unwrap());
+                let first_route = blackhole.then(|| frozen(&first));
+                let second_route = blackhole.then(|| frozen(&second));
+                handle.set_add_generation(7, 1);
+                if let (Some(first_route), Some(second_route)) = (&first_route, &second_route) {
+                    for route in [first_route, second_route] {
+                        speaker
+                            .blackhole()
+                            .unwrap()
+                            .announce_leased_blackhole(route, 60, crate::fence::fixture::auth())
+                            .await
+                            .unwrap();
+                    }
+                }
+                if let (Some(first_rule), Some(second_rule)) = (&first_rule, &second_rule) {
+                    for rule in [first_rule, second_rule] {
+                        speaker
+                            .announce_leased(rule, 60, crate::fence::fixture::auth())
+                            .await
+                            .unwrap();
+                    }
+                }
+                let repo = Arc::new(MockRepository::new());
+                // Mock active inventory is newest-first, so insert the failed
+                // row first to repair the successful row before it.
+                for row in [&second, &first] {
+                    repo.insert_mitigation(row).await.unwrap();
+                }
+                handle.set_add_generation(7, 2);
+                handle.fail_after_successes(
+                    1,
+                    crate::bgp::RetryPolicy::Durable.attempts() as usize,
+                    code,
+                    "temporary outage",
+                );
+                let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+                let speaker: Arc<dyn FlowSpecAnnouncer> = Arc::new(speaker);
+                let binding = crate::domain::VerifiedSpeakerBinding::new(
+                    "test".into(),
+                    uuid::Uuid::new_v4(),
+                    crate::domain::SpeakerTarget {
+                        backend: "rustbgpd",
+                        endpoint: "http://127.0.0.1:1".into(),
+                        namespace: "GLOBAL",
+                    },
+                );
+                let reconciler = ReconciliationLoop::new(
+                    repo,
+                    speaker.clone(),
+                    30,
+                    false,
+                    crate::fence::fixture::fence(),
+                )
+                .with_speaker_binding(binding)
+                .with_lease(lease.clone());
+                let error = reconciler.reconcile().await.unwrap_err().to_string();
+                let label = match code {
+                    tonic::Code::Unavailable => "Unavailable",
+                    tonic::Code::DeadlineExceeded => "DeadlineExceeded",
+                    _ => unreachable!(),
+                };
+                assert!(
+                    error.contains(label) && error.contains("rustbgpd:"),
+                    "blackhole={blackhole}, {label}: {error}"
+                );
+                if let (Some(first_route), Some(second_route)) = (&first_route, &second_route) {
+                    assert_eq!(
+                        handle.blackhole_adds(first_route),
+                        2,
+                        "blackhole={blackhole}, {label}: first re-add"
+                    );
+                    assert_eq!(
+                        handle.blackhole_adds(second_route),
+                        1,
+                        "blackhole={blackhole}, {label}: failed second re-add"
+                    );
+                    assert_eq!(
+                        handle.blackhole_generation(second_route),
+                        Some((7, 1)),
+                        "blackhole={blackhole}, {label}: the second rule is still under its old lease"
+                    );
+                    assert!(
+                        lease.take_readd(),
+                        "blackhole={blackhole}, {label}: the failed re-add stayed pending"
+                    );
+                    lease.retry_readd();
+                    let present = speaker
+                        .blackhole()
+                        .unwrap()
+                        .list_blackholes()
+                        .await
+                        .unwrap()
+                        .routes;
+                    assert!(
+                        present.contains(second_route),
+                        "blackhole={blackhole}, {label}: the second route is still present"
+                    );
+                    reconciler.reconcile().await.unwrap();
+                    assert_eq!(
+                        handle.blackhole_adds(second_route),
+                        2,
+                        "blackhole={blackhole}, {label}: the next pass re-added the present rule"
+                    );
+                    assert_eq!(handle.blackhole_generation(second_route), Some((7, 2)));
+                }
+                if let (Some(first_rule), Some(second_rule)) = (&first_rule, &second_rule) {
+                    assert_eq!(
+                        handle.flow_spec_adds(first_rule),
+                        2,
+                        "blackhole={blackhole}, {label}: first re-add"
+                    );
+                    assert_eq!(
+                        handle.flow_spec_adds(second_rule),
+                        1,
+                        "blackhole={blackhole}, {label}: failed second re-add"
+                    );
+                    assert_eq!(
+                        handle.flow_spec_generation(second_rule),
+                        Some((7, 1)),
+                        "blackhole={blackhole}, {label}: the second rule is still under its old lease"
+                    );
+                    assert!(
+                        lease.take_readd(),
+                        "blackhole={blackhole}, {label}: the failed re-add stayed pending"
+                    );
+                    lease.retry_readd();
+                    let present = speaker.reader().unwrap().list_active().await.unwrap();
+                    assert!(
+                        present
+                            .iter()
+                            .any(|rule| rule.nlri_hash() == second_rule.nlri_hash()),
+                        "blackhole={blackhole}, {label}: the second rule is still present"
+                    );
+                    reconciler.reconcile().await.unwrap();
+                    assert_eq!(
+                        handle.flow_spec_adds(second_rule),
+                        2,
+                        "blackhole={blackhole}, {label}: the next pass re-added the present rule"
+                    );
+                    assert_eq!(handle.flow_spec_generation(second_rule), Some((7, 2)));
+                }
+                assert!(!lease.take_readd(), "the completed re-add is not retried");
+                server.abort();
+            }
+        }
+    }
+
+    /// A lasting conflict on one rule keeps the full re-add open; the other
+    /// rules are sent again without changing the speaker and the pass fails.
+    #[tokio::test]
+    async fn a_lasting_conflict_keeps_a_full_readd_pending_and_resends_healthy_rules() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for blackhole in [false, true] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+            let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
+            let (conflicting, healthy) = if blackhole {
+                (leased_row("192.0.2.2"), leased_row("192.0.2.3"))
+            } else {
+                (
+                    leased_rule_row("192.0.2.20/32"),
+                    leased_rule_row("192.0.2.21/32"),
+                )
+            };
+            let mut second = conflicting.clone();
+            second.mitigation_id = uuid::Uuid::new_v4();
+            for row in [&conflicting, &second, &healthy] {
+                repo.insert_mitigation(row).await.unwrap();
+            }
+            let healthy_adds = || {
+                if blackhole {
+                    speaker.leased_adds.load(SeqCst)
+                } else {
+                    speaker.leased_flowspec_adds.load(SeqCst)
+                }
+            };
+            for pass in 1..=3 {
+                assert!(
+                    reconciler.reconcile().await.is_err(),
+                    "blackhole={blackhole}, lasting pass {pass}"
+                );
+                assert_eq!(
+                    healthy_adds(),
+                    pass,
+                    "blackhole={blackhole}, lasting pass {pass}: healthy rule re-sent"
+                );
+                let installed = if blackhole {
+                    speaker.routes().await.len()
+                } else {
+                    speaker.inner.list_active().await.unwrap().len()
+                };
+                assert_eq!(
+                    installed, 1,
+                    "blackhole={blackhole}, lasting pass {pass}: speaker unchanged"
+                );
+                assert!(
+                    lease.take_readd(),
+                    "blackhole={blackhole}, lasting pass {pass}: the conflict kept the re-add open"
+                );
+                lease.retry_readd();
+            }
+        }
+    }
+
+    /// Dry run reports missing, drifted and leased blackhole repairs without
+    /// counting an attempt or sending a route.
+    #[tokio::test]
+    async fn dry_run_reports_missing_drifted_and_leased_blackhole_repairs_without_sending() {
+        use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let counts = || {
+            [&LEASE_READDS, &RECONCILIATION_REPAIRS].map(|counter| {
+                ["success", "error"].map(|status| counter.with_label_values(&[status]).get())
+            })
+        };
+        let before = counts();
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
+        for (prefix, drifted, leased) in [
+            ("192.0.2.1", false, false),
+            ("192.0.2.2", true, false),
+            ("192.0.2.3", false, true),
+        ] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let row = if leased {
+                leased_row(prefix)
+            } else {
+                blackhole_row(prefix)
+            };
+            repo.insert_mitigation(&row).await.unwrap();
+            if drifted {
+                let mut drift = row.clone();
+                drift.action_params.blackhole.as_mut().unwrap().next_hop =
+                    "192.0.2.99".parse().unwrap();
+                speaker
+                    .inner
+                    .announce_blackhole(&frozen(&drift), crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
+            } else if leased {
+                speaker
+                    .inner
+                    .announce_leased_blackhole(&frozen(&row), 60, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
+            }
+            let config = crate::config::BlackholeConfig {
+                leased,
+                ..live_config()
+            };
+            let mut reconciler = blackhole_reconciler(repo, speaker.clone(), config, true);
+            if leased {
+                reconciler = reconciler.with_lease(Arc::new(crate::domain::LeaseKeeper::new(
+                    LEASE_OWNER.into(),
+                    60,
+                )));
+            }
+            reconciler.reconcile().await.unwrap();
+            assert_eq!(speaker.all_adds(), 0);
+            assert_eq!(speaker.all_deletes(), 0);
+        }
+        let text = logs.text();
+        for (prefix, message, reason) in [
+            ("192.0.2.1/32", "repairing local blackhole route", "missing"),
+            ("192.0.2.2/32", "repairing local blackhole route", "drift"),
+            (
+                "192.0.2.3/32",
+                "re-adding leased blackhole route",
+                "lease re-add",
+            ),
+        ] {
+            let line = text
+                .lines()
+                .find(|line| line.contains(&format!("prefix={prefix}")) && line.contains(message))
+                .unwrap_or_else(|| panic!("missing {message} for {prefix}: {text}"));
+            assert!(line.contains(&format!("reason=\"{reason}\"")), "{line}");
+        }
+        assert_eq!(counts(), before);
+    }
+
+    #[test]
+    fn repair_failures_exempt_only_definitive_ownership_refusals() {
+        use crate::error::InjectionRefusalReason;
+
+        for (reason, exempt) in [
+            (InjectionRefusalReason::OwnerMismatch, true),
+            (InjectionRefusalReason::KeyUnowned, true),
+            (InjectionRefusalReason::Unspecified, false),
+            (InjectionRefusalReason::GenerationNotLive, false),
+        ] {
+            let mut failures = RepairFailures::default();
+            failures
+                .record(
+                    crate::fence::fixture::turn(),
+                    true,
+                    PrefixdError::InjectionOwnerMismatch {
+                        reason,
+                        message: format!("refused: {reason}"),
+                    },
+                )
+                .unwrap();
+            assert_eq!(failures.forced, !exempt, "reason={reason}");
+            assert!(failures.last.is_some(), "reason={reason}");
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    mod candidate_budget_tests;
+    #[cfg(feature = "test-utils")]
+    mod replay_budget_tests;
 
     mod turns;
 }

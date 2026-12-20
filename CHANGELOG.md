@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Scheduler database waits are bounded per rule.** A slow lookup or write
+  preparation fails that candidate without spending the next rule's time.
+  Persistent database delays can still prevent withdrawals. See
+  [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
+
 ## [0.30.0] - 2026-12-20
 
 prefixd 0.30.0 adds opt-in detector unban holds and a rollback command for

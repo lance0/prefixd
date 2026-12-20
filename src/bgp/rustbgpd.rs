@@ -3679,6 +3679,8 @@ mod tests {
 #[cfg(all(test, feature = "test-utils"))]
 #[path = "rustbgpd_tests.rs"]
 mod rpc_tests;
+#[cfg(all(test, feature = "test-utils"))]
+pub(crate) use rpc_tests::leased_repair_speaker;
 
 #[cfg(test)]
 #[path = "rustbgpd_turn_tests.rs"]
