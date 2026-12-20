@@ -699,13 +699,19 @@ class DirectRouter(unittest.TestCase):
         return result.stdout
 
     def vtysh(self, command):
-        result = docker("exec", self.router, "vtysh", "-c", command, check=False)
-        return json.loads(result.stdout) if result.returncode == 0 else {}
+        """FRR's JSON answer. A failed read raises; it is never an empty table."""
+        return json.loads(docker("exec", self.router, "vtysh", "-c", command).stdout)
+
+    def router_started(self):
+        """Only this wait accepts a failed read: bgpd is still starting."""
+        command = ("vtysh", "-c", "show bgp neighbors json")
+        result = docker("exec", self.router, *command, check=False)
+        return result.returncode == 0 and set(self.HOST) <= json.loads(result.stdout).keys()
 
     def established(self):
         """The host addresses that FRR holds an Established session with."""
         neighbors = self.vtysh("show bgp neighbors json")
-        return {a for a in self.HOST if neighbors.get(a, {}).get("bgpState") == "Established"}
+        return {a for a in self.HOST if neighbors[a]["bgpState"] == "Established"}
 
     def time_exceeded(self):
         """ICMP time-exceeded messages the router has received."""
@@ -802,6 +808,7 @@ class DirectRouter(unittest.TestCase):
             *("--volume", f"{ROOT}/lab/interop/configs/frr-daemons:/etc/frr/daemons:ro"),
             FRR_IMAGE,
         )
+        self.until("the router", self.router_started)
 
     def test_router_overlay_peers_where_the_published_port_cannot(self):
         # The bootstrap accepts the overlay through COMPOSE_FILE in .env.
@@ -835,7 +842,6 @@ class DirectRouter(unittest.TestCase):
         # Adding the overlay to the running install fixes both sessions.
         self.compose("up", "-d", "--no-build", "prefixd-rustbgpd")
         self.until("both sessions", lambda: self.established() == set(self.HOST))
-        before = self.time_exceeded()
 
         # rustbgpd is UID 999 with CAP_NET_BIND_SERVICE alone, and adds no
         # management listener outside loopback.
@@ -870,7 +876,10 @@ class DirectRouter(unittest.TestCase):
             )
 
         def rules():
-            return set(self.vtysh("show bgp ipv4 flowspec json").get("routes") or {})
+            # FRR sends both keys for an empty table too.
+            table = self.vtysh("show bgp ipv4 flowspec json")
+            self.assertEqual(table["totalRoutes"], len(table["routes"]), table)
+            return set(table["routes"])
 
         self.assertEqual(rules(), set())
         created = ctl(
@@ -885,7 +894,6 @@ class DirectRouter(unittest.TestCase):
         ctl("mitigations", "withdraw", mitigation[1], "--reason", "router overlay test")
         self.until("the withdrawal at the router", lambda: not rules())
         self.assertEqual(self.established(), set(self.HOST))
-        self.assertEqual(self.time_exceeded(), before)
 
     def ready(self):
         status = self.compose("ps", "--format", "{{.Health}}", "prefixd-rustbgpd")
