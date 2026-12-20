@@ -4002,9 +4002,9 @@ Each configured destination has its own in-flight limit of
 `max(1, 64 / configured destinations)` deliveries, keeping total in-flight
 deliveries at or below 64, or one per destination when more than 64 are
 configured. A full destination drops only that alert's delivery to it; other
-destinations still receive the alert. Destination URLs, tokens and configured
-names are never log fields or label values. A test alert reports a full
-destination as an error for that destination.
+destinations still receive the alert. The log line and counter for a dropped
+delivery never include the destination's URL, token or configured name. A test
+alert reports a full destination as an error for that destination.
 
 ### Speaker series
 
