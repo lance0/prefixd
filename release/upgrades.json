@@ -15,5 +15,15 @@
       "0.88.0"
     ]
   },
-  "releases": {}
+  "releases": {
+    "0.30.0": {
+      "upgrades": [
+        {
+          "from": "0.29.1",
+          "guide": "docs/how-to/upgrading.md#v0291--0300",
+          "migration": {"kind": "one_way", "schema_before": 27}
+        }
+      ]
+    }
+  }
 }

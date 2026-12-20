@@ -26,15 +26,11 @@ to announce a FlowSpec rule with a mandatory TTL. No detector speaks BGP.
 **Status:** pre-1.0. The `/v1/` API is stable within 0.x: a breaking change is
 called out in its release's upgrade notes
 ([API versioning](docs/reference/api-versioning.md)). The latest release,
-[v0.29.1](https://github.com/lance0/prefixd/releases/tag/v0.29.1), fixes a crash
-that many overlapping API requests could cause without an account, in every
-release from 0.9.0 through 0.29.0, and log lines that clients could cause without
-limit. Upgrade soon. From 0.29.0 there is no migration; follow
-[0.29.0 → 0.29.1](docs/how-to/upgrading.md#v0290--0291). From 0.28.0, follow
-[0.28.0 → 0.29.1](docs/how-to/upgrading.md#v0280--0291) directly: it has a one-way
-migration and needs one maintenance window for every controller sharing the
-database. rustbgpd v0.88.0 or later is required (Compose pins v0.88.0); it
-negotiates post-quantum key exchange.
+[v0.30.0](https://github.com/lance0/prefixd/releases/tag/v0.30.0), adds opt-in
+detector unban holds, rollback to 0.29.1, a signed release manifest and
+native Linux arm64 builds. If you use rustbgpd, upgrade it first: v0.88.0
+is the minimum and the version Compose pins. Follow the
+[0.29.1 → 0.30.0 upgrade guide](docs/how-to/upgrading.md#v0291--0300).
 
 ## Choose your path
 

@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
+  the database.** Ownership, safelist, quota and rate reads and admission
+  preparation share one budget under the lifecycle lock. FlowSpec has no
+  reserve; blackholes keep one second for the post-add audit. Timeouts before
+  commit save and send nothing and never count as guardrail refusals. After an
+  admission is saved, a later database failure says the mitigation was saved
+  and may be active; refresh the mitigation and audit before retrying. A lost
+  commit acknowledgment is reported as unknown. Detector creation and preview
+  keep their existing deadlines.
+- **Scheduler database waits are bounded per rule.** A slow lookup or write
+  preparation fails that candidate without spending the next rule's time.
+  Persistent database delays can still prevent withdrawals. See
+  [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
+- **Safelist additions record and finish covered withdrawals in bounded
+  steps.** Covered blackhole and non-host FlowSpec withdrawal intents are saved
+  in one transaction before any delete, then finished one at a time, each with
+  its own five-second database budget under the lifecycle lock. A conflicting or
+  malformed row is named in `withdrawal_error` without stopping the others. If
+  recording or a later delete fails, the response still returns `201` with only
+  acknowledged completions, and remaining requests stay pending for
+  reconciliation. See [Add to Safelist](docs/reference/api.md#add-to-safelist).
+
+## [0.30.0] - 2026-12-20
+
+prefixd 0.30.0 adds opt-in detector unban holds and a rollback command for
+migration 028. This release includes a signed manifest and native Linux
+arm64 images and tarballs. If you use rustbgpd, upgrade it to v0.88.0
+before starting prefixd 0.30.0.
+
 ### Upgrade notes
 
 - **Verify the signed release before installing it.** Releases now publish
@@ -160,27 +191,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unknown configuration key messages.** Startup, reload and `prefixd --check`
   now report `unknown configuration key ignored` / `unknown key ...; ignored`
   without promising refusal in the next release.
-- **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
-  the database.** Ownership, safelist, quota and rate reads and admission
-  preparation share one budget under the lifecycle lock. FlowSpec has no
-  reserve; blackholes keep one second for the post-add audit. Timeouts before
-  commit save and send nothing and never count as guardrail refusals. After an
-  admission is saved, a later database failure says the mitigation was saved
-  and may be active; refresh the mitigation and audit before retrying. A lost
-  commit acknowledgment is reported as unknown. Detector creation and preview
-  keep their existing deadlines.
-- **Scheduler database waits are bounded per rule.** A slow lookup or write
-  preparation fails that candidate without spending the next rule's time.
-  Persistent database delays can still prevent withdrawals. See
-  [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
-- **Safelist additions record and finish covered withdrawals in bounded
-  steps.** Covered blackhole and non-host FlowSpec withdrawal intents are saved
-  in one transaction before any delete, then finished one at a time, each with
-  its own five-second database budget under the lifecycle lock. A conflicting or
-  malformed row is named in `withdrawal_error` without stopping the others. If
-  recording or a later delete fails, the response still returns `201` with only
-  acknowledged completions, and remaining requests stay pending for
-  reconciliation. See [Add to Safelist](docs/reference/api.md#add-to-safelist).
 - **Compose image pins and readiness healthcheck.** `docker-compose.yml` pins
   the release and auxiliary images, `scripts/release-prepare.sh` moves the
   release pins, and both controller profiles check `/v1/ready`.
@@ -5031,7 +5041,8 @@ Startup now refuses the configuration keys removed in 0.20.0, and requires
 - Safelist prevents mitigation of protected infrastructure
 - Guardrails block overly broad mitigations
 
-[Unreleased]: https://github.com/lance0/prefixd/compare/v0.29.1...HEAD
+[Unreleased]: https://github.com/lance0/prefixd/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/lance0/prefixd/compare/v0.29.1...v0.30.0
 [0.29.1]: https://github.com/lance0/prefixd/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/lance0/prefixd/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/lance0/prefixd/compare/v0.27.0...v0.28.0
