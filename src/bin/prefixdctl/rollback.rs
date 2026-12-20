@@ -100,6 +100,8 @@ struct Report {
     missing_receipt: bool,
     #[serde(skip)]
     fence_advice: Option<String>,
+    #[serde(skip)]
+    access_failed: bool,
     warnings: Vec<ControllerWarning>,
     desired: BTreeMap<String, Vec<Uuid>>,
     outstanding: BTreeMap<String, Vec<Uuid>>,
@@ -216,7 +218,11 @@ impl Report {
                 "Keep both databases isolated. Confirm the final backup independently before prefixdctl rollback --commit.",
             )
         };
-        let next_action = if self.may_be_withdrawn_early.is_empty() || !self.blockers.is_empty() {
+        let next_action = if self.access_failed {
+            std::borrow::Cow::Owned(format!(
+                "Investigate the access verification failure before reopening ingress. {next}"
+            ))
+        } else if self.may_be_withdrawn_early.is_empty() || !self.blockers.is_empty() {
             std::borrow::Cow::Borrowed(next)
         } else {
             std::borrow::Cow::Owned(format!(
@@ -384,8 +390,15 @@ async fn compare(
             return Err(DRIFT);
         }
         if out.mode == Mode::Verify {
-            routes::verify(s, t, &bindings, &details, host.max(clock), out).await?;
-            access::verify(s, t, &details, out).await?;
+            // Access checks can record per-account blockers as well as a global
+            // failure. Report both before a pending route error reaches stderr.
+            let routes = routes::verify(s, t, &bindings, &details, host.max(clock), out).await;
+            let before_access = out.blockers.len();
+            if let Err(error) = access::verify(s, t, &details, out).await {
+                out.block(error.0, None);
+            }
+            out.access_failed = out.blockers.len() != before_access;
+            routes?;
         } else {
             if fingerprint(t, false, Some(id)).await? != details.target_after {
                 return Err(DRIFT);
@@ -417,6 +430,7 @@ async fn compare(
     access.apply(t).await?;
     routes.check(t).await?;
     access.check(t).await?;
+    let (routes_after, live, draining) = routes::stable(t).await?;
     let details = receipt::Details {
         version: 1,
         source_version: 28,
@@ -427,7 +441,9 @@ async fn compare(
         target_before,
         target_after: fingerprint(t, false, None).await?,
         access_after: access::stable(t).await?,
-        routes_after: routes::stable(t).await?,
+        routes_after,
+        live,
+        draining,
         counts: out
             .counts
             .iter()

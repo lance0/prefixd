@@ -12,6 +12,7 @@ use prefixd::domain::{
 };
 use prefixd::scrubber::{Diversion, DiversionStatus};
 
+use super::receipt::{Drain, Live};
 use super::{Report, Result, Time};
 
 const FORCED: &str = "forced";
@@ -502,84 +503,107 @@ async fn target_digest_with(
     super::digest(&(&mitigations, &withdrawals, &diversions))
 }
 
-#[derive(Serialize)]
-enum StableFrozen<'a> {
-    Valid(serde_json::Value),
-    Legacy {
-        status: &'a str,
-        snapshot_json: &'a str,
-    },
+// v0.29.1 finish_withdrawal updates only status, withdrawn_at, updated_at
+// and (except on expiry) reason. The live-only event join also disappears.
+// Check the pre-completion values separately; the aggregate keeps the revision.
+fn before_completion(row: &MitigationRow) -> Result<String> {
+    super::digest(&(
+        row.mitigation_id,
+        &row.status,
+        row.withdrawn_at,
+        &row.last_event_source,
+    ))
 }
 
-#[derive(Serialize)]
-struct StableDiversion<'a> {
-    id: Uuid,
-    customer_id: &'a str,
-    profile_id: &'a str,
-    profile_revision: &'a str,
-    pop: &'a str,
-    victim: &'a str,
-    bits: i32,
-    admission_revision: i64,
-    created_at: Time,
-    frozen: StableFrozen<'a>,
-}
-
-impl<'a> StableDiversion<'a> {
-    fn from_row(row: &'a DiversionRow) -> Result<Self> {
-        let frozen = match parse_diversion(row) {
-            Some(diversion) => {
-                StableFrozen::Valid(diversion.immutable_snapshot().map_err(|_| super::DIFFER)?)
-            }
-            None => StableFrozen::Legacy {
-                status: &row.status,
-                snapshot_json: &row.snapshot_json,
-            },
-        };
-        Ok(Self {
-            id: row.id,
-            customer_id: &row.customer_id,
-            profile_id: &row.profile_id,
-            profile_revision: &row.profile_revision,
-            pop: &row.pop,
-            victim: &row.victim,
-            bits: row.bits,
-            admission_revision: row.admission_revision,
-            created_at: row.created_at,
-            frozen,
-        })
-    }
-}
-
-// Mask only the old controller's allowed transitions. Completion moves the
-// original revision into the immutable request. Finished history stays exact.
-fn normalize_live(row: &mut MitigationRow, revision: Time) {
-    row.updated_at = revision;
+fn project_live(row: &mut MitigationRow) {
     row.withdrawn_at = None;
     row.status.clear();
     row.reason = None;
     row.last_event_source = None;
 }
 
-fn stable_digest(mitigations: &[MitigationRow], diversions: &[DiversionRow]) -> Result<String> {
-    let mut projected = Vec::with_capacity(diversions.len());
-    for row in diversions {
-        projected.push(StableDiversion::from_row(row)?);
+// A restored incarnation can only drain. v0.29.1 save_diversion persists
+// status and snapshot_json. The startup drain sets a missing reason and can
+// latch or clear last_error, but cannot issue windows, acquire a generation,
+// change the requester or refresh export observations. Never parse or rewrite
+// even a byte of a diversion that was already finished at commit.
+fn project_drain(row: &mut DiversionRow, mut diversion: Diversion, start: &Drain) -> Result<()> {
+    if diversion.status != start.status
+        && !matches!(
+            diversion.status,
+            DiversionStatus::Withdrawing | DiversionStatus::Withdrawn
+        )
+    {
+        return Err(super::DRIFT);
     }
-    super::digest(&(&mitigations, &projected))
+    // The startup path never accepts an operator-supplied reason. A row
+    // already withdrawing at backup can finish without acquiring a reason.
+    if !start.had_reason {
+        match diversion.withdrawal_reason.as_deref() {
+            None if diversion.status == start.status
+                || start.status == DiversionStatus::Withdrawing => {}
+            Some(
+                "readiness, lifetime, ownership or configuration no longer authorizes diversion"
+                | "diversion lifecycle failed; explicit re-arm required",
+            ) if matches!(
+                diversion.status,
+                DiversionStatus::Withdrawing | DiversionStatus::Withdrawn
+            ) => {}
+            _ => return Err(super::DRIFT),
+        }
+        diversion.withdrawal_reason = None;
+    }
+    match diversion.status {
+        DiversionStatus::Withdrawn if diversion.last_error.is_some() => return Err(super::DRIFT),
+        DiversionStatus::Withdrawing => {
+            if diversion
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e != "local lifecycle could not be confirmed")
+            {
+                return Err(super::DRIFT);
+            }
+            diversion.last_error = None;
+        }
+        _ => {}
+    }
+    diversion.status = start.status;
+    row.status.clear();
+    row.snapshot_json = serde_json::to_string(&diversion).map_err(|_| super::DRIFT)?;
+    Ok(())
 }
 
-/// Invariant route state across legitimate expiry, pending completion and
-/// old-controller diversion drain. Deadlines and frozen rules stay exact.
-pub(super) async fn stable(db: &mut PgConnection) -> Result<String> {
+pub(super) async fn stable(
+    db: &mut PgConnection,
+) -> Result<(String, BTreeMap<Uuid, Live>, BTreeMap<Uuid, Drain>)> {
     let mut mitigations = load_mitigations(db, false).await?;
+    let mut live = BTreeMap::new();
     for row in &mut mitigations {
         if is_live_status(&row.status) {
-            normalize_live(row, row.updated_at);
+            live.insert(
+                row.mitigation_id,
+                Live {
+                    before_completion: before_completion(row)?,
+                    reason: super::digest(&(row.mitigation_id, &row.reason))?,
+                },
+            );
+            project_live(row);
         }
     }
-    let diversions = load_diversions(db).await?;
-    stable_digest(&mitigations, &diversions)
+    let mut diversions = load_diversions(db).await?;
+    let mut draining = BTreeMap::new();
+    for row in &mut diversions {
+        if is_outstanding_status(&row.status) {
+            let diversion = parse_diversion(row).ok_or(super::DIFFER)?;
+            let start = Drain {
+                status: diversion.status,
+                had_reason: diversion.withdrawal_reason.is_some(),
+            };
+            project_drain(row, diversion, &start)?;
+            draining.insert(row.id, start);
+        }
+    }
+    Ok((super::digest(&(&mitigations, &diversions))?, live, draining))
 }
 
 fn validate(
@@ -1015,8 +1039,9 @@ fn safe_pop<'a>(bindings: &BTreeMap<String, Uuid>, pop: &'a str) -> &'a str {
     }
 }
 
-// A later verification cannot legitimize an early TTL withdrawal. The old
-// controller stamps the request with the same clock it used to select expiry.
+// The old controller reads its clock separately for selection, recheck and
+// request creation. The recheck allows equality. A later verification cannot
+// legitimize a request stamped before expiry.
 pub(super) fn verify_expiry(
     forced: bool,
     expires_at: Time,
@@ -1024,7 +1049,7 @@ pub(super) fn verify_expiry(
     now: Time,
 ) -> Result<bool> {
     match requested_at {
-        Some(requested) if !forced && requested <= expires_at => Err(super::DRIFT),
+        Some(requested) if !forced && requested < expires_at => Err(super::DRIFT),
         Some(_) => Ok(true),
         None => Ok(forced || expires_at <= now),
     }
@@ -1042,14 +1067,14 @@ pub(super) async fn verify(
 ) -> Result<()> {
     let source = inventory(s, true, out).await?;
     let mut target_rows = load_mitigations(t, false).await?;
-    let target_diversions = load_diversions(t).await?;
+    let mut target_diversions = load_diversions(t).await?;
     let mut requests: BTreeMap<_, _> = load_withdrawals(t)
         .await?
         .into_iter()
         .map(|request| (request.intent.mitigation_id, request))
         .collect();
     // Bindings survive POP retirement. A receipt still requires its POP's
-    // controller even after every forced expiry and pending operation drains.
+    // controller even after expiries, withdrawals and diversions have drained.
     let mut required = BTreeSet::new();
     for row in &target_rows {
         if is_live_status(&row.status)
@@ -1063,7 +1088,7 @@ pub(super) async fn verify(
         required.insert(request.intent.pop.as_str());
     }
     for row in &target_diversions {
-        if is_outstanding_status(&row.status) {
+        if is_outstanding_status(&row.status) || details.draining.contains_key(&row.id) {
             required.insert(row.pop.as_str());
         }
     }
@@ -1090,6 +1115,7 @@ pub(super) async fn verify(
             }
             continue;
         }
+        let baseline = details.live.get(&id).ok_or(super::DRIFT)?;
         let pop = safe_pop(bindings, &row.pop);
         let forced = deadline.is_some_and(|value| value < details.comparison_time);
         let due = verify_expiry(
@@ -1106,6 +1132,9 @@ pub(super) async fn verify(
         }
         let live = is_live_status(&row.status);
         if live {
+            if before_completion(row)? != baseline.before_completion {
+                drift = true;
+            }
             if due {
                 pending = true;
                 add_id(&mut out.outstanding, pop, id);
@@ -1120,7 +1149,7 @@ pub(super) async fn verify(
         }
 
         let restored = details.pending_operations.get(&id);
-        let mut revision = row.updated_at;
+        let mut replaced_reason = false;
         if let Some(request) = request {
             let intent = &request.intent;
             if intent.pop != row.pop || intent.target_id != bindings.get(&row.pop).copied() {
@@ -1161,7 +1190,13 @@ pub(super) async fn verify(
                 {
                     drift = true;
                 }
-                revision = intent.mitigation_updated_at;
+                if intent.terminal_status == "withdrawn" {
+                    replaced_reason = true;
+                    if row.reason.as_deref() != Some(intent.reason.as_str()) {
+                        drift = true;
+                    }
+                }
+                row.updated_at = intent.mitigation_updated_at;
             } else {
                 pending = true;
                 add_id(&mut out.outstanding, pop, intent.operation_id);
@@ -1172,26 +1207,36 @@ pub(super) async fn verify(
         } else if restored.is_some() || !live {
             missing = true;
             add_id(&mut out.outstanding, pop, id);
+            // Without the request we cannot recover the pre-completion
+            // revision or tell which reason the old controller wrote.
+            continue;
         }
-        normalize_live(row, revision);
-    }
-    if !requests.is_empty()
-        || (!missing && stable_digest(&target_rows, &target_diversions)? != details.routes_after)
-    {
-        drift = true;
+        if !replaced_reason && super::digest(&(id, &row.reason))? != baseline.reason {
+            drift = true;
+        }
+        project_live(row);
     }
 
-    for row in &target_diversions {
+    for row in &mut target_diversions {
         let pop = safe_pop(bindings, &row.pop);
         if is_outstanding_status(&row.status) {
             pending = true;
             add_id(&mut out.outstanding, pop, row.id);
-            if parse_diversion(row).is_none() || !bindings.contains_key(&row.pop) {
+            if !details.draining.contains_key(&row.id) || !bindings.contains_key(&row.pop) {
                 drift = true;
             }
         } else if !matches!(row.status.as_str(), "withdrawn" | "simulated") {
             drift = true;
         }
+        if let Some(start) = details.draining.get(&row.id) {
+            let diversion = parse_diversion(row).ok_or(super::DRIFT)?;
+            project_drain(row, diversion, start)?;
+        }
+    }
+    if !requests.is_empty()
+        || (!missing && super::digest(&(&target_rows, &target_diversions))? != details.routes_after)
+    {
+        drift = true;
     }
 
     for id in &details.may_be_withdrawn_early {

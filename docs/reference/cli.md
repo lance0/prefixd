@@ -670,11 +670,14 @@ blockers clear, and refusing on a mismatched receipt.
 snapshots on source and target. It is only the convergence check after a known
 successful commit and old-controller startup. It checks `pg_locks`: at least
 one registered POP must hold its target fence, as must every POP with a
-deadline or pending operation in the receipt, a live rule, an unfinished
-withdrawal or an outstanding diversion. If a required fence is missing,
+live rule, unfinished withdrawal or outstanding diversion. A POP with a
+deadline, pending operation or diversion to drain in the receipt must hold
+its fence even after that work finishes. If a required fence is missing,
 check the named controllers and rerun `verify`. Other unfenced bindings
 appear in `warnings` with the POP and message `no active controller` and do
 not change the exit code. A held source fence blocks verification.
+A missing fence or pending route does not suppress access failures. Check
+all reported blockers before retrying.
 A lock does not prove controller identity. Verify
 never takes a controller fence or write lock, repairs data, advances a sequence
 or inserts an audit row. The old controller may reconcile the target while
