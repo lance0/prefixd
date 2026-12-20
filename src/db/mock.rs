@@ -2241,6 +2241,14 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn list_safelist(&self) -> Result<Vec<SafelistEntry>> {
+        #[cfg(test)]
+        run_once(&self.on_safelist_read);
+        #[cfg(test)]
+        if self.fail_safelist.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::error::PrefixdError::Internal(
+                "safelist unavailable".into(),
+            ));
+        }
         Ok(self.safelist.lock().unwrap().clone())
     }
 

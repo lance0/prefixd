@@ -943,6 +943,8 @@ impl ScrubberController {
                     return Err(error);
                 }
             }
+            // A row that lost its authorization ends in a delete, not in a save.
+            Self::ensure_epoch(&mut runtime, &turn)?;
         }
         let _ = state
             .ws_broadcast
@@ -1022,7 +1024,9 @@ impl ScrubberController {
         let durable = if row.status == DiversionStatus::Withdrawing {
             vec![]
         } else {
-            state.repo.list_diversions(&state.settings.pop).await?
+            let listed = state.repo.list_diversions(&state.settings.pop).await;
+            Self::ensure_epoch(runtime, turn)?;
+            listed?
         };
         let deadline = Instant::now() + EXPORT_READ;
         match self
@@ -1087,7 +1091,11 @@ impl ScrubberController {
     /// the row and the second degrades its evidence. `Err` applies to every row;
     /// `Standby` means that `turn` ended, and nothing more may be done in it. The
     /// caller checks `turn` before this, and again before it uses the result. In
-    /// between, each save and the start of each owner's speaker writes check it.
+    /// between it is checked after every wait for the database or the customer
+    /// inventory, before an owner's window is opened, and before its renewal and
+    /// adds start.
+    /// Nothing checks it between two deletes, between a renewal and the adds
+    /// after it, between two adds, or before the reads that follow them.
     async fn reconcile(
         &self,
         state: &AppState,
@@ -1110,9 +1118,11 @@ impl ScrubberController {
 
         // Durable withdrawal precedes any delete for intent that lost authorization.
         if rows.iter().any(|row| row.status != Withdrawing) {
-            let safelist = state.repo.list_safelist().await?;
+            let safelist = state.repo.list_safelist().await;
             let authorized = {
                 let inventory = state.inventory.read().await;
+                Self::ensure_epoch(runtime, turn)?;
+                let safelist = safelist?;
                 rows.iter()
                     .map(|row| {
                         Ok(row.status == Withdrawing

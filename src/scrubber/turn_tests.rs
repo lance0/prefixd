@@ -385,6 +385,35 @@ async fn a_pass_that_waited_out_its_turn_writes_nothing() {
     }
 }
 
+/// The turn ends while the pass waits for the customer inventory. Nothing is
+/// sent to the speaker after it; the control goes on.
+#[tokio::test]
+async fn a_pass_that_waited_for_the_inventory_rechecks_its_turn() {
+    for lost in [false, true] {
+        let setup = fixture(OperationMode::Enforced).await;
+        ready(&setup.0).await;
+        two_rows(&setup, "scrubber_withdrawn").await;
+        let (state, _repo, fake) = &setup;
+        let calls = || [&fake.writes, &fake.reads].map(|count| count.load(SeqCst));
+        let before = calls();
+        let guard = state.inventory.write().await;
+        let running = pass(state);
+        tokio::pin!(running);
+        assert!(poll!(&mut running).is_pending());
+        if lost {
+            end(state, true)();
+        }
+        drop(guard);
+        let outcome = running.await;
+        assert_eq!(
+            matches!(outcome, Err(PrefixdError::Standby)),
+            lost,
+            "{outcome:?}"
+        );
+        assert_eq!(calls() == before, lost);
+    }
+}
+
 /// The controller that owns the next turn: this one, or another process that
 /// shares the database and the speaker.
 async fn next_owner((state, repo, fake): &Setup, takeover: bool) -> Arc<AppState> {
@@ -719,6 +748,8 @@ async fn a_save_that_outlived_its_turn_stops_the_pass_for_every_row() {
 async fn a_turn_that_ends_in_any_call_ends_the_operation() {
     for (op, calls) in [
         ("create", 5),
+        // Its victim is safelisted once it is stored, so its rule is deleted.
+        ("safelisted create", 1),
         ("first withdrawal", 1),
         ("final withdrawal", 2),
         ("pass", 4),
@@ -738,7 +769,7 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                 ready(&state).await;
                 let request = confirmed(&state, "a", 20).await;
                 let mut id = Uuid::nil();
-                if !matches!(op, "create" | "empty pass") {
+                if !op.ends_with("create") && op != "empty pass" {
                     let row = state.scrubber.create(&state, &request, "admin").await;
                     id = row.unwrap().id;
                 }
@@ -756,9 +787,17 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                     _ => {}
                 }
                 drop(runtime);
-                if op == "withdrawing pass" {
-                    let victim = "203.0.113.20/32";
-                    repo.insert_safelist(victim, "op", None).await.unwrap();
+                let listed = repo.clone();
+                let safelist = move || {
+                    let entry = listed.insert_safelist("203.0.113.20/32", "op", None);
+                    entry.now_or_never().unwrap().unwrap();
+                };
+                match op {
+                    "withdrawing pass" => safelist(),
+                    "safelisted create" => {
+                        *repo.after_admission.lock().unwrap() = Some(Box::new(safelist));
+                    }
+                    _ => {}
                 }
                 let mut feed = state.ws_broadcast.subscribe();
                 let seen = Arc::new(StdMutex::new(None));
@@ -782,7 +821,7 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                     }
                 }
                 let outcome = match op {
-                    "create" => {
+                    "create" | "safelisted create" => {
                         let created = state.scrubber.create(&state, &request, "admin").await;
                         created.map(|_| ())
                     }
@@ -804,6 +843,75 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                     Some("controller ownership changed"),
                     "{case}"
                 );
+            }
+        }
+    }
+}
+
+/// The turn ends in a read that decides what to send: of the rows, then of the
+/// safelist. No speaker call follows, not even a read, and after the rows the
+/// safelist is not read either. The control goes on to the speaker.
+#[tokio::test]
+async fn a_turn_that_ends_in_a_deciding_read_calls_no_speaker() {
+    for op in ["pass", "create"] {
+        for read in ["rows", "safelist"] {
+            for (lost, fails) in [(false, false), (true, false), (true, true)] {
+                let case = format!("{op}, {read}, lost {lost}, fails {fails}");
+                let setup = fixture(OperationMode::Enforced).await;
+                let (state, repo, fake) = &setup;
+                ready(state).await;
+                let request = confirmed(state, "a", 20).await;
+                if op == "pass" {
+                    // One row is withdrawing and the other is live.
+                    two_rows(&setup, "scrubber_withdrawn").await;
+                }
+                let calls = |fake: &Fake| {
+                    let counts = [&fake.writes, &fake.reads, &fake.export_reads];
+                    counts.map(|count| count.load(SeqCst))
+                };
+                let seen = Arc::new(StdMutex::new(None));
+                let (end, record) = (end(state, true), seen.clone());
+                let (speaker, database) = (fake.clone(), repo.clone());
+                let hook = Box::new(move || {
+                    if lost {
+                        end();
+                    }
+                    match read {
+                        "rows" => database.fail_diversion_reads.store(fails, SeqCst),
+                        _ => database.fail_safelist.store(fails, SeqCst),
+                    }
+                    *record.lock().unwrap() = Some(calls(&speaker));
+                });
+                let later = repo.clone();
+                let install = move || {
+                    let (rows, safelist): (Option<Box<dyn FnOnce() + Send>>, _) = match read {
+                        "rows" => (Some(hook), Box::new(|| {}) as Box<dyn FnOnce() + Send>),
+                        _ => (None, hook as Box<dyn FnOnce() + Send>),
+                    };
+                    *later.on_diversion_read.lock().unwrap() = rows;
+                    *later.on_safelist_read.lock().unwrap() = Some(safelist);
+                };
+                let mut feed = state.ws_broadcast.subscribe();
+                let outcome = if op == "pass" {
+                    install();
+                    pass(state).await
+                } else {
+                    // Only the reads after the admission belong to this test.
+                    *repo.after_admission.lock().unwrap() = Some(Box::new(install));
+                    let created = state.scrubber.create(state, &request, "admin").await;
+                    created.map(|_| ())
+                };
+                let seen = seen.lock().unwrap().take();
+                let seen = seen.unwrap_or_else(|| panic!("{case}: no such read"));
+                assert_eq!(calls(fake) == seen, lost, "{case}: speaker calls");
+                assert_eq!(told(&mut feed) == 0, lost, "{case}");
+                assert_eq!(
+                    matches!(outcome, Err(PrefixdError::Standby)),
+                    lost,
+                    "{case}: {outcome:?}"
+                );
+                let unread = repo.on_safelist_read.lock().unwrap().is_some();
+                assert_eq!(unread, lost && read == "rows", "{case}");
             }
         }
     }
