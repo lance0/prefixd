@@ -149,6 +149,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **PagerDuty and Opsgenie incidents no longer reopen after they resolve.**
+  Withdrawing or expiring a mitigation stops pending `mitigation.created` retries
+  for that mitigation at each destination, and a resolve waits for a trigger
+  request already in flight before it sends. Chat and generic destinations keep
+  both messages unchanged. A timed-out trigger request may still arrive at the
+  provider after the resolve, and a configuration reload starts fresh ordering;
+  see [current limits](docs/how-to/alerting.md#current-limits).
 - **Dashboard dialogs recover when a request gets no answer.** Dashboard API
   requests use a 60-second default deadline, 60 seconds plus 3 seconds per
   target, up to 290 seconds, for bulk withdrawal, and 70 seconds for alert
