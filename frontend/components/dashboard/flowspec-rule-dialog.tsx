@@ -179,8 +179,8 @@ export function validateRule(form: RuleForm, guardrails: RuleGuardrails): RuleEr
 
   if (dstPorts === null) {
     errors.dstPorts = "Comma-separated ports, 0-65535."
-  } else if (dstPorts.length > guardrails.maxPorts) {
-    errors.dstPorts = `Too many ports: ${dstPorts.length} (guardrails.max_ports=${guardrails.maxPorts}).`
+  } else if (new Set(dstPorts).size > guardrails.maxPorts) {
+    errors.dstPorts = `Too many ports: ${new Set(dstPorts).size} (guardrails.max_ports=${guardrails.maxPorts}).`
   }
 
   const srcPorts = parsePorts(form.srcPorts)
