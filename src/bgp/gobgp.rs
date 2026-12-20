@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
+use super::announcer::{Attempts, Mutation, Stop};
 use super::apipb::{
     AddPathRequest, Attribute, DeletePathRequest, ExtendedCommunitiesAttribute, ExtendedCommunity,
     Family, FlowSpecComponent, FlowSpecComponentItem, FlowSpecIpPrefix,
@@ -16,13 +17,14 @@ use super::apipb::{
 };
 use super::apipb::{attribute, extended_community, flow_spec_rule, nlri};
 use super::{
-    FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, PeerObserver,
+    AddAuth, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader, FlowSpecWriter, PeerObserver,
     PeerStatus, RetryPolicy, SessionState,
 };
 #[cfg(test)]
 use crate::domain::ActionType;
 use crate::domain::{FlowSpecAction, FlowSpecNlri, FlowSpecRule, IpVersion};
 use crate::error::{PrefixdError, Result};
+use crate::fence::Turn;
 
 const AFI_IP: i32 = 1;
 const AFI_IP6: i32 = 2;
@@ -78,51 +80,71 @@ impl GoBgpAnnouncer {
         Ok(())
     }
 
-    /// Spends `policy` on one logical call: `attempts` dispatches, each bounded
-    /// by `policy.attempt_deadline()`. A caller holding the lifecycle mutex uses
-    /// `RetryPolicy::Bounded`, so a mute speaker costs one interactive deadline.
+    /// Spends `policy` on one logical add or delete: `attempts` dispatches, each
+    /// bounded by `policy.attempt_deadline()` including the wait for the client.
+    /// A caller holding the lifecycle mutex uses `RetryPolicy::Bounded`, so a
+    /// mute speaker costs one interactive deadline. The turn, and an add's
+    /// expiry, are checked before any work and again right before each send.
     async fn with_retry_policy<F, Fut, T>(
         &self,
         operation: &str,
         policy: RetryPolicy,
+        mutation: Mutation<'_>,
         mut f: F,
     ) -> Result<T>
     where
-        F: FnMut() -> Fut,
+        F: FnMut(GoBgpServiceClient<Channel>, Duration) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        let deadline_exceeded = || PrefixdError::BgpSessionError {
+            peer: "gobgp".to_string(),
+            error: format!("{operation} RPC deadline exceeded"),
+        };
+        let mut attempts = Attempts::new(mutation);
+        // The last error after a send. A later local refusal or failed client
+        // wait must not hide that the speaker's state is unknown.
+        let mut ambiguous = None;
         let mut last_error = None;
         let mut backoff = INITIAL_BACKOFF;
 
         for attempt in 1..=policy.attempts() {
-            let result = tokio::time::timeout(policy.attempt_deadline(), f())
-                .await
-                .unwrap_or_else(|_| {
-                    Err(PrefixdError::BgpSessionError {
-                        peer: "gobgp".to_string(),
-                        error: format!("{operation} RPC deadline exceeded"),
-                    })
-                });
-            match result {
-                Ok(result) => return Ok(result),
-                Err(e) => {
-                    last_error = Some(e);
-                    if attempt < policy.attempts() {
-                        tracing::warn!(
-                            operation = %operation,
-                            attempt = attempt,
-                            max_retries = policy.attempts(),
-                            backoff_ms = backoff.as_millis(),
-                            "gRPC call failed, retrying"
-                        );
-                        tokio::time::sleep(backoff).await;
-                        backoff *= 2; // Exponential backoff
-                    }
+            let end = tokio::time::Instant::now() + policy.attempt_deadline();
+            let client = match attempts.prepare(end, self.get_client()).await {
+                Ok(client) => client,
+                Err(Stop::Budget) => Err(deadline_exceeded()),
+                Err(stop) => {
+                    return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
                 }
+            };
+            match client {
+                Ok(client) => match attempts.send(end, |left| f(client, left)).await {
+                    Ok(Ok(result)) => return Ok(result),
+                    Ok(Err(error)) => ambiguous = Some(error),
+                    Err(Stop::Budget) => ambiguous = Some(deadline_exceeded()),
+                    Err(stop) => {
+                        return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
+                    }
+                },
+                Err(error) => last_error = Some(error),
+            }
+            if attempt < policy.attempts() {
+                tracing::warn!(
+                    operation = %operation,
+                    attempt = attempt,
+                    max_retries = policy.attempts(),
+                    backoff_ms = backoff.as_millis(),
+                    "gRPC call failed, retrying"
+                );
+                let end = tokio::time::Instant::now() + policy.attempt_deadline();
+                let wait = tokio::time::sleep(backoff);
+                if let Err(stop) = attempts.prepare(end, wait).await {
+                    return Err(ambiguous.unwrap_or_else(|| attempts.stopped(stop, operation)));
+                }
+                backoff *= 2; // Exponential backoff
             }
         }
 
-        Err(last_error.unwrap_or_else(|| {
+        Err(ambiguous.or(last_error).unwrap_or_else(|| {
             PrefixdError::Internal(format!(
                 "{} failed after {} retries",
                 operation,
@@ -501,27 +523,36 @@ impl FlowSpecWriter for GoBgpAnnouncer {
             == self.build_flowspec_withdraw_path(right)?.nlri)
     }
 
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.dispatch_announce(rule, RetryPolicy::Durable).await
+    async fn announce(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()> {
+        self.dispatch_announce(rule, RetryPolicy::Durable, auth)
+            .await
     }
 
-    async fn announce_bounded(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.dispatch_announce(rule, RetryPolicy::Bounded).await
+    async fn announce_bounded(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()> {
+        self.dispatch_announce(rule, RetryPolicy::Bounded, auth)
+            .await
     }
 
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.dispatch_withdraw(rule, RetryPolicy::Durable).await
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()> {
+        self.dispatch_withdraw(rule, RetryPolicy::Durable, turn)
+            .await
     }
 
-    async fn withdraw_bounded(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.dispatch_withdraw(rule, RetryPolicy::Bounded).await
+    async fn withdraw_bounded(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()> {
+        self.dispatch_withdraw(rule, RetryPolicy::Bounded, turn)
+            .await
     }
 }
 
 impl GoBgpAnnouncer {
     /// One logical FlowSpec add under `policy`: the reconciler retries durable
     /// intent, a caller holding the lifecycle mutex spends one bounded attempt.
-    async fn dispatch_announce(&self, rule: &FlowSpecRule, policy: RetryPolicy) -> Result<()> {
+    async fn dispatch_announce(
+        &self,
+        rule: &FlowSpecRule,
+        policy: RetryPolicy,
+        auth: AddAuth<'_>,
+    ) -> Result<()> {
         self.register_scope(rule.nlri.scope.as_ref())?;
         super::announcer::validate_add_scope(rule)?;
         // GoBGP has no injection lease; a leased rule never becomes an unleased one.
@@ -540,20 +571,26 @@ impl GoBgpAnnouncer {
             "announcing flowspec rule via GoBGP"
         );
 
-        self.with_retry_policy("AddPath", policy, || async {
-            let mut client = self.get_client().await?;
-            let request = AddPathRequest {
-                table_type: TableType::Global as i32,
-                path: Some(path.clone()),
-                vrf_id: String::new(),
-            };
-
-            client.add_path(request).await.map_err(|e| {
-                PrefixdError::BgpAnnouncementFailed(format!("GoBGP AddPath failed: {}", e))
-            })?;
-
-            Ok(())
-        })
+        let request = AddPathRequest {
+            table_type: TableType::Global as i32,
+            path: Some(path),
+            vrf_id: String::new(),
+        };
+        // The client deadline is the connection's; `left` only bounds the wait.
+        self.with_retry_policy(
+            "AddPath",
+            policy,
+            Mutation::Add(auth),
+            |mut client, _left| {
+                let request = request.clone();
+                async move {
+                    client.add_path(request).await.map_err(|e| {
+                        PrefixdError::BgpAnnouncementFailed(format!("GoBGP AddPath failed: {}", e))
+                    })?;
+                    Ok(())
+                }
+            },
+        )
         .await?;
 
         tracing::info!(
@@ -564,7 +601,12 @@ impl GoBgpAnnouncer {
         Ok(())
     }
 
-    async fn dispatch_withdraw(&self, rule: &FlowSpecRule, policy: RetryPolicy) -> Result<()> {
+    async fn dispatch_withdraw(
+        &self,
+        rule: &FlowSpecRule,
+        policy: RetryPolicy,
+        turn: &Turn,
+    ) -> Result<()> {
         self.register_scope(rule.nlri.scope.as_ref())?;
         let path = self.build_flowspec_withdraw_path(&rule.nlri)?;
         let is_v6 = rule.nlri.ip_version() == IpVersion::V6;
@@ -579,25 +621,31 @@ impl GoBgpAnnouncer {
             "withdrawing flowspec rule via GoBGP"
         );
 
-        self.with_retry_policy("DeletePath", policy, || async {
-            let mut client = self.get_client().await?;
-            let request = DeletePathRequest {
-                table_type: TableType::Global as i32,
-                path: Some(path.clone()),
-                vrf_id: String::new(),
-                family: Some(Family {
-                    afi,
-                    safi: SAFI_FLOWSPEC,
-                }),
-                uuid: Vec::new(),
-            };
-
-            client.delete_path(request).await.map_err(|e| {
-                PrefixdError::BgpWithdrawalFailed(format!("GoBGP DeletePath failed: {}", e))
-            })?;
-
-            Ok(())
-        })
+        let request = DeletePathRequest {
+            table_type: TableType::Global as i32,
+            path: Some(path),
+            vrf_id: String::new(),
+            family: Some(Family {
+                afi,
+                safi: SAFI_FLOWSPEC,
+            }),
+            uuid: Vec::new(),
+        };
+        // The client deadline is the connection's; `left` only bounds the wait.
+        self.with_retry_policy(
+            "DeletePath",
+            policy,
+            Mutation::Delete(turn),
+            |mut client, _left| {
+                let request = request.clone();
+                async move {
+                    client.delete_path(request).await.map_err(|e| {
+                        PrefixdError::BgpWithdrawalFailed(format!("GoBGP DeletePath failed: {}", e))
+                    })?;
+                    Ok(())
+                }
+            },
+        )
         .await?;
 
         tracing::info!(
@@ -1068,14 +1116,23 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn test_with_retry_bounds_pending_rpc_completion() {
         let announcer = make_announcer();
+        // A connected client: only the RPC itself is pending.
+        *announcer.client.write().await = Some(GoBgpServiceClient::new(
+            tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+        ));
         let mut attempts = 0;
         let start = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(95),
-            announcer.with_retry_policy("AddPath", RetryPolicy::Durable, || {
-                attempts += 1;
-                std::future::pending::<Result<()>>()
-            }),
+            announcer.with_retry_policy(
+                "AddPath",
+                RetryPolicy::Durable,
+                Mutation::Add(crate::fence::fixture::auth()),
+                |_client, _left| {
+                    attempts += 1;
+                    std::future::pending::<Result<()>>()
+                },
+            ),
         )
         .await
         .expect("pending RPC completion must be bounded across retries");
@@ -1113,8 +1170,14 @@ mod tests {
             )
             .with_route_targets(vec!["64500:777".into()]);
             for error in [
-                speaker.announce(&rule).await.unwrap_err(),
-                speaker.withdraw(&rule).await.unwrap_err(),
+                speaker
+                    .announce(&rule, crate::fence::fixture::auth())
+                    .await
+                    .unwrap_err(),
+                speaker
+                    .withdraw(&rule, crate::fence::fixture::turn())
+                    .await
+                    .unwrap_err(),
                 speaker.matches_nlri(&rule.nlri, &rule.nlri).unwrap_err(),
             ] {
                 assert!(matches!(

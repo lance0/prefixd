@@ -543,7 +543,10 @@ mod tests {
             }
             repo.insert_mitigation(&m).await.unwrap();
             speaker
-                .announce(&super::super::mitigation_rule(&m).unwrap())
+                .announce(
+                    &super::super::mitigation_rule(&m).unwrap(),
+                    crate::fence::fixture::auth(),
+                )
                 .await
                 .unwrap();
             let routes = speaker.list_active().await.unwrap();
@@ -964,15 +967,24 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl FlowSpecWriter for Writes {
-            async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+            async fn announce(
+                &self,
+                _: &FlowSpecRule,
+                _auth: crate::bgp::AddAuth<'_>,
+            ) -> Result<()> {
                 self.0.fetch_add(1, Relaxed);
                 Ok(())
             }
-            async fn announce_leased(&self, _: &FlowSpecRule, _: u32) -> Result<LeaseGeneration> {
+            async fn announce_leased(
+                &self,
+                _: &FlowSpecRule,
+                _: u32,
+                _auth: crate::bgp::AddAuth<'_>,
+            ) -> Result<LeaseGeneration> {
                 self.0.fetch_add(1, Relaxed);
                 Err(PrefixdError::Internal("unexpected leased add".into()))
             }
-            async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+            async fn withdraw(&self, _: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
                 self.0.fetch_add(1, Relaxed);
                 Ok(())
             }
@@ -1011,7 +1023,10 @@ mod tests {
         // Negative control: an idempotent writer call changes the spy even when
         // a speaker's final route inventory would have remained identical.
         speaker
-            .announce(&super::super::mitigation_rule(&m).unwrap())
+            .announce(
+                &super::super::mitigation_rule(&m).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         assert_ne!(speaker.0.load(Relaxed), 0);

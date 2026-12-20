@@ -1,5 +1,6 @@
 #![cfg(all(feature = "bgp-rustbgpd", feature = "test-utils", target_os = "linux"))]
 mod common;
+use common::authority;
 #[path = "common/speaker_contract.rs"]
 mod contract;
 #[path = "common/rustbgpd.rs"]
@@ -61,10 +62,13 @@ async fn live_rustbgpd_ownership_refusal_reasons_preserve_foreign_and_unowned_ro
     let foreign = route("192.0.2.241/32").with_owner("other.controller");
     let unowned = route("192.0.2.242/32");
     let (generation, _) = speaker
-        .announce_leased_blackhole(&foreign, 60)
+        .announce_leased_blackhole(&foreign, 60, authority::auth())
         .await
         .unwrap();
-    speaker.announce_blackhole(&unowned).await.unwrap();
+    speaker
+        .announce_blackhole(&unowned, authority::auth())
+        .await
+        .unwrap();
     let before = speaker.list_blackholes().await.unwrap().routes;
     for (route, expected) in [
         (foreign.clone(), InjectionRefusalReason::OwnerMismatch),
@@ -73,11 +77,11 @@ async fn live_rustbgpd_ownership_refusal_reasons_preserve_foreign_and_unowned_ro
         let ours = route.with_owner("prefixd.test.owner");
         for error in [
             speaker
-                .announce_leased_blackhole(&ours, 60)
+                .announce_leased_blackhole(&ours, 60, authority::auth())
                 .await
                 .unwrap_err(),
             speaker
-                .withdraw_blackhole(&ours.prefix(), ours.owner())
+                .withdraw_blackhole(&ours.prefix(), ours.owner(), authority::turn())
                 .await
                 .unwrap_err(),
         ] {
@@ -216,7 +220,10 @@ async fn live_rustbgpd_v081_inventory_refuses_unrepresented_attributes_without_m
     let fixture = fixture::Speaker::start().await;
     let speaker = fixture.connect().await;
     let supported = rule();
-    speaker.announce(&supported).await.unwrap();
+    speaker
+        .announce(&supported, authority::auth())
+        .await
+        .unwrap();
     let mut raw =
         pb::injection_service_client::InjectionServiceClient::connect(fixture.endpoint.clone())
             .await
@@ -325,7 +332,10 @@ async fn live_rustbgpd_v081_inventory_refuses_unrepresented_attributes_without_m
     contract::wait_inventory(&speaker, std::slice::from_ref(&supported))
         .await
         .unwrap();
-    speaker.withdraw(&supported).await.unwrap();
+    speaker
+        .withdraw(&supported, authority::turn())
+        .await
+        .unwrap();
     fixture.container.rm().await.unwrap();
 }
 
@@ -358,7 +368,7 @@ async fn live_rustbgpd_source_prefix_components_are_retained_in_both_families() 
     let speaker = fixture.connect().await;
     let rules = contract::source_prefix_rules();
     for rule in &rules {
-        speaker.announce(rule).await.unwrap();
+        speaker.announce(rule, authority::auth()).await.unwrap();
     }
     contract::wait_inventory(&speaker, &rules).await.unwrap();
     for family in [3, 4] {
@@ -390,7 +400,7 @@ async fn live_rustbgpd_source_prefix_components_are_retained_in_both_families() 
         assert_eq!(sources, expected);
     }
     for (index, rule) in rules.iter().enumerate() {
-        speaker.withdraw(rule).await.unwrap();
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
         contract::wait_inventory(&speaker, &rules[index + 1..])
             .await
             .unwrap();
@@ -406,7 +416,7 @@ async fn live_rustbgpd_amplification_components_inject_read_and_delete() {
     // The daemon's own rendering of the injected components (ADR 028 read-back column).
     let rules = contract::amplification_rules();
     for rule in &rules {
-        speaker.announce(rule).await.unwrap();
+        speaker.announce(rule, authority::auth()).await.unwrap();
     }
     for family in [3, 4] {
         let mut observed: Vec<Vec<(u32, String)>> = fixture
@@ -439,12 +449,12 @@ async fn live_rustbgpd_amplification_components_inject_read_and_delete() {
         );
     }
     for rule in &rules {
-        speaker.withdraw(rule).await.unwrap();
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
     }
     // The daemon's rendering of injected TCP flags (type 9).
     let rules = contract::tcp_flags_rules();
     for rule in &rules {
-        speaker.announce(rule).await.unwrap();
+        speaker.announce(rule, authority::auth()).await.unwrap();
     }
     for family in [3, 4] {
         let mut observed: Vec<Vec<(u32, String)>> = fixture
@@ -480,7 +490,7 @@ async fn live_rustbgpd_amplification_components_inject_read_and_delete() {
         );
     }
     for rule in &rules {
-        speaker.withdraw(rule).await.unwrap();
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
     }
     contract::run_amplification_contract(&speaker)
         .await
@@ -514,12 +524,18 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
     use prefixd::bgp::AddOutcome;
     for expected in &routes {
         assert_eq!(
-            blackhole.announce_blackhole(expected).await.unwrap(),
+            blackhole
+                .announce_blackhole(expected, authority::auth())
+                .await
+                .unwrap(),
             AddOutcome::Created
         );
         // A re-add of the held route, as after a controller restart.
         assert_eq!(
-            blackhole.announce_blackhole(expected).await.unwrap(),
+            blackhole
+                .announce_blackhole(expected, authority::auth())
+                .await
+                .unwrap(),
             AddOutcome::Unchanged
         );
         // Retained local intent: the exact prefix, next hop and communities.
@@ -538,7 +554,10 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
         };
         let replaced = route(&expected.prefix().to_string(), next_hop, 2);
         assert_eq!(
-            blackhole.announce_blackhole(&replaced).await.unwrap(),
+            blackhole
+                .announce_blackhole(&replaced, authority::auth())
+                .await
+                .unwrap(),
             AddOutcome::Replaced
         );
         let listed = blackhole.list_blackholes().await.unwrap();
@@ -551,13 +570,13 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
             [&replaced]
         );
         blackhole
-            .withdraw_blackhole(&expected.prefix(), "")
+            .withdraw_blackhole(&expected.prefix(), "", authority::turn())
             .await
             .unwrap();
         assert_eq!(blackhole.list_blackholes().await.unwrap(), empty);
         // A double withdraw succeeds: allow_missing turns NOT_FOUND into NOT_PRESENT.
         blackhole
-            .withdraw_blackhole(&expected.prefix(), "")
+            .withdraw_blackhole(&expected.prefix(), "", authority::turn())
             .await
             .unwrap();
     }
@@ -567,21 +586,27 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
         .map(|host| route(&format!("198.51.100.{host}/32"), "192.0.2.66", 1))
         .collect();
     for route in &many {
-        blackhole.announce_blackhole(route).await.unwrap();
+        blackhole
+            .announce_blackhole(route, authority::auth())
+            .await
+            .unwrap();
     }
     let listed = blackhole.list_blackholes().await.unwrap();
     assert_eq!(listed.routes.len(), many.len());
     assert!(many.iter().all(|route| listed.routes.contains(route)));
     for route in &many {
         blackhole
-            .withdraw_blackhole(&route.prefix(), "")
+            .withdraw_blackhole(&route.prefix(), "", authority::turn())
             .await
             .unwrap();
     }
 
     // Injected paths are process-local: a restart loses them, and the read says so.
     for expected in &routes {
-        blackhole.announce_blackhole(expected).await.unwrap();
+        blackhole
+            .announce_blackhole(expected, authority::auth())
+            .await
+            .unwrap();
     }
     // Another tool's local injections are reported as unrecognized, never an error.
     for (prefix, path_id, communities) in [
@@ -626,11 +651,14 @@ async fn live_rustbgpd_blackhole_inject_read_delete_and_restart_loss() {
     // A withdrawal the restart overtook completes, and a re-add is a new route.
     for expected in &routes {
         blackhole
-            .withdraw_blackhole(&expected.prefix(), "")
+            .withdraw_blackhole(&expected.prefix(), "", authority::turn())
             .await
             .unwrap();
         assert_eq!(
-            blackhole.announce_blackhole(expected).await.unwrap(),
+            blackhole
+                .announce_blackhole(expected, authority::auth())
+                .await
+                .unwrap(),
             AddOutcome::Created
         );
     }
@@ -680,8 +708,9 @@ async fn live_rustbgpd_ttl_reconciliation() {
         )
         .await
         .unwrap();
-    let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_speaker_binding(binding);
+    let reconciler =
+        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
+            .with_speaker_binding(binding);
     for (ip, length) in [("192.0.2.232", 32), ("2001:db8::232", 128)] {
         let mut mitigation = Mitigation::from_intent(
             MitigationIntent {
@@ -712,7 +741,7 @@ async fn live_rustbgpd_ttl_reconciliation() {
             (&mitigation.match_criteria).into(),
             FlowSpecAction::discard(),
         );
-        speaker.announce(&rule).await.unwrap();
+        speaker.announce(&rule, authority::auth()).await.unwrap();
         assert!(
             speaker
                 .list_active()
@@ -769,11 +798,19 @@ impl FlowSpecWriter for PollingSpeaker {
         self.inner.matches_nlri(left, right)
     }
 
-    async fn announce(&self, rule: &FlowSpecRule) -> prefixd::error::Result<()> {
-        self.inner.announce(rule).await
+    async fn announce(
+        &self,
+        rule: &FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &FlowSpecRule) -> prefixd::error::Result<()> {
-        self.inner.withdraw(rule).await
+    async fn withdraw(
+        &self,
+        rule: &FlowSpecRule,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
+        self.inner.withdraw(rule, turn).await
     }
 }
 #[async_trait::async_trait]
@@ -857,12 +894,12 @@ async fn live_rustbgpd_restart_recovers_with_the_same_client_and_desired_state()
                 rate_bps,
             },
         );
-        speaker.announce(&rule).await.unwrap();
+        speaker.announce(&rule, authority::auth()).await.unwrap();
         desired.push((mitigation, rule));
     }
     let mut foreign = rule();
     foreign.nlri.dst_prefix = "198.51.100.233/32".into();
-    speaker.announce(&foreign).await.unwrap();
+    speaker.announce(&foreign, authority::auth()).await.unwrap();
     let observed = Arc::new(PollingSpeaker {
         inner: speaker.clone(),
         inventory_gate: tokio::sync::RwLock::new(()),
@@ -874,6 +911,7 @@ async fn live_rustbgpd_restart_recovers_with_the_same_client_and_desired_state()
         observed.clone(),
         interval.as_secs() as u32,
         false,
+        authority::fence(),
     )
     .with_speaker_binding(binding.clone());
     let (shutdown, rx) = tokio::sync::broadcast::channel(1);
@@ -903,7 +941,7 @@ async fn live_rustbgpd_restart_recovers_with_the_same_client_and_desired_state()
             MitigationStatus::Active
         );
     }
-    speaker.announce(&foreign).await.unwrap();
+    speaker.announce(&foreign, authority::auth()).await.unwrap();
     let before = metrics::RECONCILIATION_REPAIRS
         .with_label_values(&["success"])
         .get();
@@ -1040,7 +1078,7 @@ async fn secure_controller_lifecycle(transport: &str) {
     let mut rule = rule();
     for prefix in ["192.0.2.235/32", "2001:db8::235/128"] {
         rule.nlri.dst_prefix = prefix.into();
-        speaker.announce(&rule).await.unwrap();
+        speaker.announce(&rule, authority::auth()).await.unwrap();
         assert!(
             speaker
                 .list_active()
@@ -1049,7 +1087,7 @@ async fn secure_controller_lifecycle(transport: &str) {
                 .iter()
                 .any(|active| active.nlri_hash() == rule.nlri_hash())
         );
-        speaker.withdraw(&rule).await.unwrap();
+        speaker.withdraw(&rule, authority::turn()).await.unwrap();
     }
     if transport == "uds" {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1078,8 +1116,8 @@ async fn secure_controller_lifecycle(transport: &str) {
             before.ino(),
             std::fs::metadata(&socket).unwrap().ino()
         );
-        speaker.announce(&rule).await.unwrap();
-        speaker.withdraw(&rule).await.unwrap();
+        speaker.announce(&rule, authority::auth()).await.unwrap();
+        speaker.withdraw(&rule, authority::turn()).await.unwrap();
     } else {
         for invalid in ["missing", "wrong-ca", "wrong-client"] {
             let mut config = fixture.config.clone();
@@ -1117,7 +1155,7 @@ async fn secure_controller_lifecycle(transport: &str) {
                 _ => unreachable!(),
             }
             if let Ok(client) = RustBgpdAnnouncer::connect(&config).await {
-                assert!(client.announce(&rule).await.is_err());
+                assert!(client.announce(&rule, authority::auth()).await.is_err());
             }
         }
         // rustbgpd 0.87.0 and later serve TLS 1.3 only and log the group each
@@ -1276,6 +1314,7 @@ async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() 
             Some(&binding),
             None,
             &prefixd::clock::SystemClock,
+            authority::turn(),
         )
         .await
         .unwrap();
@@ -1295,8 +1334,9 @@ async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() 
     fixture.container.start().await.unwrap();
     fixture.ready().await;
     assert!(routes().await.is_empty());
-    let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_speaker_binding(binding);
+    let reconciler =
+        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
+            .with_speaker_binding(binding);
     reconciler.reconcile().await.unwrap();
     let restored = routes().await;
     assert_eq!(restored.len(), 2);
@@ -1402,6 +1442,7 @@ impl LeasedHarness {
             self.speaker.clone(),
             30,
             false,
+            authority::fence(),
         )
         .with_speaker_binding(self.binding.clone())
         .with_lease(keeper.clone())
@@ -1551,6 +1592,7 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
             Some(&harness.binding),
             Some(&keeper),
             &prefixd::clock::SystemClock,
+            authority::turn(),
         )
         .await
         .unwrap();
@@ -1744,6 +1786,7 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
             &request,
             Some(&harness.binding),
             prefixd::bgp::RetryPolicy::Durable,
+            authority::turn(),
         )
         .await
         .unwrap();
@@ -1830,12 +1873,13 @@ async fn live_rustbgpd_leased_flowspec_renewal_restart_and_expiry() {
             .announce_leased(
                 &other("192.0.2.250/32").with_owner("other.controller"),
                 3600,
+                authority::auth(),
             )
             .await
             .unwrap();
         harness
             .speaker
-            .announce(&other("192.0.2.251/32"))
+            .announce(&other("192.0.2.251/32"), authority::auth())
             .await
             .unwrap();
     };
@@ -2016,6 +2060,7 @@ async fn live_rustbgpd_leased_flowspec_renewal_restart_and_expiry() {
             &request,
             Some(&harness.binding),
             prefixd::bgp::RetryPolicy::Durable,
+            authority::turn(),
         )
         .await
         .unwrap();
@@ -2089,8 +2134,11 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
     let global4 = rule();
     let mut global6 = global4.clone().with_owner("prefixd.test.global-control");
     global6.nlri.dst_prefix = "2001:db8::231/128".into();
-    speaker.announce(&global4).await.unwrap();
-    let control_generation = speaker.announce_leased(&global6, 60).await.unwrap();
+    speaker.announce(&global4, authority::auth()).await.unwrap();
+    let control_generation = speaker
+        .announce_leased(&global6, 60, authority::auth())
+        .await
+        .unwrap();
     let mut baseline = vec![
         (3, fixture.received_flow_spec(3, "0.0.0.0").await),
         (4, fixture.received_flow_spec(4, "0.0.0.0").await),
@@ -2121,7 +2169,7 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
             .validate_scope(scoped.nlri.scope.as_ref())
             .await
             .unwrap();
-        speaker.announce(&scoped).await.unwrap();
+        speaker.announce(&scoped, authority::auth()).await.unwrap();
         let rows = speaker.list_active().await.unwrap();
         assert!(
             rows.iter()
@@ -2132,14 +2180,17 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
         let exports = speaker.flowspec_exports(&scoped.nlri).await.unwrap();
         assert!(exports.is_some());
         assert_global_controls(&fixture, &baseline, &mut last_remaining).await;
-        speaker.withdraw(&scoped).await.unwrap();
+        speaker.withdraw(&scoped, authority::turn()).await.unwrap();
         let after = speaker.list_active().await.unwrap();
         assert!(
             !after
                 .iter()
                 .any(|row| speaker.matches_nlri(&row.nlri, &scoped.nlri).unwrap())
         );
-        let generation = speaker.announce_leased(&leased, 60).await.unwrap();
+        let generation = speaker
+            .announce_leased(&leased, 60, authority::auth())
+            .await
+            .unwrap();
         let rows = fixture
             .received_flow_spec(family.afi_safi(), "0.0.0.0")
             .await;
@@ -2170,7 +2221,7 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
         let exports = speaker.flowspec_exports(&leased.nlri).await.unwrap();
         assert!(exports.is_some());
         assert_global_controls(&fixture, &baseline, &mut last_remaining).await;
-        speaker.withdraw(&leased).await.unwrap();
+        speaker.withdraw(&leased, authority::turn()).await.unwrap();
         let after = speaker.list_active().await.unwrap();
         assert!(
             !after
@@ -2190,7 +2241,10 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
         reflection.nlri.dst_ports = Vec::new();
         reflection.nlri.src_ports = vec![17, 19, 53, 111, 123];
         reflection.actions = vec![FlowSpecAction::police(8_000_000)];
-        speaker.announce(&reflection).await.unwrap();
+        speaker
+            .announce(&reflection, authority::auth())
+            .await
+            .unwrap();
         let rows = speaker.list_active().await.unwrap();
         assert_eq!(
             rows.iter()
@@ -2202,7 +2256,10 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
                 .count(),
             1
         );
-        speaker.withdraw(&reflection).await.unwrap();
+        speaker
+            .withdraw(&reflection, authority::turn())
+            .await
+            .unwrap();
         assert!(
             !speaker
                 .list_active()
@@ -2219,8 +2276,8 @@ async fn live_vpn_release_matrix_never_mutates_identical_global_keys() {
         );
     }
     let cleanup = fixture.connect().await;
-    cleanup.withdraw(&global4).await.unwrap();
-    cleanup.withdraw(&global6).await.unwrap();
+    cleanup.withdraw(&global4, authority::turn()).await.unwrap();
+    cleanup.withdraw(&global6, authority::turn()).await.unwrap();
     assert!(cleanup.list_active().await.unwrap().is_empty());
     fixture.container.rm().await.unwrap();
 }
@@ -2318,9 +2375,9 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
         };
         let mut a = scoped("64500:40");
         let b = scoped("64500:41");
-        speaker.announce(&global).await.unwrap();
+        speaker.announce(&global, authority::auth()).await.unwrap();
         for scoped in [&a, &b] {
-            speaker.announce(scoped).await.unwrap();
+            speaker.announce(scoped, authority::auth()).await.unwrap();
         }
         let actual = expect_inventory(&speaker, &[global.clone(), a.clone(), b.clone()]).await;
         let mut wrong_rd = a.clone();
@@ -2329,19 +2386,22 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
             !exact(&actual, &[global.clone(), wrong_rd.clone(), b.clone()]),
             "wrong-RD oracle must reject the same components in another scope"
         );
-        speaker.withdraw(&wrong_rd).await.unwrap();
+        speaker
+            .withdraw(&wrong_rd, authority::turn())
+            .await
+            .unwrap();
         expect_inventory(&speaker, &[global.clone(), a.clone(), b.clone()]).await;
 
         a.route_targets = vec!["64500:778".into()];
-        speaker.announce(&a).await.unwrap();
+        speaker.announce(&a, authority::auth()).await.unwrap();
         expect_inventory(&speaker, &[global.clone(), a.clone(), b.clone()]).await;
-        speaker.withdraw(&a).await.unwrap();
+        speaker.withdraw(&a, authority::turn()).await.unwrap();
         expect_inventory(&speaker, &[global.clone(), b.clone()]).await;
-        speaker.announce(&a).await.unwrap();
+        speaker.announce(&a, authority::auth()).await.unwrap();
         expect_inventory(&speaker, &[global.clone(), a.clone(), b.clone()]).await;
         // Converting a plain key to leased ownership requires retiring the plain key.
-        speaker.withdraw(&a).await.unwrap();
-        speaker.withdraw(&b).await.unwrap();
+        speaker.withdraw(&a, authority::turn()).await.unwrap();
+        speaker.withdraw(&b, authority::turn()).await.unwrap();
         expect_inventory(&speaker, std::slice::from_ref(&global)).await;
 
         let mut leased_a = a
@@ -2351,13 +2411,16 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
             .clone()
             .with_owner(format!("prefixd.test.vpn-b-{}", family.afi_safi()));
         let first_generation = speaker
-            .announce_leased(&leased_a, TEST_LEASE_SECONDS)
+            .announce_leased(&leased_a, TEST_LEASE_SECONDS, authority::auth())
             .await
             .unwrap();
-        speaker.announce_leased(&leased_b, 60).await.unwrap();
+        speaker
+            .announce_leased(&leased_b, 60, authority::auth())
+            .await
+            .unwrap();
         leased_a.route_targets = vec!["64500:779".into()];
         let replacement_generation = speaker
-            .announce_leased(&leased_a, TEST_LEASE_SECONDS)
+            .announce_leased(&leased_a, TEST_LEASE_SECONDS, authority::auth())
             .await
             .unwrap();
         assert_eq!(first_generation, replacement_generation);
@@ -2461,9 +2524,18 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
             restarted.register_scope(saved.nlri.scope.as_ref()).unwrap();
         }
         expect_inventory(&restarted, &[]).await;
-        restarted.announce(&snapshots[0]).await.unwrap();
-        let replay_generation = restarted.announce_leased(&snapshots[1], 60).await.unwrap();
-        restarted.announce_leased(&snapshots[2], 60).await.unwrap();
+        restarted
+            .announce(&snapshots[0], authority::auth())
+            .await
+            .unwrap();
+        let replay_generation = restarted
+            .announce_leased(&snapshots[1], 60, authority::auth())
+            .await
+            .unwrap();
+        restarted
+            .announce_leased(&snapshots[2], 60, authority::auth())
+            .await
+            .unwrap();
         assert_ne!(replay_generation.incarnation, first_generation.incarnation);
         expect_inventory(&restarted, &snapshots).await;
         let observed = raw_lease_generation(&fixture, &snapshots[1]).await;
@@ -2471,11 +2543,20 @@ async fn live_vpn_three_key_replacement_expiry_and_restart_preserve_scope() {
             (observed.incarnation, observed.sequence),
             (replay_generation.incarnation, replay_generation.sequence)
         );
-        restarted.withdraw(&snapshots[2]).await.unwrap();
+        restarted
+            .withdraw(&snapshots[2], authority::turn())
+            .await
+            .unwrap();
         expect_inventory(&restarted, &[snapshots[0].clone(), snapshots[1].clone()]).await;
-        restarted.withdraw(&snapshots[1]).await.unwrap();
+        restarted
+            .withdraw(&snapshots[1], authority::turn())
+            .await
+            .unwrap();
         expect_inventory(&restarted, std::slice::from_ref(&snapshots[0])).await;
-        restarted.withdraw(&snapshots[0]).await.unwrap();
+        restarted
+            .withdraw(&snapshots[0], authority::turn())
+            .await
+            .unwrap();
         expect_inventory(&restarted, &[]).await;
         println!(
             "rustbgpd {version} family {}: global/RD-A/RD-B isolated through RT replacement, targeted deletion, owner lease expiry and exact snapshot restart replay; replacement proven by state (adapter returns no outcome enum)",
@@ -2514,9 +2595,12 @@ async fn live_marking_release_matrix_preserves_dscp_in_both_vpn_families() {
                     marked.clone()
                 };
                 if leased {
-                    speaker.announce_leased(&desired, 60).await.unwrap();
+                    speaker
+                        .announce_leased(&desired, 60, authority::auth())
+                        .await
+                        .unwrap();
                 } else {
-                    speaker.announce(&desired).await.unwrap();
+                    speaker.announce(&desired, authority::auth()).await.unwrap();
                 }
                 let rows = speaker.list_active().await.unwrap();
                 assert_eq!(rows.len(), 1);
@@ -2542,11 +2626,14 @@ async fn live_marking_release_matrix_preserves_dscp_in_both_vpn_families() {
                 );
                 // Replay uses the typed marking once, without its raw twin.
                 if leased {
-                    speaker.announce_leased(&rows[0], 60).await.unwrap();
+                    speaker
+                        .announce_leased(&rows[0], 60, authority::auth())
+                        .await
+                        .unwrap();
                 } else {
-                    speaker.announce(&rows[0]).await.unwrap();
+                    speaker.announce(&rows[0], authority::auth()).await.unwrap();
                 }
-                speaker.withdraw(&desired).await.unwrap();
+                speaker.withdraw(&desired, authority::turn()).await.unwrap();
                 assert!(speaker.list_active().await.unwrap().is_empty());
             }
         }
@@ -2742,7 +2829,10 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
 
     // The daemon loses the rule; a fresh controller whose automatic default now
     // names another IPv4 scope repairs the saved payload, not a NEW4 rule.
-    speaker.withdraw(&expected).await.unwrap();
+    speaker
+        .withdraw(&expected, authority::turn())
+        .await
+        .unwrap();
     assert!(
         speaker.list_active().await.unwrap().is_empty(),
         "the speaker lost the rule before repair"
@@ -2760,8 +2850,9 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
     .unwrap()
     .with_speaker_binding(binding)
     .unwrap();
-    let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(restarted.clone());
+    let reconciler =
+        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
+            .with_app_state(restarted.clone());
     reconciler.reconcile().await.unwrap();
     let repaired = wait_for_expected(expected).await;
     assert_eq!(
@@ -3019,7 +3110,7 @@ async fn live_rustbgpd_flowspec_inventory_reads_every_page_and_restarts_an_abort
     let concurrent = &writer;
     futures_util::stream::iter(&rules)
         .for_each_concurrent(32, |rule| async move {
-            concurrent.announce(rule).await.unwrap()
+            concurrent.announce(rule, authority::auth()).await.unwrap()
         })
         .await;
     let hashes = |rules: &[FlowSpecRule]| {
@@ -3084,7 +3175,7 @@ async fn live_rustbgpd_flowspec_inventory_reads_every_page_and_restarts_an_abort
     let hold = tap.hold(3);
     let listed = if paging {
         tap::across_hold(reader.list_active(), hold, async {
-            writer.announce(&extra).await.unwrap();
+            writer.announce(&extra, authority::auth()).await.unwrap();
         })
         .await
     } else {
@@ -3142,7 +3233,10 @@ async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_abor
     routes.push(route("2001:db8::240/128", "2001:db8::66"));
     futures_util::stream::iter(&routes)
         .for_each_concurrent(32, |route| async move {
-            writer.announce_blackhole(route).await.unwrap();
+            writer
+                .announce_blackhole(route, authority::auth())
+                .await
+                .unwrap();
         })
         .await;
     let complete = |listed: prefixd::bgp::BlackholeInventory, routes: &[BlackholeRoute]| {
@@ -3179,7 +3273,10 @@ async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_abor
     // the read fails instead of returning the first page or an empty inventory.
     let extra = route("198.51.100.200/32", "192.0.2.66");
     let read = tap::across_hold(reader.list_blackholes(), tap.hold(1), async {
-        writer.announce_blackhole(&extra).await.unwrap();
+        writer
+            .announce_blackhole(&extra, authority::auth())
+            .await
+            .unwrap();
     })
     .await;
     assert!(read.is_err(), "{read:?}");

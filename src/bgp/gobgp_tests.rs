@@ -404,6 +404,8 @@ struct Fake {
     deletes: Arc<Mutex<Vec<DeletePathRequest>>>,
     /// Accept the mutation and never answer, as a wedged daemon behaves.
     mute: Arc<std::sync::atomic::AtomicBool>,
+    /// Told once a mutation was recorded, before it is answered.
+    entered: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -509,6 +511,7 @@ impl tonic::server::UnaryService<AddPathRequest> for Fake {
     fn call(&mut self, request: Request<AddPathRequest>) -> Self::Future {
         self.adds.lock().unwrap().push(request.into_inner());
         let mute = self.mute.clone();
+        self.entered.notify_one();
         Box::pin(async move {
             if mute.load(SeqCst) {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -524,6 +527,7 @@ impl tonic::server::UnaryService<DeletePathRequest> for Fake {
     fn call(&mut self, request: Request<DeletePathRequest>) -> Self::Future {
         self.deletes.lock().unwrap().push(request.into_inner());
         let mute = self.mute.clone();
+        self.entered.notify_one();
         Box::pin(async move {
             if mute.load(SeqCst) {
                 tokio::time::sleep(Duration::from_secs(60)).await;
@@ -661,9 +665,17 @@ async fn invalid_actions_never_announce_but_can_withdraw_the_exact_match() {
             }],
         ] {
             historical.actions = actions;
-            assert!(speaker.announce(&historical).await.is_err());
+            assert!(
+                speaker
+                    .announce(&historical, crate::fence::fixture::auth())
+                    .await
+                    .is_err()
+            );
             assert!(adds.lock().unwrap().is_empty());
-            speaker.withdraw(&historical).await.unwrap();
+            speaker
+                .withdraw(&historical, crate::fence::fixture::turn())
+                .await
+                .unwrap();
             let request = deletes.lock().unwrap().pop().unwrap();
             assert_eq!(request.table_type, TableType::Global as i32);
             assert!(request.uuid.is_empty());
@@ -1056,7 +1068,10 @@ async fn announcements_set_recent_age_without_changing_readback_or_withdrawal() 
         let mut wanted = rule(destination);
         wanted.nlri.src_prefix = Some(source.into());
         let before = chrono::Utc::now().timestamp();
-        speaker.announce(&wanted).await.unwrap();
+        speaker
+            .announce(&wanted, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let after = chrono::Utc::now().timestamp();
         let add = adds.lock().unwrap().pop().unwrap().path.unwrap();
         let age = add.age.as_ref().expect("announcement timestamp");
@@ -1087,7 +1102,10 @@ async fn announcements_set_recent_age_without_changing_readback_or_withdrawal() 
             assert!(decoded.owner.is_empty());
         }
 
-        speaker.withdraw(&wanted).await.unwrap();
+        speaker
+            .withdraw(&wanted, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         let delete = deletes.lock().unwrap().pop().unwrap().path.unwrap();
         assert_eq!(delete.nlri, add.nlri);
         assert_eq!(delete.family, add.family);
@@ -1130,8 +1148,14 @@ async fn amplification_components_encode_per_adr_and_read_back_strictly() {
             (&every, vec![(5, vec![(0x81, 443)]), src, len, frag]),
         ];
         for (rule, expected) in pinned {
-            speaker.announce(rule).await.unwrap();
-            speaker.withdraw(rule).await.unwrap();
+            speaker
+                .announce(rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            speaker
+                .withdraw(rule, crate::fence::fixture::turn())
+                .await
+                .unwrap();
             let add = adds.lock().unwrap().pop().unwrap().path.unwrap();
             let delete = deletes.lock().unwrap().pop().unwrap().path.unwrap();
             let sent = items(&add);
@@ -1228,7 +1252,10 @@ async fn tcp_flags_encode_and_read_back_exactly() {
                 let mut flagged = tcp.clone();
                 flagged.nlri.src_prefix = src_prefix;
                 flagged.nlri.tcp_flags = Some(flags.clone());
-                speaker.announce(&flagged).await.unwrap();
+                speaker
+                    .announce(&flagged, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
                 let add = adds.lock().unwrap().pop().unwrap().path.unwrap();
                 assert_eq!(items(&add).last().unwrap(), &(9, expected.clone()));
                 let mut observed = add;
@@ -1315,7 +1342,12 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     mute.store(true, SeqCst);
     tokio::time::pause();
     let started = tokio::time::Instant::now();
-    assert!(speaker.announce_bounded(&wanted).await.is_err());
+    assert!(
+        speaker
+            .announce_bounded(&wanted, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     let bounded = started.elapsed();
     assert!(
         bounded <= crate::bgp::GUARDED_RPC_DEADLINE + Duration::from_millis(1),
@@ -1324,7 +1356,12 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     assert_eq!(adds.lock().unwrap().len(), 1, "one attempt under the mutex");
     // Negative control: the same mute daemon spends one attempt budget per try.
     let started = tokio::time::Instant::now();
-    assert!(speaker.announce(&wanted).await.is_err());
+    assert!(
+        speaker
+            .announce(&wanted, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     let retried = started.elapsed();
     assert_eq!(adds.lock().unwrap().len(), 4, "the reconciler path retries");
     assert!(
@@ -1333,7 +1370,12 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     );
     // The delete path spends the same budget.
     let started = tokio::time::Instant::now();
-    assert!(speaker.withdraw_bounded(&wanted).await.is_err());
+    assert!(
+        speaker
+            .withdraw_bounded(&wanted, crate::fence::fixture::turn())
+            .await
+            .is_err()
+    );
     assert!(
         started.elapsed() <= crate::bgp::GUARDED_RPC_DEADLINE + Duration::from_millis(1),
         "{:?}",
@@ -1344,11 +1386,310 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
         1,
         "one attempt under the mutex"
     );
-    assert!(speaker.withdraw(&wanted).await.is_err());
+    assert!(
+        speaker
+            .withdraw(&wanted, crate::fence::fixture::turn())
+            .await
+            .is_err()
+    );
     assert_eq!(
         deletes.lock().unwrap().len(),
         4,
         "the reconciler path retries"
     );
     tokio::time::resume();
+}
+
+/// Virtual time when the test has paused it, so it costs nothing to wait.
+async fn within<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), work)
+        .await
+        .expect("the handshake did not finish")
+}
+
+/// A mitigation with ten minutes left, its clock and the fence behind its turn.
+struct Scene {
+    fence: Arc<crate::fence::ControllerFence>,
+    turn: Turn,
+    clock: crate::clock::ManualClock,
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// How the authority for a mutation ends, and the control where it does not.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum End {
+    Live,
+    AtExpiry,
+    PastExpiry,
+    Lost,
+    Regained,
+}
+
+const ENDS: [End; 5] = [
+    End::Live,
+    End::AtExpiry,
+    End::PastExpiry,
+    End::Lost,
+    End::Regained,
+];
+
+impl Scene {
+    fn new() -> Self {
+        let now = chrono::Utc::now();
+        let fence = Arc::new(crate::fence::ControllerFence::new(true));
+        Self {
+            turn: fence.begin_turn().unwrap(),
+            fence,
+            clock: crate::clock::ManualClock::new(now),
+            expires_at: now + chrono::TimeDelta::minutes(10),
+        }
+    }
+
+    fn end(&self, end: End) {
+        match end {
+            End::Live => self
+                .clock
+                .set(self.expires_at - chrono::TimeDelta::seconds(20)),
+            End::AtExpiry => self.clock.set(self.expires_at),
+            End::PastExpiry => self
+                .clock
+                .set(self.expires_at + chrono::TimeDelta::milliseconds(1)),
+            End::Lost | End::Regained => {
+                self.fence.set(false);
+                self.fence.set(end == End::Regained);
+            }
+        }
+    }
+
+    async fn run(&self, speaker: &GoBgpAnnouncer, add: bool, bounded: bool) -> Result<()> {
+        let rule = rule("192.0.2.1/32");
+        let auth = AddAuth::new(&self.turn, self.expires_at, &self.clock);
+        match (add, bounded) {
+            (true, false) => speaker.announce(&rule, auth).await,
+            (true, true) => speaker.announce_bounded(&rule, auth).await,
+            (false, false) => speaker.withdraw(&rule, &self.turn).await,
+            (false, true) => speaker.withdraw_bounded(&rule, &self.turn).await,
+        }
+    }
+
+    /// The retry loop under every mutation, with `rpc` in place of the network:
+    /// a pending call waits for `rpc`, the client or a backoff and nothing else.
+    async fn attempt<F: Future<Output = Result<()>>>(
+        &self,
+        speaker: &GoBgpAnnouncer,
+        add: bool,
+        policy: RetryPolicy,
+        mut rpc: impl FnMut(Duration) -> F,
+    ) -> Result<()> {
+        let mutation = if add {
+            Mutation::Add(AddAuth::new(&self.turn, self.expires_at, &self.clock))
+        } else {
+            Mutation::Delete(&self.turn)
+        };
+        speaker
+            .with_retry_policy("mutation", policy, mutation, |_, left| rpc(left))
+            .await
+    }
+}
+
+/// Has a client, so only the RPC itself decides what a call does.
+async fn connected() -> GoBgpAnnouncer {
+    let speaker = GoBgpAnnouncer::new("unused".into());
+    *speaker.client.write().await = Some(GoBgpServiceClient::new(
+        tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+    ));
+    speaker
+}
+
+fn first_failure() -> PrefixdError {
+    PrefixdError::BgpAnnouncementFailed("first failure".into())
+}
+
+/// A delete has no expiry.
+fn stops(end: End, add: bool) -> bool {
+    match end {
+        End::Live => false,
+        End::AtExpiry | End::PastExpiry => add,
+        End::Lost | End::Regained => true,
+    }
+}
+
+/// The client lock is held by a reconnect. Whatever ends during that wait is
+/// seen before the mutation; a mitigation that is still live is announced.
+#[tokio::test]
+async fn nothing_is_sent_after_a_client_wait_that_outlived_its_authority() {
+    let fake = Fake::default();
+    let (adds, deletes) = (fake.adds.clone(), fake.deletes.clone());
+    let (speaker, _server) = serve(fake).await;
+    for add in [true, false] {
+        for bounded in [true, false] {
+            for end in ENDS {
+                let case = format!("add {add}, bounded {bounded}, {end:?}");
+                adds.lock().unwrap().clear();
+                deletes.lock().unwrap().clear();
+                let scene = Scene::new();
+                let held = speaker.client.write().await;
+                let mut call = Box::pin(scene.run(&speaker, add, bounded));
+                assert!(futures_util::poll!(&mut call).is_pending(), "{case}");
+                scene.end(end);
+                drop(held);
+                let result = within(call).await;
+                assert_eq!(result.is_err(), stops(end, add), "{case}: {result:?}");
+                if matches!(end, End::Lost | End::Regained) {
+                    assert!(matches!(result, Err(PrefixdError::Standby)), "{case}");
+                }
+                assert_eq!(
+                    adds.lock().unwrap().len() + deletes.lock().unwrap().len(),
+                    usize::from(!stops(end, add)),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// A client that stays locked costs the one bounded deadline, not a fresh one
+/// for the RPC, and sends nothing.
+#[tokio::test]
+async fn a_bounded_client_wait_spends_the_whole_budget_once() {
+    let fake = Fake::default();
+    let (adds, deletes) = (fake.adds.clone(), fake.deletes.clone());
+    let (speaker, _server) = serve(fake).await;
+    tokio::time::pause();
+    for add in [true, false] {
+        let scene = Scene::new();
+        let held = speaker.client.write().await;
+        let started = tokio::time::Instant::now();
+        let error = within(scene.run(&speaker, add, true)).await.unwrap_err();
+        let elapsed = started.elapsed();
+        drop(held);
+        assert!(
+            error.to_string().contains("deadline exceeded"),
+            "{add}: {error}"
+        );
+        let deadline = crate::bgp::GUARDED_RPC_DEADLINE;
+        assert!(
+            elapsed >= deadline && elapsed <= deadline + Duration::from_millis(2),
+            "{add}: {elapsed:?}"
+        );
+    }
+    assert!(adds.lock().unwrap().is_empty() && deletes.lock().unwrap().is_empty());
+    tokio::time::resume();
+}
+
+/// The wait for the client and the RPC share one attempt deadline.
+#[tokio::test(start_paused = true)]
+async fn a_bounded_rpc_gets_what_its_client_wait_left() {
+    let speaker = connected().await;
+    let scene = Scene::new();
+    let sent = Mutex::new(Vec::new());
+    let held = speaker.client.write().await;
+    let started = tokio::time::Instant::now();
+    let mut call = Box::pin(scene.attempt(&speaker, true, RetryPolicy::Bounded, |left| {
+        sent.lock().unwrap().push(left);
+        std::future::pending()
+    }));
+    assert!(futures_util::poll!(&mut call).is_pending());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop(held);
+    assert!(within(call).await.is_err());
+    let deadline = crate::bgp::GUARDED_RPC_DEADLINE;
+    assert_eq!(*sent.lock().unwrap(), [deadline - Duration::from_secs(2)]);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed <= deadline + Duration::from_millis(2),
+        "{elapsed:?}"
+    );
+}
+
+/// The first attempt fails and may have landed. If its authority ends during
+/// the backoff there is no second one, and the first error is kept. With live
+/// authority every failure is still retried, three attempts in all.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_retried_once_the_authority_ended_during_a_backoff() {
+    let speaker = connected().await;
+    for add in [true, false] {
+        for end in ENDS {
+            let case = format!("add {add}, {end:?}");
+            let scene = Scene::new();
+            let sent = AtomicUsize::new(0);
+            let started = tokio::time::Instant::now();
+            let mut call = Box::pin(scene.attempt(&speaker, add, RetryPolicy::Durable, |_| {
+                sent.fetch_add(1, SeqCst);
+                std::future::ready(Err(first_failure()))
+            }));
+            // The failure was handled in this poll: what is pending is the backoff.
+            assert!(futures_util::poll!(&mut call).is_pending(), "{case}");
+            assert_eq!(sent.load(SeqCst), 1, "{case}");
+            scene.end(end);
+            let error = within(call).await.unwrap_err().to_string();
+            let elapsed = started.elapsed();
+            assert!(error.contains("first failure"), "{case}: {error}");
+            let attempts = if stops(end, add) { 1 } else { 3 };
+            assert_eq!(sent.load(SeqCst), attempts, "{case}");
+            // A lost turn ends the wait at once. A stepped clock is read at its end.
+            let waited = match end {
+                End::Lost | End::Regained => 0,
+                _ if stops(end, add) => 100,
+                _ => 300,
+            };
+            assert!(
+                elapsed <= Duration::from_millis(waited + 5),
+                "{case}: {elapsed:?}"
+            );
+        }
+    }
+}
+
+/// A failed client wait on a retry is not the outcome of the attempt before it.
+#[tokio::test(start_paused = true)]
+async fn a_failed_client_wait_never_hides_an_ambiguous_attempt() {
+    let speaker = connected().await;
+    let scene = Scene::new();
+    let sent = AtomicUsize::new(0);
+    let mut call = Box::pin(scene.attempt(&speaker, true, RetryPolicy::Durable, |_| {
+        sent.fetch_add(1, SeqCst);
+        std::future::ready(Err(first_failure()))
+    }));
+    assert!(futures_util::poll!(&mut call).is_pending());
+    *speaker.client.write().await = None;
+    let error = within(call).await.unwrap_err().to_string();
+    assert!(error.contains("first failure"), "{error}");
+    assert_eq!(sent.load(SeqCst), 1);
+}
+
+/// The daemon has the mutation and is silent: losing the turn ends the call at
+/// once, unconfirmed, with no retry and no claim that nothing was sent.
+#[tokio::test]
+async fn a_lost_turn_ends_a_held_rpc_as_unconfirmed() {
+    for add in [true, false] {
+        for regained in [false, true] {
+            let fake = Fake::default();
+            let (adds, deletes) = (fake.adds.clone(), fake.deletes.clone());
+            let sent = || adds.lock().unwrap().len() + deletes.lock().unwrap().len();
+            let entered = fake.entered.clone();
+            fake.mute.store(true, SeqCst);
+            let (speaker, _server) = serve(fake).await;
+            let scene = Scene::new();
+            let call = scene.run(&speaker, add, false);
+            let lose = async {
+                entered.notified().await;
+                assert_eq!(sent(), 1);
+                scene.end(if regained { End::Regained } else { End::Lost });
+            };
+            // Real time, and less of it than the 30 s attempt deadline.
+            let (result, ()) = within(async { tokio::join!(call, lose) }).await;
+            let error = result.unwrap_err();
+            assert!(
+                matches!(
+                    (&error, add),
+                    (PrefixdError::BgpAnnouncementFailed(_), true)
+                        | (PrefixdError::BgpWithdrawalFailed(_), false)
+                ),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("unconfirmed"), "{error}");
+            assert_eq!(sent(), 1);
+        }
+    }
 }

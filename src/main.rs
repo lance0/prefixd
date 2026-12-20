@@ -331,6 +331,7 @@ async fn main() -> anyhow::Result<()> {
         announcer,
         config.settings.timers.reconciliation_interval_seconds,
         state.is_dry_run(),
+        state.fence.clone(),
     )
     .with_ws_broadcast(state.ws_broadcast.clone())
     .with_alerting(state.alerting.clone())

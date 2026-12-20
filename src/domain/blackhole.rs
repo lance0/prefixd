@@ -6,12 +6,13 @@ use std::net::IpAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::bgp::{
-    AddOutcome, BlackholeRoute, BlackholeSpeaker, FlowSpecAnnouncer, GUARDED_RPC_DEADLINE,
+    AddAuth, AddOutcome, BlackholeRoute, BlackholeSpeaker, FlowSpecAnnouncer, GUARDED_RPC_DEADLINE,
     RetryPolicy,
 };
 use crate::config::BlackholeConfig;
 use crate::db::RepositoryTrait;
 use crate::error::{PrefixdError, Result};
+use crate::fence::Turn;
 
 use super::{
     ActionType, LeaseKeeper, Mitigation, VerifiedSpeakerBinding, execute_withdrawal,
@@ -156,10 +157,11 @@ pub enum BlackholeAnnouncement {
 /// deadline passed during that last read adds nothing. The recorded
 /// owner picks the add: `AddLeasedPath` under the controller's lease for an
 /// owned route, `AddPath` for an unleased one. A failure never switches between them.
-/// `fence` guards the safelist withdrawal's intent only, not the add.
+/// `turn` is the one `mitigation` was read in. Once it has ended, nothing is
+/// added, withdrawn or recorded, whatever the safelist says.
 #[allow(
     clippy::too_many_arguments,
-    reason = "Announce one route with its verified target, lease, clock and fence epoch"
+    reason = "Announce one route with its verified target, lease, clock and turn"
 )]
 pub async fn announce_blackhole(
     repo: &dyn RepositoryTrait,
@@ -169,33 +171,38 @@ pub async fn announce_blackhole(
     lease: Option<&LeaseKeeper>,
     policy: RetryPolicy,
     clock: &dyn crate::clock::Clock,
-    fence: Option<crate::fence::HeldEpoch<'_>>,
+    turn: &Turn,
 ) -> Result<BlackholeAnnouncement> {
     let rule = blackhole_rule(mitigation)?;
     let route = rule.route()?;
     let speaker = announcer.blackhole().ok_or_else(|| {
         PrefixdError::Internal("speaker does not support blackhole routes".into())
     })?;
-    if repo
+    let safelisted = repo
         .is_safelisted(&route.prefix().addr().to_string())
-        .await?
-    {
+        .await?;
+    // Another controller may have withdrawn this row during that read.
+    turn.ensure()?;
+    if safelisted {
         let withdrawn =
-            withdraw_safelisted(repo, announcer, false, mitigation, binding, policy, fence).await?;
+            withdraw_safelisted(repo, announcer, false, mitigation, binding, policy, turn).await?;
         return Ok(BlackholeAnnouncement::Withdrawn(Box::new(withdrawn)));
     }
-    // No await may separate this check from the add.
+    // The speaker checks again before each attempt. This one names the reason.
     if mitigation.expires_at <= clock.now() {
         tracing::warn!(mitigation_id = %mitigation.mitigation_id,
             "blackhole expired before its announcement; add skipped");
         return Ok(BlackholeAnnouncement::Expired);
     }
+    let auth = AddAuth::new(turn, mitigation.expires_at, clock);
     let start = std::time::Instant::now();
     let outcome = if rule.owner.is_empty() {
-        match policy {
-            RetryPolicy::Bounded => speaker.announce_blackhole_bounded(&route).await?,
-            RetryPolicy::Durable => speaker.announce_blackhole(&route).await?,
-        }
+        let added = match policy {
+            RetryPolicy::Bounded => speaker.announce_blackhole_bounded(&route, auth).await,
+            RetryPolicy::Durable => speaker.announce_blackhole(&route, auth).await,
+        };
+        turn.ensure()?;
+        added?
     } else {
         let lease = lease
             .filter(|lease| lease.owner() == rule.owner)
@@ -206,18 +213,20 @@ pub async fn announce_blackhole(
                     rule.prefix, rule.owner
                 ))
             })?;
-        let (generation, outcome) = match policy {
+        let added = match policy {
             RetryPolicy::Bounded => {
                 speaker
-                    .announce_leased_blackhole_bounded(&route, lease.lease_seconds())
-                    .await?
+                    .announce_leased_blackhole_bounded(&route, lease.lease_seconds(), auth)
+                    .await
             }
             RetryPolicy::Durable => {
                 speaker
-                    .announce_leased_blackhole(&route, lease.lease_seconds())
-                    .await?
+                    .announce_leased_blackhole(&route, lease.lease_seconds(), auth)
+                    .await
             }
         };
+        turn.ensure()?;
+        let (generation, outcome) = added?;
         lease.observe_add(generation);
         outcome
     };
@@ -276,15 +285,19 @@ pub async fn withdraw_safelisted(
     mitigation: &Mitigation,
     binding: Option<&VerifiedSpeakerBinding>,
     policy: RetryPolicy,
-    fence: Option<crate::fence::HeldEpoch<'_>>,
+    turn: &Turn,
 ) -> Result<Mitigation> {
-    let request = request_safelisted_withdrawal(repo, dry_run, mitigation, binding, fence).await?;
+    let request = request_safelisted_withdrawal(repo, dry_run, mitigation, binding, turn).await?;
     tracing::warn!(mitigation_id = %mitigation.mitigation_id, operation_id = %request.operation_id,
         "mitigation destination safelisted after admission; withdrawing");
-    let withdrawn = execute_withdrawal(repo, announcer, dry_run, &request, binding, policy).await?;
-    crate::observability::metrics::MITIGATIONS_WITHDRAWN
-        .with_label_values(&[withdrawn.action_type.as_str(), &withdrawn.pop, "safelisted"])
-        .inc();
+    let withdrawn =
+        execute_withdrawal(repo, announcer, dry_run, &request, binding, policy, turn).await?;
+    // The completion stands; a controller whose turn ended does not count it.
+    if turn.ensure().is_ok() {
+        crate::observability::metrics::MITIGATIONS_WITHDRAWN
+            .with_label_values(&[withdrawn.action_type.as_str(), &withdrawn.pop, "safelisted"])
+            .inc();
+    }
     Ok(withdrawn)
 }
 
@@ -295,7 +308,7 @@ pub async fn request_safelisted_withdrawal(
     dry_run: bool,
     mitigation: &Mitigation,
     binding: Option<&VerifiedSpeakerBinding>,
-    fence: Option<crate::fence::HeldEpoch<'_>>,
+    turn: &Turn,
 ) -> Result<super::WithdrawalRequest> {
     request_withdrawal_at(
         repo,
@@ -307,7 +320,7 @@ pub async fn request_safelisted_withdrawal(
         !dry_run,
         binding,
         chrono::Utc::now(),
-        fence,
+        Some(turn.held()),
     )
     .await
 }

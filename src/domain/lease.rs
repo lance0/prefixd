@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use tokio::time::Instant;
 
-use crate::bgp::{FlowSpecAnnouncer, InjectionLeases, LeaseGeneration, RetryPolicy};
+use crate::bgp::{AddAuth, FlowSpecAnnouncer, InjectionLeases, LeaseGeneration, RetryPolicy};
 use crate::error::{PrefixdError, Result};
 
 use super::{ActionType, Mitigation};
@@ -694,12 +694,15 @@ pub async fn announce_flowspec(
     rule: &crate::domain::FlowSpecRule,
     lease: Option<&LeaseKeeper>,
     policy: RetryPolicy,
+    auth: AddAuth<'_>,
 ) -> Result<()> {
     if rule.owner.is_empty() {
-        return match policy {
-            RetryPolicy::Bounded => announcer.announce_bounded(rule).await,
-            RetryPolicy::Durable => announcer.announce(rule).await,
+        let result = match policy {
+            RetryPolicy::Bounded => announcer.announce_bounded(rule, auth).await,
+            RetryPolicy::Durable => announcer.announce(rule, auth).await,
         };
+        auth.turn().ensure()?;
+        return result;
     }
     let lease = lease
         .filter(|lease| lease.owner() == rule.owner)
@@ -710,19 +713,20 @@ pub async fn announce_flowspec(
                 rule.nlri.dst_prefix, rule.owner
             ))
         })?;
-    let generation = match policy {
+    let added = match policy {
         RetryPolicy::Bounded => {
             announcer
-                .announce_leased_bounded(rule, lease.lease_seconds())
-                .await?
+                .announce_leased_bounded(rule, lease.lease_seconds(), auth)
+                .await
         }
         RetryPolicy::Durable => {
             announcer
-                .announce_leased(rule, lease.lease_seconds())
-                .await?
+                .announce_leased(rule, lease.lease_seconds(), auth)
+                .await
         }
     };
-    lease.observe_add(generation);
+    auth.turn().ensure()?;
+    lease.observe_add(added?);
     Ok(())
 }
 
@@ -788,7 +792,7 @@ mod tests {
             assert!(keeper.renewal_overdue(), "no generation is not live proof");
             let speaker = FaultyBlackholes::default();
             let generation = speaker
-                .announce_leased_blackhole(&route(), seconds)
+                .announce_leased_blackhole(&route(), seconds, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0;
@@ -870,6 +874,7 @@ mod tests {
             std::sync::Arc::new(crate::bgp::MockAnnouncer::new()),
             30,
             false,
+            crate::fence::fixture::fence(),
         )
         .with_lease(keeper.clone());
         assert_eq!(keeper.health().has_leased_intent, None);
@@ -896,7 +901,7 @@ mod tests {
         assert_eq!(keeper.health().remaining_seconds, None);
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -919,7 +924,7 @@ mod tests {
         speaker.fail_renewals.store(false, SeqCst);
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1029,7 +1034,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1054,7 +1059,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1099,7 +1104,11 @@ mod tests {
         assert_eq!(speaker.renewals.load(SeqCst), 0);
         assert_eq!(keeper.health().state, LeaseState::None);
         let generation = speaker
-            .announce_leased_blackhole(&route(), keeper.lease_seconds())
+            .announce_leased_blackhole(
+                &route(),
+                keeper.lease_seconds(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap()
             .0;
@@ -1123,7 +1132,7 @@ mod tests {
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
         keeper.take_readd();
         let generation = speaker
-            .announce_leased_blackhole(&route(), 60)
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
             .await
             .unwrap()
             .0;
@@ -1140,7 +1149,7 @@ mod tests {
         assert_eq!(speaker.renewals.load(SeqCst), 1);
         assert!(!keeper.take_readd());
         let next = speaker
-            .announce_leased_blackhole(&route(), 60)
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
             .await
             .unwrap()
             .0;
@@ -1159,7 +1168,7 @@ mod tests {
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
         keeper.take_readd();
         let generation = speaker
-            .announce_leased_blackhole(&route(), 60)
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
             .await
             .unwrap()
             .0;
@@ -1168,7 +1177,7 @@ mod tests {
         assert!(!keeper.take_readd(), "the same generation joins the lease");
         speaker.inner.expire_lease(OWNER).await;
         let next = speaker
-            .announce_leased_blackhole(&route(), 60)
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
             .await
             .unwrap()
             .0;
@@ -1184,7 +1193,7 @@ mod tests {
         let keeper = LeaseKeeper::new(OWNER.into(), 5);
         keeper.take_readd();
         let generation = speaker
-            .announce_leased_blackhole(&route(), 5)
+            .announce_leased_blackhole(&route(), 5, crate::fence::fixture::auth())
             .await
             .unwrap()
             .0;
@@ -1213,7 +1222,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1252,7 +1261,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1279,7 +1288,7 @@ mod tests {
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
         keeper.take_readd();
         let generation = speaker
-            .announce_leased_blackhole(&route(), 60)
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
             .await
             .unwrap()
             .0;
@@ -1310,7 +1319,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             inner
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1377,7 +1386,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1419,7 +1428,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1457,7 +1466,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1532,7 +1541,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1572,7 +1581,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1598,7 +1607,7 @@ mod tests {
         keeper.take_readd();
         keeper.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 30)
+                .announce_leased_blackhole(&route(), 30, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1629,6 +1638,7 @@ mod tests {
     async fn renewal_continues_in_standby_and_without_the_database() {
         let inner = std::sync::Arc::new(crate::bgp::MockAnnouncer::new());
         let fence = std::sync::Arc::new(crate::fence::ControllerFence::new(true));
+        let turn = fence.begin_turn().unwrap();
         let fenced = crate::fence::FencedAnnouncer::new(inner.clone(), fence.clone());
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
         keeper.take_readd();
@@ -1636,7 +1646,7 @@ mod tests {
             fenced
                 .blackhole()
                 .unwrap()
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth_in(&turn))
                 .await
                 .unwrap()
                 .0,
@@ -1662,7 +1672,7 @@ mod tests {
             fenced
                 .blackhole()
                 .unwrap()
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth_in(&turn))
                 .await,
             Err(PrefixdError::Standby)
         ));
@@ -1677,7 +1687,13 @@ mod tests {
         )
         .with_owner(OWNER);
         assert!(matches!(
-            crate::bgp::FlowSpecWriter::announce_leased(&fenced, &rule, 60).await,
+            crate::bgp::FlowSpecWriter::announce_leased(
+                &fenced,
+                &rule,
+                60,
+                crate::fence::fixture::auth_in(&turn)
+            )
+            .await,
             Err(PrefixdError::Standby)
         ));
     }
@@ -1688,7 +1704,7 @@ mod tests {
         let speaker = FaultyBlackholes::default();
         speaker
             .inner
-            .announce_leased_blackhole(&route(), 60)
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
             .await
             .unwrap();
         let keeper = LeaseKeeper::new(OWNER.into(), 60).without_renewal();
@@ -1711,7 +1727,7 @@ mod tests {
         assert!(keeper.recover(&speaker).await.unwrap());
         assert_eq!(keeper.generation(), None);
         let generation = speaker
-            .announce_leased_blackhole(&route(), 60)
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
             .await
             .unwrap()
             .0;
@@ -1723,7 +1739,7 @@ mod tests {
         assert!(restarted.take_readd());
         restarted.observe_add(
             speaker
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0,
@@ -1770,7 +1786,7 @@ mod tests {
         keeper.take_readd();
         let first = speaker
             .inner
-            .announce_leased_blackhole(&route(), 60)
+            .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
             .await
             .unwrap()
             .0;
@@ -1780,7 +1796,7 @@ mod tests {
             speaker.inner.expire_lease(OWNER).await;
             let next = speaker
                 .inner
-                .announce_leased_blackhole(&route(), 60)
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
                 .await
                 .unwrap()
                 .0;

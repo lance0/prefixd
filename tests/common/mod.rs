@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
+pub mod authority;
 pub mod gobgp;
 use testcontainers_modules::postgres::Postgres;
 

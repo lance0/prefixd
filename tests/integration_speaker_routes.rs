@@ -58,10 +58,10 @@ impl FlowSpecAnnouncer for InventorySpeaker {
 
 #[async_trait::async_trait]
 impl FlowSpecWriter for InventorySpeaker {
-    async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+    async fn announce(&self, _: &FlowSpecRule, _auth: prefixd::bgp::AddAuth<'_>) -> Result<()> {
         panic!("inventory must not announce")
     }
-    async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+    async fn withdraw(&self, _: &FlowSpecRule, _turn: &prefixd::fence::Turn) -> Result<()> {
         panic!("inventory must not withdraw")
     }
 }

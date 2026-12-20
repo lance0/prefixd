@@ -1,6 +1,7 @@
 //! Released controller/RIB/wire receipt, not router forwarding or enforcement.
 #![cfg(all(feature = "bgp-rustbgpd", feature = "test-utils", target_os = "linux"))]
 mod common;
+use common::authority;
 #[allow(
     dead_code,
     reason = "this peer target reuses only inventory and session helpers from the shared contract"
@@ -99,9 +100,12 @@ async fn released_peers_receive_exact_routes_and_retain_nonselected_local_intent
         },
         FlowSpecAction::discard(),
     );
-    rust_client.announce(&unrelated).await.unwrap();
+    rust_client
+        .announce(&unrelated, authority::auth())
+        .await
+        .unwrap();
     for rule in &owned {
-        rust_client.announce(rule).await.unwrap();
+        rust_client.announce(rule, authority::auth()).await.unwrap();
     }
     let mut all = owned.clone();
     all.push(unrelated.clone());
@@ -111,11 +115,11 @@ async fn released_peers_receive_exact_routes_and_retain_nonselected_local_intent
         wait_flow_export(&rust_client, &rule.nlri, ExportDisposition::Committed, "").await;
     }
     for rule in &owned {
-        rust_client.withdraw(rule).await.unwrap();
+        rust_client.withdraw(rule, authority::turn()).await.unwrap();
     }
     wait_go_received(go, std::slice::from_ref(&unrelated)).await;
     for rule in &owned {
-        rust_client.announce(rule).await.unwrap();
+        rust_client.announce(rule, authority::auth()).await.unwrap();
     }
     wait_go_received(go, &all).await;
 
@@ -129,7 +133,7 @@ async fn released_peers_receive_exact_routes_and_retain_nonselected_local_intent
         })
         .collect();
     for rule in &remote {
-        go_client.announce(rule).await.unwrap();
+        go_client.announce(rule, authority::auth()).await.unwrap();
     }
     wait_rust_views(rust, &all, &remote).await;
     contract::wait_inventory(&rust_client, &all).await.unwrap();
@@ -143,21 +147,21 @@ async fn released_peers_receive_exact_routes_and_retain_nonselected_local_intent
         .await;
     }
     for rule in &owned {
-        rust_client.withdraw(rule).await.unwrap();
+        rust_client.withdraw(rule, authority::turn()).await.unwrap();
     }
     wait_rust_views(rust, std::slice::from_ref(&unrelated), &remote).await;
     for rule in &owned {
-        rust_client.announce(rule).await.unwrap();
+        rust_client.announce(rule, authority::auth()).await.unwrap();
     }
     wait_rust_views(rust, &all, &remote).await;
     contract::wait_inventory(&rust_client, &all).await.unwrap();
     for rule in &remote {
-        go_client.withdraw(rule).await.unwrap();
+        go_client.withdraw(rule, authority::turn()).await.unwrap();
     }
     wait_rust_views(rust, &all, &[]).await;
     wait_go_received(go, &all).await;
     for rule in &owned {
-        rust_client.withdraw(rule).await.unwrap();
+        rust_client.withdraw(rule, authority::turn()).await.unwrap();
     }
     contract::wait_inventory(&rust_client, std::slice::from_ref(&unrelated))
         .await
@@ -218,8 +222,9 @@ async fn released_peer_restart_reconciles_original_desired_state_without_extra_r
         )
         .await
         .unwrap();
-    let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_speaker_binding(binding.clone());
+    let reconciler =
+        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false, authority::fence())
+            .with_speaker_binding(binding.clone());
     let desired = rules();
     let mut persisted = vec![];
     for rule in &desired {
@@ -436,7 +441,10 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
         ),
     ];
     for (route, ..) in &cases {
-        speaker.announce_blackhole(route).await.unwrap();
+        speaker
+            .announce_blackhole(route, authority::auth())
+            .await
+            .unwrap();
     }
     for (route, disposition, reason, explain_code, warning) in &cases {
         let peers = tokio::time::timeout(Duration::from_secs(10), async {
@@ -493,7 +501,7 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
         );
     }
     let flow = rules().remove(0);
-    speaker.announce(&flow).await.unwrap();
+    speaker.announce(&flow, authority::auth()).await.unwrap();
     let exports = speaker.flowspec_exports(&flow.nlri).await.unwrap().unwrap();
     let down: Vec<_> = exports
         .iter()
@@ -505,10 +513,10 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
         "released FlowSpec configured-peer roster: {exports:?}"
     );
     assert_eq!(down[0].peer_address, rustbgpd::UNREACHABLE_PEER);
-    speaker.withdraw(&flow).await.unwrap();
+    speaker.withdraw(&flow, authority::turn()).await.unwrap();
     for (route, ..) in &cases {
         speaker
-            .withdraw_blackhole(&route.prefix(), "")
+            .withdraw_blackhole(&route.prefix(), "", authority::turn())
             .await
             .unwrap();
     }

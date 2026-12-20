@@ -223,8 +223,14 @@ async fn released_vpn_postgres_fresh_controller_recovers_saved_scopes_and_withdr
     .unwrap()
     .with_speaker_binding(fresh_binding)
     .unwrap();
-    let reconciler = ReconciliationLoop::new(fresh_repo.clone(), fresh_speaker.clone(), 30, false)
-        .with_app_state(fresh_state.clone());
+    let reconciler = ReconciliationLoop::new(
+        fresh_repo.clone(),
+        fresh_speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(fresh_state.clone());
     tokio::time::timeout(Duration::from_secs(20), reconciler.reconcile())
         .await
         .expect("bounded production reconciliation")

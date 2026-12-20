@@ -1381,11 +1381,14 @@ connecting to the speaker.
 - **Lock loss.** The holder checks its fence session every 2 seconds with a
   2-second timeout. After a failed check or a PostgreSQL restart it stops
   starting speaker mutations, enters standby and reacquires on a new
-  connection. An RPC already in flight runs to its own deadline; its result is
-  recorded only if the database write succeeds, otherwise the announcement
-  stays unconfirmed or the withdrawal stays pending with its original rule,
-  actor, reason and operation ID. A process that lost the lock without seeing
-  it can keep issuing RPCs for up to about 4 seconds plus one RPC deadline.
+  connection. A FlowSpec or blackhole call in flight is canceled and not
+  retried. The announcement stays unconfirmed, or the withdrawal stays pending
+  with its original rule, actor, reason and operation ID. Work that started
+  before the loss does not resume if the same controller takes the lock back:
+  it reads the current state again. A canceled call can still reach the speaker,
+  so the next pass compares and corrects. A process that lost the lock without
+  seeing it can keep issuing RPCs for up to about 4 seconds plus one RPC
+  deadline.
 - **Leased routes in standby.** A standby still renews the injection lease
   and reads active intent on the reconciliation interval to bound that
   renewal by the leased TTLs, so a failover keeps live leased routes live. A
@@ -2502,6 +2505,11 @@ withdraws at once. These changes apply anyway:
   answer is also `503`, the saved withdrawals stay pending for the active
   controller, and a resend gets the stored decision. An expiry or repair pass
   stops in the same case, and the next pass starts over.
+- The same loss now also ends an announcement or withdrawal already being sent
+  to the speaker. The creation answers `202` with
+  `"announcement_outcome": "unconfirmed"`, and a bulk withdrawal reports
+  `withdrawal failed` for that item and the ones after it. See
+  [standby controller](../reference/api.md#standby-controller).
 - A resend that arrives while the first copy is being stored answers from the
   stored decision.
 - A detector ban's TTL runs from when its mitigation row is created. A rule

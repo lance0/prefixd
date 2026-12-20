@@ -543,6 +543,25 @@ Active status and creation notifications describe desired state, while successfu
 announcement metrics describe local RPC acceptance. This is not the full durable
 desired/acknowledged revision ledger or write-only recovery contract.
 
+Both backends check every FlowSpec and blackhole attempt right before they send
+it, after any VPN probe, client wait or retry delay:
+
+- The controller must still hold the fence it held when it read the state behind
+  the change. Losing the fence and taking it back does not count.
+- An add must be before its mitigation's expiry. An attempt gets the shorter of
+  its own deadline and the remaining lifetime. A delete has no expiry check.
+
+A call that loses either while it waits is canceled and is not retried. Before
+anything was sent, a lost fence is reported as standby, and an expiry or a
+timeout as not sent. A call that may have been sent is reported as unconfirmed.
+If an earlier attempt had an unknown outcome, its error is the one reported.
+
+Canceling is not proof that the speaker did nothing: a request the connection
+has already taken can still be applied after a takeover or an expiry. Neither
+speaker checks prefixd's fence, so the next pass reads the speaker and corrects
+it. Lease renewal does not need the fence. See
+[ADR 027](../adr/027-blackhole-mitigations.md#amendment-2026-12-19-fence-each-mitigation-attempt).
+
 Reconciliation reads the complete desired owner inventory for its POP. Malformed
 persisted rows fail the pass before repairs begin. Pending creation rows are
 excluded from repairs and status-active counts; expired and pending-withdrawal
@@ -919,11 +938,11 @@ bounded reason and degrades `status`; `prefixd_blackhole_unexported{reason}`
 counts it and the shipped `PrefixdBlackholeNotExported` alert fires after five
 minutes. Evidence retained from before the controller last lost ownership
 stays in health marked `historical`, but the gauge does not count it until a
-fresh complete read. A speaker export policy that denies the route shows as `withheld`
-with reason `export_policy` and explain code `policy_denied`, and `detail`
-names the policy. prefixd exposes no RPKI-specific reason, and at 0.79.0 an
-RPKI-Invalid filter does not cause it for prefixd's blackholes, which carry
-no AS_PATH and validate NotFound (see [RPKI filters](#router-and-speaker-requirements)).
+fresh complete read. A speaker export policy that denies the route shows as
+`withheld` with reason `export_policy` and explain code `policy_denied`, and
+`detail` names the policy. prefixd exposes no RPKI-specific reason. From rustbgpd
+0.87.0 an RPKI-Invalid export filter can cause this for prefixd's blackholes;
+earlier versions pass them (see [RPKI filters](#router-and-speaker-requirements)).
 
 FlowSpec evidence uses the same `export_evidence` shape and ownership-epoch
 rules. It is keyed by the complete match, so rules sharing a destination but
@@ -991,21 +1010,47 @@ commonly read as next-hop-self, as `AddPath` does from rustbgpd 0.79.0: RTBH
 needs the discard next hop that the edge routers map to null. A local row with
 an unspecified next hop is reported as unrecognized, never adopted.
 
-**RPKI filters.** A blackhole `/32` or `/128` is longer than its covering
-ROA's maxLength, so wherever it is validated with an origin AS it is
-RPKI-Invalid. rustbgpd 0.79.0 validates injected routes, but prefixd injects
-with an empty AS_PATH, which has no origin AS, so rustbgpd stores them as
-NotFound and its own Invalid export filters pass them. A router that
-receives the route validates it with the speaker's AS as origin, and a
-policy there that drops RPKI-Invalid before it accepts BLACKHOLE drops every
-blackhole silently: the add succeeds and nothing reaches the edge. Match
-BLACKHOLE ahead of any Invalid filter, or exempt the RTBH sessions, on every
-validating hop, then test one ban end to end. The
-[RPKI blackhole receipt](qualification/blackhole-rpki-frr-2026-10-20.md)
-shows each case at rustbgpd 0.79.0 and FRR 10.7.1. With rustbgpd, a speaker
-export filter that withholds a blackhole shows in
+**RPKI filters.** A blackhole `/32` or `/128` under a covering ROA is
+usually longer than maxLength, so it is RPKI-Invalid wherever it is
+validated with an origin AS. Up to rustbgpd 0.86.0, rustbgpd stores
+prefixd's injected routes as NotFound because they carry no AS_PATH, and its
+own Invalid export filters pass them. From rustbgpd 0.87.0, rustbgpd
+validates locally injected empty-AS_PATH routes against its own AS, so its
+Invalid export filter withholds such a blackhole; prefixd reports it in
 [export evidence](#export-evidence) as `withheld` with reason
-`export_policy`; a filter on a downstream router does not.
+`export_policy` and explain code `policy_denied`, and
+`PrefixdBlackholeNotExported` fires after five minutes if no peer gets it.
+FlowSpec rules are not affected: their export policy still sees NotFound.
+This version behavior comes from rustbgpd's 0.87.0 release notes; the
+[RPKI blackhole receipt](qualification/blackhole-rpki-frr-2026-10-20.md)
+predates the change and shows receiver behavior at rustbgpd 0.79.0 and
+FRR 10.7.1.
+
+A receiving router also validates the route with the speaker's AS as origin;
+a policy there that drops RPKI-Invalid before it accepts BLACKHOLE drops
+every blackhole silently: the add succeeds and nothing reaches the edge. A
+filter on a downstream router does not show in prefixd export evidence.
+
+Match BLACKHOLE (`65535:666`) ahead of any filter that drops Invalid, or
+exempt the RTBH sessions, on every validating hop: the speaker and every
+receiving router. In rustbgpd, the first matching statement wins inside a
+policy definition, while a permit continues to the next policy in an export
+chain. Add a BLACKHOLE permit before the Invalid deny inside each policy
+definition that drops Invalid, and make sure no later policy in the chain
+denies BLACKHOLE; a standalone BLACKHOLE permit policy placed earlier in the
+chain does not bypass a later Invalid deny. For example, in a policy that
+drops Invalid routes, add the permit before the deny, then test one ban end
+to end:
+
+```toml
+[[policy.definitions.reject-rpki-invalid.statements]]
+match_community = ["BLACKHOLE"]
+action = "permit"
+
+[[policy.definitions.reject-rpki-invalid.statements]]
+match_rpki_validation = "invalid"
+action = "deny"
+```
 
 ## Remaining backend work
 

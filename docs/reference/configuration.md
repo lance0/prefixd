@@ -1224,15 +1224,14 @@ path.
 including rustbgpd from 0.79.0, read as next-hop-self: RTBH needs the discard
 next hop that the edge routers map to null.
 
-> **RPKI filters.** A blackhole `/32` or `/128` is longer than its covering
-> ROA's maxLength, so wherever it is validated with an origin AS it is
-> RPKI-Invalid. rustbgpd 0.79.0 rates prefixd's injected routes NotFound,
-> because they carry no AS_PATH, but a router that receives them rates them
-> Invalid with the speaker's AS as origin. A policy there that drops
-> RPKI-Invalid before it accepts BLACKHOLE drops every blackhole silently:
-> the add succeeds and nothing reaches the edge. Match BLACKHOLE ahead of any
-> Invalid filter, or exempt the RTBH sessions, then test one ban end to end
-> ([RPKI blackhole receipt](qualification/blackhole-rpki-frr-2026-10-20.md)).
+> **RPKI filters.** A blackhole `/32` or `/128` is usually longer than its
+> covering ROA's maxLength, so it is RPKI-Invalid where it is validated. A
+> policy that drops Invalid routes before it accepts BLACKHOLE then drops every
+> blackhole. This applies to receiving routers and, from rustbgpd 0.87.0, to the
+> speaker's own export policy. Permit BLACKHOLE (`65535:666`) before any such
+> filter on every validating hop, or exempt the RTBH sessions, then test one ban
+> end to end. [RPKI filters](speaker-backends.md#router-and-speaker-requirements)
+> has the details and an example for rustbgpd.
 
 Blackhole guardrails are stricter than FlowSpec's and do not use the
 `guardrails` prefix bounds or the `timers` TTL bounds. A blackhole is an IPv4
