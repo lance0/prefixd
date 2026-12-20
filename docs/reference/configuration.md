@@ -863,11 +863,12 @@ enabled: true
 window_seconds: 300
 
 # Global minimum number of distinct sources required before a signal group
-# can trigger a mitigation. Set to 1 for backward-compatible single-source behavior.
+# can trigger a mitigation. Must be at least 1; 0 is rejected.
 min_sources: 1
 
 # Global minimum derived confidence threshold (0.0-1.0).
 # A signal group must reach this threshold (in addition to min_sources) before triggering.
+# A threshold of 0.0 would admit omitted, null or explicit zero confidence.
 confidence_threshold: 0.5
 
 # Exponential half-life applied to per-event confidence contributions when
@@ -894,8 +895,8 @@ sources:
 |-------|------|---------|-------------|
 | `enabled` | boolean | `false` | Whether the correlation engine is active |
 | `window_seconds` | integer | `300` | Time window for grouping signals (seconds) |
-| `min_sources` | integer | `1` | Minimum distinct sources to trigger mitigation |
-| `confidence_threshold` | float | `0.5` | Finite minimum derived confidence to trigger, from 0.0 through 1.0 |
+| `min_sources` | integer | `1` | Minimum distinct sources to trigger mitigation; must be at least 1 and values below 1 are rejected |
+| `confidence_threshold` | float | `0.5` | Finite minimum derived confidence to trigger, from 0.0 through 1.0; 0.0 admits omitted, null or explicit zero confidence |
 | `confidence_decay_half_life_seconds` | integer | `0` | Exponential half-life (seconds) for time-decaying per-event confidence contributions; 0 disables decay. Bounded by `10 × window_seconds`. See [ADR 022](../adr/022-confidence-decay.md). |
 | `default_weight` | float | `1.0` | Finite, nonnegative weight for unknown/unconfigured sources |
 | `sources` | map | `{}` | Per-source weight and type configuration |
@@ -951,11 +952,20 @@ See [ADR 021](../adr/021-corroborating-signals.md) and
 derived_confidence = sum(event_confidence_i × source_weight_i) / sum(source_weight_i)
 ```
 
-Events with null or missing confidence are treated as 0.0.
+Values are weighted by each source's weight and, when
+`confidence_decay_half_life_seconds` is enabled, by event age. Events with null
+or missing confidence contribute 0.0, as do events that sent an explicit 0.0.
 
 `corroboration_met` is sticky: once a group meets `min_sources` and the
 effective `confidence_threshold`, later decay below the threshold does not
 revoke authorization for that group's lifetime.
+
+Until the group qualifies, a ban returns `awaiting_corroboration` with a
+[reason](api.md#ingest-attack-event) comparing the group's score or source
+count with the effective minimum. The defaults (`min_sources: 1`,
+`confidence_threshold: 0.5`) let one trusted detector qualify alone, but not
+on a first event with no score. Raise the source minimum to require more
+than one detector.
 
 #### Per-Playbook Correlation Overrides
 
@@ -982,8 +992,8 @@ that file is absent).
 
 | Override Field | Type | Description |
 |----------------|------|-------------|
-| `min_sources` | integer | Override global min_sources for this playbook |
-| `confidence_threshold` | float | Override global confidence_threshold for this playbook |
+| `min_sources` | integer | Override global min_sources for this playbook; must be at least 1 |
+| `confidence_threshold` | float | Finite minimum from 0.0 through 1.0; 0.0 admits omitted, null or explicit zero confidence |
 | `confidence_decay_half_life_seconds` | integer (optional) | Override global half-life. `0` explicitly disables decay for this playbook even when the global is non-zero; omit to inherit the global value. |
 
 #### Hot Reload

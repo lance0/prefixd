@@ -555,11 +555,15 @@ async fn ban_correlation_timeouts_keep_corroboration_and_attach_atomically() {
     assert_eq!((outcome.as_deref(), ids.len()), (Some("failed"), 0));
     let (status, answer) = post(&ban.app, "/v1/events", body).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-    let (_, outcome, _, ids) = event_row(&ban.pool, "corr-group").await.unwrap();
+    let (_, outcome, reason, ids) = event_row(&ban.pool, "corr-group").await.unwrap();
+    assert_eq!(answer["status"], "awaiting_corroboration");
     assert_eq!(
-        (outcome.as_deref(), ids.len()),
-        (Some("awaiting_corroboration"), 0)
+        answer["reason"],
+        "No mitigation: 1 distinct source; minimum 2."
     );
+    assert_eq!(outcome.as_deref(), answer["status"].as_str());
+    assert_eq!(reason.as_deref(), answer["reason"].as_str());
+    assert!(ids.is_empty());
     assert_eq!(ban.speaker.all_adds(), 0);
 
     // The back-reference times out after the membership insert: both roll back.

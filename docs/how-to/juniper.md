@@ -198,6 +198,8 @@ Do the router first.
    }
    ```
 
+   The helper sends `confidence: 0.9` so one event meets the shipped `min_sources: 1` and `confidence_threshold: 0.5`; omitted or null confidence counts as 0.0 and returns `awaiting_corroboration` with a reason instead of blocking the address.
+
 7. Check the BGP session from both sides:
 
    ```bash
@@ -231,7 +233,10 @@ Look for a `mitigation_id` in the answer (shortened here):
 {"status":"accepted","mitigation_id":"2c7917f1-...","rules":[{"outcome":"created", ...}]}
 ```
 
-**`accepted` alone is not enough.** With `"mitigation_id":null`, nothing was blocked.
+`accepted` means prefixd created a mitigation. Check the pings to verify the
+router is filtering traffic. `awaiting_corroboration` means prefixd recorded
+the event without creating or extending a rule. Read `reason` to see which
+threshold the group missed.
 
 In our tests the ping stopped within 6 seconds. The control address must keep
 answering. The rule ends by itself after 5 minutes.
@@ -306,7 +311,7 @@ whole loop.
 | Session never `Established` | Wrong AS on one side; or speaker not in the router's subnet |
 | Speaker stays at `OpenSent`, router says `Active` | [The router is next to a Docker host](troubleshooting.md#ebgp-router-next-to-a-docker-host). Add `docker-compose.router.yml` to `COMPOSE_FILE`, then run `docker compose up -d --no-build` |
 | Session stays `Idle` after router changes | With rustbgpd 0.88.0, each refused connection lengthens the speaker's wait, up to 5 minutes; `speaker neighbor 198.51.100.9 reset` ends it |
-| `accepted` with `"mitigation_id":null` | With the shipped settings: the first event for this attack has no `confidence`, or one below 0.5 |
+| `awaiting_corroboration` with `"mitigation_id":null` | The signal group is below its thresholds; read `reason`. With the shipped settings, the first event for this attack has no `confidence`, or one below 0.5 |
 | `accepted_no_mitigation` | The address is not in `inventory.yaml` |
 | `accepted_no_playbook` | No playbook handles this attack type. A name prefixd does not know gets a `422` that lists the valid ones |
 | `no allowed ports for service` | The inventory limits that address to certain ports |

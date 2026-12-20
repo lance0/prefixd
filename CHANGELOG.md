@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
+  Startup and reload now reject `min_sources: 0` and non-finite or out-of-range
+  `confidence_threshold` values. Use a finite score from 0.0 through 1.0.
 - **[Review router session health](docs/how-to/upgrading.md#review-router-session-health).**
   Active enforced controllers with active non-dry-run mitigations now report
   `degraded` when any enabled router peer is not Established. Health detail
@@ -18,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
   Map each port list to a single array of JSON integers before upgrading.
+- **[Update detector clients](docs/how-to/upgrading.md#handle-awaiting_corroboration-in-detector-clients).**
+  Handle `awaiting_corroboration` instead of `accepted` when a ban falls
+  short of the group's confidence or source minimum.
 - **Update withdrawal scripts and separately installed `prefixdctl`.**
   A withdrawal now answers `200` only when completion committed, `202` when
   intent is saved but completion is unconfirmed, and `503`
@@ -96,6 +102,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
+  The new `reason` gives the group's value and minimum for each unmet threshold
+  and says when the detector sent no confidence. HTTP codes have not changed.
 - **Retention-only peers no longer affect `prefixd_bgp_session_up`.** The
   scheduler excludes retention-only neighbor rows from its peer observation,
   matching health.
