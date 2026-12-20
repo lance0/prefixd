@@ -2,6 +2,11 @@
 
 ## After 0.30.0
 
+New detector events and manual rules store destination ports in ascending
+order without repeats. Existing rules keep their original terms even when
+extended, so the controller can withdraw the exact route it announced.
+No database rewrite is needed.
+
 ### Check webhook port formats
 
 Check `fields.top_dst_ports` and `fields.top_src_ports` against a real ban

@@ -89,6 +89,8 @@ pub struct AttackEventInput {
     pub bps: Option<i64>,
     #[serde(default)]
     pub pps: Option<i64>,
+    /// Destination ports count once per rule. More than `guardrails.max_ports`
+    /// distinct ports after service filtering is refused, not truncated.
     #[serde(default)]
     pub top_dst_ports: Option<Vec<u16>>,
     /// UDP source ports ranked by descending share by the detector, at most 64. Policy uses only
@@ -338,7 +340,7 @@ impl AttackEvent {
             .ok()
             .and_then(|destination| input.vector.to_protocol_for(destination.addr()))
             .map(i32::from);
-        let ports = input.top_dst_ports.clone().unwrap_or_default();
+        let ports = super::canonicalize_ports(input.top_dst_ports.unwrap_or_default());
 
         Self {
             event_id: Uuid::new_v4(),

@@ -104,7 +104,11 @@ impl PolicyEngine {
         scope: EventScope,
     ) -> Result<Option<Vec<MitigationIntent>>> {
         let dst_prefix = destination.to_string();
-        let ports = event.top_dst_ports();
+        let mut ports = event.top_dst_ports();
+        // A retry can build new intent from a pre-upgrade event. Leave its evidence intact.
+        if !ports.is_sorted_by(|a, b| a < b) {
+            ports = crate::domain::canonicalize_ports(ports);
+        }
         let has_ports = !ports.is_empty();
 
         // Find matching playbook
@@ -864,6 +868,7 @@ mod tests {
                     (vec![80, 443], vec![53, 123], None),
                     (vec![53, 80], vec![53, 123], Some(vec![53])),
                     (vec![53, 123], vec![], Some(vec![53, 123])),
+                    (vec![123, 53, 123], vec![], Some(vec![53, 123])),
                     (vec![], vec![53, 123], Some(vec![])),
                     (vec![], vec![], Some(vec![])),
                 ] {

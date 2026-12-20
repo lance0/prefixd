@@ -301,8 +301,8 @@ pub(super) async fn prepare_manual_flowspec(
                 },
                 src_prefix,
                 protocol,
-                dst_ports: req.dst_ports,
-                src_ports: crate::domain::canonical_ports(&req.src_ports),
+                dst_ports: crate::domain::canonicalize_ports(req.dst_ports),
+                src_ports: crate::domain::canonicalize_ports(req.src_ports),
                 fragment: req.fragment,
                 packet_length: req.packet_length,
                 tcp_flags: req.tcp_flags,
@@ -825,6 +825,31 @@ mod tests {
 
     fn request(target: &str) -> Value {
         json!({"victim_ip": target, "protocol": "udp", "dst_ports": [443], "action": "discard", "ttl_seconds": 300, "reason": "operator preview"})
+    }
+
+    #[tokio::test]
+    async fn destination_port_repeats_count_once_in_preview_and_creation() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let mut settings = Fixture::settings();
+        settings.guardrails.max_ports = 5;
+        let fixture = Fixture::new(settings, FlowSpecMatchSupport::ALL);
+        let mut body = request("203.0.113.10");
+        body["dst_ports"] = json!([6, 1, 2, 3, 4, 5]);
+        for path in ["/v1/mitigations/preview", "/v1/mitigations"] {
+            let (status, result) = fixture.post(path, &body).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
+        }
+        body["dst_ports"] = json!([5, 1, 2, 3, 4, 1]);
+        let (status, preview) = fixture.post("/v1/mitigations/preview", &body).await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        let ports = json!([1, 2, 3, 4, 5]);
+        assert_eq!(preview["candidate"]["scope"]["dst_ports"], ports);
+        fixture.assert_no_mutations().await;
+        let (status, created) = fixture.post("/v1/mitigations", &body).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["dst_ports"], ports);
     }
 
     #[tokio::test]

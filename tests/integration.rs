@@ -8294,6 +8294,37 @@ async fn webhook_port_rules_keep_absent_null_and_empty_portless() {
 }
 
 #[tokio::test]
+async fn destination_port_repeats_are_removed_on_adapter_and_batch_ingest() {
+    use serde_json::json;
+    for batch in [false, true] {
+        let (app, speaker) = port_rule_app();
+        let ports = json!([9003, 9001, 9002, 9001]);
+        if batch {
+            let body = json!({"events":[{"source":"fastnetmon","victim_ip":"203.0.113.12",
+                "timestamp":"2026-01-16T14:00:00Z","vector":"udp_flood","top_dst_ports":ports}]});
+            let response = app
+                .oneshot(
+                    Request::post("/v1/events/batch")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        } else {
+            let body =
+                json!({"id":"repeat","ip":"203.0.113.12","vector":"udp_flood","ports":ports});
+            let (status, result) = post_webhook(&app, "ports", &body.to_string(), &[]).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+        }
+        let rules = speaker.list_active().await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].nlri.dst_ports, [9001, 9002, 9003]);
+    }
+}
+
+#[tokio::test]
 async fn json_port_rules_never_shrink_mixed_lists() {
     use serde_json::json;
     for batch in [false, true] {

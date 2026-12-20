@@ -94,6 +94,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Repeated destination ports count once** in detector events, manual
+  previews and new rules. Repeats no longer consume the port limit or appear
+  twice on the speaker. The default limit remains five distinct ports per rule.
 - **Generic webhooks reject malformed destination ports** instead of dropping
   invalid entries and potentially applying a rule to every port on the host.
   Unbans ignore both port fields.
