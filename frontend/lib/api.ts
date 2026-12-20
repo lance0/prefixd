@@ -562,6 +562,22 @@ export function requestOutcomeUnknown(error: Error): boolean {
   return error instanceof UnansweredRequestError
 }
 
+function requireMutationField<T extends object, K extends keyof T>(
+  response: T | null,
+  field: K,
+  present: (value: T[K]) => boolean = (value) => value !== undefined && value !== null,
+): T {
+  if (response === null || response === undefined) {
+    throw new UnansweredRequestError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+  }
+
+  if (!present(response[field])) {
+    throw new UnansweredRequestError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
+  }
+
+  return response
+}
+
 /** One wording for single and bulk withdrawals whose outcome is unknown. */
 export function withdrawalUnknownOutcomeMessage(count: number): string {
   return `No response arrived from the controller. The outcome is unknown for ${count} target${count === 1 ? "" : "s"} in this attempt.`
@@ -759,10 +775,12 @@ export interface CreateBlackholeRequest {
 
 /** Admin-only manual blackhole (ADR 027). Operator sessions and operator tokens get 403. */
 export async function createBlackhole(request: CreateBlackholeRequest): Promise<Mitigation> {
-  return fetchApi<Mitigation>("/v1/mitigations", {
+  const response = await fetchApi<Mitigation>("/v1/mitigations", {
     method: "POST",
     body: JSON.stringify({ ...request, action: "blackhole" }),
   })
+
+  return requireMutationField(response, "mitigation_id")
 }
 
 export interface CreateFlowSpecRequest {
@@ -1028,14 +1046,18 @@ export async function createVpnFlowSpec(scope: string, rule: CreateFlowSpecReque
 
   if (rule.action === "mark" && (preview.candidate?.action.action_type !== "mark" || preview.candidate.action.dscp !== rule.dscp)) throw new Error("The controller did not acknowledge the requested DSCP marking action.")
 
-  return fetchApi<Mitigation>("/v1/vpn/mitigations", { method: "POST", body: JSON.stringify({ scope, rule }) })
+  const response = await fetchApi<Mitigation>("/v1/vpn/mitigations", { method: "POST", body: JSON.stringify({ scope, rule }) })
+
+  return requireMutationField(response, "mitigation_id")
 }
 
 export async function createSourceOnlyVpn(request: SourceOnlyVpnRequest): Promise<Mitigation> {
   if (request.confirm_destination_any !== true) throw new Error("Confirm that this rule affects every destination in the VPN.")
   requireVpnAcknowledgement(await previewSourceOnlyVpn(request), request.scope, true)
 
-  return fetchApi<Mitigation>("/v1/vpn/source-rules", { method: "POST", body: JSON.stringify(request) })
+  const response = await fetchApi<Mitigation>("/v1/vpn/source-rules", { method: "POST", body: JSON.stringify(request) })
+
+  return requireMutationField(response, "mitigation_id")
 }
 
 /** Manual FlowSpec rule; the controller applies the same guardrails as playbooks. */
@@ -1057,10 +1079,12 @@ export async function createMitigation(request: CreateFlowSpecRequest): Promise<
     }
   }
 
-  return fetchApi<Mitigation>("/v1/mitigations", {
+  const response = await fetchApi<Mitigation>("/v1/mitigations", {
     method: "POST",
     body: JSON.stringify(request),
   })
+
+  return requireMutationField(response, "mitigation_id")
 }
 
 export interface ExtendMitigationResponse {
@@ -1071,10 +1095,12 @@ export interface ExtendMitigationResponse {
 
 /** Update saved lifetime only; router enforcement remains independently observed. */
 export async function extendMitigation(id: string, ttl_seconds: number, reason: string): Promise<ExtendMitigationResponse> {
-  return fetchApi<ExtendMitigationResponse>(`/v1/mitigations/${encodeURIComponent(id)}/extend`, {
+  const response = await fetchApi<ExtendMitigationResponse>(`/v1/mitigations/${encodeURIComponent(id)}/extend`, {
     method: "POST",
     body: JSON.stringify({ ttl_seconds, reason }),
   })
+
+  return requireMutationField(response, "extended")
 }
 
 export interface BulkWithdrawResult {
@@ -1090,11 +1116,13 @@ export interface BulkWithdrawResponse {
 }
 
 export async function bulkWithdrawMitigations(ids: string[], reason: string): Promise<BulkWithdrawResponse> {
-  return fetchApi<BulkWithdrawResponse>("/v1/mitigations/withdraw", {
+  const response = await fetchApi<BulkWithdrawResponse>("/v1/mitigations/withdraw", {
     method: "POST",
     body: JSON.stringify({ mitigation_ids: ids, reason }),
     signal: AbortSignal.timeout(bulkWithdrawalTimeoutMs(ids.length)),
   })
+
+  return requireMutationField(response, "results", Array.isArray)
 }
 
 export interface BulkAcknowledgeResult {

@@ -198,6 +198,18 @@ describe("blackhole creation", () => {
     expect(alert).not.toHaveTextContent(/API error/)
   })
 
+  it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s create response as unknown", async (_label, body) => {
+    controller.route("POST", "/v1/mitigations", () => new Response(body, { status: 200 }))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    fill(/^Victim IP/, "203.0.113.10")
+    fill(/^Reason/, "volumetric attack")
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error|Cannot read/)
+  })
+
   it("reports an unanswered create as an unknown outcome and lets the operator close the dialog", async () => {
     vi.useFakeTimers()
     const timeout = timeoutWithTestClock()

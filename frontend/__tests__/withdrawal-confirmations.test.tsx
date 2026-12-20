@@ -647,6 +647,24 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     }
   })
 
+  it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s bulk response as unknown for every target", async (_label, body) => {
+    bulkWithdrawals(() => new Response(body, { status: 200 }))
+    await renderView("list")
+    const { dialog } = await openBulk()
+    fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw 2" }))
+
+    const alert = await waitFor(() => within(dialog).getByRole("alert"))
+    expect(alert).toHaveTextContent(/outcome is unknown/i)
+    expect(alert).not.toHaveTextContent(/failed|withdrawn/i)
+    const results = within(dialog).getByRole("list", { name: "Withdrawal results" })
+    expect(results).toHaveTextContent("203.0.113.10/32")
+    expect(results).toHaveTextContent("203.0.113.11/32")
+    expect(results).toHaveTextContent("Outcome unknown")
+    expect(results).not.toHaveTextContent(/Failed:|Completed locally|withdrawn/i)
+    expect(within(dialog).getByRole("button", { name: "Retry unknown (2)" })).toBeVisible()
+  })
+
   it("reports an unknown outcome when the controller gives no response and does not label it failed or withdrawn", async () => {
     bulkWithdrawals(() => Promise.reject(new Error("connection reset")))
     await renderView("list")

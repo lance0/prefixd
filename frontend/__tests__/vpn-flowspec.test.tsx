@@ -126,6 +126,16 @@ describe("VPN admission boundary", () => {
     expect(controller.calls("POST", "/v1/vpn/mitigations")).toHaveLength(0)
   })
 
+  it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s VPN create response as unknown", async (_label, body) => {
+    controller.route("POST", "/v1/vpn/mitigations/preview", () => json(preview()))
+    controller.route("POST", "/v1/vpn/mitigations", () => new Response(body, { status: 200 }))
+    await openVpnRule()
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error|Cannot read/)
+  })
+
   it("shows a preview timeout as its own reason and sends no create", async () => {
     await openVpnRule()
     vi.useFakeTimers()
@@ -169,6 +179,24 @@ describe("source-only operator form", { timeout: 10_000 }, () => {
     fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/mitigations/source-only"))
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
+  })
+
+  it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s source-only create response as unknown", async (_label, body) => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { bgp: { default_scope: "TRANSIT", vpn_scopes: { TRANSIT: policy } }, guardrails: { allow_src_prefix_match: true } }, loaded_at: "2026-11-08T12:00:00Z" }))
+    controller.route("POST", "/v1/vpn/source-rules/preview", () => json(preview(scope, true)))
+    controller.route("POST", "/v1/vpn/source-rules", () => new Response(body, { status: 200 }))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Routing scope" }), { key: "Enter" })
+    fireEvent.click(await screen.findByRole("option", { name: "TRANSIT (VPNv4)" }))
+    fireEvent.click(screen.getByRole("checkbox", { name: /Source-only rule/ }))
+    fireEvent.change(screen.getByLabelText("Source prefix (required)"), { target: { value: "198.51.100.0/24" } })
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "pilot attack" } })
+    fireEvent.click(screen.getByRole("checkbox", { name: /I confirm/ }))
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error|Cannot read/)
   })
 
   it("hides source-only creation from non-admin operators", async () => {

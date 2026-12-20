@@ -299,6 +299,19 @@ describe("manual rule dialog", () => {
     expect(alert).not.toHaveTextContent(/API error/)
   })
 
+  it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s create response as unknown", async (_label, body) => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
+    controller.route("POST", "/v1/mitigations", () => new Response(body, { status: 200 }))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Reason/, "incomplete response")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error|Cannot read/)
+  })
+
   it("completes from the keyboard and posts the source ports", async () => {
     controller.route("GET", "/v1/health/detail", () => json({ gobgp: { status: "connected" }, speaker: { capabilities: { flowspec_match: { source_prefix: true } } } }))
     controller.route("POST", "/v1/mitigations", () => json(sourcePortRule, 201))

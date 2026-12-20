@@ -1,6 +1,6 @@
 import { act } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { bulkWithdrawMitigations, bulkWithdrawalTimeoutMs, testAlerting } from "@/lib/api"
+import { bulkWithdrawMitigations, bulkWithdrawalTimeoutMs, testAlerting, withdrawMitigation } from "@/lib/api"
 import { deferred, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -51,6 +51,11 @@ describe("API request deadlines", () => {
     } finally {
       timeout.mockRestore()
     }
+  })
+
+  it("treats an empty 200 on a single withdrawal as success", async () => {
+    controller.route("POST", "/v1/mitigations/single/withdraw", () => new Response("", { status: 200 }))
+    await expect(withdrawMitigation("single", "resolved")).resolves.toBeUndefined()
   })
 
   it("gives the alert destination test 70 seconds", async () => {
