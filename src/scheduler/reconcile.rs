@@ -94,13 +94,17 @@ impl RepairFailures {
         }
         // A lost renewal drops protection, so a failed forced row keeps the
         // re-add open. Re-adding a route the speaker already holds changes
-        // nothing there, and a lasting error keeps failing every pass. An
-        // ownership mismatch is definitive: resending every healthy leased
-        // rule would not resolve it.
+        // nothing there, and a lasting error keeps failing every pass. Only a
+        // definitive ownership refusal means resending healthy leased rules
+        // would not help; an unspecified refusal stays pending.
         self.forced |= forced
             && !matches!(
                 error,
-                crate::error::PrefixdError::InjectionOwnerMismatch { .. }
+                crate::error::PrefixdError::InjectionOwnerMismatch {
+                    reason: crate::error::InjectionRefusalReason::OwnerMismatch
+                        | crate::error::InjectionRefusalReason::KeyUnowned,
+                    ..
+                }
             );
         self.last = Some(error);
         Ok(())
@@ -8115,6 +8119,32 @@ mod tests {
             assert!(line.contains(&format!("reason=\"{reason}\"")), "{line}");
         }
         assert_eq!(counts(), before);
+    }
+
+    #[test]
+    fn repair_failures_exempt_only_definitive_ownership_refusals() {
+        use crate::error::InjectionRefusalReason;
+
+        for (reason, exempt) in [
+            (InjectionRefusalReason::OwnerMismatch, true),
+            (InjectionRefusalReason::KeyUnowned, true),
+            (InjectionRefusalReason::Unspecified, false),
+            (InjectionRefusalReason::GenerationNotLive, false),
+        ] {
+            let mut failures = RepairFailures::default();
+            failures
+                .record(
+                    crate::fence::fixture::turn(),
+                    true,
+                    PrefixdError::InjectionOwnerMismatch {
+                        reason,
+                        message: format!("refused: {reason}"),
+                    },
+                )
+                .unwrap();
+            assert_eq!(failures.forced, !exempt, "reason={reason}");
+            assert!(failures.last.is_some(), "reason={reason}");
+        }
     }
 
     #[cfg(feature = "test-utils")]
