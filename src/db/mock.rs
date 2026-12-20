@@ -126,6 +126,9 @@ pub struct MockRepository {
     /// Recording withdrawal intent for this mitigation fails, as a storage
     /// error does.
     pub fail_withdrawal_begin: Mutex<Option<Uuid>>,
+    /// Reading this mitigation row fails, as a storage error does.
+    #[cfg(test)]
+    pub fail_mitigation_read: Mutex<Option<Uuid>>,
     /// Every account change fails before it changes anything, as a failed
     /// audit write does.
     pub fail_account_audit: std::sync::atomic::AtomicBool,
@@ -400,6 +403,8 @@ impl MockRepository {
             fail_ban_reads: Default::default(),
             fail_unban_reads: Default::default(),
             fail_withdrawal_begin: Mutex::new(None),
+            #[cfg(test)]
+            fail_mitigation_read: Mutex::new(None),
             fail_account_audit: Default::default(),
             #[cfg(test)]
             mitigation_reads: std::sync::atomic::AtomicUsize::new(0),
@@ -2127,6 +2132,10 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn get_mitigation(&self, id: Uuid) -> Result<Option<Mitigation>> {
+        #[cfg(test)]
+        if *self.fail_mitigation_read.lock().unwrap() == Some(id) {
+            return Err(PrefixdError::Internal("seeded row read failure".into()));
+        }
         #[cfg(test)]
         self.mitigation_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

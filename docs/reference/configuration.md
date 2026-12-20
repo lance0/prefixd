@@ -733,12 +733,13 @@ the first step's `ttl_seconds` and, for a blackhole step,
 `blackhole.max_ttl_seconds`. An inherited global value above a step TTL is
 accepted and warned about; the hold then lasts until expiry.
 
-While the active controller runs, a one-second check removes rules for this POP
-whose expiry is at or before now. Normally a rule is removed within about two
-seconds of its expiry. A running reconciliation pass, the lifecycle mutex,
-database lock and statement waits, and the speaker call or retry can still delay
-removal. A failed read or delete pauses the check until the next normal pass;
-a failed save leaves that row for the next pass. Standby does not check.
+While the active controller runs, a one-second check withdraws rules for this
+POP from the speaker whose expiry is at or before now. Normally a rule is
+withdrawn from the speaker within about two seconds of its expiry. A running
+reconciliation pass, the lifecycle mutex, database lock and statement waits, and
+the speaker call or retry can still delay it. A failed read or delete pauses the
+check until the next normal pass; a failed save leaves that row for the next
+pass. Standby does not check.
 
 `timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
 refused at load.

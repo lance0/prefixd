@@ -714,10 +714,16 @@ impl ReconciliationLoop {
         if due.is_empty() {
             return Ok(ExpiryTick { pause_ticks: false });
         }
-        let candidates = due
+        let candidates: Vec<_> = due
             .into_iter()
+            .filter(|mitigation| {
+                !failed_attempts.contains(&(mitigation.mitigation_id, mitigation.expires_at))
+            })
             .map(|mitigation| (mitigation.mitigation_id, None))
             .collect();
+        if candidates.is_empty() {
+            return Ok(ExpiryTick { pause_ticks: false });
+        }
         let outcome = self
             .expire_candidates(
                 &turn,
@@ -776,7 +782,7 @@ impl ReconciliationLoop {
                     if matches!(error, crate::error::PrefixdError::Standby) {
                         return Err(error.into());
                     }
-                    if tick_failed.is_some() {
+                    if is_tick {
                         return Err(error.into());
                     }
                     failure = Some(error.into());
@@ -820,7 +826,6 @@ impl ReconciliationLoop {
                     };
                     let sent_operation_id = candidate.operation_id;
                     let sent_requested_micros = candidate.requested_at.timestamp_micros();
-                    let deferred = current.deferred_by.is_some();
                     match crate::domain::persist_withdrawal_at(
                         repo.as_ref(),
                         candidate,
@@ -832,16 +837,14 @@ impl ReconciliationLoop {
                     .await
                     {
                         Ok(stored) => {
-                            // Only the scheduler saves a normal expiry request,
-                            // but a deferred unban reuses its operation ID and
-                            // the detector unban route can save that request
-                            // after the hold deadline. Compare the request time
-                            // (PostgreSQL stores microseconds) as well.
+                            // A deferred unban reuses its operation ID and the
+                            // detector unban route can save that request after
+                            // the hold deadline. Compare the request time
+                            // (PostgreSQL stores microseconds) too.
                             let other_request = is_tick
                                 && (stored.operation_id != sent_operation_id
-                                    || (deferred
-                                        && stored.requested_at.timestamp_micros()
-                                            != sent_requested_micros));
+                                    || stored.requested_at.timestamp_micros()
+                                        != sent_requested_micros);
                             if other_request {
                                 continue;
                             }
@@ -885,7 +888,7 @@ impl ReconciliationLoop {
                 Err(error @ crate::error::PrefixdError::Standby) => return Err(error.into()),
                 Err(error) => {
                     turn.ensure()?;
-                    if tick_failed.is_some() {
+                    if is_tick {
                         delete_failed_id = Some(request.mitigation_id);
                         pause_ticks = true;
                         break;
@@ -8648,6 +8651,105 @@ mod tests {
             2,
             "the next normal pass should retry the failed row"
         );
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_pass_continues_after_delete_failures_and_records_error() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(true);
+        let start = chrono::Utc::now();
+        let rules: Vec<_> = ["192.0.2.1", "192.0.2.2"]
+            .into_iter()
+            .map(|ip| expiry_rule(ip, start + chrono::Duration::hours(1)))
+            .collect();
+        for rule in &rules {
+            repo.insert_mitigation(rule).await.unwrap();
+            request_withdrawal(
+                repo.as_ref(),
+                rule,
+                false,
+                "operator",
+                "alice",
+                "alice: fixture".into(),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let runs = || {
+            crate::observability::metrics::RECONCILIATION_RUNS
+                .with_label_values(&["error"])
+                .get()
+        };
+        let before = runs();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        assert_eq!(
+            speaker.deletes.load(SeqCst),
+            2,
+            "full pass stopped at the first delete failure"
+        );
+        assert_eq!(runs(), before + 1.0, "failed full pass recorded success");
+        assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 2);
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_pass_continues_after_row_read_failure_and_records_error() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let rules: Vec<_> = ["192.0.2.1", "192.0.2.2"]
+            .into_iter()
+            .map(|ip| expiry_rule(ip, start + chrono::Duration::hours(1)))
+            .collect();
+        for rule in &rules {
+            repo.insert_mitigation(rule).await.unwrap();
+            request_withdrawal(
+                repo.as_ref(),
+                rule,
+                false,
+                "operator",
+                "alice",
+                "alice: fixture".into(),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        *repo.fail_mitigation_read.lock().unwrap() = Some(rules[0].mitigation_id);
+        let runs = || {
+            crate::observability::metrics::RECONCILIATION_RUNS
+                .with_label_values(&["error"])
+                .get()
+        };
+        let before = runs();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        assert_eq!(
+            speaker.deletes.load(SeqCst),
+            1,
+            "full pass stopped after the first row read failure"
+        );
+        assert_eq!(runs(), before + 1.0, "failed full pass recorded success");
+        assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 1);
         harness.stop().await;
     }
 
