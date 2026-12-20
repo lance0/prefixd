@@ -1364,6 +1364,15 @@ async fn rollback_routes_module_cases() {
 }
 
 #[tokio::test]
+async fn rollback_apply_routes() {
+    tokio::time::timeout(Duration::from_secs(240), async {
+        routes::apply_cases(&Fixture::start().await).await;
+    })
+    .await
+    .expect("route deadline");
+}
+
+#[tokio::test]
 async fn rollback_restored_alert_ownership() {
     let case = async {
         let f = Fixture::restore(true).await;
