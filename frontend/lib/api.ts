@@ -8,15 +8,21 @@ const API_BASE = "/api/prefixd"
 /**
  * Default browser request deadline, matching nginx's old 60-second proxy
  * default. Bulk withdrawals run one bounded speaker call per target, so they
- * get 60 seconds plus 3 seconds per target (360 seconds for 100). Alert
+ * get 60 seconds plus 3 seconds per target, capped at 290 seconds. The Next.js
+ * proxy uses Node's fetch, whose undici headersTimeout defaults to 300 seconds
+ * (Node.js 26.12.0), so a longer deadline would never be reached. Alert
  * destination tests can take up to 66 seconds and get 70 seconds.
  */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 export const BULK_WITHDRAW_TARGET_TIMEOUT_MS = 3_000
+export const MAX_BULK_WITHDRAWAL_TIMEOUT_MS = 290_000
 export const ALERT_TEST_TIMEOUT_MS = 70_000
 
 export function bulkWithdrawalTimeoutMs(targetCount: number): number {
-  return DEFAULT_REQUEST_TIMEOUT_MS + BULK_WITHDRAW_TARGET_TIMEOUT_MS * targetCount
+  return Math.min(
+    DEFAULT_REQUEST_TIMEOUT_MS + BULK_WITHDRAW_TARGET_TIMEOUT_MS * targetCount,
+    MAX_BULK_WITHDRAWAL_TIMEOUT_MS,
+  )
 }
 
 export const REQUEST_OUTCOME_UNKNOWN_MESSAGE =

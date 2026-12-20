@@ -952,8 +952,8 @@ server {
     }
 
     # The dashboard enforces its own browser deadlines (60 s default; 60 s +
-    # 3 s per bulk target, up to 360 s for 100; 70 s for alert tests). This
-    # 600 s proxy timeout sits above them and still bounds other clients.
+    # 3 s per bulk target, up to 290 s; 70 s for alert tests). This 600 s proxy
+    # timeout sits above them and still bounds other clients.
     location /v1/ {
         proxy_pass http://$api;
         proxy_http_version 1.1;
@@ -996,8 +996,8 @@ server {
 ```
 
 The dashboard ends API requests itself: 60 seconds by default, 60 seconds plus
-3 seconds per target for a bulk withdrawal (360 seconds for 100 targets), and 70
-seconds for an alert destination test. The WebSocket route keeps the long read
+3 seconds per target, up to 290 seconds, for a bulk withdrawal, and 70 seconds
+for an alert destination test. The WebSocket route keeps the long read
 timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations use a
 600-second read timeout so nginx does not cut those requests off first and can
 still bound other clients. If you keep your own nginx configuration, add the

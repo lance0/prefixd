@@ -77,7 +77,7 @@ These changes apply to every deployment, with or without SSO:
   bundled FastNetMon script to get this.
 - **Match your proxy timeout to the dashboard API deadlines.** The dashboard
   now ends API requests after 60 seconds by default, 60 seconds plus 3 seconds
-  per bulk-withdrawal target (360 seconds for 100), and 70 seconds for alert
+  per bulk-withdrawal target, up to 290 seconds, and 70 seconds for alert
   destination tests. The shipped nginx configuration gives `/api/prefixd/` and
   `/v1/` a 600-second read timeout. If you keep your own nginx or proxy
   configuration, add the `/api/prefixd/` location with a 600-second read

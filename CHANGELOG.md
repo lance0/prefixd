@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Give dashboard API requests and nginx matching timeouts.** The dashboard
   now ends API requests after 60 seconds by default, after 60 seconds plus 3
-  seconds per target for a bulk withdrawal (360 seconds for 100 targets), and
-  after 70 seconds for an alert destination test. The shipped
+  seconds per target, up to 290 seconds, for a bulk withdrawal, and after 70
+  seconds for an alert destination test. The shipped
   `configs/nginx.conf` gives `/api/prefixd/` and `/v1/` a 600-second read
   timeout and keeps `/v1/ws/feed` in its own long-lived location. If you keep
   your own nginx or proxy configuration, add the `/api/prefixd/` location with
@@ -151,8 +151,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Dashboard dialogs recover when a request gets no answer.** Dashboard API
   requests use a 60-second default deadline, 60 seconds plus 3 seconds per
-  target for bulk withdrawal (360 seconds for 100 targets), and 70 seconds for
-  alert destination tests. A single or bulk withdrawal that passes its deadline
+  target, up to 290 seconds, for bulk withdrawal, and 70 seconds for alert
+  destination tests. A single or bulk withdrawal that passes its deadline
   reports an unknown outcome instead of failed or withdrawn, re-enables Cancel
   and retry, and lets the operator close the dialog. A create or extend that
   times out or gets a 502/504 from a proxy prints an unknown outcome because

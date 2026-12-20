@@ -15,13 +15,13 @@ describe("API request deadlines", () => {
     vi.useRealTimers()
   })
 
-  it("keeps a 100-target bulk withdrawal pending at 359 seconds and times it out at 360", async () => {
+  it("caps a 100-target bulk withdrawal at 290 seconds below the proxy headers timeout", async () => {
     const timeout = timeoutWithTestClock()
 
     try {
       const pending = deferred<Response>()
       controller.route("POST", "/v1/mitigations/withdraw", () => pending.promise)
-      expect(bulkWithdrawalTimeoutMs(100)).toBe(360_000)
+      expect(bulkWithdrawalTimeoutMs(100)).toBe(290_000)
       let settled = false
 
       const outcome = bulkWithdrawMitigations(
@@ -38,7 +38,7 @@ describe("API request deadlines", () => {
       await act(async () => {})
       expect(controller.calls("POST", "/v1/mitigations/withdraw")).toHaveLength(1)
 
-      await act(() => vi.advanceTimersByTimeAsync(359_000))
+      await act(() => vi.advanceTimersByTimeAsync(289_000))
       expect(settled).toBe(false)
 
       await act(() => vi.advanceTimersByTimeAsync(1_000))
