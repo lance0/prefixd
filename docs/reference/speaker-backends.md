@@ -637,6 +637,11 @@ bound complete mutation responses, including body and trailers, to 30 seconds
 per attempt, with at most three attempts, on the repair path: each reconciliation
 pass retries a failed announce or delete from the durable intent.
 
+While active, a one-second expiry tick withdraws this POP's due rules without a
+full pass; standby does no expiry work and the tick does not change withdrawal
+retry or attribution. A failed read or delete pauses the check until the next
+normal pass, while a failed save skips only that row.
+
 ### Scheduler database waits
 
 Expiry, pending withdrawals, repairs and orphan checks each get five seconds
@@ -656,11 +661,11 @@ safelist read while checking a present blackhole is a run error and does not
 increment `prefixd_reconciliation_repairs_total`: only a speaker mutation
 attempt counts as a repair. A missing commit reply is logged as `database
 commit outcome unknown` with the `operation` and the mitigation, event or signal
-group ID; check the stored state and audit. In the expiry pass, the warning
-`withdrawal completion not confirmed` can follow it with the mitigation and
-operation IDs. An orphan delete can succeed without an audit if recording it
-fails; check the local RIB before intervening. An audit failure does not undo an
-accepted add.
+group ID; check the stored state and audit. During expiry work (a pass or the
+on-time tick), the warning `withdrawal completion not confirmed` can follow it
+with the mitigation and operation IDs. An orphan delete can succeed without an
+audit if recording it fails; check the local RIB before intervening. An audit
+failure does not undo an accepted add.
 
 A detector ban gets the same five seconds once for all of its rules, with the
 last second kept for a blackhole's add audit and the event outcome. See
