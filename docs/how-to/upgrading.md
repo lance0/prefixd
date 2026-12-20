@@ -2605,13 +2605,26 @@ For rustbgpd deployments:
    controller with the speaker; TTL expiry and repair need it. See
    [Controller restart](#controller-restart).
 
-   With Compose, replace only the `rustbgpd` container (do not export
-   `PREFIXD_RUSTBGPD_IMAGE` in your shell; the `v0.30.0` `docker-compose.yml`
-   pins v0.88.0 once you update the checkout below):
+   With Compose, pin `PREFIXD_RUSTBGPD_IMAGE` in `.env` (replacing any existing
+   line) and replace only the `rustbgpd` container. Pinning it in `.env` ensures
+   a later `docker compose up -d` cannot downgrade `rustbgpd` back to `0.83.0`
+   if you pause between upgrading the speaker and upgrading prefixd while still
+   on `v0.29.1` (step 2 of [Upgrade prefixd](#upgrade-prefixd) removes the line
+   once `v0.30.0`'s `docker-compose.yml` takes over):
 
    ```bash
-   PREFIXD_RUSTBGPD_IMAGE="$RUSTBGPD_088" \
-     docker compose --profile rustbgpd up -d --no-deps --no-build rustbgpd
+   (
+     set -eu
+     mkdir -p .prefixd
+     chmod 700 .prefixd
+     tmp=$(mktemp .prefixd/env.XXXXXX)
+     trap 'rm -f "$tmp"' EXIT
+     awk '/^[ \t]*(export[ \t]+)?PREFIXD_RUSTBGPD_IMAGE[ \t]*[=:]/ { next } { print }' .env > "$tmp"
+     printf 'PREFIXD_RUSTBGPD_IMAGE=%s\n' "$RUSTBGPD_088" >> "$tmp"
+     chmod 600 "$tmp"
+     mv -f "$tmp" .env
+   )
+   docker compose --profile rustbgpd up -d --no-deps --no-build rustbgpd
    ```
 
    Expect `rustbgpd` to start and become `healthy` in `docker compose --profile rustbgpd ps rustbgpd` while `prefixd-rustbgpd` stays running. If `rustbgpd` exits or fails health, read `docker compose --profile rustbgpd logs rustbgpd` before going on.
@@ -2696,7 +2709,9 @@ PREFIXD_SERVICE=prefixd-rustbgpd
    example in `configs/nginx.conf`, which adds the 600 s `/api/prefixd/` route
    in 0.30.0), resolve the conflict before going on; `0.29.1` is still running
    untouched. Do not run `docker compose up` until step 3; to cancel here, run
-   `git checkout --detach v0.29.1`.
+   `git checkout --detach v0.29.1` (and on `rustbgpd`, verify
+   `PREFIXD_RUSTBGPD_IMAGE` is pinned to `0.88.0` in `.env` using the command at
+   the end of step 2 so a later `up` does not downgrade `rustbgpd` to `0.83.0`).
 
 2. **Pin the verified `v0.30.0` image digests in `.env`, pull the new images,
    and run `prefixd --check` while `0.29.1` still runs.** Version pins live in
@@ -2758,12 +2773,29 @@ PREFIXD_SERVICE=prefixd-rustbgpd
    what it names and rerun this block before stopping any controller; `0.29.1`
    is still running. If you decide to cancel the upgrade before step 3, restore
    the saved `.env` and `v0.29.1` checkout (stash local edits first if you had
-   any in step 1, and do not run `docker compose up` until both are restored;
-   on `rustbgpd`, v0.88.0 stays compatible with `0.29.1`):
+   any in step 1, and do not run `docker compose up` until both are restored):
 
    ```bash
    cp -p .prefixd/env.pre-0.30.0 .env
    git checkout --detach v0.29.1
+   ```
+
+   On the `rustbgpd` profile, also pin the `0.88.0` digest as
+   `PREFIXD_RUSTBGPD_IMAGE` in `.env` (replacing any existing line) so the
+   restored `v0.29.1` `docker-compose.yml` does not downgrade `rustbgpd` to
+   `0.83.0` on the next `docker compose up -d`:
+
+   ```bash
+   (
+     set -eu
+     : "${RUSTBGPD_088:=ghcr.io/lance0/rustbgpd:0.88.0@sha256:2b89d0e71678d4d951f3aeca89b5de1ade7b6eba7b631a6d257dcf8121376231}"
+     tmp=$(mktemp .prefixd/env.XXXXXX)
+     trap 'rm -f "$tmp"' EXIT
+     awk '/^[ \t]*(export[ \t]+)?PREFIXD_RUSTBGPD_IMAGE[ \t]*[=:]/ { next } { print }' .env > "$tmp"
+     printf 'PREFIXD_RUSTBGPD_IMAGE=%s\n' "$RUSTBGPD_088" >> "$tmp"
+     chmod 600 "$tmp"
+     mv -f "$tmp" .env
+   )
    ```
 
 3. **Stop every controller, take and verify the final backup, and start the
@@ -2814,9 +2846,11 @@ PREFIXD_SERVICE=prefixd-rustbgpd
 
    Confirm `/v1/health` still answers `"version":"0.29.1"` and `/v1/ready`
    answers `{"status":"ready"}`. If you are canceling the upgrade rather than
-   retrying, then restore `.prefixd/env.pre-0.30.0` to `.env` and check out
-   `v0.29.1` as shown at the end of step 2. Keep the verified backup once step 3
-   succeeds; it is your only way back.
+   retrying, restore `.prefixd/env.pre-0.30.0` to `.env`, check out `v0.29.1`,
+   and on `rustbgpd` run the `PREFIXD_RUSTBGPD_IMAGE` pin block at the end of
+   step 2 so the next `docker compose up -d` does not downgrade `rustbgpd` to
+   `0.83.0`. Keep the verified backup once step 3 succeeds; it is your only way
+   back.
 
 4. **Wait for `/v1/ready` and verify version, schema 28, digest, and health**
    before replacing the dashboard or nginx, and before starting any standby:
