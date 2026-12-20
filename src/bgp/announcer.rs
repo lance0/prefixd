@@ -223,7 +223,7 @@ impl<'a> Attempts<'a> {
         }
     }
 
-    /// Anything that sends no mutation: a probe, a client wait or a backoff.
+    /// Anything that sends no mutation: a client wait or a backoff.
     pub(crate) async fn prepare<T>(
         &mut self,
         policy_end: Instant,
@@ -306,13 +306,9 @@ impl std::fmt::Display for SessionState {
 #[async_trait]
 pub trait FlowSpecWriter: Send + Sync {
     /// Register required inventory scope before the first read, including persisted intent.
+    /// Refuses a backend that does not support scoped VPN FlowSpec before any RPC.
     fn register_scope(&self, scope: Option<&VpnFlowSpecIdentity>) -> Result<()> {
         require_global_scope("speaker", scope)
-    }
-
-    /// Read-only capability check; a successful old probe never authorizes a new mutation.
-    async fn validate_scope(&self, scope: Option<&VpnFlowSpecIdentity>) -> Result<()> {
-        self.register_scope(scope)
     }
 
     /// Whether both matches address the same backend-local route for upsert and delete.
@@ -680,15 +676,13 @@ pub struct LeaseGeneration {
 /// Owner-scoped injection lease RPCs (ADR 027). Availability is not success.
 #[async_trait]
 pub trait InjectionLeases: Send + Sync {
-    /// Process incarnation, when supported. Zero from older daemons is unknown;
-    /// liveness alone never proves that an owner's lease remains live.
-    async fn incarnation(&self) -> Result<Option<u64>> {
-        Ok(None)
-    }
+    /// Process incarnation. Zero is unknown; liveness alone never proves that
+    /// an owner's lease remains live.
+    async fn incarnation(&self) -> Result<u64>;
 
-    /// `ListInjectionLeases(owner)`: `None` when the daemon does not implement
-    /// leases, otherwise the owner's live generation if its lease has time left.
-    async fn live_lease(&self, owner: &str) -> Result<Option<Option<LeaseGeneration>>>;
+    /// `ListInjectionLeases(owner)`: the owner's live generation if its lease
+    /// has time left, otherwise `None`.
+    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>>;
     /// `RenewLease`: `false` when the generation is not live, which never
     /// resurrects a lease. Any other failure is an error.
     async fn renew_lease(
@@ -697,8 +691,6 @@ pub trait InjectionLeases: Send + Sync {
         generation: LeaseGeneration,
         lease_seconds: u32,
     ) -> Result<bool>;
-    /// Whether the last lease probe of the connected daemon succeeded.
-    fn lease_confirmed(&self) -> bool;
 }
 
 /// What an add did to the speaker's local route at its key (rustbgpd
@@ -710,8 +702,6 @@ pub enum AddOutcome {
     Replaced,
     /// An identical local route was already held; nothing was redistributed.
     Unchanged,
-    /// Accepted, but the speaker reported no outcome.
-    Unknown,
 }
 
 /// Optional unicast blackhole capability (ADR 027). Reading is mandatory: an
@@ -909,8 +899,8 @@ pub struct SpeakerCapabilities {
     pub daemon_health: bool,
     #[serde(default)]
     pub blackhole: bool,
-    /// Owner-scoped injection lease (ADR 027): the daemon answered
-    /// `ListInjectionLeases`, which prefixd asks only when `blackhole.leased` is set.
+    /// Owner-scoped injection lease (ADR 027): backend support for the lease
+    /// RPCs, not a successful lease listing. Configured leases recover at startup.
     #[serde(default)]
     pub blackhole_lease: bool,
     /// Per-peer export dispositions of blackhole routes (rustbgpd
@@ -932,9 +922,7 @@ impl dyn FlowSpecAnnouncer + '_ {
             peer_observer: self.peer_observer().is_some(),
             daemon_health: self.daemon_health_observer().is_some(),
             blackhole: self.blackhole().is_some(),
-            blackhole_lease: self
-                .injection_leases()
-                .is_some_and(|leases| leases.lease_confirmed()),
+            blackhole_lease: self.injection_leases().is_some(),
             blackhole_export: self.export_observer().is_some(),
             flowspec_export: self.flowspec_export_observer().is_some(),
             flowspec_match: self.match_support(),
@@ -956,9 +944,9 @@ mod tests {
         // GoBGP is unsupported, which is not an empty blackhole inventory.
         assert!(gobgp.blackhole().is_none());
         assert!(!gobgp.capabilities().blackhole);
-        for speaker in [mock, gobgp] {
-            assert!(!speaker.capabilities().blackhole_lease);
-        }
+        // Capability reports backend support, not a successful lease listing.
+        assert!(mock.capabilities().blackhole_lease);
+        assert!(!gobgp.capabilities().blackhole_lease);
         let older: SpeakerCapabilities =
             serde_json::from_str(r#"{"rule_reader":true,"peer_observer":true}"#).unwrap();
         assert!(!older.blackhole && !older.blackhole_lease && !older.daemon_health);

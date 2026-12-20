@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn vpn_family_probes_document_their_age() {
+    fn vpn_family_capabilities_document_the_check_time() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let family = &doc["components"]["schemas"]["VpnFamilyCapability"];
         assert_eq!(family["properties"]["observed_at"]["format"], "date-time");

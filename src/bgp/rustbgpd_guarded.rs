@@ -378,12 +378,11 @@ pub(super) fn decode_guarded(
 
 impl RustBgpdAnnouncer {
     /// One guarded add or renewal, with no retry. The turn and expiry are
-    /// checked before any probe and immediately before the send; a lost turn
+    /// checked before sending and immediately before the send; a lost turn
     /// before sending is `Standby`, and an outcome after sending is unconfirmed.
     async fn guarded_mutation_call<T, F, Fut>(
         &self,
         operation: &'static str,
-        families: &[i32],
         auth: AddAuth<'_>,
         call: F,
     ) -> Result<T>
@@ -393,16 +392,6 @@ impl RustBgpdAnnouncer {
     {
         let deadline = tokio::time::Instant::now() + GUARDED_RPC_DEADLINE;
         let mut attempts = Attempts::new(Mutation::Add(auth));
-        for family in families {
-            match attempts
-                .prepare(deadline, self.probe_vpn_family(*family))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => return Err(error),
-                Err(stop) => return Err(attempts.stopped(stop, operation)),
-            }
-        }
         match attempts.send(deadline, call).await {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(status)) => Err(guarded_status_error(operation, &status)),
@@ -413,30 +402,18 @@ impl RustBgpdAnnouncer {
     async fn guarded_call<T>(
         &self,
         operation: &'static str,
-        families: &[i32],
         call: impl Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>,
     ) -> Result<T> {
         let deadline = tokio::time::Instant::now() + GUARDED_RPC_DEADLINE;
-        let deadline_error = || {
-            invalid(&format!(
-                "{operation} outcome unconfirmed after deadline; resolve by read-back"
-            ))
-        };
-        let attempt = async {
-            for family in families {
-                self.probe_vpn_family(*family).await?;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(deadline_error());
-            }
-            call.await
-                .map(tonic::Response::into_inner)
-                .map_err(|status| guarded_status_error(operation, &status))
-        };
-        match tokio::time::timeout_at(deadline, attempt).await {
-            Ok(result) => result,
-            Err(_) => Err(deadline_error()),
-        }
+        tokio::time::timeout_at(deadline, call)
+            .await
+            .map_err(|_| {
+                invalid(&format!(
+                    "{operation} outcome unconfirmed after deadline; resolve by read-back"
+                ))
+            })?
+            .map(tonic::Response::into_inner)
+            .map_err(|status| guarded_status_error(operation, &status))
     }
 
     async fn raw_guarded_inventory(&self) -> Result<GuardedInventory> {
@@ -507,17 +484,11 @@ impl GuardedFlowSpecSpeaker for RustBgpdAnnouncer {
         {
             return Err(invalid("invalid mutation window request"));
         }
-        let families: Vec<_> = self
-            .inventory_families()
-            .into_iter()
-            .filter(|family| *family >= 13)
-            .collect();
         let mut client =
             pb::injection_service_client::InjectionServiceClient::new(self.channel.clone());
         let response = self
             .guarded_call(
                 "IssueMutationWindow",
-                &families,
                 client.issue_mutation_window(self.request(pb::IssueMutationWindowRequest {
                     owner: owner.into(),
                     window_seconds: seconds,
@@ -548,37 +519,27 @@ impl GuardedFlowSpecSpeaker for RustBgpdAnnouncer {
         auth: AddAuth<'_>,
     ) -> Result<GuardedStamp> {
         let payload = encode_guarded(rule)?;
+        self.register_scope(rule.nlri.scope.as_ref())?;
         let response = self
-            .guarded_mutation_call(
-                "AddGuardedFlowSpec",
-                rule.nlri
-                    .scope
-                    .as_ref()
-                    .map(|scope| scope.family.afi_safi())
-                    .as_slice(),
-                auth,
-                |left| {
-                    let request = self.request_within(
-                        pb::AddGuardedFlowSpecRequest {
-                            rule: Some(payload),
-                            lease: Some(pb::InjectionLease {
-                                owner: rule.owner.clone(),
-                                lease_seconds: seconds,
-                            }),
-                            window: Some(window.into()),
-                            admission_revision: rule.revision,
-                        },
-                        left,
-                    );
-                    async move {
-                        pb::injection_service_client::InjectionServiceClient::new(
-                            self.channel.clone(),
-                        )
+            .guarded_mutation_call("AddGuardedFlowSpec", auth, |left| {
+                let request = self.request_within(
+                    pb::AddGuardedFlowSpecRequest {
+                        rule: Some(payload),
+                        lease: Some(pb::InjectionLease {
+                            owner: rule.owner.clone(),
+                            lease_seconds: seconds,
+                        }),
+                        window: Some(window.into()),
+                        admission_revision: rule.revision,
+                    },
+                    left,
+                );
+                async move {
+                    pb::injection_service_client::InjectionServiceClient::new(self.channel.clone())
                         .add_guarded_flow_spec(request)
                         .await
-                    }
-                },
-            )
+                }
+            })
             .await?;
         match response
             .result
@@ -599,13 +560,8 @@ impl GuardedFlowSpecSpeaker for RustBgpdAnnouncer {
         seconds: u32,
         auth: AddAuth<'_>,
     ) -> Result<u32> {
-        let families: Vec<_> = self
-            .inventory_families()
-            .into_iter()
-            .filter(|family| *family >= 13)
-            .collect();
         let response = self
-            .guarded_mutation_call("RenewGuardedLease", &families, auth, |left| {
+            .guarded_mutation_call("RenewGuardedLease", auth, |left| {
                 let request = self.request_within(
                     pb::RenewGuardedLeaseRequest {
                         owner: owner.into(),
@@ -633,16 +589,12 @@ impl GuardedFlowSpecSpeaker for RustBgpdAnnouncer {
 
     async fn delete_guarded(&self, rule: &GuardedRule) -> Result<()> {
         let payload = encode_guarded(rule)?;
+        self.register_scope(rule.nlri.scope.as_ref())?;
         let mut client =
             pb::injection_service_client::InjectionServiceClient::new(self.channel.clone());
         let response = self
             .guarded_call(
                 "DeleteGuardedFlowSpec",
-                rule.nlri
-                    .scope
-                    .as_ref()
-                    .map(|scope| scope.family.afi_safi())
-                    .as_slice(),
                 client.delete_guarded_flow_spec(self.request(pb::DeleteGuardedFlowSpecRequest {
                     afi_safi: payload.afi_safi,
                     components: payload.components,
