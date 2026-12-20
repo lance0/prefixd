@@ -683,6 +683,113 @@ async fn manual_creation_post_admission_retirement_failures_report_saved_row() {
 }
 
 #[tokio::test]
+async fn manual_creation_retirement_database_errors_name_the_mitigation_in_one_log() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for (index, kind) in ["flowspec", "blackhole"].into_iter().enumerate() {
+        let (_container, pool) = postgres().await;
+        let single = lifecycle_pool(&pool, MANUAL_APP).await;
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let state = manual_state(&single, speaker.clone(), manual_settings());
+        let app = crate::api::create_test_router(state.clone());
+        let host = format!("203.0.113.{}", 95 + index);
+        let marker = format!("manual-retirement-driver-failure-{kind}");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE FUNCTION reject_manual_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; END $$; \
+             CREATE TRIGGER reject_manual_retirement BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_manual_retirement();"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+        if kind == "flowspec" {
+            let intent = MitigationIntent {
+                event_id: Uuid::new_v4(),
+                customer_id: Some("owner".into()),
+                service_id: None,
+                pop: POP.into(),
+                match_criteria: MatchCriteria {
+                    dst_prefix: format!("{host}/32"),
+                    protocol: Some(17),
+                    dst_ports: vec![53],
+                    ..Default::default()
+                },
+                action_type: ActionType::Discard,
+                action_params: ActionParams::default(),
+                ttl_seconds: 300,
+                unban_hold_seconds: 0,
+                reason: "foreign".into(),
+            };
+            let mitigation = Mitigation::from_intent(intent, host.clone(), AttackVector::UdpFlood);
+            let rule = crate::domain::mitigation_rule(&mitigation)
+                .unwrap()
+                .with_owner("foreign");
+            speaker
+                .inner
+                .announce_leased(&rule, 60, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+        } else {
+            let foreign = crate::bgp::BlackholeRoute::new(
+                format!("{host}/32").parse().unwrap(),
+                "192.0.2.99".parse().unwrap(),
+                vec![],
+                vec![],
+            )
+            .unwrap()
+            .with_owner("foreign");
+            *speaker.before_add.lock().unwrap() = Some(foreign);
+        }
+        let body = if kind == "flowspec" {
+            flowspec_body(&host)
+        } else {
+            blackhole_body(&host)
+        };
+        let (logs, _capture) = capture_timeouts();
+        let (status, answer) = post(&app, "/v1/mitigations", body).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{kind}: {answer}"
+        );
+        assert_eq!(
+            answer["error"],
+            manual_error(crate::error::MANUAL_SAVED_UNCONFIRMED),
+            "{kind}: {answer}"
+        );
+        assert!(
+            !answer.to_string().contains(&marker),
+            "{kind}: driver text leaked: {answer}"
+        );
+        let (id, row_status) = row_for(&pool, &host).await.unwrap();
+        assert_eq!(row_status, "active", "{kind}");
+        let text = logs.text();
+        let lines: Vec<_> = text.lines().filter(|line| line.contains(&marker)).collect();
+        assert_eq!(lines.len(), 1, "{kind}: {text}");
+        assert!(
+            lines[0].contains(&format!("mitigation_id={id}")),
+            "{kind}: missing mitigation ID: {text}"
+        );
+        let withdrawals: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM withdrawal_requests WHERE mitigation_id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(withdrawals, 0, "{kind}");
+        assert_eq!(
+            actions_for(&pool, id)
+                .await
+                .iter()
+                .filter(|action| action.as_str() == "create")
+                .count(),
+            1,
+            "{kind}"
+        );
+        assert_eq!(speaker.all_adds(), 1, "{kind}");
+        assert_eq!(speaker.all_deletes(), 0, "{kind}");
+    }
+}
+
+#[tokio::test]
 async fn manual_blackhole_post_admission_safety_read_and_audit_failures_keep_saved_row() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
 

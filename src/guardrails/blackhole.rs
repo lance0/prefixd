@@ -667,25 +667,10 @@ async fn admit_blackhole_with(
                             });
                         }
                         error => {
-                            if let Some(message) = saved_error {
-                                match &error {
-                                    PrefixdError::Database(_) => {
-                                        crate::api::handlers::log_database_error(&error, "request");
-                                    }
-                                    PrefixdError::DatabaseBudgetExceeded => {
-                                        tracing::warn!(mitigation_id = %mitigation.mitigation_id,
-                                            "local blackhole retirement after admission failed");
-                                    }
-                                    _ => {
-                                        tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
-                                        "local blackhole retirement after admission failed")
-                                    }
-                                }
-                                return Err(PrefixdError::Internal(message.into()));
-                            }
                             tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
                                 "local blackhole retirement after admission failed");
-                            return Err(error);
+                            return Err(saved_error
+                                .map_or(error, |message| PrefixdError::Internal(message.into())));
                         }
                     },
                 }
