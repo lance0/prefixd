@@ -3670,7 +3670,7 @@ pub async fn withdraw_mitigation(
         &turn,
     )
     .await
-    .map_err(|error| error.status_code())?;
+    .map_err(|error| turn.refuse(error).status_code())?;
 
     tracing::info!(
         mitigation_id = %mitigation.mitigation_id,

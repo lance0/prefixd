@@ -149,29 +149,17 @@ impl<'a> Mutation<'a> {
         }
     }
 
-    /// The instant an attempt allowed now must end by, at most `policy_end`.
-    pub(crate) fn check(
-        &self,
-        now: Instant,
-        policy_end: Instant,
-    ) -> std::result::Result<Instant, Stop> {
-        self.turn().ensure().map_err(|_| Stop::Lost)?;
-        let budget = policy_end.saturating_duration_since(now);
-        let allowed = match self {
-            Self::Add(auth) => {
-                let left = auth.expires_at - auth.clock.now();
-                if left <= chrono::TimeDelta::zero() {
-                    return Err(Stop::Expired);
-                }
-                // Capped before it is added to an `Instant`, which can overflow.
-                left.to_std().map_or(budget, |left| left.min(budget))
-            }
-            Self::Delete(_) => budget,
+    /// When an add's mitigation expires, as an instant no clock change moves.
+    /// `None` for a delete, and for an expiry too far off for an `Instant`.
+    fn lifetime_end(&self, now: Instant) -> std::result::Result<Option<Instant>, Stop> {
+        let Self::Add(auth) = self else {
+            return Ok(None);
         };
-        if budget.is_zero() {
-            return Err(Stop::Budget);
+        let left = auth.expires_at - auth.clock.now();
+        if left <= chrono::TimeDelta::zero() {
+            return Err(Stop::Expired);
         }
-        Ok(now + allowed)
+        Ok(left.to_std().ok().and_then(|left| now.checked_add(left)))
     }
 }
 
@@ -196,21 +184,21 @@ impl<'a> Attempts<'a> {
         }
     }
 
-    fn check(&mut self, policy_end: Instant) -> std::result::Result<Instant, Stop> {
+    /// The instant an attempt allowed now must end by, at most `policy_end`.
+    pub(crate) fn check(&mut self, policy_end: Instant) -> std::result::Result<Instant, Stop> {
         let now = Instant::now();
+        self.mutation.turn().ensure().map_err(|_| Stop::Lost)?;
+        let seen = self.mutation.lifetime_end(now)?;
+        self.lifetime_end = self.lifetime_end.into_iter().chain(seen).min();
         if self.lifetime_end.is_some_and(|end| end <= now) {
-            self.mutation.turn().ensure().map_err(|_| Stop::Lost)?;
             return Err(Stop::Expired);
         }
-        let limit = self
-            .lifetime_end
-            .map_or(policy_end, |end| end.min(policy_end));
-        let end = self.mutation.check(now, limit)?;
-        // Ending before the limit means that the lifetime set it.
-        if end < limit {
-            self.lifetime_end = Some(end);
+        if policy_end <= now {
+            return Err(Stop::Budget);
         }
-        Ok(end)
+        Ok(self
+            .lifetime_end
+            .map_or(policy_end, |end| end.min(policy_end)))
     }
 
     /// The turn and the lifetime outrank a result that is ready with them. The

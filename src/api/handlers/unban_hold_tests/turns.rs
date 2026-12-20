@@ -21,6 +21,20 @@ fn lose(f: &Fixture, regained: bool) -> impl FnOnce() + Send + use<> {
     }
 }
 
+/// Runs `end`, then completes every stored withdrawal as another controller
+/// would, once this one has stored its request and reads it back.
+fn finish_elsewhere(f: &Fixture, end: impl FnOnce() + Send + 'static) {
+    let repo = f.repo.clone();
+    *f.repo.on_pending_read.lock().unwrap() = Some(Box::new(move || {
+        end();
+        let stored = repo.pending_withdrawals(None);
+        for request in stored.now_or_never().unwrap().unwrap() {
+            let done = repo.finish_withdrawal(&request, None);
+            done.now_or_never().unwrap().unwrap().unwrap();
+        }
+    }));
+}
+
 /// No rule hold, manual blackholes and detector prefixes enabled.
 fn api() -> Fixture {
     fixture_with(0, 600, |settings| {
@@ -291,16 +305,7 @@ async fn a_refused_add_is_not_retired_by_an_ended_turn() {
                         *f.repo.before_withdrawal_finish.lock().unwrap() = Some(Box::new(end));
                     }
                     "takeover" => {
-                        // Read by the completion, after the request was stored.
-                        let repo = f.repo.clone();
-                        *f.repo.on_pending_read.lock().unwrap() = Some(Box::new(move || {
-                            end();
-                            let stored = repo.pending_withdrawals(None);
-                            for request in stored.now_or_never().unwrap().unwrap() {
-                                let done = repo.finish_withdrawal(&request, None);
-                                done.now_or_never().unwrap().unwrap().unwrap();
-                            }
-                        }));
+                        finish_elsewhere(&f, end);
                     }
                     _ => {}
                 }
@@ -616,6 +621,33 @@ async fn an_operator_withdrawal_ends_with_its_turn() {
         assert_eq!(status, StatusCode::OK);
         assert!(!stored(&f, row.mitigation_id).await.is_active());
         assert_eq!(installed(&f).await, 0);
+    }
+}
+
+/// Another controller completes the stored request before this one reads it
+/// back. In an ended turn "no longer pending" is not this controller's answer.
+#[tokio::test]
+async fn an_operator_withdrawal_finished_elsewhere_is_not_a_conflict_after_its_turn() {
+    for lost in [false, true] {
+        let f = api();
+        ban(&f, "b1").await;
+        let row = only_row(&f).await;
+        let end = lose(&f, true);
+        finish_elsewhere(&f, move || {
+            if lost {
+                end();
+            }
+        });
+        let path = format!("/v1/mitigations/{}/withdraw", row.mitigation_id);
+        let body = json!({"operator_id": "alice", "reason": "over"});
+        let (status, answer) = post(&f, &path, &body).await;
+        let expected = if lost {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(status, expected, "{answer}");
+        assert_eq!(f.speaker.all_deletes(), 0);
     }
 }
 

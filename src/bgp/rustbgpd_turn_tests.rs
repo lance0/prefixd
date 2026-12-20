@@ -769,29 +769,24 @@ async fn an_add_lifetime_is_exclusive_and_never_grows() {
     let policy_end = now + 30 * second;
     let scene = Scene::new(second);
     let add = Mutation::Add(AddAuth::new(&scene.turn, scene.expires_at, &scene.clock));
-    assert_eq!(add.check(now, policy_end), Ok(now + second));
+    let check = |mutation, end| Attempts::new(mutation).check(end);
+    assert_eq!(check(add, policy_end), Ok(now + second));
     let moment = chrono::TimeDelta::milliseconds(1);
     scene.clock.set(scene.expires_at - moment);
-    assert_eq!(
-        add.check(now, policy_end),
-        Ok(now + Duration::from_millis(1))
-    );
+    assert_eq!(check(add, policy_end), Ok(now + Duration::from_millis(1)));
     scene.clock.set(scene.expires_at);
-    assert_eq!(add.check(now, policy_end), Err(Stop::Expired));
+    assert_eq!(check(add, policy_end), Err(Stop::Expired));
     let delete = Mutation::Delete(&scene.turn);
-    assert_eq!(delete.check(now, policy_end), Ok(policy_end));
-    assert_eq!(delete.check(policy_end, policy_end), Err(Stop::Budget));
+    assert_eq!(check(delete, policy_end), Ok(policy_end));
+    assert_eq!(check(delete, now), Err(Stop::Budget));
 
-    // A lifetime of centuries is capped before it is added to an `Instant`.
+    // A lifetime of centuries does not overflow an `Instant`.
     let forever = AddAuth::new(
         &scene.turn,
         chrono::DateTime::<chrono::Utc>::MAX_UTC,
         &scene.clock,
     );
-    assert_eq!(
-        Mutation::Add(forever).check(now, policy_end),
-        Ok(policy_end)
-    );
+    assert_eq!(check(Mutation::Add(forever), policy_end), Ok(policy_end));
 
     // One second left when the call starts; then the clock steps back an hour.
     scene
@@ -805,4 +800,22 @@ async fn an_add_lifetime_is_exclusive_and_never_grows() {
         .await;
     assert_eq!(stop, Err(Stop::Expired));
     assert!(now.elapsed() <= second + Duration::from_millis(2));
+
+    // Also when the first attempt had less time than the mitigation: 40 s left,
+    // 20 s spent under a 30 s budget, and only 20 s more after the step.
+    let scene = Scene::new(40 * second);
+    let add = Mutation::Add(AddAuth::new(&scene.turn, scene.expires_at, &scene.clock));
+    let mut attempts = Attempts::new(add);
+    let start = tokio::time::Instant::now();
+    let first = attempts.prepare(start + 30 * second, tokio::time::sleep(20 * second));
+    first.await.unwrap();
+    scene.clock.advance(-chrono::TimeDelta::hours(1));
+    let retry = attempts.prepare(start + 50 * second, std::future::pending::<()>());
+    assert_eq!(retry.await, Err(Stop::Expired));
+    let elapsed = start.elapsed();
+    assert!(elapsed >= 40 * second, "{elapsed:?}");
+    assert!(
+        elapsed <= 40 * second + Duration::from_millis(2),
+        "{elapsed:?}"
+    );
 }
