@@ -350,8 +350,10 @@ Unsupported or inconsistent attributes fail observation; neither reader drops an
 unknown selector or action. A guarded rule of any other owner is excluded from
 the ordinary reader and appears in the guarded inventory only as an occupied key
 whose match still counts for victim overlap; prefixd never deletes it. Guarded
-window issuance and renewal require the controller fence, independently of
-ordinary lease renewal.
+window issuance and deletion require an active controller fence, independently
+of ordinary lease renewal. Adds and renewals check the controller turn that
+selected their rows and an add's row expiry before every probe and dispatch; a
+shared renewal stays authorized while any renewed row is live.
 
 A diversion's [return leg](../how-to/scrubber-diversion.md#add-a-symmetric-return-leg)
 is a guarded rule with no destination component and exactly one standard

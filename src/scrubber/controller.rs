@@ -801,6 +801,7 @@ impl ScrubberController {
         };
         rule.validate()?;
         let return_rule = derive_return(&rule, profile.return_leg.as_ref())?;
+        let now = state.clock.now();
         Ok(Diversion {
             id: Uuid::new_v4(),
             controller_incarnation: self.incarnation,
@@ -809,8 +810,8 @@ impl ScrubberController {
             customer_id: context.customer_id,
             profile: profile.snapshot(),
             rule,
-            created_at: Utc::now(),
-            expires_at: Utc::now() + chrono::Duration::seconds(req.ttl_seconds.into()),
+            created_at: now,
+            expires_at: now + chrono::Duration::seconds(req.ttl_seconds.into()),
             actor: actor.into(),
             reason: req.reason.clone(),
             dry_run: state.settings.mode == OperationMode::DryRun,
@@ -1068,7 +1069,7 @@ impl ScrubberController {
                 .profiles
                 .get(&row.profile.id)
                 .is_some_and(ProfileState::eligible)
-            && row.expires_at > Utc::now()
+            && row.expires_at > state.clock.now()
             && Self::profile(state, &row.profile.id).is_ok_and(|p| {
                 p.snapshot() == row.profile
                     && Self::scope_agrees(state, p, &row.rule).unwrap_or(false)
@@ -1092,10 +1093,14 @@ impl ScrubberController {
     /// `Standby` means that `turn` ended, and nothing more may be done in it. The
     /// caller checks `turn` before this, and again before it uses the result. In
     /// between it is checked after every wait for the database or the customer
-    /// inventory, before an owner's window is opened, and before its renewal and
-    /// adds start.
-    /// Nothing checks it between two deletes, between a renewal and the adds
-    /// after it, between two adds, or before the reads that follow them.
+    /// inventory, before an owner's window is opened, and after every guarded
+    /// add and renewal, including a failed one, before any read-back or export
+    /// read. A renewal that expires at the owner filter or up to the end of the
+    /// renewal call is left for the next pass's ordinary lifetime withdrawal
+    /// without failing or latching the profile; a failure while any renewed row
+    /// is still live fails its rows and adds as before.
+    /// Deletes name the exact rule and revision, windows are bounded authority
+    /// spent only by checked calls, and reads change nothing.
     async fn reconcile(
         &self,
         state: &AppState,
@@ -1339,32 +1344,59 @@ impl ScrubberController {
                 .profiles
                 .get(&profile)
                 .is_some_and(ProfileState::eligible);
-            for &index in adds.iter().chain(&renewals) {
-                if !eligible || rows[index].expires_at <= Utc::now() {
+            let now = state.clock.now();
+            if !eligible {
+                for &index in adds.iter().chain(&renewals) {
                     failures[index] = conflict(
                         "scrubber readiness or diversion lifetime expired before mutation",
                     );
                 }
+            } else {
+                for &index in &adds {
+                    if rows[index].expires_at <= now {
+                        failures[index] = conflict(
+                            "scrubber readiness or diversion lifetime expired before mutation",
+                        );
+                    }
+                }
             }
-            renewals.retain(|&index| failures[index].is_none());
+            renewals.retain(|&index| failures[index].is_none() && rows[index].expires_at > now);
             adds.retain(|&index| failures[index].is_none());
             // The owner's rules share one generation and one lease deadline.
+            // A shared renewal stays authorized while any renewed row is live.
             let generation = renewals.first().and_then(|&index| rows[index].generation);
             let uniform = renewals
                 .iter()
                 .all(|&index| rows[index].generation == generation);
             if let (Some(generation), true) = (generation, uniform) {
+                let expires_at = renewals
+                    .iter()
+                    .map(|&index| rows[index].expires_at)
+                    .max()
+                    .unwrap_or_else(|| state.clock.now());
+                let auth = AddAuth::new(turn, expires_at, state.clock.as_ref());
                 match speaker
-                    .renew_guarded(&owner, generation, window, WINDOW_SECONDS)
+                    .renew_guarded(&owner, generation, window, WINDOW_SECONDS, auth)
                     .await
                 {
                     Ok(_) => mutated.extend(&renewals),
+                    Err(PrefixdError::Standby) => {
+                        Self::ensure_epoch(runtime, turn)?;
+                        return Err(PrefixdError::Standby);
+                    }
                     Err(error) => {
-                        tracing::warn!(code = %error.status_code(), "scrubber renewal failed");
-                        for &index in renewals.iter().chain(&adds) {
-                            failures[index] = conflict("guarded renewal failed");
+                        Self::ensure_epoch(runtime, turn)?;
+                        let now = state.clock.now();
+                        if renewals.iter().all(|&index| rows[index].expires_at <= now) {
+                            // No renewed row is live. The next pass deletes these
+                            // rows by exact rule and revision; adds may still run.
+                        } else {
+                            tracing::warn!(code = %error.status_code(), "scrubber renewal failed");
+                            for &index in renewals.iter().chain(&adds) {
+                                failures[index] = conflict("guarded renewal failed");
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
             } else if !renewals.is_empty() {
@@ -1380,7 +1412,8 @@ impl ScrubberController {
                 let row = &rows[index];
                 let (mut generation, mut failure) = (None, None);
                 for leg in row.return_rule.iter().chain([&row.rule]) {
-                    match speaker.add_guarded(leg, window, WINDOW_SECONDS).await {
+                    let auth = AddAuth::new(turn, row.expires_at, state.clock.as_ref());
+                    match speaker.add_guarded(leg, window, WINDOW_SECONDS, auth).await {
                         Ok(added) if generation.is_none_or(|first| first == added) => {
                             generation = Some(added);
                         }
@@ -1388,7 +1421,12 @@ impl ScrubberController {
                             failure = conflict("diversion legs report different lease generations");
                             break;
                         }
+                        Err(PrefixdError::Standby) => {
+                            Self::ensure_epoch(runtime, turn)?;
+                            return Err(PrefixdError::Standby);
+                        }
                         Err(error) => {
+                            Self::ensure_epoch(runtime, turn)?;
                             failure = Some(error);
                             break;
                         }
