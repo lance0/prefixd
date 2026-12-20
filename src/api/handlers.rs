@@ -1712,8 +1712,9 @@ async fn complete_unban_targets(
                 tracing::warn!(mitigation_id = %request.mitigation_id, %error,
                     "detector unban delete failed; it and the rest stay pending");
                 failure = Some(PrefixdError::WithdrawalIncomplete(format!(
-                    "{completed} of {} deletes completed; the rest are pending: {error}",
-                    requests.len()
+                    "{completed} of {} deletes completed; the rest are pending: {}",
+                    requests.len(),
+                    error.public_message()
                 )));
                 break;
             }
@@ -1864,7 +1865,7 @@ async fn audit_refusal(
         (grant.actor_type(), grant.actor_id()),
         outcome.as_str(),
         &guardrail,
-        &error.to_string(),
+        &error.public_message(),
         stored,
     );
     if let Err(audit_error) = state.repo.insert_audit(&entry).await {
@@ -2519,7 +2520,7 @@ async fn admit_ban(
             if matches!(e, PrefixdError::NoPlaybookFound(_)) {
                 trace.outcome = Some(EventOutcomeRecord::new(
                     EventOutcome::NoPlaybook,
-                    Some(e.to_string()),
+                    Some(e.public_message()),
                     Vec::new(),
                 ));
             } else {
@@ -2553,6 +2554,7 @@ async fn admit_ban(
     let mut rules = Vec::with_capacity(decision.intents.len());
     let mut first_error = None;
     let mut first_later_server_error = None;
+    let mut database_rule_failures = Vec::new();
     let mut created_any = false;
     for (intent, owner) in decision.intents.into_iter().zip(owners) {
         let scope = intent.match_criteria.clone();
@@ -2702,6 +2704,13 @@ async fn admit_ban(
                 if let PrefixdError::RetiredAtAdmission(message) = &error {
                     trace.retired.get_or_insert_with(|| message.clone());
                 }
+                let public_reason = error.public_message();
+                if matches!(
+                    error,
+                    PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded
+                ) {
+                    database_rule_failures.push(error.to_string());
+                }
                 if matches!(
                     error,
                     PrefixdError::GuardrailViolation(GuardrailError::LifetimeCapExceeded { .. })
@@ -2746,7 +2755,7 @@ async fn admit_ban(
                                 "quota_type": quota_type,
                                 "current": current,
                                 "max": max,
-                                "reason": error.to_string(),
+                                "reason": public_reason.clone(),
                             }),
                         );
                         if turn.ensure().is_ok()
@@ -2766,7 +2775,7 @@ async fn admit_ban(
                     action_type,
                     quota_type,
                     mitigation_id: None,
-                    reason: Some(error.to_string()),
+                    reason: Some(public_reason),
                     announcement_outcome: None,
                 });
                 if first_error.is_none() {
@@ -2801,6 +2810,9 @@ async fn admit_ban(
                 .inc();
         }
         return Err(AppError(error));
+    }
+    for full_error in database_rule_failures {
+        tracing::error!(error = %full_error, "event rule rejected: database request failed");
     }
 
     trace.outcome = Some(EventOutcomeRecord::new(
@@ -4098,7 +4110,7 @@ pub async fn ingest_events_batch(
                 status: "rejected".to_string(),
                 mitigation_id: None,
                 mitigation_ids: Vec::new(),
-                error: Some(err.to_string()),
+                error: Some(err.public_message()),
             });
             continue;
         }
@@ -4143,6 +4155,7 @@ pub async fn ingest_events_batch(
             }
             Err(AppError(err)) => {
                 rejected += 1;
+                log_database_error(&err, "batch event");
                 results.push(BatchEventResult {
                     announcement_outcome: None,
                     index,
@@ -4150,7 +4163,7 @@ pub async fn ingest_events_batch(
                     status: "rejected".to_string(),
                     mitigation_id: None,
                     mitigation_ids: Vec::new(),
-                    error: Some(err.to_string()),
+                    error: Some(err.public_message()),
                 });
             }
         }
@@ -4194,13 +4207,25 @@ pub async fn require_active_controller(
 
 // Error handling
 
+/// Logs a database failure once, where its public text replaces it in an
+/// answer. The display text stays in the log for diagnosis.
+pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
+    if matches!(
+        error,
+        PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded
+    ) {
+        tracing::error!(error = %error, %context, "database request failed");
+    }
+}
+
 pub(crate) struct AppError(pub(crate) PrefixdError);
 
 impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
         let status = self.0.status_code();
+        log_database_error(&self.0, "request");
         let body = Json(ErrorResponse {
-            error: self.0.to_string(),
+            error: self.0.public_message(),
             event_outcome: match &self.0 {
                 PrefixdError::DuplicateEvent { outcome, .. } => Some(outcome.clone()),
                 _ => None,

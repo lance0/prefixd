@@ -181,6 +181,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Database failures no longer show database details in API answers.** When
+  the database could not complete a request, the answer now says so and asks
+  you to check the current state before retrying, instead of returning the
+  database's own error text. The full error stays in the controller log. This
+  also covers per-item errors in batch event, Alertmanager and webhook
+  responses.
 - **A blocked database no longer gets a fresh five seconds for each step of
   an operator withdrawal or lifetime extension.** Each bulk withdrawal item
   has its own budget. Speaker calls and commit acknowledgments can still take

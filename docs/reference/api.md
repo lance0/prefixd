@@ -4265,6 +4265,14 @@ Structured errors follow this format:
 
 `retry_after_seconds` is only present for rate-limit responses.
 
+When the database could not complete a request, `error` is the fixed message:
+
+```
+The database could not complete the request; check the current state before retrying.
+```
+
+The database's own error text stays in the controller log. Check current mitigations, events and audit entries before retrying. Per-item errors in batch event, Alertmanager and webhook responses use the same fixed message.
+
 Some handlers intentionally return status-only errors (no JSON body), especially for simple auth/CRUD failures.
 
 ### Common Error Codes

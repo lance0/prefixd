@@ -205,20 +205,23 @@ async fn check_health_status(
                 error: None,
             },
         ),
-        Some(Err(e)) => (
-            vec![],
-            ComponentHealth {
-                status: "error".to_string(),
-                error: Some(e.to_string()),
-            },
-        ),
+        Some(Err(e)) => {
+            super::log_database_error(&e, "health peer observation");
+            (
+                vec![],
+                ComponentHealth {
+                    status: "error".to_string(),
+                    error: Some(e.public_message()),
+                },
+            )
+        }
     };
 
     let (active, db_status, db_error) = match state.repo.count_active_global().await {
         Ok(count) => (count, "connected".to_string(), false),
         Err(e) => {
             tracing::warn!(error = %e, "database health check failed");
-            (0, format!("error: {}", e), true)
+            (0, format!("error: {}", e.public_message()), true)
         }
     };
 

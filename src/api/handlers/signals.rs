@@ -613,13 +613,14 @@ async fn process_alertmanager_alert(
                 }),
                 Err(AppError(e)) => {
                     *retry |= e.status_code().is_server_error();
+                    super::log_database_error(&e, "alertmanager alert");
                     Err(AlertmanagerAlertResult {
                         announcement_outcome: None,
                         index,
                         status: "error".to_string(),
                         event_id: None,
                         mitigation_id: None,
-                        error: Some(e.to_string()),
+                        error: Some(e.public_message()),
                     })
                 }
             }
@@ -643,13 +644,14 @@ async fn process_alertmanager_alert(
             }),
             Err(AppError(e)) => {
                 *retry |= e.status_code().is_server_error();
+                super::log_database_error(&e, "alertmanager alert");
                 Err(AlertmanagerAlertResult {
                     announcement_outcome: None,
                     index,
                     status: "error".to_string(),
                     event_id: None,
                     mitigation_id: None,
-                    error: Some(e.to_string()),
+                    error: Some(e.public_message()),
                 })
             }
         },
@@ -1387,13 +1389,14 @@ async fn ingest_webhook_inner(
                     Err(AppError(e)) => {
                         failed += 1;
                         retry |= e.status_code().is_server_error();
+                        super::log_database_error(&e, "webhook event");
                         results.push(WebhookEventResult {
                             announcement_outcome: None,
                             index,
                             status: "error".into(),
                             event_id: None,
                             mitigation_id: None,
-                            error: Some(e.to_string()),
+                            error: Some(e.public_message()),
                         });
                     }
                 },
@@ -1423,13 +1426,14 @@ async fn ingest_webhook_inner(
                     Err(AppError(e)) => {
                         failed += 1;
                         retry |= e.status_code().is_server_error();
+                        super::log_database_error(&e, "webhook event");
                         results.push(WebhookEventResult {
                             announcement_outcome: None,
                             index,
                             status: "error".into(),
                             event_id: None,
                             mitigation_id: None,
-                            error: Some(e.to_string()),
+                            error: Some(e.public_message()),
                         });
                     }
                 },
