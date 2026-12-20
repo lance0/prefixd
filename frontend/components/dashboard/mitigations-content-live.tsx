@@ -607,7 +607,17 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
     if (session !== bulkSession.current) return false
 
     if (result.outcome === "not_saved") {
-      setBulkWithdrawError(result.error)
+      if (nextCurrent.size > 0) {
+        const next = new Map(nextCurrent)
+
+        for (const id of idsToSend) next.set(id, { kind: "failed", error: result.error })
+
+        applyBulkOutcomes(next)
+        finishBulk(next, "final")
+      } else {
+        setBulkWithdrawError(result.error)
+      }
+
       scheduleBulkRecovery(bulkOutcomesRef.current, session)
 
       return false

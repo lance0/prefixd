@@ -45,7 +45,7 @@ struct Cli {
     session_cookie: Option<String>,
 
     /// Output format
-    #[arg(short, long, default_value = "table")]
+    #[arg(short, long, global = true, default_value = "table")]
     format: OutputFormat,
 
     #[command(subcommand)]
@@ -1886,7 +1886,7 @@ async fn cmd_mitigations(
         }
 
         MitigationCommands::Withdraw { id, reason, .. } => {
-            cmd_withdraw_mitigation(client, &id, reason).await?;
+            cmd_withdraw_mitigation(client, &id, reason, format).await?;
         }
     }
 
@@ -1920,6 +1920,7 @@ async fn cmd_withdraw_mitigation(
     client: &Client,
     id: &str,
     reason: String,
+    format: OutputFormat,
 ) -> Result<(), CliError> {
     let path = format!("/v1/mitigations/{id}/withdraw");
     let body = serde_json::json!({ "reason": reason });
@@ -1967,7 +1968,14 @@ async fn cmd_withdraw_mitigation(
             answer["operation_id"].as_str(),
         ) {
             (reqwest::StatusCode::OK, Some("withdrawn" | "expired"), None) => {
-                println!("Withdrawn mitigation {}", human_text(id));
+                match format {
+                    OutputFormat::Json => {
+                        println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                    }
+                    OutputFormat::Table => {
+                        println!("Withdrawn mitigation {}", human_text(id));
+                    }
+                }
                 return Ok(());
             }
             (
@@ -1975,6 +1983,9 @@ async fn cmd_withdraw_mitigation(
                 Some(last @ ("active" | "escalated")),
                 Some(operation),
             ) if answer["withdrawal"] == "pending" && uuid::Uuid::parse_str(operation).is_ok() => {
+                if matches!(format, OutputFormat::Json) {
+                    println!("{}", serde_json::to_string_pretty(&answer).unwrap());
+                }
                 return Err(CliError::failure(format!(
                     "withdrawal pending for {} (operation_id {operation}). Saved; prefixd retries until completion. Don't create the rule again. Last known status: {last}.",
                     human_text(id)
@@ -4088,7 +4099,9 @@ mod tests {
     ) -> (Result<(), CliError>, Vec<String>) {
         let (base, requests, server) = one_response_server(status, body).await;
         let client = Client::new(base, None).unwrap();
-        let result = cmd_withdraw_mitigation(&client, id, "false positive".into()).await;
+        let result =
+            cmd_withdraw_mitigation(&client, id, "false positive".into(), OutputFormat::Table)
+                .await;
         server.abort();
         let _ = server.await;
         (result, requests.lock().unwrap().clone())
@@ -4223,7 +4236,8 @@ mod tests {
             // The entire POST arrived, but the client receives no response.
         });
         let client = Client::new(format!("http://{addr}"), None).unwrap();
-        let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+        let result =
+            cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into(), OutputFormat::Table).await;
         server.await.unwrap();
         let message = cli_error(result, 3);
         assert!(message.contains("request failed"), "{message}");
@@ -4249,7 +4263,9 @@ mod tests {
             let (base, server) =
                 body_response_server(status, reason, raw, content_length, false).await;
             let client = Client::new(base, None).unwrap();
-            let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+            let result =
+                cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into(), OutputFormat::Table)
+                    .await;
             server.abort();
             let _ = server.await;
             let message = cli_error(result, expected_exit);
@@ -4307,7 +4323,9 @@ mod tests {
             let (base, server) =
                 body_response_server(status, reason, b"raw-server-detail", 100, false).await;
             let client = Client::new(base, None).unwrap();
-            let result = cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into()).await;
+            let result =
+                cmd_withdraw_mitigation(&client, WITHDRAW_ID, "over".into(), OutputFormat::Table)
+                    .await;
             server.abort();
             let message = cli_error(result, exit);
             assert!(!message.contains("raw-server-detail") && !message.contains("not saved"));

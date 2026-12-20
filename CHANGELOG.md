@@ -150,6 +150,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`prefixdctl mitigations withdraw -f json` prints the withdrawal answer as JSON.**
+  A pending answer includes the operation ID and still exits with status 1.
+- **Detector bans now report the standard database error** when the controller
+  cannot confirm a withdrawal commit. The response remains `503`.
 - **Repeated destination ports count once** in new detector and manual rules,
   previews and the web form. Repeats no longer use up the port limit or appear
   twice on the speaker. Events keep the list as the detector sent it. The

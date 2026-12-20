@@ -106,6 +106,9 @@ export function useWithdrawalCache() {
   return (patches: Map<string, WithdrawalPatch>, revalidate: boolean) => {
     const patch = (row: api.Mitigation) => patches.get(row.mitigation_id)?.(row) ?? row
 
+    // A read started before the withdrawal cannot answer its revalidation.
+    if (revalidate) api.invalidateMitigationRequestCache()
+
     return Promise.allSettled([
       mutate<api.MitigationsResponse>(
         (key) => key === "mitigations" || (Array.isArray(key) && key[0] === "mitigations"),
