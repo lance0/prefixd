@@ -286,6 +286,9 @@ pub struct AlertmanagerAlertResult {
     /// Error message (if processing failed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Unmet thresholds for `awaiting_corroboration` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Present when a ban created or extended at least one rule and another one
     /// failed with a server error. Says how many, and what a resend does.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,7 +382,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     tag = "signals",
     request_body = AlertmanagerWebhookPayload,
     responses(
-        (status = 200, description = "Alerts processed", body = AlertmanagerWebhookResponse),
+        (status = 200, description = "Alerts processed. Items awaiting_corroboration include a reason", body = AlertmanagerWebhookResponse),
         (status = 503, description = "A ban or unban encountered a server error; per-alert results identify it and a resend is safe", body = AlertmanagerWebhookResponse),
         (status = 400, description = "Malformed payload"),
         (status = 401, description = "Authentication required"),
@@ -437,9 +440,18 @@ async fn ingest_alertmanager_inner(
                 processed += 1;
                 results.push(result);
             }
-            Err(result) => {
+            Err(message) => {
                 failed += 1;
-                results.push(result);
+                results.push(AlertmanagerAlertResult {
+                    announcement_outcome: None,
+                    index,
+                    status: "error".into(),
+                    event_id: None,
+                    mitigation_id: None,
+                    error: Some(message),
+                    reason: None,
+                    warning: None,
+                });
             }
         }
     }
@@ -465,66 +477,22 @@ async fn ingest_alertmanager_inner(
     ))
 }
 
-/// Process a single Alertmanager alert, returning Ok for success or Err for
-/// failure — both carry the per-alert result.
+/// Return the processed alert or its public error message.
 async fn process_alertmanager_alert(
     state: &Arc<AppState>,
     grant: &SourceGrant,
     alert: &AlertmanagerAlert,
     index: usize,
     retry: &mut bool,
-) -> Result<AlertmanagerAlertResult, AlertmanagerAlertResult> {
-    // Extract vector
-    let vector_str = match extract_vector(&alert.labels) {
-        Some(v) => v,
-        None => {
-            return Err(AlertmanagerAlertResult {
-                announcement_outcome: None,
-                index,
-                status: "error".to_string(),
-                event_id: None,
-                mitigation_id: None,
-                error: Some(
-                    "missing vector: neither labels.vector nor labels.alertname present".into(),
-                ),
-                warning: None,
-            });
-        }
-    };
-
-    // Parse vector
+) -> Result<AlertmanagerAlertResult, String> {
+    let vector_str = extract_vector(&alert.labels)
+        .ok_or("missing vector: neither labels.vector nor labels.alertname present")?;
     let vector: AttackVector = vector_str.parse().unwrap_or(AttackVector::Unknown);
 
-    // Extract victim IP
-    let victim_ip = match extract_victim_ip(&alert.labels) {
-        Some(ip) => ip,
-        None => {
-            return Err(AlertmanagerAlertResult {
-                announcement_outcome: None,
-                index,
-                status: "error".to_string(),
-                event_id: None,
-                mitigation_id: None,
-                error: Some(
-                    "missing victim_ip: neither labels.victim_ip nor labels.instance present"
-                        .into(),
-                ),
-                warning: None,
-            });
-        }
-    };
-
-    // Validate IP
+    let victim_ip = extract_victim_ip(&alert.labels)
+        .ok_or("missing victim_ip: neither labels.victim_ip nor labels.instance present")?;
     if victim_ip.parse::<IpAddr>().is_err() {
-        return Err(AlertmanagerAlertResult {
-            announcement_outcome: None,
-            index,
-            status: "error".to_string(),
-            event_id: None,
-            mitigation_id: None,
-            error: Some(format!("invalid IP address: '{}'", victim_ip)),
-            warning: None,
-        });
+        return Err(format!("invalid IP address: '{victim_ip}'"));
     }
 
     // Extract optional fields
@@ -542,45 +510,23 @@ async fn process_alertmanager_alert(
 
     // Source ports matter only for a ban; a bad annotation never blocks an unban.
     let top_src_ports = match alert.annotations.get("top_src_ports") {
-        Some(raw) if action == "ban" => match parse_port_list(raw) {
-            Some(ports) => Some(ports),
-            None => {
-                return Err(AlertmanagerAlertResult {
-                    announcement_outcome: None,
-                    index,
-                    status: "error".to_string(),
-                    event_id: None,
-                    mitigation_id: None,
-                    error: Some(format!(
-                        "invalid annotations.top_src_ports: '{raw}' (expected comma-separated ports)"
-                    )),
-                    warning: None,
-                });
-            }
-        },
+        Some(raw) if action == "ban" => Some(parse_port_list(raw).ok_or_else(|| {
+            format!("invalid annotations.top_src_ports: '{raw}' (expected comma-separated ports)")
+        })?),
         _ => None,
     };
 
-    let invalid_identity = |message: &str| AlertmanagerAlertResult {
-        announcement_outcome: None,
-        index,
-        status: "error".into(),
-        event_id: None,
-        mitigation_id: None,
-        error: Some(message.into()),
-        warning: None,
-    };
     let fingerprint = alert
         .fingerprint
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .ok_or_else(|| invalid_identity("fingerprint is required and must not be blank"))?;
+        .ok_or("fingerprint is required and must not be blank")?;
     let timestamp = alert
         .starts_at
         .as_deref()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|timestamp| timestamp.with_timezone(&Utc))
-        .ok_or_else(|| invalid_identity("startsAt is required and must be an RFC3339 timestamp"))?;
+        .ok_or("startsAt is required and must be an RFC3339 timestamp")?;
     // One identity for firing/resolved, independent of timestamp spelling.
     let external_event_id = format!(
         "{fingerprint}:{}",
@@ -619,20 +565,13 @@ async fn process_alertmanager_alert(
                     event_id: Some(resp.event_id),
                     mitigation_id: resp.mitigation_id,
                     error: None,
+                    reason: resp.reason,
                     warning: resp.warning,
                 }),
                 Err(AppError(e)) => {
                     *retry |= e.status_code().is_server_error();
                     super::log_database_error(&e, "alertmanager alert");
-                    Err(AlertmanagerAlertResult {
-                        announcement_outcome: None,
-                        index,
-                        status: "error".to_string(),
-                        event_id: None,
-                        mitigation_id: None,
-                        error: Some(e.public_message()),
-                        warning: None,
-                    })
+                    Err(e.public_message())
                 }
             }
         }
@@ -644,6 +583,7 @@ async fn process_alertmanager_alert(
                 event_id: Some(resp.event_id),
                 mitigation_id: resp.mitigation_id,
                 error: None,
+                reason: resp.reason,
                 warning: resp.warning,
             }),
             Err(AppError(PrefixdError::DuplicateEvent { .. })) => Ok(AlertmanagerAlertResult {
@@ -653,20 +593,13 @@ async fn process_alertmanager_alert(
                 event_id: None,
                 mitigation_id: None,
                 error: None,
+                reason: None,
                 warning: None,
             }),
             Err(AppError(e)) => {
                 *retry |= e.status_code().is_server_error();
                 super::log_database_error(&e, "alertmanager alert");
-                Err(AlertmanagerAlertResult {
-                    announcement_outcome: None,
-                    index,
-                    status: "error".to_string(),
-                    event_id: None,
-                    mitigation_id: None,
-                    error: Some(e.public_message()),
-                    warning: None,
-                })
+                Err(e.public_message())
             }
         },
     }
@@ -888,7 +821,7 @@ fn classify_fastnetmon(
     tag = "signals",
     request_body = FastNetMonPayload,
     responses(
-        (status = 202, description = "Event accepted. A total-hostgroup unban whose `attack_uuid` matches no ban from this source answers `no_active_mitigation` with the nil `event_id`; it is not persisted", body = EventResponse),
+        (status = 202, description = "Event processed. A ban awaiting_corroboration includes a reason. A total-hostgroup unban whose `attack_uuid` matches no ban from this source answers `no_active_mitigation` with the nil `event_id`; it is not persisted", body = EventResponse),
         (status = 400, description = "Malformed payload, an unsupported `alert_scope`, or a total-hostgroup ban without exactly one network or with malformed counters"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
@@ -1207,6 +1140,9 @@ pub struct WebhookEventResult {
     pub mitigation_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Unmet thresholds for `awaiting_corroboration` only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// Partial destination coverage, policy omissions or unconfirmed admissions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -1228,7 +1164,7 @@ pub struct WebhookResponse {
     params(("name" = String, Path, description = "Adapter name as configured in correlation.yaml")),
     request_body(content = serde_json::Value, description = "Arbitrary JSON payload mapped via the adapter's JSONPath fields"),
     responses(
-        (status = 200, description = "Events processed", body = WebhookResponse),
+        (status = 200, description = "Events processed. Items awaiting_corroboration include a reason", body = WebhookResponse),
         (status = 503, description = "A ban or unban encountered a server error; per-event results identify it. Stable source IDs preserve retry identity", body = WebhookResponse),
         (status = 400, description = "Malformed payload or no mappable events"),
         (status = 401, description = "HMAC/bearer verification failed"),
@@ -1379,6 +1315,7 @@ async fn ingest_webhook_inner(
                     event_id: None,
                     mitigation_id: None,
                     error: Some(e.to_string()),
+                    reason: None,
                     warning: None,
                 });
             }
@@ -1392,9 +1329,11 @@ async fn ingest_webhook_inner(
                     event_id: None,
                     mitigation_id: None,
                     error: Some(format!(
-                        "adapter '{}': an unban from an HMAC adapter needs fields.source_id to resolve to an ID",
+                        "adapter '{}': an unban from an HMAC adapter needs \
+                         fields.source_id to resolve to an ID",
                         adapter.name
                     )),
+                    reason: None,
                     warning: None,
                 });
             }
@@ -1410,6 +1349,7 @@ async fn ingest_webhook_inner(
                             event_id: Some(resp.event_id),
                             mitigation_id: resp.mitigation_id,
                             error: None,
+                            reason: resp.reason,
                             warning: resp.warning,
                         });
                     }
@@ -1425,6 +1365,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
+                            reason: None,
                             warning: None,
                         });
                     }
@@ -1440,6 +1381,7 @@ async fn ingest_webhook_inner(
                             event_id: Some(resp.event_id),
                             mitigation_id: resp.mitigation_id,
                             error: None,
+                            reason: resp.reason,
                             warning: resp.warning,
                         });
                     }
@@ -1453,6 +1395,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: None,
+                            reason: None,
                             warning: None,
                         });
                     }
@@ -1468,6 +1411,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
+                            reason: None,
                             warning: None,
                         });
                     }

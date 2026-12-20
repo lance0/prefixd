@@ -267,7 +267,7 @@ impl Playbooks {
     }
 
     fn validate_steps(&self) -> Result<()> {
-        let errors = self.prefix_scope_errors();
+        let errors = self.playbook_errors();
         anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
         for (i, playbook) in self.playbooks.iter().enumerate() {
             for (j, step) in playbook.steps.iter().enumerate() {
@@ -411,13 +411,29 @@ impl Playbooks {
         errors
     }
 
-    /// ADR 033 prefix playbook shape, enforced by load, save and the API alike:
-    /// one police or discard step for udp_flood, syn_flood or ack_flood, or one
-    /// `rules` step of source-port police rules for udp_amplification. Only UDP
-    /// police may run without a destination port.
-    fn prefix_scope_errors(&self) -> Vec<String> {
+    /// Playbook-level checks shared by load, save and the API.
+    fn playbook_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for (i, pb) in self.playbooks.iter().enumerate() {
+            if let Some(overrides) = &pb.correlation {
+                if overrides.min_sources == Some(0) {
+                    errors.push(format!(
+                        "playbook[{i}] ({:?}): correlation.min_sources must be >= 1",
+                        pb.name
+                    ));
+                }
+                if overrides
+                    .confidence_threshold
+                    .is_some_and(|v| !(0.0..=1.0).contains(&v))
+                {
+                    errors.push(format!(
+                        "playbook[{i}] ({:?}): correlation.confidence_threshold must be finite and between 0.0 and 1.0",
+                        pb.name
+                    ));
+                }
+            }
+
+            // ADR 033: only UDP police may run without a destination port.
             if pb.match_criteria.scope != EventScope::Prefix {
                 continue;
             }
@@ -565,7 +581,7 @@ impl Playbooks {
             return errors;
         }
 
-        errors.extend(self.prefix_scope_errors());
+        errors.extend(self.playbook_errors());
         for (i, pb) in self.playbooks.iter().enumerate() {
             let ctx = format!("playbook[{}] ({:?})", i, pb.name);
 
@@ -1036,6 +1052,46 @@ mod tests {
             playbooks: vec![valid_playbook()],
         };
         assert!(playbooks.unexecuted_steps_warnings().is_empty());
+    }
+
+    #[test]
+    fn playbook_correlation_bounds_apply_to_load_and_edit() {
+        for (field, value) in [
+            ("min_sources", "0"),
+            ("confidence_threshold", ".nan"),
+            ("confidence_threshold", ".inf"),
+            ("confidence_threshold", "-.inf"),
+            ("confidence_threshold", "-0.01"),
+            ("confidence_threshold", "1.01"),
+        ] {
+            let yaml = format!(
+                "playbooks: [{{name: edge, match: {{vector: udp_flood}}, \
+                 correlation: {{{field}: {value}}}, steps: [{{action: discard, ttl_seconds: 60}}]}}]"
+            );
+            let parsed: Playbooks = crate::config::parse_yaml(&yaml).unwrap();
+            for error in [
+                parsed.validate().join("; "),
+                Playbooks::from_yaml(&yaml).unwrap_err().to_string(),
+            ] {
+                assert!(
+                    error.contains("edge") && error.contains(field),
+                    "{yaml}: {error}"
+                );
+            }
+        }
+        for threshold in [0.0, 1.0] {
+            let mut playbook = valid_playbook();
+            playbook.correlation = Some(crate::correlation::PlaybookCorrelationOverride {
+                min_sources: Some(1),
+                confidence_threshold: Some(threshold),
+                ..Default::default()
+            });
+            let books = Playbooks {
+                playbooks: vec![playbook],
+            };
+            assert!(books.validate().is_empty());
+            Playbooks::from_yaml(&serde_saphyr::to_string(&books).unwrap()).unwrap();
+        }
     }
 
     #[test]

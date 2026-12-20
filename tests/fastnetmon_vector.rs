@@ -297,6 +297,19 @@ async fn ban_confidence_creates_a_mitigation_with_shipped_correlation() {
                 .await
                 .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if with_confidence {
+                assert_eq!(body["status"], "accepted", "{body}");
+                assert!(body.get("reason").is_none(), "{body}");
+            } else {
+                assert_eq!(body["status"], "awaiting_corroboration", "{body}");
+                assert_eq!(
+                    body["reason"],
+                    "No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.",
+                    "{body}"
+                );
+                assert!(body["mitigation_id"].is_null(), "{body}");
+                assert_eq!(body["mitigation_ids"], serde_json::json!([]), "{body}");
+            }
             assert_eq!(body["mitigation_id"].is_string(), with_confidence, "{body}");
             assert_eq!(
                 repo.count_active_global().await.unwrap(),
@@ -662,7 +675,12 @@ fn ban_does_not_retry_client_errors() {
 
 #[test]
 fn ban_logs_no_mitigation_for_a_202_without_an_id() {
-    for status in ["accepted", "accepted_no_mitigation", "accepted_no_playbook"] {
+    for status in [
+        "accepted",
+        "accepted_no_mitigation",
+        "accepted_no_playbook",
+        "awaiting_corroboration",
+    ] {
         let body = serde_json::json!({
             "status": status,
             "mitigation_id": serde_json::Value::Null,
@@ -679,6 +697,33 @@ fn ban_logs_no_mitigation_for_a_202_without_an_id() {
             run.log
         );
     }
+}
+
+/// A ban awaiting corroboration is a recorded non-mitigation: the script
+/// succeeds, sends once, and logs the reason without claiming SUCCESS.
+#[test]
+fn ban_awaiting_corroboration_logs_the_reason_without_mitigation() {
+    let reason = "No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.";
+    let body = serde_json::json!({
+        "event_id": "00000000-0000-4000-8000-000000000000",
+        "status": "awaiting_corroboration",
+        "reason": reason,
+        "mitigation_id": serde_json::Value::Null,
+        "mitigation_ids": [],
+    })
+    .to_string();
+    let outcome = format!("202|{body}");
+    let run = run_script("ban", "198.51.100.7", "", &[outcome.as_str()], &[]);
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.calls.len(), 1, "{}", run.log);
+    assert!(
+        run.log
+            .contains("NO_MITIGATION (202, status=awaiting_corroboration)"),
+        "{}",
+        run.log
+    );
+    assert!(run.log.contains(reason), "{}", run.log);
+    assert!(!run.log.contains("SUCCESS"), "{}", run.log);
 }
 
 #[test]

@@ -11,6 +11,7 @@ use prefixd::{
     api::create_test_router,
     bgp::MockAnnouncer,
     config::OperationMode,
+    correlation::PlaybookCorrelationOverride,
     db::{ListParams, MockRepository, RepositoryTrait},
     domain::{AttackEvent, AttackEventInput, EventOutcome},
 };
@@ -477,35 +478,164 @@ async fn prefix_rules_refusal_after_storage_is_a_guardrail_refusal_and_audited()
     assert_eq!(audit[0]["details"]["stored"], true);
 }
 
-#[tokio::test]
-async fn corroboration_not_met_is_recorded() {
+fn correlated(
+    overrides: Option<PlaybookCorrelationOverride>,
+) -> (Arc<AppState>, Arc<MockRepository>) {
     let repo = Arc::new(MockRepository::new());
     let mut settings = common::test_settings();
     settings.mode = OperationMode::Enforced;
     settings.correlation.enabled = true;
-    settings.correlation.min_sources = 2;
+    settings.guardrails.max_ports = 5;
+    let mut playbooks = common::test_playbooks();
+    playbooks.playbooks[0].correlation = overrides;
     let state = AppState::new(
         settings,
         common::test_inventory(),
-        common::test_playbooks(),
+        playbooks,
         repo.clone(),
         Arc::new(MockAnnouncer::new()),
         ".".into(),
     )
     .unwrap();
-    let (status, body) = post(&state, event("lonely", "203.0.113.10", "udp_flood")).await;
+    (state, repo)
+}
+
+async fn assert_waiting(state: &Arc<AppState>, input: Value, reason: &str) {
+    let external = input["event_id"].as_str().unwrap().to_owned();
+    let (status, body) = post(state, input).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    assert_eq!(body["status"], "accepted");
-    assert_eq!(body["mitigation_id"], Value::Null);
-    let row = listed(&state, "lonely").await;
-    assert_eq!(row["outcome"], "awaiting_corroboration");
-    assert!(
-        row["outcome_reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("corroboration not met: 1 source(s)")
+    assert_eq!(body["reason"], reason, "{body}");
+    assert_eq!(body["status"], "awaiting_corroboration");
+    assert_eq!(body.get("mitigation_id"), Some(&Value::Null));
+    assert_eq!(body["mitigation_ids"], json!([]));
+    for key in ["warning", "rules", "error", "announcement_outcome"] {
+        assert!(body.get(key).is_none(), "{body}");
+    }
+    let row = listed(state, &external).await;
+    assert_eq!(row["event_id"], body["event_id"]);
+    assert_eq!(row["outcome"], body["status"]);
+    assert_eq!(row["outcome_reason"], body["reason"]);
+    assert_eq!(row["outcome_mitigation_ids"], json!([]));
+    assert_eq!(state.repo.count_active_global().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn corroboration_missing_and_null_explain_zero_and_later_equal_score_qualifies() {
+    for null in [false, true] {
+        let (state, repo) = correlated(None);
+        let mut first = event("first", "203.0.113.10", "udp_flood");
+        let ports = json!([9, 8, 7, 6, 5, 4, 3, 2, 1]);
+        first["top_dst_ports"] = ports.clone();
+        if null {
+            first["confidence"] = Value::Null;
+        } else {
+            first.as_object_mut().unwrap().remove("confidence");
+        }
+        let reason = "No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.";
+        assert_waiting(&state, first, reason).await;
+        assert!(rejections(&repo).await.is_empty());
+
+        // The same detector's next observation brings the group to exactly 0.5.
+        let mut second = event("second", "203.0.113.10", "udp_flood");
+        second["top_dst_ports"] = ports;
+        second["confidence"] = json!(1.0);
+        let (status, body) = post(&state, second).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "accepted");
+        assert!(body["mitigation_id"].is_string(), "{body}");
+        assert!(body.get("reason").is_none());
+        assert_eq!(body["mitigation_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(body["rules"][0]["scope"]["dst_ports"], json!([7, 8, 9]));
+        assert_eq!(
+            body["rules"][1]["scope"]["dst_ports"],
+            json!([2, 3, 4, 5, 6])
+        );
+        assert!(body["warning"].as_str().unwrap().ends_with("[1]"));
+        let row = listed(&state, "second").await;
+        assert_eq!(row["outcome_reason"], body["warning"]);
+        assert_eq!(row["outcome_mitigation_ids"], body["mitigation_ids"]);
+        assert_eq!(listed(&state, "first").await["outcome_reason"], reason);
+    }
+}
+
+#[tokio::test]
+async fn corroboration_explicit_zero_does_not_extend_a_live_rule() {
+    let (state, repo) = correlated(None);
+    // Seed the identical scope without creating an already-qualified group.
+    state.correlation_config.write().await.enabled = false;
+    let (_, created) = post(&state, event("live", "203.0.113.10", "udp_flood")).await;
+    let id = created["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let mut live = repo.get_mitigation(id).await.unwrap().unwrap();
+    live.expires_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+    repo.update_mitigation(&live).await.unwrap();
+
+    state.correlation_config.write().await.enabled = true;
+    let mut zero = event("zero-first", "203.0.113.10", "udp_flood");
+    zero["confidence"] = json!(0.0);
+    let (status, answer) = post(&state, zero).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "awaiting_corroboration");
+    assert_eq!(
+        answer["reason"],
+        "No mitigation: group confidence 0.0 is below the minimum 0.5."
     );
-    assert!(rejections(&repo).await.is_empty());
+    assert_eq!(answer["mitigation_ids"], json!([]));
+    assert_eq!(
+        listed(&state, "zero-first").await["outcome_reason"],
+        answer["reason"]
+    );
+    let after = repo.get_mitigation(id).await.unwrap().unwrap();
+    assert_eq!(after.expires_at, live.expires_at);
+    assert_eq!(after.last_event_id, live.last_event_id);
+    assert_eq!(repo.count_active_global().await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn corroboration_uses_group_not_input_and_preserves_near_misses() {
+    let (state, _) = correlated(None);
+    let mut first = event("near", "203.0.113.10", "udp_flood");
+    first["confidence"] = json!(0.4999);
+    assert_waiting(
+        &state,
+        first,
+        "No mitigation: group confidence 0.4999 is below the minimum 0.5.",
+    )
+    .await;
+
+    let mut second = event("zero", "203.0.113.10", "udp_flood");
+    second["confidence"] = json!(0.0);
+    assert_waiting(
+        &state,
+        second,
+        "No mitigation: group confidence 0.24995 is below the minimum 0.5.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn corroboration_source_shortfall_uses_playbook_minimum() {
+    let (state, _) = correlated(Some(PlaybookCorrelationOverride {
+        min_sources: Some(2),
+        ..Default::default()
+    }));
+    assert_waiting(
+        &state,
+        event("lonely", "203.0.113.10", "udp_flood"),
+        "No mitigation: 1 distinct source; minimum 2.",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn corroboration_reports_both_playbook_shortfalls() {
+    let (state, _) = correlated(Some(PlaybookCorrelationOverride {
+        min_sources: Some(3),
+        confidence_threshold: Some(0.99),
+        ..Default::default()
+    }));
+    let reason = "No mitigation: group confidence 0.95 is below the minimum 0.99; \
+                  1 distinct source; minimum 3.";
+    assert_waiting(&state, event("both", "203.0.113.10", "udp_flood"), reason).await;
 }
 
 #[tokio::test]

@@ -142,9 +142,16 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat .prefixd/fastnetmon.token)
          "victim_ip":"203.0.113.10","vector":"udp_flood","bps":5000000000,"confidence":0.9}'
 ```
 
+`confidence: 0.9` is sent so one `fastnetmon` event meets the shipped
+`min_sources: 1` and `confidence_threshold: 0.5`; omitted or null confidence
+counts as 0.0 and records the event as `awaiting_corroboration` with a `reason`
+instead of creating a mitigation.
+
 A response with `"status":"accepted"` and a `mitigation_id` means inventory,
 policy and guardrails created a mitigation: the sample inventory owns
 `203.0.113.10`, and the sample `udp_flood` playbook polices it.
+`awaiting_corroboration` means the signal group is below its effective
+thresholds and its `reason` names the failed comparisons;
 `accepted_no_mitigation` means the address is not in the loaded inventory;
 `accepted_no_playbook` means no playbook matched the vector. List it, and
 confirm that the speaker holds no rule:

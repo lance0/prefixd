@@ -33,6 +33,31 @@ before upgrading. Each JSONPath must select one array of integers from 0 to
 instead of losing the port restriction. Check `results[].error` even on HTTP
 200. See the [generic webhook example](detectors/generic-webhook.md).
 
+### Handle awaiting_corroboration in detector clients
+
+If your client matches `accepted`, handle `awaiting_corroboration` separately.
+The controller recorded the event but created or extended no mitigation.
+Read `reason` for the unmet thresholds. Check each batch or adapter result:
+the HTTP codes and ingestion counts have not changed. Do not retry
+`awaiting_corroboration`. Without a stable event ID, a repeat adds another
+observation and can change the group's score.
+
+Keep the shipped `min_sources: 1` and `confidence_threshold: 0.5` for one
+trusted detector. It can qualify alone with a score of at least 0.5 on its
+first event. Lowering the minimum to zero would also let an omitted, null or
+explicit zero score qualify alone. The bundled FastNetMon script sends 0.9
+and already logs the [response](../reference/api.md#ingest-attack-event)
+as `NO_MITIGATION` when no mitigation ID comes back.
+
+### Check playbook correlation overrides
+
+Before upgrading, run `prefixd --check --config <dir>`. In `playbooks.yaml`,
+set each `correlation.min_sources` to at least 1 and each
+`correlation.confidence_threshold` to a finite number from 0.0 through 1.0,
+or omit the field to inherit the global value. Startup and reload now reject
+invalid overrides and name the playbook. A failed reload keeps the running
+configuration.
+
 ### Withdrawal answers
 
 Operator withdrawals now report whether completion was confirmed. A `200` is

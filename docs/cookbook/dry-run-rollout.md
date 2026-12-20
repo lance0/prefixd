@@ -60,11 +60,17 @@ curl -sS -b cookies.txt -X POST http://localhost/v1/events \
        "vector":"udp_flood","bps":5000000000,"confidence":0.9}'
 ```
 
+`confidence: 0.9` is sent so a single event meets the shipped
+`min_sources: 1` and `confidence_threshold: 0.5`; omitted or null confidence
+counts as 0.0 and the event is recorded as `awaiting_corroboration` with a
+`reason` naming the failed comparison.
+
 A `202` with `"status": "accepted"` and a `mitigation_id` means policy created
 a mitigation. The shipped `udp_flood_police_first` playbook has one step:
-police at 5 Mbps for 120 seconds. `accepted` without a `mitigation_id`
-means correlation chose not to act; `accepted_no_mitigation` means the address
-is not in inventory; `accepted_no_playbook` means no playbook matched. See
+police at 5 Mbps for 120 seconds. `awaiting_corroboration` means the signal
+group is below its effective thresholds and its `reason` says which comparison
+failed; `accepted_no_mitigation` means the address is not in inventory;
+`accepted_no_playbook` means no playbook matched. See
 [ingest attack event](../reference/api.md#ingest-attack-event).
 
 Guardrails still apply. An event for an address that no inventory customer owns
