@@ -204,7 +204,7 @@ Content-Type: application/json
 | `bps` | integer | no | Bits per second |
 | `pps` | integer | no | Packets per second |
 | `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0 toward the signal group's confidence. With the shipped settings, a first ban without it is `accepted` with a null `mitigation_id` |
-| `top_dst_ports` | array | no | Destination ports involved, sorted and without repeats. Ports outside the service's allowed ports are removed first. If the rule then has more than `guardrails.max_ports` distinct ports (default 5), the event returns 422 and creates no mitigation |
+| `top_dst_ports` | array | no | Destination ports involved. prefixd removes repeats and sorts the ports of the rule; the event keeps the list as sent. Ports outside the service's allowed ports are removed first. If the rule then has more than `guardrails.max_ports` distinct ports (default 5), the event returns 422 and creates no mitigation |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
 | `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
@@ -769,6 +769,9 @@ also retains visited pages for the app lifetime. Large-history memory and
 }
 ```
 
+`top_dst_ports_json` is the list as the detector sent it, in its order and with
+any repeats; `"[]"` means no ports were reported.
+
 `top_src_ports_json` appears only on events whose detector sent
 `top_src_ports`, in the detector's order (`"[]"` when it sent an empty list).
 
@@ -1177,7 +1180,7 @@ event, so the rule is audited under the operator who submitted it.
 | `reason` | string | yes | Reason for the mitigation |
 | `victim_ip` | string | yes | Bare IPv4/IPv6 address or aligned destination CIDR for discard/police; default bounds allow only `/32` and `/128`. Blackholes require a bare host IP |
 | `protocol` | string | conditional | Required for `"discard"` and `"police"`: `"udp"`, `"tcp"`, `"icmp"` (IPv4 protocol 1), `"icmpv6"` (IPv6 protocol 58), or `"any"`; `""` also selects any protocol. Omit for `"blackhole"` |
-| `dst_ports` | array | no | Destination ports (default `[]`), sorted and deduplicated before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused. |
+| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused. |
 | `src_prefix` | string | no | Same-family source CIDR; requires `guardrails.allow_src_prefix_match`. Host bits are cleared. Discard, police and VPN `mark`; refused for `blackhole`; see [source-prefix matches](#source-prefix-matches) |
 | `src_ports` | array | no | UDP source ports (default `[]`, which means not matched). Discard, police and VPN `mark`; refused for `blackhole`; see [amplification matches](#amplification-matches) |
 | `fragment` | string | no | `"non_first"` matches non-first IP fragments. Discard, police and VPN `mark`; refused for `blackhole` |

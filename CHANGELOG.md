@@ -112,9 +112,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Repeated destination ports count once** in detector events, manual
-  previews and new rules. Repeats no longer consume the port limit or appear
-  twice on the speaker. The default limit remains five distinct ports per rule.
+- **Repeated destination ports count once** in new detector and manual rules,
+  previews and the web form. Repeats no longer use up the port limit or appear
+  twice on the speaker. Events keep the list as the detector sent it. The
+  default limit remains five distinct ports per rule.
 - **Reload refuses unreadable files and missing startup files** instead of
   silently skipping them, including when the configuration volume is empty.
   The running configuration stays unchanged. When `alerting.yaml` or

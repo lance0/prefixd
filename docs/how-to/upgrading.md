@@ -13,10 +13,10 @@ Only `alerting.yaml` and `correlation.yaml` are optional.
 
 ### Destination ports without repeats
 
-New detector events and manual rules store destination ports in ascending
-order without repeats. Existing rules keep their original terms even when
-extended, so the controller can withdraw the exact route it announced.
-No database rewrite is needed.
+New rules, from detectors and operators, hold destination ports in ascending
+order without repeats. Events keep the list as the detector sent it. Existing
+rules keep their original terms even when extended, so the controller can
+withdraw the exact route it announced. No database rewrite is needed.
 
 ### Check webhook port formats
 

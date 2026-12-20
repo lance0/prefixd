@@ -104,11 +104,8 @@ impl PolicyEngine {
         scope: EventScope,
     ) -> Result<Option<Vec<MitigationIntent>>> {
         let dst_prefix = destination.to_string();
-        let mut ports = event.top_dst_ports();
-        // A retry can build new intent from a pre-upgrade event. Leave its evidence intact.
-        if !ports.is_sorted_by(|a, b| a < b) {
-            ports = crate::domain::canonicalize_ports(ports);
-        }
+        // The event keeps the detector's list as sent; only the rule's ports are canonical.
+        let ports = crate::domain::canonicalize_ports(event.top_dst_ports());
         let has_ports = !ports.is_empty();
 
         // Find matching playbook

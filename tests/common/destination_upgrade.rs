@@ -96,7 +96,7 @@ pub async fn run(bgp: BgpConfig, speaker: Arc<dyn FlowSpecAnnouncer>) {
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(reported, "[1,2,3,4,5]");
+    assert_eq!(reported, "[5,3,1,2,4,1]");
     contract::wait_inventory(speaker.as_ref(), &[mitigation_rule(&row).unwrap()])
         .await
         .unwrap();
