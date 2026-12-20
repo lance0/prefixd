@@ -181,6 +181,11 @@ impl Turn {
         self.ensure().err().unwrap_or(error)
     }
 
+    /// The fence epoch this turn belongs to.
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
     /// The same turn for a repository check before COMMIT.
     pub(crate) fn held(&self) -> HeldEpoch<'_> {
         (&self.fence, self.epoch)

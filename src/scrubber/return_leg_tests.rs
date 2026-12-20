@@ -67,6 +67,7 @@ async fn admit_ordinary(
         quotas,
         &state.settings.blackhole,
         &crate::observability::CreationActor::Operator("admin".into()),
+        None,
     )
     .await
 }
@@ -138,7 +139,11 @@ async fn pair_confirms_both_legs_before_active_with_the_exact_return_shape() {
             _ => tampered.return_rule = None,
         }
         assert!(tampered.validate().is_err(), "case {case}");
-        assert!(repo.save_diversion(&tampered, "invalid").await.is_err());
+        assert!(
+            repo.save_diversion(&tampered, "invalid", None)
+                .await
+                .is_err()
+        );
     }
 
     // A second victim's pair stays independent of the first return leg.
@@ -153,7 +158,11 @@ async fn pair_confirms_both_legs_before_active_with_the_exact_return_shape() {
     let mut udp = request("a", 22);
     udp.scope.protocol = Some(17);
     udp.scope.dst_ports = vec![53];
-    let candidate = state.scrubber.prepare(&state, &udp, "admin").await.unwrap();
+    let candidate = state
+        .scrubber
+        .prepare(&state, &udp, "admin", &state.fence.begin_turn().unwrap())
+        .await
+        .unwrap();
     assert!(candidate.return_rule.is_none());
     assert!(
         !ScrubberController::confirmation(&candidate)
@@ -169,7 +178,7 @@ async fn pair_confirms_both_legs_before_active_with_the_exact_return_shape() {
     any.scope.dst_ports = vec![];
     let error = state
         .scrubber
-        .prepare(&state, &any, "admin")
+        .prepare(&state, &any, "admin", &state.fence.begin_turn().unwrap())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("explicit protocol"), "{error}");
@@ -177,7 +186,12 @@ async fn pair_confirms_both_legs_before_active_with_the_exact_return_shape() {
     sourced.scope.src_prefix = Some("198.51.100.0/24".into());
     let error = state
         .scrubber
-        .prepare(&state, &sourced, "admin")
+        .prepare(
+            &state,
+            &sourced,
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap_err();
     assert!(error.to_string().contains("source-selected"), "{error}");
@@ -185,7 +199,12 @@ async fn pair_confirms_both_legs_before_active_with_the_exact_return_shape() {
         control.profile = "b".into();
         state
             .scrubber
-            .prepare(&state, &control, "admin")
+            .prepare(
+                &state,
+                &control,
+                "admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap();
     }
@@ -199,7 +218,12 @@ async fn refused_or_unknown_add_of_either_leg_drains_both_legs() {
         let request = confirmed(&state, "a", 20).await;
         let candidate = state
             .scrubber
-            .prepare(&state, &request, "admin")
+            .prepare(
+                &state,
+                &request,
+                "admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap();
         let (inbound, ret) = keys(&candidate);
@@ -305,7 +329,12 @@ async fn restart_with_one_leg_outstanding_drains_both_behind_the_server_window_c
         let (state, repo, fake) = pair_fixture().await;
         let mut late = state
             .scrubber
-            .prepare(&state, &request("a", 20), "original-admin")
+            .prepare(
+                &state,
+                &request("a", 20),
+                "original-admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap();
         late.controller_incarnation = Uuid::new_v4();
@@ -314,6 +343,7 @@ async fn restart_with_one_leg_outstanding_drains_both_behind_the_server_window_c
                 &late,
                 &state.settings.scrubber.profiles[0],
                 &state.settings.quotas,
+                None,
             )
             .await
             .unwrap();
@@ -330,7 +360,12 @@ async fn restart_with_one_leg_outstanding_drains_both_behind_the_server_window_c
         let mut runtime = state.scrubber.runtime.lock().await;
         state
             .scrubber
-            .drive(&state, &mut runtime, &mut row)
+            .drive(
+                &state,
+                &mut runtime,
+                &state.fence.begin_turn().unwrap(),
+                &mut row,
+            )
             .await
             .unwrap();
         assert_eq!(row.status, DiversionStatus::Withdrawing);
@@ -338,7 +373,12 @@ async fn restart_with_one_leg_outstanding_drains_both_behind_the_server_window_c
         tokio::time::advance(Duration::from_secs(u64::from(WINDOW_SECONDS) + 1)).await;
         state
             .scrubber
-            .drive(&state, &mut runtime, &mut row)
+            .drive(
+                &state,
+                &mut runtime,
+                &state.fence.begin_turn().unwrap(),
+                &mut row,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -349,7 +389,12 @@ async fn restart_with_one_leg_outstanding_drains_both_behind_the_server_window_c
         tokio::time::advance(SERVER_WINDOW_CAP).await;
         state
             .scrubber
-            .drive(&state, &mut runtime, &mut row)
+            .drive(
+                &state,
+                &mut runtime,
+                &state.fence.begin_turn().unwrap(),
+                &mut row,
+            )
             .await
             .unwrap();
         assert_eq!(row.status, DiversionStatus::Withdrawn);
@@ -364,7 +409,12 @@ async fn foreign_rule_at_the_return_key_refuses_admission_and_is_never_deleted()
         let request = confirmed(&state, "a", 20).await;
         let candidate = state
             .scrubber
-            .prepare(&state, &request, "admin")
+            .prepare(
+                &state,
+                &request,
+                "admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap();
         let foreign = candidate.return_rule.unwrap();
@@ -424,7 +474,12 @@ async fn export_outside_either_legs_peer_set_fails_the_row() {
         let request = confirmed(&state, "a", 20).await;
         let candidate = state
             .scrubber
-            .prepare(&state, &request, "admin")
+            .prepare(
+                &state,
+                &request,
+                "admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap();
         let (inbound, ret) = keys(&candidate);
@@ -558,7 +613,11 @@ async fn quotas_count_each_leg_and_creation_rate_counts_admissions() {
     let mut udp = request("a", 22);
     udp.scope.protocol = Some(17);
     udp.scope.dst_ports = vec![53];
-    let candidate = state.scrubber.prepare(&state, &udp, "admin").await.unwrap();
+    let candidate = state
+        .scrubber
+        .prepare(&state, &udp, "admin", &state.fence.begin_turn().unwrap())
+        .await
+        .unwrap();
     udp.confirmation = Some(ScrubberController::confirmation(&candidate).unwrap());
     let single = state.scrubber.create(&state, &udp, "admin").await.unwrap();
     assert_eq!(single.status, DiversionStatus::Active);
@@ -617,11 +676,16 @@ async fn victim_as_source_conflicts_refuse_both_admission_paths() {
     diversion.scope.src_prefix = Some("203.0.113.20/32".into());
     let candidate = state
         .scrubber
-        .prepare(&state, &diversion, "admin")
+        .prepare(
+            &state,
+            &diversion,
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     assert!(
-        repo.admit_diversion(&candidate, &profile("b"), &state.settings.quotas)
+        repo.admit_diversion(&candidate, &profile("b"), &state.settings.quotas, None)
             .await
             .is_err()
     );
@@ -665,17 +729,28 @@ async fn own_return_legs_index_by_source_while_others_affect_every_victim() {
         .admit_diversion(
             &state
                 .scrubber
-                .prepare(&state, &request("a", 20), "admin")
+                .prepare(
+                    &state,
+                    &request("a", 20),
+                    "admin",
+                    &state.fence.begin_turn().unwrap(),
+                )
                 .await
                 .unwrap(),
             &state.settings.scrubber.profiles[0],
             &state.settings.quotas,
+            None,
         )
         .await
         .unwrap();
     let other = state
         .scrubber
-        .prepare(&state, &request("a", 21), "admin")
+        .prepare(
+            &state,
+            &request("a", 21),
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     let other_keys: Vec<_> = other.legs().map(|leg| leg.nlri.compute_hash()).collect();
@@ -872,7 +947,7 @@ async fn omitted_tcp_flags_divert_all_mirrored_tcp_from_the_victim() {
     wide.scope.dst_ports = vec![443, 80, 80];
     let row = state
         .scrubber
-        .prepare(&state, &wide, "admin")
+        .prepare(&state, &wide, "admin", &state.fence.begin_turn().unwrap())
         .await
         .unwrap();
     let leg = row.return_rule.unwrap();
@@ -940,7 +1015,12 @@ async fn an_inbound_leg_with_a_community_is_refused_before_victim_lookup() {
     let (state, _repo, _fake) = pair_fixture().await;
     let row = state
         .scrubber
-        .prepare(&state, &request("a", 20), "admin")
+        .prepare(
+            &state,
+            &request("a", 20),
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     row.validate().unwrap();
@@ -1017,7 +1097,12 @@ async fn foreign_destination_less_rules_affect_every_victim_of_both_families() {
     let (state, _repo, fake) = pair_fixture().await;
     let row = state
         .scrubber
-        .prepare(&state, &request("b", 20), "admin")
+        .prepare(
+            &state,
+            &request("b", 20),
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     let keys = [row.rule.nlri.compute_hash()];

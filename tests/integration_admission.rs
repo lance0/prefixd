@@ -299,8 +299,8 @@ async fn exercise_atomic_source_only_quota(repo: Arc<dyn RepositoryTrait>) {
         let second = source_only_quota_row(family, "64500:40", sources[1]);
         // Both bypass API preflight. The repository lock must admit only one.
         let (left, right) = tokio::join!(
-            repo.admit_mitigation(&first, &quotas, &settings.blackhole, &actor),
-            repo.admit_mitigation(&second, &quotas, &settings.blackhole, &actor),
+            repo.admit_mitigation(&first, &quotas, &settings.blackhole, &actor, None),
+            repo.admit_mitigation(&second, &quotas, &settings.blackhole, &actor, None),
         );
         assert_ne!(left.is_ok(), right.is_ok(), "{left:?} {right:?}");
         let refusal = left
@@ -312,14 +312,14 @@ async fn exercise_atomic_source_only_quota(repo: Arc<dyn RepositoryTrait>) {
             matches!(refusal, prefixd::error::PrefixdError::GuardrailViolation(prefixd::error::GuardrailError::QuotaExceeded { quota_type, .. }) if quota_type == "source_only")
         );
         let other = source_only_quota_row(family, "64500:41", sources[0]);
-        repo.admit_mitigation(&other, &quotas, &settings.blackhole, &actor)
+        repo.admit_mitigation(&other, &quotas, &settings.blackhole, &actor, None)
             .await
             .unwrap();
         let mut admitted = if left.is_ok() { first } else { second };
         admitted.status = MitigationStatus::Expired;
         repo.update_mitigation(&admitted).await.unwrap();
         let replacement = source_only_quota_row(family, "64500:40", sources[0]);
-        repo.admit_mitigation(&replacement, &quotas, &settings.blackhole, &actor)
+        repo.admit_mitigation(&replacement, &quotas, &settings.blackhole, &actor, None)
             .await
             .unwrap();
     }
@@ -399,8 +399,8 @@ async fn exercise_atomic_detector_prefix_quota(repo: Arc<dyn RepositoryTrait>) {
     let second = prefix_quota_row(repo.as_ref(), "2001:db8:100::/48", true).await;
     // Both bypass API preflight. The repository lock must admit only one.
     let (left, right) = tokio::join!(
-        repo.admit_mitigation(&first, &quotas, &settings.blackhole, &detector),
-        repo.admit_mitigation(&second, &quotas, &settings.blackhole, &detector),
+        repo.admit_mitigation(&first, &quotas, &settings.blackhole, &detector, None),
+        repo.admit_mitigation(&second, &quotas, &settings.blackhole, &detector, None),
     );
     assert_ne!(left.is_ok(), right.is_ok(), "{left:?} {right:?}");
     assert!(is_prefix_quota(
@@ -416,13 +416,13 @@ async fn exercise_atomic_detector_prefix_quota(repo: Arc<dyn RepositoryTrait>) {
     // Manual CIDRs admit past the budget and are not counted against it.
     for prefix in ["198.51.100.0/24", "2001:db8:200::/48"] {
         let manual = prefix_quota_row(repo.as_ref(), prefix, false).await;
-        repo.admit_mitigation(&manual, &quotas, &settings.blackhole, &operator)
+        repo.admit_mitigation(&manual, &quotas, &settings.blackhole, &operator, None)
             .await
             .unwrap();
     }
     // A detector host rule is not a prefix rule.
     let host = prefix_quota_row(repo.as_ref(), "203.0.113.10/32", true).await;
-    repo.admit_mitigation(&host, &quotas, &settings.blackhole, &detector)
+    repo.admit_mitigation(&host, &quotas, &settings.blackhole, &detector, None)
         .await
         .unwrap();
     assert_eq!(
@@ -436,7 +436,7 @@ async fn exercise_atomic_detector_prefix_quota(repo: Arc<dyn RepositoryTrait>) {
     admitted.status = MitigationStatus::Expired;
     repo.update_mitigation(&admitted).await.unwrap();
     let replacement = prefix_quota_row(repo.as_ref(), "192.0.2.0/24", true).await;
-    repo.admit_mitigation(&replacement, &quotas, &settings.blackhole, &detector)
+    repo.admit_mitigation(&replacement, &quotas, &settings.blackhole, &detector, None)
         .await
         .unwrap();
 }

@@ -901,7 +901,13 @@ async fn persist_new_mitigation(
     mitigation.origin_mode = Some(state.settings.mode);
     state
         .repo
-        .admit_mitigation(mitigation, &quotas, &state.settings.blackhole, actor)
+        .admit_mitigation(
+            mitigation,
+            &quotas,
+            &state.settings.blackhole,
+            actor,
+            Some(turn.held()),
+        )
         .await
         .map_err(|error| turn.refuse(error))
         .inspect_err(|error| {
@@ -1865,6 +1871,8 @@ async fn record_event_outcome(
     if turn.ensure().is_err() {
         return;
     }
+    // This limit covers the write's COMMIT too, so a write reported as timed out
+    // may still land. It is evidence only: it selects no mitigation.
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
         state
@@ -2578,7 +2586,7 @@ async fn admit_ban(
                 }
                 state
                     .repo
-                    .extend_mitigation_for_event(&expected, &existing, &actor)
+                    .extend_mitigation_for_event(&expected, &existing, &actor, Some(turn.held()))
                     .await?;
                 if let Some(lease) = state.lease.as_deref() {
                     lease.observe_leased_write(&existing);

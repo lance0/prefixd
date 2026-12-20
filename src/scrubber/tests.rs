@@ -350,7 +350,7 @@ async fn confirmed(
     let mut request = request(profile, host);
     let row = state
         .scrubber
-        .prepare(state, &request, "admin")
+        .prepare(state, &request, "admin", &state.fence.begin_turn().unwrap())
         .await
         .unwrap();
     request.confirmation = Some(ScrubberController::confirmation(&row).unwrap());
@@ -415,7 +415,12 @@ async fn diversion_scope_refuses_tcp_flags_without_speaker_calls() {
         });
         let error = state
             .scrubber
-            .prepare(&state, &request, "admin")
+            .prepare(
+                &state,
+                &request,
+                "admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap_err();
         assert!(
@@ -495,11 +500,16 @@ async fn ambiguous_add_keeps_exclusion_until_window_barrier_and_final_absence() 
     assert_eq!(fake.rows.lock().unwrap().len(), 1);
     let other = state
         .scrubber
-        .prepare(&state, &self::request("b", 20), "admin")
+        .prepare(
+            &state,
+            &self::request("b", 20),
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     assert!(
-        repo.admit_diversion(&other, &profile("b"), &state.settings.quotas)
+        repo.admit_diversion(&other, &profile("b"), &state.settings.quotas, None)
             .await
             .is_err()
     );
@@ -552,12 +562,22 @@ async fn failed_profile_cannot_renew_through_a_healthy_profile() {
         .latch("readiness lost");
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut a)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut a,
+        )
         .await
         .unwrap();
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut b)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut b,
+        )
         .await
         .unwrap();
     assert_eq!(a.status, DiversionStatus::Withdrawing);
@@ -586,7 +606,12 @@ async fn an_expired_report_latches_even_when_fresh_readiness_later_returns() {
         profile.valid_until = Some(Instant::now() + Duration::from_secs(10));
         state
             .scrubber
-            .drive(&state, &mut runtime, &mut row)
+            .drive(
+                &state,
+                &mut runtime,
+                &state.fence.begin_turn().unwrap(),
+                &mut row,
+            )
             .await
             .unwrap();
     }
@@ -636,7 +661,12 @@ async fn late_admission_from_an_old_controller_or_epoch_is_drained_without_add()
         ready(&state).await;
         let mut late = state
             .scrubber
-            .prepare(&state, &request("a", 20), "original-admin")
+            .prepare(
+                &state,
+                &request("a", 20),
+                "original-admin",
+                &state.fence.begin_turn().unwrap(),
+            )
             .await
             .unwrap();
         if previous_process {
@@ -649,13 +679,18 @@ async fn late_admission_from_an_old_controller_or_epoch_is_drained_without_add()
         // The new controller has already checked an empty durable inventory.
         ready(&state).await;
         let mut row = repo
-            .admit_diversion(&late, &profile("a"), &state.settings.quotas)
+            .admit_diversion(&late, &profile("a"), &state.settings.quotas, None)
             .await
             .unwrap();
         let mut runtime = state.scrubber.runtime.lock().await;
         state
             .scrubber
-            .drive(&state, &mut runtime, &mut row)
+            .drive(
+                &state,
+                &mut runtime,
+                &state.fence.begin_turn().unwrap(),
+                &mut row,
+            )
             .await
             .unwrap();
         assert_eq!(row.status, DiversionStatus::Withdrawing);
@@ -841,7 +876,12 @@ async fn fresh_safelist_prevents_repair_and_ordinary_admission_conflicts() {
     let mut runtime = state.scrubber.runtime.lock().await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawing);
@@ -872,7 +912,8 @@ async fn fresh_safelist_prevents_repair_and_ordinary_admission_conflicts() {
             &ordinary,
             &state.settings.quotas,
             &state.settings.blackhole,
-            &crate::observability::CreationActor::Operator("admin".into())
+            &crate::observability::CreationActor::Operator("admin".into()),
+            None
         )
         .await
         .is_err()
@@ -1284,13 +1325,17 @@ async fn saved_withdrawal_cannot_move_backwards_or_change_its_reason() {
     }
     let mut backwards = row.clone();
     backwards.status = DiversionStatus::Active;
-    assert!(repo.save_diversion(&backwards, "invalid").await.is_err());
+    assert!(
+        repo.save_diversion(&backwards, "invalid", None)
+            .await
+            .is_err()
+    );
     let mut reason = row.clone();
     reason.withdrawal_reason = Some("rewritten".into());
-    assert!(repo.save_diversion(&reason, "invalid").await.is_err());
+    assert!(repo.save_diversion(&reason, "invalid", None).await.is_err());
     let mut actor = row.clone();
     actor.withdrawal_actor = Some("someone-else".into());
-    assert!(repo.save_diversion(&actor, "invalid").await.is_err());
+    assert!(repo.save_diversion(&actor, "invalid", None).await.is_err());
     let saved = repo.get_diversion(row.id).await.unwrap().unwrap();
     assert_eq!(saved.status, DiversionStatus::Withdrawing);
     assert_eq!(saved.withdrawal_reason, row.withdrawal_reason);
@@ -1495,26 +1540,41 @@ async fn draining_another_controllers_admission_waits_the_server_window_cap() {
     ready(&state).await;
     let mut late = state
         .scrubber
-        .prepare(&state, &request("a", 20), "original-admin")
+        .prepare(
+            &state,
+            &request("a", 20),
+            "original-admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     // A previous process may have issued windows longer than this one's.
     late.controller_incarnation = Uuid::new_v4();
     let mut row = repo
-        .admit_diversion(&late, &profile("a"), &state.settings.quotas)
+        .admit_diversion(&late, &profile("a"), &state.settings.quotas, None)
         .await
         .unwrap();
     let mut runtime = state.scrubber.runtime.lock().await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawing);
     tokio::time::advance(Duration::from_secs(u64::from(WINDOW_SECONDS) + 1)).await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1525,7 +1585,12 @@ async fn draining_another_controllers_admission_waits_the_server_window_cap() {
     tokio::time::advance(SERVER_WINDOW_CAP).await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawn);
@@ -1568,7 +1633,12 @@ async fn configured_vpn_profile_freezes_rd_and_rt_in_guarded_admission() {
     configured.settings.scrubber.profiles[0].scope = "TRANSIT".into();
     let row = state
         .scrubber
-        .prepare(&state, &request("a", 20), "admin")
+        .prepare(
+            &state,
+            &request("a", 20),
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(row.rule.nlri.scope.as_ref().unwrap().rd(), "64500:40");
@@ -1596,7 +1666,7 @@ async fn configured_vpn_profile_freezes_rd_and_rt_in_guarded_admission() {
     assert!(
         state
             .scrubber
-            .prepare(&state, &wrong, "admin")
+            .prepare(&state, &wrong, "admin", &state.fence.begin_turn().unwrap())
             .await
             .is_err()
     );
@@ -1979,7 +2049,7 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
     let mut changed = row.clone();
     changed.rule.redirect_route_target = Some("64500:889".into());
     assert!(
-        repo.save_diversion(&changed, "invalid_action_retarget")
+        repo.save_diversion(&changed, "invalid_action_retarget", None)
             .await
             .is_err()
     );
@@ -1991,7 +2061,12 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
         .latch("configured VRF clean-path canary failed");
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawing);
@@ -1999,7 +2074,12 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
     tokio::time::advance(Duration::from_secs(WINDOW_SECONDS.into())).await;
     state
         .scrubber
-        .drive(&state, &mut runtime, &mut row)
+        .drive(
+            &state,
+            &mut runtime,
+            &state.fence.begin_turn().unwrap(),
+            &mut row,
+        )
         .await
         .unwrap();
     assert_eq!(row.status, DiversionStatus::Withdrawn);

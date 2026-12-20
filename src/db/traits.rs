@@ -140,20 +140,28 @@ pub trait RepositoryTrait: Send + Sync {
             "scrubber persistence unsupported".into(),
         ))
     }
+    /// Atomically check a diversion's exclusions, quotas and rates, and persist
+    /// it with its audit entry. `fence` is checked last, as in `admit_mitigation`;
+    /// a refused admission may skip an admission revision, never reuse one.
     async fn admit_diversion(
         &self,
         _intent: &crate::scrubber::Diversion,
         _profile: &crate::scrubber::ScrubberProfile,
         _quotas: &crate::config::QuotasConfig,
+        _fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<crate::scrubber::Diversion> {
         Err(crate::error::PrefixdError::Internal(
             "scrubber persistence unsupported".into(),
         ))
     }
+    /// Persist a diversion's next lifecycle state with its audit entry. `fence`
+    /// is checked last, as in `admit_mitigation`: a lost one leaves the row as it
+    /// was, for the next owner to drain.
     async fn save_diversion(
         &self,
         _intent: &crate::scrubber::Diversion,
         _action: &str,
+        _fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         Err(crate::error::PrefixdError::Internal(
             "scrubber persistence unsupported".into(),
@@ -314,22 +322,27 @@ pub trait RepositoryTrait: Send + Sync {
     /// Atomically check FlowSpec customer/POP/global quotas or blackhole
     /// POP/global quotas, then the POP's shared
     /// `max_new_per_minute` rate, and persist new intent with its `create` audit entry.
+    /// `fence` is checked last, after every lock wait and write and right before
+    /// COMMIT: a controller that lost it since the caller's reads stores nothing.
     async fn admit_mitigation(
         &self,
         m: &Mitigation,
         quotas: &crate::config::QuotasConfig,
         blackhole: &crate::config::BlackholeConfig,
         actor: &crate::observability::CreationActor,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()>;
     /// Extend unchanged detector intent and associate it with `last_event_id`
     /// atomically. Recheck the expected row and pending withdrawal after taking
     /// the mutation lock, including an earlier request's in-flight commit.
+    /// `fence` is checked last, as in `admit_mitigation`.
     async fn extend_mitigation_for_event(
         &self,
         expected: &Mitigation,
         updated: &Mitigation,
         actor: &crate::observability::CreationActor,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
     /// Atomically extend an unchanged live FlowSpec row and its authenticated
     /// audit. Implementations must recheck time, binding and pending withdrawal

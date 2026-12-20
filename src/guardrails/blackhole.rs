@@ -501,8 +501,14 @@ pub async fn admit_blackhole(
     mitigation.signal_group_id = signal_group_id;
     mitigation.activate();
     mitigation.origin_mode = Some(settings.mode);
-    repo.admit_mitigation(&mitigation, &settings.quotas, config, actor)
-        .await?;
+    repo.admit_mitigation(
+        &mitigation,
+        &settings.quotas,
+        config,
+        actor,
+        Some(turn.held()),
+    )
+    .await?;
     if let Some(lease) = lease {
         lease.observe_leased_write(&mitigation);
     }
@@ -1343,9 +1349,15 @@ mod tests {
             );
             flowspec.customer_id = Some("customer-a".into());
             flowspec.activate();
-            repo.admit_mitigation(&flowspec, &settings.quotas, &settings.blackhole, &actor())
-                .await
-                .unwrap();
+            repo.admit_mitigation(
+                &flowspec,
+                &settings.quotas,
+                &settings.blackhole,
+                &actor(),
+                None,
+            )
+            .await
+            .unwrap();
             admit(&repo, &settings, &owned, intent("203.0.113.10/32"))
                 .await
                 .unwrap();
@@ -1377,17 +1389,29 @@ mod tests {
             second.match_criteria.dst_prefix = "203.0.113.8/32".into();
             second.scope_hash = second.match_criteria.compute_scope_hash();
             assert!(matches!(
-                repo.admit_mitigation(&second, &settings.quotas, &settings.blackhole, &actor())
-                    .await,
+                repo.admit_mitigation(
+                    &second,
+                    &settings.quotas,
+                    &settings.blackhole,
+                    &actor(),
+                    None
+                )
+                .await,
                 Err(PrefixdError::GuardrailViolation(
                     GuardrailError::QuotaExceeded { .. }
                 ))
             ));
             flowspec.withdraw(Some("release FlowSpec slot".into()));
             repo.update_mitigation(&flowspec).await.unwrap();
-            repo.admit_mitigation(&second, &settings.quotas, &settings.blackhole, &actor())
-                .await
-                .unwrap();
+            repo.admit_mitigation(
+                &second,
+                &settings.quotas,
+                &settings.blackhole,
+                &actor(),
+                None,
+            )
+            .await
+            .unwrap();
         }
     }
 
