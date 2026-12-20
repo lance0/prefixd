@@ -150,7 +150,11 @@ Map each port field to one array of JSON integers, such as `[53, 123]`,
 not `"53,123"` or `["53", "123"]`. Use `$.ports`, not `$.ports[*]`.
 A missing field, `null` or `[]` reports no ports and can produce a rule
 without a port match. An invalid entry rejects the entire ban, not just
-that entry. Unbans ignore both port fields.
+that entry. Unbans ignore both port fields. For detector action bans,
+destination ports follow the [destination-port selection and
+splitting rules](../../reference/api.md#destination-ports-and-splitting).
+Resending with a new event ID and the same report omits the same ports again;
+only a manual rule or a shorter report covers omitted ports.
 
 ### 4. Verify
 

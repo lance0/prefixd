@@ -20,6 +20,10 @@ customers:
             role: dns
           - ip: "2001:db8:113::10"
             role: dns
+          - ip: "203.0.113.70"
+            role: ntp
+          - ip: "2001:db8:113::70"
+            role: ntp
         allowed_ports:
-          udp: [53, 123]
+          udp: [53, 123, 161, 389, 443, 5353]
           tcp: [80, 443]

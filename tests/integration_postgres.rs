@@ -12327,3 +12327,178 @@ mod admission_retirement_tests {
         assert_eq!(current.status, MitigationStatus::Active);
     }
 }
+
+mod destination_chunks {
+    use super::*;
+    use prefixd::{AppState, bgp::MockAnnouncer, clock::ManualClock, config::OperationMode};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    struct Fixture {
+        db: TestContext,
+        app: axum::Router,
+        speaker: Arc<MockAnnouncer>,
+        clock: Arc<ManualClock>,
+    }
+
+    impl Fixture {
+        async fn new(slots: u32) -> Self {
+            let db = TestContext::new().await;
+            let mut settings = db.state.settings.clone();
+            settings.mode = OperationMode::Enforced;
+            settings.guardrails.max_ports = 5;
+            settings.quotas.max_active_per_pop = slots;
+            let clock = Arc::new(ManualClock::new("2026-12-20T00:00:00Z".parse().unwrap()));
+            let speaker = Arc::new(MockAnnouncer::new());
+            let state = AppState::new(
+                settings,
+                common::test_inventory(),
+                common::test_playbooks(),
+                db.repo.clone(),
+                speaker.clone(),
+                ".".into(),
+            )
+            .unwrap()
+            .with_clock(clock.clone())
+            .unwrap();
+            Self {
+                db,
+                app: prefixd::api::create_test_router(state),
+                speaker,
+                clock,
+            }
+        }
+
+        async fn event(&self, id: &str, action: &str, ports: &[u16]) -> Value {
+            let (status, answer) = self.post_event(id, action, ports).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            answer
+        }
+
+        async fn post_event(&self, id: &str, action: &str, ports: &[u16]) -> (StatusCode, Value) {
+            let body = json!({"event_id":id,"timestamp":self.clock.now(),"source":"fastnetmon",
+                "victim_ip":"203.0.113.10","vector":"udp_flood","action":action,
+                "top_dst_ports":ports,"confidence":0.99});
+            let response = self
+                .app
+                .clone()
+                .oneshot(
+                    Request::post("/v1/events")
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+    }
+
+    #[tokio::test]
+    async fn all_refused_chunks_retain_quota_reason_and_eligible_omissions() {
+        let f = Fixture::new(1).await;
+        f.event("fill-slot", "ban", &[53]).await;
+        let (status, answer) = f
+            .post_event("full", "ban", &[1, 2, 3, 4, 5, 6, 7, 8, 11, 11, 10])
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("quota exceeded"),
+            "{answer}"
+        );
+        let (outcome, reason, ids): (String, String, Vec<Uuid>) = sqlx::query_as(
+            "SELECT outcome, outcome_reason, outcome_mitigation_ids FROM events WHERE external_event_id = 'full'"
+        ).fetch_one(&f.db.pool).await.unwrap();
+        assert_eq!(outcome, "guardrail_rejected");
+        assert!(reason.contains("quota exceeded: pop"), "{reason}");
+        assert!(
+            reason.contains("omitted by policy") && reason.ends_with("[11, 10]"),
+            "{reason}"
+        );
+        assert!(ids.is_empty());
+        assert_eq!(f.speaker.announced_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn extension_preserves_original_rate_links_and_scope_across_a_split() {
+        let f = Fixture::new(2).await;
+        let original = f.event("old", "ban", &[5, 4, 3, 2, 1]).await;
+        let id: Uuid = serde_json::from_value(original["mitigation_id"].clone()).unwrap();
+        let owner = f.db.repo.get_mitigation(id).await.unwrap().unwrap();
+        assert_eq!(owner.action_params.rate_bps, Some(10_000_000));
+        f.clock.advance(chrono::Duration::seconds(30));
+        let split = f.event("split", "ban", &[1, 2, 3, 4, 5, 6]).await;
+        let rules = &split["rules"];
+        assert_eq!(rules[0]["mitigation_id"], original["mitigation_id"]);
+        assert_eq!(rules[0]["outcome"], "extended");
+        assert_eq!(rules[0]["rate_bps"], 10_000_000);
+        assert_eq!(rules[1]["scope"]["dst_ports"], json!([6]));
+        assert_eq!(rules[1]["rate_bps"], 5_000_000);
+        let again = f.event("again", "ban", &[6, 6, 3, 2, 1, 4, 5]).await;
+        assert_eq!(again["status"], "extended");
+        assert_eq!(
+            again["mitigation_ids"],
+            json!([rules[1]["mitigation_id"], original["mitigation_id"]])
+        );
+        let extended = f.db.repo.get_mitigation(id).await.unwrap().unwrap();
+        assert_eq!(
+            extended.expires_at,
+            owner.expires_at + chrono::Duration::seconds(30)
+        );
+        assert_eq!(extended.triggering_event_id, owner.triggering_event_id);
+        assert_eq!(extended.last_event_id.to_string(), again["event_id"]);
+        assert_eq!(
+            extended.action_params.rate_bps,
+            owner.action_params.rate_bps
+        );
+        assert_eq!(f.speaker.announced_count().await, 2);
+        let unban = f.event("again", "unban", &[]).await;
+        assert_eq!(unban["status"], "withdrawn", "{unban}");
+        let ids = unban["mitigation_ids"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(
+            ids.contains(&original["mitigation_id"]) && ids.contains(&rules[1]["mitigation_id"])
+        );
+        assert_eq!(f.speaker.announced_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn quota_and_policy_omissions_are_distinct_in_response_and_storage() {
+        let f = Fixture::new(1).await;
+        let ports = [90, 5, 20, 1, 8, 15, 3, 7, 9, 9];
+        let answer = f.event("partial", "ban", &ports).await;
+        let rules = &answer["rules"];
+        assert_eq!(rules.as_array().unwrap().len(), 2, "{answer}");
+        assert_eq!(rules[0]["scope"]["dst_ports"], json!([15, 20, 90]));
+        assert_eq!(rules[0]["rate_bps"], 5_000_000);
+        assert_eq!(rules[1]["scope"]["dst_ports"], json!([1, 3, 5, 7, 8]));
+        assert_eq!(rules[1]["quota_type"], "pop");
+        assert!(rules[1].get("mitigation_id").is_none() && rules[1].get("rate_bps").is_none());
+        let warning = answer["warning"].as_str().unwrap();
+        for part in [
+            "created [15, 20, 90]",
+            "refused [1, 3, 5, 7, 8]",
+            "omitted by policy",
+            "[9]",
+        ] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        assert!(!warning.contains("resend"));
+        let (reported, outcome, reason, ids): (String,String,String,Vec<Uuid>) = sqlx::query_as(
+            "SELECT top_dst_ports_json, outcome, outcome_reason, outcome_mitigation_ids FROM events WHERE external_event_id = 'partial'"
+        ).fetch_one(&f.db.pool).await.unwrap();
+        assert_eq!(reported, serde_json::to_string(&ports).unwrap());
+        assert_eq!(outcome, "mitigated");
+        assert!(
+            reason.contains(warning) && reason.contains("quota"),
+            "{reason}"
+        );
+        assert_eq!(json!(ids), json!([rules[0]["mitigation_id"]]));
+        assert_eq!(f.speaker.announced_count().await, 1);
+    }
+}
