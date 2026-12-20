@@ -168,7 +168,7 @@ pub(super) async fn insert_source(pool: &PgPool, row: &Mitigation) {
     .expect("insert source mitigation");
 }
 
-async fn insert_target(pool: &PgPool, row: &Mitigation) {
+pub(super) async fn insert_target(pool: &PgPool, row: &Mitigation) {
     let match_json = serde_json::to_string(&row.match_criteria).expect("match json");
     let action_json = serde_json::to_string(&row.action_params).expect("action json");
     let status = row.status.as_str();
