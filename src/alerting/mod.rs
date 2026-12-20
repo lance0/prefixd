@@ -2037,6 +2037,8 @@ mod tests {
                 action_params: ActionParams::default(),
                 ttl_seconds: 60,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             "203.0.113.10".into(),
             AttackVector::UdpFlood,

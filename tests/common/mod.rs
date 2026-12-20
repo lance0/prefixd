@@ -237,7 +237,7 @@ pub fn test_settings() -> Settings {
             min_ttl_seconds: 30,
             max_ttl_seconds: 1800,
             reconciliation_interval_seconds: 30,
-            quiet_period_after_withdraw_seconds: 120,
+            unban_hold_seconds: 0,
         },
         storage: StorageConfig {
             connection_string: String::new(), // Will be set by TestContext
@@ -296,6 +296,7 @@ pub fn test_playbooks() -> Playbooks {
                     scope: Default::default(),
                 },
                 correlation: None,
+                unban_hold_seconds: None,
                 steps: vec![PlaybookStep {
                     action: Some(PlaybookAction::Police),
                     rate_bps: Some(10_000_000),
@@ -313,6 +314,7 @@ pub fn test_playbooks() -> Playbooks {
                     scope: Default::default(),
                 },
                 correlation: None,
+                unban_hold_seconds: None,
                 steps: vec![PlaybookStep {
                     action: Some(PlaybookAction::Discard),
                     rate_bps: None,

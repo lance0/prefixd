@@ -112,6 +112,7 @@ async fn withdraw_covered_mitigations(
                 state.is_dry_run(),
                 &mitigation,
                 binding,
+                None,
             )
             .await;
             if let Err(error) = recorded {
@@ -128,6 +129,7 @@ async fn withdraw_covered_mitigations(
             &mitigation,
             binding,
             crate::bgp::RetryPolicy::Bounded,
+            None,
         )
         .await
         {
@@ -349,6 +351,8 @@ mod tests {
                 },
                 ttl_seconds: 600,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             ip.into(),
             AttackVector::Unknown,
@@ -382,6 +386,8 @@ mod tests {
                 action_params: ActionParams::default(),
                 ttl_seconds: 600,
                 reason: "test".into(),
+
+                unban_hold_seconds: 0,
             },
             prefix.into(),
             AttackVector::UdpFlood,

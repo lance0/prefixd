@@ -218,6 +218,7 @@ async fn each_handled_outcome_is_recorded_once() {
     repo.record_event_outcome(
         id,
         &prefixd::domain::EventOutcomeRecord::new(EventOutcome::Mitigated, None, Vec::new()),
+        None,
     )
     .await
     .unwrap();
@@ -432,6 +433,7 @@ async fn prefix_rules_refusal_after_storage_is_a_guardrail_refusal_and_audited()
             scope: EventScope::Prefix,
         },
         correlation: None,
+        unban_hold_seconds: None,
         steps: vec![PlaybookStep {
             action: None,
             rate_bps: None,

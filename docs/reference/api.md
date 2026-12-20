@@ -474,6 +474,26 @@ keeps no state.
   event ID. A `mode: corroborating` source's unban is refused on every
   route, as its bans are, and stores nothing.
 
+When a detector-unban hold is configured (ADR 036), an unban inside it is
+**deferred** instead of withdrawing: the response status is `unban_deferred`,
+`expires_at` drops to the hold deadline, and the existing TTL expiry withdraws
+the rule with the detector's operation ID, actor, reason and `source`. A
+second unban inside the hold keeps the first deferral and records its own
+replay decision. A ban that extends the mitigation, or an operator extension
+that raises its expiry, clears the deferral, keeps the rule installed and
+writes an `unban_deferral_cleared` audit entry with the deferred operation ID.
+An extension that changes nothing leaves the deferral in place. If another
+withdrawal, such as an operator's, ends the rule while the deferral still
+stands, its `withdraw` audit entry names the deferred operation in
+`superseded_deferral`. The hold is off by default, so an unconfigured
+deployment sees `withdrawn` as before.
+
+A resend of a deferred unban answers `unban_deferred` while any of its targets
+is still deferred, and `withdrawn` once none is. That includes a target that a
+later ban or an operator extension has reclaimed, so `withdrawn` on a resend
+can name a mitigation that is active. The mitigation's own status is
+authoritative.
+
 The unban is stored as its own event with `"action": "unban"`, even when
 nothing matched, so a resend finds its empty set; the response's `event_id` is
 that unban event, and `mitigation_ids` lists its targets. With nothing to
@@ -483,7 +503,10 @@ withdrawal's audit actor is the credential, its details carry the bound
 `source` whether the request or reconciliation completes it, its reason is
 `Detector unban: <source>`, and it counts as
 `prefixd_mitigations_withdrawn_total{reason="detector_unban"}` whoever claimed
-the source. Only bans are deduplicated by source and `event_id`.
+the source. A deferral increments `prefixd_unbans_deferred_total{pop}`; the
+later withdrawal still counts under `reason="detector_unban"` and never
+`prefixd_mitigations_expired_total`. Only bans are deduplicated by source and
+`event_id`.
 
 When a new mitigation is needed, prefixd commits its Active desired row before
 calling the speaker. A persistence failure sends no announcement. If intent
@@ -515,7 +538,7 @@ Common status values:
   `"accepted_no_mitigation"` means the victim is outside the effective
   inventory; `"accepted_no_playbook"` means policy produced no action. Check
   `mitigation_id`, not `status` alone.
-- Unban path: `"withdrawn"` or `"no_active_mitigation"`
+- Unban path: `"withdrawn"`, `"unban_deferred"` or `"no_active_mitigation"`
 
 When the matching playbook's step is `action: blackhole`
 ([blackhole steps](configuration.md#blackhole-steps)), the ban creates or
@@ -728,6 +751,7 @@ rule of a partial admission and is otherwise `null`.
 | `conflict` | Refused because a dry-run simulation, a manual mark, another injection owner or an ownership change holds the match |
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
 | `withdrawn` | A detector `unban` withdrew the ban's mitigations |
+| `unban_deferred` | A detector `unban` arrived inside the ban's hold; the rule stays until the lowered expiry. Write-once: the mitigation's status is authoritative after it is withdrawn |
 | `no_active_mitigation` | A detector `unban` found no live mitigation of its source for the victim and withdrew nothing |
 | `not_recorded` | Stored before outcomes were recorded, by an older controller after a downgrade, or processing did not finish |
 
@@ -1898,6 +1922,7 @@ it the same way. Resolved alerts ignore the annotation.
 | `accepted_no_playbook` | Policy produced no action |
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
+| `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
 | `no_active_mitigation` | A resolved alert found nothing live to withdraw |
 | `error` | Processing failed for this alert (see `error` field), and it counts in `failed` |
 
@@ -2147,7 +2172,7 @@ nonce, and only the event ID makes a replay a duplicate. An HMAC adapter
 refuses an unban with no event ID as that item's `error`, counted in `failed`,
 and processes the rest of the payload, so every unban it runs has an ID a
 replay reuses its original targets by. An unban reports
-`withdrawn` or `no_active_mitigation`. Any ban or unban that encounters a
+`withdrawn`, `unban_deferred` or `no_active_mitigation`. Any ban or unban that encounters a
 server error is an `error` counted in `failed`, and the response is `503` so
 the sender resends. The body includes every item. Configure `fields.source_id`
 to supply a stable event ID: resending then deduplicates admitted bans and

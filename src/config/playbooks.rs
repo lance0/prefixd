@@ -30,6 +30,10 @@ pub struct Playbook {
     /// matching this playbook.
     #[serde(default)]
     pub correlation: Option<crate::correlation::PlaybookCorrelationOverride>,
+    /// Detector-unban hold for this playbook (ADR 036); overrides
+    /// `timers.unban_hold_seconds`, including `0` to turn the hold off.
+    #[serde(default)]
+    pub unban_hold_seconds: Option<u32>,
     pub steps: Vec<PlaybookStep>,
 }
 
@@ -310,7 +314,62 @@ impl Playbooks {
         {
             errors.push(error.to_string());
         }
+        errors.extend(self.unban_hold_errors(settings));
         errors
+    }
+
+    /// A playbook override must fit the only step that runs, and a blackhole
+    /// step also the blackhole TTL cap (ADR 036 §7). The inherited global value
+    /// is not refused; [`Playbooks::unban_hold_warnings`] reports it.
+    pub fn unban_hold_errors(&self, settings: &crate::config::Settings) -> Vec<String> {
+        let mut errors = Vec::new();
+        for playbook in &self.playbooks {
+            let Some(hold) = playbook.unban_hold_seconds else {
+                continue;
+            };
+            let Some(first) = playbook.steps.first() else {
+                continue;
+            };
+            if hold > first.ttl_seconds {
+                errors.push(format!(
+                    "playbook {:?}: unban_hold_seconds {} exceeds the first step ttl_seconds {}",
+                    playbook.name, hold, first.ttl_seconds
+                ));
+            }
+            if first.action == Some(PlaybookAction::Blackhole)
+                && hold > settings.blackhole.max_ttl_seconds
+            {
+                errors.push(format!(
+                    "playbook {:?}: unban_hold_seconds {} exceeds blackhole.max_ttl_seconds {}",
+                    playbook.name, hold, settings.blackhole.max_ttl_seconds
+                ));
+            }
+        }
+        errors
+    }
+
+    /// An inherited global hold above a playbook's first-step TTL is not
+    /// refused: the hold simply lasts until expiry. Name each such playbook.
+    pub fn unban_hold_warnings(&self, settings: &crate::config::Settings) -> Vec<String> {
+        let global = settings.timers.unban_hold_seconds;
+        self.playbooks
+            .iter()
+            .filter(|playbook| playbook.unban_hold_seconds.is_none())
+            .filter(|playbook| {
+                playbook
+                    .steps
+                    .first()
+                    .is_some_and(|first| global > first.ttl_seconds)
+            })
+            .map(|playbook| {
+                format!(
+                    "playbook {:?} inherits unban_hold_seconds {} above its first step ttl_seconds {}; the hold lasts until the mitigation expires",
+                    playbook.name,
+                    global,
+                    playbook.steps[0].ttl_seconds
+                )
+            })
+            .collect()
     }
 
     pub fn check_match_settings(
@@ -484,12 +543,15 @@ impl Playbooks {
 
     /// Log the non-fatal warnings once playbooks take effect, at startup,
     /// reload and `PUT /v1/config/playbooks`.
-    pub fn log_warnings(&self, guardrails: &GuardrailsConfig) {
-        for warning in self.prefix_scope_warnings(guardrails) {
+    pub fn log_warnings(&self, settings: &crate::config::Settings) {
+        for warning in self.prefix_scope_warnings(&settings.guardrails) {
             tracing::warn!(%warning, "prefix playbook is unreachable");
         }
         for warning in self.unexecuted_steps_warnings() {
             tracing::warn!(%warning, "playbook steps are not executed");
+        }
+        for warning in self.unban_hold_warnings(settings) {
+            tracing::warn!(%warning, "detector unban hold exceeds a playbook TTL");
         }
     }
 
@@ -651,6 +713,7 @@ mod tests {
                 scope: Default::default(),
             },
             correlation: None,
+            unban_hold_seconds: None,
             steps: vec![PlaybookStep {
                 action: Some(PlaybookAction::Police),
                 rate_bps: Some(5_000_000),
@@ -1422,6 +1485,7 @@ playbooks:
                     confidence_threshold: Some(0.8),
                     ..Default::default()
                 }),
+                unban_hold_seconds: None,
                 steps: vec![PlaybookStep {
                     action: Some(PlaybookAction::Police),
                     rate_bps: Some(5_000_000),
@@ -1723,5 +1787,82 @@ playbooks:
         let legacy: Playbooks = crate::config::parse_yaml(shipped).unwrap();
         let saved = serde_saphyr::to_string(&legacy).unwrap();
         crate::config::parse_yaml::<OldPlaybooks>(&saved).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod unban_hold_config_tests {
+    use super::*;
+
+    fn permissive_speaker() -> crate::bgp::SpeakerCapabilities {
+        crate::bgp::SpeakerCapabilities {
+            rule_reader: false,
+            peer_observer: false,
+            daemon_health: false,
+            blackhole: false,
+            blackhole_lease: true,
+            blackhole_export: false,
+            flowspec_export: false,
+            flowspec_match: FlowSpecMatchSupport::ALL,
+        }
+    }
+
+    fn settings() -> crate::config::Settings {
+        crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap()
+    }
+
+    fn playbooks(hold: Option<u32>, ttl: u32) -> Playbooks {
+        let hold = hold.map_or_else(String::new, |value| {
+            format!("    unban_hold_seconds: {value}\n")
+        });
+        crate::config::parse_yaml(&format!(
+            "playbooks:\n  - name: drop\n    match: {{vector: udp_flood}}\n{hold}    steps:\n      - {{action: discard, ttl_seconds: {ttl}}}\n"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn an_override_above_the_first_step_is_refused_by_name() {
+        let errors = playbooks(Some(301), 300).check_settings(&settings(), permissive_speaker());
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("playbook \"drop\"")
+                    && error.contains("unban_hold_seconds 301")),
+            "{errors:?}"
+        );
+        assert!(
+            playbooks(Some(300), 300)
+                .check_settings(&settings(), permissive_speaker())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_blackhole_override_must_also_fit_the_blackhole_ttl_cap() {
+        let mut settings = settings();
+        settings.blackhole.max_ttl_seconds = 200;
+        let mut playbooks = playbooks(Some(200), 300);
+        playbooks.playbooks[0].steps[0].action = Some(PlaybookAction::Blackhole);
+        assert!(playbooks.unban_hold_errors(&settings).is_empty());
+        playbooks.playbooks[0].unban_hold_seconds = Some(201);
+        let errors = playbooks.unban_hold_errors(&settings);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("exceeds blackhole.max_ttl_seconds 200"));
+    }
+
+    #[test]
+    fn an_inherited_global_above_the_step_warns_without_refusing() {
+        let mut settings = settings();
+        settings.timers.unban_hold_seconds = 301;
+        let playbooks = playbooks(None, 300);
+        assert!(
+            playbooks
+                .check_settings(&settings, permissive_speaker())
+                .is_empty()
+        );
+        let warnings = playbooks.unban_hold_warnings(&settings);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("playbook \"drop\""));
     }
 }

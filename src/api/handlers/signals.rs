@@ -275,7 +275,7 @@ pub struct AlertmanagerAlertResult {
     pub announcement_outcome: Option<AnnouncementOutcome>,
     /// Index in the alerts array
     pub index: usize,
-    /// Processing status: a ban's status, `duplicate`, an unban's `withdrawn` or `no_active_mitigation`, or `error`
+    /// Processing status: a ban's status, `duplicate`, an unban's `withdrawn`, `unban_deferred` or `no_active_mitigation`, or `error`
     pub status: String,
     /// Event ID created for this alert (if any)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -599,7 +599,7 @@ async fn process_alertmanager_alert(
             match handle_unban_with_selection(state.clone(), grant, input, UnbanSelection::Episode)
                 .await
             {
-                // `withdrawn` or `no_active_mitigation`, as the unban answered.
+                // `withdrawn`, `unban_deferred` or `no_active_mitigation`, as the unban answered.
                 Ok((_status, Json(resp))) => Ok(AlertmanagerAlertResult {
                     announcement_outcome: resp.announcement_outcome,
                     index,
@@ -1172,7 +1172,7 @@ pub struct WebhookEventResult {
     pub announcement_outcome: Option<AnnouncementOutcome>,
     /// Position in the payload (0 for single-event adapters, 0..N for root_path).
     pub index: usize,
-    /// Processing status: a ban's status, `duplicate`, an unban's `withdrawn` or `no_active_mitigation`, or `error`.
+    /// Processing status: a ban's status, `duplicate`, an unban's `withdrawn`, `unban_deferred` or `no_active_mitigation`, or `error`.
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_id: Option<Uuid>,

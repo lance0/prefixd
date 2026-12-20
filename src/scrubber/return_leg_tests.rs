@@ -45,6 +45,8 @@ fn ordinary(state: &AppState, dst_prefix: &str, src_prefix: Option<&str>) -> Mit
             action_params: ActionParams::default(),
             ttl_seconds: 60,
             reason: "ordinary fixture".into(),
+
+            unban_hold_seconds: 0,
         },
         dst_prefix.trim_end_matches("/32").into(),
         AttackVector::Unknown,
@@ -986,6 +988,8 @@ async fn guardrail_quota_reads_weight_a_pair_as_two_rules() {
         action_params: ActionParams::default(),
         ttl_seconds: 60,
         reason: "ordinary fixture".into(),
+
+        unban_hold_seconds: 0,
     };
     let guardrails = |max_active_per_pop| {
         let mut quotas = state.settings.quotas.clone();

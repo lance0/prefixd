@@ -553,6 +553,7 @@ WHERE event.ingested_at < NOW() - INTERVAL '7 days'
     SELECT 1 FROM mitigations AS mitigation
     WHERE mitigation.triggering_event_id = event.event_id
        OR mitigation.last_event_id = event.event_id
+       OR mitigation.deferred_unban_event_id = event.event_id
   )
   AND NOT EXISTS (
     SELECT 1 FROM signal_group_events AS membership

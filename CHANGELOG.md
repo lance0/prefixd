@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Detector unban holds are opt-in.** `timers.unban_hold_seconds` and a
+  playbook `unban_hold_seconds` hold a detector ban for at least that long
+  after the latest ban, for routers that run FlowSpec before sampling
+  (ADR 036). Both default to off (`0`). A deferred unban answers
+  `unban_deferred` and the existing TTL expiry withdraws the rule with the
+  detector's identity. Test in a lab before enabling. With a standby controller
+  and leased rules, a database outage right after a deferred unban can keep the
+  rule up to its original TTL
+  ([details](docs/how-to/upgrading.md#v0291--0300)).
+- **`timers.quiet_period_after_withdraw_seconds` is refused.** It was parsed
+  but never read. Remove it from `prefixd.yaml`; the controller refuses to
+  load while it is present.
+- **Migration 028 is one-way, with or without holds.** Stop every controller
+  that shares the database, back it up, then start the new release. 0.29.1
+  refuses the migrated database, so a downgrade means restoring that backup. No
+  row is rewritten, but validating a `CHECK` scans `mitigations` and blocks all
+  use of the table until it finishes; `lock_timeout` bounds only the wait for
+  the lock. Keep the stop inside the remaining lease. Follow
+  [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300), which also lists
+  what changes with holds off.
 - **Verify a signed release before installing it.** Releases now publish
   `prefixd-release-manifest.json` and its Sigstore bundle. The install contract
   refuses a missing manifest or signature, a tag or commit mismatch, a changed
@@ -61,6 +81,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Detector unban holds (ADR 036).** With `timers.unban_hold_seconds` or a
+  playbook `unban_hold_seconds` above zero, an unban inside the hold is
+  recorded as `unban_deferred` and the mitigation expires at the hold
+  deadline. A re-ban or operator extension clears the deferral. New audit
+  actions `unban_deferred` and `unban_deferral_cleared`, the
+  `prefixd_unbans_deferred_total{pop}` counter, and
+  `unban_hold_until`/`deferred_by` in mitigation responses make the decision
+  visible. Off by default.
 - **Account security actions are audited.** Creating or deleting a local
   operator, changing or resetting a local password, and deleting a directory
   account now write an audit row in the same database transaction. The actions
@@ -110,6 +138,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An unban event ID is decided once.** The stored decision is checked again
+  inside the commit transaction. A resend that overlaps a commit still landing
+  now answers from that decision instead of making a second one, which could
+  have withdrawn a newer ban.
+- **Losing the controller fence stops unbans, expiry and repair passes already in
+  progress,** even if the same controller has taken the fence back. They save no
+  new withdrawal, and a stale unban answers `503` without completing a
+  withdrawal or recording an event outcome.
+- **A rule is never announced at or after its deadline.** New rules and repairs,
+  for FlowSpec and blackholes, check the expiry again after the last read before
+  the add.
+- **A stalled database can no longer hold up mitigation behind an unban for
+  long.** All of an unban's reads share one five-second deadline.
 - **Alert destinations no longer delay or drop each other.** Each configured
   destination has its own in-flight delivery queue, and an alert fans out to
   destinations concurrently. A slow or failing destination no longer holds up
