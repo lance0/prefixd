@@ -6,6 +6,8 @@
 
 #[path = "common/authority.rs"]
 mod authority;
+#[path = "common/log_capture.rs"]
+mod log_capture;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -2734,14 +2736,11 @@ async fn test_update_playbooks_success_writes_file() {
     }"#;
 
     // The update logs the warning startup and reload log for a second step.
-    let log_path = temp_dir.path().join("trace.log");
-    let logs = Arc::new(std::fs::File::create(&log_path).unwrap());
-    // A second dispatcher keeps callsite interest per-dispatch, as in TraceOutput.
-    let _registration = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let capture = tracing::Dispatch::new(
+    let logs = log_capture::CapturedLogs::default();
+    let capture = log_capture::dispatch(
         tracing_subscriber::fmt()
             .without_time()
-            .with_writer(logs)
+            .with_writer(logs.clone())
             .finish(),
     );
     let response = tracing::instrument::WithSubscriber::with_subscriber(
@@ -2763,7 +2762,7 @@ async fn test_update_playbooks_success_writes_file() {
     let written = std::fs::read_to_string(config_dir.join("playbooks.yaml")).unwrap();
     assert!(written.contains("syn_discard_test"));
     assert!(written.contains("syn_flood"));
-    let logs = std::fs::read_to_string(&log_path).unwrap();
+    let logs = logs.text();
     assert!(
         logs.contains("playbook steps are not executed") && logs.contains("syn_discard_test"),
         "{logs}"
@@ -7449,32 +7448,15 @@ async fn test_reload_error_names_file_without_echoing_settings() {
 /// line and column only. Inventory and playbook errors keep full detail.
 #[tokio::test]
 async fn reload_log_redacts_secret_file_loader_errors() {
-    #[derive(Clone, Default)]
-    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     const CANARY: &str = "hunter2-canary";
-    let capture = Capture::default();
-    let writer = capture.clone();
-    // As in `TraceOutput::subscriber`: a second live dispatcher keeps callsite
-    // interest per dispatcher, so a parallel test that registered the reload
-    // callsite first cannot hide it from this capture.
-    let _registration = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _subscriber = tracing::subscriber::set_default(
+    let capture = log_capture::CapturedLogs::default();
+    let _subscriber = log_capture::capture(
         tracing_subscriber::fmt()
             .json()
             .without_time()
-            .with_writer(move || writer.clone())
+            .with_writer(capture.clone())
             .finish(),
     );
-    tracing::callsite::rebuild_interest_cache();
     let directory = tempfile::tempdir().unwrap();
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
     let settings = format!("pop: iad1\nmode: {CANARY}\n");
@@ -7537,7 +7519,7 @@ async fn reload_log_redacts_secret_file_loader_errors() {
              hmac, bearer, none at line 1 column 37",
         ),
     ] {
-        capture.0.lock().unwrap().clear();
+        capture.clear();
         let path = directory.path().join(file);
         std::fs::write(&path, content).unwrap();
         let (status, rejection) =
@@ -7548,7 +7530,7 @@ async fn reload_log_redacts_secret_file_loader_errors() {
             !rejection.to_string().contains(CANARY),
             "{file}: {rejection}"
         );
-        let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let output = capture.text();
         assert!(!output.contains(CANARY), "{file}: {output}");
         let errors: Vec<_> = output
             .lines()
@@ -7559,7 +7541,7 @@ async fn reload_log_redacts_secret_file_loader_errors() {
         assert_eq!(errors, vec![logged.to_string()], "{file}");
     }
 
-    capture.0.lock().unwrap().clear();
+    capture.clear();
     std::fs::write(
         directory.path().join("playbooks.yaml"),
         "playbooks: [{name: x, match: {vector: visible-playbook-detail}, steps: []}]\n",
@@ -7567,7 +7549,7 @@ async fn reload_log_redacts_secret_file_loader_errors() {
     .unwrap();
     let (status, _) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    let output = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let output = capture.text();
     assert!(output.contains("visible-playbook-detail"), "{output}");
 }
 
@@ -7575,35 +7557,20 @@ async fn reload_log_redacts_secret_file_loader_errors() {
 /// structured file and key fields, never the value beside it.
 #[tokio::test]
 async fn reload_warns_about_unknown_keys() {
-    #[derive(Clone, Default)]
-    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Capture {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     const CANARY: &str = "hunter2-canary";
-    let capture = Capture::default();
-    let writer = capture.clone();
-    // As in `reload_log_redacts_secret_file_loader_errors`.
-    let _registration = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _subscriber = tracing::subscriber::set_default(
+    let capture = log_capture::CapturedLogs::default();
+    let _subscriber = log_capture::capture(
         tracing_subscriber::fmt()
             .json()
             .without_time()
-            .with_writer(move || writer.clone())
+            .with_writer(capture.clone())
             .finish(),
     );
-    tracing::callsite::rebuild_interest_cache();
     let directory = tempfile::tempdir().unwrap();
     let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
-    let warnings = |capture: &Capture| -> Vec<(String, String)> {
-        String::from_utf8(capture.0.lock().unwrap().clone())
-            .unwrap()
+    let warnings = |capture: &log_capture::CapturedLogs| -> Vec<(String, String)> {
+        capture
+            .text()
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
             .filter(|event| event["fields"]["message"] == "unknown configuration key ignored")
@@ -7635,14 +7602,11 @@ async fn reload_warns_about_unknown_keys() {
             ),
         ]
     );
-    assert!(
-        !String::from_utf8(capture.0.lock().unwrap().clone())
-            .unwrap()
-            .contains(CANARY)
-    );
+    assert!(!capture.text().contains(CANARY));
 
-    // Control: without the unknown keys, reload warns about nothing.
-    capture.0.lock().unwrap().clear();
+    // Control: without the unknown keys, reload warns about nothing. A known
+    // event proves the capture is live before the absence check.
+    capture.clear();
     std::fs::write(
         &alerting,
         "destinations:\n  - type: generic\n    url: https://example.invalid/hook\n",
@@ -7651,6 +7615,12 @@ async fn reload_warns_about_unknown_keys() {
     std::fs::write(&correlation, "enabled: true\n").unwrap();
     let (status, body) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    tracing::warn!(target: "prefixd::test_support", "capture probe");
+    assert!(
+        capture.text().contains("capture probe"),
+        "{}",
+        capture.text()
+    );
     assert!(warnings(&capture).is_empty());
 }
 
@@ -13184,10 +13154,8 @@ mod anonymous_auth {
         fn clear(&self) {
             self.0.lock().unwrap().clear();
         }
-        fn subscriber(&self) -> (tracing::Dispatch, tracing::Dispatch) {
-            // Keep callsite registration independent of an uninstrumented test thread's default.
-            let registration = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-            let capture = tracing::Dispatch::new(
+        fn subscriber(&self) -> tracing::Dispatch {
+            log_capture::dispatch(
                 tracing_subscriber::fmt()
                     .json()
                     .without_time()
@@ -13195,8 +13163,7 @@ mod anonymous_auth {
                     .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
                     .with_writer(self.clone())
                     .finish(),
-            );
-            (capture, registration)
+            )
         }
     }
 
@@ -13209,7 +13176,7 @@ mod anonymous_auth {
         }
 
         let output = TraceOutput::default();
-        let (dispatch, _registration) = output.subscriber();
+        let dispatch = output.subscriber();
         let (registered, first_registration) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             assert!(tracing::dispatcher::get_default(|dispatch| {
@@ -13247,7 +13214,7 @@ mod anonymous_auth {
         assert!(store.load(&id).await.unwrap().is_some());
 
         let output = TraceOutput::default();
-        let (dispatch, _registration) = output.subscriber();
+        let dispatch = output.subscriber();
         let response = request(&credentials, "GET", "/v1/auth/me", Some(&cookie), None)
             .with_subscriber(dispatch.clone())
             .await;
@@ -13839,7 +13806,7 @@ mod anonymous_auth {
         let credentials = router(AuthMode::Credentials, repo.clone(), store.clone());
         let cookie = login(&credentials, &operator.username).await;
         let named_output = TraceOutput::default();
-        let (named_dispatch, _named_registration) = named_output.subscriber();
+        let named_dispatch = named_output.subscriber();
         assert!(
             websocket_status(credentials.clone(), None, named_dispatch.clone())
                 .await
@@ -13855,7 +13822,7 @@ mod anonymous_auth {
             "named WebSocket positive control"
         );
         let output = TraceOutput::default();
-        let (dispatch, _registration) = output.subscriber();
+        let dispatch = output.subscriber();
         let anonymous = router(AuthMode::None, repo, store);
         assert!(
             websocket_status(anonymous.clone(), Some(&cookie), dispatch.clone())

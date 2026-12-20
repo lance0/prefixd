@@ -234,6 +234,11 @@ issuer_test!(no_connection_to_the_issuer_is_reused, |env| {
     w.issuer.restart().await;
     w.logs.clear();
     Browser::default().sign_in(&app, &w.issuer).await;
+    assert!(
+        w.logs.text().contains("SSO sign-in succeeded"),
+        "{}",
+        w.logs.text()
+    );
     assert!(w.logs.failures().is_empty());
     let connections = w.issuer.behavior().connections.clone();
     let distinct: HashSet<_> = connections.iter().collect();

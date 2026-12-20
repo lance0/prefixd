@@ -1868,6 +1868,7 @@ fn incident_order_key(dest: &DestinationConfig, alert: &Alert) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{CapturedLogs, capture};
 
     #[test]
     fn test_alert_event_type_display() {
@@ -3394,36 +3395,6 @@ mod tests {
         .expect("alert delivery did not release its permit");
     }
 
-    #[derive(Clone, Default)]
-    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    struct CapturedWriter(Arc<std::sync::Mutex<Vec<u8>>>);
-
-    impl std::io::Write for CapturedWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
-        type Writer = CapturedWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            CapturedWriter(Arc::clone(&self.0))
-        }
-    }
-
-    impl CapturedLogs {
-        fn text(&self) -> String {
-            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
-        }
-    }
-
     #[tokio::test]
     async fn slow_destination_does_not_delay_another_destinations_delivery() {
         let (slow_url, mut slow_accepted, slow_task) = hanging_server().await;
@@ -3579,11 +3550,12 @@ mod tests {
             );
         }
         let logs = CapturedLogs::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
+        let guard = capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
         let before = ALERTS_DROPPED.with_label_values(&["slack"]).get();
         service.notify(Alert::test_alert());
         let results = service.dispatch(&Alert::test_alert()).await;
@@ -4104,12 +4076,13 @@ mod tests {
                 mock_server(provider, MockMode::AlwaysSucceed).await;
             let service = provider_service(provider, &base);
             let logs = CapturedLogs::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_writer(logs.clone())
-                .with_max_level(tracing::Level::INFO)
-                .with_ansi(false)
-                .finish();
-            let guard = tracing::subscriber::set_default(subscriber);
+            let guard = capture(
+                tracing_subscriber::fmt()
+                    .with_writer(logs.clone())
+                    .with_max_level(tracing::Level::INFO)
+                    .with_ansi(false)
+                    .finish(),
+            );
             service.notify(lifecycle_alert(
                 AlertEventType::MitigationCreated,
                 "mit-early",

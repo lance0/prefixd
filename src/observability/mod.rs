@@ -92,6 +92,7 @@ pub fn init_tracing(format: LogFormat, level: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{capture, dispatch};
 
     type Recorded = std::sync::Arc<std::sync::Mutex<Vec<(&'static Metadata<'static>, String)>>>;
 
@@ -130,14 +131,15 @@ mod tests {
             sqlx::postgres::PgConnectOptions::from_str(url).unwrap();
         };
         match filter {
-            None => tracing::subscriber::with_default(
-                tracing_subscriber::registry().with(Record(recorded.clone())),
-                parse,
-            ),
-            Some(filter) => tracing::subscriber::with_default(
-                filtered_registry(filter).with(Record(recorded.clone())),
-                parse,
-            ),
+            None => {
+                let dispatch =
+                    dispatch(tracing_subscriber::registry().with(Record(recorded.clone())));
+                tracing::dispatcher::with_default(&dispatch, parse);
+            }
+            Some(filter) => {
+                let dispatch = dispatch(filtered_registry(filter).with(Record(recorded.clone())));
+                tracing::dispatcher::with_default(&dispatch, parse);
+            }
         }
         std::mem::take(&mut *recorded.lock().unwrap())
     }
@@ -249,18 +251,16 @@ mod tests {
             ("[", None, [false, false, true, false, true]),
         ] {
             let filter = log_filter(configured, environment);
-            let enabled = tracing::subscriber::with_default(
-                tracing_subscriber::registry().with(filter),
-                || {
-                    [
-                        tracing::enabled!(target: "sqlx::postgres::notice", tracing::Level::INFO),
-                        tracing::enabled!(target: "sqlx::postgres::notice", tracing::Level::WARN),
-                        tracing::enabled!(target: "sqlx::postgres::notice", tracing::Level::ERROR),
-                        tracing::enabled!(target: "prefixd", tracing::Level::INFO),
-                        tracing::enabled!(target: "prefixd", tracing::Level::ERROR),
-                    ]
-                },
-            );
+            let dispatch = dispatch(tracing_subscriber::registry().with(filter));
+            let enabled = tracing::dispatcher::with_default(&dispatch, || {
+                [
+                    tracing::enabled!(target: "sqlx::postgres::notice", tracing::Level::INFO),
+                    tracing::enabled!(target: "sqlx::postgres::notice", tracing::Level::WARN),
+                    tracing::enabled!(target: "sqlx::postgres::notice", tracing::Level::ERROR),
+                    tracing::enabled!(target: "prefixd", tracing::Level::INFO),
+                    tracing::enabled!(target: "prefixd", tracing::Level::ERROR),
+                ]
+            });
             assert_eq!(
                 enabled, expected,
                 "config={configured:?}, RUST_LOG={environment:?}"
@@ -274,21 +274,20 @@ mod tests {
             ("info,prefixd[notice_probe]=debug", true),
             ("info,prefixd[notice_probe{kind=attack.*}]=debug", false),
         ] {
-            tracing::subscriber::with_default(
-                tracing_subscriber::registry().with(log_filter(configured, None)),
-                || {
-                    assert!(!tracing::enabled!(target: "prefixd", tracing::Level::DEBUG));
-                    for (kind, expected) in [("normal", other_span_enabled), ("attack-42", true)] {
-                        let span = tracing::info_span!(target: "prefixd", "notice_probe", kind);
-                        let _entered = span.enter();
-                        assert_eq!(
-                            tracing::enabled!(target: "prefixd", tracing::Level::DEBUG),
-                            expected,
-                            "config={configured:?}, kind={kind}"
-                        );
-                    }
-                },
-            );
+            let dispatch =
+                dispatch(tracing_subscriber::registry().with(log_filter(configured, None)));
+            tracing::dispatcher::with_default(&dispatch, || {
+                assert!(!tracing::enabled!(target: "prefixd", tracing::Level::DEBUG));
+                for (kind, expected) in [("normal", other_span_enabled), ("attack-42", true)] {
+                    let span = tracing::info_span!(target: "prefixd", "notice_probe", kind);
+                    let _entered = span.enter();
+                    assert_eq!(
+                        tracing::enabled!(target: "prefixd", tracing::Level::DEBUG),
+                        expected,
+                        "config={configured:?}, kind={kind}"
+                    );
+                }
+            });
         }
     }
 
@@ -300,7 +299,8 @@ mod tests {
                 [$(tracing::enabled!(target: $target, tracing::Level::$level)),+]
             };
         }
-        tracing::subscriber::with_default(filtered_registry(filter), || {
+        let dispatch = dispatch(filtered_registry(filter));
+        tracing::dispatcher::with_default(&dispatch, || {
             let [warnings, errors] = [
                 enabled!(WARN: "h2::proto::ping_pong" "h2::proto::streams::recv"
                     "rustls::check" "rustls::common_state" "rustls::msgs::handshake"),
@@ -450,14 +450,9 @@ mod tests {
     async fn flooded(filter: EnvFilter, flood: &Flood, connections: usize) -> Vec<String> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // A second live dispatcher keeps callsites first reached on another
-        // test's thread enabled here.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let recorded = Recorded::default();
         // As in `init_tracing`, this also forwards `log` records, which rustls uses.
-        let _subscriber = filtered_registry(filter)
-            .with(Record(recorded.clone()))
-            .set_default();
+        let _subscriber = capture(filtered_registry(filter).with(Record(recorded.clone())));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

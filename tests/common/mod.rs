@@ -8,6 +8,7 @@ use std::sync::Arc;
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
 pub mod authority;
 pub mod gobgp;
+pub mod log_capture;
 use testcontainers_modules::postgres::Postgres;
 
 use prefixd::AppState;
