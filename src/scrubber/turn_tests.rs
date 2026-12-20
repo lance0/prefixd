@@ -622,11 +622,14 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
         ("first withdrawal", 1),
         ("final withdrawal", 2),
         ("pass", 4),
+        ("renewing pass", 5),
+        // Its only call is its last step: nothing is left to refuse after it.
+        ("draining pass", 0),
     ] {
         // `None` is the read of the rows, before any speaker call.
         for call in std::iter::once(None).chain((0..calls).map(Some)) {
             for fails in [false, true] {
-                if call.is_none() && (op != "pass" || fails) {
+                if call.is_none() && (!op.ends_with("pass") || fails) {
                     continue;
                 }
                 let case = format!("{op}, call {call:?}, fails {fails}");
@@ -642,11 +645,16 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                     let reason = "operator withdrawal".into();
                     state.scrubber.withdraw(&state, id, "admin", reason)
                 };
-                if op == "final withdrawal" {
+                if matches!(op, "final withdrawal" | "draining pass") {
                     withdraw().await.unwrap();
-                    let mut runtime = state.scrubber.runtime.lock().await;
-                    runtime.drains.insert(id, Instant::now());
                 }
+                let mut runtime = state.scrubber.runtime.lock().await;
+                match op {
+                    "final withdrawal" => drop(runtime.drains.insert(id, Instant::now())),
+                    "renewing pass" => runtime.windows.clear(),
+                    _ => {}
+                }
+                drop(runtime);
                 let mut feed = state.ws_broadcast.subscribe();
                 let seen = Arc::new(StdMutex::new(None));
                 let (end, record) = (end(&state, true), seen.clone());
@@ -672,7 +680,7 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                         let created = state.scrubber.create(&state, &request, "admin").await;
                         created.map(|_| ())
                     }
-                    "pass" => pass(&state).await,
+                    "pass" | "renewing pass" | "draining pass" => pass(&state).await,
                     _ => withdraw().await.map(|_| ()),
                 };
                 let seen = seen.lock().unwrap().take();
