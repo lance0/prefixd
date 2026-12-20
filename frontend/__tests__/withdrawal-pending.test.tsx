@@ -1,6 +1,6 @@
 import { act, screen, waitFor, within } from "@testing-library/react"
 import { Suspense } from "react"
-import { describe, expect, it, vi } from "vitest"
+import { describe, expect, it } from "vitest"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import type { Mitigation } from "@/lib/api"
@@ -211,7 +211,7 @@ describe("pending withdrawal state", () => {
     expect(screen.queryByText(/Withdrawal pending since/)).not.toBeInTheDocument()
   })
 
-  it("shows the last successful time when a refresh fails for both queries", async () => {
+  it("warns when a refresh fails for both the detail and sibling queries", async () => {
     const sibling: Mitigation = {
       ...pending,
       mitigation_id: "mit-2",
@@ -219,28 +219,19 @@ describe("pending withdrawal state", () => {
       victim_ip: "203.0.113.21",
     }
 
-    const loadedAt = new Date("2026-11-14T10:06:00Z").getTime()
-    const now = vi.spyOn(Date, "now").mockReturnValue(loadedAt)
+    let mutate: AppHandles["mutate"] | null = null
+    await renderDetail(pending, { siblings: [sibling], onReady: (view) => { mutate = view.mutate } })
+    controller.route("GET", "/v1/mitigations/mit-1", () => failure(500, "controller unavailable"))
+    controller.route("GET", "/v1/mitigations", () => failure(500, "controller unavailable"))
+    await act(async () => {
+      await mutate!()(() => true).catch(() => {})
+    })
 
-    try {
-      let mutate: AppHandles["mutate"] | null = null
-      await renderDetail(pending, { siblings: [sibling], onReady: (view) => { mutate = view.mutate } })
-      now.mockReturnValue(loadedAt + 60_000)
-      controller.route("GET", "/v1/mitigations/mit-1", () => failure(500, "controller unavailable"))
-      controller.route("GET", "/v1/mitigations", () => failure(500, "controller unavailable"))
-      await act(async () => {
-        await mutate!()(() => true).catch(() => {})
-      })
+    const notices = await screen.findAllByText("Could not refresh. This information may be out of date.")
+    expect(notices).toHaveLength(2)
 
-      const notices = await screen.findAllByText(/Could not refresh\. Showing the state from/)
-      expect(notices).toHaveLength(2)
-
-      for (const notice of notices) {
-        expect(notice).toHaveAttribute("role", "alert")
-        expect(notice.querySelector("time")).toHaveAttribute("dateTime", new Date(loadedAt).toISOString())
-      }
-    } finally {
-      now.mockRestore()
+    for (const notice of notices) {
+      expect(notice).toHaveAttribute("role", "alert")
     }
   })
 

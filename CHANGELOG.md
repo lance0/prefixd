@@ -53,12 +53,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   During shutdown, a separate alert reports a stalled drain. Slow failed
   passes still count toward repeated failures. Export evidence errors alone
   no longer count as failed passes.
-- **See pending withdrawals on mitigations.** List and detail include
-  `withdrawal_pending` (absent unread, `null` none, object pending);
-  `actor`/`reason` require Operator. `status=withdrawing` is a union with
-  stored statuses. `/v1/health/detail` reports the POP's pending count and
-  oldest age (`unknown` on a failed read, not degraded). The dashboard, overview,
-  sibling rules and `prefixdctl` show "Withdrawal pending since" or unknown.
+- **See pending withdrawals.** The dashboard, API and `prefixdctl` show when a
+  withdrawal is saved but not confirmed yet ("Withdrawal pending since").
+  Mitigation list and detail have a new `withdrawal_pending` field; its actor
+  and reason need the Operator role. `status=withdrawing` lists these
+  mitigations, and `/v1/health/detail` reports their number and oldest age.
+  `prefixdctl` now escapes control characters in stored text.
 
 ### Changed
 

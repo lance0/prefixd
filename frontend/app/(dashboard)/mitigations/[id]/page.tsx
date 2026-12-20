@@ -74,11 +74,10 @@ function BlackholeRouteCard({ mitigation }: { mitigation: Mitigation }) {
   )
 }
 
-function RefreshFailureNotice({ loadedAt, now, formatTime }: { loadedAt: number; now: number; formatTime: (value: string | number | Date, now?: number) => string }) {
+function RefreshFailureNotice() {
   return (
     <p role="alert" className="text-sm text-destructive">
-      Could not refresh. Showing the state from{" "}
-      <time dateTime={new Date(loadedAt).toISOString()}>{formatTime(loadedAt, now)}</time>.
+      Could not refresh. This information may be out of date.
     </p>
   )
 }
@@ -95,19 +94,11 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
   }, [])
 
   const { data: mitigation, error: mitigationError, isLoading, mutate } = useMitigation(id)
-  const [mitigationLoadedAt, setMitigationLoadedAt] = useState<number | null>(null)
-  useEffect(() => {
-    if (mitigation) setMitigationLoadedAt(Date.now())
-  }, [mitigation])
   const { mutate: mutateCache } = useSWRConfig()
   const { data: inventory } = useConfigInventory()
 
   // Rules one event produced share triggering_event_id (ADR 028); list them as siblings.
   const { data: victimMitigations, error: victimMitigationsError } = useMitigations(mitigation ? { victim_ip: mitigation.victim_ip, limit: 100 } : null)
-  const [siblingsLoadedAt, setSiblingsLoadedAt] = useState<number | null>(null)
-  useEffect(() => {
-    if (victimMitigations) setSiblingsLoadedAt(Date.now())
-  }, [victimMitigations])
 
   const siblings = (victimMitigations?.mitigations ?? []).filter(
     (other) => mitigation && other.triggering_event_id === mitigation.triggering_event_id && other.mitigation_id !== mitigation.mitigation_id,
@@ -273,9 +264,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
           }
         />
 
-        {mitigationError && mitigation && mitigationLoadedAt !== null && (
-          <RefreshFailureNotice loadedAt={mitigationLoadedAt} now={now} formatTime={formatTime} />
-        )}
+        {mitigationError && mitigation && <RefreshFailureNotice />}
 
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           <div className="space-y-6 lg:col-span-2">
@@ -354,9 +343,9 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
                   <CardTitle>Other rules from this event</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  {victimMitigationsError && victimMitigations && siblingsLoadedAt !== null && (
+                  {victimMitigationsError && victimMitigations && (
                     <div className="mb-3">
-                      <RefreshFailureNotice loadedAt={siblingsLoadedAt} now={now} formatTime={formatTime} />
+                      <RefreshFailureNotice />
                     </div>
                   )}
                   <ul className="space-y-2">
