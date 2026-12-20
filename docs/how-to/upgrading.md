@@ -150,10 +150,10 @@ only the proxy's own connection to prefixd if that uses the native listener.
 ## TLS 1.3 on the rustbgpd client
 
 With an `https://` `bgp.rustbgpd.endpoint`, prefixd now connects with TLS 1.3
-only, using the native listener's key exchange groups. A direct connection
-keeps working: prefixd's client negotiates X25519MLKEM768 with rustbgpd
-v0.88.0. The v0.88.0 listener still accepts P-384 from clients without ML-KEM,
-so a TLS-terminating proxy that offers only classical groups uses P-384. A
+only, using the same key exchange groups as prefixd's HTTPS listener. A direct
+connection negotiates X25519MLKEM768 with rustbgpd v0.88.0. The v0.88.0
+listener still accepts P-384 from clients without ML-KEM. A classical-only
+TLS-terminating proxy must support P-384. A
 proxy, load balancer or TLS terminator between prefixd and rustbgpd that
 offers only TLS 1.2, or only X25519 and P-256, fails the handshake, and the
 controller does not start. Before upgrading, check from the controller host:
@@ -2461,17 +2461,19 @@ controller runs, so leased rules lapse and unleased rules outlive their TTL.
    the existing speaker configuration. Fix or remove whatever it names; examples
    are the renamed `max_prefixes_ipv4` and `recovery_delay_secs` keys, an
    IPv4-mapped IPv6 neighbor address, and a relative `runtime_state_dir`. Check
-   your scripts separately for the removed `rbgp` spellings. See the
-   [rustbgpd 0.88.0 release notes](https://github.com/lance0/rustbgpd/releases/tag/v0.88.0)
-   for the full list.
+   your scripts separately for removed `rbgp` spellings. For versioned JSON
+   from `neighbor`, `summary` and neighbor actions, switch to `--json-version 2`.
+   If `prefixes_sent` is `null`, check `rib_status` and skip the sample rather
+   than recording zero. Review the [rustbgpd changelog](https://github.com/lance0/rustbgpd/blob/v0.88.0/CHANGELOG.md)
+   for each release since your installed version.
 2. Put BLACKHOLE ahead of any RPKI-Invalid deny on every validating hop:
    inside each policy that drops Invalid, match BLACKHOLE (`65535:666`) before
    the Invalid deny. Check that no later policy in an export chain denies
    BLACKHOLE. FlowSpec rules are not affected; see
    [RPKI filters](../reference/speaker-backends.md#router-and-speaker-requirements)
    for why.
-3. With Linux FIB tables configured, check `<runtime_state_dir>/fib-owned.json`
-   first with `jq '.version' <runtime_state_dir>/fib-owned.json`. At version 5,
+3. With Linux FIB tables configured, check `fib-owned.json` if present.
+   Run `jq '.version' <runtime_state_dir>/fib-owned.json`. At version 5,
    skip the 0.87.0 hop. Only versions 1 to 4 need it: start 0.87.0 with the same
    FIB configuration and state directory, resolve any write or verification
    error it logs, confirm version 5, then continue to 0.88.0. Skipping the hop
@@ -2501,8 +2503,8 @@ controller runs, so leased rules lapse and unleased rules outlive their TTL.
    which is useful for later restarts. Check the speaker's `rbgp flowspec`
    listing and unicast read-back for the expected rules and blackholes. If a
    live mitigation was active, confirm it is present again before continuing.
-   Controller or speaker restarts count against the injection lease; see
-   [Controller restart](#controller-restart).
+   A lease covers a controller stop only while the speaker stays up.
+   See [Controller restart](#controller-restart).
 
 #### Upgrade prefixd
 

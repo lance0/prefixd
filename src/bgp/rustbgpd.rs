@@ -39,8 +39,8 @@ enum ScopedRpcError {
 }
 
 /// The oldest daemon prefixd runs against. 0.86.0 adds paged FlowSpec reads;
-/// 0.87.0 adds TLS 1.3 with X25519MLKEM768 or P-384, stricter injection
-/// validation, and local-AS validation of empty-AS_PATH routes. 0.88.0 is the
+/// 0.87.0 requires TLS 1.3 with X25519MLKEM768 or P-384 for gRPC TLS, tightens
+/// injection checks and validates local blackholes against the local AS. 0.88.0 is the
 /// only qualified release.
 const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 88, 0];
 
@@ -1596,7 +1596,14 @@ impl RustBgpdAnnouncer {
                     if *snapshot.get_or_insert(reply_snapshot) != reply_snapshot {
                         return Err(invalid("local intent changed during the read"));
                     }
-                    rows.extend(response.received_routes);
+                    // Peer restart retention cannot describe a local injection.
+                    // Reject the walk before either reader classifies ownership.
+                    for row in response.received_routes {
+                        if row.route.as_ref().is_some_and(|r| r.stale || r.llgr_stale) {
+                            return Err(invalid("stale local FlowSpec route"));
+                        }
+                        rows.push(row);
+                    }
                     if rows.len() as u64 > response.total_count {
                         return Err(invalid("local intent read count mismatch"));
                     }
@@ -2503,7 +2510,7 @@ impl PeerObserver for RustBgpdAnnouncer {
         let response = self
             .rpc("ListNeighbors", || async {
                 pb::neighbor_service_client::NeighborServiceClient::new(self.channel.clone())
-                    .list_neighbors(self.request(pb::ListNeighborsRequest {}))
+                    .list_neighbors(self.request(pb::ListNeighborsRequest::default()))
                     .await
             })
             .await?;

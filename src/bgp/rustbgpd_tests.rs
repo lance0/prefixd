@@ -463,7 +463,10 @@ impl pb::neighbor_service_server::NeighborService for Fake {
                 },
             );
         }
-        Ok(Response::new(pb::ListNeighborsResponse { neighbors }))
+        Ok(Response::new(pb::ListNeighborsResponse {
+            neighbors,
+            ..Default::default()
+        }))
     }
 }
 

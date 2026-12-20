@@ -272,7 +272,7 @@ release; the rest of the decision stands.
 
 ### Context
 
-The minimum was last raised to 0.83.0 in the paged FlowSpec amendment.
+The paged FlowSpec amendment kept the minimum at 0.83.0.
 rustbgpd 0.88.0 fixes cases where a peer using Graceful Restart could keep a
 blackhole after it was deleted. It also stops withdrawing one source's FlowSpec
 rule from removing a rule another source still advertises when the two differ
@@ -283,13 +283,15 @@ neighbor they came from.
 
 prefixd now requires rustbgpd 0.88.0, and startup refuses 0.87.0 and older. The
 minimum brings the 0.86.0 paged FlowSpec read contract, the 0.87.0 TLS 1.3
-groups, stricter injection validation and local-AS validation of empty-AS_PATH
-routes, and the 0.88.0 fixes in the context above. Every FlowSpec read now
-requires page version and total count. Version 0.88.0 is the only qualified
+groups, stricter injection validation and local-AS validation of injected
+blackholes, and the 0.88.0 fixes above. Both local FlowSpec inventory readers
+require a consistent page version and total count and reject stale rows.
+Version 0.88.0 is the only qualified
 release; the earlier 0.83.0, 0.86.0 and 0.87.0 lanes are removed.
 
 ### Consequences
 
-Pre-0.88.0 compatibility paths are removed. The upgrade guide gives the ordered
+An unversioned whole-table reply no longer counts as a complete inventory.
+The upgrade guide gives the ordered
 speaker upgrade; starting a newer controller against an older speaker runs
 migrations before refusing the speaker.

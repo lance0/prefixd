@@ -1,9 +1,9 @@
 //! Generated rustbgpd client stubs (ADR 023).
 //!
 //! `proto/rustbgpd.proto` (package `rustbgpd.v1`) is the unmodified
-//! `rustbgpd.proto` asset of the rustbgpd v0.86.0 release,
-//! <https://github.com/lance0/rustbgpd/releases/download/v0.86.0/rustbgpd.proto>,
-//! sha256 `b2b5c746c64b4a1957702c890b4663b3102874c348c63fa38b501f5fa0dacbff`.
+//! `rustbgpd.proto` asset of the rustbgpd v0.88.0 release,
+//! <https://github.com/lance0/rustbgpd/releases/download/v0.88.0/rustbgpd.proto>,
+//! sha256 `8857d4c7284652b28375daa69473d10dfb1be83366e9abf0d47430cb6ae81202`.
 //! `proto/rustbgpd.proto.sha256` is that release's checksum asset, and
 //! `just proto` checks the file against it offline. To move the pin, download
 //! both assets of the new release, run `sha256sum --check --strict` on them, copy
@@ -35,6 +35,35 @@ pub mod rustbgpd_pb {
 #[cfg(all(test, feature = "bgp-rustbgpd"))]
 mod tests {
     use super::rustbgpd_pb as pb;
+    use prost::Message;
+
+    #[test]
+    fn neighbor_wire_contract_preserves_absent_counts_and_partial_views() {
+        // A known zero (field 5) differs from an unavailable sent count.
+        let peer = pb::NeighborState::decode(&[0x28, 0, 0xb8, 0x04, 2][..]).unwrap();
+        assert_eq!(peer.prefixes_sent, Some(0));
+        assert_eq!(peer.rib_status(), pb::NeighborRibStatus::Timeout);
+        assert_eq!(pb::NeighborState::default().prefixes_sent, None);
+        let session = pb::NegotiatedSessionState::decode(&[0x68, 0][..]).unwrap();
+        assert_eq!(session.notification_graceful_restart, Some(false));
+
+        let request = pb::ListNeighborsRequest::decode(&[8, 5, 18, 1, b'a'][..]).unwrap();
+        assert_eq!(request.page_size, 5);
+        assert_eq!(request.page_token, "a");
+        let page = pb::ListNeighborsResponse::decode(&[18, 1, b'b', 24, 9, 32, 3][..]).unwrap();
+        assert_eq!(page.next_page_token, "b");
+        assert_eq!(page.total_count, 9);
+        assert_eq!(page.rib_status(), pb::NeighborRibStatus::Unavailable);
+    }
+
+    #[test]
+    fn flowspec_stale_flags_have_distinct_wire_tags() {
+        // GR is field 15, LLGR is field 16.
+        let gr = pb::FlowSpecRouteEntry::decode(&[0x78, 1][..]).unwrap();
+        let llgr = pb::FlowSpecRouteEntry::decode(&[0x80, 1, 1][..]).unwrap();
+        assert!(gr.stale && !gr.llgr_stale);
+        assert!(llgr.llgr_stale && !llgr.stale);
+    }
 
     #[test]
     fn announcement_contract_is_present() {

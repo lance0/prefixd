@@ -262,9 +262,9 @@ tls_client_ca_file = "/etc/rustbgpd/credentials/client-ca.pem"
 ```
 
 prefixd connects with TLS 1.3 only, using the same key exchange groups and
-cipher suites as its native listener. prefixd's client negotiates
-X25519MLKEM768 with rustbgpd v0.88.0, and P-384 with a TLS-terminating proxy
-that offers only classical groups. The v0.88.0 listener still accepts P-384
+cipher suites as prefixd's HTTPS listener. The client negotiates
+X25519MLKEM768 with rustbgpd v0.88.0. A classical-only TLS-terminating proxy
+must support P-384. The v0.88.0 listener still accepts P-384
 from clients without ML-KEM. A rustbgpd listener, or a proxy in front of it,
 that offers only TLS 1.2, or only X25519 and P-256 key exchange, fails the
 handshake. See [outbound connections](configuration.md#outbound-connections).
@@ -302,14 +302,14 @@ Initial network connections and TLS handshakes have a ten-second budget;
 complete RPC attempts are bounded separately.
 
 `proto/rustbgpd.proto` is the unmodified `rustbgpd.proto` asset of the
-rustbgpd `v0.86.0` release, the first that pages `ListFlowSpecRoutes`, checked
-offline against the release's sha256 by `just proto`. The controller message
-fields prefixd uses were checked against it. This is a protocol baseline, not
+rustbgpd `v0.88.0` release. `just proto` checks it offline against the
+release checksum. This is a protocol baseline, not
 proof that an arbitrary binary reporting that version has passed the deployment
 or router tests. v0.88.0 is the minimum daemon. rustbgpd v0.87.0 adds optional
 keyset paging to `ListNeighbors`; prefixd leaves `page_size` at 0, which
-v0.88.0 still answers with every neighbor in one reply, and it matches peers
-by name and address, never by row order. Local blackhole read-back takes a
+returns one reply. A RIB timeout can omit retention-only neighbors and sent
+counts. prefixd matches sessions by name and address, never by row order,
+and rejects stale session state, not a missing count. Local blackhole read-back takes a
 route's MED only from `med_attr`, the one MED field; any MED, including an
 explicit 0, marks the row as not prefixd's. Upgrade rustbgpd to v0.88.0
 before upgrading prefixd. At startup prefixd reads the version that `GetHealth`
@@ -507,17 +507,18 @@ ownership marker; unknown local rules are currently reported, not deleted.
 
 The reader and the guarded inventory read each family in pages of 1000 rules
 (`page_size`), following `next_page_token` to the last page. Every reply must
-acknowledge the received view and carry the first reply's `page_version`; a
+acknowledge the received view and keep the same `page_version` and `total_count`; a
 missing version fails the whole read, including on a single-page or empty
 view. Every reply's cumulative row count must not exceed `total_count`, and the
 final row count must equal it; a mismatch fails the whole read, and no reply is
-treated as an unpaged whole view. A repeated token or a page error also fails
+treated as an unpaged whole view. A stale or long-lived stale local row,
+a repeated token or a page error also fails
 the whole read; no partial set is returned or reconciled. `ABORTED` between
 pages discards the rows and restarts the family's read from the first page, at
-most three attempts with a jittered backoff of 50-200 ms. Only a family with
-more than 1000 rules is paged, and only a paged read can be aborted. rustbgpd
-keeps one page version for its whole FlowSpec table, so each of these aborts a
-paged read: any local FlowSpec add or delete, including prefixd's own during
+most three attempts with a jittered backoff of 50-200 ms. A family with more
+than 1000 rules needs a continuation. rustbgpd uses one version for the
+received FlowSpec table, so each of these can invalidate a continuation:
+any local FlowSpec add or delete, including prefixd's own during
 an attack; a FlowSpec selection change from any peer; a peer coming up, being
 deleted or being rebound; and injection lease expiry. With rustbgpd's
 `[flowspec] validation = "rfc9117"`, unicast churn can also abort a read even

@@ -1299,6 +1299,28 @@ mod deadlines {
     }
 
     #[tokio::test]
+    async fn readers_reject_stale_local_intent_on_later_pages() {
+        fn stale_page(llgr: bool) -> Vec<Scripted> {
+            let mut last = page(&[2], "", 2);
+            let reply = last.as_mut().unwrap().as_mut().unwrap();
+            let route = reply.received_routes[0].route.as_mut().unwrap();
+            route.stale = !llgr;
+            route.llgr_stale = llgr;
+            vec![page(&[1], "a", 2), last]
+        }
+        let scripts: [fn() -> Vec<Scripted>; 2] = [|| stale_page(false), || stale_page(true)];
+        for script in scripts {
+            for (guarded, result, sent) in walk_both(script).await {
+                assert!(
+                    message(&result).contains("stale local FlowSpec"),
+                    "guarded {guarded}"
+                );
+                assert_eq!(sent, walked(&["", "a"]));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn readers_fail_a_walk_that_repeats_a_token() {
         for (guarded, result, sent) in
             walk_both(|| vec![page(&[1], "a", 3), page(&[2], "b", 3), page(&[3], "a", 3)]).await
