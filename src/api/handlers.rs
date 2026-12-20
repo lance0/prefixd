@@ -112,6 +112,7 @@ use crate::domain::{
     validate_confidence, validate_top_src_ports,
 };
 use crate::error::{GuardrailError, PrefixdError};
+use crate::fence::Turn;
 use crate::guardrails::Guardrails;
 use crate::observability::CreationActor;
 use crate::policy::PolicyEngine;
@@ -877,10 +878,13 @@ fn flowspec_rule_for_admission(
 /// Caller holds the lifecycle mutex; commit desired state before any speaker mutation.
 /// The announcement makes one bounded attempt: a wedged speaker returns an
 /// unconfirmed outcome that reconciliation repairs from the persisted intent.
+/// Losing `turn` is `Standby` only until that intent commits; afterwards it is
+/// an unconfirmed outcome too, and nothing more is sent or retired.
 async fn persist_new_mitigation(
     state: &AppState,
     mitigation: &mut Mitigation,
     actor: &CreationActor,
+    turn: &Turn,
 ) -> crate::error::Result<Option<AnnouncementOutcome>> {
     let rule = flowspec_rule_for_admission(state, mitigation)?;
     state.precheck_scope(rule.nlri.scope.as_ref()).await?;
@@ -889,6 +893,7 @@ async fn persist_new_mitigation(
         let policy = crate::guardrails::source_only_policy(state, &mitigation.match_criteria)?;
         quotas.source_only_limit = Some(policy.max_source_only_active);
     }
+    turn.ensure()?;
     mitigation.activate();
     mitigation.origin_mode = Some(state.settings.mode);
     state
@@ -921,7 +926,7 @@ async fn persist_new_mitigation(
         return Ok(None);
     }
     let start = std::time::Instant::now();
-    // No await may separate this check from the add.
+    // The speaker checks again before each attempt. This one names the reason.
     if mitigation.expires_at <= state.clock.now() {
         tracing::warn!(mitigation_id = %mitigation.mitigation_id,
             "mitigation expired during persistence; announcement skipped");
@@ -932,6 +937,7 @@ async fn persist_new_mitigation(
         &rule,
         state.lease.as_deref(),
         crate::bgp::RetryPolicy::Bounded,
+        crate::bgp::AddAuth::new(turn, mitigation.expires_at, state.clock.as_ref()),
     )
     .await
     {
@@ -943,22 +949,39 @@ async fn persist_new_mitigation(
         Err(PrefixdError::InjectionOwnerMismatch { reason, .. }) => {
             tracing::warn!(mitigation_id = %mitigation.mitigation_id, reason = reason.as_str(),
                 "untracked local rule at the FlowSpec key; retiring the new row");
-            let binding = state.verified_speaker_binding()?;
-            let request = crate::domain::request_withdrawal_at(
-                state.repo.as_ref(),
-                mitigation,
-                false,
-                "system",
-                "admission",
-                format!("{} ({reason})", crate::guardrails::UNTRACKED_AT_ADMISSION),
-                false,
-                binding,
-                state.clock.now(),
-                None,
-            )
-            .await?;
-            crate::domain::complete_local_withdrawal(state.repo.as_ref(), &request, binding)
+            let retired = async {
+                let binding = state.verified_speaker_binding()?;
+                let request = crate::domain::request_withdrawal_at(
+                    state.repo.as_ref(),
+                    mitigation,
+                    false,
+                    "system",
+                    "admission",
+                    format!("{} ({reason})", crate::guardrails::UNTRACKED_AT_ADMISSION),
+                    false,
+                    binding,
+                    state.clock.now(),
+                    Some(turn.held()),
+                )
                 .await?;
+                crate::domain::complete_local_withdrawal(
+                    state.repo.as_ref(),
+                    &request,
+                    binding,
+                    Some(turn.held()),
+                )
+                .await
+            }
+            .await;
+            match retired {
+                Ok(_) => {}
+                // The row is committed and still active, or its local
+                // retirement is pending. Reconciliation settles either.
+                Err(PrefixdError::Standby) => {
+                    return Ok(Some(AnnouncementOutcome::Unconfirmed));
+                }
+                Err(error) => return Err(error),
+            }
             return Err(PrefixdError::Conflict(format!(
                 "untracked local FlowSpec rule for {} ({reason}); nothing was added",
                 rule.nlri.dst_prefix
@@ -986,11 +1009,16 @@ async fn persist_new_mitigation(
 /// Every admitted new mitigation, detector or manual, counts toward the creation
 /// metric, broadcasts `MitigationCreated` and sends the `mitigation.created`
 /// alert, in dry-run too. Extensions and refused admissions do not call this.
+/// A controller whose turn ended publishes nothing.
 async fn publish_mitigation_created(
     state: &AppState,
     mitigation: &Mitigation,
     response: MitigationResponse,
+    turn: &Turn,
 ) {
+    if turn.ensure().is_err() {
+        return;
+    }
     crate::observability::metrics::MITIGATIONS_CREATED
         .with_label_values(&[&mitigation.action_type.to_string(), &state.settings.pop])
         .inc();
@@ -999,11 +1027,10 @@ async fn publish_mitigation_created(
         .send(crate::ws::WsMessage::MitigationCreated {
             mitigation: response,
         });
-    state
-        .alerting
-        .read()
-        .await
-        .notify(crate::alerting::Alert::mitigation_created(mitigation));
+    let alerting = state.alerting.read().await;
+    if turn.ensure().is_ok() {
+        alerting.notify(crate::alerting::Alert::mitigation_created(mitigation));
+    }
 }
 
 /// Caller holds the lifecycle mutex. The delete makes one bounded attempt, so a
@@ -1015,6 +1042,7 @@ async fn withdraw_and_notify(
     actor_type: &str,
     actor: &str,
     reason: String,
+    turn: &Turn,
 ) -> crate::error::Result<Mitigation> {
     let binding = state.verified_speaker_binding()?;
     if mitigation.pop != state.settings.pop {
@@ -1032,30 +1060,36 @@ async fn withdraw_and_notify(
         !state.is_dry_run(),
         binding,
         state.clock.now(),
-        None,
+        Some(turn.held()),
     )
     .await?;
-    complete_withdrawal(state, &request).await
+    complete_withdrawal(state, &request, turn).await
 }
 
 /// Caller holds the lifecycle mutex. Make one bounded delete attempt for a
 /// recorded withdrawal intent and announce the outcome. A failure leaves the
-/// intent pending for reconciliation.
+/// intent pending for reconciliation. A completion that committed stands even if
+/// `turn` ended right after it, but then another controller announces it.
 async fn complete_withdrawal(
     state: &AppState,
     request: &crate::domain::WithdrawalRequest,
+    turn: &Turn,
 ) -> crate::error::Result<Mitigation> {
     let binding = state.verified_speaker_binding()?;
     let mitigation = crate::domain::finish_withdrawal_request(
         state.repo.as_ref(),
-        Some(state.announcer.as_ref()),
+        state.announcer.as_ref(),
         state.is_dry_run(),
         request,
         binding,
         crate::bgp::RetryPolicy::Bounded,
         state.clock.as_ref(),
+        turn,
     )
     .await?;
+    if turn.ensure().is_err() {
+        return Ok(mitigation);
+    }
     let (message, alert) = if request.is_expiry() {
         crate::observability::metrics::MITIGATIONS_EXPIRED
             .with_label_values(&[&mitigation.action_type.to_string(), &mitigation.pop])
@@ -1082,7 +1116,11 @@ async fn complete_withdrawal(
         )
     };
     let _ = state.ws_broadcast.send(message);
-    state.alerting.read().await.notify(alert);
+    let alerting = state.alerting.read().await;
+    if turn.ensure().is_ok() {
+        alerting.notify(alert);
+    }
+    drop(alerting);
     Ok(mitigation)
 }
 
@@ -1105,7 +1143,8 @@ pub(crate) async fn handle_unban(
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
-    handle_unban_with_selection(state, grant, input, UnbanSelection::Victim).await
+    let turn = state.fence.begin_turn().map_err(AppError)?;
+    handle_unban_with_selection(state, grant, input, UnbanSelection::Victim, turn).await
 }
 
 pub(crate) enum UnbanSelection {
@@ -1114,11 +1153,14 @@ pub(crate) enum UnbanSelection {
     Episode,
 }
 
+/// `turn` began before the caller's first read for this unban. Losing the fence
+/// after that refuses the plan, even when this controller holds it again.
 pub(crate) async fn handle_unban_with_selection(
     state: Arc<AppState>,
     grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
     selection: UnbanSelection,
+    turn: Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
@@ -1130,13 +1172,10 @@ pub(crate) async fn handle_unban_with_selection(
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
     let mitigation_guard = state.mitigation_lock.clone().lock_owned().await;
-    // Everything below belongs to this ownership of the fence: losing it and
-    // taking it back before the commit refuses the plan.
-    let fence_epoch = state.fence.epoch().map_err(AppError)?;
     let binding = state.verified_speaker_binding().map_err(AppError)?;
     // A controller that lost the fence decides nothing, not even a refusal.
     let failed = |error| {
-        let error = state.fence.ensure_epoch(fence_epoch).err().unwrap_or(error);
+        let error = turn.ensure().err().unwrap_or(error);
         unban_storage_error(grant, error)
     };
     // One deadline for every read. Only reads run under it, so cancelling the
@@ -1169,7 +1208,7 @@ pub(crate) async fn handle_unban_with_selection(
         now,
     } = match plan {
         UnbanDecision::Replay(replay) => {
-            return answer_unban_replay(&state, replay, fence_epoch).await;
+            return answer_unban_replay(&state, replay, &turn).await;
         }
         UnbanDecision::Plan(plan) => *plan,
     };
@@ -1179,17 +1218,10 @@ pub(crate) async fn handle_unban_with_selection(
     // skip the bound after PostgreSQL commits. The guard comes back for the
     // deletes below, or drops with the task's result if nobody is waiting.
     let commit = {
-        let (event, targets) = (event.clone(), targets.clone());
+        let (event, targets, turn) = (event.clone(), targets.clone(), turn.clone());
         move |state: Arc<AppState>| async move {
             let outcome = commit_unban_plan(
-                &state,
-                &event,
-                &prepared,
-                &deferrals,
-                &targets,
-                owners,
-                now,
-                fence_epoch,
+                &state, &event, &prepared, &deferrals, &targets, owners, now, &turn,
             )
             .await?;
             Ok((outcome, mitigation_guard))
@@ -1212,7 +1244,7 @@ pub(crate) async fn handle_unban_with_selection(
                 })
                 .await
                 .map_err(failed)?;
-            return answer_unban_replay(&state, replay, fence_epoch).await;
+            return answer_unban_replay(&state, replay, &turn).await;
         }
     };
     let any_deferred = !commit.deferred_ids.is_empty();
@@ -1223,14 +1255,14 @@ pub(crate) async fn handle_unban_with_selection(
         &commit.requests,
         refusal,
         any_deferred,
-        fence_epoch,
+        &turn,
     )
     .await
     .map_err(AppError)?;
     if let Some(error) = failure {
-        audit_refusal(&state, grant, &event, &error, None, true).await;
+        audit_refusal(&state, grant, &event, &error, None, true, &turn).await;
         // The audit write can wait too.
-        state.fence.ensure_epoch(fence_epoch).map_err(AppError)?;
+        turn.ensure().map_err(AppError)?;
         return Err(AppError(error));
     }
     Ok(unban_answer(
@@ -1370,7 +1402,7 @@ async fn read_unban_replay(
 async fn answer_unban_replay(
     state: &AppState,
     replay: UnbanReplayPlan,
-    fence_epoch: u64,
+    turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     let UnbanReplayPlan {
         original,
@@ -1384,7 +1416,7 @@ async fn answer_unban_replay(
         &requests,
         None,
         any_deferred,
-        fence_epoch,
+        turn,
     )
     .await
     .map_err(AppError)?;
@@ -1559,7 +1591,7 @@ const UNBAN_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 /// inventory read replaces the bound.
 #[allow(
     clippy::too_many_arguments,
-    reason = "The decided plan, its ownership snapshot and the fence epoch it was read in"
+    reason = "The decided plan, its ownership snapshot and the turn it was read in"
 )]
 async fn commit_unban_plan(
     state: &AppState,
@@ -1569,11 +1601,12 @@ async fn commit_unban_plan(
     targets: &[Uuid],
     mut owners: Vec<Mitigation>,
     now: chrono::DateTime<Utc>,
-    fence_epoch: u64,
+    turn: &Turn,
 ) -> crate::error::Result<crate::domain::UnbanPlanOutcome> {
     use crate::domain::UnbanPlanOutcome;
     let pop = state.settings.pop.as_str();
-    let guard = crate::domain::UnbanCommitGuard::new(&state.fence, fence_epoch);
+    let (fence, epoch) = turn.held();
+    let guard = crate::domain::UnbanCommitGuard::new(fence, epoch);
     let result = tokio::time::timeout(
         UNBAN_STORAGE_TIMEOUT,
         state
@@ -1630,8 +1663,8 @@ async fn commit_unban_plan(
 /// All intents and the replay record are committed. Stop after one failed
 /// bounded delete; reconciliation and resends use the same persisted requests.
 ///
-/// `Standby` when the fence was lost since `fence_epoch`: what is left, and the
-/// event's write-once outcome, belong to the controller that holds it now.
+/// `Standby` when `turn` has ended: what is left, and the event's write-once
+/// outcome, belong to the controller that holds the fence now.
 async fn complete_unban_targets(
     state: &AppState,
     event_id: Uuid,
@@ -1639,13 +1672,13 @@ async fn complete_unban_targets(
     requests: &[crate::domain::WithdrawalRequest],
     refusal: Option<PrefixdError>,
     deferred: bool,
-    fence_epoch: u64,
+    turn: &Turn,
 ) -> crate::error::Result<(Vec<Uuid>, Option<PrefixdError>)> {
     let ids = stored.to_vec();
     let mut failure = None;
     for (completed, request) in requests.iter().enumerate() {
-        state.fence.ensure_epoch(fence_epoch)?;
-        match complete_withdrawal(state, request).await {
+        turn.ensure()?;
+        match complete_withdrawal(state, request, turn).await {
             Ok(mitigation) => {
                 tracing::info!(mitigation_id = %mitigation.mitigation_id,
                     victim_ip = %mitigation.victim_ip, "withdrew mitigation via detector unban");
@@ -1671,12 +1704,10 @@ async fn complete_unban_targets(
         None => EventOutcomeRecord::new(EventOutcome::Withdrawn, None, ids.clone()),
     };
     // Write-once: a resend fills an outcome the first attempt never wrote.
-    state.fence.ensure_epoch(fence_epoch)?;
-    let held = Some((state.fence.as_ref(), fence_epoch));
-    record_event_outcome(state, event_id, &record, held).await;
+    record_event_outcome(state, event_id, &record, turn).await;
     // Whatever that write did, a controller that lost the fence meanwhile
     // neither answers nor audits a refusal.
-    state.fence.ensure_epoch(fence_epoch)?;
+    turn.ensure()?;
     Ok((ids, failure))
 }
 
@@ -1720,10 +1751,12 @@ pub(crate) async fn handle_ban(
     mut input: AttackEventInput,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
-    // Keep dedup, admission and the final outcome in one lifecycle turn.
+    // One turn for every rule of this event, begun before its first read.
+    let turn = state.fence.begin_turn().map_err(AppError)?;
+    // Keep dedup, admission and the final outcome under one lifecycle lock.
     let mitigation_guard = state.mitigation_lock.lock().await;
     let mut trace = BanTrace::default();
-    let result = admit_ban(state.clone(), grant, input, &mut trace).await;
+    let result = admit_ban(state.clone(), grant, input, &mut trace, &turn).await;
     let Some(event) = &trace.event else {
         return result;
     };
@@ -1735,7 +1768,7 @@ pub(crate) async fn handle_ban(
             (None, None) => None,
         };
         if let Some(record) = record {
-            record_event_outcome(&state, event.event_id, &record, None).await;
+            record_event_outcome(&state, event.event_id, &record, &turn).await;
         }
     }
     drop(mitigation_guard);
@@ -1749,14 +1782,28 @@ pub(crate) async fn handle_ban(
             error,
             trace.refusal.as_deref(),
             trace.stored,
+            &turn,
         )
         .await;
+    }
+    // A committed mitigation keeps its answer whatever happens to the fence. A
+    // refusal, or a decision to do nothing, read in a turn that ended is not
+    // this controller's to give: the detector resends it to the active one.
+    let undecided = match &result {
+        Ok((_, Json(response))) => response.mitigation_ids.is_empty(),
+        Err(AppError(error)) => {
+            EventOutcome::of_refusal(error).is_some() || trace.refusal.is_some()
+        }
+    };
+    if undecided {
+        turn.ensure().map_err(AppError)?;
     }
     result
 }
 
 /// Audit a guardrail or conflict refusal of a detector event; other errors are
-/// not refusals. `label` is a detector prefix refusal's guardrail reason.
+/// not refusals. `label` is a detector prefix refusal's guardrail reason. A
+/// controller whose turn ended refuses nothing.
 async fn audit_refusal(
     state: &AppState,
     grant: &crate::api::auth::SourceGrant,
@@ -1764,7 +1811,11 @@ async fn audit_refusal(
     error: &PrefixdError,
     label: Option<&str>,
     stored: bool,
+    turn: &Turn,
 ) {
+    if turn.ensure().is_err() {
+        return;
+    }
     let Some(outcome) = EventOutcome::of_refusal(error)
         .or(label.is_some().then_some(EventOutcome::GuardrailRejected))
     else {
@@ -1792,17 +1843,22 @@ async fn audit_refusal(
     }
 }
 
-/// Best effort: a failure is logged. `fence` stops the write of a controller
-/// that lost it; that caller checks the epoch itself before it answers.
+/// Best effort: a failure is logged. A controller whose turn ended writes
+/// nothing; its caller checks the turn itself before it answers.
 async fn record_event_outcome(
     state: &AppState,
     event_id: Uuid,
     record: &EventOutcomeRecord,
-    fence: Option<crate::fence::HeldEpoch<'_>>,
+    turn: &Turn,
 ) {
+    if turn.ensure().is_err() {
+        return;
+    }
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        state.repo.record_event_outcome(event_id, record, fence),
+        state
+            .repo
+            .record_event_outcome(event_id, record, Some(turn.held())),
     )
     .await
     {
@@ -1823,6 +1879,7 @@ async fn admit_ban(
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
     trace: &mut BanTrace,
+    turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     // Every ban path (single, batch, signal adapters) routes through here.
     reject_corroborating_source(&state, &input.source, &input.action).await?;
@@ -2085,6 +2142,7 @@ async fn admit_ban(
     }
 
     if !trace.stored {
+        turn.ensure().map_err(AppError)?;
         state.repo.insert_event(&event).await.map_err(AppError)?;
         trace.stored = true;
         crate::observability::metrics::EVENTS_INGESTED
@@ -2164,6 +2222,7 @@ async fn admit_ban(
         // Remember the resolved playbook on the group so the corroborator
         // path (PR B) can re-resolve the override at recompute time.
         new_group.playbook_name = matching_playbook.map(|p| p.name.clone());
+        turn.ensure().map_err(AppError)?;
         let group = state
             .repo
             .insert_signal_group(&new_group)
@@ -2197,6 +2256,7 @@ async fn admit_ban(
             group.playbook_name = matching_playbook.map(|p| p.name.clone());
         }
         if dims_changed || playbook_changed {
+            turn.ensure().map_err(AppError)?;
             state
                 .repo
                 .update_signal_group(&group)
@@ -2213,6 +2273,7 @@ async fn admit_ban(
 
         // Add event to the group
         let source_weight = correlation_config.source_weight(&event.source);
+        turn.ensure().map_err(AppError)?;
         let _ = state
             .repo
             .add_event_to_group(group.group_id, event.event_id, source_weight)
@@ -2255,12 +2316,14 @@ async fn admit_ban(
                 if sig.attached_group_ids.contains(&group.group_id) {
                     continue;
                 }
+                turn.ensure().map_err(AppError)?;
                 let attached = state
                     .repo
                     .add_corroborator_event_to_group(group.group_id, sig)
                     .await
                     .map_err(AppError)?;
                 if attached {
+                    turn.ensure().map_err(AppError)?;
                     state
                         .repo
                         .mark_corroborator_attached(sig.signal_id, group.group_id)
@@ -2311,6 +2374,7 @@ async fn admit_ban(
         updated_group.derived_confidence = derived_confidence;
         updated_group.source_count = source_count;
         updated_group.corroboration_met = corroboration_met;
+        turn.ensure().map_err(AppError)?;
         state
             .repo
             .update_signal_group(&updated_group)
@@ -2421,7 +2485,7 @@ async fn admit_ban(
                 ));
             } else {
                 trace.outcome = Some(EventOutcomeRecord::from_error(&e, Vec::new()));
-                audit_refusal(&state, grant, &event, &e, None, true).await;
+                audit_refusal(&state, grant, &event, &e, None, true, turn).await;
             }
             return Ok((
                 StatusCode::ACCEPTED,
@@ -2456,6 +2520,7 @@ async fn admit_ban(
         let scope_hash = scope.scope_hash_for(intent.action_type);
         let action_type = intent.action_type;
         let admitted = async {
+            turn.ensure()?;
             if let Some(mut existing) = owner? {
                 let expected = existing.clone();
                 if is_prefix {
@@ -2500,11 +2565,13 @@ async fn admit_ban(
                 if let Some(lease) = state.lease.as_deref() {
                     lease.observe_leased_write(&existing);
                 }
-                let _ = state
-                    .ws_broadcast
-                    .send(crate::ws::WsMessage::MitigationUpdated {
-                        mitigation: MitigationResponse::from(&existing),
-                    });
+                if turn.ensure().is_ok() {
+                    let _ = state
+                        .ws_broadcast
+                        .send(crate::ws::WsMessage::MitigationUpdated {
+                            mitigation: MitigationResponse::from(&existing),
+                        });
+                }
                 tracing::info!(
                     mitigation_id = %existing.mitigation_id,
                     "extended existing mitigation TTL"
@@ -2523,8 +2590,15 @@ async fn admit_ban(
 
             let (mitigation, announcement_outcome) = if intent.action_type == ActionType::Blackhole
             {
-                admit_detector_blackhole(&state, intent, &actor, decision.vector, signal_group_id)
-                    .await?
+                admit_detector_blackhole(
+                    &state,
+                    intent,
+                    &actor,
+                    decision.vector,
+                    signal_group_id,
+                    turn,
+                )
+                .await?
             } else {
                 if let Err(e) = guardrails
                     .validate(&intent, state.repo.as_ref(), is_safelisted)
@@ -2550,14 +2624,14 @@ async fn admit_ban(
                 )?;
                 mitigation.signal_group_id = signal_group_id;
                 let announcement_outcome =
-                    persist_new_mitigation(&state, &mut mitigation, &actor).await?;
+                    persist_new_mitigation(&state, &mut mitigation, &actor, turn).await?;
                 (mitigation, announcement_outcome)
             };
 
             // Build response with optional correlation context
             let mut mit_response = MitigationResponse::from(&mitigation);
             mit_response.correlation = correlation_context.clone();
-            publish_mitigation_created(&state, &mitigation, mit_response).await;
+            publish_mitigation_created(&state, &mitigation, mit_response, turn).await;
             tracing::info!(
                 mitigation_id = %mitigation.mitigation_id,
                 victim_ip = %mitigation.victim_ip,
@@ -2630,7 +2704,9 @@ async fn admit_ban(
                                 "reason": error.to_string(),
                             }),
                         );
-                        if let Err(audit_error) = state.repo.insert_audit(&entry).await {
+                        if turn.ensure().is_ok()
+                            && let Err(audit_error) = state.repo.insert_audit(&entry).await
+                        {
                             tracing::error!(event_id = %event.event_id, %scope_hash,
                             error = %audit_error, "failed to audit refused event rule");
                         }
@@ -2690,7 +2766,11 @@ async fn admit_ban(
     ));
 
     if let (true, Some(group_id)) = (created_any, signal_group_id) {
-        if let Ok(Some(mut group)) = state.repo.get_signal_group(group_id).await {
+        // A stale controller leaves the group open for the one that took over.
+        if turn.ensure().is_ok()
+            && let Ok(Some(mut group)) = state.repo.get_signal_group(group_id).await
+            && turn.ensure().is_ok()
+        {
             group.status = crate::correlation::SignalGroupStatus::Resolved;
             if let Err(e) = state.repo.update_signal_group(&group).await {
                 tracing::warn!(error = %e, group_id = %group.group_id, "failed to mark signal group resolved");
@@ -3251,8 +3331,12 @@ pub async fn create_mitigation(
         ))
         .into_response());
     }
+    let turn = match state.fence.begin_turn() {
+        Ok(turn) => turn,
+        Err(error) => return Ok(AppError(error).into_response()),
+    };
     if req.action == "blackhole" {
-        return Ok(create_blackhole(&state, operator_id, req).await);
+        return Ok(create_blackhole(&state, operator_id, req, &turn).await);
     }
     let _mitigation_guard = state.mitigation_lock.lock().await;
     let prepared = manual_flowspec::prepare_manual_flowspec(&state, req, &operator_id).await;
@@ -3300,13 +3384,14 @@ pub async fn create_mitigation(
     };
 
     let actor = CreationActor::Operator(operator_id);
-    let announcement_outcome = match persist_new_mitigation(&state, &mut mitigation, &actor).await {
-        Ok(outcome) => outcome,
-        Err(error) => return Ok(AppError(error).into_response()),
-    };
+    let announcement_outcome =
+        match persist_new_mitigation(&state, &mut mitigation, &actor, &turn).await {
+            Ok(outcome) => outcome,
+            Err(error) => return Ok(AppError(error).into_response()),
+        };
 
     let mut response = MitigationResponse::from(&mitigation);
-    publish_mitigation_created(&state, &mitigation, response.clone()).await;
+    publish_mitigation_created(&state, &mitigation, response.clone(), &turn).await;
     response.announcement_outcome = announcement_outcome;
     let status = if announcement_outcome.is_some() {
         StatusCode::ACCEPTED
@@ -3324,6 +3409,7 @@ async fn admit_detector_blackhole(
     actor: &CreationActor,
     vector: crate::domain::AttackVector,
     signal_group_id: Option<Uuid>,
+    turn: &Turn,
 ) -> crate::error::Result<(Mitigation, Option<AnnouncementOutcome>)> {
     let binding = state.verified_speaker_binding()?;
     // Do not hold the inventory RwLock across speaker RPCs. The lifecycle mutex
@@ -3341,6 +3427,7 @@ async fn admit_detector_blackhole(
         binding,
         state.lease.as_deref(),
         state.clock.as_ref(),
+        turn,
     )
     .await
     .map_err(detector_admission_error)
@@ -3365,6 +3452,7 @@ async fn create_blackhole(
     state: &AppState,
     operator_id: String,
     req: CreateMitigationRequest,
+    turn: &Turn,
 ) -> axum::response::Response {
     let victim_ip = match validate_ip(&req.victim_ip).and_then(|ip| {
         crate::domain::refuse_ipv4_mapped(&ip.into()).map_err(PrefixdError::InvalidRequest)?;
@@ -3438,6 +3526,7 @@ async fn create_blackhole(
         binding,
         state.lease.as_deref(),
         state.clock.as_ref(),
+        turn,
     )
     .await
     {
@@ -3454,7 +3543,7 @@ async fn create_blackhole(
 
     let mitigation = admission.mitigation;
     let mut response = MitigationResponse::from(&mitigation);
-    publish_mitigation_created(state, &mitigation, response.clone()).await;
+    publish_mitigation_created(state, &mitigation, response.clone(), turn).await;
     tracing::info!(mitigation_id = %mitigation.mitigation_id, victim_ip = %mitigation.victim_ip,
         unconfirmed = admission.unconfirmed, "created manual blackhole");
     let status = if admission.unconfirmed {
@@ -3510,6 +3599,10 @@ pub async fn withdraw_mitigation(
     use crate::domain::OperatorRole;
     let operator = require_role(&principal, OperatorRole::Operator)?;
     let operator_id = operator.username;
+    let turn = state
+        .fence
+        .begin_turn()
+        .map_err(|error| error.status_code())?;
     state
         .verified_speaker_binding()
         .map_err(|error| error.status_code())?;
@@ -3522,10 +3615,9 @@ pub async fn withdraw_mitigation(
     }
 
     let _mitigation_guard = state.mitigation_lock.lock().await;
-    let mitigation = state
-        .repo
-        .get_mitigation(id)
-        .await
+    let found = state.repo.get_mitigation(id).await;
+    turn.ensure().map_err(|error| error.status_code())?;
+    let mitigation = found
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
@@ -3539,6 +3631,7 @@ pub async fn withdraw_mitigation(
         "operator",
         &operator_id,
         format!("{}: {}", operator_id, req.reason),
+        &turn,
     )
     .await
     .map_err(|error| error.status_code())?;
@@ -3582,6 +3675,52 @@ pub struct BulkWithdrawResponse {
     results: Vec<BulkWithdrawResult>,
 }
 
+/// One item of a bulk withdrawal, or its public error. Once `turn` has ended
+/// this and every later item fail without another read or write, even if this
+/// controller holds the fence again.
+async fn bulk_withdraw_one(
+    state: &AppState,
+    id: Uuid,
+    operator_id: &str,
+    reason: &str,
+    turn: &Turn,
+) -> Result<(), String> {
+    let stopped = |_| "withdrawal failed".to_string();
+    turn.ensure().map_err(stopped)?;
+    let _mitigation_guard = state.mitigation_lock.lock().await;
+    turn.ensure().map_err(stopped)?;
+    let found = state.repo.get_mitigation(id).await;
+    turn.ensure().map_err(stopped)?;
+    let mitigation = found
+        .map_err(|error| {
+            tracing::error!(%error, mitigation_id = %id, "bulk_withdraw: get_mitigation failed");
+            "internal error".to_string()
+        })?
+        .ok_or("not found")?;
+    if !mitigation.is_active() {
+        return Err("not active".into());
+    }
+    withdraw_and_notify(
+        state,
+        &mitigation,
+        "operator",
+        operator_id,
+        format!("{operator_id}: {reason}"),
+        turn,
+    )
+    .await
+    .map(drop)
+    .map_err(|error| {
+        let error = turn.ensure().err().unwrap_or(error);
+        tracing::error!(%error, mitigation_id = %id, "bulk withdrawal failed");
+        match error {
+            PrefixdError::Conflict(message) => message,
+            PrefixdError::BgpWithdrawalFailed(_) => "speaker withdrawal failed".into(),
+            _ => "withdrawal failed".into(),
+        }
+    })
+}
+
 #[utoipa::path(
     post,
     path = "/v1/mitigations/withdraw",
@@ -3603,6 +3742,11 @@ pub async fn bulk_withdraw_mitigations(
     use crate::domain::OperatorRole;
     let operator = require_role(&principal, OperatorRole::Operator)?;
     let operator_id = operator.username;
+    // One turn for the whole request, although the lifecycle lock is per ID.
+    let turn = state
+        .fence
+        .begin_turn()
+        .map_err(|error| error.status_code())?;
     state
         .verified_speaker_binding()
         .map_err(|error| error.status_code())?;
@@ -3622,68 +3766,20 @@ pub async fn bulk_withdraw_mitigations(
     let mut failed = 0u32;
 
     for id in &req.mitigation_ids {
-        let _mitigation_guard = state.mitigation_lock.lock().await;
-        let mitigation = match state.repo.get_mitigation(*id).await {
-            Ok(Some(m)) => m,
-            Ok(None) => {
-                failed += 1;
-                results.push(BulkWithdrawResult {
-                    mitigation_id: *id,
-                    status: "error".to_string(),
-                    error: Some("not found".to_string()),
-                });
-                continue;
-            }
-            Err(e) => {
-                tracing::error!(error = %e, mitigation_id = %id, "bulk_withdraw: get_mitigation failed");
-                failed += 1;
-                results.push(BulkWithdrawResult {
-                    mitigation_id: *id,
-                    status: "error".to_string(),
-                    error: Some("internal error".to_string()),
-                });
-                continue;
-            }
+        let error = bulk_withdraw_one(&state, *id, &operator_id, &req.reason, &turn)
+            .await
+            .err();
+        let status = if error.is_some() {
+            failed += 1;
+            "error"
+        } else {
+            withdrawn += 1;
+            "withdrawn"
         };
-
-        if !mitigation.is_active() {
-            failed += 1;
-            results.push(BulkWithdrawResult {
-                mitigation_id: *id,
-                status: "error".to_string(),
-                error: Some("not active".to_string()),
-            });
-            continue;
-        }
-
-        if let Err(error) = withdraw_and_notify(
-            &state,
-            &mitigation,
-            "operator",
-            &operator_id,
-            format!("{}: {}", operator_id, req.reason),
-        )
-        .await
-        {
-            tracing::error!(error = %error, mitigation_id = %id, "bulk withdrawal failed");
-            failed += 1;
-            results.push(BulkWithdrawResult {
-                mitigation_id: *id,
-                status: "error".into(),
-                error: Some(match error {
-                    PrefixdError::Conflict(message) => message,
-                    PrefixdError::BgpWithdrawalFailed(_) => "speaker withdrawal failed".into(),
-                    _ => "withdrawal failed".into(),
-                }),
-            });
-            continue;
-        }
-
-        withdrawn += 1;
         results.push(BulkWithdrawResult {
             mitigation_id: *id,
-            status: "withdrawn".to_string(),
-            error: None,
+            status: status.into(),
+            error,
         });
     }
 
@@ -4134,6 +4230,7 @@ mod tests {
                     &state,
                     &mut mitigation,
                     &CreationActor::detector("test"),
+                    &state.fence.begin_turn().unwrap(),
                 )
                 .await;
                 let persisted = repo.get_mitigation(mitigation.mitigation_id).await.unwrap();
@@ -4226,6 +4323,7 @@ mod tests {
                         &state,
                         &mut mitigation,
                         &CreationActor::detector("test"),
+                        &state.fence.begin_turn().unwrap(),
                     )
                     .await
                     .unwrap();
@@ -4567,7 +4665,11 @@ mod tests {
                 vec![],
             )
             .unwrap();
-            speaker.inner.announce_blackhole(&untracked).await.unwrap();
+            speaker
+                .inner
+                .announce_blackhole(&untracked, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             let (status, conflict) = post("203.0.113.20").await;
             assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
             assert_eq!(repo.count_active_global().await.unwrap(), 1);
@@ -4652,9 +4754,14 @@ mod tests {
                 speaker.clone(),
                 AuthMode::None,
             );
-            let reconciler =
-                crate::scheduler::ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                    .with_app_state(state.clone());
+            let reconciler = crate::scheduler::ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_app_state(state.clone());
             let app = crate::api::create_test_router(state.clone());
             let (status, created) = send(
                 &app,
@@ -4975,9 +5082,14 @@ mod tests {
                 speaker.clone(),
                 AuthMode::None,
             );
-            let reconciler =
-                crate::scheduler::ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                    .with_app_state(state.clone());
+            let reconciler = crate::scheduler::ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_app_state(state.clone());
             let app = crate::api::create_test_router(state.clone());
             let (status, created) = send(&app, "/v1/mitigations", None,
                 json!({"reason":"test FlowSpec export", "victim_ip":"203.0.113.10", "protocol":"udp", "dst_ports":[53], "action":"discard", "ttl_seconds":600})).await;
@@ -5061,9 +5173,14 @@ mod tests {
                     speaker.clone(),
                     AuthMode::None,
                 );
-                let reconciler =
-                    crate::scheduler::ReconciliationLoop::new(repo.clone(), speaker, 30, false)
-                        .with_app_state(state.clone());
+                let reconciler = crate::scheduler::ReconciliationLoop::new(
+                    repo.clone(),
+                    speaker,
+                    30,
+                    false,
+                    crate::fence::fixture::fence(),
+                )
+                .with_app_state(state.clone());
                 let app = crate::api::create_test_router(state.clone());
                 let (status, created) = send(&app, "/v1/mitigations", None,
                     json!({"reason":"inventory failure control", "victim_ip":"203.0.113.10", "protocol":"udp", "dst_ports":[53], "action":"discard", "ttl_seconds":600})).await;
@@ -5283,6 +5400,7 @@ mod tests {
                 &grant.creation_actor(),
                 original.vector,
                 None,
+                &state.fence.begin_turn().unwrap(),
             )
             .await
             .unwrap_err();
@@ -5651,9 +5769,14 @@ mod tests {
                 crate::domain::mitigation_rule(&before).unwrap().nlri_hash()
             );
 
-            let reconciler =
-                crate::scheduler::ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                    .with_lease(lease.clone());
+            let reconciler = crate::scheduler::ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_lease(lease.clone());
             lease.request_readd();
             reconciler.reconcile().await.unwrap();
             assert_eq!(speaker.flowspec_adds.load(SeqCst), 1, "no conversion");
@@ -5681,6 +5804,7 @@ mod tests {
                 &request,
                 None,
                 crate::bgp::RetryPolicy::Durable,
+                crate::fence::fixture::turn(),
             )
             .await
             .unwrap();
@@ -6094,7 +6218,11 @@ playbooks:
             assert!(failed.outcome.outcome_mitigation_ids.is_empty());
             assert_eq!(f.speaker.announced_count().await, 0);
             if let Some(request) = pending {
-                f.repo.finish_withdrawal(&request).await.unwrap().unwrap();
+                f.repo
+                    .finish_withdrawal(&request, None)
+                    .await
+                    .unwrap()
+                    .unwrap();
             } else {
                 f.repo.fail_quota_reads.store(false, SeqCst);
             }
@@ -6618,12 +6746,21 @@ playbooks:
             |_, _| {},
         );
         assert_eq!(f.state.settings.guardrails.max_ports, 5);
-        let reconciler = ReconciliationLoop::new(f.repo.clone(), f.speaker.clone(), 30, false)
-            .with_app_state(f.state.clone());
+        let reconciler = ReconciliationLoop::new(
+            f.repo.clone(),
+            f.speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(f.state.clone());
 
         // A speaker restart loses every rule; repair re-announces them whole.
         for rule in f.speaker.list_active().await.unwrap() {
-            f.speaker.withdraw(&rule).await.unwrap();
+            f.speaker
+                .withdraw(&rule, crate::fence::fixture::turn())
+                .await
+                .unwrap();
         }
         assert_eq!(f.speaker.announced_count().await, 0);
         reconciler.reconcile().await.unwrap();
@@ -6651,6 +6788,7 @@ playbooks:
             "operator",
             "op",
             "op: upgrade".into(),
+            &f.state.fence.begin_turn().unwrap(),
         )
         .await
         .unwrap();
@@ -7282,6 +7420,7 @@ mod wedged_speaker_tests {
                 &state,
                 &mut mitigation,
                 &CreationActor::detector("amp-test"),
+                &state.fence.begin_turn().unwrap(),
             )
             .await
             .unwrap();
@@ -7315,9 +7454,15 @@ mod wedged_speaker_tests {
         let speaker = MuteFlowSpec::default();
         let rule = crate::domain::mitigation_rule(&intent("test", "192.0.2.1/32")).unwrap();
         let started = tokio::time::Instant::now();
-        let error = crate::domain::announce_flowspec(&speaker, &rule, None, RetryPolicy::Durable)
-            .await
-            .unwrap_err();
+        let error = crate::domain::announce_flowspec(
+            &speaker,
+            &rule,
+            None,
+            RetryPolicy::Durable,
+            crate::fence::fixture::auth(),
+        )
+        .await
+        .unwrap_err();
         let retried = started.elapsed();
         assert!(matches!(
             error,
@@ -7330,9 +7475,15 @@ mod wedged_speaker_tests {
         );
 
         let started = tokio::time::Instant::now();
-        let error = crate::domain::announce_flowspec(&speaker, &rule, None, RetryPolicy::Bounded)
-            .await
-            .unwrap_err();
+        let error = crate::domain::announce_flowspec(
+            &speaker,
+            &rule,
+            None,
+            RetryPolicy::Bounded,
+            crate::fence::fixture::auth(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             error,
             crate::error::PrefixdError::BgpAnnouncementFailed(_)
@@ -7482,8 +7633,14 @@ mod unban_hold_tests {
     }
 
     fn reconciler(f: &Fixture) -> crate::scheduler::ReconciliationLoop {
-        crate::scheduler::ReconciliationLoop::new(f.repo.clone(), f.speaker.clone(), 30, false)
-            .with_app_state(f.state.clone())
+        crate::scheduler::ReconciliationLoop::new(
+            f.repo.clone(),
+            f.speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(f.state.clone())
     }
 
     #[tokio::test]
@@ -7697,6 +7854,7 @@ mod unban_hold_tests {
             "operator",
             "alice",
             "operator review".into(),
+            &f.state.fence.begin_turn().unwrap(),
         )
         .await
         .unwrap();
@@ -7881,7 +8039,12 @@ mod unban_hold_tests {
                 let rule = crate::domain::mitigation_rule(&row).unwrap();
                 f.speaker.inner.restart().await;
                 lease.take_readd();
-                lease.observe_add(f.speaker.announce_leased(&rule, 60).await.unwrap());
+                lease.observe_add(
+                    f.speaker
+                        .announce_leased(&rule, 60, crate::fence::fixture::auth())
+                        .await
+                        .unwrap(),
+                );
                 let seconds = (bound - f.start).num_seconds();
                 let mut last_renewed = 0;
                 for elapsed in (10..=seconds + 120).step_by(10) {
@@ -8452,6 +8615,7 @@ mod unban_hold_tests {
             &f.state,
             &mut late,
             &CreationActor::Operator("admin".into()),
+            &f.state.fence.begin_turn().unwrap(),
         )
         .await
         .unwrap();

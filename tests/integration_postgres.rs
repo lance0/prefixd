@@ -625,13 +625,17 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
     }
     #[async_trait::async_trait]
     impl FlowSpecWriter for Speaker {
-        async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-            self.inner.announce(rule).await
+        async fn announce(
+            &self,
+            rule: &FlowSpecRule,
+            auth: prefixd::bgp::AddAuth<'_>,
+        ) -> Result<()> {
+            self.inner.announce(rule, auth).await
         }
 
-        async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, rule: &FlowSpecRule, turn: &prefixd::fence::Turn) -> Result<()> {
             self.deletes.fetch_add(1, SeqCst);
-            self.inner.withdraw(rule).await?;
+            self.inner.withdraw(rule, turn).await?;
             if rule.nlri_hash() == self.failing_hash && self.fail.load(SeqCst) {
                 return Err(PrefixdError::BgpWithdrawalFailed(
                     "reply lost after delete".into(),
@@ -757,7 +761,10 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
     });
     for mitigation in &targets {
         speaker
-            .announce(&mitigation_rule(mitigation).unwrap())
+            .announce(
+                &mitigation_rule(mitigation).unwrap(),
+                common::authority::auth(),
+            )
             .await
             .unwrap();
     }
@@ -1665,7 +1672,10 @@ async fn test_ttl_expiry() {
         },
         FlowSpecAction::police(10_000_000),
     );
-    announcer.announce(&rule).await.expect("Failed to announce");
+    announcer
+        .announce(&rule, common::authority::auth())
+        .await
+        .expect("Failed to announce");
     assert_eq!(
         announcer.announced_count().await,
         1,
@@ -1725,6 +1735,7 @@ async fn test_ttl_expiry() {
         announcer.clone(),
         30,    // interval doesn't matter, we call reconcile() directly
         false, // NOT dry-run, so withdrawals happen
+        common::authority::fence(),
     );
 
     // Run reconciliation
@@ -2270,13 +2281,17 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
 
     #[async_trait::async_trait]
     impl FlowSpecWriter for Speaker {
-        async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
+        async fn announce(
+            &self,
+            rule: &FlowSpecRule,
+            auth: prefixd::bgp::AddAuth<'_>,
+        ) -> Result<()> {
             self.adds.fetch_add(1, SeqCst);
-            self.inner.announce(rule).await
+            self.inner.announce(rule, auth).await
         }
-        async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, rule: &FlowSpecRule, turn: &prefixd::fence::Turn) -> Result<()> {
             self.deletes.fetch_add(1, SeqCst);
-            self.inner.withdraw(rule).await?;
+            self.inner.withdraw(rule, turn).await?;
             if self.mode.load(SeqCst) == 1 {
                 return Err(PrefixdError::BgpWithdrawalFailed(
                     "reply lost after delete".into(),
@@ -2333,7 +2348,10 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
     repo.insert_mitigation(&mitigation).await.unwrap();
     speaker
         .inner
-        .announce(&mitigation_rule(&mitigation).unwrap())
+        .announce(
+            &mitigation_rule(&mitigation).unwrap(),
+            common::authority::auth(),
+        )
         .await
         .unwrap();
     let mut settings = common::test_settings();
@@ -2370,7 +2388,10 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
     repo.insert_mitigation(&expanded).await.unwrap();
     speaker
         .inner
-        .announce(&mitigation_rule(&expanded).unwrap())
+        .announce(
+            &mitigation_rule(&expanded).unwrap(),
+            common::authority::auth(),
+        )
         .await
         .unwrap();
     for (original, requested_ip) in [(&mitigation, "203.0.113.10"), (&expanded, "2001:db8::1")] {
@@ -2416,7 +2437,10 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
     // Remove only this alias fixture so later assertions still describe one pending deletion.
     speaker
         .inner
-        .withdraw(&mitigation_rule(&expanded).unwrap())
+        .withdraw(
+            &mitigation_rule(&expanded).unwrap(),
+            common::authority::turn(),
+        )
         .await
         .unwrap();
     sqlx::query("DELETE FROM mitigations WHERE mitigation_id = $1")
@@ -2494,8 +2518,14 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
 
     sqlx::query("CREATE TRIGGER reject_completion BEFORE UPDATE ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_withdrawal()").execute(&pool).await.unwrap();
     speaker.mode.store(0, SeqCst);
-    let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(state.clone());
+    let reconciler = ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state.clone());
     assert!(reconciler.reconcile().await.is_err());
     assert_eq!(
         repo.get_mitigation(mitigation.mitigation_id)
@@ -2553,8 +2583,14 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
     assert_eq!(persisted.len(), 1);
     assert!(persisted[0].speaker_delete_required);
     let (tx, mut updates) = tokio::sync::broadcast::channel(4);
-    let dry_run = ReconciliationLoop::new(restarted_repo.clone(), speaker.clone(), 30, true)
-        .with_ws_broadcast(tx);
+    let dry_run = ReconciliationLoop::new(
+        restarted_repo.clone(),
+        speaker.clone(),
+        30,
+        true,
+        common::authority::fence(),
+    )
+    .with_ws_broadcast(tx);
     let deletes_before = speaker.deletes.load(SeqCst);
     assert!(dry_run.reconcile().await.is_err());
     assert_eq!(speaker.deletes.load(SeqCst), deletes_before);
@@ -2591,8 +2627,14 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
         ".".into(),
     )
     .unwrap();
-    let reconciler = ReconciliationLoop::new(restarted_repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(state);
+    let reconciler = ReconciliationLoop::new(
+        restarted_repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state);
     reconciler.reconcile().await.unwrap();
     let withdrawn = restarted_repo
         .get_mitigation(mitigation.mitigation_id)
@@ -2646,7 +2688,7 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
     sqlx::query("UPDATE mitigations SET updated_at = updated_at + INTERVAL '1 second' WHERE mitigation_id = $1").bind(mitigation.mitigation_id).execute(&restarted_pool).await.unwrap();
     assert!(
         restarted_repo
-            .finish_withdrawal(&stale)
+            .finish_withdrawal(&stale, None)
             .await
             .unwrap()
             .is_none()
@@ -2698,6 +2740,7 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
         &persisted,
         None,
         prefixd::bgp::RetryPolicy::Durable,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -2750,7 +2793,7 @@ async fn test_legacy_canonical_owners_finish_ttl_cleanup_after_last_live_owner()
     context
         .state
         .announcer
-        .announce(&mitigation_rule(&first).unwrap())
+        .announce(&mitigation_rule(&first).unwrap(), common::authority::auth())
         .await
         .unwrap();
     let reconciler = ReconciliationLoop::new(
@@ -2758,6 +2801,7 @@ async fn test_legacy_canonical_owners_finish_ttl_cleanup_after_last_live_owner()
         context.state.announcer.clone(),
         30,
         false,
+        common::authority::fence(),
     )
     .with_app_state(context.state.clone());
     assert!(reconciler.reconcile().await.is_err());
@@ -3167,18 +3211,26 @@ impl prefixd::bgp::FlowSpecAnnouncer for InventorySpeaker {
 
 #[async_trait::async_trait]
 impl prefixd::bgp::FlowSpecWriter for InventorySpeaker {
-    async fn announce(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn announce(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
         self.announcements.lock().unwrap().push(rule.nlri_hash());
-        self.inner.announce(rule).await
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn withdraw(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
         self.withdrawals.lock().unwrap().push(rule.nlri_hash());
         if self.reject_withdrawals {
             return Err(prefixd::error::PrefixdError::BgpWithdrawalFailed(
                 "retained for retry".into(),
             ));
         }
-        self.inner.withdraw(rule).await
+        self.inner.withdraw(rule, turn).await
     }
 }
 #[async_trait::async_trait]
@@ -3258,7 +3310,12 @@ async fn test_pending_withdrawal_reads_one_row_postgres_mock_parity() {
                 .unwrap()
                 .is_none()
         );
-        assert!(repo.finish_withdrawal(request).await.unwrap().is_some());
+        assert!(
+            repo.finish_withdrawal(request, None)
+                .await
+                .unwrap()
+                .is_some()
+        );
         assert!(
             repo.pending_withdrawal(request.operation_id, "test-pop")
                 .await
@@ -3570,13 +3627,22 @@ async fn test_reconciliation_recovers_every_tied_timestamp_once() {
             },
             FlowSpecAction::discard(),
         );
-        speaker.inner.announce(&unknown).await.unwrap();
+        speaker
+            .inner
+            .announce(&unknown, common::authority::auth())
+            .await
+            .unwrap();
         let mut expected = local_keys.clone();
         if !scoped {
             expected.insert(mitigation_rule(&foreign).unwrap().nlri_hash());
         }
-        let mut reconciler =
-            ReconciliationLoop::new(context.repo.clone(), speaker.clone(), 30, false);
+        let mut reconciler = ReconciliationLoop::new(
+            context.repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            common::authority::fence(),
+        );
         if scoped {
             let state = AppState::new(
                 common::test_settings(),
@@ -3685,8 +3751,13 @@ async fn test_reconciliation_inventory_excludes_ineligible_owners() {
         if !scoped {
             expected.insert(mitigation_rule(&foreign).unwrap().nlri_hash());
         }
-        let mut reconciler =
-            ReconciliationLoop::new(context.repo.clone(), speaker.clone(), 30, false);
+        let mut reconciler = ReconciliationLoop::new(
+            context.repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            common::authority::fence(),
+        );
         if scoped {
             let state = AppState::new(
                 common::test_settings(),
@@ -3795,11 +3866,17 @@ async fn test_reconciliation_inventory_is_strict_and_isolates_foreign_corruption
         ".".into(),
     )
     .unwrap();
-    ReconciliationLoop::new(context.repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(state)
-        .reconcile()
-        .await
-        .unwrap();
+    ReconciliationLoop::new(
+        context.repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state)
+    .reconcile()
+    .await
+    .unwrap();
     assert_eq!(speaker.announcements.lock().unwrap().len(), 2);
     assert!(
         context
@@ -3810,10 +3887,16 @@ async fn test_reconciliation_inventory_is_strict_and_isolates_foreign_corruption
     );
     let all_pop_speaker = Arc::new(InventorySpeaker::new(false));
     assert!(
-        ReconciliationLoop::new(context.repo.clone(), all_pop_speaker.clone(), 30, false)
-            .reconcile()
-            .await
-            .is_err()
+        ReconciliationLoop::new(
+            context.repo.clone(),
+            all_pop_speaker.clone(),
+            30,
+            false,
+            common::authority::fence()
+        )
+        .reconcile()
+        .await
+        .is_err()
     );
     assert!(all_pop_speaker.announcements.lock().unwrap().is_empty());
 
@@ -3846,11 +3929,17 @@ async fn test_reconciliation_inventory_is_strict_and_isolates_foreign_corruption
     )
     .unwrap();
     assert!(
-        ReconciliationLoop::new(context.repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state)
-            .reconcile()
-            .await
-            .is_err()
+        ReconciliationLoop::new(
+            context.repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            common::authority::fence()
+        )
+        .with_app_state(state)
+        .reconcile()
+        .await
+        .is_err()
     );
     assert!(
         speaker.announcements.lock().unwrap().is_empty(),
@@ -3920,7 +4009,8 @@ async fn test_expiry_inventory_rejects_corrupt_owned_rows() {
             context.repo.clone(),
             speaker.clone(),
             30,
-            false
+            false,
+            common::authority::fence()
         )
         .with_app_state(state)
         .reconcile()
@@ -4009,7 +4099,10 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
     for mitigation in [&owned, &escalated, &foreign, &future] {
         speaker
             .inner
-            .announce(&mitigation_rule(mitigation).unwrap())
+            .announce(
+                &mitigation_rule(mitigation).unwrap(),
+                common::authority::auth(),
+            )
             .await
             .unwrap();
     }
@@ -4022,8 +4115,14 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
         ".".into(),
     )
     .unwrap();
-    let reconciler = ReconciliationLoop::new(context.repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(state);
+    let reconciler = ReconciliationLoop::new(
+        context.repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state);
     reconciler.reconcile().await.unwrap();
     let withdrawals = speaker.withdrawals.lock().unwrap().clone();
     assert_eq!(withdrawals.len(), 2);
@@ -4135,12 +4234,21 @@ async fn test_expiry_failure_keeps_pending_cleanup_and_peer_refresh() {
     for mitigation in [&pending, &corrupt] {
         speaker
             .inner
-            .announce(&mitigation_rule(mitigation).unwrap())
+            .announce(
+                &mitigation_rule(mitigation).unwrap(),
+                common::authority::auth(),
+            )
             .await
             .unwrap();
     }
     // Standalone enumeration spans POPs; the pending operation validates only its owner POP.
-    let reconciler = ReconciliationLoop::new(context.repo.clone(), speaker.clone(), 30, false);
+    let reconciler = ReconciliationLoop::new(
+        context.repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    );
     let error = reconciler.reconcile().await.unwrap_err();
     assert!(
         error
@@ -4239,7 +4347,11 @@ impl prefixd::bgp::FlowSpecAnnouncer for CreationSpeaker {
 
 #[async_trait::async_trait]
 impl FlowSpecWriter for CreationSpeaker {
-    async fn announce(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn announce(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
         self.adds.fetch_add(1, SeqCst);
         let owners = self
@@ -4263,7 +4375,7 @@ impl FlowSpecWriter for CreationSpeaker {
                 "rejected before acceptance".into(),
             ));
         }
-        self.inner.announce(rule).await?;
+        self.inner.announce(rule, auth).await?;
         if mode == 2 {
             return Err(prefixd::error::PrefixdError::BgpAnnouncementFailed(
                 "timeout after acceptance".into(),
@@ -4271,7 +4383,11 @@ impl FlowSpecWriter for CreationSpeaker {
         }
         Ok(())
     }
-    async fn withdraw(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn withdraw(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
         self.deletes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // Mode 4: every delete fails.
@@ -4280,7 +4396,7 @@ impl FlowSpecWriter for CreationSpeaker {
                 "seeded delete failure".into(),
             ));
         }
-        self.inner.withdraw(rule).await
+        self.inner.withdraw(rule, turn).await
     }
 }
 #[async_trait::async_trait]
@@ -4642,9 +4758,14 @@ async fn test_creation_unconfirmed_intent_recovers_and_retires_without_reinjecti
         );
         speaker.mode.store(0, SeqCst);
         let recovered = creation_state(&context, speaker.clone(), false);
-        let reconciler =
-            ReconciliationLoop::new(recovered.repo.clone(), speaker.clone(), 30, false)
-                .with_app_state(recovered.clone());
+        let reconciler = ReconciliationLoop::new(
+            recovered.repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            common::authority::fence(),
+        )
+        .with_app_state(recovered.clone());
         reconciler.reconcile().await.unwrap();
         let repaired = before + 1 + usize::from(mode == 1);
         assert_eq!(speaker.adds.load(SeqCst), repaired);
@@ -4746,9 +4867,14 @@ async fn test_creation_persisted_before_rpc_survives_controller_cancellation() {
         assert!(speaker.inner.list_active().await.unwrap().is_empty());
         speaker.mode.store(0, SeqCst);
         let reconstructed = creation_state(&context, speaker.clone(), false);
-        let reconciler =
-            ReconciliationLoop::new(reconstructed.repo.clone(), speaker.clone(), 30, false)
-                .with_app_state(reconstructed.clone());
+        let reconciler = ReconciliationLoop::new(
+            reconstructed.repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            common::authority::fence(),
+        )
+        .with_app_state(reconstructed.clone());
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.adds.load(SeqCst), 2);
         assert_eq!(speaker.inner.list_active().await.unwrap().len(), 1);
@@ -6184,6 +6310,7 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         None,
         None,
         &prefixd::clock::SystemClock,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -6241,6 +6368,7 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         None,
         None,
         &prefixd::clock::SystemClock,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -6295,6 +6423,7 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         &request,
         None,
         prefixd::bgp::RetryPolicy::Durable,
+        common::authority::turn(),
     )
     .await
     .unwrap();
@@ -6837,7 +6966,10 @@ async fn test_shared_quota_lock_wait_times_out_without_rpc_or_blocking_other_pop
     );
     context.repo.insert_mitigation(&existing).await.unwrap();
     speaker_b
-        .announce(&prefixd::domain::mitigation_rule(&existing).unwrap())
+        .announce(
+            &prefixd::domain::mitigation_rule(&existing).unwrap(),
+            common::authority::auth(),
+        )
         .await
         .unwrap();
     let mut gate = context.pool.begin().await.unwrap();
@@ -7083,7 +7215,10 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
     let speaker = std::sync::Arc::new(InventorySpeaker::new(false));
     speaker
         .inner
-        .announce(&mitigation_rule(&pending).unwrap())
+        .announce(
+            &mitigation_rule(&pending).unwrap(),
+            common::authority::auth(),
+        )
         .await
         .unwrap();
     let mut settings = common::test_settings();
@@ -7098,8 +7233,14 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
         ".".into(),
     )
     .unwrap();
-    let reconciler =
-        ReconciliationLoop::new(ctx.repo.clone(), speaker.clone(), 30, false).with_app_state(state);
+    let reconciler = ReconciliationLoop::new(
+        ctx.repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state);
     // A valid production-scoped poll converges before administratively corrupting an owned row.
     reconciler.reconcile().await.unwrap();
     assert!(speaker.announcements.lock().unwrap().is_empty());
@@ -7107,7 +7248,10 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
     ctx.repo.insert_mitigation(&corrupt).await.unwrap();
     speaker
         .inner
-        .announce(&mitigation_rule(&corrupt).unwrap())
+        .announce(
+            &mitigation_rule(&corrupt).unwrap(),
+            common::authority::auth(),
+        )
         .await
         .unwrap();
     let pending = ctx
@@ -9514,9 +9658,14 @@ async fn a_pending_detector_withdrawal_keeps_its_source_on_postgres() {
     }
 
     speaker.mode.store(0, SeqCst);
-    let reconciler =
-        prefixd::scheduler::ReconciliationLoop::new(ctx.repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state.clone());
+    let reconciler = prefixd::scheduler::ReconciliationLoop::new(
+        ctx.repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state.clone());
     reconciler.reconcile().await.unwrap();
     assert_eq!(rows().await, [(Some("fastnetmon".to_string()), false)]);
     let audit = ctx
@@ -9883,7 +10032,10 @@ async fn atomic_unban_empty_http_replay_preserves_a_later_matching_mitigation_po
         .unwrap();
     speaker
         .inner
-        .announce(&prefixd::domain::mitigation_rule(&later).unwrap())
+        .announce(
+            &prefixd::domain::mitigation_rule(&later).unwrap(),
+            common::authority::auth(),
+        )
         .await
         .unwrap();
     assert_eq!(

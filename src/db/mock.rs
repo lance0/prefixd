@@ -62,7 +62,7 @@ pub struct MockRepository {
     /// Runs inside the next safelist lookup, as time or the fence moves on.
     #[cfg(test)]
     pub on_safelist_read: MockHook,
-    /// Runs inside the next read of a POP's owners for a withdrawal.
+    /// Runs after the next read of a POP's owners, before it returns.
     #[cfg(test)]
     pub on_owner_read: MockHook,
     /// An unban plan commits, but its acknowledgement is lost.
@@ -1250,9 +1250,10 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn active_mitigations_for_pop(&self, pop: &str) -> Result<Vec<Mitigation>> {
+        let owners = self.active_mitigation_inventory(Some(pop)).await;
         #[cfg(test)]
         run_once(&self.on_owner_read);
-        self.active_mitigation_inventory(Some(pop)).await
+        owners
     }
 
     async fn active_mitigation_inventory(&self, pop: Option<&str>) -> Result<Vec<Mitigation>> {
@@ -1355,7 +1356,11 @@ impl RepositoryTrait for MockRepository {
             .cloned())
     }
 
-    async fn finish_withdrawal(&self, request: &WithdrawalRequest) -> Result<Option<Mitigation>> {
+    async fn finish_withdrawal(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Option<Mitigation>> {
         let mut mitigations = self.mitigations.lock().unwrap();
         let mut withdrawals = self.withdrawals.lock().unwrap();
         let Some(pending) = withdrawals.iter_mut().find(|r| {
@@ -1375,15 +1380,16 @@ impl RepositoryTrait for MockRepository {
         }) else {
             return Ok(None);
         };
+        let mut audit = self.audit.lock().unwrap();
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
         if pending.is_expiry() {
             mitigation.expire();
         } else {
             mitigation.withdraw(Some(pending.reason.clone()));
         }
-        self.audit
-            .lock()
-            .unwrap()
-            .push(pending.audit_entry(mitigation));
+        audit.push(pending.audit_entry(mitigation));
         pending.completed_at = Some(Utc::now());
         Ok(Some(mitigation.clone()))
     }
@@ -3036,7 +3042,7 @@ mod unban_plan_tests {
         assert_eq!(row.unban_hold_until, target.unban_hold_until);
         // The pending request still completes under its stored version token.
         let completed = repo
-            .finish_withdrawal(&commit.requests[0])
+            .finish_withdrawal(&commit.requests[0], None)
             .await
             .unwrap()
             .expect("pending intent must still complete");

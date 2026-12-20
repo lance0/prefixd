@@ -17,6 +17,7 @@ use crate::domain::{
     request_withdrawal_at,
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
+use crate::fence::Turn;
 use crate::observability::CreationActor;
 
 fn refused(reason: impl Into<String>) -> PrefixdError {
@@ -416,7 +417,8 @@ pub struct BlackholeAdmission {
 /// prefix returns `409` before persistence. The configured next hop and
 /// communities are frozen into the row. Dry-run persists the row with its audit
 /// entry and sends nothing; enforced mode persists first, then rechecks the
-/// safelist and adds the route.
+/// safelist and adds the route. `turn` began before the caller's first read;
+/// losing it is `Standby` only until the row commits, then unconfirmed.
 #[allow(
     clippy::too_many_arguments,
     reason = "Detector admission records the event vector and signal group with the row"
@@ -433,6 +435,7 @@ pub async fn admit_blackhole(
     binding: Option<&VerifiedSpeakerBinding>,
     lease: Option<&LeaseKeeper>,
     clock: &dyn crate::clock::Clock,
+    turn: &Turn,
 ) -> Result<BlackholeAdmission> {
     let config = &settings.blackhole;
     if !config.enabled {
@@ -491,6 +494,7 @@ pub async fn admit_blackhole(
             refuse_untracked_route(speaker, prefix).await?;
         }
     }
+    turn.ensure()?;
     intent.action_params.blackhole = Some(rule);
     // Sampled after the reads above, so a slow one does not shorten the TTL.
     let mut mitigation = Mitigation::from_intent_at(intent, victim, vector, clock.now());
@@ -517,7 +521,7 @@ pub async fn admit_blackhole(
             lease,
             RetryPolicy::Bounded,
             clock,
-            None,
+            turn,
         )
         .await
         {
@@ -554,20 +558,35 @@ pub async fn admit_blackhole(
             Err(PrefixdError::InjectionOwnerMismatch { reason, .. }) => {
                 tracing::warn!(mitigation_id = %mitigation.mitigation_id, reason = reason.as_str(),
                     "untracked local route at the blackhole prefix; retiring the new row");
-                let request = request_withdrawal_at(
-                    repo,
-                    &mitigation,
-                    false,
-                    "system",
-                    "admission",
-                    format!("{UNTRACKED_AT_ADMISSION} ({reason})"),
-                    false,
-                    binding,
-                    clock.now(),
-                    None,
-                )
-                .await?;
-                complete_local_withdrawal(repo, &request, binding).await?;
+                let retired = async {
+                    let request = request_withdrawal_at(
+                        repo,
+                        &mitigation,
+                        false,
+                        "system",
+                        "admission",
+                        format!("{UNTRACKED_AT_ADMISSION} ({reason})"),
+                        false,
+                        binding,
+                        clock.now(),
+                        Some(turn.held()),
+                    )
+                    .await?;
+                    complete_local_withdrawal(repo, &request, binding, Some(turn.held())).await
+                }
+                .await;
+                match retired {
+                    Ok(_) => {}
+                    // The row is committed and still active, or its local
+                    // retirement is pending. Reconciliation settles either.
+                    Err(PrefixdError::Standby) => {
+                        return Ok(BlackholeAdmission {
+                            mitigation,
+                            unconfirmed: true,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                }
                 return Err(PrefixdError::Conflict(format!(
                     "untracked local route for {prefix} ({reason}); nothing was added"
                 )));
@@ -687,6 +706,7 @@ mod tests {
             None,
             None,
             &crate::clock::SystemClock,
+            crate::fence::fixture::turn(),
         )
         .await
         .map(|admission| admission.mitigation)
@@ -785,6 +805,7 @@ mod tests {
             None,
             None,
             &crate::clock::SystemClock,
+            crate::fence::fixture::turn(),
         )
         .await
     }
@@ -891,6 +912,7 @@ mod tests {
                 None,
                 leased.then_some(&lease),
                 &crate::clock::SystemClock,
+                crate::fence::fixture::turn(),
             )
             .await
             .unwrap();
@@ -954,7 +976,11 @@ mod tests {
                 let route =
                     BlackholeRoute::new(prefix, "192.0.2.99".parse().unwrap(), vec![], vec![])
                         .unwrap();
-                speaker.inner.announce_blackhole(&route).await.unwrap();
+                speaker
+                    .inner
+                    .announce_blackhole(&route, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
             } else {
                 speaker
                     .unrecognized
@@ -1075,6 +1101,7 @@ mod tests {
                 &request,
                 None,
                 RetryPolicy::Durable,
+                crate::fence::fixture::turn()
             )
             .await
             .is_err()
@@ -1545,7 +1572,7 @@ mod tests {
             None,
             RetryPolicy::Durable,
             &crate::clock::SystemClock,
-            None,
+            crate::fence::fixture::turn(),
         )
         .await
         .unwrap_err()
@@ -1577,6 +1604,7 @@ mod tests {
             None,
             lease,
             &crate::clock::SystemClock,
+            crate::fence::fixture::turn(),
         )
         .await
     }
@@ -1665,6 +1693,7 @@ mod tests {
             &request,
             None,
             RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
         )
         .await
         .unwrap();
@@ -1715,7 +1744,7 @@ mod tests {
                 None,
                 RetryPolicy::Durable,
                 &crate::clock::SystemClock,
-                None,
+                crate::fence::fixture::turn(),
             )
             .await;
             assert!(matches!(
@@ -1738,7 +1767,7 @@ mod tests {
                 Some(&lease),
                 RetryPolicy::Durable,
                 &crate::clock::SystemClock,
-                None,
+                crate::fence::fixture::turn(),
             )
             .await;
             assert!(matches!(
@@ -1773,7 +1802,7 @@ mod tests {
                 None,
                 RetryPolicy::Durable,
                 &crate::clock::SystemClock,
-                None,
+                crate::fence::fixture::turn()
             )
             .await
             .is_err()
@@ -1802,7 +1831,11 @@ mod tests {
             vec![],
         )
         .unwrap();
-        speaker.inner.announce_blackhole(&untracked).await.unwrap();
+        speaker
+            .inner
+            .announce_blackhole(&untracked, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let error = admit_leased(&repo, &speaker, Some(&lease), "203.0.113.20/32")
             .await
             .unwrap_err();
@@ -1873,12 +1906,16 @@ mod tests {
         };
         speaker
             .inner
-            .announce_leased_blackhole(&route("203.0.113.30/32").with_owner("other.owner"), 60)
+            .announce_leased_blackhole(
+                &route("203.0.113.30/32").with_owner("other.owner"),
+                60,
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         speaker
             .inner
-            .announce_blackhole(&route("203.0.113.31/32"))
+            .announce_blackhole(&route("203.0.113.31/32"), crate::fence::fixture::auth())
             .await
             .unwrap();
         check_lease_startup(&lease_settings(&config), &speaker, &repo, OWNER)
@@ -1929,6 +1966,7 @@ mod tests {
             &request,
             None,
             RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
         )
         .await
         .unwrap();
@@ -1953,7 +1991,7 @@ mod tests {
         )
         .await
         .unwrap();
-        crate::domain::complete_local_withdrawal(&repo, &request, None)
+        crate::domain::complete_local_withdrawal(&repo, &request, None, None)
             .await
             .unwrap();
         assert!(
@@ -1969,7 +2007,11 @@ mod tests {
         // A route under this owner that no row desires or withdraws: a collision.
         speaker
             .inner
-            .announce_leased_blackhole(&route("203.0.113.40/32").with_owner(OWNER), 60)
+            .announce_leased_blackhole(
+                &route("203.0.113.40/32").with_owner(OWNER),
+                60,
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let error = check_lease_startup(&lease_settings(&config), &speaker, &repo, OWNER)
@@ -2032,7 +2074,10 @@ mod tests {
         row.activate();
         repo.insert_mitigation(&row).await.unwrap();
         let rule = crate::domain::mitigation_rule(&row).unwrap();
-        speaker.announce_leased(&rule, 60).await.unwrap();
+        speaker
+            .announce_leased(&rule, 60, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         check_lease_startup(&settings, &speaker, &repo, OWNER)
             .await
             .unwrap();
@@ -2047,7 +2092,10 @@ mod tests {
         // An owned rule no row desires or withdraws: a second controller.
         let mut stray = rule.clone();
         stray.nlri.dst_prefix = "203.0.113.20/32".into();
-        speaker.announce_leased(&stray, 60).await.unwrap();
+        speaker
+            .announce_leased(&stray, 60, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         assert_eq!(speaker.list_active().await.unwrap().len(), 2);
         let error = check_lease_startup(&settings, &speaker, &repo, OWNER)
             .await
@@ -2179,6 +2227,7 @@ mod tests {
                 None,
                 None,
                 clock.as_ref(),
+                crate::fence::fixture::turn(),
             )
             .await
             .unwrap();

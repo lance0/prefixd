@@ -152,13 +152,25 @@ async fn scoped_marking_persists_repairs_and_withdraws_exact_dscp_in_both_famili
                 withdrawal.flowspec_rule().unwrap().actions[0].dscp,
                 Some(dscp)
             );
-            speaker.withdraw(&expected).await.unwrap();
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                .with_app_state(state.clone());
+            speaker
+                .withdraw(&expected, common::authority::turn())
+                .await
+                .unwrap();
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                common::authority::fence(),
+            )
+            .with_app_state(state.clone());
             reconciler.reconcile().await.unwrap();
             let mut drifted = expected.clone();
             drifted.actions = vec![FlowSpecAction::mark(63 - dscp)];
-            speaker.announce(&drifted).await.unwrap();
+            speaker
+                .announce(&drifted, common::authority::auth())
+                .await
+                .unwrap();
             reconciler.reconcile().await.unwrap();
             assert!(
                 speaker

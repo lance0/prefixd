@@ -48,12 +48,17 @@ pub struct AddSafelistResponse {
     withdrawal_error: Option<String>,
 }
 
+const NOT_WITHDRAWN: &str =
+    "an overlapping mitigation was not withdrawn; reconciliation retries it";
+
 /// Caller holds the lifecycle mutex and has stored the entry. Withdraws every
 /// live blackhole or non-host FlowSpec rule on this POP overlapping `prefix`;
-/// host FlowSpec admission policy is unchanged. A failed lookup withdraws nothing.
+/// host FlowSpec admission policy is unchanged. A failed lookup withdraws nothing,
+/// and neither does a controller whose `turn` has ended.
 async fn withdraw_covered_mitigations(
     state: &AppState,
     prefix: ipnet::IpNet,
+    turn: &crate::fence::Turn,
 ) -> AddSafelistResponse {
     let mut response = AddSafelistResponse {
         withdrawn_mitigation_ids: Vec::new(),
@@ -89,6 +94,7 @@ async fn withdraw_covered_mitigations(
                         })
             })
             .collect::<Vec<_>>();
+        turn.ensure()?;
         Ok::<_, PrefixdError>((binding, covered))
     }
     .await;
@@ -106,13 +112,18 @@ async fn withdraw_covered_mitigations(
     // reconciliation completes them, so one wedged speaker costs one deadline.
     let mut deferred = false;
     for mitigation in covered {
+        // Another controller decides what is left, deferred intents included.
+        if turn.ensure().is_err() {
+            response.withdrawal_error = Some(NOT_WITHDRAWN.into());
+            break;
+        }
         if deferred {
             let recorded = crate::domain::request_safelisted_withdrawal(
                 state.repo.as_ref(),
                 state.is_dry_run(),
                 &mitigation,
                 binding,
-                None,
+                turn,
             )
             .await;
             if let Err(error) = recorded {
@@ -129,32 +140,32 @@ async fn withdraw_covered_mitigations(
             &mitigation,
             binding,
             crate::bgp::RetryPolicy::Bounded,
-            None,
+            turn,
         )
         .await
         {
             Ok(withdrawn) => {
+                response
+                    .withdrawn_mitigation_ids
+                    .push(withdrawn.mitigation_id);
+                if turn.ensure().is_err() {
+                    continue;
+                }
                 let _ = state
                     .ws_broadcast
                     .send(crate::ws::WsMessage::MitigationWithdrawn {
                         mitigation_id: withdrawn.mitigation_id.to_string(),
                     });
-                state
-                    .alerting
-                    .read()
-                    .await
-                    .notify(crate::alerting::Alert::mitigation_withdrawn(&withdrawn));
-                response
-                    .withdrawn_mitigation_ids
-                    .push(withdrawn.mitigation_id);
+                let alerting = state.alerting.read().await;
+                if turn.ensure().is_ok() {
+                    alerting.notify(crate::alerting::Alert::mitigation_withdrawn(&withdrawn));
+                }
             }
             Err(error) => {
                 tracing::error!(target: "prefixd::api::handlers", %prefix,
                     mitigation_id = %mitigation.mitigation_id, error = %error,
                     "failed to withdraw safelisted mitigation");
-                response.withdrawal_error = Some(
-                    "an overlapping mitigation was not withdrawn; reconciliation retries it".into(),
-                );
+                response.withdrawal_error = Some(NOT_WITHDRAWN.into());
                 deferred = true;
             }
         }
@@ -208,6 +219,10 @@ pub async fn add_safelist(
     use crate::domain::OperatorRole;
     let operator = require_role(&principal, OperatorRole::Admin)?;
     let operator_id = operator.username;
+    let turn = state
+        .fence
+        .begin_turn()
+        .map_err(|error| error.status_code())?;
 
     let prefix = validate_cidr(&req.prefix).map_err(|_| StatusCode::BAD_REQUEST)?;
     // A mapped entry would never protect the IPv4 host it names.
@@ -222,6 +237,7 @@ pub async fn add_safelist(
     }
 
     let _mitigation_guard = state.mitigation_lock.lock().await;
+    turn.ensure().map_err(|error| error.status_code())?;
     state
         .repo
         .insert_safelist(&req.prefix, &operator_id, req.reason.as_deref())
@@ -232,7 +248,7 @@ pub async fn add_safelist(
         })?;
 
     tracing::info!(target: "prefixd::api::handlers", prefix = %req.prefix, operator = %operator_id, "safelist entry added");
-    let response = withdraw_covered_mitigations(&state, prefix).await;
+    let response = withdraw_covered_mitigations(&state, prefix, &turn).await;
     Ok((StatusCode::CREATED, Json(response)).into_response())
 }
 
@@ -405,13 +421,16 @@ mod tests {
                 if mitigation.action_type == ActionType::Blackhole {
                     self.speaker
                         .inner
-                        .announce_blackhole(&route(mitigation))
+                        .announce_blackhole(&route(mitigation), crate::fence::fixture::auth())
                         .await
                         .unwrap();
                 } else {
                     self.speaker
                         .inner
-                        .announce(&crate::domain::mitigation_rule(mitigation).unwrap())
+                        .announce(
+                            &crate::domain::mitigation_rule(mitigation).unwrap(),
+                            crate::fence::fixture::auth(),
+                        )
                         .await
                         .unwrap();
                 }
@@ -517,7 +536,11 @@ mod tests {
             }
             let mut unknown = crate::domain::mitigation_rule(&affected).unwrap();
             unknown.nlri.dst_ports = vec![123];
-            fx.speaker.inner.announce(&unknown).await.unwrap();
+            fx.speaker
+                .inner
+                .announce(&unknown, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             let (status, body) = fx.safelist(protected).await;
             assert_eq!(status, StatusCode::CREATED);
             assert_eq!(ids(&body), [affected.mitigation_id.to_string()]);
@@ -557,7 +580,7 @@ mod tests {
         foreign_rule.owner = "another-controller".into();
         fx.speaker
             .inner
-            .announce_leased(&foreign_rule, 90)
+            .announce_leased(&foreign_rule, 90, crate::fence::fixture::auth())
             .await
             .unwrap();
 
@@ -588,10 +611,14 @@ mod tests {
         assert_eq!(retained[0].actor, "safelist-recheck");
         assert_eq!(fx.speaker.flowspec_adds.load(SeqCst), 0);
 
-        fx.speaker.inner.withdraw(&foreign_rule).await.unwrap();
         fx.speaker
             .inner
-            .announce_leased(&own_rule, 90)
+            .withdraw(&foreign_rule, crate::fence::fixture::turn())
+            .await
+            .unwrap();
+        fx.speaker
+            .inner
+            .announce_leased(&own_rule, 90, crate::fence::fixture::auth())
             .await
             .unwrap();
         crate::domain::execute_withdrawal(
@@ -601,6 +628,7 @@ mod tests {
             request,
             None,
             crate::bgp::RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
         )
         .await
         .unwrap();
@@ -717,6 +745,7 @@ mod tests {
             fx.state.announcer.clone(),
             30,
             false,
+            crate::fence::fixture::fence(),
         )
         .with_app_state(fx.state.clone());
         // While the delete keeps failing, the same intent stays pending and nothing is added.
@@ -778,6 +807,7 @@ mod tests {
             fx.state.announcer.clone(),
             30,
             false,
+            crate::fence::fixture::fence(),
         )
         .with_app_state(fx.state.clone())
         .reconcile()

@@ -753,10 +753,18 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl FlowSpecWriter for WriteOnly {
-            async fn announce(&self, _: &crate::domain::FlowSpecRule) -> crate::error::Result<()> {
+            async fn announce(
+                &self,
+                _: &crate::domain::FlowSpecRule,
+                _auth: crate::bgp::AddAuth<'_>,
+            ) -> crate::error::Result<()> {
                 unreachable!("a scrape must not mutate the speaker")
             }
-            async fn withdraw(&self, _: &crate::domain::FlowSpecRule) -> crate::error::Result<()> {
+            async fn withdraw(
+                &self,
+                _: &crate::domain::FlowSpecRule,
+                _turn: &crate::fence::Turn,
+            ) -> crate::error::Result<()> {
                 unreachable!("a scrape must not mutate the speaker")
             }
         }

@@ -3,12 +3,13 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 use crate::alerting::AlertingService;
-use crate::bgp::{FlowSpecAnnouncer, RetryPolicy};
+use crate::bgp::{AddAuth, FlowSpecAnnouncer, RetryPolicy};
 use crate::correlation::{CorrelationEngine, SignalGroupStatus};
 use crate::db::RepositoryTrait;
 use crate::domain::{
     ActionType, FlowSpecRule, MitigationRoute, MitigationStatus, execute_withdrawal, ownership_key,
 };
+use crate::fence::Turn;
 use crate::state::AppState;
 use crate::ws::WsMessage;
 use tokio::sync::RwLock;
@@ -78,6 +79,9 @@ pub struct ReconciliationLoop {
     announcer: Arc<dyn FlowSpecAnnouncer>,
     interval: Duration,
     dry_run: bool,
+    /// Every mutating stage takes its turn from this fence. With application
+    /// state it is that state's fence.
+    fence: Arc<crate::fence::ControllerFence>,
     ws_broadcast: Option<broadcast::Sender<WsMessage>>,
     alerting: Option<Arc<RwLock<Arc<AlertingService>>>>,
     /// Shared application state — used by the ADR 022 confidence-decay
@@ -107,12 +111,14 @@ impl ReconciliationLoop {
         announcer: Arc<dyn FlowSpecAnnouncer>,
         interval_seconds: u32,
         dry_run: bool,
+        fence: Arc<crate::fence::ControllerFence>,
     ) -> Self {
         Self {
             repo,
             announcer,
             interval: Duration::from_secs(interval_seconds as u64),
             dry_run,
+            fence,
             ws_broadcast: None,
             alerting: None,
             state: None,
@@ -135,28 +141,6 @@ impl ReconciliationLoop {
         self.state
             .as_ref()
             .map_or_else(|| self.clock.clone(), |state| state.clock.clone())
-    }
-
-    /// The fence epoch a stage's reads belong to; `None` without application state.
-    fn stage_epoch(&self) -> crate::error::Result<Option<u64>> {
-        self.state
-            .as_ref()
-            .map(|state| state.fence.epoch())
-            .transpose()
-    }
-
-    /// Stops a stage whose controller lost the fence since `epoch`, even if it
-    /// took it back: another controller may have changed what the stage read.
-    fn ensure_stage(&self, epoch: Option<u64>) -> crate::error::Result<()> {
-        match self.stage_fence(epoch) {
-            Some((fence, epoch)) => fence.ensure_epoch(epoch),
-            None => Ok(()),
-        }
-    }
-
-    /// The same check for a withdrawal request, run as it is persisted.
-    fn stage_fence(&self, epoch: Option<u64>) -> Option<crate::fence::HeldEpoch<'_>> {
-        Some((self.state.as_ref()?.fence.as_ref(), epoch?))
     }
 
     /// Standalone fixtures; with application state, its lease is used.
@@ -216,6 +200,7 @@ impl ReconciliationLoop {
     /// decay refresh). Without this, decay refresh is a no-op and
     /// `derived_confidence` is only updated on event ingest.
     pub fn with_app_state(mut self, state: Arc<AppState>) -> Self {
+        self.fence = state.fence.clone();
         self.state = Some(state);
         self
     }
@@ -440,7 +425,7 @@ impl ReconciliationLoop {
     }
 
     async fn expire_mitigations(&self) -> anyhow::Result<()> {
-        let epoch = self.stage_epoch()?;
+        let turn = self.fence.begin_turn()?;
         let binding = self.verified_speaker_binding()?;
         let now = self.clock().now();
         let pop = self.owning_pop();
@@ -470,7 +455,7 @@ impl ReconciliationLoop {
                 None => None,
             };
             // A stale pass stops here and before each persisted request.
-            self.ensure_stage(epoch)?;
+            turn.ensure()?;
             let current = match self.repo.get_mitigation(id).await {
                 Ok(Some(mitigation))
                     if mitigation.is_active() && pop.is_none_or(|pop| mitigation.pop == pop) =>
@@ -496,7 +481,7 @@ impl ReconciliationLoop {
                         !self.dry_run,
                         binding,
                         now,
-                        self.stage_fence(epoch),
+                        Some(turn.held()),
                     )
                     .await
                     {
@@ -520,7 +505,7 @@ impl ReconciliationLoop {
                     !self.dry_run,
                     binding,
                     now,
-                    self.stage_fence(epoch),
+                    Some(turn.held()),
                 )
                 .await
                 {
@@ -534,12 +519,13 @@ impl ReconciliationLoop {
             };
             let mitigation = match crate::domain::finish_withdrawal_request(
                 self.repo.as_ref(),
-                Some(self.announcer.as_ref()),
+                self.announcer.as_ref(),
                 self.dry_run,
                 &request,
                 binding,
                 RetryPolicy::Durable,
                 self.clock().as_ref(),
+                &turn,
             )
             .await
             {
@@ -550,6 +536,8 @@ impl ReconciliationLoop {
                     continue;
                 }
             };
+            // The completion stands; the controller that took over announces it.
+            turn.ensure()?;
             let message = if request.is_expiry() {
                 crate::observability::metrics::MITIGATIONS_EXPIRED
                     .with_label_values(&[&mitigation.action_type.to_string(), &mitigation.pop])
@@ -578,7 +566,9 @@ impl ReconciliationLoop {
                 } else {
                     crate::alerting::Alert::mitigation_withdrawn(&mitigation)
                 };
-                alerting.read().await.notify(alert);
+                let alerting = alerting.read().await;
+                turn.ensure()?;
+                alerting.notify(alert);
             }
         }
         match failure {
@@ -746,7 +736,7 @@ impl ReconciliationLoop {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
 
-        let epoch = self.stage_epoch()?;
+        let turn = self.fence.begin_turn()?;
         self.verified_speaker_binding()?;
         // An unreadable withdrawal ledger cannot safely authorize a repair.
         let pop = self.owning_pop();
@@ -950,7 +940,7 @@ impl ReconciliationLoop {
                 Some(state) => Some(state.mitigation_lock.lock().await),
                 None => None,
             };
-            self.ensure_stage(epoch)?;
+            turn.ensure()?;
             let mitigation = match self.repo.get_mitigation(candidate.mitigation_id).await {
                 Ok(Some(mitigation))
                     if mitigation.mitigation_id == candidate.mitigation_id
@@ -1089,7 +1079,7 @@ impl ReconciliationLoop {
                         true,
                         binding,
                         self.clock().now(),
-                        self.stage_fence(epoch),
+                        Some(turn.held()),
                     )
                     .await
                     {
@@ -1101,13 +1091,14 @@ impl ReconciliationLoop {
                                 &request,
                                 binding,
                                 RetryPolicy::Durable,
+                                &turn,
                             )
                             .await
                         }
                         Err(error) => Err(error),
                     };
                     match withdrawal {
-                        Ok(withdrawn) => self.notify_withdrawn(&withdrawn).await,
+                        Ok(withdrawn) => self.notify_withdrawn(&withdrawn, &turn).await,
                         Err(error) => repair_error = Some(error),
                     }
                     continue;
@@ -1151,7 +1142,7 @@ impl ReconciliationLoop {
                         continue;
                     }
                     let binding = self.verified_speaker_binding()?;
-                    self.ensure_stage(epoch)?;
+                    turn.ensure()?;
                     let withdrawal = if safelisted {
                         crate::domain::withdraw_safelisted(
                             self.repo.as_ref(),
@@ -1160,7 +1151,7 @@ impl ReconciliationLoop {
                             &mitigation,
                             binding,
                             RetryPolicy::Durable,
-                            self.stage_fence(epoch),
+                            &turn,
                         )
                         .await
                     } else {
@@ -1174,7 +1165,7 @@ impl ReconciliationLoop {
                             true,
                             binding,
                             self.clock().now(),
-                            self.stage_fence(epoch),
+                            Some(turn.held()),
                         )
                         .await
                         {
@@ -1186,6 +1177,7 @@ impl ReconciliationLoop {
                                     &request,
                                     binding,
                                     RetryPolicy::Durable,
+                                    &turn,
                                 )
                                 .await
                             }
@@ -1193,7 +1185,7 @@ impl ReconciliationLoop {
                         }
                     };
                     match withdrawal {
-                        Ok(withdrawn) => self.notify_withdrawn(&withdrawn).await,
+                        Ok(withdrawn) => self.notify_withdrawn(&withdrawn, &turn).await,
                         Err(error) => {
                             tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
                                 "failed to withdraw destination prefix after safety recheck");
@@ -1203,9 +1195,9 @@ impl ReconciliationLoop {
                     continue;
                 }
             }
-            // The rechecks above read the database. From here to the add there is
-            // no await, so an expired rule is never sent again; expiry withdraws it.
-            self.ensure_stage(epoch)?;
+            // The rechecks above read the database. The speaker checks both again
+            // before each attempt; an expired rule is left to expiry.
+            turn.ensure()?;
             if mitigation.expires_at <= self.clock().now() {
                 continue;
             }
@@ -1240,6 +1232,7 @@ impl ReconciliationLoop {
 
                 if !self.dry_run {
                     let start = std::time::Instant::now();
+                    let clock = self.clock();
                     let announced = match self.announcer.match_support().require(&rule.nlri) {
                         Ok(()) => {
                             crate::domain::announce_flowspec(
@@ -1247,6 +1240,7 @@ impl ReconciliationLoop {
                                 &rule,
                                 self.lease(),
                                 RetryPolicy::Durable,
+                                AddAuth::new(&turn, mitigation.expires_at, clock.as_ref()),
                             )
                             .await
                         }
@@ -1323,7 +1317,7 @@ impl ReconciliationLoop {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         use std::collections::{HashMap, HashSet};
 
-        let epoch = self.stage_epoch()?;
+        let turn = self.fence.begin_turn()?;
         let binding = self.verified_speaker_binding()?;
         let pop = self.owning_pop();
         let pending = self.repo.pending_withdrawals(pop).await?;
@@ -1424,7 +1418,7 @@ impl ReconciliationLoop {
                     "blackhole route of another injection owner; left untouched");
                 continue;
             }
-            match self.withdraw_orphan(speaker, route, pop, epoch).await {
+            match self.withdraw_orphan(speaker, route, pop, &turn).await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
@@ -1497,7 +1491,7 @@ impl ReconciliationLoop {
                 Some(state) => Some(state.mitigation_lock.lock().await),
                 None => None,
             };
-            self.ensure_stage(epoch)?;
+            turn.ensure()?;
             let mitigation = match self.repo.get_mitigation(candidate.mitigation_id).await {
                 Ok(Some(mitigation))
                     if mitigation.pop == candidate.pop
@@ -1527,7 +1521,7 @@ impl ReconciliationLoop {
                 continue;
             }
             self.verified_speaker_binding()?;
-            self.ensure_stage(epoch)?;
+            turn.ensure()?;
             if present {
                 if self.dry_run {
                     continue;
@@ -1539,11 +1533,11 @@ impl ReconciliationLoop {
                     &mitigation,
                     binding,
                     RetryPolicy::Durable,
-                    self.stage_fence(epoch),
+                    &turn,
                 )
                 .await
                 {
-                    Ok(withdrawn) => self.notify_withdrawn(&withdrawn).await,
+                    Ok(withdrawn) => self.notify_withdrawn(&withdrawn, &turn).await,
                     Err(error) => {
                         tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
                             "failed to withdraw safelisted blackhole route");
@@ -1583,7 +1577,7 @@ impl ReconciliationLoop {
                 lease,
                 RetryPolicy::Durable,
                 self.clock().as_ref(),
-                self.stage_fence(epoch),
+                &turn,
             )
             .await
             {
@@ -1601,7 +1595,7 @@ impl ReconciliationLoop {
                     }
                 }
                 Ok(crate::domain::BlackholeAnnouncement::Withdrawn(withdrawn)) => {
-                    self.notify_withdrawn(&withdrawn).await
+                    self.notify_withdrawn(&withdrawn, &turn).await
                 }
                 Ok(crate::domain::BlackholeAnnouncement::Expired) => {}
                 Err(error) => {
@@ -1627,17 +1621,20 @@ impl ReconciliationLoop {
         }
     }
 
-    async fn notify_withdrawn(&self, withdrawn: &crate::domain::Mitigation) {
+    async fn notify_withdrawn(&self, withdrawn: &crate::domain::Mitigation, turn: &Turn) {
+        if turn.ensure().is_err() {
+            return;
+        }
         if let Some(tx) = &self.ws_broadcast {
             let _ = tx.send(WsMessage::MitigationWithdrawn {
                 mitigation_id: withdrawn.mitigation_id.to_string(),
             });
         }
         if let Some(alerting) = &self.alerting {
-            alerting
-                .read()
-                .await
-                .notify(crate::alerting::Alert::mitigation_withdrawn(withdrawn));
+            let alerting = alerting.read().await;
+            if turn.ensure().is_ok() {
+                alerting.notify(crate::alerting::Alert::mitigation_withdrawn(withdrawn));
+            }
         }
     }
 
@@ -1653,7 +1650,7 @@ impl ReconciliationLoop {
         speaker: &dyn crate::bgp::BlackholeSpeaker,
         route: &crate::bgp::BlackholeRoute,
         pop: Option<&str>,
-        epoch: Option<u64>,
+        turn: &Turn,
     ) -> crate::error::Result<bool> {
         if self.dry_run {
             return Ok(false);
@@ -1695,10 +1692,12 @@ impl ReconciliationLoop {
             return Ok(false);
         };
         self.verified_speaker_binding()?;
-        self.ensure_stage(epoch)?;
-        speaker
-            .withdraw_blackhole(&route.prefix(), route.owner())
-            .await?;
+        turn.ensure()?;
+        let deleted = speaker
+            .withdraw_blackhole(&route.prefix(), route.owner(), turn)
+            .await;
+        turn.ensure()?;
+        deleted?;
         tracing::warn!(mitigation_id = %row.mitigation_id, prefix = %route.prefix(),
             "withdrew blackhole route orphaned after controller downtime");
         self.repo
@@ -1987,14 +1986,14 @@ mod tests {
         fn register_scope(&self, scope: Option<&crate::domain::VpnFlowSpecIdentity>) -> Result<()> {
             self.inner.register_scope(scope)
         }
-        async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
+        async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
             self.announcements.fetch_add(1, SeqCst);
             if self.mode.load(SeqCst) == 3 && rule.nlri.dst_prefix == "192.0.2.1/32" {
                 return Err(PrefixdError::BgpAnnouncementFailed(
                     "temporary repair failure".into(),
                 ));
             }
-            self.inner.announce(rule).await?;
+            self.inner.announce(rule, auth).await?;
             if self.mode.load(SeqCst) == 6 && rule.nlri.dst_prefix == "192.0.2.1/32" {
                 return Err(PrefixdError::BgpAnnouncementFailed(
                     "accepted repair with lost acknowledgement".into(),
@@ -2002,17 +2001,17 @@ mod tests {
             }
             Ok(())
         }
-        async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
             let mode = self.mode.load(SeqCst);
             if (rule.nlri.dst_prefix == "192.0.2.1/32" && mode != 0) || matches!(mode, 11 | 12) {
                 if matches!(mode, 2 | 12) {
-                    self.inner.withdraw(rule).await?;
+                    self.inner.withdraw(rule, turn).await?;
                 }
                 return Err(PrefixdError::BgpWithdrawalFailed(
                     "temporary failure".into(),
                 ));
             }
-            self.inner.withdraw(rule).await
+            self.inner.withdraw(rule, turn).await
         }
     }
     #[async_trait::async_trait]
@@ -2111,6 +2110,7 @@ mod tests {
             &request,
             None,
             RetryPolicy::Bounded,
+            crate::fence::fixture::turn(),
         )
         .await
         .unwrap_err();
@@ -2125,7 +2125,13 @@ mod tests {
         assert_eq!(pending.reason, "investigated");
         assert_eq!(pending.mitigation_updated_at, request.mitigation_updated_at);
 
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         reconciler.sync_announcements().await.unwrap();
         assert_eq!(
             speaker.adds.load(SeqCst),
@@ -2143,10 +2149,16 @@ mod tests {
         // The speaker answers again: reconciliation completes the original
         // operation, never a fresh one.
         let answering = Arc::new(MockAnnouncer::new());
-        ReconciliationLoop::new(repo.clone(), answering.clone(), 30, false)
-            .expire_mitigations()
-            .await
-            .unwrap();
+        ReconciliationLoop::new(
+            repo.clone(),
+            answering.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .expire_mitigations()
+        .await
+        .unwrap();
         let finished = repo
             .get_mitigation(mitigation.mitigation_id)
             .await
@@ -2198,11 +2210,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FlowSpecWriter for WriteOnly {
-        async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn announce(&self, _: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {
             self.announcements.fetch_add(1, SeqCst);
             Ok(())
         }
-        async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, _: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
             self.withdrawals.fetch_add(1, SeqCst);
             Ok(())
         }
@@ -2239,7 +2251,13 @@ mod tests {
         let peer = crate::observability::metrics::BGP_SESSION_UP
             .with_label_values(&["mock", "write-only-peer"]);
         peer.set(1.0);
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         for _ in 0..2 {
             reconciler.reconcile().await.unwrap();
         }
@@ -2293,7 +2311,13 @@ mod tests {
         for mitigation in [&expired, &active] {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         assert!(reconciler.reconcile().await.is_err());
         assert_eq!(
             repo.get_mitigation(expired.mitigation_id)
@@ -2328,8 +2352,13 @@ mod tests {
             announcements: AtomicUsize::new(0),
             inventories: AtomicUsize::new(0),
         });
-        let reconciler =
-            ReconciliationLoop::new(Arc::new(MockRepository::new()), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            Arc::new(MockRepository::new()),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         let observe = || speaker.session_status();
         reconciler.update_bgp_session_metrics(Some(&observe().await));
         speaker.mode.store(5, SeqCst);
@@ -2353,6 +2382,7 @@ mod tests {
             Arc::new(MockAnnouncer::new()),
             30,
             false,
+            crate::fence::fixture::fence(),
         );
         BGP_SESSION_UP.reset();
         let peer = |name: &str, state| PeerStatus {
@@ -2425,11 +2455,15 @@ mod tests {
 
         #[async_trait::async_trait]
         impl FlowSpecWriter for PendingDuringInventory {
-            async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-                self.inner.announce(rule).await
+            async fn announce(
+                &self,
+                rule: &FlowSpecRule,
+                auth: crate::bgp::AddAuth<'_>,
+            ) -> Result<()> {
+                self.inner.announce(rule, auth).await
             }
-            async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
-                self.inner.withdraw(rule).await
+            async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
+                self.inner.withdraw(rule, turn).await
             }
         }
         #[async_trait::async_trait]
@@ -2464,7 +2498,13 @@ mod tests {
             id: active.mitigation_id,
             inner: MockAnnouncer::new(),
         });
-        let reconciler = ReconciliationLoop::new(repo, speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo,
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         reconciler.sync_announcements().await.unwrap();
         assert_eq!(
             crate::observability::metrics::MITIGATIONS_ACTIVE
@@ -2514,7 +2554,13 @@ mod tests {
             } else {
                 MockAnnouncer::without_match_support()
             });
-            let reconciler = ReconciliationLoop::new(repo, speaker.clone(), 30, false);
+            let reconciler = ReconciliationLoop::new(
+                repo,
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             let result = reconciler.sync_announcements().await;
             assert_eq!(result.is_ok(), supported, "{result:?}");
             assert_eq!(speaker.announced_count().await, usize::from(supported));
@@ -2526,20 +2572,32 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(MockAnnouncer::new());
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         for suffix in 1..=10 {
             let mut mitigation = expired_mitigation(&format!("192.0.2.{suffix}"));
             mitigation.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
             repo.insert_mitigation(&mitigation).await.unwrap();
             speaker
-                .announce(&reconciler.build_flowspec_rule(&mitigation).unwrap())
+                .announce(
+                    &reconciler.build_flowspec_rule(&mitigation).unwrap(),
+                    crate::fence::fixture::auth(),
+                )
                 .await
                 .unwrap();
         }
         reconciler.sync_announcements().await.unwrap();
         assert_eq!(repo.lifecycle_read_counts(), (0, 1));
         let missing = speaker.list_active().await.unwrap().pop().unwrap();
-        speaker.withdraw(&missing).await.unwrap();
+        speaker
+            .withdraw(&missing, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         reconciler.sync_announcements().await.unwrap();
         assert_eq!(repo.lifecycle_read_counts(), (1, 3));
         assert_eq!(speaker.list_active().await.unwrap().len(), 10);
@@ -2550,7 +2608,13 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(MockAnnouncer::new());
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         let first = expired_mitigation("192.0.2.10");
         let mut second = first.clone();
         second.mitigation_id = uuid::Uuid::new_v4();
@@ -2560,7 +2624,10 @@ mod tests {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
         speaker
-            .announce(&reconciler.build_flowspec_rule(&first).unwrap())
+            .announce(
+                &reconciler.build_flowspec_rule(&first).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         assert!(reconciler.reconcile().await.is_err());
@@ -2628,13 +2695,22 @@ mod tests {
             .await
             .unwrap();
             let (tx, mut rx) = broadcast::channel(8);
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                .with_ws_broadcast(tx);
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_ws_broadcast(tx);
             for mitigation in [&first, &second] {
                 repo.insert_mitigation(mitigation).await.unwrap();
                 speaker
                     .inner
-                    .announce(&reconciler.build_flowspec_rule(mitigation).unwrap())
+                    .announce(
+                        &reconciler.build_flowspec_rule(mitigation).unwrap(),
+                        crate::fence::fixture::auth(),
+                    )
                     .await
                     .unwrap();
             }
@@ -2718,7 +2794,13 @@ mod tests {
             announcements: AtomicUsize::new(0),
             inventories: AtomicUsize::new(0),
         });
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         // The mock lists newest first: force the failing repair before the healthy one.
         for ip in ["192.0.2.2", "192.0.2.1"] {
             let mut mitigation = expired_mitigation(ip);
@@ -2843,22 +2925,34 @@ mod tests {
                     if present {
                         inner
                             .inner
-                            .announce(&crate::domain::mitigation_rule(&affected).unwrap())
+                            .announce(
+                                &crate::domain::mitigation_rule(&affected).unwrap(),
+                                crate::fence::fixture::auth(),
+                            )
                             .await
                             .unwrap();
                     }
                     let mut unknown = crate::domain::mitigation_rule(&affected).unwrap();
                     unknown.nlri.dst_ports = vec![123];
-                    inner.inner.announce(&unknown).await.unwrap();
+                    inner
+                        .inner
+                        .announce(&unknown, crate::fence::fixture::auth())
+                        .await
+                        .unwrap();
                     let state = destination_prefix_state(
                         repo.clone(),
                         speaker.clone(),
                         &[destination, unaffected],
                     )
                     .await;
-                    let reconciler =
-                        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                            .with_app_state(state.clone());
+                    let reconciler = ReconciliationLoop::new(
+                        repo.clone(),
+                        speaker.clone(),
+                        30,
+                        false,
+                        crate::fence::fixture::fence(),
+                    )
+                    .with_app_state(state.clone());
                     let mut pass = Box::pin(reconciler.sync_announcements());
                     assert!(futures_util::poll!(&mut pass).is_pending());
                     speaker.observed.notified().await;
@@ -2913,7 +3007,11 @@ mod tests {
         let affected = destination_prefix_mitigation("203.0.112.0/22");
         repo.insert_mitigation(&affected).await.unwrap();
         let rule = crate::domain::mitigation_rule(&affected).unwrap();
-        speaker.inner.announce(&rule).await.unwrap();
+        speaker
+            .inner
+            .announce(&rule, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let state =
             destination_prefix_state(repo.clone(), speaker.clone(), &["203.0.112.0/22"]).await;
         state
@@ -2928,8 +3026,14 @@ mod tests {
                 policy_profile: crate::config::PolicyProfile::Normal,
                 services: vec![],
             });
-        let reconciler =
-            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false).with_app_state(state);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state);
         let error = reconciler.sync_announcements().await.unwrap_err();
         assert!(error.to_string().contains("198.51.100.0/33"), "{error}");
         assert_eq!(status(&repo, &affected).await, MitigationStatus::Active);
@@ -2949,11 +3053,21 @@ mod tests {
             affected.scope_hash = affected.match_criteria.compute_scope_hash();
             repo.insert_mitigation(&affected).await.unwrap();
             let rule = crate::domain::mitigation_rule(&affected).unwrap();
-            speaker.inner.announce(&rule).await.unwrap();
+            speaker
+                .inner
+                .announce(&rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             let state =
                 destination_prefix_state(repo.clone(), speaker.clone(), &["203.0.112.0/22"]).await;
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                .with_app_state(state);
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_app_state(state);
             repo.insert_safelist("203.0.113.10", "test", None)
                 .await
                 .unwrap();
@@ -3023,9 +3137,19 @@ mod tests {
                 if mitigation.mitigation_id == a.mitigation_id {
                     rule.route_targets = vec!["64500:888".into()];
                 }
-                speaker.inner.announce(&rule).await.unwrap();
+                speaker
+                    .inner
+                    .announce(&rule, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
             }
-            let reconciler = ReconciliationLoop::new(repo, speaker.clone(), 30, false);
+            let reconciler = ReconciliationLoop::new(
+                repo,
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             reconciler.sync_announcements().await.unwrap();
             assert_eq!(speaker.announcements.load(SeqCst), 1);
             let inventory = speaker.inner.list_active().await.unwrap();
@@ -3112,18 +3236,29 @@ mod tests {
                     if present {
                         inner
                             .inner
-                            .announce(&crate::domain::mitigation_rule(&affected).unwrap())
+                            .announce(
+                                &crate::domain::mitigation_rule(&affected).unwrap(),
+                                crate::fence::fixture::auth(),
+                            )
                             .await
                             .unwrap();
                     }
                     inner
                         .inner
-                        .announce(&crate::domain::mitigation_rule(&control).unwrap())
+                        .announce(
+                            &crate::domain::mitigation_rule(&control).unwrap(),
+                            crate::fence::fixture::auth(),
+                        )
                         .await
                         .unwrap();
-                    let reconciler =
-                        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                            .with_app_state(state.clone());
+                    let reconciler = ReconciliationLoop::new(
+                        repo.clone(),
+                        speaker.clone(),
+                        30,
+                        false,
+                        crate::fence::fixture::fence(),
+                    )
+                    .with_app_state(state.clone());
                     let mut pass = Box::pin(reconciler.sync_announcements());
                     assert!(futures_util::poll!(&mut pass).is_pending());
                     speaker.observed.notified().await;
@@ -3188,12 +3323,22 @@ mod tests {
             let affected = source_only_mitigation(&state, "A", "198.51.100.0/24");
             repo.insert_mitigation(&affected).await.unwrap();
             let rule = crate::domain::mitigation_rule(&affected).unwrap();
-            speaker.inner.announce(&rule).await.unwrap();
+            speaker
+                .inner
+                .announce(&rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             repo.insert_safelist("198.51.100.10", "test", None)
                 .await
                 .unwrap();
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                .with_app_state(state);
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_app_state(state);
             assert!(reconciler.sync_announcements().await.is_err());
             let pending = repo.pending_withdrawals(None).await.unwrap();
             let [request] = pending.as_slice() else {
@@ -3233,17 +3378,26 @@ mod tests {
         repo.insert_mitigation(&affected).await.unwrap();
         speaker
             .inner
-            .announce(&crate::domain::mitigation_rule(&affected).unwrap())
+            .announce(
+                &crate::domain::mitigation_rule(&affected).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         repo.insert_safelist("198.51.100.10", "test", None)
             .await
             .unwrap();
-        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, true)
-            .with_app_state(state)
-            .sync_announcements()
-            .await
-            .unwrap();
+        ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            true,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state)
+        .sync_announcements()
+        .await
+        .unwrap();
         assert_eq!(status(&repo, &affected).await, MitigationStatus::Active);
         assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
         assert_eq!(speaker.announcements.load(SeqCst), 0);
@@ -3265,7 +3419,13 @@ mod tests {
         for mitigation in [&affected, &control] {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
-        let standalone = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let standalone = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         assert!(
             standalone
                 .sync_announcements()
@@ -3275,8 +3435,14 @@ mod tests {
                 .contains("requires current scope")
         );
         assert_eq!(speaker.announcements.load(SeqCst), 0);
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state.clone());
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state.clone());
         reconciler.sync_announcements().await.unwrap();
         assert_eq!(speaker.announcements.load(SeqCst), 2);
         let mut expired = affected.clone();
@@ -3304,7 +3470,13 @@ mod tests {
         ] {
             let repo = Arc::new(MockRepository::new());
             let speaker = action_speaker(0);
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             let mut expected = Vec::new();
             for prefix in ["192.0.2.1/32", "2001:0DB8:0:0:0:0:0:1/128"] {
                 let mut mitigation = action_mitigation(prefix, wanted.clone());
@@ -3316,11 +3488,19 @@ mod tests {
                     drifted.nlri.dst_prefix = "2001:db8::1/128".into();
                 }
                 drifted.actions = vec![observed.clone()];
-                speaker.inner.announce(&drifted).await.unwrap();
+                speaker
+                    .inner
+                    .announce(&drifted, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
                 let mut unknown = rule.clone();
                 unknown.nlri.dst_ports = vec![54];
                 unknown.actions = vec![FlowSpecAction::police(7)];
-                speaker.inner.announce(&unknown).await.unwrap();
+                speaker
+                    .inner
+                    .announce(&unknown, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
                 expected.extend([rule, unknown]);
             }
             let success = crate::observability::metrics::RECONCILIATION_REPAIRS
@@ -3362,7 +3542,13 @@ mod tests {
         for observed_action in [FlowSpecAction::discard(), FlowSpecAction::police(7)] {
             let repo = Arc::new(MockRepository::new());
             let speaker = action_speaker(0);
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             let mut expected = Vec::new();
             for prefix in ["192.0.2.1/32", "2001:db8::1/128"] {
                 let mut owner = action_mitigation(prefix, FlowSpecAction::discard());
@@ -3371,7 +3557,11 @@ mod tests {
                 let mut alias = reconciler.build_flowspec_rule(&owner).unwrap();
                 alias.nlri.dst_ports.reverse();
                 alias.actions = vec![observed_action.clone()];
-                speaker.inner.announce(&alias).await.unwrap();
+                speaker
+                    .inner
+                    .announce(&alias, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
                 expected.push(alias);
             }
             let successes = crate::observability::metrics::RECONCILIATION_REPAIRS
@@ -3405,7 +3595,13 @@ mod tests {
         for failure in [1, 2] {
             let repo = Arc::new(MockRepository::new());
             let speaker = action_speaker(failure);
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             let mut owner = action_mitigation("192.0.2.1/32", FlowSpecAction::discard());
             owner.match_criteria.src_prefix = Some("198.51.100.0/24".into());
             owner.scope_hash = owner.match_criteria.compute_scope_hash();
@@ -3417,7 +3613,10 @@ mod tests {
                 repo.insert_mitigation(mitigation).await.unwrap();
                 speaker
                     .inner
-                    .announce(&crate::domain::mitigation_rule(mitigation).unwrap())
+                    .announce(
+                        &crate::domain::mitigation_rule(mitigation).unwrap(),
+                        crate::fence::fixture::auth(),
+                    )
                     .await
                     .unwrap();
             }
@@ -3441,6 +3640,7 @@ mod tests {
                     &request,
                     None,
                     RetryPolicy::Durable,
+                    crate::fence::fixture::turn()
                 )
                 .await
                 .is_err()
@@ -3486,6 +3686,7 @@ mod tests {
                 &request,
                 None,
                 RetryPolicy::Durable,
+                crate::fence::fixture::turn(),
             )
             .await
             .unwrap();
@@ -3499,7 +3700,13 @@ mod tests {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
         let speaker = action_speaker(0);
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         let mut expected = Vec::new();
         for (destination, source, sibling) in [
             ("192.0.2.1/32", "198.51.100.0/24", "198.51.100.0/25"),
@@ -3514,7 +3721,11 @@ mod tests {
                 let mut unknown = desired.clone();
                 unknown.nlri.src_prefix = source.map(str::to_owned);
                 unknown.actions = vec![FlowSpecAction::police(7)];
-                speaker.inner.announce(&unknown).await.unwrap();
+                speaker
+                    .inner
+                    .announce(&unknown, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
                 expected.push(unknown);
             }
             expected.push(desired);
@@ -3541,7 +3752,13 @@ mod tests {
             for unknown_action in [FlowSpecAction::discard(), FlowSpecAction::police(7)] {
                 let repo = Arc::new(MockRepository::new());
                 let speaker = action_speaker(0);
-                let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+                let reconciler = ReconciliationLoop::new(
+                    repo.clone(),
+                    speaker.clone(),
+                    30,
+                    false,
+                    crate::fence::fixture::fence(),
+                );
                 let mut expected = Vec::new();
                 for prefix in ["192.0.2.1/32", "2001:db8::1/128"] {
                     let mut owner = action_mitigation(prefix, FlowSpecAction::discard());
@@ -3553,7 +3770,11 @@ mod tests {
                     unknown.actions = vec![unknown_action.clone()];
                     assert_eq!(ownership_key(&desired), ownership_key(&unknown));
                     assert_ne!(desired.nlri_hash(), unknown.nlri_hash());
-                    speaker.inner.announce(&unknown).await.unwrap();
+                    speaker
+                        .inner
+                        .announce(&unknown, crate::fence::fixture::auth())
+                        .await
+                        .unwrap();
                     expected.extend([desired, unknown]);
                 }
                 for _ in 0..3 {
@@ -3579,7 +3800,13 @@ mod tests {
         for sibling in ["active", "escalated", "expired", "invalid"] {
             let repo = Arc::new(MockRepository::new());
             let speaker = action_speaker(0);
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             let mut blocked = action_mitigation("2001:db8::1/128", FlowSpecAction::discard());
             if sibling == "invalid" {
                 blocked.action_type = ActionType::Police;
@@ -3603,7 +3830,11 @@ mod tests {
             repo.insert_mitigation(&healthy).await.unwrap();
             let mut observed = reconciler.build_flowspec_rule(&blocked).unwrap();
             observed.actions = vec![FlowSpecAction::police(7)];
-            speaker.inner.announce(&observed).await.unwrap();
+            speaker
+                .inner
+                .announce(&observed, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             assert!(reconciler.sync_announcements().await.is_err(), "{sibling}");
             assert_eq!(speaker.announcements.load(SeqCst), 1, "{sibling}");
             let actual = speaker.inner.list_active().await.unwrap();
@@ -3635,15 +3866,25 @@ mod tests {
         let state = action_state(repo.clone(), speaker.clone());
         let mut observed = crate::domain::mitigation_rule(&local).unwrap();
         observed.actions = vec![FlowSpecAction::discard()];
-        speaker.inner.announce(&observed).await.unwrap();
+        speaker
+            .inner
+            .announce(&observed, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let success =
             crate::observability::metrics::RECONCILIATION_REPAIRS.with_label_values(&["success"]);
         let before = success.get();
-        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, true)
-            .with_app_state(state.clone())
-            .sync_announcements()
-            .await
-            .unwrap();
+        ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            true,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state.clone())
+        .sync_announcements()
+        .await
+        .unwrap();
         assert_eq!(speaker.announcements.load(SeqCst), 0);
         assert_eq!(success.get(), before);
         let active_count = |pop: &str| {
@@ -3654,11 +3895,17 @@ mod tests {
         assert_eq!(active_count(&state.settings.pop), 1.0);
         assert_eq!(active_count("another-target"), 0.0);
         assert_eq!(active_count("local"), 0.0);
-        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state)
-            .sync_announcements()
-            .await
-            .unwrap();
+        ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state)
+        .sync_announcements()
+        .await
+        .unwrap();
         assert_eq!(speaker.announcements.load(SeqCst), 1);
         assert_eq!(
             wire_action(&speaker.inner.list_active().await.unwrap()[0]).unwrap(),
@@ -3685,8 +3932,18 @@ mod tests {
             repo.insert_mitigation(&owner).await.unwrap();
             let mut drifted = crate::domain::mitigation_rule(&owner).unwrap();
             drifted.actions = vec![FlowSpecAction::police(7)];
-            speaker.inner.announce(&drifted).await.unwrap();
-            let reconciler = ReconciliationLoop::new(repo, speaker.clone(), 30, false);
+            speaker
+                .inner
+                .announce(&drifted, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            let reconciler = ReconciliationLoop::new(
+                repo,
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             let repairs = &crate::observability::metrics::RECONCILIATION_REPAIRS;
             let before = (
                 repairs.with_label_values(&["success"]).get(),
@@ -3733,8 +3990,18 @@ mod tests {
             repo.begin_withdrawal(&pending, None).await.unwrap();
             let mut observed = crate::domain::mitigation_rule(&owner).unwrap();
             observed.actions = vec![FlowSpecAction::police(7)];
-            speaker.inner.announce(&observed).await.unwrap();
-            let reconciler = ReconciliationLoop::new(repo, speaker.clone(), 30, false);
+            speaker
+                .inner
+                .announce(&observed, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            let reconciler = ReconciliationLoop::new(
+                repo,
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             assert_eq!(reconciler.sync_announcements().await.is_err(), malformed);
             assert_eq!(speaker.announcements.load(SeqCst), 0);
             assert_eq!(
@@ -3755,9 +4022,19 @@ mod tests {
                 repo.insert_mitigation(&owner).await.unwrap();
                 let mut drifted = crate::domain::mitigation_rule(&owner).unwrap();
                 drifted.actions = vec![FlowSpecAction::discard()];
-                speaker.inner.announce(&drifted).await.unwrap();
+                speaker
+                    .inner
+                    .announce(&drifted, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
             }
-            let reconciler = ReconciliationLoop::new(repo, speaker.clone(), 30, false);
+            let reconciler = ReconciliationLoop::new(
+                repo,
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            );
             let metrics = &crate::observability::metrics::RECONCILIATION_REPAIRS;
             let before = (
                 metrics.with_label_values(&["success"]).get(),
@@ -3804,11 +4081,11 @@ mod tests {
         fn register_scope(&self, scope: Option<&crate::domain::VpnFlowSpecIdentity>) -> Result<()> {
             self.inner.register_scope(scope)
         }
-        async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-            self.inner.announce(rule).await
+        async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+            self.inner.announce(rule, auth).await
         }
-        async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
-            self.inner.withdraw(rule).await
+        async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
+            self.inner.withdraw(rule, turn).await
         }
     }
     #[async_trait::async_trait]
@@ -3850,10 +4127,20 @@ mod tests {
             repo.insert_mitigation(&owner).await.unwrap();
             let mut observed = crate::domain::mitigation_rule(&owner).unwrap();
             observed.actions = vec![FlowSpecAction::police(1)];
-            inner.inner.announce(&observed).await.unwrap();
+            inner
+                .inner
+                .announce(&observed, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             let state = action_state(repo.clone(), speaker.clone());
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                .with_app_state(state.clone());
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_app_state(state.clone());
             let mut repair = Box::pin(reconciler.sync_announcements());
             assert!(futures_util::poll!(&mut repair).is_pending());
             tokio::time::timeout(Duration::from_secs(5), speaker.observed.notified())
@@ -3863,7 +4150,11 @@ mod tests {
             match change {
                 "withdrawn" | "replacement" => {
                     owner.status = MitigationStatus::Withdrawn;
-                    inner.inner.withdraw(&observed).await.unwrap();
+                    inner
+                        .inner
+                        .withdraw(&observed, crate::fence::fixture::turn())
+                        .await
+                        .unwrap();
                 }
                 "pending" => owner.status = MitigationStatus::Pending,
                 "expired" => owner.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1),
@@ -3901,7 +4192,10 @@ mod tests {
                 repo.insert_mitigation(&replacement).await.unwrap();
                 inner
                     .inner
-                    .announce(&crate::domain::mitigation_rule(&replacement).unwrap())
+                    .announce(
+                        &crate::domain::mitigation_rule(&replacement).unwrap(),
+                        crate::fence::fixture::auth(),
+                    )
                     .await
                     .unwrap();
             }
@@ -3944,8 +4238,13 @@ mod tests {
             announcements: AtomicUsize::new(0),
             inventories: AtomicUsize::new(0),
         });
-        let reconciler =
-            ReconciliationLoop::new(Arc::new(MockRepository::new()), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            Arc::new(MockRepository::new()),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         let (shutdown, rx) = broadcast::channel(1);
         let task = tokio::spawn(async move { reconciler.run(rx).await });
         tokio::task::yield_now().await;
@@ -3974,8 +4273,14 @@ mod tests {
         let state = action_state(repo.clone(), speaker.clone())
             .with_fence(fence.clone())
             .unwrap();
-        let reconciler =
-            ReconciliationLoop::new(repo, speaker.clone(), 30, false).with_app_state(state);
+        let reconciler = ReconciliationLoop::new(
+            repo,
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state);
         let (shutdown, rx) = broadcast::channel(1);
         let task = tokio::spawn(async move { reconciler.run(rx).await });
         let settle = || async {
@@ -4033,7 +4338,13 @@ mod tests {
         for mitigation in [&expired, &live, &flowspec] {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
         // Rows without a frozen route fail their own expiry and repair; FlowSpec still repairs.
         assert!(reconciler.reconcile().await.is_err());
         assert_eq!(speaker.announcements.load(SeqCst), 1);
@@ -4071,7 +4382,11 @@ mod tests {
         .unwrap();
         request.rule_kind = "blackhole".into();
         repo.begin_withdrawal(&request, None).await.unwrap();
-        speaker.inner.withdraw(&announced[0]).await.unwrap();
+        speaker
+            .inner
+            .withdraw(&announced[0], crate::fence::fixture::turn())
+            .await
+            .unwrap();
         assert!(reconciler.reconcile().await.is_err());
         assert_eq!(speaker.announcements.load(SeqCst), 1);
         assert_eq!(speaker.inner.announced_count().await, 0);
@@ -4161,7 +4476,8 @@ mod tests {
             ".".into(),
         )
         .unwrap();
-        ReconciliationLoop::new(repo, speaker, 30, dry_run).with_app_state(state)
+        ReconciliationLoop::new(repo, speaker, 30, dry_run, crate::fence::fixture::fence())
+            .with_app_state(state)
     }
 
     fn live_config() -> crate::config::BlackholeConfig {
@@ -4186,12 +4502,21 @@ mod tests {
         let mut extended = expired_mitigation("192.0.2.71");
         repo.insert_mitigation(&extended).await.unwrap();
         speaker
-            .announce(&crate::domain::mitigation_rule(&extended).unwrap())
+            .announce(
+                &crate::domain::mitigation_rule(&extended).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let state = action_state(repo.clone(), speaker.clone());
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state.clone());
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state.clone());
         let guard = state.mitigation_lock.lock().await;
         let mut expiry = Box::pin(reconciler.expire_mitigations());
         assert!(futures_util::poll!(&mut expiry).is_pending());
@@ -4214,7 +4539,10 @@ mod tests {
         let mitigation = action_mitigation("192.0.2.72/32", FlowSpecAction::discard());
         repo.insert_mitigation(&mitigation).await.unwrap();
         speaker
-            .announce(&crate::domain::mitigation_rule(&mitigation).unwrap())
+            .announce(
+                &crate::domain::mitigation_rule(&mitigation).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let request = request_withdrawal(
@@ -4233,11 +4561,17 @@ mod tests {
         left.status = MitigationStatus::Withdrawn;
         repo.update_mitigation(&left).await.unwrap();
         let state = action_state(repo.clone(), speaker.clone());
-        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state)
-            .expire_mitigations()
-            .await
-            .unwrap();
+        ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state)
+        .expire_mitigations()
+        .await
+        .unwrap();
         assert_eq!(speaker.list_active().await.unwrap().len(), 1);
         let pending = repo.pending_withdrawals(None).await.unwrap();
         assert_eq!(pending.len(), 1);
@@ -4256,8 +4590,14 @@ mod tests {
         let repo = Arc::new(MockRepository::new());
         let speaker = Arc::new(MockAnnouncer::new());
         let state = action_state(repo.clone(), speaker.clone());
-        let reconciler =
-            ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false).with_app_state(state);
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state);
         for (prefix, actor_type, actor, reason, other) in [
             (
                 "192.0.2.73/32",
@@ -4285,7 +4625,10 @@ mod tests {
             let mitigation = action_mitigation(prefix, FlowSpecAction::discard());
             repo.insert_mitigation(&mitigation).await.unwrap();
             speaker
-                .announce(&crate::domain::mitigation_rule(&mitigation).unwrap())
+                .announce(
+                    &crate::domain::mitigation_rule(&mitigation).unwrap(),
+                    crate::fence::fixture::auth(),
+                )
                 .await
                 .unwrap();
             request_withdrawal(
@@ -4327,7 +4670,7 @@ mod tests {
                 repo.insert_mitigation(mitigation).await.unwrap();
                 speaker
                     .inner
-                    .announce_blackhole(&frozen(mitigation))
+                    .announce_blackhole(&frozen(mitigation), crate::fence::fixture::auth())
                     .await
                     .unwrap();
             }
@@ -4353,6 +4696,7 @@ mod tests {
                     &request,
                     None,
                     RetryPolicy::Durable,
+                    crate::fence::fixture::turn()
                 )
                 .await
                 .is_err()
@@ -4419,11 +4763,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FlowSpecWriter for SlowExportSpeaker {
-        async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn announce(&self, _: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {
             panic!("export observation must not announce")
         }
 
-        async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, _: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
             panic!("export observation must not withdraw")
         }
     }
@@ -4749,10 +5093,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FlowSpecWriter for PausedExportPrerequisite {
-        async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn announce(&self, _: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {
             panic!("the seeded route needs no mutation")
         }
-        async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, _: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
             panic!("the seeded route needs no mutation")
         }
     }
@@ -4762,6 +5106,7 @@ mod tests {
         async fn announce_blackhole(
             &self,
             _: &crate::bgp::BlackholeRoute,
+            _auth: crate::bgp::AddAuth<'_>,
         ) -> Result<crate::bgp::AddOutcome> {
             panic!("the seeded route needs no mutation")
         }
@@ -4769,10 +5114,16 @@ mod tests {
             &self,
             _: &crate::bgp::BlackholeRoute,
             _: u32,
+            _auth: crate::bgp::AddAuth<'_>,
         ) -> Result<(crate::bgp::LeaseGeneration, crate::bgp::AddOutcome)> {
             panic!("the seeded route needs no mutation")
         }
-        async fn withdraw_blackhole(&self, _: &ipnet::IpNet, _: &str) -> Result<()> {
+        async fn withdraw_blackhole(
+            &self,
+            _: &ipnet::IpNet,
+            _: &str,
+            _turn: &crate::fence::Turn,
+        ) -> Result<()> {
             panic!("the seeded route needs no mutation")
         }
         async fn list_blackholes(&self) -> Result<crate::bgp::BlackholeInventory> {
@@ -4831,7 +5182,11 @@ mod tests {
             let mitigation = blackhole_row("192.0.2.1");
             repo.insert_mitigation(&mitigation).await.unwrap();
             let route = frozen(&mitigation);
-            speaker.inner.announce_blackhole(&route).await.unwrap();
+            speaker
+                .inner
+                .announce_blackhole(&route, crate::fence::fixture::auth())
+                .await
+                .unwrap();
             let reconciler = Arc::new(blackhole_reconciler(
                 repo,
                 speaker.clone(),
@@ -4921,11 +5276,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FlowSpecWriter for PausedExportRead {
-        async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn announce(&self, _: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {
             panic!("export observation must not announce")
         }
 
-        async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, _: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
             panic!("export observation must not withdraw")
         }
     }
@@ -5228,7 +5583,7 @@ mod tests {
         }
         speaker
             .inner
-            .announce_blackhole(&frozen(&expired))
+            .announce_blackhole(&frozen(&expired), crate::fence::fixture::auth())
             .await
             .unwrap();
         speaker
@@ -5257,7 +5612,10 @@ mod tests {
         speaker.fail_flowspec_reads.store(true, SeqCst);
         speaker
             .inner
-            .withdraw(&crate::domain::mitigation_rule(&flowspec).unwrap())
+            .withdraw(
+                &crate::domain::mitigation_rule(&flowspec).unwrap(),
+                crate::fence::fixture::turn(),
+            )
             .await
             .unwrap();
         assert!(reconciler.reconcile().await.is_err());
@@ -5306,7 +5664,11 @@ mod tests {
             frozen(&foreign_expired),
             unknown_route.clone(),
         ] {
-            speaker.inner.announce_blackhole(&route).await.unwrap();
+            speaker
+                .inner
+                .announce_blackhole(&route, crate::fence::fixture::auth())
+                .await
+                .unwrap();
         }
         let unrecognized = [
             crate::bgp::UnrecognizedRoute {
@@ -5357,7 +5719,7 @@ mod tests {
         repo.insert_mitigation(&overdue).await.unwrap();
         speaker
             .inner
-            .announce_blackhole(&frozen(&overdue))
+            .announce_blackhole(&frozen(&overdue), crate::fence::fixture::auth())
             .await
             .unwrap();
         // A fresh loop, as after a restart.
@@ -5421,7 +5783,11 @@ mod tests {
             frozen(&live),
             no_ledger_row.clone(),
         ] {
-            speaker.inner.announce_blackhole(&route).await.unwrap();
+            speaker
+                .inner
+                .announce_blackhole(&route, crate::fence::fixture::auth())
+                .await
+                .unwrap();
         }
         let all = speaker.routes().await;
         let unknown =
@@ -5552,7 +5918,7 @@ mod tests {
             repo.insert_mitigation(mitigation).await.unwrap();
             speaker
                 .inner
-                .announce_blackhole(&frozen(mitigation))
+                .announce_blackhole(&frozen(mitigation), crate::fence::fixture::auth())
                 .await
                 .unwrap();
         }
@@ -5617,7 +5983,11 @@ mod tests {
                 .unwrap()
                 .route()
                 .unwrap();
-        speaker.inner.announce_blackhole(&current).await.unwrap();
+        speaker
+            .inner
+            .announce_blackhole(&current, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         // Dry-run reports and sends nothing.
         blackhole_reconciler(repo.clone(), speaker.clone(), changed.clone(), true)
             .reconcile()
@@ -5662,7 +6032,7 @@ mod tests {
         repo.insert_mitigation(&blackhole).await.unwrap();
         speaker
             .inner
-            .announce_blackhole(&frozen(&blackhole))
+            .announce_blackhole(&frozen(&blackhole), crate::fence::fixture::auth())
             .await
             .unwrap();
         speaker.withdraw_fault.store(1, SeqCst);
@@ -5686,6 +6056,7 @@ mod tests {
                 &request,
                 None,
                 RetryPolicy::Durable,
+                crate::fence::fixture::turn()
             )
             .await
             .is_err()
@@ -5969,9 +6340,15 @@ mod tests {
             incarnation: 1,
             sequence: 1,
         });
-        let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(state)
-            .with_lease(lease.clone());
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        )
+        .with_app_state(state)
+        .with_lease(lease.clone());
         let mut row = leased_row("192.0.2.1");
         row.expires_at = chrono::Utc::now() + chrono::Duration::seconds(10);
         repo.insert_mitigation(&row).await.unwrap();
@@ -6022,9 +6399,15 @@ mod tests {
                     .with_reconcile_interval(30)
                     .with_fence(fence),
             );
-            let reconciler = ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                .with_app_state(state)
-                .with_lease(lease.clone());
+            let reconciler = ReconciliationLoop::new(
+                repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                crate::fence::fixture::fence(),
+            )
+            .with_app_state(state)
+            .with_lease(lease.clone());
             let start = chrono::Utc::now();
             let mut row = leased_rule_row("192.0.2.10/32");
             let original = start + chrono::Duration::seconds(600);
@@ -6034,7 +6417,12 @@ mod tests {
             // The active controller added the rule; the standby adopted its lease.
             let rule = crate::domain::mitigation_rule(&row).unwrap();
             lease.take_readd();
-            lease.observe_add(speaker.announce_leased(&rule, 60).await.unwrap());
+            lease.observe_add(
+                speaker
+                    .announce_leased(&rule, 60, crate::fence::fixture::auth())
+                    .await
+                    .unwrap(),
+            );
             repo.insert_mitigation(&row).await.unwrap();
             let (shutdown, rx) = broadcast::channel(1);
             let task = tokio::spawn(async move { reconciler.run(rx).await });
@@ -6276,6 +6664,7 @@ mod tests {
                 &request,
                 None,
                 RetryPolicy::Durable,
+                crate::fence::fixture::turn(),
             )
             .await
             .unwrap();
@@ -6302,7 +6691,7 @@ mod tests {
         speaker.inner.expire_lease(LEASE_OWNER).await;
         speaker
             .inner
-            .announce_leased_blackhole(&frozen(&second), 60)
+            .announce_leased_blackhole(&frozen(&second), 60, crate::fence::fixture::auth())
             .await
             .unwrap();
         reconciler.reconcile().await.unwrap();
@@ -6336,7 +6725,11 @@ mod tests {
         .unwrap();
         speaker
             .inner
-            .announce_leased_blackhole(&foreign.clone().with_owner("other.owner"), 60)
+            .announce_leased_blackhole(
+                &foreign.clone().with_owner("other.owner"),
+                60,
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let unowned = crate::bgp::BlackholeRoute::new(
@@ -6346,7 +6739,11 @@ mod tests {
             vec![],
         )
         .unwrap();
-        speaker.inner.announce_blackhole(&unowned).await.unwrap();
+        speaker
+            .inner
+            .announce_blackhole(&unowned, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.leased_adds.load(SeqCst), 1);
         reconciler.reconcile().await.unwrap();
@@ -6466,6 +6863,7 @@ mod tests {
                 &request,
                 None,
                 RetryPolicy::Durable,
+                crate::fence::fixture::turn(),
             )
             .await
             .unwrap();
@@ -6569,7 +6967,9 @@ mod tests {
                         }
                         let route = frozen(&observed);
                         let inner = &speaker.inner;
-                        let added = inner.announce_leased_blackhole(&route, 60).await;
+                        let added = inner
+                            .announce_leased_blackhole(&route, 60, crate::fence::fixture::auth())
+                            .await;
                         lease.observe_add(added.unwrap().0);
                     } else {
                         if !identical {
@@ -6577,7 +6977,10 @@ mod tests {
                             observed.action_params.rate_bps = Some(7);
                         }
                         let rule = crate::domain::mitigation_rule(&observed).unwrap();
-                        let added = speaker.inner.announce_leased(&rule, 60).await;
+                        let added = speaker
+                            .inner
+                            .announce_leased(&rule, 60, crate::fence::fixture::auth())
+                            .await;
                         lease.observe_add(added.unwrap());
                     }
                 }
@@ -6654,11 +7057,19 @@ mod tests {
         let foreign = crate::domain::mitigation_rule(&foreign_key)
             .unwrap()
             .with_owner("other.owner");
-        speaker.inner.announce_leased(&foreign, 60).await.unwrap();
+        speaker
+            .inner
+            .announce_leased(&foreign, 60, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let unowned = crate::domain::mitigation_rule(&unowned_key)
             .unwrap()
             .with_owner("");
-        speaker.inner.announce(&unowned).await.unwrap();
+        speaker
+            .inner
+            .announce(&unowned, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         assert!(reconciler.reconcile().await.is_err());
         assert_eq!(speaker.leased_flowspec_adds.load(SeqCst), 0);
         assert_eq!(speaker.flowspec_adds.load(SeqCst), 0);
@@ -6691,7 +7102,7 @@ mod tests {
         repo.insert_mitigation(&desired).await.unwrap();
         speaker
             .inner
-            .announce_leased_blackhole(&frozen(&desired), 60)
+            .announce_leased_blackhole(&frozen(&desired), 60, crate::fence::fixture::auth())
             .await
             .unwrap();
         assert_eq!(lease.generation(), None);
@@ -6724,7 +7135,11 @@ mod tests {
         repo.insert_mitigation(&desired).await.unwrap();
         speaker
             .inner
-            .announce_leased(&crate::domain::mitigation_rule(&desired).unwrap(), 60)
+            .announce_leased(
+                &crate::domain::mitigation_rule(&desired).unwrap(),
+                60,
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         assert_eq!(lease.generation(), None);
@@ -6755,7 +7170,11 @@ mod tests {
             repo.insert_mitigation(mitigation).await.unwrap();
         }
         let unowned = frozen(&held).with_owner("");
-        speaker.inner.announce_blackhole(&unowned).await.unwrap();
+        speaker
+            .inner
+            .announce_blackhole(&unowned, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         // The startup re-add: one refused, one added.
         assert!(reconciler.reconcile().await.is_err());
         assert_eq!(speaker.leased_adds.load(SeqCst), 2);
@@ -6907,18 +7326,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl FlowSpecWriter for DryRunFlowSpecObserver {
-        async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
-            self.speaker.announce(rule).await
+        async fn announce(&self, rule: &FlowSpecRule, auth: crate::bgp::AddAuth<'_>) -> Result<()> {
+            self.speaker.announce(rule, auth).await
         }
         async fn announce_leased(
             &self,
             rule: &FlowSpecRule,
             seconds: u32,
+            auth: crate::bgp::AddAuth<'_>,
         ) -> Result<crate::bgp::LeaseGeneration> {
-            self.speaker.announce_leased(rule, seconds).await
+            self.speaker.announce_leased(rule, seconds, auth).await
         }
-        async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
-            self.speaker.withdraw(rule).await
+        async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
+            self.speaker.withdraw(rule, turn).await
         }
     }
 
@@ -6973,7 +7393,7 @@ mod tests {
             speaker
                 .speaker
                 .inner
-                .announce_leased(rule, 60)
+                .announce_leased(rule, 60, crate::fence::fixture::auth())
                 .await
                 .unwrap();
         }
@@ -7078,8 +7498,14 @@ mod tests {
                     let state =
                         destination_prefix_state(repo.clone(), speaker.clone(), &[prefix]).await;
                     (
-                        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                            .with_app_state(state),
+                        ReconciliationLoop::new(
+                            repo.clone(),
+                            speaker.clone(),
+                            30,
+                            false,
+                            crate::fence::fixture::fence(),
+                        )
+                        .with_app_state(state),
                         destination_prefix_mitigation(prefix),
                     )
                 };
@@ -7119,7 +7545,7 @@ mod tests {
             if stage == "orphan" {
                 speaker
                     .inner
-                    .announce_blackhole(&frozen(&row))
+                    .announce_blackhole(&frozen(&row), crate::fence::fixture::auth())
                     .await
                     .unwrap();
                 row.status = MitigationStatus::Withdrawn;
@@ -7198,8 +7624,14 @@ mod tests {
                         )
                     };
                     (
-                        ReconciliationLoop::new(repo.clone(), speaker.clone(), 30, false)
-                            .with_app_state(state),
+                        ReconciliationLoop::new(
+                            repo.clone(),
+                            speaker.clone(),
+                            30,
+                            false,
+                            crate::fence::fixture::fence(),
+                        )
+                        .with_app_state(state),
                         row,
                         protected,
                     )
@@ -7212,7 +7644,7 @@ mod tests {
                 if repair == "safelisted blackhole, installed" {
                     speaker
                         .inner
-                        .announce_blackhole(&frozen(&row))
+                        .announce_blackhole(&frozen(&row), crate::fence::fixture::auth())
                         .await
                         .unwrap();
                 }
@@ -7252,4 +7684,6 @@ mod tests {
             }
         }
     }
+
+    mod turns;
 }

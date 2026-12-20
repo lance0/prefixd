@@ -661,9 +661,17 @@ async fn invalid_actions_never_announce_but_can_withdraw_the_exact_match() {
             }],
         ] {
             historical.actions = actions;
-            assert!(speaker.announce(&historical).await.is_err());
+            assert!(
+                speaker
+                    .announce(&historical, crate::fence::fixture::auth())
+                    .await
+                    .is_err()
+            );
             assert!(adds.lock().unwrap().is_empty());
-            speaker.withdraw(&historical).await.unwrap();
+            speaker
+                .withdraw(&historical, crate::fence::fixture::turn())
+                .await
+                .unwrap();
             let request = deletes.lock().unwrap().pop().unwrap();
             assert_eq!(request.table_type, TableType::Global as i32);
             assert!(request.uuid.is_empty());
@@ -1056,7 +1064,10 @@ async fn announcements_set_recent_age_without_changing_readback_or_withdrawal() 
         let mut wanted = rule(destination);
         wanted.nlri.src_prefix = Some(source.into());
         let before = chrono::Utc::now().timestamp();
-        speaker.announce(&wanted).await.unwrap();
+        speaker
+            .announce(&wanted, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let after = chrono::Utc::now().timestamp();
         let add = adds.lock().unwrap().pop().unwrap().path.unwrap();
         let age = add.age.as_ref().expect("announcement timestamp");
@@ -1087,7 +1098,10 @@ async fn announcements_set_recent_age_without_changing_readback_or_withdrawal() 
             assert!(decoded.owner.is_empty());
         }
 
-        speaker.withdraw(&wanted).await.unwrap();
+        speaker
+            .withdraw(&wanted, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         let delete = deletes.lock().unwrap().pop().unwrap().path.unwrap();
         assert_eq!(delete.nlri, add.nlri);
         assert_eq!(delete.family, add.family);
@@ -1130,8 +1144,14 @@ async fn amplification_components_encode_per_adr_and_read_back_strictly() {
             (&every, vec![(5, vec![(0x81, 443)]), src, len, frag]),
         ];
         for (rule, expected) in pinned {
-            speaker.announce(rule).await.unwrap();
-            speaker.withdraw(rule).await.unwrap();
+            speaker
+                .announce(rule, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            speaker
+                .withdraw(rule, crate::fence::fixture::turn())
+                .await
+                .unwrap();
             let add = adds.lock().unwrap().pop().unwrap().path.unwrap();
             let delete = deletes.lock().unwrap().pop().unwrap().path.unwrap();
             let sent = items(&add);
@@ -1228,7 +1248,10 @@ async fn tcp_flags_encode_and_read_back_exactly() {
                 let mut flagged = tcp.clone();
                 flagged.nlri.src_prefix = src_prefix;
                 flagged.nlri.tcp_flags = Some(flags.clone());
-                speaker.announce(&flagged).await.unwrap();
+                speaker
+                    .announce(&flagged, crate::fence::fixture::auth())
+                    .await
+                    .unwrap();
                 let add = adds.lock().unwrap().pop().unwrap().path.unwrap();
                 assert_eq!(items(&add).last().unwrap(), &(9, expected.clone()));
                 let mut observed = add;
@@ -1315,7 +1338,12 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     mute.store(true, SeqCst);
     tokio::time::pause();
     let started = tokio::time::Instant::now();
-    assert!(speaker.announce_bounded(&wanted).await.is_err());
+    assert!(
+        speaker
+            .announce_bounded(&wanted, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     let bounded = started.elapsed();
     assert!(
         bounded <= crate::bgp::GUARDED_RPC_DEADLINE + Duration::from_millis(1),
@@ -1324,7 +1352,12 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     assert_eq!(adds.lock().unwrap().len(), 1, "one attempt under the mutex");
     // Negative control: the same mute daemon spends one attempt budget per try.
     let started = tokio::time::Instant::now();
-    assert!(speaker.announce(&wanted).await.is_err());
+    assert!(
+        speaker
+            .announce(&wanted, crate::fence::fixture::auth())
+            .await
+            .is_err()
+    );
     let retried = started.elapsed();
     assert_eq!(adds.lock().unwrap().len(), 4, "the reconciler path retries");
     assert!(
@@ -1333,7 +1366,12 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
     );
     // The delete path spends the same budget.
     let started = tokio::time::Instant::now();
-    assert!(speaker.withdraw_bounded(&wanted).await.is_err());
+    assert!(
+        speaker
+            .withdraw_bounded(&wanted, crate::fence::fixture::turn())
+            .await
+            .is_err()
+    );
     assert!(
         started.elapsed() <= crate::bgp::GUARDED_RPC_DEADLINE + Duration::from_millis(1),
         "{:?}",
@@ -1344,7 +1382,12 @@ async fn mute_gobgp_costs_one_bounded_attempt_instead_of_the_retry_budget() {
         1,
         "one attempt under the mutex"
     );
-    assert!(speaker.withdraw(&wanted).await.is_err());
+    assert!(
+        speaker
+            .withdraw(&wanted, crate::fence::fixture::turn())
+            .await
+            .is_err()
+    );
     assert_eq!(
         deletes.lock().unwrap().len(),
         4,

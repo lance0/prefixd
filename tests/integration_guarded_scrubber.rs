@@ -1,4 +1,7 @@
 #![cfg(all(feature = "bgp-rustbgpd", feature = "test-utils", target_os = "linux"))]
+#[path = "common/authority.rs"]
+mod authority;
+
 #[path = "common/rustbgpd.rs"]
 mod fixture;
 use prefixd::bgp::{FlowSpecReader, GuardedFlowSpecSpeaker, GuardedRule};
@@ -222,17 +225,29 @@ async fn held_guarded_mutations_cannot_remove_a_reused_key_or_outlive_their_wind
         .with_owner("legacy.reuse")
     };
     let (legacy_sibling, legacy_first) = (legacy("192.0.2.40/32"), legacy("192.0.2.41/32"));
-    speaker.announce_leased(&legacy_sibling, 30).await.unwrap();
-    speaker.announce_leased(&legacy_first, 30).await.unwrap();
-    let d1 = speaker.withdraw(&legacy_first);
-    speaker.withdraw(&legacy_first).await.unwrap();
+    speaker
+        .announce_leased(&legacy_sibling, 30, authority::auth())
+        .await
+        .unwrap();
+    speaker
+        .announce_leased(&legacy_first, 30, authority::auth())
+        .await
+        .unwrap();
+    let d1 = speaker.withdraw(&legacy_first, authority::turn());
+    speaker
+        .withdraw(&legacy_first, authority::turn())
+        .await
+        .unwrap();
     let held = |rules: &[FlowSpecRule], rule: &FlowSpecRule| {
         rules
             .iter()
             .any(|other| other.nlri_hash() == rule.nlri_hash())
     };
     assert!(!held(&speaker.list_active().await.unwrap(), &legacy_first));
-    speaker.announce_leased(&legacy_first, 30).await.unwrap();
+    speaker
+        .announce_leased(&legacy_first, 30, authority::auth())
+        .await
+        .unwrap();
     assert!(held(&speaker.list_active().await.unwrap(), &legacy_first));
     d1.await.unwrap();
     let active = speaker.list_active().await.unwrap();
@@ -241,7 +256,10 @@ async fn held_guarded_mutations_cannot_remove_a_reused_key_or_outlive_their_wind
         "the owner-only delete removes the replacement"
     );
     assert!(held(&active, &legacy_sibling));
-    speaker.withdraw(&legacy_sibling).await.unwrap();
+    speaker
+        .withdraw(&legacy_sibling, authority::turn())
+        .await
+        .unwrap();
 
     // Pending-add withdrawal: an add held past the first delete recreates the
     // key while its window lives; only the window's expiry bars the replay.

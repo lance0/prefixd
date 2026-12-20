@@ -599,17 +599,26 @@ mod tests {
         ) -> crate::error::Result<()> {
             Ok(())
         }
-        async fn announce(&self, _rule: &FlowSpecRule) -> crate::error::Result<()> {
+        async fn announce(
+            &self,
+            _rule: &FlowSpecRule,
+            _auth: crate::bgp::AddAuth<'_>,
+        ) -> crate::error::Result<()> {
             self.rpc()
         }
         async fn announce_leased(
             &self,
             _rule: &FlowSpecRule,
             _lease_seconds: u32,
+            _auth: crate::bgp::AddAuth<'_>,
         ) -> crate::error::Result<LeaseGeneration> {
             self.rpc()
         }
-        async fn withdraw(&self, _rule: &FlowSpecRule) -> crate::error::Result<()> {
+        async fn withdraw(
+            &self,
+            _rule: &FlowSpecRule,
+            _turn: &crate::fence::Turn,
+        ) -> crate::error::Result<()> {
             self.rpc()
         }
     }

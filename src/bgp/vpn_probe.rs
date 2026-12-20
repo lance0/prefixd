@@ -221,10 +221,10 @@ mod tests {
                 _ => std::future::pending().await,
             }
         }
-        async fn announce(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn announce(&self, _: &FlowSpecRule, _auth: crate::bgp::AddAuth<'_>) -> Result<()> {
             panic!("probes must not mutate")
         }
-        async fn withdraw(&self, _: &FlowSpecRule) -> Result<()> {
+        async fn withdraw(&self, _: &FlowSpecRule, _turn: &crate::fence::Turn) -> Result<()> {
             panic!("probes must not mutate")
         }
     }

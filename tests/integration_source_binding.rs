@@ -1680,11 +1680,19 @@ impl prefixd::bgp::FlowSpecAnnouncer for FailingTcpWithdrawals {
 
 #[async_trait::async_trait]
 impl prefixd::bgp::FlowSpecWriter for FailingTcpWithdrawals {
-    async fn announce(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn announce(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
         self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.announce(rule).await
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn withdraw(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
         self.deletes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let failure = *self.failure.lock().unwrap();
@@ -1693,7 +1701,7 @@ impl prefixd::bgp::FlowSpecWriter for FailingTcpWithdrawals {
         {
             return Err(failure());
         }
-        self.inner.withdraw(rule).await
+        self.inner.withdraw(rule, turn).await
     }
 }
 
@@ -1937,9 +1945,14 @@ async fn a_failed_delete_of_any_kind_stops_the_unban_and_leaves_the_rest_pending
     assert_eq!(withdrawn_metric(), before);
 
     *speaker.failure.lock().unwrap() = None;
-    let reconciler =
-        prefixd::scheduler::ReconciliationLoop::new(f.repo.clone(), speaker.clone(), 30, false)
-            .with_app_state(f.state.clone());
+    let reconciler = prefixd::scheduler::ReconciliationLoop::new(
+        f.repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(f.state.clone());
     reconciler.reconcile().await.unwrap();
     assert!(f.repo.pending_withdrawals(None).await.unwrap().is_empty());
     for id in targets {
@@ -2603,17 +2616,25 @@ impl prefixd::bgp::FlowSpecAnnouncer for HangingTcpWithdrawals {
 
 #[async_trait::async_trait]
 impl prefixd::bgp::FlowSpecWriter for HangingTcpWithdrawals {
-    async fn announce(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
-        self.inner.announce(rule).await
+    async fn announce(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &prefixd::domain::FlowSpecRule) -> prefixd::error::Result<()> {
+    async fn withdraw(
+        &self,
+        rule: &prefixd::domain::FlowSpecRule,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
         use std::sync::atomic::Ordering::SeqCst;
         self.deletes.fetch_add(1, SeqCst);
         if rule.nlri.protocol == Some(6) && self.hanging.load(SeqCst) {
             self.started.notify_one();
             std::future::pending::<()>().await;
         }
-        self.inner.withdraw(rule).await
+        self.inner.withdraw(rule, turn).await
     }
 }
 

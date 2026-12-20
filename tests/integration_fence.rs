@@ -45,13 +45,13 @@ impl FlowSpecAnnouncer for CountingSpeaker {
 
 #[async_trait]
 impl FlowSpecWriter for CountingSpeaker {
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn announce(&self, rule: &FlowSpecRule, auth: prefixd::bgp::AddAuth<'_>) -> Result<()> {
         self.mutations.fetch_add(1, SeqCst);
-        self.inner.announce(rule).await
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &prefixd::fence::Turn) -> Result<()> {
         self.mutations.fetch_add(1, SeqCst);
-        self.inner.withdraw(rule).await
+        self.inner.withdraw(rule, turn).await
     }
 }
 
@@ -162,9 +162,14 @@ async fn start(ctx: &TestContext, fenced: bool, poll: Duration, check: Duration)
     .unwrap()
     .with_fence(fence.clone())
     .unwrap();
-    let reconciler =
-        ReconciliationLoop::new(state.repo.clone(), state.announcer.clone(), 30, false)
-            .with_app_state(state.clone());
+    let reconciler = ReconciliationLoop::new(
+        state.repo.clone(),
+        state.announcer.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state.clone());
     Instance {
         state,
         speaker,
@@ -305,11 +310,19 @@ async fn dropping_the_fence_connection_forces_standby_then_reacquires() {
         prefixd::domain::FlowSpecAction::discard(),
     );
     assert!(matches!(
-        instance.state.announcer.announce(&rule).await,
+        instance
+            .state
+            .announcer
+            .announce(&rule, common::authority::auth())
+            .await,
         Err(PrefixdError::Standby)
     ));
     assert!(matches!(
-        instance.state.announcer.withdraw(&rule).await,
+        instance
+            .state
+            .announcer
+            .withdraw(&rule, common::authority::turn())
+            .await,
         Err(PrefixdError::Standby)
     ));
     assert_eq!(

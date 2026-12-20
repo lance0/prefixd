@@ -100,9 +100,14 @@ impl Harness {
     }
 
     pub async fn repair(&self) {
-        let reconciler =
-            ReconciliationLoop::new(self.repo.clone(), self.speaker.clone(), 30, false)
-                .with_app_state(self.state.clone());
+        let reconciler = ReconciliationLoop::new(
+            self.repo.clone(),
+            self.speaker.clone(),
+            30,
+            false,
+            super::authority::fence(),
+        )
+        .with_app_state(self.state.clone());
         reconciler.reconcile().await.unwrap();
         contract::wait_inventory(self.speaker.as_ref(), &self.wanted)
             .await
@@ -135,11 +140,17 @@ impl Harness {
                 self.repo.update_mitigation(&mitigation).await.unwrap();
             }
         }
-        ReconciliationLoop::new(self.repo.clone(), self.speaker.clone(), 30, false)
-            .with_app_state(self.state)
-            .reconcile()
-            .await
-            .unwrap();
+        ReconciliationLoop::new(
+            self.repo.clone(),
+            self.speaker.clone(),
+            30,
+            false,
+            super::authority::fence(),
+        )
+        .with_app_state(self.state)
+        .reconcile()
+        .await
+        .unwrap();
         contract::wait_inventory(self.speaker.as_ref(), &[])
             .await
             .unwrap();

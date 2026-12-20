@@ -1,3 +1,5 @@
+#[path = "common/authority.rs"]
+mod authority;
 #[path = "common/speaker_contract.rs"]
 mod contract;
 
@@ -33,11 +35,19 @@ impl FlowSpecAnnouncer for MissingActions {
 }
 #[async_trait::async_trait]
 impl FlowSpecWriter for MissingActions {
-    async fn announce(&self, rule: &FlowSpecRule) -> prefixd::error::Result<()> {
-        self.0.announce(rule).await
+    async fn announce(
+        &self,
+        rule: &FlowSpecRule,
+        auth: prefixd::bgp::AddAuth<'_>,
+    ) -> prefixd::error::Result<()> {
+        self.0.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &FlowSpecRule) -> prefixd::error::Result<()> {
-        self.0.withdraw(rule).await
+    async fn withdraw(
+        &self,
+        rule: &FlowSpecRule,
+        turn: &prefixd::fence::Turn,
+    ) -> prefixd::error::Result<()> {
+        self.0.withdraw(rule, turn).await
     }
 }
 #[async_trait::async_trait]

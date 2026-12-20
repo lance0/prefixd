@@ -5,6 +5,7 @@ use uuid::Uuid;
 use crate::bgp::{FlowSpecAnnouncer, RetryPolicy};
 use crate::db::RepositoryTrait;
 use crate::error::{PrefixdError, Result};
+use crate::fence::{HeldEpoch, Turn};
 
 use super::{
     ActionParams, ActionType, DeferredUnban, FlowSpecAction, FlowSpecNlri, FlowSpecRule,
@@ -341,7 +342,7 @@ pub async fn request_withdrawal_at(
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: DateTime<Utc>,
-    fence: Option<crate::fence::HeldEpoch<'_>>,
+    fence: Option<HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     let request = WithdrawalRequest::new(
         mitigation,
@@ -364,7 +365,7 @@ pub async fn request_deferred_withdrawal(
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: DateTime<Utc>,
-    fence: Option<crate::fence::HeldEpoch<'_>>,
+    fence: Option<HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     let deferred = mitigation
         .deferred_by
@@ -617,7 +618,7 @@ async fn persist_withdrawal_at(
     mut request: WithdrawalRequest,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: DateTime<Utc>,
-    fence: Option<crate::fence::HeldEpoch<'_>>,
+    fence: Option<HeldEpoch<'_>>,
 ) -> Result<WithdrawalRequest> {
     request.target_id = binding.map(super::VerifiedSpeakerBinding::target_id);
     if let Some(binding) = binding {
@@ -750,6 +751,7 @@ pub(crate) fn validate_withdrawal_owner(
     Ok(())
 }
 
+/// `turn` is the one `request` was selected in.
 pub async fn execute_withdrawal(
     repo: &dyn RepositoryTrait,
     announcer: &dyn FlowSpecAnnouncer,
@@ -757,27 +759,31 @@ pub async fn execute_withdrawal(
     request: &WithdrawalRequest,
     binding: Option<&super::VerifiedSpeakerBinding>,
     policy: RetryPolicy,
+    turn: &Turn,
 ) -> Result<Mitigation> {
     finish_withdrawal_request(
         repo,
-        Some(announcer),
+        announcer,
         dry_run,
         request,
         binding,
         policy,
         &crate::clock::SystemClock,
+        turn,
     )
     .await
 }
 
 /// Complete a request that needs no speaker deletion, without a speaker connection.
+/// Only offline maintenance, which holds its own fence session, passes no `fence`.
 pub async fn complete_local_withdrawal(
     repo: &dyn RepositoryTrait,
     request: &WithdrawalRequest,
     binding: Option<&super::VerifiedSpeakerBinding>,
+    fence: Option<HeldEpoch<'_>>,
 ) -> Result<Mitigation> {
     // No speaker call happens, so the attempt budget cannot apply.
-    finish_withdrawal_request(
+    complete_request(
         repo,
         None,
         false,
@@ -785,19 +791,56 @@ pub async fn complete_local_withdrawal(
         binding,
         RetryPolicy::Durable,
         &crate::clock::SystemClock,
+        fence,
     )
     .await
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Complete one intent with its verified target, policy, clock and turn"
+)]
 pub(crate) async fn finish_withdrawal_request(
     repo: &dyn RepositoryTrait,
-    announcer: Option<&dyn FlowSpecAnnouncer>,
+    announcer: &dyn FlowSpecAnnouncer,
     dry_run: bool,
     request: &WithdrawalRequest,
     binding: Option<&super::VerifiedSpeakerBinding>,
     policy: RetryPolicy,
     clock: &dyn crate::clock::Clock,
+    turn: &Turn,
 ) -> Result<Mitigation> {
+    complete_request(
+        repo,
+        Some((announcer, turn)),
+        dry_run,
+        request,
+        binding,
+        policy,
+        clock,
+        Some(turn.held()),
+    )
+    .await
+}
+
+/// A speaker comes with the turn its delete needs; without one, only local
+/// intent can complete.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Complete one intent with its verified target, policy, clock and turn"
+)]
+async fn complete_request(
+    repo: &dyn RepositoryTrait,
+    speaker: Option<(&dyn FlowSpecAnnouncer, &Turn)>,
+    dry_run: bool,
+    request: &WithdrawalRequest,
+    binding: Option<&super::VerifiedSpeakerBinding>,
+    policy: RetryPolicy,
+    clock: &dyn crate::clock::Clock,
+    fence: Option<HeldEpoch<'_>>,
+) -> Result<Mitigation> {
+    let announcer = speaker.map(|(announcer, _)| announcer);
+    let ensure_held = || fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch));
     let validate_target = |request: &WithdrawalRequest| match binding {
         Some(binding) => {
             if let Some(announcer) = announcer {
@@ -833,20 +876,23 @@ pub(crate) async fn finish_withdrawal_request(
         ));
     }
     check_withdrawal_owner_at(repo, &request, clock.now()).await?;
+    // Another controller may have completed this request and admitted a new
+    // owner of the same key during those reads.
+    ensure_held()?;
     let route = request.persisted_route()?;
     let start = std::time::Instant::now();
     if request.speaker_delete_required
-        && let Some(announcer) = announcer
+        && let Some((announcer, turn)) = speaker
     {
         let bounded = policy.is_bounded();
         // Each kind deletes only its own persisted route; an error keeps the intent pending.
-        match &route {
+        let deleted = match &route {
             PersistedRoute::FlowSpec(rule) => {
                 announcer.match_support().require(&rule.nlri)?;
                 if bounded {
-                    announcer.withdraw_bounded(rule).await?
+                    announcer.withdraw_bounded(rule, turn).await
                 } else {
-                    announcer.withdraw(rule).await?
+                    announcer.withdraw(rule, turn).await
                 }
             }
             PersistedRoute::Blackhole(rule) => {
@@ -858,20 +904,26 @@ pub(crate) async fn finish_withdrawal_request(
                 })?;
                 if bounded {
                     blackhole
-                        .withdraw_blackhole_bounded(&rule.prefix, &rule.owner)
-                        .await?
+                        .withdraw_blackhole_bounded(&rule.prefix, &rule.owner, turn)
+                        .await
                 } else {
                     blackhole
-                        .withdraw_blackhole(&rule.prefix, &rule.owner)
-                        .await?
+                        .withdraw_blackhole(&rule.prefix, &rule.owner, turn)
+                        .await
                 }
             }
-        }
+        };
+        // A reply that came after the turn ended says nothing about the row.
+        turn.ensure()?;
+        deleted?;
     }
     let rpc_seconds = start.elapsed().as_secs_f64();
-    let mitigation = repo.finish_withdrawal(&request).await?.ok_or_else(|| {
-        PrefixdError::Conflict("withdrawal completion no longer matches mitigation".into())
-    })?;
+    let mitigation = repo
+        .finish_withdrawal(&request, fence)
+        .await?
+        .ok_or_else(|| {
+            PrefixdError::Conflict("withdrawal completion no longer matches mitigation".into())
+        })?;
     if request.speaker_delete_required
         && let Some(announcer) = announcer
     {
@@ -940,7 +992,7 @@ pub async fn retire_dry_run_intent(
             binding,
         )
         .await?;
-        complete_local_withdrawal(repo, &request, binding).await?;
+        complete_local_withdrawal(repo, &request, binding, None).await?;
         tracing::info!(mitigation_id = %mitigation.mitigation_id, operation_id = %request.operation_id,
             "retired dry-run mitigation locally");
     }
@@ -1092,7 +1144,10 @@ mod tests {
         let writer = MockAnnouncer::new();
         repo.insert_mitigation(&mitigation).await.unwrap();
         writer
-            .announce(&mitigation_rule(&mitigation).unwrap())
+            .announce(
+                &mitigation_rule(&mitigation).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let request = request_withdrawal(
@@ -1108,9 +1163,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(request.flowspec_rule().unwrap().route_targets, targets(33));
-        execute_withdrawal(&repo, &writer, false, &request, None, RetryPolicy::Durable)
-            .await
-            .unwrap();
+        execute_withdrawal(
+            &repo,
+            &writer,
+            false,
+            &request,
+            None,
+            RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap();
         assert!(writer.list_active().await.unwrap().is_empty());
         let stored = repo
             .get_mitigation(mitigation.mitigation_id)
@@ -1228,10 +1291,17 @@ mod tests {
         .await
         .unwrap();
         let started = tokio::time::Instant::now();
-        let error =
-            execute_withdrawal(&repo, &speaker, false, &request, None, RetryPolicy::Bounded)
-                .await
-                .unwrap_err();
+        let error = execute_withdrawal(
+            &repo,
+            &speaker,
+            false,
+            &request,
+            None,
+            RetryPolicy::Bounded,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap_err();
         let elapsed = started.elapsed();
         assert!(
             matches!(error, PrefixdError::BgpWithdrawalFailed(_)),
@@ -1308,9 +1378,17 @@ mod tests {
         .await
         .unwrap();
         let (_, scans) = repo.lifecycle_read_counts();
-        execute_withdrawal(&repo, &speaker, false, &request, None, RetryPolicy::Durable)
-            .await
-            .unwrap();
+        execute_withdrawal(
+            &repo,
+            &speaker,
+            false,
+            &request,
+            None,
+            RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             repo.lifecycle_read_counts().1,
             scans,
@@ -1361,7 +1439,10 @@ mod tests {
         let current = mitigation("192.0.2.1/32");
         repo.insert_mitigation(&current).await.unwrap();
         speaker
-            .announce(&mitigation_rule(&current).unwrap())
+            .announce(
+                &mitigation_rule(&current).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let request = request_withdrawal(
@@ -1389,18 +1470,27 @@ mod tests {
                 false,
                 &targeted,
                 None,
-                RetryPolicy::Durable
+                RetryPolicy::Durable,
+                crate::fence::fixture::turn()
             )
             .await
         ));
         assert!(binding(
-            complete_local_withdrawal(&repo, &targeted, None).await
+            complete_local_withdrawal(&repo, &targeted, None, None).await
         ));
         assert_eq!(speaker.list_active().await.unwrap().len(), 1);
         assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 1);
-        execute_withdrawal(&repo, &speaker, false, &request, None, RetryPolicy::Durable)
-            .await
-            .unwrap();
+        execute_withdrawal(
+            &repo,
+            &speaker,
+            false,
+            &request,
+            None,
+            RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap();
         assert!(speaker.list_active().await.unwrap().is_empty());
     }
 
@@ -1517,7 +1607,10 @@ mod tests {
         let enforced = mitigation("192.0.2.1/32");
         repo.insert_mitigation(&enforced).await.unwrap();
         speaker
-            .announce(&mitigation_rule(&enforced).unwrap())
+            .announce(
+                &mitigation_rule(&enforced).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let request = request_withdrawal(
@@ -1546,9 +1639,17 @@ mod tests {
         .unwrap();
         assert!(retried.speaker_delete_required);
         assert!(
-            execute_withdrawal(&repo, &speaker, true, &retried, None, RetryPolicy::Durable)
-                .await
-                .is_err()
+            execute_withdrawal(
+                &repo,
+                &speaker,
+                true,
+                &retried,
+                None,
+                RetryPolicy::Durable,
+                crate::fence::fixture::turn()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(speaker.announced_count().await, 1);
         assert!(
@@ -1559,9 +1660,17 @@ mod tests {
                 .is_active()
         );
         assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 1);
-        execute_withdrawal(&repo, &speaker, false, &request, None, RetryPolicy::Durable)
-            .await
-            .unwrap();
+        execute_withdrawal(
+            &repo,
+            &speaker,
+            false,
+            &request,
+            None,
+            RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap();
         assert_eq!(speaker.announced_count().await, 0);
 
         let simulated = mitigation("192.0.2.2/32");
@@ -1580,10 +1689,18 @@ mod tests {
         .unwrap();
         assert!(!request.speaker_delete_required);
         assert_eq!(
-            execute_withdrawal(&repo, &speaker, true, &request, None, RetryPolicy::Durable)
-                .await
-                .unwrap()
-                .status,
+            execute_withdrawal(
+                &repo,
+                &speaker,
+                true,
+                &request,
+                None,
+                RetryPolicy::Durable,
+                crate::fence::fixture::turn()
+            )
+            .await
+            .unwrap()
+            .status,
             MitigationStatus::Withdrawn
         );
         assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
@@ -1596,7 +1713,10 @@ mod tests {
         let mut mitigation = mitigation("192.0.2.1/32");
         repo.insert_mitigation(&mitigation).await.unwrap();
         speaker
-            .announce(&mitigation_rule(&mitigation).unwrap())
+            .announce(
+                &mitigation_rule(&mitigation).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let request = request_withdrawal(
@@ -1629,20 +1749,46 @@ mod tests {
         assert!(!repeated.is_expiry());
         let mut stale = request.clone();
         stale.operation_id = Uuid::new_v4();
-        assert!(repo.finish_withdrawal(&stale).await.unwrap().is_none());
         assert!(
-            execute_withdrawal(&repo, &speaker, false, &stale, None, RetryPolicy::Durable)
+            repo.finish_withdrawal(&stale, None)
                 .await
-                .is_err()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            execute_withdrawal(
+                &repo,
+                &speaker,
+                false,
+                &stale,
+                None,
+                RetryPolicy::Durable,
+                crate::fence::fixture::turn()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(speaker.announced_count().await, 1);
         mitigation.extend_ttl(120, Uuid::new_v4(), Utc::now(), 0);
         repo.update_mitigation(&mitigation).await.unwrap();
-        assert!(repo.finish_withdrawal(&request).await.unwrap().is_none());
         assert!(
-            execute_withdrawal(&repo, &speaker, false, &request, None, RetryPolicy::Durable)
+            repo.finish_withdrawal(&request, None)
                 .await
-                .is_err()
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            execute_withdrawal(
+                &repo,
+                &speaker,
+                false,
+                &request,
+                None,
+                RetryPolicy::Durable,
+                crate::fence::fixture::turn()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(speaker.announced_count().await, 1);
         assert!(
@@ -1860,7 +2006,10 @@ mod tests {
             owner.scope_hash = owner.match_criteria.compute_scope_hash();
             repo.insert_mitigation(&owner).await.unwrap();
             writer
-                .announce(&mitigation_rule(&owner).unwrap())
+                .announce(
+                    &mitigation_rule(&owner).unwrap(),
+                    crate::fence::fixture::auth(),
+                )
                 .await
                 .unwrap();
             owners.push(owner);
@@ -1891,9 +2040,17 @@ mod tests {
             let frozen = request.flowspec_rule().unwrap();
             assert_eq!(frozen.nlri.src_prefix, owner.match_criteria.src_prefix);
             assert_eq!(request.ownership_key().unwrap(), route.ownership_key());
-            execute_withdrawal(&repo, &writer, false, &request, None, RetryPolicy::Durable)
-                .await
-                .unwrap();
+            execute_withdrawal(
+                &repo,
+                &writer,
+                false,
+                &request,
+                None,
+                RetryPolicy::Durable,
+                crate::fence::fixture::turn(),
+            )
+            .await
+            .unwrap();
             let remaining = writer.list_active().await.unwrap();
             for other in owners
                 .iter()
@@ -2157,7 +2314,10 @@ mod tests {
         .unwrap();
         // The rule is installed; a refused delete leaves it and the pending intent intact.
         let unsupported = MockAnnouncer::without_match_support();
-        unsupported.announce(&rule).await.unwrap();
+        unsupported
+            .announce(&rule, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         let error = execute_withdrawal(
             &repo,
             &unsupported,
@@ -2165,6 +2325,7 @@ mod tests {
             &request,
             None,
             RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
         )
         .await
         .unwrap_err();
@@ -2177,7 +2338,10 @@ mod tests {
         assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 1);
         // Control: a speaker that encodes the component completes the same request.
         let supported = MockAnnouncer::new();
-        supported.announce(&rule).await.unwrap();
+        supported
+            .announce(&rule, crate::fence::fixture::auth())
+            .await
+            .unwrap();
         execute_withdrawal(
             &repo,
             &supported,
@@ -2185,6 +2349,7 @@ mod tests {
             &request,
             None,
             RetryPolicy::Durable,
+            crate::fence::fixture::turn(),
         )
         .await
         .unwrap();
@@ -2199,7 +2364,10 @@ mod tests {
         let flowspec = any_protocol_discard("192.0.2.1/32");
         repo.insert_mitigation(&flowspec).await.unwrap();
         speaker
-            .announce(&mitigation_rule(&flowspec).unwrap())
+            .announce(
+                &mitigation_rule(&flowspec).unwrap(),
+                crate::fence::fixture::auth(),
+            )
             .await
             .unwrap();
         let blackhole = blackhole("192.0.2.1/32");
@@ -2243,9 +2411,17 @@ mod tests {
         request.rule_kind = "blackhole".into();
         let request = repo.begin_withdrawal(&request, None).await.unwrap();
         assert!(
-            execute_withdrawal(&repo, &speaker, false, &request, None, RetryPolicy::Durable)
-                .await
-                .is_err()
+            execute_withdrawal(
+                &repo,
+                &speaker,
+                false,
+                &request,
+                None,
+                RetryPolicy::Durable,
+                crate::fence::fixture::turn()
+            )
+            .await
+            .is_err()
         );
         assert_eq!(speaker.announced_count().await, 1);
         for id in [flowspec.mitigation_id, blackhole.mitigation_id] {

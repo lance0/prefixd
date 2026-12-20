@@ -1,8 +1,13 @@
 use async_trait::async_trait;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use tokio::time::Instant;
+
+use crate::clock::Clock;
 use crate::domain::{FlowSpecNlri, FlowSpecRule, VpnFlowSpecIdentity, canonical_ports};
-use crate::error::Result;
+use crate::error::{PrefixdError, Result};
+use crate::fence::Turn;
 
 /// Longest wait for a speaker call whose caller holds the lifecycle mutex,
 /// whose result a guarded operation cannot proceed without, or that an
@@ -62,6 +67,212 @@ fn unconfirmed_withdrawal(operation: &str) -> crate::error::PrefixdError {
     ))
 }
 
+/// Authority for one add: the turn that selected it and the expiry of the exact
+/// row it announces. At or after that instant no attempt starts. Build it once
+/// from the admitted or re-read row, never from configuration or a lease.
+#[derive(Clone, Copy)]
+pub struct AddAuth<'a> {
+    turn: &'a Turn,
+    expires_at: DateTime<Utc>,
+    clock: &'a dyn Clock,
+}
+
+impl<'a> AddAuth<'a> {
+    /// `clock` is the one the caller selected the row with.
+    pub fn new(turn: &'a Turn, expires_at: DateTime<Utc>, clock: &'a dyn Clock) -> Self {
+        Self {
+            turn,
+            expires_at,
+            clock,
+        }
+    }
+
+    pub(crate) fn turn(&self) -> &'a Turn {
+        self.turn
+    }
+
+    /// For a speaker that applies the add without waiting.
+    pub(crate) fn ensure(&self) -> Result<()> {
+        self.turn.ensure()?;
+        if self.expires_at <= self.clock.now() {
+            return Err(Stop::Expired.error(Mutation::Add(*self), "add", false));
+        }
+        Ok(())
+    }
+}
+
+/// What one speaker mutation is allowed by. A delete has no expiry: an expired
+/// rule still needs withdrawing.
+#[derive(Clone, Copy)]
+pub(crate) enum Mutation<'a> {
+    Add(AddAuth<'a>),
+    Delete(&'a Turn),
+}
+
+/// Why prefixd itself ended an attempt. Never a statement about the speaker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stop {
+    Lost,
+    Expired,
+    Budget,
+}
+
+impl Stop {
+    /// `sent`: a mutation may have reached the speaker, so the outcome is
+    /// unconfirmed. Before that, a lost turn is a clean `Standby`.
+    pub(crate) fn error(self, mutation: Mutation<'_>, operation: &str, sent: bool) -> PrefixdError {
+        let why = match self {
+            Self::Lost if !sent => return PrefixdError::Standby,
+            Self::Lost => "the controller fence was lost",
+            Self::Expired => "the mitigation expired",
+            Self::Budget => "the call ran out of time",
+        };
+        let message = if sent {
+            format!(
+                "{operation} outcome unconfirmed: {why}; reconciliation repairs from durable intent"
+            )
+        } else {
+            format!("{operation} not sent: {why}")
+        };
+        match mutation {
+            Mutation::Add(_) => PrefixdError::BgpAnnouncementFailed(message),
+            Mutation::Delete(_) => PrefixdError::BgpWithdrawalFailed(message),
+        }
+    }
+}
+
+impl<'a> Mutation<'a> {
+    pub(crate) fn turn(&self) -> &'a Turn {
+        match self {
+            Self::Add(auth) => auth.turn,
+            Self::Delete(turn) => turn,
+        }
+    }
+
+    /// The instant an attempt allowed now must end by, at most `policy_end`.
+    pub(crate) fn check(
+        &self,
+        now: Instant,
+        policy_end: Instant,
+    ) -> std::result::Result<Instant, Stop> {
+        self.turn().ensure().map_err(|_| Stop::Lost)?;
+        let budget = policy_end.saturating_duration_since(now);
+        let allowed = match self {
+            Self::Add(auth) => {
+                let left = auth.expires_at - auth.clock.now();
+                if left <= chrono::TimeDelta::zero() {
+                    return Err(Stop::Expired);
+                }
+                // Capped before it is added to an `Instant`, which can overflow.
+                left.to_std().map_or(budget, |left| left.min(budget))
+            }
+            Self::Delete(_) => budget,
+        };
+        if budget.is_zero() {
+            return Err(Stop::Budget);
+        }
+        Ok(now + allowed)
+    }
+}
+
+/// The attempts of one logical mutation. Every wait ends when the turn is lost,
+/// the mitigation expires or the policy's time runs out, whichever is first.
+///
+/// Cancelling a call is not proof that it was not delivered: the channel can
+/// already have taken it. So `may_have_sent` stays set for the whole call.
+pub(crate) struct Attempts<'a> {
+    mutation: Mutation<'a>,
+    /// The earliest lifetime end seen. A clock stepping back never extends it.
+    lifetime_end: Option<Instant>,
+    may_have_sent: bool,
+}
+
+impl<'a> Attempts<'a> {
+    pub(crate) fn new(mutation: Mutation<'a>) -> Self {
+        Self {
+            mutation,
+            lifetime_end: None,
+            may_have_sent: false,
+        }
+    }
+
+    fn check(&mut self, policy_end: Instant) -> std::result::Result<Instant, Stop> {
+        let now = Instant::now();
+        if self.lifetime_end.is_some_and(|end| end <= now) {
+            self.mutation.turn().ensure().map_err(|_| Stop::Lost)?;
+            return Err(Stop::Expired);
+        }
+        let limit = self
+            .lifetime_end
+            .map_or(policy_end, |end| end.min(policy_end));
+        let end = self.mutation.check(now, limit)?;
+        // Ending before the limit means that the lifetime set it.
+        if end < limit {
+            self.lifetime_end = Some(end);
+        }
+        Ok(end)
+    }
+
+    /// The turn and the lifetime outrank a result that is ready with them. The
+    /// policy's timer comes last, so a transport that reports its own timeout
+    /// at that instant keeps its status. The work that lost the race is dropped
+    /// here, which cancels a call the channel has queued.
+    async fn race<T>(
+        turn: &Turn,
+        lifetime_end: Option<Instant>,
+        policy_end: Instant,
+        work: impl Future<Output = T>,
+    ) -> std::result::Result<T, Stop> {
+        tokio::select! {
+            biased;
+            () = turn.lost() => Err(Stop::Lost),
+            () = tokio::time::sleep_until(lifetime_end.unwrap_or(policy_end)),
+                if lifetime_end.is_some() => Err(Stop::Expired),
+            done = work => Ok(done),
+            () = tokio::time::sleep_until(policy_end) => Err(Stop::Budget),
+        }
+    }
+
+    /// Anything that sends no mutation: a probe, a client wait or a backoff.
+    pub(crate) async fn prepare<T>(
+        &mut self,
+        policy_end: Instant,
+        work: impl Future<Output = T>,
+    ) -> std::result::Result<T, Stop> {
+        self.check(policy_end)?;
+        let turn = self.mutation.turn();
+        let done = Self::race(turn, self.lifetime_end, policy_end, work).await?;
+        self.check(policy_end).map(|_| done)
+    }
+
+    /// One mutation call. `call` gets the time left and must send at once: no
+    /// await may come between the last check and its first poll.
+    pub(crate) async fn send<T, F: Future<Output = T>>(
+        &mut self,
+        policy_end: Instant,
+        call: impl FnOnce(Duration) -> F,
+    ) -> std::result::Result<T, Stop> {
+        self.check(policy_end)?;
+        let (turn, lifetime_end) = (self.mutation.turn(), self.lifetime_end);
+        let reply = Self::race(turn, lifetime_end, policy_end, async {
+            let end = self.check(policy_end)?;
+            self.may_have_sent = true;
+            Ok(call(end.saturating_duration_since(Instant::now())).await)
+        })
+        .await??;
+        // A reply that raced the end of the turn or lifetime confirms nothing.
+        match self.check(policy_end) {
+            Ok(_) | Err(Stop::Budget) => Ok(reply),
+            Err(stop) => Err(stop),
+        }
+    }
+
+    /// The error for a local stop when no earlier attempt left one to report.
+    pub(crate) fn stopped(&self, stop: Stop, operation: &str) -> PrefixdError {
+        stop.error(self.mutation, operation, self.may_have_sent)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerStatus {
     pub name: String,
@@ -101,6 +312,7 @@ impl std::fmt::Display for SessionState {
 /// Required mutation contract: announcement is an upsert and withdrawal is idempotent.
 /// Implementations must make retrying the same request safe after an ambiguous response.
 /// Success acknowledges the backend's local mutation stage, not router enforcement.
+/// A backend checks the turn, and an add's expiry, immediately before each attempt.
 #[async_trait]
 pub trait FlowSpecWriter: Send + Sync {
     /// Register required inventory scope before the first read, including persisted intent.
@@ -158,12 +370,12 @@ pub trait FlowSpecWriter: Send + Sync {
     }
 
     /// Unleased upsert; a rule with an owner is refused before any RPC.
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()>;
+    async fn announce(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()>;
     /// One upsert attempt for a caller holding the lifecycle mutex. Backends
     /// override this to honor the budget inside their own retry loop; the default
     /// cancels the retrying call at the deadline.
-    async fn announce_bounded(&self, rule: &FlowSpecRule) -> Result<()> {
-        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.announce(rule)).await {
+    async fn announce_bounded(&self, rule: &FlowSpecRule, auth: AddAuth<'_>) -> Result<()> {
+        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.announce(rule, auth)).await {
             Ok(result) => result,
             Err(_) => Err(unconfirmed_add("AddFlowSpec")),
         }
@@ -175,6 +387,7 @@ pub trait FlowSpecWriter: Send + Sync {
         &self,
         _rule: &FlowSpecRule,
         _lease_seconds: u32,
+        _auth: AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
         Err(crate::error::PrefixdError::Config(
             "the speaker has no leased FlowSpec injection".into(),
@@ -185,10 +398,11 @@ pub trait FlowSpecWriter: Send + Sync {
         &self,
         rule: &FlowSpecRule,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<LeaseGeneration> {
         match tokio::time::timeout(
             GUARDED_RPC_DEADLINE,
-            self.announce_leased(rule, lease_seconds),
+            self.announce_leased(rule, lease_seconds, auth),
         )
         .await
         {
@@ -197,11 +411,11 @@ pub trait FlowSpecWriter: Send + Sync {
         }
     }
     /// Idempotent delete; passes the rule's recorded owner where supported.
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()>;
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()>;
     /// One delete attempt for a caller holding the lifecycle mutex. A timeout
     /// leaves the withdrawal pending with its recorded intent unchanged.
-    async fn withdraw_bounded(&self, rule: &FlowSpecRule) -> Result<()> {
-        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.withdraw(rule)).await {
+    async fn withdraw_bounded(&self, rule: &FlowSpecRule, turn: &Turn) -> Result<()> {
+        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.withdraw(rule, turn)).await {
             Ok(result) => result,
             Err(_) => Err(unconfirmed_withdrawal("DeleteFlowSpec")),
         }
@@ -517,7 +731,11 @@ pub enum AddOutcome {
 pub trait BlackholeSpeaker: Send + Sync {
     /// Unleased upsert keyed on the host prefix; retrying after an ambiguous
     /// response is safe. A route with an owner is refused before any RPC.
-    async fn announce_blackhole(&self, route: &BlackholeRoute) -> Result<AddOutcome>;
+    async fn announce_blackhole(
+        &self,
+        route: &BlackholeRoute,
+        auth: AddAuth<'_>,
+    ) -> Result<AddOutcome>;
     /// Leased upsert under the route's owner, returning the owner's live
     /// generation. It never falls back to the unleased add: an unowned route is
     /// refused, and a failed leased add is an error with nothing created.
@@ -525,14 +743,25 @@ pub trait BlackholeSpeaker: Send + Sync {
         &self,
         route: &BlackholeRoute,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)>;
     /// Idempotent delete passing the owner the route was added under (`""`
     /// unleased), never an override: an absent route is success.
-    async fn withdraw_blackhole(&self, prefix: &ipnet::IpNet, owner: &str) -> Result<()>;
+    async fn withdraw_blackhole(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &Turn,
+    ) -> Result<()>;
     /// One unleased upsert attempt for a caller holding the lifecycle mutex; see
     /// [`FlowSpecWriter::announce_bounded`].
-    async fn announce_blackhole_bounded(&self, route: &BlackholeRoute) -> Result<AddOutcome> {
-        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.announce_blackhole(route)).await {
+    async fn announce_blackhole_bounded(
+        &self,
+        route: &BlackholeRoute,
+        auth: AddAuth<'_>,
+    ) -> Result<AddOutcome> {
+        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.announce_blackhole(route, auth)).await
+        {
             Ok(result) => result,
             Err(_) => Err(unconfirmed_add("AddPath")),
         }
@@ -542,10 +771,11 @@ pub trait BlackholeSpeaker: Send + Sync {
         &self,
         route: &BlackholeRoute,
         lease_seconds: u32,
+        auth: AddAuth<'_>,
     ) -> Result<(LeaseGeneration, AddOutcome)> {
         match tokio::time::timeout(
             GUARDED_RPC_DEADLINE,
-            self.announce_leased_blackhole(route, lease_seconds),
+            self.announce_leased_blackhole(route, lease_seconds, auth),
         )
         .await
         {
@@ -555,9 +785,17 @@ pub trait BlackholeSpeaker: Send + Sync {
     }
     /// One delete attempt under the lifecycle mutex: a timeout keeps the
     /// withdrawal pending with its recorded intent.
-    async fn withdraw_blackhole_bounded(&self, prefix: &ipnet::IpNet, owner: &str) -> Result<()> {
-        match tokio::time::timeout(GUARDED_RPC_DEADLINE, self.withdraw_blackhole(prefix, owner))
-            .await
+    async fn withdraw_blackhole_bounded(
+        &self,
+        prefix: &ipnet::IpNet,
+        owner: &str,
+        turn: &Turn,
+    ) -> Result<()> {
+        match tokio::time::timeout(
+            GUARDED_RPC_DEADLINE,
+            self.withdraw_blackhole(prefix, owner, turn),
+        )
+        .await
         {
             Ok(result) => result,
             Err(_) => Err(unconfirmed_withdrawal("DeletePath")),

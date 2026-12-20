@@ -39,12 +39,12 @@ impl FlowSpecAnnouncer for Speaker {
 
 #[async_trait::async_trait]
 impl FlowSpecWriter for Speaker {
-    async fn announce(&self, rule: &FlowSpecRule) -> Result<()> {
+    async fn announce(&self, rule: &FlowSpecRule, auth: prefixd::bgp::AddAuth<'_>) -> Result<()> {
         self.announcements.fetch_add(1, SeqCst);
-        self.inner.announce(rule).await
+        self.inner.announce(rule, auth).await
     }
-    async fn withdraw(&self, rule: &FlowSpecRule) -> Result<()> {
-        self.inner.withdraw(rule).await
+    async fn withdraw(&self, rule: &FlowSpecRule, turn: &prefixd::fence::Turn) -> Result<()> {
+        self.inner.withdraw(rule, turn).await
     }
 }
 
@@ -257,8 +257,14 @@ async fn expiry_during_insert_retains_intent_and_never_announces_it() {
         cap
     );
     assert_eq!(speaker.announcements.load(SeqCst), 0);
-    let reconciler = ReconciliationLoop::new(state.repo.clone(), speaker.clone(), 30, false)
-        .with_app_state(state.clone());
+    let reconciler = ReconciliationLoop::new(
+        state.repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        common::authority::fence(),
+    )
+    .with_app_state(state.clone());
     reconciler.reconcile().await.unwrap();
     assert_eq!(
         state.repo.get_mitigation(id).await.unwrap().unwrap().status,
@@ -284,15 +290,29 @@ async fn repair_rechecks_expiry_after_pending_cleanup_read() {
         let mut rule = prefixd::domain::mitigation_rule(&mitigation).unwrap();
         if action_drift {
             rule.actions = vec![prefixd::domain::FlowSpecAction::police(9)];
-            speaker.inner.announce(&rule).await.unwrap();
+            speaker
+                .inner
+                .announce(&rule, common::authority::auth())
+                .await
+                .unwrap();
         } else {
-            speaker.inner.withdraw(&rule).await.unwrap();
+            speaker
+                .inner
+                .withdraw(&rule, common::authority::turn())
+                .await
+                .unwrap();
         }
         let before = speaker.announcements.load(SeqCst);
         speaker.pause_inventory.store(true, SeqCst);
         let reconciler = Arc::new(
-            ReconciliationLoop::new(state.repo.clone(), speaker.clone(), 30, false)
-                .with_app_state(state.clone()),
+            ReconciliationLoop::new(
+                state.repo.clone(),
+                speaker.clone(),
+                30,
+                false,
+                common::authority::fence(),
+            )
+            .with_app_state(state.clone()),
         );
         let task = tokio::spawn({
             let reconciler = reconciler.clone();
