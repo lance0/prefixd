@@ -1015,6 +1015,21 @@ fn safe_pop<'a>(bindings: &BTreeMap<String, Uuid>, pop: &'a str) -> &'a str {
     }
 }
 
+// A later verification cannot legitimize an early TTL withdrawal. The old
+// controller stamps the request with the same clock it used to select expiry.
+pub(super) fn verify_expiry(
+    forced: bool,
+    expires_at: Time,
+    requested_at: Option<Time>,
+    now: Time,
+) -> Result<bool> {
+    match requested_at {
+        Some(requested) if !forced && requested <= expires_at => Err(super::DRIFT),
+        Some(_) => Ok(true),
+        None => Ok(forced || expires_at <= now),
+    }
+}
+
 /// Read-only convergence check after old startup. T may legitimately expire,
 /// complete pending work and drain diversions; T may not drift from the receipt.
 pub(super) async fn verify(
@@ -1077,7 +1092,12 @@ pub(super) async fn verify(
         }
         let pop = safe_pop(bindings, &row.pop);
         let forced = deadline.is_some_and(|value| value < details.comparison_time);
-        let due = forced || row.expires_at <= now;
+        let due = verify_expiry(
+            forced,
+            row.expires_at,
+            request.as_ref().map(|r| r.intent.requested_at),
+            now,
+        )?;
         if !bindings.contains_key(&row.pop)
             || deadline.is_some_and(|expected| row.expires_at != expected)
             || (!forced && row.expires_at > original.expires_at)
@@ -1089,12 +1109,12 @@ pub(super) async fn verify(
             if due {
                 pending = true;
                 add_id(&mut out.outstanding, pop, id);
-            } else if request.is_none() && row.status == original.status {
+            } else if row.status == original.status {
                 add_id(&mut out.desired, pop, id);
             } else {
                 drift = true;
             }
-        } else if !is_terminal_status(&row.status) || !due {
+        } else if !is_terminal_status(&row.status) {
             drift = true;
             add_id(&mut out.outstanding, pop, id);
         }
@@ -1103,8 +1123,7 @@ pub(super) async fn verify(
         let mut revision = row.updated_at;
         if let Some(request) = request {
             let intent = &request.intent;
-            if !due || intent.pop != row.pop || intent.target_id != bindings.get(&row.pop).copied()
-            {
+            if intent.pop != row.pop || intent.target_id != bindings.get(&row.pop).copied() {
                 drift = true;
             }
             if let Some(operation) = restored {

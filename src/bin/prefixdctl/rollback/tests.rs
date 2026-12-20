@@ -55,6 +55,50 @@ fn forced_deadlines_never_advance_and_host_must_be_strictly_later() {
 }
 
 #[test]
+fn survivor_retired_early_still_fails_after_its_deadline() {
+    let expires = Time::from_timestamp(1_800_000_000, 0).unwrap();
+    let early = expires - Duration::microseconds(1);
+    let later = expires + Duration::hours(1);
+    assert_eq!(
+        routes::verify_expiry(false, expires, None, early),
+        Ok(false)
+    );
+    for now in [later, expires, early] {
+        assert_eq!(
+            routes::verify_expiry(false, expires, Some(early), now),
+            Err(DRIFT)
+        );
+    }
+    assert_eq!(
+        routes::verify_expiry(false, expires, Some(expires), later),
+        Err(DRIFT)
+    );
+    assert_eq!(
+        routes::verify_expiry(true, expires, Some(early), later),
+        Ok(true)
+    );
+}
+
+#[test]
+fn controller_expiry_does_not_wait_for_the_verifier_clock() {
+    let expires = Time::from_timestamp(1_800_000_000, 0).unwrap();
+    let verifier = expires - Duration::seconds(5);
+    let requested = expires + Duration::microseconds(1);
+    assert_eq!(
+        routes::verify_expiry(false, expires, Some(requested), verifier),
+        Ok(true)
+    );
+    assert_eq!(
+        routes::verify_expiry(false, expires, None, verifier),
+        Ok(false)
+    );
+    assert_eq!(
+        routes::verify_expiry(false, expires, None, expires),
+        Ok(true)
+    );
+}
+
+#[test]
 fn warnings_do_not_block_and_both_formats_show_the_manual_response() {
     let mut report = Report::default();
     let id = Uuid::from_u128(7);

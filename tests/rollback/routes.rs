@@ -2345,6 +2345,30 @@ pub(super) async fn apply_cases(f: &Fixture) {
         "{early}"
     );
 
+    // The controller clock is ahead of the verifier. Equality is too
+    // early for the old strict expiry query; one microsecond later is valid.
+    let expiry = seed.unchanged[0].1.expires_at;
+    let completed = expiry + Duration::seconds(1);
+    sqlx::query(
+        "UPDATE public.mitigations SET updated_at=$2, withdrawn_at=$2 WHERE mitigation_id=$1",
+    )
+    .bind(id(2006))
+    .bind(completed)
+    .execute(&f.t)
+    .await
+    .unwrap();
+    for (requested, code) in [(expiry, 1), (expiry + Duration::microseconds(1), 0)] {
+        sqlx::query("UPDATE public.withdrawal_requests SET requested_at=$2, completed_at=$3 WHERE mitigation_id=$1")
+            .bind(id(2006)).bind(requested).bind(completed).execute(&f.t).await.unwrap();
+        let report = f.verify(code).await;
+        if code == 1 {
+            assert!(blocker_has(&report, "rollback state differs from receipt"));
+        } else {
+            assert_eq!(report["result"], "rollback verified");
+            assert!(!ids_at(&report, "desired", "edge").contains(&id(2006)));
+        }
+    }
+
     let seed = prepare_committed(f, now()).await;
     converge(f, &seed).await;
     sqlx::query("UPDATE public.mitigations SET expires_at=expires_at + interval '10 minutes' WHERE mitigation_id=$1")
