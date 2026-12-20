@@ -306,7 +306,7 @@ whole loop.
 | Session never `Established` | Wrong AS on one side; or speaker not in the router's subnet |
 | Speaker stays at `OpenSent`, router says `Active` | [The router is next to a Docker host](troubleshooting.md#ebgp-router-next-to-a-docker-host). Add `docker-compose.router.yml` to `COMPOSE_FILE`, then run `docker compose up -d --no-build` |
 | Session stays `Idle` after router changes | With rustbgpd 0.88.0, each refused connection lengthens the speaker's wait, up to 5 minutes; `speaker neighbor 198.51.100.9 reset` ends it |
-| `accepted` with `"mitigation_id":null` | `confidence` is missing or below 0.5 |
+| `accepted` with `"mitigation_id":null` | With the shipped settings: the first event for this attack has no `confidence`, or one below 0.5 |
 | `accepted_no_mitigation` | The address is not in `inventory.yaml` |
 | `accepted_no_playbook` | No playbook handles this attack type. A name prefixd does not know gets a `422` that lists the valid ones |
 | `no allowed ports for service` | The inventory limits that address to certain ports |

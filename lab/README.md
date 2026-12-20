@@ -230,12 +230,15 @@ takes 8 vCPUs, 14 GB of memory, hardware virtualization and 3 to 5 minutes to bo
    `containerlab deploy -t lab/vjunos-rustbgpd.clab.yml`.
 2. Wait until you can log in over SSH. The container can say `unhealthy` while the
    router still boots.
-3. Follow the guide. Its example values are this lab's values. There is one difference:
-   leave out `docker-compose.router.yml`. Use the lab file in `.env` instead:
+3. Follow the guide. Its example values are this lab's values. Two things differ. Leave
+   out `docker-compose.router.yml` and use the lab file in `.env` instead:
 
    ```text
    COMPOSE_FILE=docker-compose.yml:docker-compose.inventory.yml:lab/vjunos-rustbgpd/docker-compose.lab.yml
    ```
+
+   That file also renames containers: in `docker compose ps`, the guide's `prefixd` is
+   `pfx-e2e-prefixd`, and its `prefixd-rustbgpd` is `pfx-e2e-rustbgpd`.
 
 4. Send the pings from the source: `docker exec pfx-e2e-source ping 203.0.113.10`.
 

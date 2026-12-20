@@ -92,9 +92,9 @@ and 4.8 s to the first blocked packet.
 | Junos route | `rate-limit 5000kbps`, community `traffic-rate:0:625000` |
 | Junos policer | `5M_203.0.113.31,*,proto=17,dstport=9001` |
 
-Junos counted IP-layer bytes: 1,028 per packet with 1,000 bytes of UDP payload. The
-received rate, counted the same way over 20 s, was 5.001 Mbit/s (IPv4) and 5.000 Mbit/s
-(IPv6). Without a rule the same flows arrived complete.
+Junos counted IP-layer bytes: with 1,000 bytes of UDP payload, 1,028 per IPv4 packet and
+1,048 per IPv6 packet. The received rate, counted the same way over 20 s, was 5.001
+Mbit/s (IPv4) and 5.000 Mbit/s (IPv6). Without a rule the same flows arrived complete.
 
 A first run gave 4.4 and 3.4 Mbit/s. The sender had stalled on the shared disk and
 sent bursts, which the policer cut. It was repeated with a sender that writes its log
