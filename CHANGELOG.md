@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Upgrade rustbgpd to v0.88.0 first, while 0.29.1 keeps running.** Startup
   refuses v0.87.0 and older, and migration 028 runs before the version check.
   Finish every preparation step before the first speaker restart, including
-  `rustbgpd --check` and script updates for `--json-version 2`. Operators with
+  `rustbgpd --check` and `rbgp` script updates for `--json --json-version 2`. Operators with
   Linux FIB tables (v1–4 needs a v0.87.0 hop first), scrubber diversions or an
   RPKI filter have extra pre-restart steps. Wait for reconciliation before
   upgrading prefixd. Follow [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300).
@@ -32,16 +32,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before stopping controllers.
 - **Compose installs a release, not moving `main` builds.** `docker-compose.yml`
   now pins the release tag and auxiliary image digests, and adds a `/v1/ready`
-  healthcheck to both controller profiles. Set `PREFIXD_IMAGE` and
-  `PREFIXD_DASHBOARD_IMAGE` to `main` to keep tracking main, or override the
+  healthcheck to both controller profiles. Set `PREFIXD_IMAGE` to
+  `ghcr.io/lance0/prefixd:main` and `PREFIXD_DASHBOARD_IMAGE` to
+  `ghcr.io/lance0/prefixd-dashboard:main` to keep tracking main, or override the
   healthcheck for `http.tls` or a custom port. See
   [Compose release pins and healthchecks](docs/how-to/upgrading.md#compose-release-pins-and-healthchecks).
 - **Stop every controller on the database for migration 028 (one-way).** Leave
   the speaker running, take a final backup, then start 0.30.0 and wait for
   readiness before starting standbys. Validating a `CHECK` scans `mitigations`
   under `ACCESS EXCLUSIVE`; count the whole stop, backup and scan against the
-  remaining lease. Downgrading requires restoring that backup with `prefixdctl
-  rollback`. See [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300) and [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291).
+  remaining lease. To downgrade, restore that backup into a separate database,
+  then follow the [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291)
+  procedure. See [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300).
 - **Give nginx or your proxy matching API timeouts.** The dashboard now bounds
   requests (60 s default; 70 s alert test; up to 290 s bulk withdraw). Add a
   600-second read timeout on `/api/prefixd/` in custom proxy configs so large
@@ -58,8 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `unban_hold_until` and `deferred_by` (`null`), `GET /v1/config/settings`
   replaces `quiet_period_after_withdraw_seconds` with `unban_hold_seconds`, and
   `GET /v1/health/detail` reports `"database": "error: unavailable"` on failure.
-- **Update log alerts and `--check` matchers.** Startup, reload and `--check`
-  log `unknown configuration key ignored` (no next-release refusal). Repeatable
+- **Update log alerts and `--check` matchers.** Startup and reload log
+  `unknown configuration key ignored`. `prefixd --check` prints
+  ``<file>: unknown key `<key>`; ignored`` to stderr (no next-release refusal). Repeatable
   SSO failures, `ignored unusable SSO issuer signing keys` and `password
   sign-in failed` warn once per minute with `suppressed` ([details](docs/how-to/upgrading.md#sign-in-failure-warnings)).
   Alert drops log `dropping alert delivery because destination queue is
@@ -117,7 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in `restart_required`) and playbook `unban_hold_seconds` defer unbans until
   the hold deadline (off by default). `GET /v1/events`, Alertmanager/webhook
   items and the Events pill add `unban_deferred`; mitigations and WebSocket
-  `MitigationUpdated` add `unban_hold_until` and `deferred_by`. Adds `unban_deferred`,
+  `mitigation_updated` add `unban_hold_until` and `deferred_by`. Adds `unban_deferred`,
   `unban_deferral_cleared`, `superseded_deferral`, `prefixd_unbans_deferred_total{pop}`
   and `detector unban hold exceeds a playbook TTL`.
 - **Account security actions are audited.** Local operator create (including
@@ -173,16 +176,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Database details stay out of API answers.** Failed database requests now
+- **Database details stay out of API answers.** Generic database errors now
   return `"The database could not complete the request; check the current state
   before retrying."` (including batch, Alertmanager, webhook and health
   peer-observation errors). `GET /v1/health/detail` reports
   `"database": "error: unavailable"` and logs `database health check failed`.
-  The full error is always logged.
+  The full database driver error is logged.
 - **Shared five-second database budget for withdrawals and extensions.** Each
   operator withdrawal (and each bulk item) shares five seconds after acquiring
   the lifecycle lock, reserving one second for completion. Lifetime extension
-  shares five seconds through preparation and logs
+  shares five seconds through preparation. On a preparation timeout it logs
   `lifetime update timed out; no change saved`. Speaker calls and commit replies
   stay outside the budget.
 - **Bounded unban reads and detached commits.** An unban's reads share one
@@ -206,7 +209,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attempt, canceling waits past the TTL.
 - **Alert destinations no longer delay or drop each other.** Each destination
   has its own queue (`max(1, 64 / configured destinations)`), and alerts and
-  `POST /v1/alerting/test` fan out concurrently. A full destination drops only
+  `POST /v1/config/alerting/test` fan out concurrently. A full destination drops only
   its own deliveries, increments `prefixd_alerts_dropped_total{destination}`,
   logs `dropping alert delivery because destination queue is saturated` and
   reports an error in test results, never logging URLs, tokens or names.
@@ -237,11 +240,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `client` and `suppressed`, and no longer log `operator not found` or
   `invalid password` with usernames at `DEBUG`.
 - **Directory sign-in warnings bounded and session saves classified.**
-  Repeatable pre-validation failures (including when SSO is off) share one
-  warning per reason per minute; token, role, grant and session failures still
-  log every time. Failed session saves now log `SSO sign-in failed` with
-  `stage=session`, `reason=session_store` and `http_status`; `SSO sign-in
-  succeeded` logs only after the save commits.
+  Repeatable pre-validation failures (including token exchange and when SSO is
+  off) share one warning per stage, reason and OAuth error per minute. ID token,
+  role, grant and session failures still log every time. Failed session saves
+  now log `SSO sign-in failed` with `stage=session`, `reason=session_store`
+  and, when available, `http_status`; `SSO sign-in succeeded` logs only after
+  the save commits.
 - **The nginx log check supports HTTPS files.** `scripts/test-nginx-logs.sh` now
   handles HTTPS configs with a temporary self-signed certificate using `openssl`.
 
