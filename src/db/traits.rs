@@ -619,7 +619,7 @@ pub trait RepositoryTrait: Send + Sync {
     // Signal groups (correlation engine)
     /// Join the live group for this key or atomically expire its predecessor and insert.
     async fn insert_signal_group(&self, group: &SignalGroup) -> Result<SignalGroup>;
-    /// Update a signal group (derived_confidence, source_count, status, corroboration_met).
+    /// Refresh open groups only. Resolution changes only status and wins over expiry.
     async fn update_signal_group(&self, group: &SignalGroup) -> Result<()>;
     /// Get a signal group by ID.
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>>;
@@ -632,7 +632,6 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         vector: &Option<String>,
         dims: &crate::correlation::EventDimensions,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<SignalGroup>>;
     /// Add an event to a signal group (junction table). Returns false if already linked.
     async fn add_event_to_group(

@@ -3003,6 +3003,18 @@ impl RepositoryTrait for Repository {
     }
 
     async fn update_signal_group(&self, group: &SignalGroup) -> Result<()> {
+        if group.status == crate::correlation::SignalGroupStatus::Resolved {
+            // A mitigation can finish after expiry. Its snapshot isn't authoritative
+            // for evidence refreshed since the handler read the group.
+            sqlx::query(
+                "UPDATE signal_groups SET status = 'resolved'
+                 WHERE group_id = $1 AND status IN ('open', 'expired')",
+            )
+            .bind(group.group_id)
+            .execute(&self.pool)
+            .await?;
+            return Ok(());
+        }
         sqlx::query(
             r#"
             UPDATE signal_groups SET
@@ -3196,17 +3208,7 @@ impl RepositoryTrait for Repository {
         &self,
         vector: &Option<String>,
         dims: &EventDimensions,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<SignalGroup>> {
-        let customers: Vec<String> = dims.customer_ids.iter().cloned().collect();
-        let pops: Vec<String> = dims.pops.iter().cloned().collect();
-        let services: Vec<String> = dims.service_ids.iter().cloned().collect();
-        let interfaces: Vec<String> = dims.interfaces.iter().cloned().collect();
-
-        // Use ?| (JSONB has-any-keys) is not safe for arbitrary values. We
-        // fetch candidates via simple filter (vector + status + window) and
-        // do the dimension overlap in Rust. Signal groups are a bounded set
-        // (usually <100 open at a time), so this is fine.
         let rows: Vec<SignalGroupRow> = sqlx::query_as(
             r#"
             SELECT group_id, victim_ip, vector, created_at, window_expires_at,
@@ -3214,21 +3216,13 @@ impl RepositoryTrait for Repository {
                    primary_dimensions, playbook_name
             FROM signal_groups
             WHERE status = 'open'
-              AND window_expires_at > $1
-              AND ($2::text IS NULL OR vector = $2)
+              AND window_expires_at > statement_timestamp()
+              AND ($1::text IS NULL OR vector = $1)
             "#,
         )
-        .bind(now)
         .bind(vector.as_deref())
         .fetch_all(&self.pool)
         .await?;
-
-        let probe = EventDimensions {
-            customer_ids: customers.iter().cloned().collect(),
-            pops: pops.iter().cloned().collect(),
-            service_ids: services.iter().cloned().collect(),
-            interfaces: interfaces.iter().cloned().collect(),
-        };
 
         // Corrupt SQL-selected candidates fail before dimension matching; never invent dimensions.
         let groups: Vec<SignalGroup> = rows
@@ -3237,7 +3231,7 @@ impl RepositoryTrait for Repository {
             .collect::<Result<_>>()?;
         Ok(groups
             .into_iter()
-            .filter(|g| g.primary_dimensions.matches_probe(&probe))
+            .filter(|g| g.primary_dimensions.matches_probe(dims))
             .collect())
     }
 

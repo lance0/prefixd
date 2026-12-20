@@ -2410,6 +2410,125 @@ async fn test_signal_group_add_events_and_list() {
 }
 
 #[tokio::test]
+async fn signal_group_dimension_lookup_uses_database_time() {
+    use prefixd::correlation::{CorrelationEngine, EventDimensions};
+
+    let ctx = TestContext::new().await;
+    let mut probe = EventDimensions::default();
+    probe.customer_ids.insert("customer".into());
+    let mut matches = Vec::new();
+    for (victim, seconds, hours) in [("203.0.113.10", 300, 1), ("203.0.113.11", 0, -1)] {
+        let mut group = CorrelationEngine::create_group(victim, "udp_flood", seconds);
+        group.created_at += chrono::Duration::hours(hours);
+        group.window_expires_at += chrono::Duration::hours(hours);
+        group
+            .primary_dimensions
+            .customer_ids
+            .push("customer".into());
+        ctx.repo.insert_signal_group(&group).await.unwrap();
+        let found = ctx
+            .repo
+            .find_open_groups_by_dimensions(&Some(group.vector), &probe)
+            .await
+            .unwrap();
+        matches.push(
+            found
+                .iter()
+                .any(|candidate| candidate.group_id == group.group_id),
+        );
+    }
+    assert_eq!(matches, [true, false]);
+}
+
+#[tokio::test]
+async fn expired_signal_group_ignores_stale_refresh() {
+    use prefixd::correlation::{CorrelationEngine, SignalGroupStatus};
+    use prefixd::db::{MockRepository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    for repo in [
+        ctx.repo.as_ref(),
+        &MockRepository::new() as &dyn RepositoryTrait,
+    ] {
+        let mut stale = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
+        repo.insert_signal_group(&stale).await.unwrap();
+        repo.expire_signal_groups().await.unwrap();
+        stale.source_count = 7;
+        stale.derived_confidence = 0.75;
+        repo.update_signal_group(&stale).await.unwrap();
+        let stored = repo
+            .get_signal_group(stale.group_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, SignalGroupStatus::Expired);
+        assert_eq!(stored.source_count, 0);
+        assert_eq!(stored.derived_confidence, 0.0);
+    }
+}
+
+#[tokio::test]
+async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor() {
+    use prefixd::correlation::{CorrelationEngine, SignalGroupStatus};
+    use prefixd::db::{MockRepository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    for repo in [
+        ctx.repo.as_ref(),
+        &MockRepository::new() as &dyn RepositoryTrait,
+    ] {
+        for replace in [false, true] {
+            let mut stale = CorrelationEngine::create_group("203.0.113.10", "udp_flood", 0);
+            repo.insert_signal_group(&stale).await.unwrap();
+            let mut refreshed = stale.clone();
+            refreshed.source_count = 3;
+            refreshed.derived_confidence = 0.75;
+            refreshed.corroboration_met = true;
+            refreshed.playbook_name = Some("udp".into());
+            refreshed
+                .primary_dimensions
+                .customer_ids
+                .push("customer".into());
+            repo.update_signal_group(&refreshed).await.unwrap();
+
+            let next = CorrelationEngine::create_group(&stale.victim_ip, &stale.vector, 300);
+            if replace {
+                repo.insert_signal_group(&next).await.unwrap();
+            } else {
+                repo.expire_signal_groups().await.unwrap();
+            }
+            let read = || repo.get_signal_group(stale.group_id);
+            assert_eq!(
+                read().await.unwrap().unwrap().status,
+                SignalGroupStatus::Expired
+            );
+            stale.status = SignalGroupStatus::Resolved;
+            stale.playbook_name = Some("stale".into());
+            repo.update_signal_group(&stale).await.unwrap();
+            stale.status = SignalGroupStatus::Open;
+            repo.update_signal_group(&stale).await.unwrap();
+            let stored = read().await.unwrap().unwrap();
+            assert_eq!(stored.status, SignalGroupStatus::Resolved);
+            assert_eq!(stored.source_count, 3);
+            assert_eq!(stored.derived_confidence, 0.75);
+            assert!(stored.corroboration_met);
+            assert_eq!(stored.playbook_name.as_deref(), Some("udp"));
+            assert_eq!(stored.primary_dimensions.customer_ids, ["customer"]);
+            if replace {
+                let live = repo
+                    .find_open_group(&stale.victim_ip, &stale.vector)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(live.group_id, next.group_id);
+                assert_eq!(live.source_count, 0);
+                assert!(!live.corroboration_met);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_signal_group_update_and_get() {
     use prefixd::correlation::engine::{CorrelationEngine, SignalGroupStatus};
 
@@ -2423,9 +2542,11 @@ async fn test_signal_group_update_and_get() {
     updated.derived_confidence = 0.85;
     updated.source_count = 3;
     updated.corroboration_met = true;
-    updated.status = SignalGroupStatus::Resolved;
-
     ctx.repo.update_signal_group(&updated).await.unwrap();
+
+    let mut resolution = group.clone();
+    resolution.status = SignalGroupStatus::Resolved;
+    ctx.repo.update_signal_group(&resolution).await.unwrap();
 
     // Verify via get
     let fetched = ctx
@@ -5612,7 +5733,7 @@ async fn test_signal_group_reads_propagate_corrupt_dimensions() {
     // SQL-selected candidates must decode before dimension matching, even if the probe is empty.
     assert!(
         ctx.repo
-            .find_open_groups_by_dimensions(&None, &EventDimensions::default(), chrono::Utc::now())
+            .find_open_groups_by_dimensions(&None, &EventDimensions::default())
             .await
             .is_err()
     );

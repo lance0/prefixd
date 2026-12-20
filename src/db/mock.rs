@@ -2749,11 +2749,12 @@ impl RepositoryTrait for MockRepository {
 
     async fn update_signal_group(&self, group: &SignalGroup) -> Result<()> {
         let mut groups = self.signal_groups.lock().unwrap();
-        if let Some(existing) = groups
-            .iter_mut()
-            .find(|g| g.group_id == group.group_id && g.status == SignalGroupStatus::Open)
-        {
-            *existing = group.clone();
+        if let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) {
+            if group.status == SignalGroupStatus::Resolved {
+                existing.status = SignalGroupStatus::Resolved;
+            } else if existing.status == SignalGroupStatus::Open {
+                *existing = group.clone();
+            }
         }
         Ok(())
     }
@@ -2876,9 +2877,9 @@ impl RepositoryTrait for MockRepository {
         &self,
         vector: &Option<String>,
         dims: &EventDimensions,
-        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<SignalGroup>> {
         let groups = self.signal_groups.lock().unwrap();
+        let now = Utc::now();
         Ok(groups
             .iter()
             .filter(|g| g.status == SignalGroupStatus::Open && g.window_expires_at > now)
