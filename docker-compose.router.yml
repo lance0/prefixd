@@ -1,0 +1,26 @@
+# Optional host networking for rustbgpd, for an eBGP router on the host's own subnet.
+# Enable alongside docker-compose.yml; see docs/tutorials/quickstart.md#peer-with-a-router.
+# Such a router sends BGP packets with TTL 1, and Docker's published port is one hop
+# too many. On the host's network, rustbgpd uses the host's own addresses instead.
+# rustbgpd profile only. Management stays on the private Unix socket.
+services:
+  rustbgpd:
+    network_mode: host
+    ports: !reset []
+    # Port 179 is privileged in the host's namespace. Start as root only to keep
+    # that one capability, then run rustbgpd as UID 999 as before. DAC_OVERRIDE
+    # lets `docker compose exec` and the healthcheck, which run as the
+    # container's user, open UID 999's socket; rustbgpd itself does not get it.
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE, SETUID, SETGID, SETPCAP, DAC_OVERRIDE]
+    entrypoint:
+      - setpriv
+      - --reuid=999
+      - --regid=999
+      - --clear-groups
+      - --inh-caps=-all,+net_bind_service
+      - --ambient-caps=-all,+net_bind_service
+      - --bounding-set=-all,+net_bind_service
+      - --no-new-privs
+      - --

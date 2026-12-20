@@ -122,7 +122,7 @@ Peer            AS  Up/Down State       |#Received  Accepted
 | State | Cause | Fix |
 |-------|-------|-----|
 | Idle | No route to peer | Check network/firewall |
-| Active | TCP connection failing | Firewall, wrong IP |
+| Active | TCP connection failing | Firewall, wrong IP, or [Docker's extra hop](#ebgp-router-next-to-a-docker-host) |
 | OpenSent | Capability mismatch | Check AFI/SAFI config |
 | OpenConfirm | Authentication failed | Check MD5 password |
 
@@ -135,6 +135,26 @@ nc -zv 10.0.0.1 179
 # Check firewall
 iptables -L -n | grep 179
 ```
+
+#### eBGP router next to a Docker host
+
+With the published port, an eBGP session to a router on the host's own subnet
+never reaches `Established`. A capture on the host shows the connection open,
+then ICMP `time exceeded` sent to the router, because the router sends TTL 1
+and the published port is one hop more:
+
+```bash
+sudo tcpdump -ni <interface> 'tcp port 179 or icmp[icmptype] == icmp-timxceed'
+```
+
+For an IPv6 session, the speaker's log instead shows `inbound connection from
+unknown peer` with a Docker bridge address such as `172.18.0.1`.
+
+| Router | Fix |
+|--------|-----|
+| eBGP on the host's subnet, or any IPv6 session | [Router overlay](../tutorials/quickstart.md#peer-with-a-router); for GoBGP, [its own address](deployment.md#gobgp-next-to-the-router) |
+| eBGP several hops away | Published port, with multihop on the router, and [on GoBGP](deployment.md#docker-gobgp-profile) |
+| iBGP | Published port |
 
 ### FlowSpec Not Reaching Router
 

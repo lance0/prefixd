@@ -481,6 +481,9 @@ jobs:
         if: matrix.image == 'prefixd'
         env:
           PREFIXD_IMAGE: prefixd:ci
+          # Also peer with a directly connected router; under a minute, so one
+          # architecture is enough.
+          PREFIXD_TEST_ROUTER: ${{ matrix.arch == 'amd64' && '1' || '' }}
         run: python3 scripts/test-compose.py
 
       # Reuse the local BuildKit cache, pushing only after the checks succeed.

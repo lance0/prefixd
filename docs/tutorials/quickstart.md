@@ -432,8 +432,9 @@ after each checkout update.
 Prometheus and Grafana take the same form, with their container ports 9090
 and 3000; keep the `127.0.0.1:` prefix so they stay on loopback, for example
 `"127.0.0.1:9092:9090"`. A router peers with the speaker on port 179, so
-restore that mapping before you peer with one. Check the merged configuration;
-it needs the password that `scripts/compose-bootstrap.sh env <profile>`
+before you peer with one, restore that mapping or use the
+[router overlay](#peer-with-a-router). Check the merged configuration; it
+needs the password that `scripts/compose-bootstrap.sh env <profile>`
 writes, and without it fails with `required variable POSTGRES_PASSWORD is missing`:
 
 ```bash
@@ -455,6 +456,54 @@ If `.env` sets `COMPOSE_FILE`, as the
 [host-managed inventory](#host-managed-inventory) overlay does, Compose reads
 only the files it lists: add `docker-compose.override.yml` to the end of that
 list.
+
+### Peer with a router
+
+How the speaker container reaches the network depends on where the router is:
+
+| Router | Use |
+| --- | --- |
+| eBGP, on the host's own subnet | [`docker-compose.router.yml`](../../docker-compose.router.yml), below |
+| eBGP, one or more hops away | the published port, with eBGP multihop on the router |
+| iBGP, at any distance | the published port |
+| Any router with an IPv6 BGP session | `docker-compose.router.yml`; the published port carries IPv4 sessions only |
+
+A router sends eBGP packets with TTL 1 unless you configure multihop, and
+Docker's published port is one hop more than that. The router sees the speaker
+answer, but the host drops the router's own packets, so the session never
+reaches `Established`. The overlay puts rustbgpd on the host's network instead.
+
+Add the file to `COMPOSE_FILE` in `.env`; if that line already exists, append
+`:docker-compose.router.yml` to it:
+
+```dotenv
+COMPOSE_FILE=docker-compose.yml:docker-compose.router.yml
+```
+
+Then recreate the speaker and look at the session:
+
+```bash
+docker compose up -d --no-build rustbgpd
+docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock neighbor
+```
+
+On the router, the neighbor address is the host's own address on that subnet.
+Recreating the speaker ends its BGP sessions and withdraws its rules; prefixd
+announces active mitigations again.
+
+With the overlay:
+
+- rustbgpd listens on port 179 on every address of the host. Docker no longer
+  manages access to that port, so allow it in the host's firewall, from your
+  routers only. Nothing else on the host may use port 179.
+- Its metrics listener is on the host's `127.0.0.1:9179`. Management stays on
+  the private Unix socket.
+- The container starts as root, keeps only the capability to bind port 179,
+  and runs rustbgpd as UID 999.
+
+The overlay needs Docker Compose 2.24.4 or later and covers the rustbgpd
+profile. For GoBGP, see
+[GoBGP next to the router](../how-to/deployment.md#gobgp-next-to-the-router).
 
 ## Next steps
 
@@ -482,5 +531,7 @@ Adapt the sample policy to your network, then connect a signal source:
    80; the controller's port 8080 is not published.
 5. **Peer with your routers.** Replace the documentation peer in
    `configs/rustbgpd.toml` (or `configs/gobgp.conf`) and configure FlowSpec
-   import on the router. See [router configuration](../how-to/deployment.md#router-configuration)
+   import on the router. An eBGP router on the host's own subnet also needs the
+   [router overlay](#peer-with-a-router). See
+   [router configuration](../how-to/deployment.md#router-configuration)
    and the [speaker semantics and qualification limits](../reference/speaker-backends.md).
