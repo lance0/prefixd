@@ -1432,6 +1432,7 @@ longer accepted``. Delete them:
 
 | Key | Removed in | Notes |
 | --- | --- | --- |
+| `timers.quiet_period_after_withdraw_seconds` | 0.30.0 | Parsed but never read; remove it from `prefixd.yaml` |
 | `http.auth.bearer_token_env` | 0.28.0 | The shared bearer token was removed; use [API tokens](api.md#api-tokens) |
 | `escalation` | 0.20.0 | Playbooks select their first step |
 | `http.auth.ldap`, `http.auth.radius` | 0.20.0 | Never implemented; credentials mode uses PostgreSQL operators |

@@ -636,7 +636,7 @@ controller log.
 - A Slack app webhook ignores `channel`; look in the channel it was created for.
 - prefixd names each key it does not know in a startup or reload warning and
   ignores it, so a misspelled optional key, such as `event:` for `events:`,
-  has no effect. Unknown keys become errors in a later release; see
+  has no effect. Correct the spelling and reload the configuration; see
   [unknown keys](#unknown-keys).
 - `mitigation.expired` needs the running controller. If prefixd was stopped when
   a TTL passed, the alert is sent when it returns and expires the mitigation.
