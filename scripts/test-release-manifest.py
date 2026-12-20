@@ -172,7 +172,7 @@ class ManifestFixture(unittest.TestCase):
         self.source = self.root / "source"
         (self.source / "src/bgp").mkdir(parents=True)
         (self.source / "src/bgp/rustbgpd.rs").write_text(
-            "const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 83, 0];\n"
+            "const MINIMUM_DAEMON_VERSION: [u64; 3] = [0, 88, 0];\n"
         )
         (self.source / "migrations").mkdir()
         (self.source / "migrations/001_initial.sql").write_text("-- initial\n")
@@ -278,8 +278,8 @@ class ManifestFixture(unittest.TestCase):
             },
             "platforms": ["linux/amd64", "linux/arm64"],
             "rustbgpd": {
-                "minimum": "0.83.0",
-                "qualified": ["0.83.0", "0.86.0"],
+                "minimum": "0.88.0",
+                "qualified": ["0.88.0"],
             },
             "releases": {
                 "1.2.0": {
@@ -511,7 +511,7 @@ class GenerateTests(ManifestFixture):
         self.assertEqual(manifest["images"]["controller"]["index_digest"], AMD64_DIGEST)
         self.assertEqual(manifest["images"]["dashboard"]["index_digest"], ARM64_DIGEST)
         self.assertEqual(manifest["platforms"], ["linux/amd64", "linux/arm64"])
-        self.assertEqual(manifest["speaker"]["rustbgpd"]["minimum_version"], "0.83.0")
+        self.assertEqual(manifest["speaker"]["rustbgpd"]["minimum_version"], "0.88.0")
         self.assertEqual(len(manifest["artifacts"]), 3)
         self.assertEqual(manifest["upgrades"][0]["migration"]["schema_after"], 2)
         self.assertEqual(manifest["upgrades"][1]["migration"]["kind"], "one_way")
@@ -563,15 +563,15 @@ class GenerateTests(ManifestFixture):
 
     def test_minimum_rustbgpd_must_match_source(self):
         policy = self.policy()
-        policy["rustbgpd"]["minimum"] = "0.82.0"
-        policy["rustbgpd"]["qualified"] = ["0.82.0", "0.83.0", "0.86.0"]
+        policy["rustbgpd"]["minimum"] = "0.87.0"
+        policy["rustbgpd"]["qualified"] = ["0.87.0", "0.88.0"]
         self.assert_refused(self.generate(policy=policy), "does not match source minimum")
 
     def test_rustbgpd_qualified_list_must_be_ordered_and_include_minimum(self):
         policy = self.policy()
-        policy["rustbgpd"]["qualified"] = ["0.86.0", "0.83.0"]
+        policy["rustbgpd"]["qualified"] = ["0.89.0", "0.88.0"]
         self.assert_refused(self.generate(policy=policy), "ascending order")
-        policy["rustbgpd"]["qualified"] = ["0.86.0"]
+        policy["rustbgpd"]["qualified"] = ["0.89.0"]
         self.assert_refused(self.generate(policy=policy), "include the minimum")
 
     def test_digests_must_be_exactly_the_two_policy_images(self):
@@ -730,8 +730,8 @@ class CheckPolicyTests(ManifestFixture):
         result = self.check("1.1.0", policy)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1.1.0 is unchanged", result.stdout)
-        policy["rustbgpd"] = {"minimum": "0.82.0", "qualified": ["0.82.0"]}
-        self.assert_refused(self.check("1.1.0", policy), "does not match source minimum 0.83.0")
+        policy["rustbgpd"] = {"minimum": "0.87.0", "qualified": ["0.87.0"]}
+        self.assert_refused(self.check("1.1.0", policy), "does not match source minimum 0.88.0")
         policy["schema"] = "prefixd.release-policy/v2"
         self.assert_refused(self.check("1.1.0", policy), "unsupported release policy schema")
 
@@ -919,8 +919,8 @@ class ValidateTests(ManifestFixture):
     def test_rejects_rustbgpd_versions_below_the_minimum(self):
         def mutate(manifest):
             manifest["speaker"]["rustbgpd"]["qualified_versions"] = [
-                "0.82.0",
-                "0.83.0",
+                "0.87.0",
+                "0.88.0",
             ]
 
         self.assert_refused(self.mutate(mutate), "below the minimum")

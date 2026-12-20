@@ -96,6 +96,9 @@ printf '%s\n' "$admin_password" >"$run/admin.password"
 # The released rustbgpd image runs as UID 999 and must read its token file.
 printf '%s\n' "$speaker_token" >"$run/rustbgpd.token"
 chmod 0644 "$run/rustbgpd.token"
+# The blackhole scenario rewrites the speaker's export policy for its negative
+# control, so the topology mounts a per-run copy instead of the repository file.
+install -m 0644 lab/interop/configs/rustbgpd.toml "$run/rustbgpd.toml"
 trap finish EXIT
 
 # Pull missing pinned images with bounded retries before deploy.
@@ -139,7 +142,10 @@ printf '%s\n' "$ingest_token" >"$run/ingest.token"
 
 extra=()
 case "$scenario" in
-    blackhole) extra=(--controller "$(node controller)" --admin-password-file "$run/admin.password") ;;
+    blackhole)
+        extra=(--controller "$(node controller)" --admin-password-file "$run/admin.password"
+            --speaker-config "$run/rustbgpd.toml")
+        ;;
     amplification) extra=(--controller "$(node controller)") ;;
 esac
 python3 -I "lab/interop/${scenario}_frr.py" \

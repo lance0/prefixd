@@ -10,11 +10,9 @@
     "linux/arm64"
   ],
   "rustbgpd": {
-    "minimum": "0.83.0",
+    "minimum": "0.88.0",
     "qualified": [
-      "0.83.0",
-      "0.86.0",
-      "0.87.0"
+      "0.88.0"
     ]
   },
   "releases": {}

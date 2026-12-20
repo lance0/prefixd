@@ -33,8 +33,8 @@ limit. Upgrade soon. From 0.29.0 there is no migration; follow
 [0.29.0 → 0.29.1](docs/how-to/upgrading.md#v0290--0291). From 0.28.0, follow
 [0.28.0 → 0.29.1](docs/how-to/upgrading.md#v0280--0291) directly: it has a one-way
 migration and needs one maintenance window for every controller sharing the
-database. rustbgpd v0.83.0 or later is required (Compose pins v0.83.0); v0.87.0
-and later negotiate post-quantum key exchange.
+database. rustbgpd v0.88.0 or later is required (Compose pins v0.88.0); it
+negotiates post-quantum key exchange.
 
 ## Choose your path
 
@@ -224,11 +224,11 @@ owns the BGP sessions. The two meet at a narrow, tested boundary:
   process. After a speaker restart, prefixd's database still holds the desired
   state, and the next reconciliation poll (every 30 seconds in the shipped
   config) re-adds missing rules.
-- **Qualified versions:** prefixd needs rustbgpd v0.83.0 or later, including
-  for VPN FlowSpec, and Compose pins v0.83.0. prefixd refuses to start against
-  an older daemon. CI runs the lifecycle, TTL and restart suite against
-  immutable pins of v0.83.0, the minimum, v0.86.0 and v0.87.0, the newest
-  qualified release, and checks that startup refuses v0.82.0.
+- **Qualified versions:** prefixd needs rustbgpd v0.88.0 or later, including
+  for VPN FlowSpec, and Compose pins v0.88.0. prefixd refuses to start against
+  an older daemon. CI runs the lifecycle, TTL and restart suite against the
+  immutable pin of v0.88.0, the minimum and only qualified release, and checks
+  that startup refuses v0.87.0.
 
 This qualifies the controller-to-speaker boundary on Linux amd64. It says
 nothing about router enforcement.

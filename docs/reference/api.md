@@ -3090,6 +3090,8 @@ and returns `500`. Public liveness at `/v1/health` remains available; unknown
 paths return `404` without loading a session.
 
 `mode` is the configured controller operation mode, `dry-run` or `enforced`.
+`database` is `connected`, or `error: unavailable` when the health read cannot
+reach PostgreSQL; the database error itself stays in the controller log.
 Lease states `renewal_failing` and `expired`, or `renewal_overdue: true`, make
 the top-level `status` `degraded` unless a successful intent read confirmed
 that no owned leased mitigation remains. A lost controller fence takes
@@ -4265,6 +4267,14 @@ Structured errors follow this format:
 
 `retry_after_seconds` is only present for rate-limit responses.
 
+When the database could not complete a request, `error` is the fixed message:
+
+```
+The database could not complete the request; check the current state before retrying.
+```
+
+The database's own error text stays in the controller log. Check current mitigations, events and audit entries before retrying. Per-item errors in batch event, Alertmanager and webhook responses use the same fixed message. The admission preview and scrubber API keep their own fixed messages for failures they hide.
+
 Some handlers intentionally return status-only errors (no JSON body), especially for simple auth/CRUD failures.
 
 ### Common Error Codes
@@ -4524,7 +4534,7 @@ see [failed sign-ins](../how-to/oidc.md#failed-sign-ins).
 
 All reads require authentication; manual mutations and preview require Admin.
 The feature is disabled by default and needs the rustbgpd backend; every
-supported rustbgpd (0.83.0 or later) has the guarded methods. Detector and
+supported rustbgpd (0.88.0 or later) has the guarded methods. Detector and
 playbook requests cannot choose a scrubber target.
 
 | Method and path | Meaning |

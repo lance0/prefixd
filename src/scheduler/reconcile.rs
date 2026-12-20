@@ -4,7 +4,7 @@ use tokio::sync::broadcast;
 
 use crate::alerting::AlertingService;
 use crate::bgp::{AddAuth, FlowSpecAnnouncer, RetryPolicy};
-use crate::correlation::{CorrelationEngine, SignalGroupStatus};
+use crate::correlation::CorrelationEngine;
 use crate::db::RepositoryTrait;
 use crate::domain::{
     ActionType, FlowSpecRule, Mitigation, MitigationRoute, MitigationStatus, WithdrawalRequest,
@@ -409,7 +409,10 @@ impl ReconciliationLoop {
         for (stage, result) in [
             ("leased intent", self.observe_leased_intent().await),
             ("withdrawals", self.expire_mitigations().await),
-            ("signal groups", self.expire_signal_groups().await),
+            (
+                "signal groups",
+                self.repo.expire_signal_groups().await.map_err(Into::into),
+            ),
             ("corroborator cache", self.sweep_corroborator_cache().await),
             ("confidence", self.refresh_decayed_confidence().await),
             (
@@ -698,35 +701,6 @@ impl ReconciliationLoop {
             Some(error) => Err(error),
             None => Ok(()),
         }
-    }
-
-    async fn expire_signal_groups(&self) -> anyhow::Result<()> {
-        let expired = self.repo.find_expired_signal_groups().await?;
-
-        for mut group in expired {
-            tracing::info!(
-                group_id = %group.group_id,
-                victim_ip = %group.victim_ip,
-                vector = %group.vector,
-                source_count = group.source_count,
-                "expiring signal group (corroboration timeout)"
-            );
-
-            group.status = SignalGroupStatus::Expired;
-            self.repo.update_signal_group(&group).await?;
-
-            // Increment timeout metric
-            crate::observability::metrics::CORROBORATION_TIMEOUT_TOTAL
-                .with_label_values(&[&group.vector])
-                .inc();
-
-            // Record source count for expired group
-            crate::observability::metrics::SIGNAL_GROUP_SOURCES
-                .with_label_values(&[&group.vector])
-                .observe(group.source_count as f64);
-        }
-
-        Ok(())
     }
 
     async fn sweep_corroborator_cache(&self) -> anyhow::Result<()> {
@@ -2838,7 +2812,7 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .status,
-                SignalGroupStatus::Expired
+                crate::correlation::SignalGroupStatus::Expired
             );
             assert_eq!(
                 repo.delete_expired_corroborating_signals(now)

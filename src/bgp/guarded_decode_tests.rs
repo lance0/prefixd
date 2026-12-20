@@ -400,20 +400,26 @@ mod deadlines {
                 7 => self.probe_gate.notified().await,
                 _ => {}
             }
+            let received_routes: Vec<_> = self
+                .routes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(held, _)| *held == family)
+                .map(|(_, route)| pb::ReceivedFlowSpecRouteEntry {
+                    route: Some(route.clone()),
+                    validation: 1,
+                    ..Default::default()
+                })
+                .collect();
             let mut response = pb::ListFlowSpecResponse {
                 received_view: true,
-                received_routes: self
-                    .routes
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|(held, _)| *held == family)
-                    .map(|(_, route)| pb::ReceivedFlowSpecRouteEntry {
-                        route: Some(route.clone()),
-                        validation: 1,
-                        ..Default::default()
-                    })
-                    .collect(),
+                total_count: received_routes.len() as u64,
+                received_routes,
+                page_version: Some(pb::RoutePageVersion {
+                    epoch: 1,
+                    generation: 7,
+                }),
                 ..Default::default()
             };
             if let Some(tamper) = *self.list_tamper.lock().unwrap() {
@@ -1293,6 +1299,28 @@ mod deadlines {
     }
 
     #[tokio::test]
+    async fn readers_reject_stale_local_intent_on_later_pages() {
+        fn stale_page(llgr: bool) -> Vec<Scripted> {
+            let mut last = page(&[2], "", 2);
+            let reply = last.as_mut().unwrap().as_mut().unwrap();
+            let route = reply.received_routes[0].route.as_mut().unwrap();
+            route.stale = !llgr;
+            route.llgr_stale = llgr;
+            vec![page(&[1], "a", 2), last]
+        }
+        let scripts: [fn() -> Vec<Scripted>; 2] = [|| stale_page(false), || stale_page(true)];
+        for script in scripts {
+            for (guarded, result, sent) in walk_both(script).await {
+                assert!(
+                    message(&result).contains("stale local FlowSpec"),
+                    "guarded {guarded}"
+                );
+                assert_eq!(sent, walked(&["", "a"]));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn readers_fail_a_walk_that_repeats_a_token() {
         for (guarded, result, sent) in
             walk_both(|| vec![page(&[1], "a", 3), page(&[2], "b", 3), page(&[3], "a", 3)]).await
@@ -1357,6 +1385,21 @@ mod deadlines {
         }
     }
 
+    /// A later reply that changes the total count under the same page version
+    /// fails the walk instead of returning the partial rows.
+    #[tokio::test]
+    async fn readers_fail_when_the_total_changes_with_the_same_page_version() {
+        for (guarded, result, sent) in
+            walk_both(|| vec![page(&[1], "a", 2), page(&[], "", 1)]).await
+        {
+            assert!(
+                message(&result).contains("changed during the read"),
+                "guarded {guarded}: {result:?}"
+            );
+            assert_eq!(sent, walked(&["", "a"]), "guarded {guarded}");
+        }
+    }
+
     #[tokio::test]
     async fn readers_fail_when_the_page_version_changes() {
         for (guarded, result, _) in walk_both(|| {
@@ -1378,10 +1421,10 @@ mod deadlines {
         }
     }
 
-    /// A paged walk without a page version has no fence, so it fails even
-    /// when every other check holds. An unpaged whole view may omit it.
+    /// Every reply must carry a page version, so a walk without one fails even
+    /// when every other check holds.
     #[tokio::test]
-    async fn readers_fail_a_paged_walk_without_page_versions() {
+    async fn readers_fail_without_a_page_version_on_any_reply() {
         fn unversioned(hosts: &[u8], token: &str, total: u64) -> Scripted {
             let mut reply = page(hosts, token, total);
             if let Some(Ok(reply)) = &mut reply {
@@ -1389,14 +1432,18 @@ mod deadlines {
             }
             reply
         }
-        for (guarded, result, sent) in
-            walk_both(|| vec![unversioned(&[1], "a", 2), unversioned(&[2], "", 2)]).await
-        {
-            assert!(
-                message(&result).contains("carried no page version"),
-                "guarded {guarded}: {result:?}"
-            );
-            assert_eq!(sent, walked(&[""]), "guarded {guarded}");
+        let scripts: [fn() -> Vec<Scripted>; 2] = [
+            || vec![unversioned(&[1], "a", 2), unversioned(&[2], "", 2)],
+            || vec![unversioned(&[1, 2, 3], "", 3)],
+        ];
+        for (case, script) in scripts.into_iter().enumerate() {
+            for (guarded, result, sent) in walk_both(script).await {
+                assert!(
+                    message(&result).contains("carried no page version"),
+                    "case {case} guarded {guarded}: {result:?}"
+                );
+                assert_eq!(sent, walked(&[""]), "case {case} guarded {guarded}");
+            }
         }
     }
 
@@ -1404,23 +1451,34 @@ mod deadlines {
     async fn readers_fail_when_a_paged_walk_misses_its_total() {
         let scripts: [fn() -> Vec<Scripted>; 2] = [
             || vec![page(&[1], "a", 3), page(&[2], "", 3)],
-            // A token appeared, so a zero total is a count, not an older daemon.
             || vec![page(&[1], "a", 0), page(&[2], "", 0)],
         ];
+        let expected: [&[&str]; 2] = [&["", "a"], &[""]];
         for (case, script) in scripts.into_iter().enumerate() {
             for (guarded, result, sent) in walk_both(script).await {
                 assert!(
                     message(&result).contains("count mismatch"),
                     "case {case} guarded {guarded}"
                 );
-                assert_eq!(sent, walked(&["", "a"]), "case {case} guarded {guarded}");
+                assert_eq!(
+                    sent,
+                    walked(expected[case]),
+                    "case {case} guarded {guarded}"
+                );
             }
         }
     }
 
     #[tokio::test]
-    async fn readers_fail_when_a_single_page_misses_its_nonzero_total() {
+    async fn readers_fail_when_a_single_page_misses_its_total() {
         for (guarded, result, sent) in walk_both(|| vec![page(&[1, 2], "", 3)]).await {
+            assert!(
+                message(&result).contains("count mismatch"),
+                "guarded {guarded}"
+            );
+            assert_eq!(sent, walked(&[""]), "guarded {guarded}");
+        }
+        for (guarded, result, sent) in walk_both(|| vec![page(&[1, 2], "", 0)]).await {
             assert!(
                 message(&result).contains("count mismatch"),
                 "guarded {guarded}"
@@ -1429,9 +1487,10 @@ mod deadlines {
         }
     }
 
-    /// v0.83.0 ignores `page_size`: one reply, no token, total 0, no version.
+    /// A single unpaged-looking reply with rows but no version or count is
+    /// rejected, not treated as a whole view.
     #[tokio::test]
-    async fn readers_take_an_older_daemons_single_reply_as_the_whole_view() {
+    async fn readers_reject_a_single_reply_without_version_or_count() {
         for (guarded, result, sent) in walk_both(|| {
             vec![Some(Ok(pb::ListFlowSpecResponse {
                 received_view: true,
@@ -1441,7 +1500,29 @@ mod deadlines {
         })
         .await
         {
-            assert_eq!(result.unwrap(), hosts(&[1, 2, 3]), "guarded {guarded}");
+            assert!(
+                message(&result).contains("carried no page version"),
+                "guarded {guarded}"
+            );
+            assert_eq!(sent, walked(&[""]), "guarded {guarded}");
+        }
+        for (guarded, result, sent) in walk_both(|| {
+            vec![Some(Ok(pb::ListFlowSpecResponse {
+                received_view: true,
+                received_routes: [1, 2, 3].map(plain).into(),
+                page_version: Some(pb::RoutePageVersion {
+                    epoch: 1,
+                    generation: 7,
+                }),
+                ..Default::default()
+            }))]
+        })
+        .await
+        {
+            assert!(
+                message(&result).contains("count mismatch"),
+                "guarded {guarded}"
+            );
             assert_eq!(sent, walked(&[""]), "guarded {guarded}");
         }
     }

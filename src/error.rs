@@ -286,6 +286,19 @@ pub enum GuardrailError {
 pub type Result<T> = std::result::Result<T, PrefixdError>;
 
 impl PrefixdError {
+    /// Operator-facing text for API answers. Database driver text stays in the
+    /// log; both database failure kinds share one message that does not claim
+    /// that nothing was saved.
+    pub fn public_message(&self) -> String {
+        match self {
+            Self::Database(_) | Self::DatabaseBudgetExceeded => {
+                "The database could not complete the request; check the current state before retrying."
+                    .to_string()
+            }
+            _ => self.to_string(),
+        }
+    }
+
     pub fn status_code(&self) -> axum::http::StatusCode {
         use axum::http::StatusCode;
         match self {
@@ -314,5 +327,36 @@ impl PrefixdError {
             Self::NoPlaybookFound(_) => StatusCode::UNPROCESSABLE_ENTITY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PrefixdError;
+
+    #[test]
+    fn database_errors_share_a_public_message_and_keep_display_text_for_logs() {
+        let seeded = "seeded-driver-detail";
+        let driver = PrefixdError::Database(sqlx::Error::Protocol(seeded.into()));
+        assert!(driver.to_string().contains(seeded));
+        let public = driver.public_message();
+        assert_eq!(
+            public,
+            PrefixdError::DatabaseBudgetExceeded.public_message()
+        );
+        assert!(
+            public.contains("database could not complete the request"),
+            "{public}"
+        );
+        assert!(
+            public.contains("check the current state before retrying"),
+            "{public}"
+        );
+        assert!(!public.contains(seeded));
+        assert!(!public.contains("nothing was saved"));
+        assert_eq!(
+            PrefixdError::InvalidRequest("bad field".into()).public_message(),
+            "invalid request: bad field"
+        );
     }
 }

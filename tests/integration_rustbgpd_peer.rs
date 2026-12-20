@@ -1559,7 +1559,7 @@ async fn released_return_leg_reaches_only_its_peers_with_exact_bytes() {
     use prefixd::scrubber::{ReturnLeg, ReturnTcpFlags, derive_return};
     use std::time::Duration;
     const COMMUNITY: u32 = (64496 << 16) | 100;
-    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.83.0".into());
+    let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
     let pair = peer_receipt::Pair::start_return_leg("64496:100").await;
     let speaker = pair.rust.connect().await;
     let router_a = &pair.go;

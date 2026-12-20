@@ -300,7 +300,7 @@ pub async fn list_operators(
         .repo
         .list_operators()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
 
     let infos: Vec<OperatorInfo> = operators
         .into_iter()
@@ -566,7 +566,7 @@ pub async fn get_notification_preferences(
         .repo
         .get_notification_preferences(operator.operator_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(super::internal_error)?
         .unwrap_or_default();
 
     Ok(Json(prefs))
@@ -619,7 +619,7 @@ pub async fn update_notification_preferences(
         .repo
         .upsert_notification_preferences(operator.operator_id, &prefs)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
 
     Ok(StatusCode::OK)
 }

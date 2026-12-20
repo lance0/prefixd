@@ -215,7 +215,7 @@ SR Linux 25.10.1 has no BGP FlowSpec address family. This was probed on
 2026-10-18 with [`lab/interop/srlinux-probe.clab.yml`](../../lab/interop/srlinux-probe.clab.yml):
 SR Linux `ghcr.io/nokia/srlinux:25.10.1` (7220 IXR-D2L) peered over eBGP with
 released rustbgpd 0.77.0. rustbgpd offered `ipv4_unicast`, `ipv4_flowspec` and
-`ipv6_flowspec`. The topology file now pins rustbgpd 0.83.0 and the probe has
+`ipv6_flowspec`. The topology file now pins rustbgpd 0.88.0 and the probe has
 not been rerun; the result rests on SR Linux's address families, not the
 speaker version.
 

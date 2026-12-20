@@ -9,90 +9,90 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **Give dashboard API requests and nginx matching timeouts.** The dashboard
-  now ends API requests after 60 seconds by default, after 60 seconds plus 3
-  seconds per target, up to 290 seconds, for a bulk withdrawal, and after 70
-  seconds for an alert destination test. The shipped
-  `configs/nginx.conf` gives `/api/prefixd/` and `/v1/` a 600-second read
-  timeout and keeps `/v1/ws/feed` in its own long-lived location. If you keep
-  your own nginx or proxy configuration, add the `/api/prefixd/` location with
-  a 600-second read timeout; otherwise large bulk withdrawals are cut off after
-  the proxy's 60-second default and shown as unknown. Splitting the WebSocket
-  route is optional for your own configuration. See
-  [HTTPS via nginx](docs/how-to/deployment.md#https-via-nginx-recommended-for-production).
-- **Detector unban holds are opt-in.** `timers.unban_hold_seconds` and a
-  playbook `unban_hold_seconds` hold a detector ban for at least that long
-  after the latest ban, for routers that run FlowSpec before sampling
-  (ADR 036). Both default to off (`0`). A deferred unban answers
-  `unban_deferred` and the existing TTL expiry withdraws the rule with the
-  detector's identity. Test in a lab before enabling. With a standby controller
-  and leased rules, a database outage right after a deferred unban can keep the
-  rule installed up to its original TTL plus the usual lease margin, which with
-  a 60-second lease and the default reconciliation interval is up to 120 seconds
-  after the original TTL, instead of the hold deadline
-  ([details](docs/how-to/upgrading.md#v0291--0300)).
-- **`timers.quiet_period_after_withdraw_seconds` is refused.** It was parsed
-  but never read. Remove it from `prefixd.yaml`; the controller refuses to
-  load while it is present.
-- **Migration 028 is one-way, with or without holds.** Stop every controller
-  that shares the database, back it up, then start the new release. 0.29.1
-  refuses the migrated database, so a downgrade means restoring that backup
-  into a separate database and following
-  [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291).
-  Keep both databases isolated until verification. A lost commit acknowledgment
-  is an unknown outcome, never permission to start 0.29.1; repeat
-  `prefixdctl rollback --commit`. Enforce the clock gate before each old
-  controller starts, and discard queued detector deliveries from before the
-  rollback. Migration 028 rewrites no rows, but validating a `CHECK` scans `mitigations`
-  and blocks all use of the table until it finishes; `lock_timeout` bounds only
-  the wait for the lock. Keep the stop inside the remaining lease. Follow
-  [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300), which also lists
-  what changes with holds off.
-- **Verify a signed release before installing it.** Releases now publish
-  `prefixd-release-manifest.json` and its Sigstore bundle. The install contract
-  refuses a missing manifest or signature, a tag or commit mismatch, a changed
-  image digest and a platform mismatch; there is no unsigned fallback. Releases
-  through 0.29.1 have no manifest, so follow the instructions that shipped with
-  them. See [Verify a signed release](docs/how-to/upgrading.md#verify-a-signed-release).
-- **Compose installs a release, not moving main builds.** The controller,
-  initializer and dashboard defaults in `docker-compose.yml` now name the
-  release tag, and `scripts/release-prepare.sh` moves them with each version.
-  A deployment that intentionally follows main must set `PREFIXD_IMAGE` and
-  `PREFIXD_DASHBOARD_IMAGE` to the `main` tags before pulling; otherwise it
-  moves to the release pinned in this checkout. See
+- **Verify the signed release before installing it.** Releases now publish
+  `prefixd-release-manifest.json` and its Sigstore bundle, with no unsigned
+  fallback. Verify the signature and digests first, then install by digest.
+  Releases through 0.29.1 have no manifest. See
+  [Verify a signed release](docs/how-to/upgrading.md#verify-a-signed-release).
+- **Upgrade rustbgpd to v0.88.0 first, while 0.29.1 keeps running.** Startup
+  refuses v0.87.0 and older, and migration 028 runs before the version check.
+  Finish every preparation step before the first speaker restart, including
+  `rustbgpd --check` and `rbgp` script updates for `--json --json-version 2`. Operators with
+  Linux FIB tables (v1–4 needs a v0.87.0 hop first), scrubber diversions or an
+  RPKI filter have extra pre-restart steps. Wait for reconciliation before
+  upgrading prefixd. Follow [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300).
+- **Check your RPKI filter if you use blackholes.** From rustbgpd v0.87.0, the
+  speaker can rate local blackholes RPKI-Invalid and withhold them
+  (`export_policy`). Permit BLACKHOLE (`65535:666`) ahead of any Invalid deny on
+  every validating hop before restarting the speaker, then test one ban. FlowSpec
+  is unaffected. See [RPKI filters](docs/reference/speaker-backends.md#router-and-speaker-requirements).
+- **Check `prefixd.yaml` before stopping 0.29.1.** Remove
+  `timers.quiet_period_after_withdraw_seconds`, which 0.30.0 now refuses at
+  startup, reload and `--check`. Run the 0.30.0 binary's `prefixd --check`
+  before stopping controllers.
+- **Compose installs a release, not moving `main` builds.** `docker-compose.yml`
+  now pins the release tag and auxiliary image digests, and adds a `/v1/ready`
+  healthcheck to both controller profiles. Set `PREFIXD_IMAGE` to
+  `ghcr.io/lance0/prefixd:main` and `PREFIXD_DASHBOARD_IMAGE` to
+  `ghcr.io/lance0/prefixd-dashboard:main` to keep tracking main, or override the
+  healthcheck for `http.tls` or a custom port. See
   [Compose release pins and healthchecks](docs/how-to/upgrading.md#compose-release-pins-and-healthchecks).
-  The nginx, PostgreSQL, Prometheus and Grafana services are now versioned
-  digest pins; use a Compose override file for another build. Both controller
-  profiles add a `/v1/ready` healthcheck; override it if you enable `http.tls`
-  or change `http.listen`.
-- **Unknown configuration keys.** Startup and reload now log `unknown
-  configuration key ignored`. The warning and `prefixd --check` no longer
-  promise rejection in the next release. [Validation rules](docs/reference/configuration.md#unknown-keys)
-  are unchanged.
-- **Check sign-in log alerts.** Repeated directory sign-in failures before
-  token validation now share a warning per reason each minute. The separate
-  `ignored unusable SSO issuer signing keys` warning has its own minute window.
-  Use [`suppressed`](docs/how-to/upgrading.md#sign-in-failure-warnings) to see
-  how many failures went unreported between warnings.
-
-- **`prefixdctl` exit codes now distinguish failure kinds.** 0 is success,
-  1 any other failure, 2 invalid usage, 3 a failure sending a request or
-  waiting for response headers, or reading a successful response body the
-  command needs (including a connection failure, timeout or redirect failure),
-  4 a 401 or 403 response, 5 a 404 response, and 6 a 400 or 422 response. Once
-  a response status arrives, it decides the exit code even if an error body is
-  cut off; a successful response whose body the command does not use still
-  exits 0. `update check` still exits 1 for every failure. Scripts that tested
-  for exactly 1 on a transport failure or a 400, 401, 403, 404 or 422 response
-  must use the new code. See
+- **Stop every controller on the database for migration 028 (one-way).** Leave
+  the speaker running, take a final backup, then start 0.30.0 and wait for
+  readiness before starting standbys. Validating a `CHECK` scans `mitigations`
+  under `ACCESS EXCLUSIVE`; count the whole stop, backup and scan against the
+  remaining lease. To downgrade, restore that backup into a separate database,
+  then follow the [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291)
+  procedure. See [v0.29.1 → 0.30.0](docs/how-to/upgrading.md#v0291--0300).
+- **Give nginx or your proxy matching API timeouts.** The dashboard now bounds
+  requests (60 s default; 70 s alert test; up to 290 s bulk withdraw). Add a
+  600-second read timeout on `/api/prefixd/` in custom proxy configs so large
+  bulk withdrawals are not cut off at 60 seconds. See
+  [HTTPS via nginx](docs/how-to/deployment.md#https-via-nginx-recommended-for-production).
+- **Update scripts for distinct `prefixdctl` exit codes.** Codes are now `0`
+  success, `1` other failure, `2` usage, `3` connection, timeout, redirect, TLS
+  certificate or required-body failure, `4` 401/403, `5` 404, and `6` 400/422.
+  `update check` and `rollback` never use `3`–`6`. See
   [exit codes](docs/reference/cli.md#exit-codes).
-- **Check your RPKI filter if you use blackholes with rustbgpd 0.87.0 or
-  later.** From that version, rustbgpd can rate prefixd's blackholes
-  RPKI-Invalid. An export policy that drops Invalid routes then withholds them
-  from your routers. Permit BLACKHOLE before the Invalid deny in that policy,
-  then test one ban end to end. prefixd shows an affected blackhole as
-  `withheld` with reason `export_policy`. FlowSpec rules are not affected. See
-  [RPKI filters](docs/reference/speaker-backends.md#router-and-speaker-requirements).
+- **Detector unban holds are opt-in; review API field changes.** Holds default
+  to off; test in a lab before enabling, and accept `unban_deferred` in unban
+  clients. Even with holds off, mitigation and WebSocket JSON add
+  `unban_hold_until` and `deferred_by` (`null`), `GET /v1/config/settings`
+  replaces `quiet_period_after_withdraw_seconds` with `unban_hold_seconds`, and
+  `GET /v1/health/detail` reports `"database": "error: unavailable"` on failure.
+- **Update log alerts and `--check` matchers.** Startup and reload log
+  `unknown configuration key ignored`. `prefixd --check` prints
+  ``<file>: unknown key `<key>`; ignored`` to stderr (no next-release refusal). Repeatable
+  SSO failures, `ignored unusable SSO issuer signing keys` and `password
+  sign-in failed` warn once per minute with `suppressed` ([details](docs/how-to/upgrading.md#sign-in-failure-warnings)).
+  Alert drops log `dropping alert delivery because destination queue is
+  saturated`; unban DB errors log `detector unban storage access failed`.
+
+### Known limitations
+
+- **Standby renewal after a deferred unban.** A standby refreshes its lease
+  bound once per reconciliation interval (30 s default) without sharing bounds
+  with the active controller. If PostgreSQL fails first, it keeps the rule's
+  original TTL as its bound (up to 120 s past it at defaults; [ADR 036](docs/adr/036-unban-hold.md#5-bounds)).
+- **Unknown deferral commit during a long outage.** If a deferred-unban commit
+  times out or fails after `COMMIT` is sent, renewal lowers to the hold deadline.
+  If the commit actually rolled back and PostgreSQL stays down past that bound,
+  rustbgpd removes the rule early until the next database read restores it.
+- **Unleased rules during a hold.** GoBGP rules and unleased rustbgpd rules
+  still need a running controller to expire. If prefixd stops during a hold, a
+  deferred rule stays announced until prefixd returns or the speaker drops it,
+  even though the detector already unbanned.
+- **Speaker calls already sent.** Canceling an add or losing the controller
+  fence stops retries and later calls, but cannot recall an RPC already sent on
+  the connection. The next reconciliation pass corrects any drift.
+- **Alert ordering and restarts.** For PagerDuty and Opsgenie, a timed-out
+  `mitigation.created` request can still arrive after a resolve, and a config
+  reload resets per-destination ordering. Alerts queued in memory are lost on
+  controller restart ([current limits](docs/how-to/alerting.md#current-limits)).
+- **What was not tested.** Qualification did not test data-plane forwarding on
+  a real router, external alert providers, sign-in through a real identity
+  provider, or production-size `mitigations` scan time for migration 028.
+  Speaker, browser and interop suites still run on amd64 only.
 
 ### Security
 
@@ -110,59 +110,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **[Apply and verify a database rollback](docs/reference/cli.md#roll-back-a-database).**
   `prefixdctl rollback` compares a stopped schema 028 database with a restored
-  0.29.1 backup, reporting blockers, proposed route and access changes, and
-  rules an older alert could withdraw early. `prefixdctl rollback --commit`
-  applies the route, access, purge, sequence and audit-receipt changes
-  atomically to the restore while leaving the source read-only. Repeating it
-  after success changes nothing, and a lost commit acknowledgment reports an
-  unknown outcome instead of success or failure. `prefixdctl rollback verify`
-  checks database convergence after old startup. It reports access failures
-  even while routes are pending and rejects changes to finished diversions.
-  It warns about retired POPs without requiring their controllers to run.
-  This procedure hasn't been tested end to end with a live speaker yet. See
+  0.29.1 backup; `--commit` applies route, access, purge, sequence and
+  `rollback.apply` audit-receipt changes atomically (repeating it is a no-op; a
+  lost reply reports an unknown outcome). `rollback verify` checks convergence
+  after old startup, keeping access failures visible while routes are pending.
+  Live tests covered the control plane on rustbgpd 0.88.0 and GoBGP 4.10.0,
+  not router enforcement or fresh directory sign-in. See
   [rollback 0.30.0 to 0.29.1](docs/how-to/upgrading.md#rollback-0300-to-0291).
-- **Detector unban holds (ADR 036).** With `timers.unban_hold_seconds` or a
-  playbook `unban_hold_seconds` above zero, an unban inside the hold is
-  recorded as `unban_deferred` and the mitigation expires at the hold
-  deadline. A re-ban or operator extension clears the deferral. New audit
-  actions `unban_deferred` and `unban_deferral_cleared`, the
-  `prefixd_unbans_deferred_total{pop}` counter, and
-  `unban_hold_until`/`deferred_by` in mitigation responses make the decision
-  visible. Off by default.
-- **Account security actions are audited.** Creating or deleting a local
-  operator, changing or resetting a local password, and deleting a directory
-  account now write an audit row in the same database transaction. The actions
-  are `operator.create`, `operator.delete`, `operator.password_change` and
-  `sso_account.delete`; each records the actor, target and timestamp, and none
-  records a password, hash, session ID, directory issuer or directory subject.
-  See [account actions](docs/reference/api.md#account-actions).
-- **Signed release manifest.** Each release publishes a versioned manifest
-  binding its version, tag and source commit to the controller and dashboard
-  image index digests, linux/amd64 and linux/arm64, the tarball and SBOM
-  digests, the rustbgpd minimum and every qualified upgrade path with its
-  operator guide and one-way-migration facts. The release workflow signs it
-  keylessly as this repository's reviewed release workflow at that commit,
-  before it moves an image version tag, and the install contract verifies the
-  signature and image digests on both architectures. Install by digest from the
-  verified manifest, not by tag. See
-  [Release manifest](docs/reference/release-manifest.md).
+- **Detector unban holds (ADR 036).** `timers.unban_hold_seconds` (restart-only;
+  in `restart_required`) and playbook `unban_hold_seconds` defer unbans until
+  the hold deadline (off by default). `GET /v1/events`, Alertmanager/webhook
+  items and the Events pill add `unban_deferred`; mitigations and WebSocket
+  `mitigation_updated` add `unban_hold_until` and `deferred_by`. Adds `unban_deferred`,
+  `unban_deferral_cleared`, `superseded_deferral`, `prefixd_unbans_deferred_total{pop}`
+  and `detector unban hold exceeds a playbook TTL`.
+- **Account security actions are audited.** Local operator create (including
+  `prefixdctl operators create`, actor `prefixdctl`), delete, password change or
+  reset, and directory account delete now write `operator.create`,
+  `operator.delete`, `operator.password_change` or `sso_account.delete` in the
+  same transaction; audit failure rolls back the change. No password, hash,
+  session ID, issuer or subject is recorded ([account actions](docs/reference/api.md#account-actions)).
+- **Signed release manifest.** Releases publish `prefixd-release-manifest.json`
+  and its Sigstore bundle binding the tag, commit, amd64/arm64 image index
+  digests, tarball and SBOM digests, rustbgpd minimum and qualified upgrades.
+  The release workflow signs it before moving version tags, and the install
+  contract verifies it on both architectures ([Release manifest](docs/reference/release-manifest.md)).
 - **Check for a stable release** from Administration → Status or with
-  `prefixdctl update check`. Both compare the running controller with the
-  latest stable GitHub release and link to its notes and the
-  [upgrade steps](docs/how-to/upgrading.md#check-for-a-release).
-  Checks run only on request and install nothing.
-- **Linux arm64 images and tarball.** The `prefixd` and `prefixd-dashboard`
-  images are now one index for linux/amd64 and linux/arm64, under `main`,
-  `latest`, commit and version tags, and each release adds
-  `prefixd-linux-arm64.tar.gz`, covered by `SHA256SUMS` and built on Debian 12
-  (glibc 2.36) like the amd64 one. The amd64 names are unchanged, and
-  `image-digests.txt` records the index digests. arm64 is built natively, and CI
-  runs the all-features Rust tests and one Compose quickstart on the rustbgpd
-  profile there; the speaker, browser and router interop suites still run on
-  amd64 only.
+  `prefixdctl update check`. Both compare the running controller with the latest
+  stable GitHub release and link to its notes and
+  [upgrade steps](docs/how-to/upgrading.md#check-for-a-release). Checks run only
+  on request and install nothing.
+- **Linux arm64 images and tarball.** `prefixd` and `prefixd-dashboard` are now
+  multi-arch indexes for linux/amd64 and linux/arm64, and releases add
+  `prefixd-linux-arm64.tar.gz` (Debian 12, glibc 2.36) in `SHA256SUMS`. CI runs
+  the Rust suite and one rustbgpd Compose quickstart natively on arm64.
 
 ### Changed
 
+- **rustbgpd v0.88.0 minimum.** Startup refuses v0.87.0 and older. Compose pins
+  the v0.88.0 image digest, and the vendored speaker proto matches v0.88.0.
+  GoBGP is unaffected.
+- **`timers.quiet_period_after_withdraw_seconds` removed.** `prefixd.yaml` now
+  refuses the unused key, and `GET /v1/config/settings` exposes
+  `timers.unban_hold_seconds` instead.
+- **Distinct `prefixdctl` exit codes.** Transport, timeout, redirect, TLS
+  certificate and required-body read failures now exit `3`; HTTP 401/403 exits
+  `4`, 404 exits `5`, and 400/422 exits `6`. `update check` and `rollback` keep
+  `0`, `1` and `2` only.
+- **Unknown configuration key messages.** Startup, reload and `prefixd --check`
+  now report `unknown configuration key ignored` / `unknown key ...; ignored`
+  without promising refusal in the next release.
 - **Scheduler database waits are bounded per rule.** A slow lookup or write
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See
@@ -172,108 +169,99 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   release pins, and both controller profiles check `/v1/ready`.
 - **Dependency updates.** Controller: ecdsa 0.17.0 → 0.17.1 in both lockfiles,
   hyper-util 0.1.21 → 0.1.22, inquire 0.9.4 → 0.9.5, rcgen 0.14.10 → 0.14.12,
-  rustls-native-certs 0.8.3 → 0.8.5 and tonic-prost-build 0.14.6 → 0.14.11.
-  Dashboard: @radix-ui/react-alert-dialog 1.2.1 → 1.2.5,
-  @radix-ui/react-checkbox 1.4.1 → 1.4.5, @radix-ui/react-dialog 1.3.1 → 1.3.5,
-  @radix-ui/react-dropdown-menu 2.2.1 → 2.3.0, @radix-ui/react-label 2.1.17 →
-  2.1.20, @radix-ui/react-select 2.4.1 → 2.5.0, @radix-ui/react-slot 1.5.0 →
-  1.5.3, @radix-ui/react-tabs 1.2.1 → 1.2.5, @radix-ui/react-tooltip 1.4.1 →
-  1.5.0 and motion 15.0.2 → 15.0.3. The event details panel now reads the
-  reduced-motion setting before it first renders, so it still opens in place
-  with these versions. Development only: oxlint and @oxlint/plugins 1.97.0 →
-  1.98.0, @vitejs/plugin-react 6.3.0 → 6.3.1 and vitest 5.1.0 → 5.1.2.
+  rustls-native-certs 0.8.3 → 0.8.5, tonic-build 0.14.9 → 0.14.11 and
+  tonic-prost-build 0.14.6 → 0.14.11. Dashboard: @radix-ui/react-alert-dialog
+  1.2.1 → 1.2.5, @radix-ui/react-checkbox 1.4.1 → 1.4.5, @radix-ui/react-dialog
+  1.3.1 → 1.3.5, @radix-ui/react-dropdown-menu 2.2.1 → 2.3.0,
+  @radix-ui/react-label 2.1.17 → 2.1.20, @radix-ui/react-select 2.4.1 → 2.5.0,
+  @radix-ui/react-slot 1.5.0 → 1.5.3, @radix-ui/react-tabs 1.2.1 → 1.2.5,
+  @radix-ui/react-tooltip 1.4.1 → 1.5.0 and motion 15.0.2 → 15.0.3. Dev only:
+  oxlint and @oxlint/plugins 1.97.0 → 1.98.0, @vitejs/plugin-react 6.3.0 →
+  6.3.1 and vitest 5.1.0 → 5.1.2.
 
 ### Fixed
 
-- **A blocked database no longer gets a fresh five seconds for each step of
-  an operator withdrawal or lifetime extension.** Each bulk withdrawal item
-  has its own budget. Speaker calls and commit acknowledgments can still take
-  longer. After a storage error, check the mitigation and audit before retrying.
-- **The nginx log check supports HTTPS files.** `scripts/test-nginx-logs.sh`
-  now handles HTTPS configurations with a throwaway self-signed certificate
-  and needs `openssl` for them.
-- **PagerDuty and Opsgenie incidents no longer reopen after they resolve.**
-  Withdrawing or expiring a mitigation stops pending `mitigation.created` retries
-  for that mitigation at each destination, and a resolve waits for a trigger
-  request already in flight before it sends. Chat and generic destinations keep
-  both messages unchanged. A timed-out trigger request may still arrive at the
-  provider after the resolve, and a configuration reload starts fresh ordering;
-  see [current limits](docs/how-to/alerting.md#current-limits).
-- **Dashboard dialogs recover when a request gets no answer.** Dashboard API
-  requests use a 60-second default deadline, 60 seconds plus 3 seconds per
-  target, up to 290 seconds, for bulk withdrawal, and 70 seconds for alert
-  destination tests. A single or bulk withdrawal that passes its deadline
-  reports an unknown outcome instead of failed or withdrawn, re-enables Cancel
-  and retry, and lets the operator close the dialog. A create or extend that
-  times out or gets a 502/504 from a proxy prints an unknown outcome because
-  the rule may already have been changed; other dialogs that block closing
-  while saving also recover.
-- **Bulk withdraw shows its targets and results.** `Withdraw selected (N)`
-  lists each target's scope, action and expiry when the dialog opens and marks
-  changes after a refresh. You can retry failed or unanswered targets with the
-  original reason. The dashboard skips targets that are no longer active and
-  reports them separately from local completions after the dialog closes.
-  Local completion does not verify router convergence or traffic filtering.
-- **An unban event ID is decided once.** The stored decision is checked again
-  inside the commit transaction. A resend that overlaps a commit still landing
-  now answers from that decision instead of making a second one, which could
-  have withdrawn a newer ban.
-- **Losing the controller fence stops unbans, expiry and repair passes already in
-  progress,** even if the same controller has taken the fence back. They save no
-  new withdrawal, and a stale unban answers `503` without completing a
-  withdrawal or recording an event outcome.
-- **A controller that loses the fence and takes it back no longer acts on what it
-  read before.** It could restore a blackhole that another controller had
-  withdrawn, or delete a newer rule with the same match. Every FlowSpec and
-  blackhole add and delete, and every withdrawal's completion, now checks that
-  the fence was held without a break since the change was decided. A call in
-  flight is canceled when the fence is lost. A request already handed to the
-  connection can still reach the speaker, and the next pass corrects it.
-  Adding and renewing a scrubber diversion is checked the same way, right
-  before each request is sent. Deleting one is not, because the delete names
-  the exact rule and revision. A new mitigation, a ban that extends one and
-  every scrubber diversion change are checked again right before they are
-  saved, so one that waited in the database past the loss is not stored and
-  the request answers `503`.
-- **A scrubber diversion that expires during a pass no longer disarms its
-  profile.** It was counted as a failure, which stopped the profile and
-  withdrew healthy diversions on it. The expired diversion now leaves through
-  its own withdrawal and the rest keep running.
-- **No add is started at or after its mitigation's expiry.** New rules and
-  repairs, for FlowSpec and blackholes, check it after the last read and again
-  before every attempt, so a capability probe, a wait for the connection or a
-  retry can no longer carry an add past its TTL.
-- **A stalled database can no longer hold up mitigation behind an unban for
-  long.** All of an unban's reads share one five-second deadline.
-- **Alert destinations no longer delay or drop each other.** Each configured
-  destination has its own in-flight delivery queue, and an alert fans out to
-  destinations concurrently. A slow or failing destination no longer holds up
-  the other destinations, and a full destination drops only its own deliveries,
-  counted by `prefixd_alerts_dropped_total{destination}` and logged; the test
-  endpoint reports the full destination as an error for that destination.
-  The log line, counter and error for a dropped delivery never include the
-  destination's URL, token or configured name.
-- **Request IDs now cover every response and the work it starts.** A `429`
-  from the rate limiter, an early `413` for an oversized body, and a directory
-  callback refused before its session is saved now echo `x-request-id` and log
-  under it. The rate-limit warning, scrubber changes, alert delivery and the
-  API-token use stamp keep the ID of the request that caused them. A WebSocket
-  connection starts after the request ends and never holds the request span.
-- On the Mitigations page, `n` and **Mitigate now** in the command palette
-  reopen the form without clearing filters. On phones, each audit entry gives
-  the actor a full line instead of squeezing the name between columns.
-- **Failed password sign-ins are visible at the default log level.** The
-  controller warns at most once a minute, with the transport peer and a count
-  of skipped warnings. It no longer logs attempted usernames at debug level.
-- **Repeated directory sign-in requests no longer fill the log.** This
-  includes requests when SSO is off. A burst of one failure does not hide
-  another reason. Token validation, role, grant and session failures still
-  log every time.
-- **Failed directory session saves are now logged as session failures.** When
-  saving a new directory session fails after the callback, the controller logs
-  `SSO sign-in failed` with `stage=session`, `reason=session_store` and
-  `http_status` instead of `stage=request` and `reason=http_status`.
-  `SSO sign-in succeeded` is logged only after the session is saved.
+- **Bans just after a correlation window closes.** Before the next sweep, a
+  ban for the same victim and vector could return HTTP 500 and leave a stored
+  event without a mitigation. The ban now starts a new signal group immediately.
+- **A new rule that the speaker refused no longer stays active.** When another
+  injection owner already held the same FlowSpec rule or blackhole, prefixd
+  answered `409` but left its own mitigation active, although it was never
+  installed. Reconciliation then reported an error on every pass until the
+  mitigation expired. prefixd now withdraws it at once and records the reason in
+  the audit log. The other owner's rule was never changed.
+- **Database details stay out of API answers.** Generic database errors now
+  return `"The database could not complete the request; check the current state
+  before retrying."` (including batch, Alertmanager, webhook and health
+  peer-observation errors). `GET /v1/health/detail` reports
+  `"database": "error: unavailable"` and logs `database health check failed`.
+  The full database driver error is logged.
+- **Shared five-second database budget for withdrawals and extensions.** Each
+  operator withdrawal (and each bulk item) shares five seconds after acquiring
+  the lifecycle lock, reserving one second for completion. Lifetime extension
+  shares five seconds through preparation. On a preparation timeout it logs
+  `lifetime update timed out; no change saved`. Speaker calls and commit replies
+  stay outside the budget.
+- **Bounded unban reads and detached commits.** An unban's reads share one
+  five-second deadline, and its commit has a five-second deadline (`503`) that
+  a client disconnect no longer cancels. Storage errors now log
+  `detector unban storage access failed`.
+- **An unban event ID is decided once.** The stored decision is rechecked inside
+  the commit transaction, so a resend overlapping a landing commit answers from
+  that decision instead of withdrawing a newer ban.
+- **Controller fence checked across every write and speaker call.** Unbans,
+  expiry, repair, FlowSpec/blackhole mutations, withdrawal completion, and
+  scrubber adds, renewals, saves and preview now stop on any fence loss since
+  the turn began, even if reacquired. Mid-request loss returns `503`
+  (uncommitted writes, unbans, extensions, scrubber), `202` (`"announcement_outcome":
+  "unconfirmed"`), `409` (retired refusal), `200` `withdrawal failed` (bulk) or
+  `201` `withdrawal_error` (safelist); see [standby controller](docs/reference/api.md#standby-controller).
+- **Expired scrubber diversion no longer disarms its profile.** It now leaves
+  through its own withdrawal while healthy diversions keep running.
+- **No add is started at or after its mitigation's expiry.** FlowSpec and
+  blackhole adds and repairs recheck expiry after the last read and before every
+  attempt, canceling waits past the TTL.
+- **Alert destinations no longer delay or drop each other.** Each destination
+  has its own queue (`max(1, 64 / configured destinations)`), and alerts and
+  `POST /v1/config/alerting/test` fan out concurrently. A full destination drops only
+  its own deliveries, increments `prefixd_alerts_dropped_total{destination}`,
+  logs `dropping alert delivery because destination queue is saturated` and
+  reports an error in test results, never logging URLs, tokens or names.
+- **PagerDuty and Opsgenie incidents no longer reopen after resolve.**
+  Withdrawal or expiry cancels pending `mitigation.created` retries at each
+  destination, and resolves wait for an in-flight trigger. Chat and generic
+  destinations are unchanged.
+- **Dashboard dialogs recover when a request gets no answer.** API requests use
+  a 60 s default deadline (70 s alert test; 60 s plus 3 s per bulk target, up to
+  290 s). Timeouts and 502/504 proxy errors report an unknown outcome instead of
+  hanging, re-enabling Cancel, retry and close.
+- **Bulk withdraw lists targets and retries failures.** `Withdraw selected (N)`
+  shows each target's scope, action and expiry, marks refresh changes, lets you
+  retry failed or unanswered targets with the original reason, and separates
+  `No longer active` items from local completions.
+- **Request IDs cover early refusals and detached work.** Early `429` and `413`
+  responses and refused directory callbacks echo `x-request-id` and log under
+  it; rate-limit warnings, scrubber changes, alert delivery and token use stamps
+  keep the causing request's ID. WebSockets never hold the request span.
+- **Reduced motion in the event details panel.** The panel now reads the
+  reduced-motion preference before its first render so it opens in place with
+  the updated Radix dialog packages.
+- **Mitigate now shortcut and mobile audit layout.** On the Mitigations page,
+  `n` and **Mitigate now** reopen the form without clearing filters. On phones,
+  audit entries give the actor its own line.
+- **Failed password sign-ins are visible at the default log level.** Invalid
+  logins now log `password sign-in failed` at `WARN` at most once a minute with
+  `client` and `suppressed`, and no longer log `operator not found` or
+  `invalid password` with usernames at `DEBUG`.
+- **Directory sign-in warnings bounded and session saves classified.**
+  Repeatable pre-validation failures (including token exchange and when SSO is
+  off) share one warning per stage, reason and OAuth error per minute. ID token,
+  role, grant and session failures still log every time. Failed session saves
+  now log `SSO sign-in failed` with `stage=session`, `reason=session_store`
+  and, when available, `http_status`; `SSO sign-in succeeded` logs only after
+  the save commits.
+- **The nginx log check supports HTTPS files.** `scripts/test-nginx-logs.sh` now
+  handles HTTPS configs with a temporary self-signed certificate using `openssl`.
 
 ## [0.29.1] - 2026-12-14
 

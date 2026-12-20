@@ -513,18 +513,21 @@ pub async fn preview_manual_flowspec(
             failure.error.status_code(),
             FlowSpecAdmissionOutcome::Refused,
             Some(failure.check),
-            Some(failure.error.to_string()),
+            Some(failure.error.public_message()),
         ),
-        Err(failure) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            FlowSpecAdmissionOutcome::Unavailable,
-            Some(failure.check),
-            Some(if matches!(failure.check, FlowSpecAdmissionCheck::Timeout) {
-                "Admission check timed out after five seconds. No intent was saved; retry the check."
-            } else {
-                "Admission safety checks are unavailable. No intent was saved; retry the check."
-            }.into()),
-        ),
+        Err(failure) => {
+            super::log_database_error(&failure.error, "manual FlowSpec preview");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                FlowSpecAdmissionOutcome::Unavailable,
+                Some(failure.check),
+                Some(if matches!(failure.check, FlowSpecAdmissionCheck::Timeout) {
+                    "Admission check timed out after five seconds. No intent was saved; retry the check."
+                } else {
+                    "Admission safety checks are unavailable. No intent was saved; retry the check."
+                }.into()),
+            )
+        }
     };
     Ok((
         status,

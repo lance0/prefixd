@@ -1,7 +1,7 @@
 # Manual scrubber diversion
 
 Scrubber diversion is disabled by default. Global IP-target diversion uses
-guarded FlowSpec methods of rustbgpd 0.83.0 or later, prefixd's minimum. VPN
+guarded FlowSpec methods of rustbgpd 0.88.0 or later, prefixd's minimum. VPN
 diversion also requires a named VPN scope and a successful family 13/14
 probe. It redirects selected traffic for one owned host to a configured,
 same-family IP target or scrubbing VRF route target. It does not configure the
@@ -151,7 +151,7 @@ Bind `inbound-only` with `export_policy_chain` on router A and `return-only` on
 router B. Both peer lists may name the same router when it carries both legs on
 different interfaces; prefixd cannot observe interface scope, so the receipt
 must cover that topology. The released fixtures prove this export isolation on
-rustbgpd 0.83.0 and the exact return-leg bytes received by a peer.
+rustbgpd 0.88.0 and the exact return-leg bytes received by a peer.
 They do not prove that router B installs a rule without a destination: RFC 8955
 §6 and RFC 9117 validation differ by receiver. Qualify router B's acceptance,
 installed rules and counters, and precedence against an overlapping

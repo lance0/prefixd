@@ -14,9 +14,10 @@ watched host route is in an exact state at FRR:
 Anything else is "other". The RPKI steps add the rtr node's ROAs for the lab
 customer (203.0.113.0/24 and 2001:db8:113::/48, maxLength 24 and 48, AS 65010),
 so every blackhole host route is RPKI-Invalid for that origin. They check a ban
-under a speaker export chain that drops Invalid, under an FRR import policy that
-exempts BLACKHOLE from its Invalid filter, and under one that drops Invalid
-first. The receipt directory gets receipt.json, summary.md,
+under a speaker export chain that permits BLACKHOLE ahead of its Invalid deny,
+under the old order (Invalid deny first) that withholds it, under an FRR import
+policy that exempts BLACKHOLE from its Invalid filter, and under one that drops
+Invalid first. The receipt directory gets receipt.json, summary.md,
 commands.log and the raw FRR and kernel JSON of every step. Secrets are never
 written to it. This is control-plane evidence at FRR only: no packets are
 forwarded and no vendor forwarding is claimed.
@@ -50,6 +51,22 @@ ADMIN = "interop-admin"
 RBGP = ("rbgp", "-s", "http://127.0.0.1:50051", "--token-file", "/run/lab/rustbgpd.token", "-j")
 RTR = "rpki cache tcp 10.0.0.1 8282 preference 1"
 SPEAKER_ASN = 65010
+POLICY_PERMIT_BLACKHOLE_FIRST = """[[policy.definitions.reject-rpki-invalid.statements]]
+match_community = ["BLACKHOLE"]
+action = "permit"
+
+[[policy.definitions.reject-rpki-invalid.statements]]
+match_rpki_validation = "invalid"
+action = "deny"
+"""
+POLICY_INVALID_FIRST = """[[policy.definitions.reject-rpki-invalid.statements]]
+match_rpki_validation = "invalid"
+action = "deny"
+
+[[policy.definitions.reject-rpki-invalid.statements]]
+match_community = ["BLACKHOLE"]
+action = "permit"
+"""
 
 
 def family(prefix):
@@ -321,6 +338,81 @@ class BlackholeLab(Lab):
                 f"clear bgp {afi} unicast {SPEAKER_ADDRESS} soft in",
             )
 
+    def set_speaker_policy_order(self, statements):
+        """Rewrite the speaker's export policy statements in the per-run config."""
+        path = Path(self.args.speaker_config)
+        text = path.read_text()
+        for current in (POLICY_PERMIT_BLACKHOLE_FIRST, POLICY_INVALID_FIRST):
+            if current in text:
+                assert current != statements, "speaker policy already has that order"
+                assert text.count(current) == 1, "speaker policy block is not unique"
+                path.write_text(text.replace(current, statements))
+                return
+        raise AssertionError("speaker policy block not found in per-run config")
+
+    def wait_speaker_local_state(self, label, prefixes, want, seconds=60):
+        """Wait until rustbgpd holds each local route with the wanted validation state."""
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                states = {}
+                for prefix in prefixes:
+                    afi = f"{family(prefix)}_unicast"
+                    states[prefix] = {
+                        "validate_origin_65010": self.rbgp(
+                            "rpki", "validate", prefix, str(SPEAKER_ASN)
+                        ),
+                        "local_validation_state": list(
+                            find(
+                                self.rbgp("rib", "received", "0.0.0.0", "-a", afi, "-p", prefix),
+                                "validation_state",
+                            )
+                        ),
+                    }
+                if all(state["local_validation_state"] == [want] for state in states.values()):
+                    return states
+                problem = states
+            except (AssertionError, ValueError, subprocess.SubprocessError, OSError) as error:
+                problem = repr(error)
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"{label}: speaker did not reach local validation state {want}: {problem}"
+                )
+            time.sleep(1)
+
+    def wait_export_evidence(self, mitigation_id, reason, seconds=60):
+        """Wait until prefixd's export evidence reports committed or withheld."""
+        deadline = time.monotonic() + seconds
+        while True:
+            detail = self.api("GET", f"/v1/mitigations/{mitigation_id}")
+            evidence = detail.get("export_evidence") or {}
+            peers = evidence.get("peers") or []
+            warning = (evidence.get("warning") or {}).get("reason")
+            if reason is None:
+                ready = (
+                    evidence.get("status") == "observed"
+                    and bool(peers)
+                    and all(peer.get("disposition") == "committed" for peer in peers)
+                    and warning is None
+                )
+            else:
+                ready = (
+                    evidence.get("status") == "observed"
+                    and any(
+                        peer.get("disposition") == "withheld" and peer.get("reason") == reason
+                        for peer in peers
+                    )
+                    and warning == reason
+                )
+            if ready:
+                return evidence
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"mitigation {mitigation_id}: export evidence did not report "
+                    f"{reason or 'committed'}: {evidence}"
+                )
+            time.sleep(1)
+
     def rpki_filter(self, seq, present):
         """Add or remove `deny <seq> match rpki invalid` in both import route-maps."""
         for name in ROUTE_MAPS.values():
@@ -500,54 +592,83 @@ class BlackholeLab(Lab):
         caches = self.rbgp("rpki", "caches")
         (self.receipt / "rpki-speaker-caches.json").write_text(json.dumps(caches, indent=2) + "\n")
 
-        # The speaker's export chain drops RPKI-Invalid routes for the whole run
-        # (configs/rustbgpd.toml). Control: the same host route injected with an
-        # AS_PATH has an origin to validate, so the speaker withholds it.
-        control = host("203.0.113.54")
-
-        def speaker_drops_invalid():
-            self.rbgp(
-                "rib",
-                "add",
-                control,
-                "--next-hop",
-                NEXT_HOPS["ipv4"],
-                "--as-path",
-                str(SPEAKER_ASN),
-                "--communities",
-                "65010:666,BLACKHOLE",
+        # Rustbgpd 0.87.0 and later validate prefixd's empty-AS_PATH blackholes
+        # against its own AS. The lab speaker permits BLACKHOLE ahead of its
+        # Invalid deny, so these Invalid routes still reach FRR as discard.
+        def permit_blackhole():
+            ids = [self.blackhole(v, 600) for v in victims]
+            speaker = self.wait_speaker_local_state(
+                f"{self.step_no:02d}-rpki-local-validation", list(held), "invalid"
             )
-            return [self.blackhole(v, 600) for v in victims]
-
-        ids = self.bstep(
-            "rpki-speaker-drops-invalid", speaker_drops_invalid, {**held, control: "absent"}
-        )
-        # Give the control route time to be exported, if the filter let it through.
-        time.sleep(3)
-        self.wait_states(f"{self.step_no:02d}-rpki-control-withheld", {control: "absent"}, 1)
-        speaker = {}
-        for prefix in [*held, control]:
-            afi = f"{family(prefix)}_unicast"
-            speaker[prefix] = {
-                # The speaker's own VRP table for this prefix with the lab origin.
-                "validate_origin_65010": self.rbgp("rpki", "validate", prefix, str(SPEAKER_ASN)),
-                # The state it stores for the local route.
-                "local_validation_state": list(
-                    find(
-                        self.rbgp("rib", "received", "0.0.0.0", "-a", afi, "-p", prefix),
-                        "validation_state",
-                    )
-                ),
+            committed = {
+                mitigation: self.wait_export_evidence(mitigation, None) for mitigation in ids
             }
-        for prefix in held:
-            assert speaker[prefix]["local_validation_state"] == ["not_found"], speaker
-        assert speaker[control]["local_validation_state"] == ["invalid"], speaker
+            return ids, speaker, committed
+
+        ids, speaker, committed = self.bstep(
+            "rpki-speaker-permits-blackhole",
+            permit_blackhole,
+            held,
+        )
         self.steps[-1].update(
             speaker_export_chain=self.rbgp("policy", "chain", "show"),
             speaker_rpki=speaker,
             audited_add_outcomes=self.announce_outcomes(ids),
+            export_evidence=committed,
         )
-        self.rbgp("rib", "delete", control, "--allow-missing")
+
+        # Negative control: with the Invalid deny ahead of the BLACKHOLE permit,
+        # the ban is still present at the speaker, but withheld from FRR with
+        # export_policy reported by prefixd.
+        def deny_invalid_first():
+            self.set_speaker_policy_order(POLICY_INVALID_FIRST)
+            self.run("docker", "stop", self.args.speaker_container)
+            self.run("docker", "start", self.args.speaker_container)
+            speaker = self.wait_speaker_local_state(
+                f"{self.step_no:02d}-rpki-withheld-local-validation", list(held), "invalid"
+            )
+            withheld = {
+                mitigation: self.wait_export_evidence(mitigation, "export_policy")
+                for mitigation in ids
+            }
+            return speaker, withheld
+
+        speaker, withheld = self.bstep(
+            "rpki-speaker-withholds-invalid-blackhole",
+            deny_invalid_first,
+            dropped,
+            seconds=180,
+        )
+        self.wait_states(f"{self.step_no:02d}-rpki-withheld-frr", dropped, 30)
+        self.steps[-1].update(
+            speaker_export_chain=self.rbgp("policy", "chain", "show"),
+            speaker_rpki=speaker,
+            export_evidence=withheld,
+        )
+
+        def permit_blackhole_first():
+            self.set_speaker_policy_order(POLICY_PERMIT_BLACKHOLE_FIRST)
+            self.run("docker", "stop", self.args.speaker_container)
+            self.run("docker", "start", self.args.speaker_container)
+            speaker = self.wait_speaker_local_state(
+                f"{self.step_no:02d}-rpki-restored-local-validation", list(held), "invalid"
+            )
+            committed = {
+                mitigation: self.wait_export_evidence(mitigation, None) for mitigation in ids
+            }
+            return speaker, committed
+
+        speaker, committed = self.bstep(
+            "rpki-speaker-policy-restored",
+            permit_blackhole_first,
+            held,
+            seconds=180,
+        )
+        self.steps[-1].update(
+            speaker_export_chain=self.rbgp("policy", "chain", "show"),
+            speaker_rpki=speaker,
+            export_evidence=committed,
+        )
 
         # FRR validates with the speaker as origin. Its Invalid filter sits behind
         # the BLACKHOLE permit (seq 10), so blackholes are exempt from it.
@@ -596,6 +717,7 @@ def main():
         "receipt",
         "controller",
         "admin-password-file",
+        "speaker-config",
     ):
         parser.add_argument(f"--{name}", required=True)
     raise SystemExit(0 if BlackholeLab(parser.parse_args()).main() else 1)

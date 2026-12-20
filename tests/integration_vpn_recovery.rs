@@ -103,10 +103,7 @@ async fn released_vpn_postgres_fresh_controller_recovers_saved_scopes_and_withdr
     let fixture = fixture::Speaker::start().await;
     let speaker = Arc::new(fixture.connect().await);
     let version = speaker.daemon_health().await.unwrap().version.unwrap();
-    assert!(
-        matches!(version.as_str(), "0.83.0" | "0.86.0" | "0.87.0"),
-        "unqualified release {version}"
-    );
+    assert_eq!(version.as_str(), "0.88.0", "unqualified release {version}");
     let mut configured = settings(&fixture);
     let target = SpeakerTarget::from_config(&configured.bgp).unwrap();
     let binding = database
