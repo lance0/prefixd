@@ -321,6 +321,110 @@ fn check_reports_every_error_one_per_line() {
     assert!(String::from_utf8_lossy(&output.stdout).is_empty());
 }
 
+#[test]
+fn startup_and_check_use_only_the_effective_correlation_environment() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let document = format!(
+        "{SHIPPED}
+correlation:
+  webhook_adapters:
+    - name: unused
+      enabled: true
+      auth:
+        type: hmac
+        secret_env: PREFIXD_WEBHOOK_TEST_REMOVED
+        header: X-Signature
+      fields:
+        victim_ip: $.ip
+"
+    );
+    write_directory(dir, &document);
+    let output = check(dir);
+    assert!(output.status.success(), "{:?}", stderr_lines(&output));
+    let loaded = prefixd::config::AppConfig::load(dir).unwrap();
+    assert!(loaded.settings.correlation.webhook_adapters.is_empty());
+    std::fs::remove_file(dir.join("correlation.yaml")).unwrap();
+    let error = prefixd::config::AppConfig::load(dir)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("PREFIXD_WEBHOOK_TEST_REMOVED is not set"),
+        "{error}"
+    );
+    let output = check(dir);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_lines(&output)
+            .join("\n")
+            .contains("PREFIXD_WEBHOOK_TEST_REMOVED is not set")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_and_check_refuse_dangling_correlation() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    write_directory(dir, SHIPPED);
+    let path = dir.join("correlation.yaml");
+    std::fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink(dir.join("unmounted"), &path).unwrap();
+    let error = prefixd::config::AppConfig::load(dir)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("correlation.yaml"), "{error}");
+    let output = check(dir);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_lines(&output)
+            .join("\n")
+            .contains("correlation.yaml")
+    );
+    std::fs::remove_file(path).unwrap();
+    assert!(check(dir).status.success());
+}
+
+#[test]
+fn startup_and_check_use_only_the_effective_alerting_environment() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let document = format!(
+        "{SHIPPED}\nalerting:\n  destinations:\n    - type: pagerduty\n      routing_key_env: PREFIXD_TEST_UNSET_ALERT_SECRET\n"
+    );
+    write_directory(dir, &document);
+    let path = dir.join("alerting.yaml");
+    std::fs::write(&path, "destinations: []\n").unwrap();
+    let loaded = prefixd::config::AppConfig::load(dir).unwrap();
+    assert!(loaded.settings.alerting.destinations.is_empty());
+    assert_eq!(loaded.alerting_source, "alerting.yaml");
+    let output = check(dir);
+    assert!(output.status.success(), "{:?}", stderr_lines(&output));
+
+    std::fs::remove_file(&path).unwrap();
+    let error = prefixd::config::AppConfig::load(dir)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("prefixd.yaml: alerting:") && error.contains("routing_key_env"));
+    let output = check(dir);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr_lines(&output).iter().any(
+            |line| line.contains("prefixd.yaml: alerting:") && line.contains("routing_key_env")
+        )
+    );
+
+    // An unreadable replacement must not cause fallback to inline validation.
+    std::fs::create_dir(&path).unwrap();
+    let output = check(dir);
+    assert_eq!(output.status.code(), Some(1));
+    let errors = stderr_lines(&output).join("\n");
+    assert!(
+        errors.contains("alerting.yaml") && !errors.contains("routing_key_env"),
+        "{errors}"
+    );
+}
+
 /// A `chanel:` typo in an alert destination is reported under its own file and
 /// destination index; the URL beside it is never echoed.
 #[test]

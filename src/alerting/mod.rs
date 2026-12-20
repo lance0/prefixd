@@ -877,27 +877,7 @@ impl AlertingConfig {
             uuid::Uuid::new_v4()
         ));
 
-        if std::fs::symlink_metadata(path)
-            .map(|m| m.file_type().is_symlink())
-            .unwrap_or(false)
-        {
-            return Err(anyhow::anyhow!(
-                "refusing to write alerting config through symlink"
-            ));
-        }
-
-        if path.exists() {
-            let bak = path.with_extension("yaml.bak");
-            if std::fs::symlink_metadata(&bak)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                return Err(anyhow::anyhow!(
-                    "refusing to write alerting backup through symlink"
-                ));
-            }
-            std::fs::copy(path, &bak)?;
-        }
+        crate::config::backup_config(path)?;
 
         let yaml = serde_saphyr::to_string(self)?;
         let mut tmp_file = std::fs::OpenOptions::new()

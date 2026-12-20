@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
+  Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
   Map each port list to a single array of JSON integers before upgrading.
 - **Allow an unknown active count.** Update `prefixdctl` and
@@ -94,6 +96,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Reload refuses unreadable files and missing startup files** instead of
+  silently skipping them, including when the configuration volume is empty.
+  The running configuration stays unchanged. When `alerting.yaml` or
+  `correlation.yaml` replaces inline settings, startup, reload and
+  `prefixd --check` no longer require environment variables for the
+  unused inline destinations or adapters.
 - **Generic webhooks reject malformed destination ports** instead of dropping
   invalid entries and potentially applying a rule to every port on the host.
   Unbans ignore both port fields.
