@@ -3128,7 +3128,7 @@ unchanged.
       "peer_observer": true,
       "daemon_health": true,
       "blackhole": true,
-      "blackhole_lease": false,
+      "blackhole_lease": true,
       "blackhole_export": true,
       "flowspec_export": true,
       "flowspec_match": {
@@ -3198,8 +3198,9 @@ prefixes and the [amplification matches](../adr/028-amplification-matches.md).
 Each is false when absent. Manual requests can select all these components;
 playbooks select amplification components only. `detector_unleased` is true
 when enforced detector blackholes run without the injection lease
-(`blackhole.enabled`, a nonempty `blackhole.detector_sources` and
-`blackhole_lease` false): if prefixd stops while the speaker runs, they stay
+(`blackhole.enabled`, a nonempty `blackhole.detector_sources` and either
+`blackhole.leased` off or `blackhole_lease` false). Leasing FlowSpec alone
+does not change this. If prefixd stops while the speaker runs, they stay
 announced until prefixd returns or an operator withdraws them. `lease` is
 present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
@@ -4081,7 +4082,7 @@ Update queries that depend on the previous label sets when upgrading.
 | `prefixd_announcements_total` | `backend`, `status` | Successful local add (`announced`) or completed withdrawal (`withdrawn`), for FlowSpec and blackholes |
 | `prefixd_announcements_latency_seconds` | `backend` (plus histogram `le`) | Latency recorded by the successful add and withdrawal paths |
 | `prefixd_bgp_session_up` | `backend`, `peer` | Last complete peer observation: `1` for Established, `0` for another known state |
-| `prefixd_speaker_capability` | `backend`, `capability` | `1` for an available capability, `0` for unavailable or unconfirmed |
+| `prefixd_speaker_capability` | `backend`, `capability` | `1` if the backend supports the capability, `0` otherwise |
 
 The selected backend's announcement counters and histogram start at zero.
 Every metrics scrape refreshes capabilities from local adapter state without a

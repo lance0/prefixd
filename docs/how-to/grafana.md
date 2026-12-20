@@ -58,7 +58,7 @@ Monitor system health and performance:
 | HTTP Request Latency | p50/p95/p99 histogram |
 | HTTP Response Codes | 2xx/4xx/5xx breakdown |
 | Reconciliation Runs | Success/failure rates |
-| Speaker Capabilities | Available or unavailable/unconfirmed capabilities, separate from health |
+| Speaker Capabilities | Backend support, separate from current health and lease state |
 
 ### Security Dashboard
 

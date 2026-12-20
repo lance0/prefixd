@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Check speaker monitoring.** VPN family and lease capabilities now report
   backend support, not successful RPCs. [Update log filters and health
   checks](docs/how-to/upgrading.md#after-0300).
+- **Check enforced blackhole playbooks.** With no detector sources, a
+  blackhole step now passes startup validation on rustbgpd with
+  `blackhole.leased: true`, but save and reload refuse it with only FlowSpec
+  leased. With unleased blackholes enabled and detectors listed, startup
+  warns and `prefixd_blackhole_detector_unleased` reports `1` even when
+  FlowSpec is leased.
+- **Do not retry accepted VPN requests.** Preview can pass with the speaker
+  offline. Creation can save intent and return `202` for later reconciliation.
 
 ### Changed
 

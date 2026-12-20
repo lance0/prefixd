@@ -1282,8 +1282,9 @@ playbooks:
   extends the blackhole to at most now plus `max_ttl_seconds`.
 - **Startup, reload and save.** A blackhole step is refused when `enabled` is
   false or its TTL exceeds the cap. In enforced mode it is also refused
-  unless the speaker provides the rustbgpd injection lease or
-  `detector_sources` is nonempty. Dry-run mode is not gated by the lease.
+  unless `blackhole.leased` is true and the speaker supports injection
+  leases, or `detector_sources` is nonempty. Leasing FlowSpec alone does
+  not lease blackholes. Dry-run mode is not gated by the lease.
 - **Unleased detector blackholes.** Without `leased`, an enforced deployment
   with a nonempty `detector_sources` runs detector blackholes unleased.
   Startup logs a warning, health detail reports

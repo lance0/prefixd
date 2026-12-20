@@ -12,6 +12,28 @@ lease state. With leases configured, startup requires a successful lease
 listing. Update log filters to match `injection lease recovered` and
 `injection lease recovery failed`.
 
+VPN FlowSpec preview can now pass while rustbgpd is unreachable. Previously
+a failed scope probe stopped creation before saving intent. Now an enforced
+request that passes admission can return `202` with a mitigation ID and
+`announcement_outcome: "unconfirmed"`. Reconciliation can announce the rule
+when the speaker returns if the intent is still eligible. Treat `202` as
+accepted. Check the saved mitigation and speaker inventory instead of
+resubmitting. If the response was lost, look up the intent before retrying.
+
+Check enforced blackhole playbooks before upgrading:
+
+- `bgp.rustbgpd.leased_flowspec: true` does not lease blackholes. With
+  `blackhole.leased: false` and empty `blackhole.detector_sources`, saving
+  or reloading a blackhole step now fails even after FlowSpec lease recovery.
+  Enable blackhole leasing or explicitly allow the unleased detector sources.
+- With `blackhole.leased: true` and rustbgpd, a blackhole step can now pass
+  startup validation with an empty source list. Lease recovery must still
+  succeed. An empty list authorizes no detector.
+- With blackholes enabled, leasing off for blackholes and a nonempty source
+  list, startup now warns even if FlowSpec is leased. Expect
+  `speaker.detector_unleased: true` and `prefixd_blackhole_detector_unleased`
+  equal to `1`. These routes can outlive their TTL while prefixd is down.
+
 Upgrading from 0.29.1? Follow [v0.29.1 → 0.30.0](#v0291--0300). It requires
 rustbgpd v0.88.0; upgrade the speaker first. Migration 028 is one-way and needs
 every controller on the database stopped, and the controller refuses
@@ -1651,7 +1673,7 @@ a backup and verify the rollback binary against a restored copy first.
 Manual [scrubber diversion](scrubber-diversion.md) is disabled by default.
 Global IP-target diversion requires rustbgpd v0.88.0, prefixd's minimum
 speaker; VPN-scoped diversion, including redirect-to-VRF, also requires a
-configured VPN scope. An older daemon refuses the guarded RPCs; prefixd
+successful family probe. An older daemon refuses the guarded RPCs; prefixd
 never retries them through ordinary leased or unleased methods. Migration 019
 adds the `scrubber_diversions` table and its admission-revision sequence. It
 creates no rows and changes no existing mitigation; with scrubbers disabled,
@@ -3486,7 +3508,7 @@ Then check that:
   log=.prefixd/controller.log
   if (umask 077; docker compose logs "$PREFIXD_SERVICE" > "$log") &&
     grep -q 'database migrations checked' "$log"; then
-    echo "== lease"; grep -E 'injection lease recovered|injection lease recovery failed' "$log"
+    echo "== lease"; grep -E 'speaker provides the injection lease|injection lease probe failed' "$log"
     echo "== repairs"; grep -E 'repairing local (announcement|blackhole route)' "$log"
     echo "== blackholes"; grep 'blackhole route accepted by the speaker' "$log" | grep -v Unchanged
     echo "== end of log checks"
@@ -3496,11 +3518,11 @@ Then check that:
   - **Lease:** with leased rules or blackholes active before the stop, every
     start's `generation` field must be `Some(...)`. `None` means the lease had
     lapsed, and routers had no leased rule until prefixd sent them again.
-    `injection lease recovery failed` stops startup. GoBGP and
+    `injection lease probe failed` means that start could not tell. GoBGP and
     unleased deployments print no line.
   - **Repairs:** this must be empty. A warning means the speaker had lost or
     changed a rule, even if the next check shows that prefixd put it back.
-  - **Blackholes:** explain every line: the speaker did not
+  - **Blackholes:** explain every line, `Unknown` included: the speaker did not
     confirm that it still held that route. One created after the start also
     prints `Created`. One that expired during the stop is not sent again and
     prints nothing;
