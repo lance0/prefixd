@@ -1086,7 +1086,8 @@ impl ScrubberController {
     /// and a slow or failed export read are not failures: the first withdraws
     /// the row and the second degrades its evidence. `Err` applies to every row;
     /// `Standby` means that `turn` ended, and nothing more may be done in it. The
-    /// caller checks `turn` right before this, and again before it uses the result.
+    /// caller checks `turn` before this, and again before it uses the result. In
+    /// between, each save and the start of each owner's speaker writes check it.
     async fn reconcile(
         &self,
         state: &AppState,
