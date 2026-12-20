@@ -2507,12 +2507,13 @@ pending withdrawals keep their original actor, reason and operation ID and are
 not this request's completions.
 
 All covered withdrawal intents are saved in one transaction before any delete.
-Each row is locked in mitigation-ID order and rechecked against the owners read
-under the same lock, current active version, POP, speaker target and existing
-pending intent. A conflicting row is left out and named in `withdrawal_error`;
-the remaining rows are still saved. A source-only rule is skipped before its
-destination is parsed; a malformed destination on another applicable row is
-reported without stopping the others.
+Owners are checked against the active mitigations read under the lifecycle
+mutex before the transaction. The transaction then locks the covered rows in
+mitigation-ID order and rechecks the active version, POP, speaker target and
+existing pending intent. A conflicting row is left out and named in
+`withdrawal_error`; the remaining rows are still saved. A source-only rule is
+skipped before its destination is parsed; a malformed destination on another
+applicable row is reported without stopping the others.
 
 After recording commits, each saved request is finished in its own lifecycle
 lock turn, with its own five-second database budget and one bounded delete.
@@ -2520,7 +2521,9 @@ lock turn, with its own five-second database budget and one bounded delete.
 and only after all covered intents were recorded. A request reconciliation
 already completed is neither an error nor this request's completion. After the
 first failed delete, this request attempts no further deletes; saved requests
-remain pending for reconciliation.
+remain pending for reconciliation. An addition that covers many rules finishes
+them one after another, so a client may give up before the answer; saved
+withdrawals then finish through reconciliation.
 
 The response is `201` once the safelist entry is stored. `withdrawal_error` is
 present when:

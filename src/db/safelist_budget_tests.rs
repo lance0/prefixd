@@ -310,6 +310,20 @@ fn error_lines(logs: &crate::test_support::CapturedLogs) -> Vec<String> {
         .collect()
 }
 
+/// The log names each of `rows`, and no other, as left out of the batch.
+fn assert_left_out_once(logs: &crate::test_support::CapturedLogs, rows: &[&Mitigation]) {
+    let text = logs.text();
+    let left_out: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("left out of the safelist withdrawal"))
+        .collect();
+    assert_eq!(left_out.len(), rows.len(), "{text}");
+    for row in rows {
+        let id = row.mitigation_id.to_string();
+        assert!(left_out.iter().any(|line| line.contains(&id)), "{text}");
+    }
+}
+
 fn assert_single_timeout_error(
     logs: &crate::test_support::CapturedLogs,
     operation: &str,
@@ -371,6 +385,7 @@ async fn seed_active_requests(
     pool: &PgPool,
     count: usize,
     third_octet: u8,
+    binding: &crate::domain::VerifiedSpeakerBinding,
 ) -> Vec<WithdrawalRequest> {
     let repo = Repository::new(pool.clone());
     let mut requests = Vec::with_capacity(count);
@@ -382,7 +397,9 @@ async fn seed_active_requests(
             .await
             .unwrap()
             .unwrap();
-        requests.push(crate::domain::safelisted_withdrawal_request(&stored, false, None).unwrap());
+        requests.push(
+            crate::domain::safelisted_withdrawal_request(&stored, false, Some(binding)).unwrap(),
+        );
     }
     requests
 }
@@ -789,6 +806,7 @@ async fn safelist_reports_conflicting_and_malformed_rows_but_saves_and_withdraws
     .execute(&mut *blocker)
     .await
     .unwrap();
+    let (logs, _capture) = capture_timeouts();
     let app1 = app.clone();
     let call = tokio::spawn(async move { add_safelist(&app1, "203.0.113.0/24").await });
     wait_on_lock(
@@ -808,14 +826,12 @@ async fn safelist_reports_conflicting_and_malformed_rows_but_saves_and_withdraws
     assert_eq!(row_status(&pool, source_only.mitigation_id).await, "active");
     let error = body["withdrawal_error"].as_str().unwrap();
     assert!(!error.contains(&source_only.mitigation_id.to_string()));
+    assert_left_out_once(&logs, &[&conflict, &malformed]);
     assert!(
         error.contains(&conflict.mitigation_id.to_string()),
         "{error}"
     );
-    assert!(
-        error.contains("withdrawal was persisted") || error.contains("pending withdrawal"),
-        "{error}"
-    );
+    assert!(error.contains("withdrawal was persisted"), "{error}");
     assert!(
         error.contains(&malformed.mitigation_id.to_string()),
         "{error}"
@@ -957,7 +973,8 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
         assert!(
             errors
                 .iter()
-                .any(|line| line.contains("add_safelist failed")),
+                .any(|line| line.contains("database request failed")
+                    && line.contains("add_safelist")),
             "{text}"
         );
         assert_ne!(errors[0], errors[1], "{text}");
@@ -1130,6 +1147,7 @@ async fn safelist_skips_scheduler_pending_withdrawal_and_keeps_its_identity() {
     let (status, body) = safe_result;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert!(response_ids(&body).is_empty(), "{body}");
+    assert!(body.get("withdrawal_error").is_none(), "{body}");
     assert_eq!(row_status(&pool, row.mitigation_id).await, "withdrawn");
     let stored_requests: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT operation_id, actor, reason FROM withdrawal_requests
@@ -1159,17 +1177,32 @@ async fn safelist_batch_queries_grow_only_with_inserts_and_conflicts_are_isolate
     let single = lifecycle_pool(&pool, SAFELIST_APP).await;
     let query_pool = logging_pool(&pool).await;
     let repo = Repository::new(query_pool.clone());
-    let small = seed_active_requests(&pool, 2, 100).await;
+    let target = crate::domain::SpeakerTarget {
+        backend: "rustbgpd",
+        endpoint: "http://127.0.0.1:50051".into(),
+        namespace: "GLOBAL",
+    };
+    let binding = repo
+        .register_speaker_target(POP, &target, false)
+        .await
+        .unwrap();
+    let small = seed_active_requests(&pool, 2, 100, &binding).await;
     let (logs, guard) = capture_queries();
     let outcome = repo
         .begin_safelisted_withdrawals(&small, None)
         .await
         .unwrap();
     assert_eq!(outcome.stored.len(), 2, "{:?}", outcome.conflicts);
+    assert!(
+        outcome
+            .stored
+            .iter()
+            .all(|request| request.target_id == Some(binding.target_id()))
+    );
     assert!(outcome.conflicts.is_empty(), "{:?}", outcome.conflicts);
     let small_queries = sql_query_texts(&logs).len();
     drop(guard);
-    let large = seed_active_requests(&pool, 50, 101).await;
+    let large = seed_active_requests(&pool, 50, 101, &binding).await;
     let (logs, guard) = capture_queries();
     let outcome = repo
         .begin_safelisted_withdrawals(&large, None)
@@ -1190,8 +1223,8 @@ async fn safelist_batch_queries_grow_only_with_inserts_and_conflicts_are_isolate
             .iter()
             .filter(|statement| statement.contains("speaker_pop_bindings"))
             .count(),
-        1,
-        "binding check repeated for rows:\n{}",
+        50,
+        "every insert checks its speaker target, and nothing else does:\n{}",
         logs.text()
     );
     drop(guard);
@@ -1206,7 +1239,8 @@ async fn safelist_batch_queries_grow_only_with_inserts_and_conflicts_are_isolate
             .await
             .unwrap()
             .unwrap();
-        let request = crate::domain::safelisted_withdrawal_request(&stored, false, None).unwrap();
+        let request =
+            crate::domain::safelisted_withdrawal_request(&stored, false, Some(&binding)).unwrap();
         rows.push((stored, request));
     }
     let [
@@ -1245,7 +1279,7 @@ async fn safelist_batch_queries_grow_only_with_inserts_and_conflicts_are_isolate
     assert!(
         conflicts.contains(&(
             bad_target_stored.mitigation_id,
-            "speaker target ownership is missing or mismatched".into()
+            "mitigation or speaker target changed before withdrawal was persisted".into()
         )),
         "{conflicts:?}"
     );
@@ -1288,10 +1322,12 @@ async fn safelist_leaves_rule_with_another_active_owner() {
     );
     repo.insert_mitigation(&canonical).await.unwrap();
     repo.insert_mitigation(&expanded).await.unwrap();
+    let (logs, _capture) = capture_timeouts();
     let (status, body) = add_safelist(&app, "2001:db8::1/128").await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let error = body["withdrawal_error"].as_str().unwrap_or_default();
     assert!(error.contains("another active owner"), "{body}");
+    assert_left_out_once(&logs, &[&canonical, &expanded]);
     for owner in [&canonical, &expanded] {
         assert!(error.contains(&owner.mitigation_id.to_string()), "{body}");
         assert_eq!(row_status(&pool, owner.mitigation_id).await, "active");

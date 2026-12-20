@@ -52,7 +52,7 @@ pub struct AddSafelistResponse {
 }
 
 const NOT_WITHDRAWN: &str =
-    "an overlapping mitigation was not withdrawn; reconciliation retries it";
+    "an overlapping mitigation was not confirmed withdrawn; reconciliation retries it";
 const RECORDING_INCOMPLETE: &str = "Safelist saved; withdrawal recording incomplete. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches.";
 const LOOKUP_FAILED: &str = "overlapping mitigation lookup failed; nothing was withdrawn";
 
@@ -65,6 +65,17 @@ fn append_withdrawal_error(response: &mut AddSafelistResponse, message: &str) {
         }
         None => response.withdrawal_error = Some(message.to_string()),
     }
+}
+
+/// Name a covered row that gets no withdrawal intent, in the log and the answer.
+fn leave_out(
+    response: &mut AddSafelistResponse,
+    mitigation_id: Uuid,
+    reason: &dyn std::fmt::Display,
+) {
+    tracing::warn!(target: "prefixd::api::handlers", %mitigation_id, %reason,
+        "covered mitigation left out of the safelist withdrawal");
+    append_withdrawal_error(response, &format!("mitigation {mitigation_id}: {reason}"));
 }
 
 /// Caller holds the lifecycle mutex and has stored the entry. Verifies the
@@ -135,12 +146,10 @@ async fn record_covered_mitigations(
         let destination = match mitigation.match_criteria.dst_prefix.parse::<ipnet::IpNet>() {
             Ok(destination) => destination,
             Err(_) => {
-                append_withdrawal_error(
+                leave_out(
                     response,
-                    &format!(
-                        "mitigation {}: invalid stored destination prefix",
-                        mitigation.mitigation_id
-                    ),
+                    mitigation.mitigation_id,
+                    &"invalid stored destination prefix",
                 );
                 continue;
             }
@@ -158,18 +167,12 @@ async fn record_covered_mitigations(
         ) {
             Ok(request) => request,
             Err(error) => {
-                append_withdrawal_error(
-                    response,
-                    &format!("mitigation {}: {error}", mitigation.mitigation_id),
-                );
+                leave_out(response, mitigation.mitigation_id, &error);
                 continue;
             }
         };
         if let Err(error) = crate::domain::check_owner_in(&request, &active, now) {
-            append_withdrawal_error(
-                response,
-                &format!("mitigation {}: {error}", mitigation.mitigation_id),
-            );
+            leave_out(response, mitigation.mitigation_id, &error);
             continue;
         }
         requests.push(request);
@@ -183,13 +186,7 @@ async fn record_covered_mitigations(
     {
         Ok(outcome) => {
             for conflict in outcome.conflicts {
-                append_withdrawal_error(
-                    response,
-                    &format!(
-                        "mitigation {}: {}",
-                        conflict.mitigation_id, conflict.message
-                    ),
-                );
+                leave_out(response, conflict.mitigation_id, &conflict.message);
             }
             outcome.stored
         }
@@ -219,7 +216,6 @@ async fn finish_recorded_mitigations(
         Completed(Uuid),
         Settled,
         Failed,
-        Interrupted,
     }
     for request in requests {
         if turn.ensure().is_err() {
@@ -229,7 +225,7 @@ async fn finish_recorded_mitigations(
         let outcome = {
             let _mitigation_guard = state.mitigation_lock.lock().await;
             if turn.ensure().is_err() {
-                Completion::Interrupted
+                Completion::Failed
             } else {
                 match super::withdrawal_repo(state) {
                     Err(error) => {
@@ -270,7 +266,7 @@ async fn finish_recorded_mitigations(
         match outcome {
             Completion::Completed(id) => response.withdrawn_mitigation_ids.push(id),
             Completion::Settled => {}
-            Completion::Failed | Completion::Interrupted => {
+            Completion::Failed => {
                 append_withdrawal_error(response, NOT_WITHDRAWN);
                 break;
             }
@@ -367,9 +363,7 @@ pub async fn add_safelist(
             if matches!(error, PrefixdError::Standby) {
                 return Err(error.status_code());
             }
-            if !matches!(error, PrefixdError::DatabaseBudgetExceeded) {
-                tracing::error!(target: "prefixd::api::handlers", error = %error, "add_safelist failed");
-            }
+            super::log_server_error(&error, "add_safelist");
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
         tracing::info!(target: "prefixd::api::handlers", prefix = %req.prefix, operator = %operator_id, "safelist entry added");
@@ -965,6 +959,57 @@ mod tests {
         }
         assert!(fx.speaker.routes().await.is_empty());
         assert_eq!(fx.speaker.adds.load(SeqCst), 0);
+    }
+
+    /// The lifecycle lock is free between saving and finishing, so
+    /// reconciliation can complete a saved request first. That is neither an
+    /// error nor this request's completion, and the next rows still finish.
+    #[tokio::test]
+    async fn a_request_reconciliation_already_completed_is_skipped_silently() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let fx = fixture(OperationMode::Enforced);
+        let turn = fx.state.fence.begin_turn().unwrap();
+        let mut requests = Vec::new();
+        let first = blackhole("203.0.113.1", "test", OperationMode::Enforced);
+        let second = blackhole("203.0.113.2", "test", OperationMode::Enforced);
+        for victim in [&first, &second] {
+            fx.live(victim).await;
+            requests.push(
+                crate::domain::request_safelisted_withdrawal(
+                    fx.repo.as_ref(),
+                    false,
+                    victim,
+                    None,
+                    &turn,
+                )
+                .await
+                .unwrap(),
+            );
+            if requests.len() == 1 {
+                crate::scheduler::ReconciliationLoop::new(
+                    fx.state.repo.clone(),
+                    fx.state.announcer.clone(),
+                    30,
+                    false,
+                    fx.state.fence.clone(),
+                )
+                .with_app_state(fx.state.clone())
+                .reconcile()
+                .await
+                .unwrap();
+                assert_eq!(fx.status(&first).await, MitigationStatus::Withdrawn);
+            }
+        }
+        let mut response = super::AddSafelistResponse {
+            withdrawn_mitigation_ids: Vec::new(),
+            withdrawal_error: None,
+        };
+        super::finish_recorded_mitigations(&fx.state, requests, &mut response, &turn).await;
+        assert_eq!(response.withdrawal_error, None);
+        assert_eq!(response.withdrawn_mitigation_ids, [second.mitigation_id]);
+        assert_eq!(fx.speaker.deletes.load(SeqCst), 2);
     }
 
     #[tokio::test]

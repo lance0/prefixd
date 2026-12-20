@@ -26,10 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   steps.** Covered blackhole and non-host FlowSpec withdrawal intents are saved
   in one transaction before any delete, then finished one at a time, each with
   its own five-second database budget under the lifecycle lock. A conflicting or
-  malformed row is named in `withdrawal_error` without stopping the others. If
-  recording or a later delete fails, the response still returns `201` with only
-  acknowledged completions, and remaining requests stay pending for
-  reconciliation. See [Add to Safelist](docs/reference/api.md#add-to-safelist).
+  malformed row is logged and named in `withdrawal_error` without stopping the
+  others. If recording or a later delete fails, the response still returns
+  `201` with only acknowledged completions, and remaining requests stay pending
+  for reconciliation. See
+  [Add to Safelist](docs/reference/api.md#add-to-safelist).
 
 ## [0.30.0] - 2026-12-20
 

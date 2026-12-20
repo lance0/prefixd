@@ -1469,26 +1469,15 @@ impl RepositoryTrait for MockRepository {
         let mut stored = Vec::new();
         let mut conflicts = Vec::new();
         for request in requests {
-            if bindings.pops.get(&request.pop).copied() != request.target_id {
-                conflicts.push(WithdrawalConflict {
-                    mitigation_id: request.mitigation_id,
-                    message: "speaker target ownership is missing or mismatched".into(),
-                });
-                continue;
-            }
-            if withdrawals
+            let message = if withdrawals
                 .iter()
                 .any(|row| row.mitigation_id == request.mitigation_id && row.completed_at.is_none())
             {
-                conflicts.push(WithdrawalConflict {
-                    mitigation_id: request.mitigation_id,
-                    message: "mitigation already has a pending withdrawal".into(),
-                });
-                continue;
-            }
-            if withdrawals
-                .iter()
-                .any(|row| row.mitigation_id == request.mitigation_id)
+                "mitigation already has a pending withdrawal"
+            } else if bindings.pops.get(&request.pop).copied() != request.target_id
+                || withdrawals
+                    .iter()
+                    .any(|row| row.mitigation_id == request.mitigation_id)
                 || !mitigations.iter().any(|m| {
                     m.mitigation_id == request.mitigation_id
                         && m.is_active()
@@ -1497,13 +1486,15 @@ impl RepositoryTrait for MockRepository {
                         && m.pop == request.pop
                 })
             {
-                conflicts.push(WithdrawalConflict {
-                    mitigation_id: request.mitigation_id,
-                    message: "mitigation changed before withdrawal was persisted".into(),
-                });
+                "mitigation or speaker target changed before withdrawal was persisted"
+            } else {
+                stored.push(request.clone());
                 continue;
-            }
-            stored.push(request.clone());
+            };
+            conflicts.push(WithdrawalConflict {
+                mitigation_id: request.mitigation_id,
+                message: message.into(),
+            });
         }
         #[cfg(test)]
         run_once(&self.before_withdrawal_commit);

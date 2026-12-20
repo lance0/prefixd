@@ -730,7 +730,8 @@ async fn check_withdrawal_owner_at(
 }
 
 /// [`check_withdrawal_owner_at`] against a snapshot the caller read under the
-/// lifecycle mutex. The commit repeats it after locking the rows.
+/// lifecycle mutex. Only the detector unban plan repeats it after locking the
+/// rows; every withdrawal repeats it before its delete.
 pub(crate) fn check_owner_in(
     request: &WithdrawalRequest,
     owners: &[Mitigation],
