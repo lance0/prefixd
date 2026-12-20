@@ -430,7 +430,9 @@ Check these on the release candidate before opening the release PR:
       build once from a clean candidate checkout:
 
       ```bash
-      docker pull ghcr.io/lance0/prefixd:0.29.1
+      git fetch origin tag v0.29.1
+      docker pull ghcr.io/lance0/prefixd@sha256:cc3d91fcdeda6567c873e6a36c5a52803b4ab19bdbd7186ffc2d429a074c3dca
+      test -z "$(git status --porcelain)" || exit 1
       export PREFIXD_IMAGE="prefixd:rollback-$(git rev-parse HEAD)"
       docker build --label "prefixd.smoke.ref=$(git rev-parse HEAD)" -t "$PREFIXD_IMAGE" .
       uv run scripts/test-rollback-live.py rustbgpd

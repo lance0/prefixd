@@ -2192,6 +2192,7 @@ routine undo step for a speaker switch.
 
 ### Rollback 0.30.0 to 0.29.1
 
+The test ran the controller binaries on the host with a local scrubber readiness stub and no dashboard.
 The live rollback test covered rustbgpd 0.88.0 and GoBGP 4.10.0. After
 `--commit`, neither speaker reannounced the withdrawn rule to the test peer.
 In separate runs without `--commit`, both speakers announced it again.

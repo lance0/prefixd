@@ -103,8 +103,10 @@ def routes(afi, safi, data):
 
 
 def updates(body):
-    withdrawn, body = read_exact(body[2:], int.from_bytes(body[:2]))
-    attrs, trailing = read_exact(body[2:], int.from_bytes(body[:2]))
+    length, body = read_exact(body, 2)
+    withdrawn, body = read_exact(body, int.from_bytes(length))
+    length, body = read_exact(body, 2)
+    attrs, trailing = read_exact(body, int.from_bytes(length))
     groups = [(False, 1, 1, withdrawn), (True, 1, 1, trailing)]
     payload = {}
     seen = set()
@@ -239,6 +241,8 @@ class Peer(threading.Thread):
     def close(self):
         self.halt.set()
         self.join(timeout=5)
+
+    def verify_closed(self):
         require(not self.is_alive() and not self.error, f"peer capture failed: {self.error}")
         with self.path.open() as stream:
             seq = 0
@@ -278,6 +282,15 @@ def rpc_victim(request):
     return rule["nlri"]["flowSpec"]["rules"][0]["ipPrefix"]["prefix"]
 
 
+def export_key(rule):
+    fields = (
+        ("afiSafi", "components", "rd")
+        if "components" in rule
+        else ("prefix", "prefixLength", "pathId")
+    )
+    return json.dumps([rule.get(field) for field in fields], sort_keys=True)
+
+
 class Recorder(grpc.GenericRpcHandler):
     """Forward every RPC to the actual speaker. Keep attempts, even failed adds."""
 
@@ -287,8 +300,7 @@ class Recorder(grpc.GenericRpcHandler):
         self.lock = threading.Lock()
         self.calls = []
         self.errors = []
-        self.in_flight = 0
-        self.closing = False
+        self.stopping = threading.Event()
         self.reject = False
         self.channel = grpc.insecure_channel(f"{SPEAKER}:50051")
         stack.callback(self.channel.close)
@@ -300,15 +312,16 @@ class Recorder(grpc.GenericRpcHandler):
         stack.callback(self.close)
 
     def close(self):
-        with self.lock:
-            self.closing = True
-            active = self.in_flight
-        require(self.server.stop(2).wait(timeout=5), "RPC recorder did not stop")
-        require(not active, f"{active} RPCs still in flight at close")
+        self.stopped = self.server.stop(2).wait(timeout=5)
+
+    def verify_closed(self):
+        require(self.stopped, "RPC recorder did not stop")
         self.check()
         with self.path.open() as stream:
-            observed = [json.loads(line)["seq"] for line in stream]
-        require(observed and observed == list(range(1, len(self.calls) + 1)), "RPC record gap")
+            observed = sorted(map(json.loads, stream), key=lambda row: row["seq"])
+        require(observed and len(observed) == len(self.calls), "RPC record gap")
+        for seq, row in enumerate(observed, 1):
+            require(row["seq"] == seq and row["status"], "missing RPC completion")
 
     def check(self):
         if self.errors:
@@ -338,63 +351,68 @@ class Recorder(grpc.GenericRpcHandler):
             self.errors.append(exc)
             raise
 
-        def forward(raw, context):
+        def tracked(raw, context):
+            with self.lock:
+                rejected = self.reject and method.name in {"DeletePath", "DeleteFlowSpec"}
+                event = {"seq": len(self.calls) + 1, "method": method.name, "fault": rejected}
+                self.calls.append(event)
+            status = "INCOMPLETE"
             try:
                 request = message_factory.GetMessageClass(method.input_type).FromString(raw)
                 data = json_format.MessageToDict(request)
-                rejected = self.reject and method.name in {"DeletePath", "DeleteFlowSpec"}
-                with self.lock:
-                    event = {"seq": len(self.calls) + 1, "method": method.name, "fault": rejected}
-                    if method.name.startswith(("Add", "Delete", "Renew")):
-                        event["request"] = data
-                    journal(self.path, **event)
-                    self.calls.append(event)
-            except Exception as exc:
-                self.errors.append(exc)
-                raise
-            if rejected:
-                context.abort(grpc.StatusCode.UNAVAILABLE, "qualification: deletion unavailable")
-            headers = [
-                (m.key, m.value) for m in context.invocation_metadata() if m.key == "authorization"
-            ]
-            timeout = min(15, context.time_remaining())
-            try:
-                if method.server_streaming:
-                    yield from self.channel.unary_stream(path)(
-                        raw, metadata=headers, timeout=timeout
+                if method.name.startswith(("Add", "Delete", "Renew")):
+                    event["request"] = data
+                if rejected:
+                    status = "UNAVAILABLE"
+                    context.abort(
+                        grpc.StatusCode.UNAVAILABLE, "qualification: deletion unavailable"
                     )
+                headers = [
+                    (m.key, m.value)
+                    for m in context.invocation_metadata()
+                    if m.key == "authorization"
+                ]
+                timeout = min(15, context.time_remaining())
+                if method.server_streaming:
+                    for row in self.channel.unary_stream(path)(
+                        raw, metadata=headers, timeout=timeout
+                    ):
+                        if not context.is_active():
+                            return
+                        yield row
                 else:
                     yield self.channel.unary_unary(path)(raw, metadata=headers, timeout=timeout)
+                if context.is_active():
+                    status = "OK"
             except grpc.RpcError as exc:
-                # These two diagnostics look up a single local key. As in
-                # export_dispositions, only the first page can report absence.
+                status = exc.code().name
+                # A first-page diagnostic may race removal of this exact local key.
                 if (
                     method.name in {"ListFlowSpecExportDispositions", "ListPathExportDispositions"}
                     and not data.get("pageToken")
                     and exc.code() == grpc.StatusCode.NOT_FOUND
                 ):
-                    journal(
-                        self.path.with_name("absent-keys.jsonl"),
-                        seq=event["seq"],
-                        method=method.name,
-                        request=data,
-                    )
-                elif method.name.startswith(("List", "Get")):
-                    self.errors.append(RuntimeError(f"{path}: {exc.code()}"))
+                    event["request"] = data
+                else:
+                    self.errors.append(RuntimeError(f"{path}: {status}"))
                 context.abort(exc.code(), exc.details())
-
-        def tracked(raw, context):
-            with self.lock:
-                if self.closing:
-                    error = RuntimeError("RPC arrived during recorder shutdown")
-                    self.errors.append(error)
-                    raise error
-                self.in_flight += 1
-            try:
-                yield from forward(raw, context)
+            except Exception as exc:
+                # context.abort raises after setting the injected failure.
+                if status == "INCOMPLETE":
+                    status = "ERROR"
+                    self.errors.append(exc)
+                raise
             finally:
+                if status == "INCOMPLETE":
+                    if not context.is_active() and context.time_remaining() > 0:
+                        status = "CANCELLED"
+                    if status != "CANCELLED" or not self.stopping.is_set():
+                        self.errors.append(RuntimeError(f"{path}: {status}"))
+                    else:
+                        event["controller_shutdown"] = True
                 with self.lock:
-                    self.in_flight -= 1
+                    event["status"] = status
+                    journal(self.path, **event)
 
         def unary(raw, context):
             [response] = tracked(raw, context)
@@ -467,6 +485,66 @@ def fixture_versions(profile, evidence):
     return images, minimum
 
 
+def register_cleanup(stack, log, kind, name, owner):
+    # Resolve a timed-out create by label and exact name, then remove by immutable ID.
+    label = f"prefixd.rollback={owner}"
+
+    def cleanup():
+        container = kind == "container"
+        flags = ["--all"] if container else []
+        field = "{{.Names}}" if container else "{{.Name}}"
+        listing = command(
+            log,
+            "docker",
+            kind,
+            "ls",
+            *flags,
+            "--no-trunc",
+            "--filter",
+            f"label={label}",
+            "--format",
+            "{{.ID}} " + field,
+            timeout=150,
+        )
+        for line in listing.splitlines():
+            identity, found = line.split(maxsplit=1)
+            if found != name:
+                continue
+            require(re.fullmatch("[0-9a-f]{64}", identity), "invalid cleanup identity")
+            args = ["docker", kind, "rm", *(["-f", "-v"] if container else []), identity]
+            journal(log, command=args)
+            result = subprocess.run(args, capture_output=True, text=True, timeout=150, check=False)
+            if result.returncode:
+                missing = (f"No such {kind}: {identity}", f"{kind} {identity} not found")
+                require(
+                    any(msg in result.stderr for msg in missing),
+                    f"could not remove {name}: {result.stderr}",
+                )
+
+    stack.callback(cleanup)
+    return label
+
+
+def check_inputs(log, revision):
+    paths = [
+        "Cargo.toml",
+        "Cargo.lock",
+        "build.rs",
+        "Dockerfile",
+        ".dockerignore",
+        "src",
+        "benches",
+        "migrations",
+        "proto",
+    ]
+    # Docker can copy even gitignored files.
+    untracked = command(log, "git", "ls-files", "--others", "--", *paths)
+    require(not untracked, f"untracked candidate build inputs: {untracked}")
+    command(log, "git", "diff", "--exit-code", "--quiet", "--", *paths)
+    command(log, "git", "diff", "--cached", "--exit-code", "--quiet", "HEAD", "--", *paths)
+    command(log, "git", "diff", "--exit-code", "--quiet", revision, "HEAD", "--", *paths)
+
+
 def binaries(work, evidence, profile):
     log = evidence / "commands.jsonl"
     tag = command(log, "git", "rev-parse", "--verify", "refs/tags/v0.29.1^{commit}")
@@ -490,35 +568,29 @@ def binaries(work, evidence, profile):
             require(revision == tag, "old image revision differs from v0.29.1")
         else:
             require(re.fullmatch("[a-f0-9]{40}", revision), "missing candidate commit label")
-            command(
-                log,
-                "git",
-                "diff",
-                "--exit-code",
-                "--quiet",
-                revision,
-                "--",
-                "Cargo.toml",
-                "Cargo.lock",
-                "build.rs",
-                "Dockerfile",
-                "src",
-                "benches",
-                "migrations",
-                "proto",
-            )
+            check_inputs(log, revision)
         # Resolve a mutable local tag only once. Copy from that exact image.
         image_id = metadata["Id"]
         manifest[name] = {"commit": revision, "image": image, "id": image_id}
         dest = work / name
         dest.mkdir()
-        cid = command(log, "docker", "create", "--network=none", image_id)
-        try:
+        with contextlib.ExitStack() as stack:
+            container = f"{evidence.name}-extract-{name}"
+            label = register_cleanup(stack, log, "container", container, evidence.name)
+            cid = command(
+                log,
+                "docker",
+                "create",
+                "--name",
+                container,
+                "--label",
+                label,
+                "--network=none",
+                image_id,
+            )
             for exe in ("prefixd", "prefixdctl"):
                 command(log, "docker", "cp", f"{cid}:/usr/local/bin/{exe}", dest / exe)
                 manifest[name][exe] = sha(dest / exe)
-        finally:
-            command(log, "docker", "rm", "-v", cid)
 
     src = work / "source"
     src.mkdir()
@@ -582,49 +654,9 @@ class Run:
     def docker(self, *args, stdin=None, private=False):
         return command(self.commands, "docker", *args, stdin=stdin, timeout=150, private=private)
 
-    def register_cleanup(self, kind, name):
-        # A timed-out create can leave an object without returning its ID.
-        # Resolve only this run's label and exact name, then remove by full ID
-        # so that replacement of the name cannot redirect cleanup.
-        label = f"prefixd.rollback={self.name}"
-
-        def cleanup():
-            container = kind == "container"
-            flags = ["--all"] if container else []
-            field = "{{.Names}}" if container else "{{.Name}}"
-            listing = self.docker(
-                kind,
-                "ls",
-                *flags,
-                "--no-trunc",
-                "--filter",
-                f"label={label}",
-                "--format",
-                "{{.ID}} " + field,
-            )
-            for line in listing.splitlines():
-                identity, found = line.split(maxsplit=1)
-                if found != name:
-                    continue
-                require(re.fullmatch("[0-9a-f]{64}", identity), "invalid cleanup identity")
-                args = ["docker", kind, "rm", *(["-f", "-v"] if container else []), identity]
-                journal(self.commands, command=args)
-                result = subprocess.run(
-                    args, capture_output=True, text=True, timeout=150, check=False
-                )
-                if result.returncode:
-                    missing = (f"No such {kind}: {identity}", f"{kind} {identity} not found")
-                    require(
-                        any(msg in result.stderr for msg in missing),
-                        f"could not remove {name}: {result.stderr}",
-                    )
-
-        self.stack.callback(cleanup)
-        return label
-
     def launch(self, role, image, options, args):
         name = f"{self.name}-{role}"
-        label = self.register_cleanup("container", name)
+        label = register_cleanup(self.stack, self.commands, "container", name, self.name)
         cid = self.docker("create", "--name", name, "--label", label, *options, image, *args)
         require(re.fullmatch("[0-9a-f]{64}", cid), "unexpected container identity")
         self.containers[role] = cid
@@ -732,7 +764,7 @@ class Run:
 
         # The bridge gateway is the receiver. No port is published. The speaker
         # has no default route and PostgreSQL isn't attached to this bridge.
-        label = self.register_cleanup("network", self.name)
+        label = register_cleanup(self.stack, self.commands, "network", self.name, self.name)
         net = self.docker(
             "network",
             "create",
@@ -1006,7 +1038,11 @@ prefixd-test = "operator"''',
         journal(self.commands, stage=stage, command=argv, database=self.db)
         with (self.out / f"{stage}.log").open("w") as log:
             self.process = subprocess.Popen(
-                argv, env=self.environment(), stdout=log, stderr=subprocess.STDOUT
+                argv,
+                env=self.environment(),
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
             )
 
         def ready():
@@ -1024,19 +1060,23 @@ prefixd-test = "operator"''',
             require(health["version"] == "0.29.1", "wrong old controller")
         self.save(stage + "-health.json", health)
 
+    def reap(self):
+        if self.process is not None:
+            self.process.kill()
+            self.process.wait(timeout=5)
+            self.process = None
+
     def stop(self):
-        if self.process is None:
-            return
         process = self.process
-        self.process = None
-        require(process.poll() is None, "controller exited before stop")
-        process.send_signal(signal.SIGINT)
         try:
+            require(process.poll() is None, "controller exited before stop")
+            self.rpc.stopping.set()
+            process.send_signal(signal.SIGINT)
             require(process.wait(timeout=30) == 0, "controller shutdown failed")
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
-            raise
+            self.process = None
+        finally:
+            self.reap()
+            self.rpc.stopping.clear()
         self.cookie = None
         self.wait(
             "no controller connections",
@@ -1474,7 +1514,9 @@ prefixd-test = "operator"''',
             # fixture fits one page; a continuation always means a partial read.
             total = int(reply.get("totalCount", 0))
             require(
-                rows and not reply.get("nextPageToken") and total in (0, len(rows)),
+                rows
+                and not reply.get("nextPageToken")
+                and (total == len(rows) or (family > 2 and not total)),
                 f"empty or partial {view}/{family}",
             )
             for item in rows:
@@ -1608,7 +1650,8 @@ prefixd-test = "operator"''',
             return [
                 call["request"]
                 for call in self.rpc.calls[self.rpc_start :]
-                if call["method"] in {"DeletePath", "DeleteFlowSpec"}
+                if call.get("status") == ("UNAVAILABLE" if failed else "OK")
+                and call["method"] in {"DeletePath", "DeleteFlowSpec"}
                 and call["fault"] == failed
                 and rpc_victim(call["request"]) == self.victims["pending"]
             ]
@@ -1662,17 +1705,22 @@ prefixd-test = "operator"''',
             },
         )
 
-    def check_capture(self):
-        # A subsequent KEEPALIVE on the same ordered stream fences earlier UPDATEs.
-        mark = time.monotonic()
-        self.wait("peer stream after shutdown", lambda: self.peer.keepalive > mark, 15)
-        changes = self.peer.events[self.wire_start :]
-        forbidden = {self.victims[k] for k in self.ended}
+    def check_control(self):
         witness = self.victims["ended"]
         require(
-            not any(e["victim"] == FOREIGN for e in self.peer.events[self.foreign_start :]),
-            "foreign UPDATE",
+            any(row["victim"] == witness for row in self.peer.snapshot()[0].values()),
+            "no-commit control missed resurrection before retry window closed",
         )
+
+    def check_capture(self):
+        with self.peer.lock:
+            changes = self.peer.events[self.wire_start :]
+            require(
+                not any(e["victim"] == FOREIGN for e in self.peer.events[self.foreign_start :]),
+                "foreign UPDATE",
+            )
+        forbidden = {self.victims[k] for k in self.ended}
+        witness = self.victims["ended"]
         seeded = {row["key"]: row for _, row in self.baseline["wire"]}
         for event in changes:
             require(
@@ -1681,7 +1729,12 @@ prefixd-test = "operator"''',
             )
         adds = []
         original = {}
+        required = set()
+        readded = set()
+        ended_keys = set()
         for i, call in enumerate(self.rpc.calls):
+            if call["status"] == "NOT_FOUND":
+                require(export_key(call["request"]) in ended_keys, "unexpected absent export key")
             if not call["method"].startswith(("Add", "Delete")):
                 continue
             victim = rpc_victim(call["request"])
@@ -1702,12 +1755,18 @@ prefixd-test = "operator"''',
                     require(age.tzinfo == datetime.UTC, "invalid GoBGP announcement time")
                     identity = request | {"path": path}
                 payload = json.dumps([call["method"], identity], sort_keys=True)
+                if self.rust and victim in forbidden:
+                    ended_keys.add(export_key(identity[0]))
                 if i < self.rpc_seed_end:
                     original[payload] = age
+                    if self.rust and victim not in forbidden:
+                        required.add(payload)
                 if i >= self.rpc_start:
                     require(payload in original, "new or changed announcement during rollback")
                     if not self.rust:
                         require(age > original[payload], "stale GoBGP announcement time")
+                    if self.rust and call["status"] == "OK":
+                        readded.add(payload)
                     adds.append(victim)
         advertised = [e["victim"] for e in changes if e["add"]]
         if self.control:
@@ -1720,10 +1779,10 @@ prefixd-test = "operator"''',
                 "ended rule announced, even transiently",
             )
         if self.rust:
-            expected = collections.Counter(
-                self.victims[k] for k, v in self.ids.items() if v in self.survivors
+            require(
+                len(required) == len(self.survivors) and required <= readded,
+                "missing leased survivor re-add",
             )
-            require(not expected - collections.Counter(adds), "missing leased survivor re-add")
         self.save(
             "capture.json",
             {
@@ -1947,7 +2006,7 @@ prefixd-test = "operator"''',
         with self.stack:
             self.services(images, expected_version)
             self.configure()
-            self.stack.callback(self.stop)
+            self.stack.callback(self.reap)
             self.start("old", "before")
             self.target = str(
                 uuid.UUID(self.sql("SELECT target_id FROM speaker_pop_bindings WHERE pop='lab1'"))
@@ -1996,12 +2055,19 @@ prefixd-test = "operator"''',
             self.rpc.reject = True
             self.start("old", "restored")
             self.retry()
+            if self.control:
+                self.check_control()
             self.verify()
             self.observe("restored", self.ended - {"ended"} if self.control else self.ended)
             if not self.control:
                 self.access_verify()
             self.stop()
-            self.check_capture()
+            # A subsequent KEEPALIVE on the same ordered stream fences earlier UPDATEs.
+            mark = time.monotonic()
+            self.wait("peer stream after shutdown", lambda: self.peer.keepalive > mark, 15)
+        self.peer.verify_closed()
+        self.rpc.verify_closed()
+        self.check_capture()
 
 
 def main():
