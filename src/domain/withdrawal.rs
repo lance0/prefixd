@@ -645,30 +645,6 @@ pub fn prepare_detector_withdrawal_at(
 /// may hold an earlier snapshot, so fetch their current row before validation.
 pub(crate) async fn persist_withdrawal_at(
     repo: &dyn RepositoryTrait,
-    request: WithdrawalRequest,
-    current: Option<&Mitigation>,
-    binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
-    fence: Option<HeldEpoch<'_>>,
-) -> Result<WithdrawalRequest> {
-    let request = prepare_withdrawal_at(repo, request, current, binding, now, fence).await?;
-    repo.begin_withdrawal(&request, fence).await
-}
-
-pub(crate) async fn persist_withdrawal_if_new_at(
-    repo: &dyn RepositoryTrait,
-    request: WithdrawalRequest,
-    current: Option<&Mitigation>,
-    binding: Option<&super::VerifiedSpeakerBinding>,
-    now: DateTime<Utc>,
-    fence: Option<HeldEpoch<'_>>,
-) -> Result<Option<WithdrawalRequest>> {
-    let request = prepare_withdrawal_at(repo, request, current, binding, now, fence).await?;
-    repo.begin_withdrawal_if_new(&request, fence).await
-}
-
-async fn prepare_withdrawal_at(
-    repo: &dyn RepositoryTrait,
     mut request: WithdrawalRequest,
     current: Option<&Mitigation>,
     binding: Option<&super::VerifiedSpeakerBinding>,
@@ -690,7 +666,7 @@ async fn prepare_withdrawal_at(
     if let Some((fence, epoch)) = fence {
         fence.ensure_epoch(epoch)?;
     }
-    Ok(request)
+    repo.begin_withdrawal(&request, fence).await
 }
 
 pub(crate) fn ownership_key(rule: &FlowSpecRule) -> String {

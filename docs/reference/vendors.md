@@ -27,7 +27,7 @@ control-plane evidence.
 | **Redirect-to-IP** | Expected | Expected | Expected | Not supported | Not supported |
 | **Reconciliation (re-announce)** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
 | **Withdraw** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Expected | Expected | Expected | Verified |
-| **TTL expiry** | Verified on vJunos; normally within about two seconds, up to one reconciliation interval late after a failed attempt ([end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
+| **TTL expiry** | Verified on vJunos with prefixd 0.30.0, up to one reconciliation interval late ([end to end](qualification/junos-end-to-end-2026-12-20.md)); newer versions normally remove a rule within about two seconds, not measured on Junos | Expected | Expected | Expected | Verified |
 | **Multiple FlowSpec rules** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
 | **Destination port matching** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
 | **Protocol matching** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |

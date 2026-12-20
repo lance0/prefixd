@@ -316,7 +316,7 @@ whole loop.
 | Hidden: `Flow-route fails validation` | The `no-validate` line is missing for that family |
 | On the router, but its counter stays 0 | The traffic does not match, or enters through the excluded interface |
 | Control address is blocked too | Not this rule. Check the route to that address |
-| A rule ends late | Expiry is normally within about two seconds; a failed attempt can take one extra [reconciliation interval](../reference/configuration.md#timers), 30 seconds by default |
+| A rule ends late | Verified on vJunos with prefixd 0.30.0: up to one reconciliation interval late; newer versions normally remove a rule within about two seconds while the controller is active (not measured on Junos) |
 
 After a rule was dropped at the limit, it does not come back by itself. See
 [what happens at the limit](../reference/vendors.md#what-happens-at-the-limit). For

@@ -524,60 +524,6 @@ fn is_detector_prefix(
 }
 
 impl MockRepository {
-    async fn begin_withdrawal_inner(
-        &self,
-        request: &WithdrawalRequest,
-        fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<(WithdrawalRequest, bool)> {
-        #[cfg(test)]
-        self.withdrawal_begin_attempts
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
-            return Err(PrefixdError::Internal("seeded intent write failure".into()));
-        }
-        let bindings = self.speaker_bindings.lock().unwrap();
-        if bindings.pops.get(&request.pop).copied() != request.target_id {
-            return Err(crate::domain::binding_mismatch());
-        }
-        let mitigations = self.mitigations.lock().unwrap();
-        let mut withdrawals = self.withdrawals.lock().unwrap();
-        // PostgreSQL checks the fence last, after its lock waits.
-        let commit = || {
-            #[cfg(test)]
-            run_once(&self.before_withdrawal_commit);
-            fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch))
-        };
-        if let Some(existing) = withdrawals
-            .iter()
-            .find(|r| r.mitigation_id == request.mitigation_id)
-        {
-            return if existing.completed_at.is_none()
-                && existing.pop == request.pop
-                && existing.target_id == request.target_id
-            {
-                commit()?;
-                Ok((existing.clone(), false))
-            } else {
-                Err(crate::error::PrefixdError::Conflict(
-                    "withdrawal already completed".into(),
-                ))
-            };
-        }
-        if !mitigations.iter().any(|m| {
-            m.mitigation_id == request.mitigation_id
-                && m.is_active()
-                && m.updated_at == request.mitigation_updated_at
-                && m.pop == request.pop
-        }) {
-            return Err(crate::error::PrefixdError::Conflict(
-                "mitigation changed before withdrawal was persisted".into(),
-            ));
-        }
-        commit()?;
-        withdrawals.push(request.clone());
-        Ok((request.clone(), true))
-    }
-
     fn detector_event_ids(&self) -> std::collections::HashSet<Uuid> {
         self.events
             .lock()
@@ -1519,16 +1465,53 @@ impl RepositoryTrait for MockRepository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest> {
-        Ok(self.begin_withdrawal_inner(request, fence).await?.0)
-    }
-
-    async fn begin_withdrawal_if_new(
-        &self,
-        request: &WithdrawalRequest,
-        fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<Option<WithdrawalRequest>> {
-        let (stored, inserted) = self.begin_withdrawal_inner(request, fence).await?;
-        Ok(inserted.then_some(stored))
+        #[cfg(test)]
+        self.withdrawal_begin_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
+            return Err(PrefixdError::Internal("seeded intent write failure".into()));
+        }
+        let bindings = self.speaker_bindings.lock().unwrap();
+        if bindings.pops.get(&request.pop).copied() != request.target_id {
+            return Err(crate::domain::binding_mismatch());
+        }
+        let mitigations = self.mitigations.lock().unwrap();
+        let mut withdrawals = self.withdrawals.lock().unwrap();
+        // PostgreSQL checks the fence last, after its lock waits.
+        let commit = || {
+            #[cfg(test)]
+            run_once(&self.before_withdrawal_commit);
+            fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch))
+        };
+        if let Some(existing) = withdrawals
+            .iter()
+            .find(|r| r.mitigation_id == request.mitigation_id)
+        {
+            return if existing.completed_at.is_none()
+                && existing.pop == request.pop
+                && existing.target_id == request.target_id
+            {
+                commit()?;
+                Ok(existing.clone())
+            } else {
+                Err(crate::error::PrefixdError::Conflict(
+                    "withdrawal already completed".into(),
+                ))
+            };
+        }
+        if !mitigations.iter().any(|m| {
+            m.mitigation_id == request.mitigation_id
+                && m.is_active()
+                && m.updated_at == request.mitigation_updated_at
+                && m.pop == request.pop
+        }) {
+            return Err(crate::error::PrefixdError::Conflict(
+                "mitigation changed before withdrawal was persisted".into(),
+            ));
+        }
+        commit()?;
+        withdrawals.push(request.clone());
+        Ok(request.clone())
     }
 
     async fn begin_safelisted_withdrawals(
@@ -1615,25 +1598,6 @@ impl RepositoryTrait for MockRepository {
             .unwrap()
             .iter()
             .find(|r| r.operation_id == operation_id && r.completed_at.is_none() && r.pop == pop)
-            .cloned())
-    }
-
-    async fn pending_withdrawal_for_mitigation(
-        &self,
-        mitigation_id: Uuid,
-        pop: Option<&str>,
-    ) -> Result<Option<WithdrawalRequest>> {
-        self.pending_ledger_available()?;
-        Ok(self
-            .withdrawals
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|r| {
-                r.mitigation_id == mitigation_id
-                    && r.completed_at.is_none()
-                    && pop.is_none_or(|pop| r.pop == pop)
-            })
             .cloned())
     }
 

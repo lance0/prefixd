@@ -524,16 +524,6 @@ pub trait RepositoryTrait: Send + Sync {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest>;
-    /// Persist one new immutable withdrawal, or return `None` when an
-    /// incomplete withdrawal already exists for the mitigation. `fence` is
-    /// checked last, after every lock wait and right before COMMIT.
-    async fn begin_withdrawal_if_new(
-        &self,
-        request: &WithdrawalRequest,
-        fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<Option<WithdrawalRequest>> {
-        Ok(Some(self.begin_withdrawal(request, fence).await?))
-    }
     /// Atomically record the requests that still match their mitigation row,
     /// POP and speaker target, locking covered rows in mitigation-ID order.
     /// A changed, already-pending or binding-conflicting row is returned in
@@ -551,14 +541,6 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         operation_id: Uuid,
         pop: &str,
-    ) -> Result<Option<WithdrawalRequest>>;
-    /// One incomplete withdrawal by mitigation ID, used by the on-time expiry
-    /// tick under the lifecycle lock so it never starts a second request or
-    /// retries a request already saved by someone else.
-    async fn pending_withdrawal_for_mitigation(
-        &self,
-        mitigation_id: Uuid,
-        pop: Option<&str>,
     ) -> Result<Option<WithdrawalRequest>>;
     /// Pending withdrawal backlog for one POP on PostgreSQL's clock: total
     /// pending, oldest age clamped at zero, and

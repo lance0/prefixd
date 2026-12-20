@@ -733,19 +733,12 @@ the first step's `ttl_seconds` and, for a blackhole step,
 `blackhole.max_ttl_seconds`. An inherited global value above a step TTL is
 accepted and warned about; the hold then lasts until expiry.
 
-While the controller is active, a separate one-second expiry tick reads this
-POP's live rows whose expiry is at or before now, excluding rows with an
-incomplete withdrawal request. Normally a rule is removed within about two
+While the active controller runs, a one-second check removes rules for this POP
+whose expiry is at or before now. Normally a rule is removed within about two
 seconds of its expiry. A running reconciliation pass, the lifecycle mutex,
-database lock and statement waits, and the speaker call or retry can still
-delay removal. A row whose expiry attempt fails in a tick is left for the next
-normal reconciliation pass rather than retried by the tick, and a failed or
-timed-out delete stops the tick and pauses ticks until that pass. A failed
-database read also pauses ticks until the next normal pass; a failed save skips
-that row and continues with the others. A ready reconciliation pass runs before
-a due tick and uses the same due-row query.
-Standby does no expiry work, and each read is bounded so PostgreSQL ends slow
-work itself.
+database lock and statement waits, and the speaker call or retry can still delay
+removal. A failed read or delete pauses the check until the next normal pass;
+a failed save leaves that row for the next pass. Standby does not check.
 
 `timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
 refused at load.

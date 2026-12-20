@@ -384,11 +384,11 @@ impl Repository {
     async fn begin_withdrawal_on(
         connection: &mut PgConnection,
         request: &WithdrawalRequest,
-    ) -> Result<(WithdrawalRequest, bool)> {
+    ) -> Result<WithdrawalRequest> {
         if let Some(inserted) = Self::insert_withdrawal_on(connection, request).await? {
-            return Ok((inserted, true));
+            return Ok(inserted);
         }
-        let existing = sqlx::query_as::<_, WithdrawalRequest>(
+        sqlx::query_as::<_, WithdrawalRequest>(
             "SELECT * FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL AND pop = $2 AND target_id IS NOT DISTINCT FROM $3",
         )
         .bind(request.mitigation_id)
@@ -400,49 +400,7 @@ impl Repository {
             crate::error::PrefixdError::Conflict(
                 "mitigation changed before withdrawal was persisted".into(),
             )
-        })?;
-        Ok((existing, false))
-    }
-
-    async fn begin_withdrawal_with_status(
-        &self,
-        request: &WithdrawalRequest,
-        fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<(WithdrawalRequest, bool)> {
-        // Bound preparation, but never cancel an in-flight COMMIT. Until then a
-        // dropped transaction records no withdrawal and the rule stays active.
-        let (tx, stored) = self
-            .prepare_write(
-                "begin_withdrawal",
-                false,
-                "withdrawal request timed out",
-                async |db| {
-                    let mut tx = db.write_transaction(5000, 5000).await?;
-                    // Operator and scheduler withdrawals obey the same lock protocol as
-                    // detector unbans and extensions, including when COMMIT outlives a caller.
-                    sqlx::query(
-                        "SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
-                    )
-                    .bind(request.mitigation_id)
-                    .execute(&mut *tx)
-                    .await?;
-                    let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
-                    Ok::<_, PrefixdError>((tx, stored))
-                },
-            )
-            .await?;
-        self.commit_prepared(
-            "begin_withdrawal",
-            CommitContext::Mitigation {
-                mitigation_id: stored.0.mitigation_id,
-                operation_id: Some(stored.0.operation_id),
-                audit_id: None,
-            },
-            tx,
-            fence,
-        )
-        .await?;
-        Ok(stored)
+        })
     }
 
     async fn update_mitigation_on(connection: &mut PgConnection, m: &Mitigation) -> Result<()> {
@@ -1355,7 +1313,7 @@ impl RepositoryTrait for Repository {
         }
         let mut requests = Vec::with_capacity(targets.len() + deferrals.len());
         for target in targets {
-            requests.push(Self::begin_withdrawal_on(&mut tx, &target.request).await?.0);
+            requests.push(Self::begin_withdrawal_on(&mut tx, &target.request).await?);
         }
         let mut deferred_ids = Vec::with_capacity(deferrals.len());
         let mut updated_rows = Vec::with_capacity(deferrals.len());
@@ -1672,16 +1630,40 @@ impl RepositoryTrait for Repository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest> {
-        Ok(self.begin_withdrawal_with_status(request, fence).await?.0)
-    }
-
-    async fn begin_withdrawal_if_new(
-        &self,
-        request: &WithdrawalRequest,
-        fence: Option<crate::fence::HeldEpoch<'_>>,
-    ) -> Result<Option<WithdrawalRequest>> {
-        let (stored, inserted) = self.begin_withdrawal_with_status(request, fence).await?;
-        Ok(inserted.then_some(stored))
+        // Bound preparation, but never cancel an in-flight COMMIT. Until then a
+        // dropped transaction records no withdrawal and the rule stays active.
+        let (tx, stored) = self
+            .prepare_write(
+                "begin_withdrawal",
+                false,
+                "withdrawal request timed out",
+                async |db| {
+                    let mut tx = db.write_transaction(5000, 5000).await?;
+                    // Operator and scheduler withdrawals obey the same lock protocol as
+                    // detector unbans and extensions, including when COMMIT outlives a caller.
+                    sqlx::query(
+                        "SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+                    )
+                    .bind(request.mitigation_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    let stored = Self::begin_withdrawal_on(&mut tx, request).await?;
+                    Ok::<_, PrefixdError>((tx, stored))
+                },
+            )
+            .await?;
+        self.commit_prepared(
+            "begin_withdrawal",
+            CommitContext::Mitigation {
+                mitigation_id: stored.mitigation_id,
+                operation_id: Some(stored.operation_id),
+                audit_id: None,
+            },
+            tx,
+            fence,
+        )
+        .await?;
+        Ok(stored)
     }
 
     async fn begin_safelisted_withdrawals(
@@ -1780,25 +1762,6 @@ impl RepositoryTrait for Repository {
         .fetch_optional(&mut *connection)
         .await?)
         }).await
-    }
-
-    async fn pending_withdrawal_for_mitigation(
-        &self,
-        mitigation_id: Uuid,
-        pop: Option<&str>,
-    ) -> Result<Option<WithdrawalRequest>> {
-        self.read_phase("pending_withdrawal_for_mitigation", async |db| {
-            let mut connection = db.bounded_read_connection().await?;
-            Ok(sqlx::query_as::<_, WithdrawalRequest>(
-                "SELECT * FROM withdrawal_requests WHERE mitigation_id = $1 \
-                 AND ($2::text IS NULL OR pop = $2) AND completed_at IS NULL LIMIT 1",
-            )
-            .bind(mitigation_id)
-            .bind(pop)
-            .fetch_optional(&mut *connection)
-            .await?)
-        })
-        .await
     }
 
     async fn withdrawal_backlog(

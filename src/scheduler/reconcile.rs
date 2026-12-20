@@ -29,7 +29,9 @@ struct ExpiryTick {
 }
 
 enum ExpiryRun<'a> {
-    FullPass,
+    FullPass {
+        failed_attempts: Option<&'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+    },
     Tick {
         failed_attempts: &'a mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
     },
@@ -371,7 +373,8 @@ impl ReconciliationLoop {
             let mut expiry_paused = false;
             let mut failed_expiry_attempts =
                 HashSet::<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>::new();
-            self.record_run().await;
+            self.record_run_with(Some(&mut failed_expiry_attempts))
+                .await;
             let mut interval = tokio::time::interval_at(
                 tokio::time::Instant::now() + self.interval,
                 self.interval,
@@ -398,7 +401,7 @@ impl ReconciliationLoop {
                     _ = interval.tick() => {
                         expiry_paused = false;
                         failed_expiry_attempts.clear();
-                        self.record_run().await;
+                        self.record_run_with(Some(&mut failed_expiry_attempts)).await;
                     }
                     // A lost lease is re-added at once, not on the next poll.
                     _ = async {
@@ -409,7 +412,7 @@ impl ReconciliationLoop {
                     } => {
                         expiry_paused = false;
                         failed_expiry_attempts.clear();
-                        self.record_run().await;
+                        self.record_run_with(Some(&mut failed_expiry_attempts)).await;
                     }
                     // Ready pass, lease, fence and shutdown branches go before this
                     // branch; a long expiry run cannot skip the next normal pass.
@@ -441,11 +444,19 @@ impl ReconciliationLoop {
         }
     }
 
+    #[cfg(test)]
     async fn record_run(&self) {
+        self.record_run_with(None).await;
+    }
+
+    async fn record_run_with(
+        &self,
+        failed_expiry_attempts: Option<&mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+    ) {
         let Ok(turn) = self.fence.begin_turn() else {
             return;
         };
-        let result = self.reconcile_in(&turn).await;
+        let result = self.reconcile_in(&turn, failed_expiry_attempts).await;
         if let Some(state) = &self.state {
             super::operations::reconciliation(state, &turn, result.is_ok());
         }
@@ -464,10 +475,14 @@ impl ReconciliationLoop {
     /// Run one reconciliation cycle (for testing)
     pub async fn reconcile(&self) -> anyhow::Result<()> {
         let turn = self.fence.begin_turn()?;
-        self.reconcile_in(&turn).await
+        self.reconcile_in(&turn, None).await
     }
 
-    async fn reconcile_in(&self, turn: &Turn) -> anyhow::Result<()> {
+    async fn reconcile_in(
+        &self,
+        turn: &Turn,
+        failed_expiry_attempts: Option<&mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+    ) -> anyhow::Result<()> {
         let export_epoch = self.state.as_ref().map(|_| turn.epoch());
         self.verified_speaker_binding()?;
         let mut failure = None;
@@ -481,7 +496,10 @@ impl ReconciliationLoop {
         // Each stage is independent; a speaker failure must not stop expiry or health updates.
         for (stage, result) in [
             ("leased intent", self.observe_leased_intent().await),
-            ("withdrawals", self.expire_mitigations().await),
+            (
+                "withdrawals",
+                self.expire_mitigations_with(failed_expiry_attempts).await,
+            ),
             (
                 "signal groups",
                 self.repo.expire_signal_groups().await.map_err(Into::into),
@@ -627,7 +645,15 @@ impl ReconciliationLoop {
         )
     }
 
+    #[cfg(test)]
     async fn expire_mitigations(&self) -> anyhow::Result<()> {
+        self.expire_mitigations_with(None).await
+    }
+
+    async fn expire_mitigations_with(
+        &self,
+        failed_attempts: Option<&mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>>,
+    ) -> anyhow::Result<()> {
         let turn = self.fence.begin_turn()?;
         let binding = self.verified_speaker_binding()?;
         let now = self.clock().now();
@@ -662,7 +688,7 @@ impl ReconciliationLoop {
                     candidates,
                     failure,
                 },
-                ExpiryRun::FullPass,
+                ExpiryRun::FullPass { failed_attempts },
             )
             .await?;
         match outcome.failure {
@@ -671,8 +697,7 @@ impl ReconciliationLoop {
         }
     }
 
-    /// One fixed expiry tick: read every due row of this POP without a cursor
-    /// and no cursor lower bound, using a bounded read.
+    /// One fixed expiry tick: read every due row of this POP with a bounded read.
     async fn expire_due_now(
         &self,
         failed_attempts: &mut HashSet<(uuid::Uuid, chrono::DateTime<chrono::Utc>)>,
@@ -726,12 +751,11 @@ impl ReconciliationLoop {
             failure,
         } = batch;
         let mut failure = failure;
-        let mut tick_failed = match mode {
-            ExpiryRun::FullPass => None,
-            ExpiryRun::Tick { failed_attempts } => Some(failed_attempts),
+        let (is_tick, mut tick_failed) = match mode {
+            ExpiryRun::FullPass { failed_attempts } => (false, failed_attempts),
+            ExpiryRun::Tick { failed_attempts } => (true, Some(failed_attempts)),
         };
         let mut pause_ticks = false;
-        let mut save_failed_ids = Vec::new();
         let mut delete_failed_id = None;
         for (id, request) in candidates {
             let _guard = match &self.state {
@@ -759,101 +783,88 @@ impl ReconciliationLoop {
                     continue;
                 }
             };
-            if let Some(failed) = tick_failed.as_deref_mut() {
-                if failed.contains(&(current.mitigation_id, current.expires_at)) {
-                    continue;
-                }
-                if current.expires_at > now {
-                    continue;
-                }
-                match repo
-                    .pending_withdrawal_for_mitigation(current.mitigation_id, pop)
-                    .await
-                {
-                    Ok(Some(_)) => continue,
-                    Ok(None) => {}
-                    Err(error @ crate::error::PrefixdError::Standby) => {
-                        return Err(error.into());
+            if is_tick {
+                if let Some(failed) = tick_failed.as_deref_mut() {
+                    if failed.contains(&(current.mitigation_id, current.expires_at)) {
+                        continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    if current.expires_at > now {
+                        continue;
+                    }
                 }
             }
-            let request = if tick_failed.is_some() {
-                let candidate = match self.expiry_request(&current) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        turn.ensure()?;
-                        let still_live = matches!(
-                            repo.get_mitigation(current.mitigation_id).await,
-                            Ok(Some(row)) if row.is_active()
-                        );
-                        if still_live && let Some(failed) = tick_failed.as_deref_mut() {
-                            failed.insert((current.mitigation_id, current.expires_at));
-                        }
-                        let _ = error;
-                        save_failed_ids.push(current.mitigation_id);
+            let request = match request {
+                Some(request) => request,
+                None => {
+                    if current.expires_at > now {
                         continue;
                     }
-                };
-                match crate::domain::persist_withdrawal_if_new_at(
-                    repo.as_ref(),
-                    candidate,
-                    Some(&current),
-                    binding,
-                    now,
-                    Some(turn.held()),
-                )
-                .await
-                {
-                    Ok(Some(stored)) => stored,
-                    Ok(None) => continue,
-                    Err(error @ crate::error::PrefixdError::Standby) => {
-                        return Err(error.into());
-                    }
-                    Err(error) => {
-                        turn.ensure()?;
-                        let still_live = matches!(
-                            repo.get_mitigation(current.mitigation_id).await,
-                            Ok(Some(row)) if row.is_active()
-                        );
-                        if still_live && let Some(failed) = tick_failed.as_deref_mut() {
-                            failed.insert((current.mitigation_id, current.expires_at));
-                        }
-                        let _ = error;
-                        save_failed_ids.push(current.mitigation_id);
-                        continue;
-                    }
-                }
-            } else {
-                match request {
-                    Some(request) => request,
-                    None if current.expires_at > now => continue,
-                    None => {
-                        let expiry = self.expiry_request(&current);
-                        let result = match expiry {
-                            Ok(request) => {
-                                crate::domain::persist_withdrawal_at(
-                                    repo.as_ref(),
-                                    request,
-                                    Some(&current),
-                                    binding,
-                                    now,
-                                    Some(turn.held()),
-                                )
-                                .await
+                    let candidate = match self.expiry_request(&current) {
+                        Ok(request) => request,
+                        Err(error) => {
+                            turn.ensure()?;
+                            if let Some(failed) = tick_failed.as_deref_mut() {
+                                failed.insert((current.mitigation_id, current.expires_at));
                             }
-                            Err(error) => Err(error),
-                        };
-                        match result {
-                            Ok(request) => request,
-                            Err(error @ crate::error::PrefixdError::Standby) => {
-                                return Err(error.into());
-                            }
-                            Err(error) => {
-                                turn.ensure()?;
+                            if is_tick {
+                                tracing::warn!(
+                                    mitigation_id = %current.mitigation_id,
+                                    error = %error,
+                                    "expiry tick: withdrawal request save failed; skipping row until the next pass"
+                                );
+                            } else {
                                 failure = Some(error.into());
+                            }
+                            continue;
+                        }
+                    };
+                    let sent_operation_id = candidate.operation_id;
+                    let sent_requested_micros = candidate.requested_at.timestamp_micros();
+                    let deferred = current.deferred_by.is_some();
+                    match crate::domain::persist_withdrawal_at(
+                        repo.as_ref(),
+                        candidate,
+                        Some(&current),
+                        binding,
+                        now,
+                        Some(turn.held()),
+                    )
+                    .await
+                    {
+                        Ok(stored) => {
+                            // Only the scheduler saves a normal expiry request,
+                            // but a deferred unban reuses its operation ID and
+                            // the detector unban route can save that request
+                            // after the hold deadline. Compare the request time
+                            // (PostgreSQL stores microseconds) as well.
+                            let other_request = is_tick
+                                && (stored.operation_id != sent_operation_id
+                                    || (deferred
+                                        && stored.requested_at.timestamp_micros()
+                                            != sent_requested_micros));
+                            if other_request {
                                 continue;
                             }
+                            stored
+                        }
+                        Err(error @ crate::error::PrefixdError::Standby) => {
+                            return Err(error.into());
+                        }
+                        Err(error) => {
+                            turn.ensure()?;
+                            if let Some(failed) = tick_failed.as_deref_mut() {
+                                failed.insert((current.mitigation_id, current.expires_at));
+                            }
+                            if is_tick {
+                                tracing::warn!(
+                                    mitigation_id = %current.mitigation_id,
+                                    error = %error,
+                                    "expiry tick: withdrawal request save failed; skipping row until the next pass"
+                                );
+                            } else {
+                                failure = Some(error.into());
+                            }
+                            continue;
                         }
                     }
                 }
@@ -920,19 +931,11 @@ impl ReconciliationLoop {
             }
         }
         turn.ensure()?;
-        if tick_failed.is_some() {
-            if let Some(mitigation_id) = delete_failed_id {
-                tracing::warn!(
-                    mitigation_id = %mitigation_id,
-                    save_failed_ids = ?save_failed_ids,
-                    "expiry tick: withdrawal request saved but delete unconfirmed; pausing on-time expiry until the next pass"
-                );
-            } else if !save_failed_ids.is_empty() {
-                tracing::warn!(
-                    mitigation_ids = ?save_failed_ids,
-                    "expiry tick: withdrawal request save failed; skipping failed rows until the next pass"
-                );
-            }
+        if let Some(mitigation_id) = delete_failed_id {
+            tracing::warn!(
+                mitigation_id = %mitigation_id,
+                "expiry tick: withdrawal request saved but delete unconfirmed; pausing on-time expiry until the next pass"
+            );
         }
         Ok(ExpiryRunOutcome {
             failure,
@@ -8934,6 +8937,13 @@ mod tests {
         let rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(1));
         repo.insert_mitigation(&rule).await.unwrap();
         *repo.fail_withdrawal_begin.lock().unwrap() = Some(rule.mitigation_id);
+        let logs = CapturedLogs::default();
+        let _capture = capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
         let harness = start_expiry_harness(
             repo.clone(),
             speaker.clone(),
@@ -8944,6 +8954,16 @@ mod tests {
         .await;
         harness.step().await;
         assert_eq!(repo.withdrawal_begin_attempts.load(SeqCst), 1);
+        assert_eq!(
+            logs.text()
+                .matches("expiry tick: withdrawal request save failed")
+                .count(),
+            1,
+            "{}",
+            logs.text()
+        );
+        assert!(logs.text().contains(&rule.mitigation_id.to_string()));
+        assert!(logs.text().contains("seeded intent write failure"));
         assert_eq!(status(&repo, &rule).await, MitigationStatus::Active);
         harness.clock.set(start - chrono::Duration::seconds(100));
         harness.advance_tokio().await;
@@ -9045,6 +9065,54 @@ mod tests {
             1,
             "expiry tick repeated the operator's failed delete"
         );
+        assert_eq!(status(&repo, &rule).await, MitigationStatus::Active);
+        assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 1);
+        harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn expiry_tick_skips_deferred_request_saved_after_its_read() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(false);
+        let start = chrono::Utc::now();
+        let operation_id = uuid::Uuid::new_v4();
+        let mut rule = expiry_rule("192.0.2.1", start + chrono::Duration::seconds(1));
+        rule.deferred_by = Some(crate::domain::DeferredUnban {
+            operation_id,
+            event_id: uuid::Uuid::new_v4(),
+            source: "alertmanager".into(),
+            actor_type: "detector".into(),
+            actor: "alertmanager".into(),
+            reason: "Detector unban: alertmanager".into(),
+            deferred_at: start,
+        });
+        repo.insert_mitigation(&rule).await.unwrap();
+        let harness = start_expiry_harness(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            start,
+            crate::fence::fixture::fence(),
+        )
+        .await;
+        let guard = harness.state.mitigation_lock.lock().await;
+        let reads = repo.expiry_reads.load(SeqCst);
+        harness.clock.advance(chrono::Duration::seconds(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        wait_for(
+            || repo.expiry_reads.load(SeqCst) > reads,
+            "expiry tick read while waiting for the lifecycle lock",
+        )
+        .await;
+        let mut saved = crate::domain::deferred_withdrawal_request(&rule, true).unwrap();
+        saved.requested_at = start - chrono::Duration::seconds(2);
+        crate::domain::persist_withdrawal_at(repo.as_ref(), saved, Some(&rule), None, start, None)
+            .await
+            .unwrap();
+        drop(guard);
+        settle_expiry_loop().await;
+        assert_eq!(speaker.deletes.load(SeqCst), 0);
         assert_eq!(status(&repo, &rule).await, MitigationStatus::Active);
         assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 1);
         harness.stop().await;
