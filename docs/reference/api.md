@@ -3364,8 +3364,10 @@ the answer is a partial result with a `warning`. A ban that read its state befor
 a pause and a resume gets `503`; its resend is admitted.
 
 **The request.** A pause needs a JSON body with `reason`: without it the answer is
-`422`, and without a JSON content type `415`. A resume takes an optional `reason`
-and may have no body at all. A reason is nonblank text of at most 1,024 UTF-8
+`422`, and without a JSON content type `415`. A resume takes an optional `reason`,
+or is sent without a body and without a content type. A body without a JSON
+content type gets `415`; `Content-Type: application/json` with an empty body
+gets `400`. A reason is nonblank text of at most 1,024 UTF-8
 bytes without NUL, or the answer is `400`. Any other field, such as `pop`, gets
 `422`.
 

@@ -167,6 +167,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
+  in the database and answer with a database error that a retry could not fix.
 - **Repeated destination ports count once** in new detector and manual rules,
   previews and the web form. Repeats no longer use up the port limit or appear
   twice on the speaker. Events keep the list as the detector sent it. The

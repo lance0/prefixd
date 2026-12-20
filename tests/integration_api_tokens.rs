@@ -1300,6 +1300,28 @@ async fn pause_needs_an_admin_of_this_pop_in_every_auth_mode() {
     assert!(health["automation"]["reason"].is_null(), "{health}");
 
     let resume = [("authorization", admin_token.as_str())];
+    // Only a request with neither body nor content type has no reason; a body
+    // must be JSON. Neither refusal resumes.
+    for (content_type, body, expected) in [
+        (
+            None,
+            r#"{"reason":"x"}"#,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        ),
+        (Some("application/json"), "", StatusCode::BAD_REQUEST),
+    ] {
+        let mut request = Request::post(RESUME).header("authorization", admin_token.as_str());
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected, "{content_type:?} {body:?}");
+        assert!(repo.automation_control("test-pop").await.unwrap().paused);
+    }
     // A resume needs no body.
     let (status, _, body) = send(app, "POST", RESUME, &resume, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");

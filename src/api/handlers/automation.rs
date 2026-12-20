@@ -254,10 +254,10 @@ pub async fn pause_automation(
     request_body(content = ResumeAutomationRequest, description = "Optional; omit it, or send JSON with an optional reason"),
     responses(
         (status = 200, description = "Resumed and committed, or already active", body = AutomationChangeResponse),
-        (status = 400, description = "Blank or overlong reason, or a reason with NUL"),
+        (status = 400, description = "Blank or overlong reason, a reason with NUL, or `Content-Type: application/json` with an empty or malformed body"),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Admin role required"),
-        (status = 415, description = "A body that is not JSON; omit the body or send JSON"),
+        (status = 415, description = "A body without a JSON content type; omit the body or send JSON"),
         (status = 422, description = "An unknown field"),
         (status = 503, description = "Standby controller or lost fence, or the change could not be confirmed; read GET /v1/automation, then repeat")
     )
@@ -265,9 +265,31 @@ pub async fn pause_automation(
 pub async fn resume_automation(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    request: Option<Json<ResumeAutomationRequest>>,
+    request: axum::extract::Request,
 ) -> Result<Response, StatusCode> {
-    let reason = request.and_then(|Json(request)| request.reason);
+    use axum::extract::FromRequest;
+    // Only a request without a body and without a content type has no reason.
+    // Any other body must be JSON, as on every other route.
+    let (parts, body) = request.into_parts();
+    let bytes = match axum::body::Bytes::from_request(
+        axum::extract::Request::from_parts(parts.clone(), body),
+        &(),
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
+    let reason =
+        if bytes.is_empty() && !parts.headers.contains_key(axum::http::header::CONTENT_TYPE) {
+            None
+        } else {
+            let request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+            match Json::<ResumeAutomationRequest>::from_request(request, &()).await {
+                Ok(Json(request)) => request.reason,
+                Err(rejection) => return Ok(rejection.into_response()),
+            }
+        };
     change(&state, &principal, false, reason).await
 }
 

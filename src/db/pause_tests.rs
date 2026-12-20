@@ -702,6 +702,26 @@ async fn unreadable_control_row_fails_closed_everywhere() {
     let (_, health) = get(&ban.app, "/v1/health/detail").await;
     assert_eq!(health["automation"]["state"], "paused");
     assert_eq!(health["automation"]["reason"], REASON);
+
+    // A failed sample, then the late reply of an older resume: the gauge stays
+    // unknown instead of reporting the older "active".
+    let paused = Repository::new(ban.pool.clone())
+        .automation_control(POP)
+        .await
+        .unwrap();
+    let older = AutomationControl {
+        revision: paused.revision - 1,
+        ..AutomationControl::never_paused(POP)
+    };
+    crate::scheduler::operations::automation(&ban.state, &turn, None);
+    crate::scheduler::operations::automation(&ban.state, &turn, Some((&older).into()));
+    assert!(
+        !scrape().contains("prefixd_automation_paused"),
+        "{}",
+        scrape()
+    );
+    crate::scheduler::operations::automation(&ban.state, &turn, Some((&paused).into()));
+    assert!(scrape().contains(&format!("{series}1")), "{}", scrape());
 }
 
 /// Bar 8. The row and its audit entry commit together; a repeat writes nothing;
@@ -1036,18 +1056,19 @@ async fn pause_before_a_ban_corroborates_its_group_keeps_the_group_open() {
     assert_eq!(answer["status"], "paused", "{answer}");
     is_paused("flip", outcome(&ban, "flip").await);
     assert!(!corroborated(&ban).await.0);
-    // It had joined the group before the pause; as a paused event it counts for
-    // nothing after resume.
-    let members: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM signal_group_events m JOIN events e USING (event_id)
-         WHERE e.external_event_id = 'flip'",
-    )
-    .fetch_one(&ban.pool)
-    .await
-    .unwrap();
-    assert_eq!(members, 0);
     assert_eq!(row_counts(&ban.pool).await.1, 0);
-    // A fresh signal counts for the next ban after resume.
+    // The pause decides admission, not evidence: the paused event stays in its
+    // group and counts like any other after resume.
+    let members = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM signal_group_events m JOIN events e USING (event_id)
+             WHERE e.external_event_id IN ('flip', 'flip-2')",
+        )
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(members().await, 1);
     set(&ban, false).await;
     let (_, answer) = post(&ban.app, "/v1/events", udp_event("flip-2", "203.0.113.98")).await;
     assert_eq!(
@@ -1055,6 +1076,8 @@ async fn pause_before_a_ban_corroborates_its_group_keeps_the_group_open() {
         1,
         "{answer}"
     );
+    assert_eq!(members().await, 2);
+    assert!(corroborated(&ban).await.0);
 }
 
 /// A pause of one POP holds no other POP's admissions, and a group that spans

@@ -194,8 +194,12 @@ differs.
 - **A repeated pause or resume changes nothing and writes no audit entry.**
   Section 1 asks for an audit row with every pause; a repeat is not a change, so
   the row of the first pause stands, with its time, actor and reason.
-- **A paused event counts toward no group.** A ban can join its signal group
-  before a pause commits. Storing it as `paused` removes that membership in the
-  same transaction, so it does not count for corroboration after resume.
+- **A paused event stays evidence.** A ban can join its signal group before a
+  pause commits, and storing it as `paused` leaves that membership alone. The
+  pause decides admission, not evidence: the gate keeps a paused POP's groups
+  open, and after resume the event counts like any other, as a refused event
+  does. Removing the membership would race with a membership insert still in
+  flight and leave the group's stored aggregates and its sticky flag describing
+  an event that is gone.
 - **`corroboration_met` is sticky in storage.** Every group update keeps a stored
   `true`, so a write based on an older read never clears it.

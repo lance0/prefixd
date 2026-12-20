@@ -69,6 +69,9 @@ pub(crate) struct Snapshot {
     pub backlog: Option<BacklogSample>,
     /// `None` until read, and again after a failed read: never "not paused".
     pub automation: Option<AutomationSample>,
+    /// The newest revision published in this tenure. A failed read does not
+    /// lower it, so a late older reply cannot replace a newer state.
+    automation_revision: i64,
     pub peers: Option<prometheus::GaugeVec>,
 }
 
@@ -158,10 +161,13 @@ pub(super) fn reconciliation(state: &AppState, turn: &Turn, success: bool) {
 /// that started before a pause or resume cannot replace the newer state.
 pub(crate) fn automation(state: &AppState, turn: &Turn, read: Option<AutomationSample>) {
     publish(state, turn, |snapshot, _| {
-        let stale = matches!((snapshot.automation, read), (Some(last), Some(read)) if read.revision < last.revision);
-        if !stale {
-            snapshot.automation = read;
+        if let Some(read) = read {
+            if read.revision < snapshot.automation_revision {
+                return;
+            }
+            snapshot.automation_revision = read.revision;
         }
+        snapshot.automation = read;
     });
 }
 

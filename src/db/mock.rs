@@ -1432,10 +1432,6 @@ impl RepositoryTrait for MockRepository {
             row.outcome = record;
             events.push(row);
         }
-        self.signal_group_events
-            .lock()
-            .unwrap()
-            .retain(|link| link.1 != event.event_id);
         self.paused_events
             .lock()
             .unwrap()
