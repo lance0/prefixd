@@ -388,6 +388,31 @@ async fn an_operator_withdrawal_ends_with_its_turn() {
     }
 }
 
+/// The withdrawal committed, then the turn ended. It is answered as done, and
+/// the controller that took over tells operators.
+#[tokio::test]
+async fn a_committed_withdrawal_is_answered_but_not_published_after_its_turn() {
+    for lost in [false, true] {
+        let f = api();
+        ban(&f, "b1").await;
+        let row = only_row(&f).await;
+        let mut feed = f.state.ws_broadcast.subscribe();
+        if lost {
+            *f.repo.after_withdrawal_finish.lock().unwrap() = Some(Box::new(lose(&f, true)));
+        }
+        let path = format!("/v1/mitigations/{}/withdraw", row.mitigation_id);
+        let body = json!({"operator_id": "alice", "reason": "over"});
+        let (status, answer) = post(&f, &path, &body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["status"], "withdrawn");
+        assert!(!stored(&f, row.mitigation_id).await.is_active());
+        assert_eq!(
+            std::iter::from_fn(|| feed.try_recv().ok()).count(),
+            usize::from(!lost)
+        );
+    }
+}
+
 /// Three rows at one victim, installed.
 async fn three(f: &Fixture) -> Vec<Mitigation> {
     ban(f, "b1").await;

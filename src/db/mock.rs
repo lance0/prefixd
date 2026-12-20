@@ -56,6 +56,9 @@ pub struct MockRepository {
     /// Runs right before a withdrawal completion's last fence check.
     #[cfg(test)]
     pub before_withdrawal_finish: MockHook,
+    /// Runs once the next withdrawal completion committed, before it returns.
+    #[cfg(test)]
+    pub after_withdrawal_finish: MockHook,
     /// Runs once the next admission committed, before it returns.
     #[cfg(test)]
     pub after_admission: MockHook,
@@ -358,6 +361,8 @@ impl MockRepository {
             on_safelist_read: Default::default(),
             #[cfg(test)]
             before_withdrawal_finish: Default::default(),
+            #[cfg(test)]
+            after_withdrawal_finish: Default::default(),
             #[cfg(test)]
             after_admission: Default::default(),
             #[cfg(test)]
@@ -1415,6 +1420,8 @@ impl RepositoryTrait for MockRepository {
         }
         audit.push(pending.audit_entry(mitigation));
         pending.completed_at = Some(Utc::now());
+        #[cfg(test)]
+        run_once(&self.after_withdrawal_finish);
         Ok(Some(mitigation.clone()))
     }
 

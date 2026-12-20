@@ -498,6 +498,37 @@ async fn a_reply_from_an_ended_turn_is_recorded_nowhere() {
     }
 }
 
+/// The completion committed, then the turn ended. The completion and its one
+/// audit entry stand, and this controller tells nobody about it.
+#[tokio::test]
+async fn a_completion_is_not_announced_after_its_turn() {
+    let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+    for kind in KINDS {
+        for origin in ORIGINS {
+            for lost in [false, true] {
+                let case = format!("{kind:?}, {origin}, lost {lost}");
+                let mut scene = Scene::new(kind).await;
+                scene.lease.take_readd();
+                let (row, _) = select_for_deletion(&scene, kind, origin).await;
+                if lost {
+                    let fence = scene.fence.clone();
+                    *scene.repo.after_withdrawal_finish.lock().unwrap() =
+                        Some(Box::new(move || {
+                            fence.set(false);
+                            fence.set(true);
+                        }));
+                }
+                // Whether a pass whose work is done reports the loss is open.
+                let _ = scene.a.reconcile().await;
+                assert!(scene.pending().await.is_empty(), "{case}");
+                assert_ne!(status(&scene.repo, &row).await, MitigationStatus::Active);
+                assert_eq!(scene.audit(&row).await.len(), 1, "{case}");
+                assert_eq!(scene.told.try_recv().is_ok(), !lost, "{case}");
+            }
+        }
+    }
+}
+
 /// An orphaned route is deleted only in the turn that found no owner for it. If
 /// another controller admits the same route before the delete, it stays. A
 /// delete whose reply came after the turn is not audited as this one's work.
