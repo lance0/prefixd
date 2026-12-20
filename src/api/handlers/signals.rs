@@ -138,7 +138,7 @@ pub async fn list_signal_groups(
         .repo
         .list_signal_groups(&filter, &params)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
 
     let has_more = groups.len() > limit as usize;
     if has_more {
@@ -187,20 +187,20 @@ pub async fn get_signal_group(
         .repo
         .get_signal_group(id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(super::internal_error)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let events = state
         .repo
         .list_signal_group_events(id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
 
     let mitigation_id = state
         .repo
         .find_mitigation_id_by_signal_group(id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
 
     Ok(Json(SignalGroupDetailResponse {
         group,
@@ -1822,7 +1822,7 @@ pub async fn list_cached_corroborators_handler(
         .repo
         .list_cached_corroborators(now, limit, query.source.as_deref())
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
     // When ?source= is provided, scope total + by_source to that
     // source as well so the response is internally consistent
     // (otherwise clients see a `total` that doesn't match the rows
@@ -1831,7 +1831,7 @@ pub async fn list_cached_corroborators_handler(
         .repo
         .count_cached_corroborators_by_source(now)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
     let by_source_rows: Vec<(String, u64)> = match query.source.as_deref() {
         Some(filter) => by_source_rows
             .into_iter()

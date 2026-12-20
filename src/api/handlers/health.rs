@@ -35,7 +35,7 @@ pub struct HealthResponse {
     bgp_sessions: std::collections::HashMap<String, String>,
     /// Number of active mitigations
     active_mitigations: u32,
-    /// Database connectivity status
+    /// Database connectivity status: `connected`, or `error: unavailable` with the error in the controller log
     database: String,
     /// Peer observation status (legacy field name)
     gobgp: ComponentHealth,
@@ -221,7 +221,7 @@ async fn check_health_status(
         Ok(count) => (count, "connected".to_string(), false),
         Err(e) => {
             tracing::warn!(error = %e, "database health check failed");
-            (0, format!("error: {}", e.public_message()), true)
+            (0, "error: unavailable".to_string(), true)
         }
     };
 

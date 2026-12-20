@@ -114,7 +114,7 @@ pub async fn list_audit(
             target_id: query.target_id,
         })
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
 
     let has_more = entries.len() > limit as usize;
     if has_more {
@@ -170,7 +170,7 @@ pub async fn get_stats(
         .repo
         .get_stats()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
     Ok(Json(stats))
 }
 
@@ -193,7 +193,7 @@ pub async fn list_pops(
         .repo
         .list_pops()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(super::internal_error)?;
 
     let current_pop = &state.settings.pop;
     if !pops.iter().any(|p| p.pop == *current_pop) {
@@ -293,7 +293,7 @@ pub async fn get_timeseries(
                 .await
         }
     }
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(super::internal_error)?;
 
     Ok(Json(TimeseriesResponse {
         metric: metric.to_string(),
@@ -344,7 +344,7 @@ pub async fn get_ip_history(
         state.repo.list_events_by_ip(&ip, limit),
         state.repo.list_mitigations_by_ip(&ip, limit),
     )
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    .map_err(super::internal_error)?;
 
     // Inventory lookup for customer/service context
     let inventory = state.inventory.read().await;
@@ -437,7 +437,7 @@ pub async fn generate_incident_report(
             let mitigation = match state.repo.get_mitigation(mid).await {
                 Ok(Some(m)) => m,
                 Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                Err(error) => return super::internal_error(error).into_response(),
             };
             // Source-only VPN rules have no destination target to report on.
             if mitigation.match_criteria.dst_prefix.is_empty() {
@@ -468,7 +468,7 @@ pub async fn generate_incident_report(
     let (events, mitigations) = if is_cidr {
         match state.repo.list_mitigations_by_ip(&ip, 100).await {
             Ok(mitigations) => (Vec::new(), mitigations),
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(error) => return super::internal_error(error).into_response(),
         }
     } else {
         match tokio::try_join!(
@@ -476,7 +476,7 @@ pub async fn generate_incident_report(
             state.repo.list_mitigations_by_ip(&ip, 100),
         ) {
             Ok(data) => data,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            Err(error) => return super::internal_error(error).into_response(),
         }
     };
 
@@ -499,7 +499,7 @@ pub async fn generate_incident_report(
     };
     let all_audit = match state.repo.list_audit(&audit_params).await {
         Ok(entries) => entries,
-        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(error) => return super::internal_error(error).into_response(),
     };
 
     // Build set of relevant IDs (mitigation IDs + event IDs) for filtering audit

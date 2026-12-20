@@ -3090,6 +3090,8 @@ and returns `500`. Public liveness at `/v1/health` remains available; unknown
 paths return `404` without loading a session.
 
 `mode` is the configured controller operation mode, `dry-run` or `enforced`.
+`database` is `connected`, or `error: unavailable` when the health read cannot
+reach PostgreSQL; the database error itself stays in the controller log.
 Lease states `renewal_failing` and `expired`, or `renewal_overdue: true`, make
 the top-level `status` `degraded` unless a successful intent read confirmed
 that no owned leased mitigation remains. A lost controller fence takes

@@ -116,6 +116,9 @@ fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
         Ok(value) => (status, Json(value)).into_response(),
         Err(error) => {
             let code = error.status_code();
+            if code.is_server_error() {
+                crate::api::handlers::log_database_error(&error, "scrubber operation");
+            }
             let text = if code.is_server_error() {
                 "scrubber operation could not be confirmed".into()
             } else {

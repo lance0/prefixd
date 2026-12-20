@@ -336,7 +336,7 @@ mod tests {
 
     #[test]
     fn database_errors_share_a_public_message_and_keep_display_text_for_logs() {
-        let seeded = "seeded-driver-detail-4114";
+        let seeded = "seeded-driver-detail";
         let driver = PrefixdError::Database(sqlx::Error::Protocol(seeded.into()));
         assert!(driver.to_string().contains(seeded));
         let public = driver.public_message();

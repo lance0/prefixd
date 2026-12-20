@@ -2705,10 +2705,7 @@ async fn admit_ban(
                     trace.retired.get_or_insert_with(|| message.clone());
                 }
                 let public_reason = error.public_message();
-                if matches!(
-                    error,
-                    PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded
-                ) {
+                if matches!(error, PrefixdError::Database(_)) {
                     database_rule_failures.push(error.to_string());
                 }
                 if matches!(
@@ -2809,11 +2806,11 @@ async fn admit_ban(
                 .with_label_values(&[event.source.as_str(), "guardrail"])
                 .inc();
         }
+        let returned = matches!(error, PrefixdError::Database(_)).then(|| error.to_string());
+        log_rule_database_failures(database_rule_failures, returned.as_deref());
         return Err(AppError(error));
     }
-    for full_error in database_rule_failures {
-        tracing::error!(error = %full_error, "event rule rejected: database request failed");
-    }
+    log_rule_database_failures(database_rule_failures, None);
 
     trace.outcome = Some(EventOutcomeRecord::new(
         if state.is_dry_run() {
@@ -3047,7 +3044,7 @@ pub async fn list_events(
             outcomes,
         })
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_error)?;
 
     let has_more = events.len() > limit as usize;
     if has_more {
@@ -3173,7 +3170,7 @@ pub async fn list_mitigations(
             &params,
         )
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(internal_error)?;
 
     let has_more = mitigations.len() > limit as usize;
     if has_more {
@@ -3253,7 +3250,7 @@ pub async fn get_mitigation(
         .repo
         .get_mitigation(id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(internal_error)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
     let mut response = MitigationResponse::from(&mitigation);
@@ -3687,7 +3684,12 @@ pub async fn withdraw_mitigation(
     let _mitigation_guard = state.mitigation_lock.lock().await;
     let failure = |error: PrefixdError| {
         let status = error.status_code();
-        if status.is_server_error() && !matches!(error, PrefixdError::Standby) {
+        if status.is_server_error()
+            && !matches!(
+                error,
+                PrefixdError::Standby | PrefixdError::DatabaseBudgetExceeded
+            )
+        {
             tracing::error!(mitigation_id = %id, %status, %error, "withdrawal failed");
         }
         status
@@ -3799,7 +3801,9 @@ async fn bulk_withdraw_one(
     .map(drop)
     .map_err(|error| {
         let error = turn.ensure().err().unwrap_or(error);
-        tracing::error!(%error, mitigation_id = %id, "bulk withdrawal failed");
+        if !matches!(error, PrefixdError::DatabaseBudgetExceeded) {
+            tracing::error!(%error, mitigation_id = %id, "bulk withdrawal failed");
+        }
         match error {
             PrefixdError::Conflict(message) => message,
             PrefixdError::BgpWithdrawalFailed(_) => "speaker withdrawal failed".into(),
@@ -4207,14 +4211,33 @@ pub async fn require_active_controller(
 
 // Error handling
 
-/// Logs a database failure once, where its public text replaces it in an
-/// answer. The display text stays in the log for diagnosis.
+/// Logs a database driver failure once, where its public text replaces it in
+/// an answer. The display text stays in the log for diagnosis. A budget timeout
+/// was already logged with its operation, phase and cause.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
-    if matches!(
-        error,
-        PrefixdError::Database(_) | PrefixdError::DatabaseBudgetExceeded
-    ) {
+    if matches!(error, PrefixdError::Database(_)) {
         tracing::error!(error = %error, %context, "database request failed");
+    }
+}
+
+/// Logs the failure behind a status-only 500 answer, once.
+pub(crate) fn internal_error(error: PrefixdError) -> StatusCode {
+    match error {
+        PrefixdError::DatabaseBudgetExceeded => {}
+        PrefixdError::Database(_) => log_database_error(&error, "status-only request"),
+        _ => tracing::error!(error = %error, "request failed"),
+    }
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+
+fn log_rule_database_failures(failures: Vec<String>, returned: Option<&str>) {
+    let mut skipped = false;
+    for full_error in failures {
+        if !skipped && returned == Some(full_error.as_str()) {
+            skipped = true;
+            continue;
+        }
+        tracing::error!(error = %full_error, "event rule rejected: database request failed");
     }
 }
 
@@ -4238,6 +4261,30 @@ impl IntoResponse for AppError {
             },
         });
         (status, body).into_response()
+    }
+}
+
+#[cfg(test)]
+mod error_response_tests {
+    use super::AppError;
+    use crate::error::PrefixdError;
+    use axum::response::IntoResponse;
+
+    #[test]
+    fn public_error_conversion_does_not_log_a_budget_timeout_again() {
+        let logs = crate::test_support::CapturedLogs::default();
+        let _guard = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let response = AppError(PrefixdError::DatabaseBudgetExceeded).into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert!(logs.text().is_empty(), "{}", logs.text());
     }
 }
 
