@@ -320,13 +320,13 @@ commit
 
 ### Arista (EOS)
 
-For the full guarded peering, interface opt-in, `maximum-routes warning-only` and RTBH import recipe (from vendor documentation, not yet tested), see [Arista EOS](../reference/vendors.md#arista-eos--guarded-recipe-from-vendor-documentation-not-yet-tested).
+For the full guarded peering, `multi-agent`, TCAM profile and interface opt-in recipe (from vendor documentation, not yet tested on a device), see [Arista EOS](../reference/vendors.md#arista-eos--guarded-recipe-from-vendor-documentation-not-yet-tested).
 
 #### Check FlowSpec Routes
 
 ```eos
 ! Show FlowSpec BGP table
-show bgp flow-spec ipv4 summary
+show bgp flow-spec ipv4
 show bgp flow-spec ipv4 detail
 
 ! Show installed rules, applied interfaces and counters
@@ -348,11 +348,11 @@ show bgp neighbor 198.51.100.10 | include flow-spec
 
 **FlowSpec received in BGP but not applied on traffic:**
 
-EOS activates FlowSpec per data-plane interface (`interface Ethernet1` -> `flow-spec ipv4 ipv6`); leaving `Management1` without it keeps management traffic unaffected.
+EOS requires `service routing protocols model multi-agent`, a FlowSpec-capable TCAM profile on Jericho platforms, and per-interface opt-in (`interface Ethernet1` -> `flow-spec ipv4`); leaving `Management1` without it keeps management traffic unaffected.
 
 **BGP session resets when hitting `maximum-routes`:**
 
-By default, exceeding `maximum-routes` tears down the BGP session and removes every active FlowSpec rule. Set `maximum-routes` above `quotas.max_active_per_pop` with `warning-only` to log and drop excess routes without resetting the session.
+By default, exceeding `maximum-routes` tears down the BGP session and removes every active FlowSpec rule. `warning-only` logs a warning and keeps the session up, but **does not cap or drop excess routes**; no confirmed non-teardown FlowSpec route cap is known on EOS, so prefixd's own `quotas.max_active_per_pop` is the limit.
 
 **TCAM exhausted:**
 ```eos
@@ -410,16 +410,17 @@ flowspec
   !
 !
 interface MgmtEth0/RP0/CPU0/0
+  ! PLACEHOLDER: replace with your router's management interface
   ipv4 flowspec disable
 ```
 
 **FlowSpec routes dropped by unicast validation or RPL:**
 
-Because prefixd's speaker does not originate customer unicast routes, set `validation disable` under the dedicated `neighbor ... address-family ipv4 flowspec` (and `ipv6` / `vpnv4`) session. In IOS XR RPL, filter FlowSpec prefixes with `destination-prefix in` (not `destination in`).
+Because prefixd's speaker does not originate customer unicast routes, set `validation disable` under the dedicated `neighbor ... address-family ipv4 flowspec` and `ipv6 flowspec` sessions (`validation disable` is not part of the `vpnv4 flowspec` YANG model). In IOS XR RPL, filter IPv4/IPv6 FlowSpec prefixes with `destination-prefix in` (not `destination in`); note that `destination-prefix in` under `vpnv4 flowspec` is not documented, and FlowSpec is silently ignored on interfaces with PBR or MAP-E.
 
 **BGP session tears down at `maximum-prefix`:**
 
-Without `discard-extra-paths` or `warning-only`, hitting `maximum-prefix` resets the BGP session and withdraws all active rules. Set `maximum-prefix` above `quotas.max_active_per_pop` with `discard-extra-paths` (do not combine with `soft-reconfiguration inbound`).
+Omitting a non-teardown option under `maximum-prefix` resets the BGP session and withdraws all active rules. `discard-extra-paths` is documented for unicast only (and cannot coexist with `soft-reconfiguration inbound`), and `warning-only` warns without dropping excess routes. Confirm non-teardown behavior on your IOS XR release before enabling `maximum-prefix` under FlowSpec.
 
 ---
 
