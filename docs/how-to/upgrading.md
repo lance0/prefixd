@@ -88,9 +88,10 @@ Check enforced blackhole playbooks before upgrading:
   `speaker.detector_unleased: true` and `prefixd_blackhole_detector_unleased`
   equal to `1`. These routes can outlive their TTL while prefixd is down.
 
-Detector bans now share five seconds of database work across all of their rules,
-including correlation, so a slow database can fail a ban sooner. A ban that
-fails on the database now answers `503` on every route; `/v1/events` and
+All rules of a detector ban now share five seconds for database reads and write
+preparation, including correlation, so a slow database can fail a ban sooner.
+COMMIT is not limited and can hold the lifecycle lock longer. A ban that fails
+on the database now answers `503` on every route; `/v1/events` and
 `/v1/signals/fastnetmon` used to answer `500`. Detectors should resend the same
 event ID on `503`. The bundled FastNetMon script already does; check any script
 of your own that expects `500`. If some rules were created and another one
