@@ -999,8 +999,7 @@ spelling is retained. `ttl_seconds` is the requested lifetime, not a reserved
 expiry; the optional `expires_at_cap` remains an absolute ceiling. `mode` is the
 configured controller mode. A global preview never saves an event, mitigation, audit
 entry or withdrawal, and never sends a speaker RPC or updates mutation counters.
-A scoped VPN preview runs at most one read-only family capability probe, and
-none when the family has a `supported` result from the last 10 s (see
+A scoped VPN preview also checks family support locally without a speaker RPC (see
 [VPN FlowSpec admission](#vpn-flowspec-admission)).
 It neither consumes nor reserves a quota/rate slot. Ordinary HTTP request
 metrics and rate limiting still apply.
@@ -3129,7 +3128,7 @@ unchanged.
       "peer_observer": true,
       "daemon_health": true,
       "blackhole": true,
-      "blackhole_lease": false,
+      "blackhole_lease": true,
       "blackhole_export": true,
       "flowspec_export": true,
       "flowspec_match": {
@@ -3199,8 +3198,9 @@ prefixes and the [amplification matches](../adr/028-amplification-matches.md).
 Each is false when absent. Manual requests can select all these components;
 playbooks select amplification components only. `detector_unleased` is true
 when enforced detector blackholes run without the injection lease
-(`blackhole.enabled`, a nonempty `blackhole.detector_sources` and
-`blackhole_lease` false): if prefixd stops while the speaker runs, they stay
+(`blackhole.enabled`, a nonempty `blackhole.detector_sources` and either
+`blackhole.leased` off or `blackhole_lease` false). Leasing FlowSpec alone
+does not change this. If prefixd stops while the speaker runs, they stay
 announced until prefixd returns or an operator withdraws them. `lease` is
 present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
@@ -4083,7 +4083,7 @@ Update queries that depend on the previous label sets when upgrading.
 | `prefixd_announcements_total` | `backend`, `status` | Successful local add (`announced`) or completed withdrawal (`withdrawn`), for FlowSpec and blackholes |
 | `prefixd_announcements_latency_seconds` | `backend` (plus histogram `le`) | Latency recorded by the successful add and withdrawal paths |
 | `prefixd_bgp_session_up` | `backend`, `peer` | Last complete peer observation: `1` for Established, `0` for another known state |
-| `prefixd_speaker_capability` | `backend`, `capability` | `1` for an available capability, `0` for unavailable or unconfirmed |
+| `prefixd_speaker_capability` | `backend`, `capability` | `1` if the backend supports the capability, `0` otherwise |
 
 The selected backend's announcement counters and histogram start at zero.
 Every metrics scrape refreshes capabilities from local adapter state without a
@@ -4091,9 +4091,8 @@ speaker RPC. Capability values match health detail's `speaker.capabilities`:
 `rule_reader`, `peer_observer`, `daemon_health`, `blackhole`, `blackhole_lease`,
 `blackhole_export`, `flowspec_export`, `flowspec_source_prefix`, `flowspec_source_ports`,
 `flowspec_fragment`, `flowspec_packet_length` and `flowspec_tcp_flags` (the last five
-correspond to `flowspec_match` fields). Lease capability is `0` until a successful runtime
-probe confirms it, and returns to `0` if a lease RPC reports unsupported after
-a speaker rollback. Zero alone cannot distinguish unprobed from unsupported.
+correspond to `flowspec_match` fields). Lease capability identifies backend
+support even when leases are disabled. GoBGP reports `0`.
 Capability is availability, not current health, a live lease, export or router
 installation; use the separate lease-state and export series for those stages.
 
@@ -4672,20 +4671,10 @@ Operators; creation requires Administrator. See the
 
 Authenticated `speaker.vpn_families` health entries report `family`, a
 `supported`, `unsupported` or `error` result, and `observed_at`, when the
-read-only probe behind it finished. Health probes each configured family at most
-once per 10 s window and returns that result, including an error, until the
-window ends; concurrent requests share one in-flight probe, bounded at 2 s.
-The probe runs to completion even if the request that started it disconnects.
-A transport/auth error or timeout remains an error, never `unsupported` or an
-empty result. Admission pre-checks reuse a `supported` result from the same
-window; any other result is probed again, and the speaker still probes before
-every VPN mutation. So within 10 s of a cached `supported`, a speaker that has
-just gone down no longer refuses a VPN mitigation before its intent is saved:
-the intent is saved, the speaker's own probe fails, and creation reports
-`"announcement_outcome": "unconfirmed"` with the intent retained. A scoped
-scrubber diversion is admitted and then latched as failed. A failed VPN
-announcement or diversion clears that family's cached result, so the next
-health request or pre-check probes again. Raw local inventory rules carry optional NLRI `scope` and rule
+controller checked local support for that configured family. This is not a
+daemon health check. If the speaker cannot accept a VPN announcement after
+admission, creation reports `"announcement_outcome": "unconfirmed"` and
+retains the intent. Raw local inventory rules carry optional NLRI `scope` and rule
 `route_targets`; these are local intent evidence, not router installation.
 
 Guarded VPN preview and creation use `POST /v1/vpn/diversions/preview` and

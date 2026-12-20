@@ -162,7 +162,7 @@ pub(crate) fn peer_metrics(backend: &str, peers: &[crate::bgp::PeerStatus]) -> G
 pub static SPEAKER_CAPABILITY: Lazy<GaugeVec> = Lazy::new(|| {
     register_gauge_vec!(
         "prefixd_speaker_capability",
-        "Selected speaker capability (1 = available, 0 = unsupported or unconfirmed); not current health or router enforcement",
+        "Selected speaker capability (1 = available, 0 = unsupported); not current health or router enforcement",
         &["backend", "capability"]
     )
     .unwrap()
@@ -850,7 +850,7 @@ pub fn update_db_pool_metrics(pool: &sqlx::PgPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bgp::{FlowSpecAnnouncer, FlowSpecWriter, InjectionLeases, MockAnnouncer};
+    use crate::bgp::{FlowSpecAnnouncer, FlowSpecWriter, MockAnnouncer};
 
     #[test]
     fn init_exports_the_configured_pop_replacement_counter_at_zero() {
@@ -920,13 +920,12 @@ mod tests {
         }
         let speaker = MockAnnouncer::new();
         update_speaker_metrics(&speaker);
-        assert!(!speaker.lease_confirmed(), "a scrape must not probe leases");
         for (capability, expected) in [
             ("rule_reader", 1.0),
             ("peer_observer", 1.0),
             ("daemon_health", 0.0),
             ("blackhole", 1.0),
-            ("blackhole_lease", 0.0),
+            ("blackhole_lease", 1.0),
             ("blackhole_export", 1.0),
             ("flowspec_export", 1.0),
             ("flowspec_source_prefix", 1.0),
@@ -942,14 +941,6 @@ mod tests {
                 expected
             );
         }
-        speaker.live_lease("metrics-test").await.unwrap();
-        update_speaker_metrics(&speaker);
-        assert_eq!(
-            SPEAKER_CAPABILITY
-                .with_label_values(&["mock", "blackhole_lease"])
-                .get(),
-            1.0
-        );
         let scrape = gather_metrics();
         assert!(
             scrape.contains(r#"prefixd_announcements_total{backend="other",status="announced"} 0"#)

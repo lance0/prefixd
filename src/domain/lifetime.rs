@@ -225,7 +225,7 @@ pub async fn extend_flowspec_lifetime(
         if source_only {
             crate::guardrails::validate_source_only(state, &intent).await?;
         }
-        // Extension is database-only; the next mutation probes before dispatch.
+        // Extension is database-only.
         guardrails.validate_rule(&intent, safelisted)?;
         guardrails.validate_remaining_ttl(chrono::Duration::seconds(ttl_seconds.into()))?;
         // Unlike new admission, extension does not consume another quota/rate slot.
@@ -1024,15 +1024,15 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl InjectionLeases for Writes {
-            async fn live_lease(&self, _: &str) -> Result<Option<Option<LeaseGeneration>>> {
+            async fn incarnation(&self) -> Result<u64> {
+                Ok(1)
+            }
+            async fn live_lease(&self, _: &str) -> Result<Option<LeaseGeneration>> {
                 Ok(None)
             }
             async fn renew_lease(&self, _: &str, _: LeaseGeneration, _: u32) -> Result<bool> {
                 self.0.fetch_add(1, Relaxed);
                 Ok(true)
-            }
-            fn lease_confirmed(&self) -> bool {
-                false
             }
         }
         let repo = Arc::new(MockRepository::new());

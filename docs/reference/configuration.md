@@ -410,8 +410,8 @@ key back to `true` to recover. To turn the lease off:
 
 3. Set `leased_flowspec: false` and restart prefixd.
 
-- **Startup.** Refused unless the speaker answers the injection lease probe,
-  which every supported rustbgpd does. Refused when the speaker holds live FlowSpec
+- **Startup.** Refused if the controller cannot list the owner's leases
+  or when the speaker holds live FlowSpec
   rules under this owner that the database neither desires nor is
   withdrawing. rustbgpd caps one injection owner at 16,384 keys, unicast and
   FlowSpec together (rustbgpd ADR-0141 §7), so startup also refuses when
@@ -1185,7 +1185,7 @@ blackhole:
 | `max_active_per_pop` | `10` | Counted at the configured `pop` |
 | `max_active_global` | `50` | Counted across every POP sharing the database |
 | `detector_sources` | `[]` | Sources matching `^[a-z0-9][a-z0-9_-]{0,63}$`, matched exactly against an event's bound `source`. An HMAC webhook adapter named here must map `fields.source_id` |
-| `leased` | `false` | Startup refuses `true` unless the speaker answers the rustbgpd injection lease probe, which every supported rustbgpd answers, and refuses `false` while leased blackholes are active or awaiting withdrawal |
+| `leased` | `false` | Startup refuses `true` if the controller cannot list the owner's leases, and refuses `false` while leased blackholes are active or awaiting withdrawal |
 | `lease_seconds` | `60` | `5..=3600`, validated even while `leased` is false. Every leased add and renewal uses it |
 
 prefixd validates every key at load, even when `enabled` is false, and
@@ -1282,8 +1282,9 @@ playbooks:
   extends the blackhole to at most now plus `max_ttl_seconds`.
 - **Startup, reload and save.** A blackhole step is refused when `enabled` is
   false or its TTL exceeds the cap. In enforced mode it is also refused
-  unless the speaker provides the rustbgpd injection lease or
-  `detector_sources` is nonempty. Dry-run mode is not gated by the lease.
+  unless `blackhole.leased` is true and the speaker supports injection
+  leases, or `detector_sources` is nonempty. Leasing FlowSpec alone does
+  not lease blackholes. Dry-run mode is not gated by the lease.
 - **Unleased detector blackholes.** Without `leased`, an enforced deployment
   with a nonempty `detector_sources` runs detector blackholes unleased.
   Startup logs a warning, health detail reports
@@ -1333,7 +1334,7 @@ routes the network holds can still apply.
   not a recovery deadline: readiness, fencing, database access and sequential
   adds still affect completion. A refused renewal, a changed generation from
   an add, or an owned route with no lease time left also triggers recovery.
-  Failed, unsupported or zero-incarnation probes prove no restart and never
+  Failed or zero-incarnation probes prove no restart and never
   refresh lease health. Lease expiry is never recorded as a withdrawal: the
   database intent stays as it was.
 - **Recorded owner.** Each blackhole keeps the owner it was added under.

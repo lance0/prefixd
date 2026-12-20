@@ -77,17 +77,13 @@ Health detail adds `speaker.backend` and availability booleans under
 `blackhole`, `blackhole_lease`, `blackhole_export`, `flowspec_export` and the `flowspec_match`
 object (`source_prefix`, `source_ports`, `fragment`, `packet_length`, `tcp_flags`). The export
 booleans are true when the adapter reads per-peer [export evidence](#export-evidence)
-for that kind, which only rustbgpd does. `blackhole_lease` is true only
-after the rustbgpd adapter's `ListInjectionLeases` probe succeeded, which
-prefixd asks only with `blackhole.leased`; an `UNIMPLEMENTED` lease RPC from a
-rolled-back daemon clears it. It is false for GoBGP. The legacy `gobgp`
+for that kind, which only rustbgpd does. `blackhole_lease` reports backend
+support, even when leases are disabled. It is false for GoBGP. The legacy `gobgp`
 component reports `unsupported` without an error when peer observation is absent,
 `error` when it fails, and `connected` when it succeeds (even with zero peers).
 `bgp_sessions` remains the same peer-name/state map. Missing optional observation
 alone does not make overall health degraded. Health does not read the global
-RIB. With VPN scopes configured, health detail runs each configured family's
-read-only capability probe (`ListFlowSpecRoutes` for family 13 or 14) at most
-once per 10 s and reports it under
+RIB. Health detail reports local support for each configured VPN family under
 [`speaker.vpn_families`](api.md#vpn-flowspec-admission).
 Rust's authenticated `GetHealth` supplies `speaker.daemon` version, process
 uptime, readiness and successful observation time. Missing version remains null;
@@ -353,7 +349,7 @@ the ordinary reader and appears in the guarded inventory only as an occupied key
 whose match still counts for victim overlap; prefixd never deletes it. Guarded
 window issuance and deletion require an active controller fence, independently
 of ordinary lease renewal. Adds and renewals check the controller turn that
-selected their rows and an add's row expiry before every probe and dispatch; a
+selected their rows and an add's row expiry before dispatch; a
 shared renewal stays authorized while any renewed row is live.
 
 A diversion's [return leg](../how-to/scrubber-diversion.md#add-a-symmetric-return-leg)
@@ -526,15 +522,14 @@ when no FlowSpec rule changed. Repeated "inventory read failed" errors during
 attack churn or a session flap mean the three attempts ran out; the read fails
 closed and the next pass reads again. One deadline covers every page, attempt
 and backoff of a family's read: 90 s for the reader and 3 s for the guarded
-inventory. The VPN capability probe asks for one row and does not follow the
-token. A row's `pending` flag is live status that `page_version` does not
+inventory. A row's `pending` flag is live status that `page_version` does not
 fence; neither reader uses it.
 
 FlowSpec reads have no opt-in for a rustbgpd startup selection release:
 `ListFlowSpecRoutes` has no `accept_releasing`, so rustbgpd holds them while a
 deferred unicast selection publishes after a restart. On a full table, the
-reader, the guarded inventory (3 s per family) and the VPN capability probe
-(3 s) can wait out their deadlines and fail closed. This predates paging. A fix
+reader and the guarded inventory (3 s per family) can wait out their
+deadlines and fail closed. This predates paging. A fix
 needs a FlowSpec opt-in in rustbgpd; until then prefixd fails closed and reads
 again on the next pass.
 
@@ -546,7 +541,7 @@ announcement metrics describe local RPC acceptance. This is not the full durable
 desired/acknowledged revision ledger or write-only recovery contract.
 
 Both backends check every FlowSpec and blackhole attempt right before they send
-it, after any VPN probe, client wait or retry delay:
+it, after any client wait or retry delay:
 
 - The controller must still hold the fence it held when it read the state behind
   the change. Losing the fence and taking it back does not count.
@@ -810,8 +805,8 @@ it already logs.
 With `blackhole.leased` ([configuration](configuration.md#leased-blackholes)),
 the controller holds one owner-scoped lease (rustbgpd ADR-0141), keyed on the
 same owner as the [controller fence](../adr/027-blackhole-mitigations.md#controller-fence).
-At startup `ListInjectionLeases(owner)` is the capability probe and recovers
-a live generation; a lease with no time left is not adopted. Every leased add
+At startup `ListInjectionLeases(owner)` recovers a live generation. Failure
+stops startup; a lease with no time left is not adopted. Every leased add
 returns the owner's live generation, which prefixd holds in memory. A
 dedicated task sends `RenewLease(owner, generation, lease_seconds)` about
 every `lease_seconds / 3`, each with that interval as its deadline. It takes
@@ -837,7 +832,7 @@ A different nonzero process incarnation invalidates only the generation held
 before that read and wakes the same full leased re-add. A concurrent add of a
 new generation supersedes an older probe reply. A pending renewal cannot block
 the probe, and its late reply cannot restore an invalidated generation. Equal,
-zero, unsupported, failed or timed-out reads do not refresh the lease's proof of
+zero, failed or timed-out reads do not refresh the lease's proof of
 life or renewal health. The probe adds no speaker mutation and does not release
 Graceful Restart replay holds. The background task remains enforced-only;
 read-only probing and renewal stay available in standby, while re-adds stay
@@ -869,7 +864,7 @@ the blackhole stage detects later in the same pass, such as an expired row,
 forces the blackhole re-add at once; that re-add adopts the new generation
 and requests another pass immediately, which re-adds the FlowSpec rules.
 
-The lease probe, adds and renewals are part of the minimum controller
+Lease recovery, adds and renewals are part of the minimum controller
 contract. `scripts/test-rustbgpd.sh` runs the leased lifecycle for blackholes
 and FlowSpec (add and renew, a prefixd restart within the lease, expiry after
 prefixd stops, and a rustbgpd restart) against each pinned release. Refusal of
@@ -1163,9 +1158,9 @@ write-only backends are not qualified by this readable suite.
 
 ## Scoped VPN FlowSpec
 
-Opt-in VPNv4 and VPNv6 controller paths require positive read-only
-local-intent probes for families 13/14 on rustbgpd 0.88.0, prefixd's minimum
-for global rules too. GoBGP returns a typed unsupported-scope error before any VPN RPC. Scope
+rustbgpd 0.88.0 supports both VPN families. prefixd reads families 13 and 14
+only for registered scopes, including retained intent and pending withdrawals.
+GoBGP returns a typed unsupported-scope error before any VPN RPC. Scope
 identity and RT snapshots survive withdrawal/recovery; no refused VPN operation
 falls back globally. The current action slice covers discard, police, manual
 destination DSCP marking, and guarded target-IP and VRF redirect diversion;

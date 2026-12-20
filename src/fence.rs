@@ -338,13 +338,6 @@ impl FlowSpecWriter for FencedAnnouncer {
         self.inner.register_scope(scope)
     }
 
-    async fn validate_scope(
-        &self,
-        scope: Option<&crate::domain::VpnFlowSpecIdentity>,
-    ) -> Result<()> {
-        self.inner.validate_scope(scope).await
-    }
-
     fn matches_nlri(&self, left: &FlowSpecNlri, right: &FlowSpecNlri) -> Result<bool> {
         self.inner.matches_nlri(left, right)
     }
@@ -522,11 +515,11 @@ impl FencedAnnouncer {
 
 #[async_trait]
 impl InjectionLeases for FencedAnnouncer {
-    async fn incarnation(&self) -> Result<Option<u64>> {
+    async fn incarnation(&self) -> Result<u64> {
         self.inner_leases()?.incarnation().await
     }
 
-    async fn live_lease(&self, owner: &str) -> Result<Option<Option<LeaseGeneration>>> {
+    async fn live_lease(&self, owner: &str) -> Result<Option<LeaseGeneration>> {
         self.inner_leases()?.live_lease(owner).await
     }
 
@@ -545,11 +538,6 @@ impl InjectionLeases for FencedAnnouncer {
         self.inner_leases()?
             .renew_lease(owner, generation, lease_seconds)
             .await
-    }
-
-    fn lease_confirmed(&self) -> bool {
-        self.inner_leases()
-            .is_ok_and(|leases| leases.lease_confirmed())
     }
 }
 
@@ -802,7 +790,7 @@ mod tests {
         let leases = writer
             .injection_leases()
             .expect("lease capability passes through");
-        assert_eq!(leases.live_lease(leased.owner()).await.unwrap(), Some(None));
+        assert_eq!(leases.live_lease(leased.owner()).await.unwrap(), None);
         assert!(
             (&writer as &dyn FlowSpecAnnouncer)
                 .capabilities()

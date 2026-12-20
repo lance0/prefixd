@@ -58,7 +58,7 @@ Monitor system health and performance:
 | HTTP Request Latency | p50/p95/p99 histogram |
 | HTTP Response Codes | 2xx/4xx/5xx breakdown |
 | Reconciliation Runs | Success/failure rates |
-| Speaker Capabilities | Available or unavailable/unconfirmed capabilities, separate from health |
+| Speaker Capabilities | Backend support, separate from current health and lease state |
 | Fence by Domain | Active or standby state grouped by the trusted `fence_domain` scrape label; the fence stays `1` while draining, so see Controller Draining |
 | Operational Monitoring | Operational alert gate from `prefixd_operational_monitoring_enabled`: `1` enforced; `0` in dry run or while draining for shutdown |
 | Controller Draining | `prefixd_controller_draining`: `1` after the shutdown signal while draining and `0` otherwise, including standby; distinguishes shutdown from dry run |
@@ -456,7 +456,8 @@ adds do not increment the counter.
 More example Prometheus alerting rules:
 
 Session samples carry `backend` and `peer`. A successful complete observation
-removes deleted peers. Failed, stalled or unsupported reads retain the last
+removes deleted peers. The dashboard uses an instant query to avoid showing
+their historical state. Failed, stalled or unsupported reads retain the last
 complete samples, so peer values can be stale; a retained `UP` is not proof of
 a fresh observation. The BGP Sessions panel shows a peer sample only after a
 supported observation completed successfully within `F` (fresh completion and
@@ -464,9 +465,9 @@ zero failure streak) on the active controller. The Speaker Observation panels
 and speaker observation alerts show supported state, completion age, failure
 streak and failure span; the streak and span stay visible between slow
 failures. The dashboard also shows
-`prefixd_speaker_capability{backend,capability}`. Availability is separate
-from health: lease capability remains unconfirmed until the runtime probe
-succeeds. See [speaker series](../reference/api.md#speaker-series).
+`prefixd_speaker_capability{backend,capability}`. Backend support is separate
+from health: lease support does not mean a lease is configured or live.
+See [speaker series](../reference/api.md#speaker-series).
 
 ```yaml
 groups:
