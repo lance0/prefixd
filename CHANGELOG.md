@@ -64,21 +64,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Detector bans wait at most five seconds for the database.** The event
-  lookup, ownership, safelist and quota reads, the event insert, correlation and
-  all rules of a ban share one budget under the lifecycle lock. The last second
-  is kept for a blackhole's add audit and the event outcome. A ban that fails on
-  the database before it creates or extends a rule now returns `503` instead of
-  `500` from `/v1/events` and `/v1/signals/fastnetmon`, so the shipped FastNetMon
-  script resends it with the same event ID. When only some rules succeed and
-  another one fails with a server error, the `202` answer has a new `warning`
-  field, also written to the server log and, if the database allows it, to
-  `outcome_reason`: the missing rules are not created by a resend of the same
-  event; create them by hand or send a new event ID. A controller that loses its
-  fence during the event insert or correlation returns `503` and does not save
-  that step. Cached corroborating signals join a group in one transaction. Audits
-  of refused events are written after the lock is released and wait two seconds
-  at most.
+- **Detector bans wait at most five seconds for database reads and write
+  preparation.** The event lookup, ownership, safelist and quota reads, the event
+  insert, correlation and all rules of a ban share this budget under the
+  lifecycle lock. COMMIT is not limited and can hold the lifecycle lock longer.
+  The last second is kept for a blackhole's add audit and the event outcome. A
+  ban that fails on the database before it creates or extends a rule now returns
+  `503` instead of `500` from `/v1/events` and `/v1/signals/fastnetmon`, so the
+  shipped FastNetMon script resends it with the same event ID. When only some
+  rules succeed and another one fails with a server error, the `202` answer has
+  a new `warning` field, also written to the server log and, if the database
+  allows it, to `outcome_reason`: the missing rules are not created by a resend
+  of the same event; create them by hand or send a new event ID. A controller
+  that loses its fence during the event insert or correlation returns `503` and
+  does not save that step. Cached corroborating signals join a group in one
+  transaction. Audits of refused events are written after the lock is released
+  and wait two seconds at most.
 - **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
   database reads and write preparation.** Blackholes keep one second of that
   for the audit after the add. COMMIT is not limited and can hold the lifecycle
