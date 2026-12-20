@@ -221,13 +221,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the fence was held without a break since the change was decided. A call in
   flight is canceled when the fence is lost. A request already handed to the
   connection can still reach the speaker, and the next pass corrects it.
-  Scrubber diversion adds and renewals carry the turn and row expiry that
-  selected them, and stop the pass on a lost turn. Window issuance remains
-  bounded authority spent only by those checked calls, reads change nothing,
-  and deletes name the exact rule and revision. A new mitigation, a ban that
-  extends one and every scrubber diversion change are checked again right
-  before they are saved, so one that waited in the database past the loss is
-  not stored and the request answers `503`.
+  Adding and renewing a scrubber diversion is checked the same way, right
+  before each request is sent. Deleting one is not, because the delete names
+  the exact rule and revision. A new mitigation, a ban that extends one and
+  every scrubber diversion change are checked again right before they are
+  saved, so one that waited in the database past the loss is not stored and
+  the request answers `503`.
 - **No add is started at or after its mitigation's expiry.** New rules and
   repairs, for FlowSpec and blackholes, check it after the last read and again
   before every attempt, so a capability probe, a wait for the connection or a
