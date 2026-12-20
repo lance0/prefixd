@@ -23,6 +23,13 @@ controller emitted this event, including on a TTL extension.
 
 ### Update monitoring
 
+Update health checks and `prefixdctl` before upgrading the controller.
+A failed database read returns `active_mitigations: null` rather than zero.
+Treat `speaker.scrubbers_unavailable: true` as unknown, not disabled.
+Handle `503` without a health report when the five-second request deadline
+expires, including during authentication. This is not a liveness failure.
+See [health detail](../reference/api.md#health-detail-authenticated).
+
 For multi-POP monitoring, assign one `fence_domain` scrape label per deployment,
 POP and speaker target, shared by its active and standby controllers. See
 [availability alerts](grafana.md#availability-alerts) before replacing the rules.

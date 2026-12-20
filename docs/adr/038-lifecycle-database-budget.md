@@ -4,8 +4,8 @@
 
 Accepted 2026-12-20. Implemented for detector bans and correlation, manual
 FlowSpec, VPN destination, source-only and blackhole creation, operator
-withdrawals, lifetime extensions and scheduler mutations. Detector unbans, the
-safelist path and the scrubber remain design only.
+withdrawals, lifetime extensions, scheduler mutations and safelist additions.
+Detector unbans and the scrubber remain design only.
 
 ## Context
 
@@ -129,11 +129,23 @@ withdrawal on the strength of the speaker reply. If the commit result is
 unknown, the operator or reconciliation checks the stored state. The request
 handler does not issue another read after losing the commit reply.
 
-When adding a safelist entry, save all covered withdrawal requests before
-starting any deletes. If recording them stops partway, report the incomplete
-sweep. Only recorded requests are pending. When attaching a cached signal to
-a group, commit the membership and its back-reference together. Otherwise a
-retry can find the membership and skip the missing back-reference.
+When adding a safelist entry, save all covered withdrawal requests in one
+transaction before starting any deletes. Check each against the owners read
+under the lifecycle mutex before the transaction. In the transaction, lock the
+covered mitigation rows in ID order and recheck their current version, POP,
+speaker target and existing pending intent. A conflicting or malformed row is
+left out and named in `withdrawal_error`; the others are saved. Source-only
+rules are skipped before their destination is parsed, and a malformed
+destination on another applicable row is reported. If recording is not
+confirmed, say so and attempt no deletes; only committed requests are pending.
+A lost commit reply is unknown, never reported as nothing saved. After
+recording commits, release the lifecycle mutex and finish each saved request in
+its own lock turn with its own budget. A request reconciliation completed in
+between is neither an error nor this request's completion. Stop after the first
+failed delete; the scheduler finishes the remaining requests. When attaching a
+cached signal to a group, commit the membership and its back-reference
+together. Otherwise a retry can find the membership and skip the missing
+back-reference.
 
 ### Scheduler turns
 

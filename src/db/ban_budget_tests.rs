@@ -846,6 +846,7 @@ async fn ban_lost_event_commit_reply_is_retryable_with_the_same_id() {
     assert!(text.contains("operation=\"insert_event\""), "{text}");
     settled(&ban).await;
     let (event_id, outcome, _, ids) = event_row(&ban.pool, "lost-event").await.unwrap();
+    assert!(text.contains(&format!("event_id={event_id}")), "{text}");
     assert_eq!((outcome, ids.len()), (None, 0));
     assert_eq!(ban.speaker.all_adds(), 0);
     let (status, answer) = post(&ban.app, "/v1/events", body).await;

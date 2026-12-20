@@ -602,5 +602,7 @@ async fn lifetime_read_pool_timeout_is_logged_once() {
 mod ban_budget_tests;
 #[path = "manual_budget_tests.rs"]
 mod manual_budget_tests;
+#[path = "safelist_budget_tests.rs"]
+mod safelist_budget_tests;
 #[path = "scheduler_receipt_tests.rs"]
 mod scheduler_receipt_tests;

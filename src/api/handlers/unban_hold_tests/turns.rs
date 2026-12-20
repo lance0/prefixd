@@ -745,8 +745,9 @@ async fn a_bulk_withdrawal_stops_at_the_end_of_its_turn() {
     }
 }
 
-/// Safelisting withdraws what it covers, as one turn. The entry is stored, so
-/// the answer stays 201 and names what was completed before the turn ended.
+/// Safelisting records what it covers before deleting, then finishes each
+/// saved request in its own turn. The entry is stored, so the answer stays 201
+/// and names what was completed before the turn ended.
 #[tokio::test]
 async fn a_safelist_addition_stops_withdrawing_at_the_end_of_its_turn() {
     // Reconciling with blackholes enabled sets process-wide gauges.
@@ -796,11 +797,12 @@ async fn a_safelist_addition_stops_withdrawing_at_the_end_of_its_turn() {
         assert_eq!(completed, if lost { 1 } else { 3 }, "{body}");
         assert_eq!(active, 3 - completed, "{body}");
         assert_eq!(body["withdrawal_error"].is_string(), lost, "{body}");
-        // The third row gets neither a delete nor a recorded request: the
-        // controller that holds the next turn decides about it.
+        // Every covered intent was recorded before the first delete. The second
+        // request's delete used up the turn, so the third gets no delete and
+        // both remaining requests stay pending for reconciliation.
         assert_eq!(f.speaker.all_deletes(), if lost { 2 } else { 3 });
         let pending = f.repo.pending_withdrawals(None).await.unwrap();
-        assert_eq!(pending.len(), usize::from(lost));
+        assert_eq!(pending.len(), if lost { 2 } else { 0 });
         reconciler(&f).reconcile().await.unwrap();
         assert!(f.repo.pending_withdrawals(None).await.unwrap().is_empty());
         for row in &covered {

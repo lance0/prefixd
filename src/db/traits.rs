@@ -8,7 +8,7 @@ use crate::correlation::engine::{SignalGroup, SignalGroupEvent, SignalGroupFilte
 use crate::domain::{
     AccessWriter, ActingSession, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
     MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash,
-    SsoAccount, WithdrawalRequest,
+    SsoAccount, WithdrawalBatchOutcome, WithdrawalRequest,
 };
 use crate::error::Result;
 use crate::observability::AuditEntry;
@@ -183,7 +183,8 @@ pub trait RepositoryTrait: Send + Sync {
 
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
     /// live victim/source selection, unban replay lookup, pending-withdrawal,
-    /// safelist and FlowSpec quota/rate reads by an absolute deadline. The implementation must bound server work and must not hand
+    /// safelist, global active count and FlowSpec quota/rate reads by an absolute
+    /// deadline. The implementation must bound server work and must not hand
     /// cancelled work, open transactions or changed session settings to later pool
     /// users; it should reuse pooled connections. Other reads and all mutations are outside
     /// this contract; persistence must use the original repository. Unsupported
@@ -456,6 +457,16 @@ pub trait RepositoryTrait: Send + Sync {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest>;
+    /// Atomically record the requests that still match their mitigation row,
+    /// POP and speaker target, locking covered rows in mitigation-ID order.
+    /// A changed, already-pending or binding-conflicting row is returned in
+    /// `conflicts` without preventing the remaining rows from being stored.
+    /// `fence` is checked last, right before COMMIT.
+    async fn begin_safelisted_withdrawals(
+        &self,
+        requests: &[WithdrawalRequest],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<WithdrawalBatchOutcome>;
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>>;
     /// One pending withdrawal by operation ID within `pop`, so completing a
     /// request reads that row instead of every pending request.
@@ -489,6 +500,16 @@ pub trait RepositoryTrait: Send + Sync {
         prefix: &str,
         added_by: &str,
         reason: Option<&str>,
+    ) -> Result<()>;
+    /// Record a safelist addition in a prepared transaction and check `fence`
+    /// immediately before COMMIT. Used by the operator API so a stopped
+    /// controller stores nothing and a lost reply is reported as unknown.
+    async fn insert_safelist_fenced(
+        &self,
+        prefix: &str,
+        added_by: &str,
+        reason: Option<&str>,
+        fence: crate::fence::HeldEpoch<'_>,
     ) -> Result<()>;
     async fn remove_safelist(&self, prefix: &str) -> Result<bool>;
     async fn list_safelist(&self) -> Result<Vec<SafelistEntry>>;

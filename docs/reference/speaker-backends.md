@@ -639,8 +639,8 @@ Look for pool contention, lock waits and slow active-owner scans. A failed
 safelist read while checking a present blackhole is a run error and does not
 increment `prefixd_reconciliation_repairs_total`: only a speaker mutation
 attempt counts as a repair. A missing commit reply is logged as `database
-commit outcome unknown` with the `operation` and the mitigation ID, or the
-event or signal group ID as `target_id`; check the stored state and audit. In
+commit outcome unknown` with the `operation` and the mitigation, event or
+signal group ID; check the stored state and audit. In
 the expiry pass, the warning `withdrawal completion not confirmed` can follow
 it with the mitigation and operation IDs. An orphan delete can succeed without
 an audit if recording it fails; check the local RIB before intervening. An
@@ -669,9 +669,10 @@ a retry storm that would freeze ingest, withdrawals and expiry for minutes.
 - The unleased blackhole admission pre-read shares the same deadline. A read
   that errors or does not answer in time refuses the admission and adds nothing;
   it is never treated as an empty inventory.
-- After one failed delete, a safelist addition records withdrawal intent for the
-  remaining overlapping rules without calling the speaker, and reconciliation
-  completes them. A detector unban stops at its first failed withdrawal.
+- A safelist addition records intent for every covered withdrawal before any
+  delete, then finishes each request in its own lifecycle turn. It stops after
+  the first failed delete; saved requests remain pending for reconciliation. A
+  detector unban stops at its first failed withdrawal.
 
 A speaker that needs more than three seconds for one mutation now gets these
 outcomes on every interactive call, and its rules are installed or removed by

@@ -237,6 +237,30 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn health_detail_deadline_includes_authentication() {
+        let f = fixture(AuthMode::Credentials);
+        let token = f
+            .repo
+            .mint_token_for_test("reader", TokenScope::Operator, None);
+        let (_, cookie) = login(&f).await;
+        *f.repo.lookup_delay.lock().unwrap() = LOOKUP;
+        for (header, value) in [
+            ("cookie", cookie),
+            ("authorization", format!("Bearer {token}")),
+        ] {
+            let start = Instant::now();
+            let request = Request::get("/v1/health/detail")
+                .header(header, value)
+                .body(Body::empty())
+                .unwrap();
+            let (status, _, body) = send(&f.app, request).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{header}");
+            assert_eq!(start.elapsed(), Duration::from_secs(5));
+            assert!(body.get("speaker").is_none());
+        }
+    }
+
     /// A slow database must not reject a detector event that arrived on time.
     #[tokio::test(start_paused = true)]
     async fn a_slow_lookup_uses_none_of_the_limit() {
@@ -257,8 +281,21 @@ mod tests {
         assert_eq!(start.elapsed().as_secs(), (LOOKUP + wait).as_secs());
 
         // The session lookup is slow too.
-        use argon2::PasswordHasher;
         *f.repo.lookup_delay.lock().unwrap() = Duration::ZERO;
+        let (username, cookie) = login(&f).await;
+        *f.repo.lookup_delay.lock().unwrap() = LOOKUP;
+        let start = Instant::now();
+        let body = json!({"username": "new", "password": "seed-password", "role": "viewer"});
+        let body = in_two_parts(body.to_string(), wait);
+        let request = post("/v1/operators", ("cookie", &cookie), body);
+        let (status, _, reply) = send(&f.app, request).await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        assert_eq!(reply["created_by"], username);
+        assert!(start.elapsed() >= LOOKUP + wait);
+    }
+
+    async fn login(f: &Fixture) -> (String, String) {
+        use argon2::PasswordHasher;
         let hash = argon2::Argon2::default()
             .hash_password(b"seed-password")
             .unwrap()
@@ -279,16 +316,7 @@ mod tests {
         let (status, headers, _) = send(&f.app, request).await;
         assert_eq!(status, StatusCode::OK);
         let cookie = headers["set-cookie"].to_str().unwrap();
-        let cookie = cookie.split(';').next().unwrap();
-        *f.repo.lookup_delay.lock().unwrap() = LOOKUP;
-        let start = Instant::now();
-        let body = json!({"username": "new", "password": "seed-password", "role": "viewer"});
-        let body = in_two_parts(body.to_string(), wait);
-        let request = post("/v1/operators", ("cookie", cookie), body);
-        let (status, _, reply) = send(&f.app, request).await;
-        assert_eq!(status, StatusCode::CREATED, "{reply}");
-        assert_eq!(reply["created_by"], root.username);
-        assert!(start.elapsed() >= LOOKUP + wait);
+        (root.username, cookie.split(';').next().unwrap().to_owned())
     }
 
     /// However a body is slow, it is refused 30 seconds after the first read.

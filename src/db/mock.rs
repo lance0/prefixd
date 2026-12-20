@@ -15,7 +15,7 @@ use crate::correlation::engine::{
 use crate::domain::{
     AccessWriter, ActingSession, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
     MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash,
-    SsoAccount, WithdrawalRequest,
+    SsoAccount, WithdrawalBatchOutcome, WithdrawalConflict, WithdrawalRequest,
 };
 use crate::error::{PrefixdError, Result};
 use crate::observability::AuditEntry;
@@ -150,6 +150,8 @@ pub struct MockRepository {
     /// Every active-mitigation inventory read fails.
     #[cfg(test)]
     pub fail_active_reads: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) stall_active_count: std::sync::atomic::AtomicBool,
     /// Simulate transactional audit failure before committing an expiry change.
     #[cfg(test)]
     pub fail_extension_audit: std::sync::atomic::AtomicBool,
@@ -432,6 +434,8 @@ impl MockRepository {
             lose_unban_ack: Default::default(),
             #[cfg(test)]
             fail_active_reads: Default::default(),
+            #[cfg(test)]
+            stall_active_count: Default::default(),
             #[cfg(test)]
             fail_extension_audit: Default::default(),
             #[cfg(test)]
@@ -1468,6 +1472,61 @@ impl RepositoryTrait for MockRepository {
         Ok(request.clone())
     }
 
+    async fn begin_safelisted_withdrawals(
+        &self,
+        requests: &[WithdrawalRequest],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<WithdrawalBatchOutcome> {
+        if requests.is_empty() {
+            return Ok(WithdrawalBatchOutcome::default());
+        }
+        let failed = *self.fail_withdrawal_begin.lock().unwrap();
+        if requests
+            .iter()
+            .any(|request| Some(request.mitigation_id) == failed)
+        {
+            return Err(PrefixdError::Internal("seeded intent write failure".into()));
+        }
+        let bindings = self.speaker_bindings.lock().unwrap();
+        let mitigations = self.mitigations.lock().unwrap();
+        let mut withdrawals = self.withdrawals.lock().unwrap();
+        let mut stored = Vec::new();
+        let mut conflicts = Vec::new();
+        for request in requests {
+            let message = if withdrawals
+                .iter()
+                .any(|row| row.mitigation_id == request.mitigation_id && row.completed_at.is_none())
+            {
+                "mitigation already has a pending withdrawal"
+            } else if bindings.pops.get(&request.pop).copied() != request.target_id
+                || withdrawals
+                    .iter()
+                    .any(|row| row.mitigation_id == request.mitigation_id)
+                || !mitigations.iter().any(|m| {
+                    m.mitigation_id == request.mitigation_id
+                        && m.is_active()
+                        && m.updated_at.timestamp_micros()
+                            == request.mitigation_updated_at.timestamp_micros()
+                        && m.pop == request.pop
+                })
+            {
+                "mitigation or speaker target changed before withdrawal was persisted"
+            } else {
+                stored.push(request.clone());
+                continue;
+            };
+            conflicts.push(WithdrawalConflict {
+                mitigation_id: request.mitigation_id,
+                message: message.into(),
+            });
+        }
+        #[cfg(test)]
+        run_once(&self.before_withdrawal_commit);
+        fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch))?;
+        withdrawals.extend(stored.iter().cloned());
+        Ok(WithdrawalBatchOutcome { stored, conflicts })
+    }
+
     async fn pending_withdrawals(&self, pop: Option<&str>) -> Result<Vec<WithdrawalRequest>> {
         #[cfg(test)]
         self.pending_reads
@@ -2174,6 +2233,13 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn count_active_global(&self) -> Result<u32> {
+        #[cfg(test)]
+        if self
+            .stall_active_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return std::future::pending().await;
+        }
         let mitigations = self.mitigations.lock().unwrap();
         Ok(mitigations.iter().filter(|m| m.is_active()).count() as u32)
     }
@@ -2301,6 +2367,17 @@ impl RepositoryTrait for MockRepository {
             expires_at: None,
         });
         Ok(())
+    }
+
+    async fn insert_safelist_fenced(
+        &self,
+        prefix: &str,
+        added_by: &str,
+        reason: Option<&str>,
+        fence: crate::fence::HeldEpoch<'_>,
+    ) -> Result<()> {
+        fence.0.ensure_epoch(fence.1)?;
+        self.insert_safelist(prefix, added_by, reason).await
     }
 
     async fn remove_safelist(&self, prefix: &str) -> Result<bool> {
