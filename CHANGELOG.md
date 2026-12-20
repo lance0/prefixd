@@ -78,6 +78,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Detector bans wait at most five seconds for database reads and write
+  preparation.** The event lookup, ownership, safelist and quota reads, the event
+  insert, correlation and all rules of a ban share this budget under the
+  lifecycle lock. COMMIT is not limited and can hold the lifecycle lock longer.
+  The last second is kept for a blackhole's add audit and the event outcome. A
+  ban that fails on the database before it creates or extends a rule now returns
+  `503` instead of `500` from `/v1/events` and `/v1/signals/fastnetmon`, so the
+  shipped FastNetMon script resends it with the same event ID. When only some
+  rules succeed and another one fails with a server error, the `202` answer has
+  a new `warning` field, also written to the server log and, if the database
+  allows it, to `outcome_reason`: the missing rules are not created by a resend
+  of the same event; create them by hand or send a new event ID. A controller
+  that loses its fence during the event insert or correlation returns `503` and
+  does not save that step. Cached corroborating signals join a group in one
+  transaction. Audits of refused events are written after the lock is released
+  and wait two seconds at most.
 - **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
   database reads and write preparation.** Blackholes keep one second of that
   for the audit after the add. COMMIT is not limited and can hold the lifecycle
@@ -86,8 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ownership and retiring the saved mitigation fails, the `500` names that
   mitigation; refresh it and its audit before retrying. For blackholes, a failed
   safelist read after admission returns `202`, and a failed audit after an
-  accepted add keeps `201`. Detector creation and preview keep their existing
-  deadlines. In `prefixd_guardrail_rejections_total`, storage errors during
+  accepted add keeps `201`. The preview keeps its existing
+  deadline. In `prefixd_guardrail_rejections_total`, storage errors during
   manual creation no longer count, and source-only refusals answered with `400`
   count as `reason="InvalidSourceOnly"`; both were `unknown`. Update alerts that
   match that label.
@@ -110,6 +126,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Repeated destination ports count once** in new detector and manual rules,
+  previews and the web form. Repeats no longer use up the port limit or appear
+  twice on the speaker. Events keep the list as the detector sent it. The
+  default limit remains five distinct ports per rule.
 - **Reload refuses unreadable files and missing startup files** instead of
   silently skipping them, including when the configuration volume is empty.
   The running configuration stays unchanged. When `alerting.yaml` or
@@ -130,6 +150,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [peer with a router](docs/tutorials/quickstart.md#peer-with-a-router).
   The default stack is unchanged, and installs with a working session need no
   action.
+
+### Documentation
+
+- **Juniper guide.** A [step-by-step guide](docs/how-to/juniper.md) takes a
+  Juniper MX router from first check to one blocked test address and back out
+  again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
+  covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
+  [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
 
 ## [0.30.0] - 2026-12-20
 

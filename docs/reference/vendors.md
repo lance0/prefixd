@@ -2,9 +2,12 @@
 
 FlowSpec support varies significantly across router vendors, platforms, and software versions. This page documents what has been tested with prefixd and known limitations.
 
-The Juniper virtual-router recipe receipt ([2026-12-20](qualification/junos-import-recipe-2026-12-20.md))
-used **rustbgpd 0.88.0** driven directly via `rbgp` (**prefixd itself was not run**;
-GoBGP, iBGP and hardware are unproven). The older Juniper and Arista reports below
+Juniper has two virtual-router receipts from 2026-12-20. The
+[end-to-end receipt](qualification/junos-end-to-end-2026-12-20.md) covers prefixd 0.30.0
+with rustbgpd 0.88.0, and ban, unban and expiry with GoBGP 4.10.0. The
+[import recipe receipt](qualification/junos-import-recipe-2026-12-20.md) drove rustbgpd
+directly. iBGP and hardware are unproven. To set it up, follow the
+[Juniper guide](../how-to/juniper.md). The older Juniper and Arista reports below
 used **GoBGP**, not rustbgpd, and have no qualification receipts. FRR has dated
 prefixd receipts for each speaker from the
 [FlowSpec interop lab](../../lab/README.md#flowspec-interop-lab-maintained).
@@ -16,25 +19,26 @@ control-plane evidence.
 
 | Capability | Juniper (Junos / Junos Evolved) | Arista (EOS) | Cisco (IOS-XR) | Nokia (SR OS) | FRR |
 |---|---|---|---|---|---|
-| **BGP FlowSpec IPv4** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md)); Reported (GoBGP, no receipt) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
-| **BGP FlowSpec IPv6** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Expected | Expected | Expected | Verified |
-| **Discard action** | Verified on vJunos & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
-| **Rate-limit (police) action** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md)); **not enforced** in cJunosEvolved container | Not working (under investigation) | Expected | Expected | Verified |
+| **BGP FlowSpec IPv4** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end](qualification/junos-end-to-end-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
+| **BGP FlowSpec IPv6** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
+| **Discard action** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
+| **Rate-limit (police) action** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end](qualification/junos-end-to-end-2026-12-20.md)); **not enforced** in cJunosEvolved container | Not working (under investigation) | Expected | Expected | Verified |
 | **Redirect-to-VRF** | Expected | Expected | Expected | Expected | Not supported |
 | **Redirect-to-IP** | Expected | Expected | Expected | Not supported | Not supported |
-| **Reconciliation (re-announce)** | Reported (GoBGP, no receipt) | Expected | Expected | Expected | Verified |
-| **Withdraw** | Verified on vJunos & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)); Reported (GoBGP, no receipt) | Expected | Expected | Expected | Verified |
-| **TTL expiry** | Reported (GoBGP, no receipt) | Expected | Expected | Expected | Verified |
-| **Multiple FlowSpec rules** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Expected | Expected | Expected | Verified |
-| **Destination port matching** | Verified on vJunos & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
-| **Protocol matching** | Verified on vJunos & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
+| **Reconciliation (re-announce)** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
+| **Withdraw** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Expected | Expected | Expected | Verified |
+| **TTL expiry** | Verified on vJunos, up to one reconciliation interval late ([end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
+| **Multiple FlowSpec rules** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
+| **Destination port matching** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
+| **Protocol matching** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
 | **Source port matching** | Verified on vJunos & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Expected | Expected | Expected | Verified, at most 5 ports per rule ([receipt](qualification/amplification-frr-2026-10-19.md)) |
 | **Packet length matching** | Expected | Expected (needs a TCAM length field) | Expected | Expected | Verified ([receipt](qualification/amplification-frr-2026-10-19.md)) |
 | **Non-first fragment matching** | Expected (enhanced-ip MPCs) | Expected (IPv4 only) | Expected (IPv4 only) | Expected | Verified, IPv4 and IPv6 ([receipt](qualification/amplification-frr-2026-10-19.md)) |
 
-**Scope of the Juniper column:** In the [2026-12-20 Junos receipt](qualification/junos-import-recipe-2026-12-20.md),
-rustbgpd 0.88.0 was driven directly via `rbgp` over eBGP — **prefixd itself was not run**,
-and GoBGP, iBGP and hardware routers are unproven. On cJunosEvolved 25.2R1.8-EVO,
+**Scope of the Juniper column:** "End to end" means that prefixd made the change and
+vJunos-router 25.4R1.12 filtered real packets, over eBGP and at most 10.5 Mbit/s. The
+other Juniper receipt drove rustbgpd directly. iBGP and hardware routers are unproven.
+prefixd has not been run with cJunosEvolved. On cJunosEvolved 25.2R1.8-EVO,
 rate-limit rules appeared in `inetflow.0` but **did not enforce rate limiting** and
 `show firewall` stayed empty, so rate limiting is **not proven** for Junos Evolved. The
 receipt does not show how PTX hardware behaves.
@@ -73,7 +77,7 @@ prefixd sends redirect-to-IP and redirect-to-VRF only for [manual scrubber diver
 
 We publish configuration to paste only for a router we have tested:
 
-- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([receipt](qualification/junos-import-recipe-2026-12-20.md)). prefixd itself was not run, and hardware is unproven.
+- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it.
 - **[Cisco IOS XR](#cisco-ios-xr--import-checklist-no-tested-recipe)** and **[Arista EOS](#arista-eos--import-checklist-no-tested-recipe):** a checklist only, not tested.
 - **[Nokia SR OS](#nokia-sr-os--no-recipe-provided-untestable):** no recipe.
 
@@ -150,7 +154,9 @@ Send us a dated receipt from your router and we will add a tested recipe; see
 | Detail | Value |
 |---|---|
 | Status | Tested with rustbgpd 0.88.0 on one virtual router, vJunos-router 25.4R1.12. cJunosEvolved 25.2R1.8-EVO accepts the same lines and gave the same import, discard and blackhole results, but **did not enforce the rate limit** and showed no FlowSpec counters |
-| Evidence | [Lab receipt of 2026-12-20](qualification/junos-import-recipe-2026-12-20.md). Virtual router only: no hardware PFE, scale or performance result |
+| Evidence | [Recipe receipt](qualification/junos-import-recipe-2026-12-20.md) and [end-to-end receipt with prefixd](qualification/junos-end-to-end-2026-12-20.md), both 2026-12-20. Virtual router only: no hardware PFE, scale or performance result |
+| Minimum release | `drop-excess` needs [Junos 21.2 or Junos Evolved 21.3R1](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/prefix-limit-edit-protocols-bgp.html). See [check your router first](../how-to/juniper.md#1-check-your-router-first) |
+| Speaker side | [Juniper guide](../how-to/juniper.md#3-prepare-prefixd) |
 | Reference docs | [`prefix-limit`](https://apps.juniper.net/cli-explorer/info/prefix-limit-edit-protocols-bgp/), [`accepted-prefix-limit`](https://apps.juniper.net/cli-explorer/info/accepted-prefix-limit-edit-protocols-bgp/), [FlowSpec `interface-group` exclude](https://apps.juniper.net/feature-explorer/feature/6090) |
 
 Replace these values before you paste: customer blocks `203.0.113.0/24` and
@@ -167,8 +173,8 @@ Junos evaluates a term; we did not test it. Before you commit, run
 - both blackhole terms also have `from community`;
 - `reject-all` is last.
 
-Then run `commit check` and `commit confirmed 5`, and confirm with `commit` within
-five minutes.
+Then run `commit check` and `commit confirmed 10`, and confirm with `commit` within
+ten minutes.
 
 **1. One import policy: a term per RIB, then reject everything else**
 

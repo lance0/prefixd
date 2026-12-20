@@ -286,6 +286,10 @@ pub struct AlertmanagerAlertResult {
     /// Error message (if processing failed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Present when a ban created or extended at least one rule and another one
+    /// failed with a server error. Says how many, and what a resend does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Response for the Alertmanager webhook endpoint.
@@ -483,6 +487,7 @@ async fn process_alertmanager_alert(
                 error: Some(
                     "missing vector: neither labels.vector nor labels.alertname present".into(),
                 ),
+                warning: None,
             });
         }
     };
@@ -504,6 +509,7 @@ async fn process_alertmanager_alert(
                     "missing victim_ip: neither labels.victim_ip nor labels.instance present"
                         .into(),
                 ),
+                warning: None,
             });
         }
     };
@@ -517,6 +523,7 @@ async fn process_alertmanager_alert(
             event_id: None,
             mitigation_id: None,
             error: Some(format!("invalid IP address: '{}'", victim_ip)),
+            warning: None,
         });
     }
 
@@ -547,6 +554,7 @@ async fn process_alertmanager_alert(
                     error: Some(format!(
                         "invalid annotations.top_src_ports: '{raw}' (expected comma-separated ports)"
                     )),
+                    warning: None,
                 });
             }
         },
@@ -560,6 +568,7 @@ async fn process_alertmanager_alert(
         event_id: None,
         mitigation_id: None,
         error: Some(message.into()),
+        warning: None,
     };
     let fingerprint = alert
         .fingerprint
@@ -610,6 +619,7 @@ async fn process_alertmanager_alert(
                     event_id: Some(resp.event_id),
                     mitigation_id: resp.mitigation_id,
                     error: None,
+                    warning: resp.warning,
                 }),
                 Err(AppError(e)) => {
                     *retry |= e.status_code().is_server_error();
@@ -621,6 +631,7 @@ async fn process_alertmanager_alert(
                         event_id: None,
                         mitigation_id: None,
                         error: Some(e.public_message()),
+                        warning: None,
                     })
                 }
             }
@@ -633,6 +644,7 @@ async fn process_alertmanager_alert(
                 event_id: Some(resp.event_id),
                 mitigation_id: resp.mitigation_id,
                 error: None,
+                warning: resp.warning,
             }),
             Err(AppError(PrefixdError::DuplicateEvent { .. })) => Ok(AlertmanagerAlertResult {
                 announcement_outcome: None,
@@ -641,6 +653,7 @@ async fn process_alertmanager_alert(
                 event_id: None,
                 mitigation_id: None,
                 error: None,
+                warning: None,
             }),
             Err(AppError(e)) => {
                 *retry |= e.status_code().is_server_error();
@@ -652,6 +665,7 @@ async fn process_alertmanager_alert(
                     event_id: None,
                     mitigation_id: None,
                     error: Some(e.public_message()),
+                    warning: None,
                 })
             }
         },
@@ -879,7 +893,8 @@ fn classify_fastnetmon(
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
         (status = 422, description = "Guardrail refusal, including every detector prefix admission check"),
-        (status = 503, description = "An unban's delete failed or is ambiguous; the intent is pending and a resend is safe"),
+        (status = 500, description = "An unexpected server error, such as a stored row that cannot be decoded"),
+        (status = 503, description = "The database failed or ran out of time, the controller is in standby or draining, or an unban's delete is unconfirmed. A resend is safe"),
     )
 )]
 pub async fn ingest_fastnetmon(
@@ -1189,6 +1204,10 @@ pub struct WebhookEventResult {
     pub mitigation_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Present when a ban created or extended at least one rule and another one
+    /// failed with a server error. Says how many, and what a resend does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 /// Response for the generic webhook endpoint.
@@ -1357,6 +1376,7 @@ async fn ingest_webhook_inner(
                     event_id: None,
                     mitigation_id: None,
                     error: Some(e.to_string()),
+                    warning: None,
                 });
             }
             Ok(input) if signed && input.action == "unban" && unidentified(&input) => {
@@ -1371,6 +1391,7 @@ async fn ingest_webhook_inner(
                         "adapter '{}': an unban from an HMAC adapter needs fields.source_id to resolve to an ID",
                         adapter.name
                     )),
+                    warning: None,
                 });
             }
             Ok(input) => match input.action.as_str() {
@@ -1384,6 +1405,7 @@ async fn ingest_webhook_inner(
                             event_id: Some(resp.event_id),
                             mitigation_id: resp.mitigation_id,
                             error: None,
+                            warning: resp.warning,
                         });
                     }
                     Err(AppError(e)) => {
@@ -1397,6 +1419,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
+                            warning: None,
                         });
                     }
                 },
@@ -1410,6 +1433,7 @@ async fn ingest_webhook_inner(
                             event_id: Some(resp.event_id),
                             mitigation_id: resp.mitigation_id,
                             error: None,
+                            warning: resp.warning,
                         });
                     }
                     Err(AppError(PrefixdError::DuplicateEvent { .. })) => {
@@ -1421,6 +1445,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: None,
+                            warning: None,
                         });
                     }
                     Err(AppError(e)) => {
@@ -1434,6 +1459,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
+                            warning: None,
                         });
                     }
                 },
@@ -1967,7 +1993,7 @@ async fn recompute_group_aggregates(state: &Arc<AppState>, group_id: Uuid) -> Re
     updated.corroboration_met = new_met;
     state
         .repo
-        .update_signal_group(&updated)
+        .update_signal_group(&updated, None)
         .await
         .map_err(AppError)?;
     Ok(())

@@ -11,6 +11,13 @@ Reload now requires all three startup files: `prefixd.yaml`, `inventory.yaml`
 and `playbooks.yaml`. When changing one file, leave the other two in place.
 Only `alerting.yaml` and `correlation.yaml` are optional.
 
+### Destination ports without repeats
+
+New rules, from detectors and operators, hold destination ports in ascending
+order without repeats. Events keep the list as the detector sent it. Existing
+rules keep their original terms even when extended, so the controller can
+withdraw the exact route it announced. No database rewrite is needed.
+
 ### Check webhook port formats
 
 Check `fields.top_dst_ports` and `fields.top_src_ports` against a real ban
@@ -107,6 +114,18 @@ Check enforced blackhole playbooks before upgrading:
   list, startup now warns even if FlowSpec is leased. Expect
   `speaker.detector_unleased: true` and `prefixd_blackhole_detector_unleased`
   equal to `1`. These routes can outlive their TTL while prefixd is down.
+
+All rules of a detector ban now share five seconds for database reads and write
+preparation, including correlation, so a slow database can fail a ban sooner.
+COMMIT is not limited and can hold the lifecycle lock longer. A ban that fails
+on the database now answers `503` on every route; `/v1/events` and
+`/v1/signals/fastnetmon` used to answer `500`. Detectors should resend the same
+event ID on `503`. The bundled FastNetMon script already does; check any script
+of your own that expects `500`. If some rules were created and another one
+failed with a server error, the `202` answer has a new `warning` field. The
+stored `outcome_reason` says the same if that write succeeds. The missing rules
+are not created by a resend of the same event; create them by hand or send a new
+event ID.
 
 ## Earlier releases
 

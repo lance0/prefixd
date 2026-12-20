@@ -582,7 +582,7 @@ Do not use accept-all FlowSpec import policies in production. Every receiving ro
 
 We publish configuration to paste only for a router we have tested. See [Router Import Recipes](../reference/vendors.md#router-import-recipes):
 
-- [Juniper Junos](../reference/vendors.md#juniper-junos--guarded-recipe) — guarded recipe tested on virtual routers with rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md); prefixd itself was not run; hardware unproven; historical GoBGP-only report in [Tested Environments](../reference/vendors.md#juniper--reported-gobgp-lab))
+- [Juniper Junos](../reference/vendors.md#juniper-junos--guarded-recipe) — step-by-step [Juniper guide](juniper.md), and a guarded recipe tested on a virtual router with prefixd 0.30.0 and rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-end-to-end-2026-12-20.md); hardware unproven; historical GoBGP-only report in [Tested Environments](../reference/vendors.md#juniper--reported-gobgp-lab))
 - [Cisco IOS XR](../reference/vendors.md#cisco-ios-xr--import-checklist-no-tested-recipe) — checklist only, not tested
 - [Arista EOS](../reference/vendors.md#arista-eos--import-checklist-no-tested-recipe) — checklist only, not tested
 - [Nokia SR OS](../reference/vendors.md#nokia-sr-os--no-recipe-provided-untestable) — no recipe provided (untestable without SR-SIM); SR Linux does not support FlowSpec

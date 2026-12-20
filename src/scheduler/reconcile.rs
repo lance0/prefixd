@@ -830,7 +830,7 @@ impl ReconciliationLoop {
             updated.derived_confidence = new_derived;
             // corroboration_met is sticky once true (ADR 022); the field
             // is left as-is. source_count is unaffected by decay.
-            self.repo.update_signal_group(&updated).await?;
+            self.repo.update_signal_group(&updated, None).await?;
         }
 
         crate::observability::metrics::SIGNAL_GROUP_DECAY_REFRESHES_TOTAL.inc();
@@ -2665,7 +2665,7 @@ mod tests {
             repo.insert_mitigation(&unrelated).await.unwrap();
             let mut group = CorrelationEngine::create_group("192.0.2.8", "udp_flood", 60);
             group.window_expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
-            repo.insert_signal_group(&group).await.unwrap();
+            repo.insert_signal_group(&group, None).await.unwrap();
             let now = chrono::Utc::now();
             repo.insert_corroborating_signal(&crate::correlation::CorroboratingSignal {
                 signal_id: uuid::Uuid::new_v4(),

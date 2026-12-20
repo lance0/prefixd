@@ -1,0 +1,69 @@
+# prefixd + rustbgpd + vJunos-router lab for docs/how-to/juniper.md; see README.md.
+# Documentation addresses and ASNs only.
+#
+#   source (198.51.100.34) --- ge-0/0/1 [router AS 64500] ge-0/0/2 --- downstream (FRR, AS 64510)
+#                                        ge-0/0/0
+#                                            |
+#                               speaker (198.51.100.10, AS 64501)
+#
+# You supply the Junos image: build it with vrnetlab from a vJunos-router disk
+# image that you are licensed to use. No image is included or linked here.
+name: pfx-e2e-lab
+prefix: ""
+mgmt:
+  network: pfx-e2e-mgmt
+  ipv4-subnet: 172.31.248.0/24
+topology:
+  nodes:
+    pfx-e2e-router:
+      kind: juniper_vjunosrouter
+      image: REPLACE-WITH-YOUR-OWN/juniper_vjunos-router:TAG
+      mgmt-ipv4: 172.31.248.3
+      startup-config: vjunos-rustbgpd/router-base.conf
+      cpu: 8
+      memory: 14GB
+    # Holds the speaker's network namespace. The rustbgpd container joins it, so
+    # the link to the router survives a speaker restart.
+    pfx-e2e-spkns:
+      kind: linux
+      image: nicolaka/netshoot:v0.14
+      mgmt-ipv4: 172.31.248.10
+      cmd: sleep infinity
+      exec:
+        - ip addr add 198.51.100.10/28 dev eth1
+        - ip addr add 2001:db8:0:10::10/64 dev eth1
+    # Sends the test traffic.
+    pfx-e2e-source:
+      kind: linux
+      image: nicolaka/netshoot:v0.14
+      mgmt-ipv4: 172.31.248.20
+      cmd: sleep infinity
+      exec:
+        - ip addr add 198.51.100.34/28 dev eth1
+        - ip addr add 2001:db8:0:20::34/64 dev eth1
+        - ip route add 203.0.113.0/24 via 198.51.100.33
+        - ip -6 route add 2001:db8:113::/48 via 2001:db8:0:20::33
+    # Announces the customer blocks and answers ping on .10 and ::10 (the victim)
+    # and on .11 and ::11 (the control, never banned). To check that a blackhole
+    # does not leak, use another address: FRR refuses a host route for an address
+    # it holds itself, and that would hide the leak.
+    pfx-e2e-downstream:
+      kind: linux
+      image: quay.io/frrouting/frr:10.7.1
+      mgmt-ipv4: 172.31.248.30
+      binds:
+        - vjunos-rustbgpd/frr.conf:/etc/frr/frr.conf:ro
+        - vjunos-rustbgpd/frr-daemons:/etc/frr/daemons:ro
+      exec:
+        - ip addr add 198.51.100.50/28 dev eth1
+        - ip addr add 2001:db8:0:30::50/64 dev eth1
+        - ip addr add 203.0.113.10/32 dev lo
+        - ip -6 addr add 2001:db8:113::10/128 dev lo
+        - ip addr add 203.0.113.11/32 dev lo
+        - ip -6 addr add 2001:db8:113::11/128 dev lo
+        - ip route add 198.51.100.32/28 via 198.51.100.49
+        - ip -6 route add 2001:db8:0:20::/64 via 2001:db8:0:30::49
+  links:
+    - endpoints: ["pfx-e2e-router:eth1", "pfx-e2e-spkns:eth1"]
+    - endpoints: ["pfx-e2e-router:eth2", "pfx-e2e-source:eth1"]
+    - endpoints: ["pfx-e2e-router:eth3", "pfx-e2e-downstream:eth1"]

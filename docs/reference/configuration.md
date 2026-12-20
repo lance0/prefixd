@@ -528,7 +528,7 @@ one rule for one CIDR, regardless of its address count.
 
 `max_ports` applies to the destination-port list and the source-port list
 separately: a rule with five of each passes the default. A list over the cap
-is refused with `422`, never truncated. Duplicate source ports count once. A
+is refused with `422`, never truncated. Repeated ports count once in each list. A
 detector's `from_event` source ports are split into rules of at most
 `max_ports` ports, so the 20-port library becomes four source-port rules at
 the default.
@@ -706,6 +706,10 @@ timers:
   # Default detector-unban hold (ADR 036), restart-only; 0 is off
   unban_hold_seconds: 0
 ```
+
+Expiry is checked once per reconciliation pass, so a rule can stay up to one
+`reconciliation_interval_seconds` after its TTL ends, plus the time the withdrawal
+takes: about 30 seconds with the defaults.
 
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban. An unban inside the hold does not withdraw the rule; the

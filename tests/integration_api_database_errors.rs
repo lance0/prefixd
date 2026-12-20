@@ -73,14 +73,19 @@ async fn fail_mitigation_insert_by_rule(ctx: &TestContext, source: &str, fragmen
     .unwrap();
 }
 
-async fn fail_owner_lookup_alternating(ctx: &TestContext, first: &str, second: &str) {
+/// The first lookup raises `first`, every later one `second`. A ban's reads are
+/// read-only transactions, so a session advisory lock marks the first call: it
+/// is no write, it outlives the rollback and every connection can see it.
+async fn fail_owner_lookups(ctx: &TestContext, first: &str, second: &str) {
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "CREATE SEQUENCE fail_owner_lookup_seq; \
-         ALTER TABLE withdrawal_requests RENAME TO withdrawal_requests_real; \
+        "ALTER TABLE withdrawal_requests RENAME TO withdrawal_requests_real; \
          CREATE FUNCTION fail_owner_lookup() RETURNS SETOF withdrawal_requests_real LANGUAGE plpgsql AS $$ \
-         DECLARE n bigint; BEGIN \
-           n := nextval('fail_owner_lookup_seq'); \
-           IF n % 2 = 1 THEN RAISE EXCEPTION '{first}'; ELSE RAISE EXCEPTION '{second}'; END IF; \
+         BEGIN \
+           IF EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND classid = 743 AND objid = 9) THEN \
+             RAISE EXCEPTION '{second}'; \
+           END IF; \
+           PERFORM pg_advisory_lock(743, 9); \
+           RAISE EXCEPTION '{first}'; \
            RETURN QUERY SELECT * FROM withdrawal_requests_real; \
          END $$; \
          CREATE VIEW withdrawal_requests AS SELECT * FROM fail_owner_lookup();"
@@ -201,7 +206,7 @@ async fn normal_route_database_error_text_is_in_the_log_once_not_the_answer() {
     fail_mitigation_insert(&ctx, MARKER).await;
     let (logs, _capture) = capture();
     let (status, body) = send(&app, "/v1/events", event("normal-db-error")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], PUBLIC, "{body}");
     assert_seeded_text(&body, MARKER);
     assert_logged_once(&logs, MARKER);
@@ -366,7 +371,7 @@ playbooks:
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], PUBLIC, "{body}");
     for marker in [SOURCE, FRAGMENT] {
         assert!(!body.to_string().contains(marker), "{body}");
@@ -382,7 +387,7 @@ async fn guardrail_quota_read_failure_is_logged_once_for_one_rule() {
     fail_table_reads(&ctx, "scrubber_diversions", MARKER).await;
     let (logs, _capture) = capture();
     let (status, body) = send(&app, "/v1/events", event("quota-one-rule")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_seeded_text(&body, MARKER);
     assert_logged_once(&logs, MARKER);
     let text = logs.text();
@@ -435,7 +440,7 @@ playbooks:
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_seeded_text(&body, MARKER);
     let text = logs.text();
     assert_eq!(text.matches(MARKER).count(), 2, "{text}");
@@ -470,7 +475,7 @@ playbooks:
     let app = create_test_router(state);
     const FIRST: &str = "seeded first owner lookup database detail";
     const SECOND: &str = "seeded second owner lookup database detail";
-    fail_owner_lookup_alternating(&ctx, FIRST, SECOND).await;
+    fail_owner_lookups(&ctx, FIRST, SECOND).await;
     let (logs, _capture) = capture();
     let (status, body) = send(
         &app,
@@ -489,12 +494,42 @@ playbooks:
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], PUBLIC, "{body}");
     for marker in [FIRST, SECOND] {
         assert!(!body.to_string().contains(marker), "{body}");
         assert_logged_once(&logs, marker);
     }
+}
+
+/// FastNetMon's own JSON without an `attack_uuid` has no event ID to
+/// deduplicate by. Its resend after the `503` still leaves one rule.
+#[tokio::test]
+async fn fastnetmon_ban_database_error_is_retryable_without_an_event_id() {
+    let ctx = TestContext::new().await;
+    let app = trained_router(&ctx);
+    const MARKER: &str = "seeded driver fastnetmon detail";
+    fail_mitigation_insert(&ctx, MARKER).await;
+    let (logs, _capture) = capture();
+    let ban = json!({
+        "action": "ban",
+        "ip": "203.0.113.10",
+        "attack_details": { "incoming_udp_pps": 500_000, "total_incoming_pps": 500_000 }
+    });
+    let (status, body) = send(&app, "/v1/signals/fastnetmon", ban.clone()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_seeded_text(&body, MARKER);
+    assert_logged_once(&logs, MARKER);
+    sqlx::raw_sql("DROP TRIGGER reject_mitigation_insert ON mitigations")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    for answered in ["accepted", "extended"] {
+        let (status, body) = send(&app, "/v1/signals/fastnetmon", ban.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], answered, "{body}");
+    }
+    assert_eq!(ctx.repo.count_active_global().await.unwrap(), 1);
 }
 
 #[tokio::test]
