@@ -175,6 +175,9 @@ pub async fn announce_blackhole(
 ) -> Result<BlackholeAnnouncement> {
     let rule = blackhole_rule(mitigation)?;
     let route = rule.route()?;
+    announcer.blackhole().ok_or_else(|| {
+        PrefixdError::Internal("speaker does not support blackhole routes".into())
+    })?;
     let safelisted = repo
         .is_safelisted(&route.prefix().addr().to_string())
         .await?;
@@ -303,7 +306,7 @@ async fn record_announcement(
         .await
     {
         tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
-            "failed to audit the blackhole add outcome");
+            "blackhole add accepted but audit not confirmed");
     }
 }
 

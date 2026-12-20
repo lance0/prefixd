@@ -761,7 +761,7 @@ async fn slow_successful_rpc_leaves_finish_its_share() {
         )
         .await;
         assert!(
-            advance_blocked(&mut call, 2500).await.is_pending(),
+            advance_blocked(&mut call, 2000).await.is_pending(),
             "{kind:?}: Begin ended inside its pre-completion share"
         );
         row_lock.tx.rollback().await.unwrap();

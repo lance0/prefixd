@@ -75,6 +75,21 @@ fn pending_ownership_keys(
         .collect()
 }
 
+/// Only failures a later pass can overcome may keep a requested full re-add
+/// open; a definitive ownership, configuration or rule error must not resend
+/// every leased rule on every pass.
+fn failure_may_keep_readd(error: &crate::error::PrefixdError) -> bool {
+    use crate::error::PrefixdError;
+    matches!(
+        error,
+        PrefixdError::Database(_)
+            | PrefixdError::DatabaseBudgetExceeded
+            | PrefixdError::BgpAnnouncementFailed(_)
+            | PrefixdError::BgpWithdrawalFailed(_)
+            | PrefixdError::BgpSessionError { .. }
+    )
+}
+
 #[derive(Default)]
 struct RepairFailures {
     last: Option<crate::error::PrefixdError>,
@@ -92,12 +107,7 @@ impl RepairFailures {
         if matches!(error, crate::error::PrefixdError::Standby) {
             return Err(error);
         }
-        // A definitive ownership refusal cannot be repaired by re-adding everything.
-        self.forced |= forced
-            && !matches!(
-                error,
-                crate::error::PrefixdError::InjectionOwnerMismatch { .. }
-            );
+        self.forced |= forced && failure_may_keep_readd(&error);
         self.last = Some(error);
         Ok(())
     }
@@ -1607,7 +1617,34 @@ impl ReconciliationLoop {
                 }
             }
             self.verified_speaker_binding()?;
+            // As for FlowSpec: forced, but not read back as wanted, is a repair.
+            let held = inventory.routes.contains(&wanted);
+            let (reason, attempts) = if held {
+                ("lease re-add", &LEASE_READDS)
+            } else if inventory
+                .routes
+                .iter()
+                .any(|route| route.prefix() == rule.prefix)
+            {
+                ("drift", &RECONCILIATION_REPAIRS)
+            } else {
+                ("missing", &RECONCILIATION_REPAIRS)
+            };
+            let log_repair = || {
+                if held {
+                    tracing::info!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
+                        reason, "re-adding leased blackhole route");
+                } else {
+                    tracing::warn!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
+                        reason, "repairing local blackhole route");
+                }
+            };
             if self.dry_run {
+                // Match the pre-budget dry-run path: report the repair without
+                // counting an attempt or sending a route.
+                if !present {
+                    log_repair();
+                }
                 continue;
             }
             // The pre-lock filter is not authority to delete: the entry may have gone away.
@@ -1638,26 +1675,7 @@ impl ReconciliationLoop {
             if present {
                 continue;
             }
-            // As for FlowSpec: forced, but not read back as wanted, is a repair.
-            let held = inventory.routes.contains(&wanted);
-            let (reason, attempts) = if held {
-                ("lease re-add", &LEASE_READDS)
-            } else if inventory
-                .routes
-                .iter()
-                .any(|route| route.prefix() == rule.prefix)
-            {
-                ("drift", &RECONCILIATION_REPAIRS)
-            } else {
-                ("missing", &RECONCILIATION_REPAIRS)
-            };
-            if held {
-                tracing::info!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
-                    reason, "re-adding leased blackhole route");
-            } else {
-                tracing::warn!(mitigation_id = %mitigation.mitigation_id, prefix = %rule.prefix,
-                    reason, "repairing local blackhole route");
-            }
+            log_repair();
             match crate::domain::add_checked_blackhole(
                 repo.as_ref(),
                 self.announcer.as_ref(),
@@ -1687,6 +1705,7 @@ impl ReconciliationLoop {
                 }
                 Ok(None) => {}
                 Err(error) => {
+                    turn.ensure()?;
                     attempts.with_label_values(&["error"]).inc();
                     tracing::error!(mitigation_id = %mitigation.mitigation_id, error = %error,
                         "failed to re-announce blackhole route");
@@ -7774,6 +7793,172 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Losing the fence while the blackhole add reply is in flight stops the
+    /// stage before it counts or logs an add error.
+    #[tokio::test]
+    async fn a_blackhole_repair_that_lost_its_turn_is_not_counted_as_an_error() {
+        use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for leased in [false, true] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+            let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease);
+            let row = if leased {
+                leased_row("192.0.2.1")
+            } else {
+                blackhole_row("192.0.2.1")
+            };
+            repo.insert_mitigation(&row).await.unwrap();
+            let fence = reconciler.state.as_ref().unwrap().fence.clone();
+            *speaker.flicker_before_reply.lock().unwrap() = Some(fence);
+            let errors = || {
+                [&LEASE_READDS, &RECONCILIATION_REPAIRS]
+                    .map(|counter| counter.with_label_values(&["error"]).get())
+            };
+            let before = errors();
+            let logs = CapturedLogs::default();
+            let _subscriber = capture(
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(logs.clone())
+                    .finish(),
+            );
+            assert!(reconciler.reconcile().await.is_err(), "leased={leased}");
+            assert_eq!(speaker.routes().await.len(), 1, "leased={leased}");
+            assert_eq!(errors(), before, "leased={leased}");
+            let text = logs.text();
+            assert!(
+                !text.contains("failed to re-announce blackhole route"),
+                "leased={leased}: {text}"
+            );
+        }
+    }
+
+    /// Only a failure a later pass can overcome keeps a requested full re-add
+    /// pending; a lasting refusal reports every pass without resending healthy
+    /// leased routes.
+    #[tokio::test]
+    async fn only_retryable_failures_keep_a_full_readd_pending_over_three_passes() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        for blackhole in [false, true] {
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+            let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
+            let row = if blackhole {
+                leased_row("192.0.2.1")
+            } else {
+                leased_rule_row("192.0.2.10/32")
+            };
+            repo.insert_mitigation(&row).await.unwrap();
+            let adds = || {
+                if blackhole {
+                    speaker.leased_adds.load(SeqCst)
+                } else {
+                    speaker.leased_flowspec_adds.load(SeqCst)
+                }
+            };
+            speaker.fail_adds.store(true, SeqCst);
+            for pass in 1..=3 {
+                assert!(
+                    reconciler.reconcile().await.is_err(),
+                    "blackhole={blackhole}, pass {pass}"
+                );
+                assert_eq!(adds(), pass, "blackhole={blackhole}, pass {pass}");
+                assert!(
+                    lease.take_readd(),
+                    "blackhole={blackhole}, pass {pass}: a speaker error keeps the re-add pending"
+                );
+                lease.retry_readd();
+            }
+            speaker.fail_adds.store(false, SeqCst);
+            reconciler.reconcile().await.unwrap();
+            assert_eq!(adds(), 4, "blackhole={blackhole}");
+            assert!(
+                !lease.take_readd(),
+                "blackhole={blackhole}: completed re-add"
+            );
+
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
+            let reconciler = leased_reconciler(repo.clone(), speaker.clone(), lease.clone());
+            let (first, healthy) = if blackhole {
+                (leased_row("192.0.2.2"), leased_row("192.0.2.3"))
+            } else {
+                (
+                    leased_rule_row("192.0.2.20/32"),
+                    leased_rule_row("192.0.2.21/32"),
+                )
+            };
+            let mut second = first.clone();
+            second.mitigation_id = uuid::Uuid::new_v4();
+            for row in [&first, &second, &healthy] {
+                repo.insert_mitigation(row).await.unwrap();
+            }
+            let healthy_adds = || {
+                if blackhole {
+                    speaker.leased_adds.load(SeqCst)
+                } else {
+                    speaker.leased_flowspec_adds.load(SeqCst)
+                }
+            };
+            for pass in 1..=3 {
+                assert!(
+                    reconciler.reconcile().await.is_err(),
+                    "blackhole={blackhole}, lasting pass {pass}"
+                );
+                assert_eq!(
+                    healthy_adds(),
+                    1,
+                    "blackhole={blackhole}, lasting pass {pass}"
+                );
+                assert!(
+                    !lease.take_readd(),
+                    "blackhole={blackhole}, lasting pass {pass}: a lasting refusal must not keep the re-add pending"
+                );
+            }
+        }
+    }
+
+    /// Dry run still reports the blackhole repair it would do, without
+    /// counting an attempt or sending a route.
+    #[tokio::test]
+    async fn dry_run_logs_a_missing_blackhole_repair_without_counting_or_sending_it() {
+        use crate::observability::metrics::RECONCILIATION_REPAIRS;
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        repo.insert_mitigation(&blackhole_row("192.0.2.1"))
+            .await
+            .unwrap();
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), true);
+        let counts = || {
+            ["success", "error"]
+                .map(|status| RECONCILIATION_REPAIRS.with_label_values(&[status]).get())
+        };
+        let before = counts();
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
+        reconciler.reconcile().await.unwrap();
+        let text = logs.text();
+        assert!(
+            text.lines().any(|line| {
+                line.contains("repairing local blackhole route")
+                    && line.contains("reason=\"missing\"")
+            }),
+            "{text}"
+        );
+        assert_eq!(speaker.adds.load(SeqCst), 0);
+        assert_eq!(counts(), before);
     }
 
     #[cfg(feature = "test-utils")]

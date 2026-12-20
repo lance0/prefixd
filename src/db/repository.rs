@@ -449,12 +449,17 @@ impl Repository {
         operation: &str,
         mitigation_id: Uuid,
         operation_id: Option<Uuid>,
+        audit_id: Option<Uuid>,
         tx: sqlx::Transaction<'_, sqlx::Postgres>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         Self::commit_held(tx, fence).await.inspect_err(|error| {
             if self.budget.is_some() && matches!(error, PrefixdError::Database(_)) {
-                tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, "database commit outcome unknown");
+                if let Some(audit_id) = audit_id {
+                    tracing::error!(operation, phase = "commit", %mitigation_id, %audit_id, "database commit outcome unknown");
+                } else {
+                    tracing::error!(operation, phase = "commit", %mitigation_id, ?operation_id, "database commit outcome unknown");
+                }
             }
         })
     }
@@ -1371,8 +1376,15 @@ impl RepositoryTrait for Repository {
                 Ok(tx)
             })
             .await?;
-        self.commit_prepared(OP, mitigation_id, Some(entry.audit_id), tx, Some(fence))
-            .await
+        self.commit_prepared(
+            OP,
+            mitigation_id,
+            None,
+            Some(entry.audit_id),
+            tx,
+            Some(fence),
+        )
+        .await
     }
 
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()> {
@@ -1457,6 +1469,7 @@ impl RepositoryTrait for Repository {
             "begin_withdrawal",
             stored.mitigation_id,
             Some(stored.operation_id),
+            None,
             tx,
             fence,
         )
@@ -1557,6 +1570,7 @@ impl RepositoryTrait for Repository {
             "finish_withdrawal",
             request.mitigation_id,
             Some(request.operation_id),
+            None,
             transaction,
             fence,
         )
@@ -1844,6 +1858,7 @@ impl RepositoryTrait for Repository {
         self.commit_prepared(
             "extend_flowspec_lifetime",
             request.expected.mitigation_id,
+            None,
             None,
             tx,
             Some((fence, request.fence_epoch)),

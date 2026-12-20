@@ -1323,9 +1323,8 @@ impl RepositoryTrait for MockRepository {
         &self,
         entry: &AuditEntry,
         _mitigation_id: Uuid,
-        fence: crate::fence::HeldEpoch<'_>,
+        _fence: crate::fence::HeldEpoch<'_>,
     ) -> Result<()> {
-        fence.0.ensure_epoch(fence.1)?;
         self.insert_audit(entry).await
     }
 
@@ -3286,5 +3285,39 @@ mod unban_plan_tests {
                 .contains("another active owner")
         );
         assert!(repo.stored_unban(POP, "detector", "unban-1").is_none());
+    }
+}
+
+#[cfg(test)]
+mod speaker_audit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unbudgeted_speaker_audit_writes_without_a_live_fence() {
+        let repo = MockRepository::new();
+        let fence = std::sync::Arc::new(crate::fence::ControllerFence::new(true));
+        let turn = fence.begin_turn().unwrap();
+        fence.set(false);
+        fence.set(true);
+        let entry = AuditEntry::new(
+            crate::observability::ActorType::System,
+            Some("speaker".into()),
+            "announce",
+            Some("mitigation"),
+            Some(Uuid::new_v4().to_string()),
+            serde_json::json!({}),
+        );
+        repo.insert_speaker_audit(&entry, Uuid::new_v4(), turn.held())
+            .await
+            .unwrap();
+        let stored = repo
+            .list_audit(&ListParams {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].audit_id, entry.audit_id);
     }
 }

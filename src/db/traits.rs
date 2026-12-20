@@ -320,6 +320,8 @@ pub trait RepositoryTrait: Send + Sync {
     // Audit Log
     async fn insert_audit(&self, entry: &AuditEntry) -> Result<()>;
     /// Record an accepted speaker mutation using the turn's completion allowance.
+    /// With a lifecycle budget, `fence` is checked before COMMIT; without one,
+    /// the write follows `insert_audit` and checks no fence, as before budgets.
     async fn insert_speaker_audit(
         &self,
         entry: &AuditEntry,

@@ -335,7 +335,15 @@ async fn blocked_receipts_distinguish_orphan_delete_from_accepted_add() {
         }
         assert_eq!(speaker.routes().await.is_empty(), orphan);
         tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(5500)).await;
+        // The audit after the speaker call may use the reserved second: it is
+        // still pending at 4.2 s and ends after its five-second allowance.
+        tokio::time::advance(Duration::from_millis(4200)).await;
+        assert!(
+            futures_util::poll!(&mut call).is_pending(),
+            "the audit after the speaker call ended before the reserved second: {}",
+            logs.text()
+        );
+        tokio::time::advance(Duration::from_millis(1300)).await;
         let done = futures_util::poll!(&mut call);
         tokio::time::resume();
         tx.rollback().await.unwrap();
@@ -351,7 +359,7 @@ async fn blocked_receipts_distinguish_orphan_delete_from_accepted_add() {
             text.contains(if orphan {
                 "orphan delete accepted but audit not confirmed"
             } else {
-                "failed to audit the blackhole add outcome"
+                "blackhole add accepted but audit not confirmed"
             }),
             "{text}"
         );
@@ -443,7 +451,10 @@ async fn malformed_pending_key_after_inventory_blocks_forced_add() {
         drop(guard);
         assert!(pass.await.is_err());
     }
-    assert!(failed);
+    assert!(
+        !failed,
+        "a malformed saved pending key is a lasting refusal, not a retryable re-add"
+    );
     assert_eq!(speaker.all_adds(), 0);
     assert_eq!(speaker.all_deletes(), 0);
 }

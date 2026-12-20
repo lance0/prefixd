@@ -818,6 +818,43 @@ mod tests {
         .await
     }
 
+    /// A speaker without the blackhole capability is refused before the
+    /// safelist lookup can persist a withdrawal intent.
+    #[tokio::test]
+    async fn speaker_without_blackhole_support_is_refused_before_any_database_write() {
+        let repo = MockRepository::new();
+        let speaker = FaultyBlackholes::default();
+        let admission = admit_enforced(&repo, &speaker, intent("203.0.113.10/32"))
+            .await
+            .unwrap();
+        repo.insert_safelist("203.0.113.10/32", "test", None)
+            .await
+            .unwrap();
+        let no_blackhole = crate::bgp::MuteFlowSpec::default();
+        let error = announce_blackhole(
+            &repo,
+            &no_blackhole,
+            &admission.mitigation,
+            None,
+            None,
+            RetryPolicy::Durable,
+            &crate::clock::SystemClock,
+            crate::fence::fixture::turn(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("speaker does not support blackhole routes"),
+            "{error}"
+        );
+        assert!(
+            repo.pending_withdrawals(None).await.unwrap().is_empty(),
+            "the unsupported speaker must be checked before a withdrawal is persisted"
+        );
+    }
+
     #[tokio::test]
     async fn enforced_admission_persists_then_adds_the_frozen_route() {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK

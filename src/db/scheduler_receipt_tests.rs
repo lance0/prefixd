@@ -85,13 +85,17 @@ fn assert_commit_unknown(
         "operation=\"insert_speaker_audit\"".to_string(),
         "phase=\"commit\"".to_string(),
         mitigation_id.to_string(),
-        audit_id.to_string(),
+        format!("audit_id={audit_id}"),
     ] {
         assert!(
             line.contains(required.as_str()),
             "{required} missing from {line}"
         );
     }
+    assert!(
+        !line.contains("operation_id"),
+        "audit id must not be logged as an operation id: {line}"
+    );
     assert_eq!(timeout_lines(&text), 0, "{text}");
     assert!(!text.contains(SECRET), "{text}");
 }

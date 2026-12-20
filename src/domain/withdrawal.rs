@@ -627,9 +627,9 @@ pub(crate) async fn persist_withdrawal_at(
     if let Some(binding) = binding {
         binding.validate_request(&request.pop, request.target_id)?;
     }
-    if let Some(current) = current {
+    if current.is_some() {
         let owners = repo.active_mitigations_for_pop(&request.pop).await?;
-        validate_withdrawal_owner(&request, current, &owners, now)?;
+        check_owner_in(&request, &owners, now)?;
     } else {
         check_withdrawal_owner_at(repo, &request, now).await?;
     }
@@ -1044,6 +1044,26 @@ mod tests {
         );
         mitigation.activate();
         mitigation
+    }
+
+    /// A caller-supplied snapshot must still match the freshly read active
+    /// owners instead of being accepted on its own.
+    #[tokio::test]
+    async fn stale_caller_snapshot_is_checked_against_fresh_active_owners() {
+        let repo = MockRepository::new();
+        let mitigation = mitigation("192.0.2.1/32");
+        let request =
+            WithdrawalRequest::new(&mitigation, false, "operator", "alice", "test".into(), true)
+                .unwrap();
+        repo.insert_withdrawal_for_test(request.clone());
+        let error =
+            persist_withdrawal_at(&repo, request, Some(&mitigation), None, Utc::now(), None)
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&error, PrefixdError::Conflict(message) if message == "withdrawal intent no longer matches mitigation"),
+            "{error}"
+        );
     }
 
     /// The audit entry keeps the request's actor kind, verb, reason and operation ID.
