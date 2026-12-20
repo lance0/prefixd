@@ -1129,6 +1129,45 @@ async fn pop_that_joins_after_the_read_keeps_its_place_and_holds_the_group() {
     assert_eq!(corroborated(&ban).await, (false, 2));
 }
 
+/// The paused fallback writes a group read before a POP joined it. That POP
+/// keeps its place, so after the first POP resumes it still holds the group.
+#[tokio::test]
+async fn paused_fallback_keeps_a_pop_that_joined_after_the_read() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    let (_, answer) = post(&ban.app, "/v1/events", udp_event("first", "203.0.113.93")).await;
+    assert_eq!(answer["mitigation_ids"], json!([]), "{answer}");
+    set(&ban, true).await;
+    sqlx::query(
+        "INSERT INTO automation_controls (pop, paused, revision, paused_at, paused_by, reason)
+         VALUES ('pop-c', true, 1, now(), 'other', 'race')",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
+    let (joined, pid) = hold(
+        &ban.pool,
+        "UPDATE signal_groups SET primary_dimensions =
+           jsonb_set(primary_dimensions, '{pops}', primary_dimensions->'pops' || '[\"pop-c\"]')",
+    )
+    .await;
+    let mut call = std::pin::pin!(post(&ban.app, "/v1/signals/corroborator", corroborator()));
+    // Refused at budget-pop, the signal writes the group it read without pop-c.
+    until_blocked(&ban, &mut call, pid, "%primary_dimensions%").await;
+    joined.commit().await.unwrap();
+    let (status, answer) = finish(&mut call).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(group_pops(&ban).await, json!(["budget-pop", "pop-c"]));
+    assert_eq!(corroborated(&ban).await, (false, 2));
+    // Only budget-pop resumes: pop-c still holds the group.
+    set(&ban, false).await;
+    let (status, answer) = post(&ban.app, "/v1/signals/corroborator", corroborator()).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["status"], "attached", "{answer}");
+    assert_eq!(group_pops(&ban).await, json!(["budget-pop", "pop-c"]));
+    assert!(!corroborated(&ban).await.0);
+}
+
 /// Bar 10. A pause commits while a ban waits to mark its group corroborated.
 #[tokio::test]
 async fn pause_before_a_ban_corroborates_its_group_keeps_the_group_open() {

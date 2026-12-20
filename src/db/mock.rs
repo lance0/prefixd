@@ -3250,8 +3250,14 @@ impl RepositoryTrait for MockRepository {
                 existing.status = SignalGroupStatus::Resolved;
             } else if existing.status == SignalGroupStatus::Open {
                 let met = existing.corroboration_met;
+                let mut pops = std::mem::take(&mut existing.primary_dimensions.pops);
                 *existing = group.clone();
                 existing.corroboration_met |= met;
+                // Like PostgreSQL: POPs only join a group.
+                pops.extend(group.primary_dimensions.pops.iter().cloned());
+                pops.sort();
+                pops.dedup();
+                existing.primary_dimensions.pops = pops;
             }
         }
         Ok(())

@@ -429,7 +429,16 @@ impl Repository {
                                 status = $4,
                                 -- Sticky (ADR 022): a stale write never clears it.
                                 corroboration_met = corroboration_met OR $5,
-                                primary_dimensions = $6,
+                                -- POPs only join a group. A stale write never
+                                -- drops one, or its pause would stop holding
+                                -- the group (ADR 039 section 3).
+                                primary_dimensions = jsonb_set($6, '{pops}', (
+                                    SELECT COALESCE(jsonb_agg(DISTINCT pop ORDER BY pop), '[]'::jsonb)
+                                    FROM jsonb_array_elements(
+                                        COALESCE(primary_dimensions->'pops', '[]'::jsonb)
+                                            || COALESCE($6->'pops', '[]'::jsonb)
+                                    ) AS pop
+                                )),
                                 playbook_name = COALESCE($7, playbook_name)
                             WHERE group_id = $1 AND status = 'open'
                             "#,
