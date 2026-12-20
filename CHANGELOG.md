@@ -9,14 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **Give API traffic a bounded read timeout in nginx.** The shipped
-  `configs/nginx.conf` now puts the WebSocket `/v1/ws/feed` route in its own
-  location with the long read timeout and upgrade headers. Other `/v1/` routes
-  and the dashboard's `/api/prefixd/` proxy get a 600-second read timeout above
-  the slowest legitimate request. If you keep your own nginx or proxy
-  configuration, split the WebSocket route from ordinary API routes and set the
-  bounded timeout there; otherwise an unanswered dashboard request can remain
-  open. See [HTTPS via nginx](docs/how-to/deployment.md#https-via-nginx-recommended-for-production).
+- **Give dashboard API requests and nginx matching timeouts.** The dashboard
+  now ends API requests after 60 seconds by default, after 60 seconds plus 3
+  seconds per target for a bulk withdrawal (360 seconds for 100 targets), and
+  after 70 seconds for an alert destination test. The shipped
+  `configs/nginx.conf` gives `/api/prefixd/` and `/v1/` a 600-second read
+  timeout and keeps `/v1/ws/feed` in its own long-lived location. If you keep
+  your own nginx or proxy configuration, add the `/api/prefixd/` location with
+  a 600-second read timeout; otherwise large bulk withdrawals are cut off after
+  the proxy's 60-second default and shown as unknown. Splitting the WebSocket
+  route is optional for your own configuration. See
+  [HTTPS via nginx](docs/how-to/deployment.md#https-via-nginx-recommended-for-production).
 - **Detector unban holds are opt-in.** `timers.unban_hold_seconds` and a
   playbook `unban_hold_seconds` hold a detector ban for at least that long
   after the latest ban, for routers that run FlowSpec before sampling
@@ -147,12 +150,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Dashboard dialogs recover when a request gets no answer.** Dashboard API
-  requests have a 600-second deadline matching the shipped nginx read timeout.
-  A single or bulk withdrawal that passes its deadline reports an unknown
-  outcome instead of failed or withdrawn, re-enables Cancel and retry, and lets
-  the operator close the dialog. A create that times out prints the same unknown
-  outcome because the rule may have been announced; other dialogs that block
-  closing while saving also recover.
+  requests use a 60-second default deadline, 60 seconds plus 3 seconds per
+  target for bulk withdrawal (360 seconds for 100 targets), and 70 seconds for
+  alert destination tests. A single or bulk withdrawal that passes its deadline
+  reports an unknown outcome instead of failed or withdrawn, re-enables Cancel
+  and retry, and lets the operator close the dialog. A create or extend that
+  times out or gets a 502/504 from a proxy prints an unknown outcome because
+  the rule may already have been changed; other dialogs that block closing
+  while saving also recover.
 - **Bulk withdraw shows its targets and results.** `Withdraw selected (N)`
   lists each target's scope, action and expiry when the dialog opens and marks
   changes after a refresh. You can retry failed or unanswered targets with the

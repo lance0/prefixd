@@ -103,6 +103,18 @@ describe("operator lifetime extension", () => {
     expect(screen.getByRole("dialog")).toBeVisible()
   })
 
+  it("treats a proxy timeout as an unknown outcome", async () => {
+    controller.route("POST", "/v1/mitigations/rule-1/extend", () => failure(504))
+    const { onUpdated: refresh } = setup()
+    await open()
+    fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
+    fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("outcome is unknown")
+    expect(alert).toHaveTextContent("the update may have been saved")
+    expect(refresh).toHaveBeenCalledOnce()
+  })
+
   it("retains a precise safety refusal without suggesting a committed update", async () => {
     controller.route("POST", "/v1/mitigations/rule-1/extend", () => failure(422, "source prefix matching is disabled"))
     setup()

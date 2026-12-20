@@ -8,7 +8,7 @@ import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowsp
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
-import { API_REQUEST_TIMEOUT_MS, createMitigation, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
+import { createMitigation, DEFAULT_REQUEST_TIMEOUT_MS, updatePlaybooks, type ConfigPlaybook, type Event, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -245,7 +245,7 @@ describe("manual rule dialog", () => {
       expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
       expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled()
 
-      await act(() => vi.advanceTimersByTimeAsync(API_REQUEST_TIMEOUT_MS))
+      await act(() => vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS))
       const alert = screen.getByRole("alert")
       expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
       expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled()
@@ -256,6 +256,19 @@ describe("manual rule dialog", () => {
       vi.clearAllTimers()
       vi.useRealTimers()
     }
+  })
+
+  it.each([502, 504])("reports HTTP %i on create as unknown", async (status) => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { guardrails: { max_ports: 8 } }, loaded_at: createdAt }))
+    controller.route("POST", "/v1/mitigations", () => new Response("gateway error", { status }))
+    renderApp(<FlowSpecRuleDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await settle()
+    fill(/^Destination IP or CIDR/, "203.0.113.10")
+    fill(/^Reason/, "proxy failure")
+    fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
+    const alert = await screen.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).not.toHaveTextContent(/API error/)
   })
 
   it("completes from the keyboard and posts the source ports", async () => {

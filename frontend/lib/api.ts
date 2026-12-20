@@ -6,11 +6,21 @@ import { recordApiResponse } from "./freshness"
 const API_BASE = "/api/prefixd"
 
 /**
- * Slowest legitimate controller request is a 100-target bulk withdrawal: each
- * sequential target's speaker call is bounded to 3 s (300 s total), leaving
- * room for database work below the shipped nginx 600 s read timeout.
+ * Default browser request deadline, matching nginx's old 60-second proxy
+ * default. Bulk withdrawals run one bounded speaker call per target, so they
+ * get 60 seconds plus 3 seconds per target (360 seconds for 100). Alert
+ * destination tests can take up to 66 seconds and get 70 seconds.
  */
-export const API_REQUEST_TIMEOUT_MS = 10 * 60 * 1000
+export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
+export const BULK_WITHDRAW_TARGET_TIMEOUT_MS = 3_000
+export const ALERT_TEST_TIMEOUT_MS = 70_000
+
+export function bulkWithdrawalTimeoutMs(targetCount: number): number {
+  return DEFAULT_REQUEST_TIMEOUT_MS + BULK_WITHDRAW_TARGET_TIMEOUT_MS * targetCount
+}
+
+export const REQUEST_OUTCOME_UNKNOWN_MESSAGE =
+  "The controller did not answer. The outcome is unknown; refresh before retrying."
 
 const REQUEST_TIMEOUT_READ = "The controller did not answer before the request deadline."
 
@@ -495,7 +505,7 @@ async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> 
 
   const url = `${API_BASE}${endpoint}`
   const method = options?.method || "GET"
-  const signal = options?.signal ?? AbortSignal.timeout(API_REQUEST_TIMEOUT_MS)
+  const signal = options?.signal ?? AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS)
   
   // Only cache GET requests (client-swr-dedup pattern)
   if (method === "GET") {
@@ -529,8 +539,8 @@ export function apiErrorStatus(error: Error): number | null {
   return match ? Number(match[1]) : null
 }
 
-/** A withdrawal with no status, proxy failure or timeout may have reached the controller. */
-export function withdrawalOutcomeUnknown(error: Error): boolean {
+/** A request with no status, proxy failure or timeout may have reached the controller. */
+export function requestOutcomeUnknown(error: Error): boolean {
   const status = apiErrorStatus(error)
 
   return status === null || status === 502 || status === 504
@@ -701,7 +711,6 @@ export async function withdrawMitigation(id: string, reason: string): Promise<vo
   await fetchApi(`/v1/mitigations/${id}/withdraw`, {
     method: "POST",
     body: JSON.stringify({ reason }),
-    signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
   })
 }
 
@@ -916,9 +925,17 @@ export function parseFlowSpecAdmissionPreview(value: JsonValue, status: number):
 type FlowSpecAdmissionRequest = CreateFlowSpecRequest | { scope: string; rule: CreateFlowSpecRequest } | SourceOnlyVpnRequest
 
 async function previewAdmission(path: string, request: FlowSpecAdmissionRequest): Promise<FlowSpecAdmissionPreview> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request),
-  })
+  const signal = AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS)
+  let response: Response
+
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request), signal,
+    })
+  } catch (error) {
+    if (signal.aborted) throw new Error(REQUEST_TIMEOUT_READ)
+    throw error
+  }
 
   if (response.status === 401 && typeof window !== "undefined") dispatchAuthExpired()
   const body = await response.text()
@@ -1034,7 +1051,7 @@ export async function bulkWithdrawMitigations(ids: string[], reason: string): Pr
   return fetchApi<BulkWithdrawResponse>("/v1/mitigations/withdraw", {
     method: "POST",
     body: JSON.stringify({ mitigation_ids: ids, reason }),
-    signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(bulkWithdrawalTimeoutMs(ids.length)),
   })
 }
 
@@ -1616,7 +1633,10 @@ export async function getAlertingConfig(): Promise<AlertingConfigResponse> {
 }
 
 export async function testAlerting(): Promise<AlertingTestResponse> {
-  return fetchApi<AlertingTestResponse>("/v1/config/alerting/test", { method: "POST" })
+  return fetchApi<AlertingTestResponse>("/v1/config/alerting/test", {
+    method: "POST",
+    signal: AbortSignal.timeout(ALERT_TEST_TIMEOUT_MS),
+  })
 }
 
 export interface UpdateAlertingRequest {
@@ -1659,7 +1679,7 @@ export async function getIncidentReport(params: { mitigation_id?: string; ip?: s
 
   const res = await fetch(`${API_BASE}/v1/reports/incident?${searchParams}`, {
     credentials: "include",
-    signal: AbortSignal.timeout(API_REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
   })
 
   if (!res.ok) {

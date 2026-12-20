@@ -3,7 +3,7 @@ import { act, fireEvent, screen, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
-import { API_REQUEST_TIMEOUT_MS, type BulkWithdrawResponse, type Mitigation } from "@/lib/api"
+import type { BulkWithdrawResponse, Mitigation } from "@/lib/api"
 import { deferred, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController, type ApiHandler } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -234,10 +234,15 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
       const reason = within(dialog).getByLabelText("Withdrawal reason")
       fireEvent.change(reason, { target: { value: "attack resolved" } })
       fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
-      await waitFor(() => expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1))
+      await act(async () => {})
+      expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1)
       expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
 
-      await act(() => vi.advanceTimersByTimeAsync(API_REQUEST_TIMEOUT_MS))
+      await act(() => vi.advanceTimersByTimeAsync(60_000 - 1))
+      expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+
+      await act(() => vi.advanceTimersByTimeAsync(1))
       const alert = await waitFor(() => within(dialog).getByRole("alert"))
       expect(alert).toHaveTextContent("No response arrived from the controller. The outcome is unknown for 1 target in this attempt.")
       expect(alert).not.toHaveTextContent(/failed|withdrawn/i)
@@ -604,10 +609,15 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
       const { dialog } = await openBulk()
       fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
       fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw 2" }))
-      await waitFor(() => expect(bodies("POST", "/v1/mitigations/withdraw")).toHaveLength(1))
+      await act(async () => {})
+      expect(bodies("POST", "/v1/mitigations/withdraw")).toHaveLength(1)
       expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
 
-      await act(() => vi.advanceTimersByTimeAsync(API_REQUEST_TIMEOUT_MS))
+      await act(() => vi.advanceTimersByTimeAsync(66_000 - 1))
+      expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
+      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+
+      await act(() => vi.advanceTimersByTimeAsync(1))
       const alert = await waitFor(() => within(dialog).getByRole("alert"))
       expect(alert).toHaveTextContent("No response arrived from the controller. The outcome is unknown for 2 targets in this attempt.")
       expect(alert).not.toHaveTextContent(/failed|withdrawn/i)

@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/tooltip"
 import { useConfigInventory, useMitigations, usePops } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { getAllMitigations, formatRoutingScope, withdrawMitigation, withdrawalOutcomeUnknown, withdrawalUnknownOutcomeMessage, bulkWithdrawMitigations, type Mitigation } from "@/lib/api"
+import { getAllMitigations, formatRoutingScope, withdrawMitigation, requestOutcomeUnknown, withdrawalUnknownOutcomeMessage, bulkWithdrawMitigations, type Mitigation } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { downloadCsv } from "@/lib/csv"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
@@ -209,7 +209,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
       return true
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to withdraw")
-      setWithdrawError(withdrawalOutcomeUnknown(error) ? withdrawalUnknownOutcomeMessage(1) : error.message)
+      setWithdrawError(requestOutcomeUnknown(error) ? withdrawalUnknownOutcomeMessage(1) : error.message)
 
       return false
     }
@@ -333,7 +333,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Bulk withdraw failed")
 
-      if (withdrawalOutcomeUnknown(error)) {
+      if (requestOutcomeUnknown(error)) {
         const nextOutcomes = new Map(bulkOutcomes)
 
         for (const id of idsToSend) nextOutcomes.set(id, { kind: "unknown" })

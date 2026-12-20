@@ -951,8 +951,9 @@ server {
         proxy_read_timeout 86400s;
     }
 
-    # Slowest legitimate request: 100 sequential bulk-withdrawal targets, each
-    # bounded to a 3-second speaker call (300 seconds), with database headroom.
+    # The dashboard enforces its own browser deadlines (60 s default; 60 s +
+    # 3 s per bulk target, up to 360 s for 100; 70 s for alert tests). This
+    # 600 s proxy timeout sits above them and still bounds other clients.
     location /v1/ {
         proxy_pass http://$api;
         proxy_http_version 1.1;
@@ -994,13 +995,15 @@ server {
 }
 ```
 
-The WebSocket route keeps the long read timeout for the live event feed. API
-routes use a 600-second read timeout because the slowest legitimate request is a
-100-target bulk withdrawal, whose 100 sequential targets each have a 3-second
-bounded speaker call; the remaining time covers database work. The
-`/api/prefixd/` location applies the same bounded timeout to the dashboard's
-Next.js API proxy. If you keep your own nginx configuration, make the matching
-split there.
+The dashboard ends API requests itself: 60 seconds by default, 60 seconds plus
+3 seconds per target for a bulk withdrawal (360 seconds for 100 targets), and 70
+seconds for an alert destination test. The WebSocket route keeps the long read
+timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations use a
+600-second read timeout so nginx does not cut those requests off first and can
+still bound other clients. If you keep your own nginx configuration, add the
+`/api/prefixd/` location with the same read timeout; otherwise large bulk
+withdrawals are cut off after the proxy's 60-second default and shown as
+unknown. Splitting the WebSocket route is optional for your own configuration.
 
 With nginx built against OpenSSL 3.5 or later, this matches the native
 listener: TLS 1.3 only, the same key exchange groups, and OpenSSL's default
