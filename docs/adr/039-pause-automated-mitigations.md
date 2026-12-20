@@ -196,6 +196,12 @@ differs.
 - **A repeated pause or resume changes nothing and writes no audit entry.**
   Section 1 asks for an audit row with every pause; a repeat is not a change, so
   the row of the first pause stands, with its time, actor and reason.
+- **A pause answers before correlation.** A ban at a paused POP is `paused`
+  even when it is also below its corroboration threshold: the pause is what an
+  operator can act on, and nothing is created either way. Such a ban joins no
+  signal group. A pause that commits after the ban read the state but before
+  correlation found the threshold unmet leaves that ban `awaiting_corroboration`:
+  it created nothing and did not corroborate its group.
 - **A paused event stays evidence.** A ban can join its signal group before a
   pause commits, and storing it as `paused` leaves that membership alone. The
   pause decides admission, not evidence: the gate keeps a paused POP's groups

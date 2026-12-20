@@ -1037,6 +1037,36 @@ async fn corroborator_during_a_pause_counts_only_after_resume() {
     }
 }
 
+/// A paused POP answers `paused` before correlation runs, also for a ban that
+/// is below its corroboration minimum: the pause is what an operator can act
+/// on, and nothing is created either way. The ban leaves no signal group.
+#[tokio::test]
+async fn paused_pop_answers_paused_before_awaiting_corroboration() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(correlated_settings()).await;
+    set(&ban, true).await;
+    let (status, answer) = post(&ban.app, "/v1/events", udp_event("lone", "203.0.113.94")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "paused", "{answer}");
+    assert!(answer.get("reason").is_none(), "{answer}");
+    is_paused("lone", outcome(&ban, "lone").await);
+    let groups: i64 = sqlx::query_scalar("SELECT count(*) FROM signal_groups")
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap();
+    assert_eq!(groups, 0);
+    // The same ban after resume is below the minimum of two sources.
+    set(&ban, false).await;
+    let (status, answer) = post(&ban.app, "/v1/events", udp_event("alone", "203.0.113.94")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "awaiting_corroboration", "{answer}");
+    assert!(answer["reason"].is_string(), "{answer}");
+    assert_eq!(
+        outcome(&ban, "alone").await,
+        (Some("awaiting_corroboration".into()), 0)
+    );
+}
+
 async fn group_pops(ban: &Ban) -> Value {
     sqlx::query_scalar("SELECT primary_dimensions->'pops' FROM signal_groups")
         .fetch_one(&ban.pool)
