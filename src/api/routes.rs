@@ -37,7 +37,6 @@ fn sessionless_routes() -> Router<Arc<AppState>> {
 /// Public routes that read the session (no auth required to reach them)
 fn public_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/v1/health/detail", get(handlers::health_detail))
         .route("/v1/auth/oidc/callback", get(oidc::callback))
         .route("/v1/auth/login", post(handlers::login))
 }
@@ -281,12 +280,35 @@ pub fn with_sessions<S: tower_sessions::SessionStore + Clone>(
         ))
 }
 
-/// Create the production router with PostgreSQL session store
-pub fn create_router(state: Arc<AppState>, auth_layer: AuthLayer<PostgresStore>) -> Router {
+// Include credential and session storage in the outer limit, but never
+// cancel a mutation or a streaming route on a health-check deadline.
+fn health_detail_routes(
+    state: &Arc<AppState>,
+    auth_layer: AuthLayer<impl tower_sessions::SessionStore + Clone>,
+) -> Router<Arc<AppState>> {
+    let detail = Router::new().route("/v1/health/detail", get(handlers::health_detail));
+    with_sessions(detail, state, auth_layer).layer(axum::middleware::from_fn(
+        |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            tokio::time::timeout(std::time::Duration::from_secs(5), next.run(request))
+                .await
+                .unwrap_or_else(|_| axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response())
+        },
+    ))
+}
+
+fn routes_with_sessions<S: tower_sessions::SessionStore + Clone>(
+    state: &Arc<AppState>,
+    auth_layer: AuthLayer<S>,
+) -> Router<Arc<AppState>> {
     let router = public_routes()
         .merge(session_routes())
-        .merge(api_routes(&state));
-    let router = with_sessions(router, &state, auth_layer)
+        .merge(api_routes(state));
+    with_sessions(router, state, auth_layer.clone()).merge(health_detail_routes(state, auth_layer))
+}
+
+/// Create the production router with PostgreSQL session store
+pub fn create_router(state: Arc<AppState>, auth_layer: AuthLayer<PostgresStore>) -> Router {
+    let router = routes_with_sessions(&state, auth_layer)
         .merge(sessionless_routes())
         .with_state(state.clone());
 
@@ -330,10 +352,7 @@ pub fn create_test_router_with_session_store(
         crate::auth::SessionCookie::new(state.settings.http.secure_cookies()),
     );
 
-    let router = public_routes()
-        .merge(session_routes())
-        .merge(api_routes(&state));
-    let router = with_sessions(router, &state, auth_layer)
+    let router = routes_with_sessions(&state, auth_layer)
         .merge(sessionless_routes())
         .with_state(state.clone());
 

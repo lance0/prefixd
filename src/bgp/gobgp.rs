@@ -57,20 +57,20 @@ impl GoBgpAnnouncer {
             format!("http://{}", self.endpoint)
         };
 
-        tracing::info!(endpoint = %endpoint, "connecting to GoBGP");
+        tracing::info!("connecting to GoBGP");
 
         let channel = Channel::from_shared(endpoint)
-            .map_err(|e| PrefixdError::BgpSessionError {
+            .map_err(|_| PrefixdError::BgpSessionError {
                 peer: "gobgp".to_string(),
-                error: e.to_string(),
+                error: "invalid GoBGP endpoint".into(),
             })?
             .connect_timeout(GRPC_CONNECT_TIMEOUT)
             .timeout(GRPC_REQUEST_TIMEOUT)
             .connect()
             .await
-            .map_err(|e| PrefixdError::BgpSessionError {
+            .map_err(|_| PrefixdError::BgpSessionError {
                 peer: "gobgp".to_string(),
-                error: e.to_string(),
+                error: "GoBGP connection failed".into(),
             })?;
 
         let client = GoBgpServiceClient::new(channel);
@@ -585,7 +585,10 @@ impl GoBgpAnnouncer {
                 let request = request.clone();
                 async move {
                     client.add_path(request).await.map_err(|e| {
-                        PrefixdError::BgpAnnouncementFailed(format!("GoBGP AddPath failed: {}", e))
+                        PrefixdError::BgpAnnouncementFailed(format!(
+                            "GoBGP AddPath failed: {:?}",
+                            e.code()
+                        ))
                     })?;
                     Ok(())
                 }
@@ -640,7 +643,10 @@ impl GoBgpAnnouncer {
                 let request = request.clone();
                 async move {
                     client.delete_path(request).await.map_err(|e| {
-                        PrefixdError::BgpWithdrawalFailed(format!("GoBGP DeletePath failed: {}", e))
+                        PrefixdError::BgpWithdrawalFailed(format!(
+                            "GoBGP DeletePath failed: {:?}",
+                            e.code()
+                        ))
                     })?;
                     Ok(())
                 }
@@ -680,17 +686,17 @@ impl PeerObserver for GoBgpAnnouncer {
             let mut stream = client
                 .list_peer(request)
                 .await
-                .map_err(|e| PrefixdError::Internal(format!("GoBGP ListPeer failed: {}", e)))?
+                .map_err(|e| {
+                    PrefixdError::Internal(format!("GoBGP ListPeer failed: {:?}", e.code()))
+                })?
                 .into_inner();
 
             let mut peers = Vec::new();
             let mut identities = std::collections::HashSet::new();
 
-            while let Some(resp) = stream
-                .message()
-                .await
-                .map_err(|e| PrefixdError::Internal(format!("GoBGP stream error: {}", e)))?
-            {
+            while let Some(resp) = stream.message().await.map_err(|e| {
+                PrefixdError::Internal(format!("GoBGP ListPeer stream failed: {:?}", e.code()))
+            })? {
                 let peer = resp
                     .peer
                     .ok_or_else(|| PrefixdError::Internal("GoBGP peer row has no peer".into()))?;
@@ -764,14 +770,12 @@ impl GoBgpAnnouncer {
         let mut stream = client
             .list_path(request)
             .await
-            .map_err(|e| PrefixdError::Internal(format!("GoBGP ListPath failed: {}", e)))?
+            .map_err(|e| PrefixdError::Internal(format!("GoBGP ListPath failed: {:?}", e.code())))?
             .into_inner();
 
-        while let Some(resp) = stream
-            .message()
-            .await
-            .map_err(|e| PrefixdError::Internal(format!("GoBGP stream error: {}", e)))?
-        {
+        while let Some(resp) = stream.message().await.map_err(|e| {
+            PrefixdError::Internal(format!("GoBGP ListPath stream failed: {:?}", e.code()))
+        })? {
             let dest = resp.destination.ok_or_else(|| {
                 PrefixdError::Internal("GoBGP ListPath response has no destination".into())
             })?;

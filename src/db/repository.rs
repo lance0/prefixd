@@ -2243,10 +2243,11 @@ impl RepositoryTrait for Repository {
     }
 
     async fn count_active_global(&self) -> Result<u32> {
+        let mut connection = self.bounded_read_connection().await?;
         let row: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM mitigations WHERE status IN ('active', 'escalated')",
         )
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *connection)
         .await?;
         Ok(row.0 as u32)
     }

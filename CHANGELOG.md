@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Allow an unknown active count.** Update `prefixdctl` and
+  [health checks](docs/how-to/upgrading.md#after-0300) to accept
+  `active_mitigations: null` when PostgreSQL cannot answer.
 - **Replace `mitigation.escalated` filters before upgrading.** Check both
   `prefixd.yaml` and `alerting.yaml`. If this was the only event, choose
   specific events or remove the destination. Clearing the list can enable
@@ -80,6 +83,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **rustbgpd replies must confirm the result.** Blackhole adds without an
   outcome remain unconfirmed. A missing page version or inconsistent row
   count fails the entire blackhole inventory read.
+
+### Fixed
+
+- **Health detail returns `503` after five seconds**, including time spent
+  authenticating. After authentication, slow active counts and scrubber
+  reads can return as unknown alongside completed observations. GoBGP RPC
+  errors report the operation and code without the speaker's message.
 
 ## [0.30.0] - 2026-12-20
 

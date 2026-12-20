@@ -440,7 +440,7 @@ export interface HealthResponse {
   pop: string
   uptime_seconds: number
   bgp_sessions: Record<string, string>
-  active_mitigations: number
+  active_mitigations: number | null
   database: string
   gobgp: {
     status: string
@@ -449,6 +449,7 @@ export interface HealthResponse {
   auth_mode: string
   speaker?: {
     backend: string
+    scrubbers_unavailable?: boolean
     lease?: {
       state: "none" | "live" | "renewal_failing" | "expired" | "not_renewing" | "standby"
       /** Local monotonic estimate, not proof of installation or forwarding. */

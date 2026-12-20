@@ -3146,6 +3146,15 @@ store remains readable. A failed cookie-only session load stays unauthenticated
 and returns `500`. Public liveness at `/v1/health` remains available; unknown
 paths return `404` without loading a session.
 
+The controller waits at most **5 seconds** for health detail, including
+authentication and session storage. If that deadline expires it returns `503`
+without operational details. After authentication, peer, database and scrubber
+reads run concurrently with a three-second limit alongside the two-second
+daemon probe. A timed-out observation degrades an active controller.
+`active_mitigations` is `null` if the database read fails or times out. Only
+a successful count can report zero. GoBGP RPC failures report the operation
+and gRPC code, not the remote message.
+
 `mode` is the configured controller operation mode, `dry-run` or `enforced`.
 `database` is `connected`, or `error: unavailable` when the health read cannot
 reach PostgreSQL; the database error itself stays in the controller log.
@@ -3347,7 +3356,9 @@ neighbors remain non-Established. These strings distinguish neighbors on
 different links; they are not all bare IP literals. See
 [scoped neighbors](speaker-backends.md#scoped-and-interface-only-neighbors).
 
-`speaker.scrubbers` is present only when `scrubber.enabled` is true. It maps
+When `scrubber.enabled` is true but the profile read times out, the response
+sets `speaker.scrubbers_unavailable: true` and omits `speaker.scrubbers`.
+Both fields are absent when disabled. A successful `speaker.scrubbers` maps
 each configured profile ID to its `armed` and `ready` flags, `readiness`
 (`ready`, `not_ready` or `unknown`), the monitor's `observed_at` and any
 `latch_reason`. It carries no target, victim or monitor credential; see
