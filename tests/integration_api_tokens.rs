@@ -1173,70 +1173,20 @@ async fn standby_skips_the_last_used_stamp() {
     }
 }
 
-#[derive(Clone, Default)]
-struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for Logs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
-    type Writer = Logs;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 /// A seeded secret appears in no log line, error body, API or WebSocket
 /// payload, or health detail, for successful, wrong-POP, revoked, expired,
 /// unknown and malformed token requests. Revoked and expired tokens log their
 /// name as a rotation signal.
 #[tokio::test]
 async fn seeded_token_secrets_never_leave_the_create_response() {
-    const CHILD: &str = "PREFIXD_SEEDED_TOKEN_CHILD";
-    const DONE: &str = "prefixd-seeded-token-completed";
-    if std::env::var_os(CHILD).is_none() {
-        // Tracing caches each callsite's interest process-wide, so capture
-        // logs in a process that runs only this test.
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "seeded_token_secrets_never_leave_the_create_response",
-                    "--test-threads=1",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .expect("child exceeded thirty seconds")
-        .expect("child output");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stdout}\n{stderr}");
-        assert!(
-            stdout.lines().any(|line| line == DONE),
-            "{stdout}\n{stderr}"
-        );
-        return;
-    }
-    let logs = Logs::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logs.clone())
-        .with_max_level(tracing::Level::TRACE)
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let logs = common::log_capture::CapturedLogs::default();
+    let _guard = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish(),
+    );
 
     let fixture = fixture(AuthMode::Credentials);
     let mut feed = fixture.state.ws_broadcast.subscribe();
@@ -1343,7 +1293,7 @@ async fn seeded_token_secrets_never_leave_the_create_response() {
         messages.push(serde_json::to_string(&message).unwrap());
     }
     drop(_guard);
-    let logs = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let logs = logs.text();
     assert!(logs.contains("revoked API token presented"), "{logs}");
     assert!(logs.contains("token=revoked"), "{logs}");
     assert!(logs.contains("expired API token presented"), "{logs}");
@@ -1361,7 +1311,6 @@ async fn seeded_token_secrets_never_leave_the_create_response() {
             assert!(!text.contains(&hash), "{label} leaked a hash: {text}");
         }
     }
-    println!("\n{DONE}");
 }
 
 /// Every route that creates or changes a principal or its credentials.
@@ -1704,40 +1653,14 @@ async fn preferences_need_a_session() {
 /// alongside every account mutation and their public outputs.
 #[tokio::test]
 async fn operator_credentials_stay_out_of_debug_logs_and_responses() {
-    const CHILD: &str = "PREFIXD_OPERATOR_CREDENTIAL_CHILD";
-    const DONE: &str = "operator-credential-capture-completed";
-    if std::env::var_os(CHILD).is_none() {
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            tokio::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "operator_credentials_stay_out_of_debug_logs_and_responses",
-                    "--test-threads=1",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .env("RUST_LOG", "debug")
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .expect("credential capture finishes within thirty seconds")
-        .expect("credential capture child output");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "{stdout}\n{stderr}");
-        assert!(stdout.lines().any(|line| line == DONE));
-        return;
-    }
-    let logs = Logs::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(logs.clone())
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_ansi(false)
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let logs = common::log_capture::CapturedLogs::default();
+    let _guard = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+            .with_ansi(false)
+            .finish(),
+    );
     let fixture = fixture(AuthMode::Credentials);
     let mut feed = fixture.state.ws_broadcast.subscribe();
     let cookie = login(
@@ -1818,7 +1741,7 @@ async fn operator_credentials_stay_out_of_debug_logs_and_responses() {
     while let Ok(message) = feed.try_recv() {
         responses.push(serde_json::to_string(&message).unwrap());
     }
-    let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    let captured = logs.text();
     for expected in [
         "authenticate",
         "login successful",
@@ -1839,7 +1762,6 @@ async fn operator_credentials_stay_out_of_debug_logs_and_responses() {
         );
     }
     assert!(responses.iter().all(|body| !body.contains("password_hash")));
-    println!("\n{DONE}");
 }
 
 #[test]

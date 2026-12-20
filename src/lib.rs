@@ -29,5 +29,12 @@ mod state;
 #[path = "../tests/common/tls.rs"]
 mod fixture_tls;
 
+#[cfg(test)]
+#[path = "../tests/common/log_capture.rs"]
+mod test_support;
+
+#[cfg(test)]
+mod test_support_tests;
+
 pub use config::*;
 pub use state::*;

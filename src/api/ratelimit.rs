@@ -244,6 +244,7 @@ pub async fn rate_limit_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{CapturedLogs, capture};
     use RateLimitClass::*;
 
     fn limiter(events_per_second: u32, burst: u32) -> Arc<RateLimiter> {
@@ -393,14 +394,11 @@ mod tests {
         const REFUSED_EACH: u64 = 5;
         let per_window = u64::from(CLIENTS) * REFUSED_EACH;
 
-        // A second live dispatcher keeps callsites first reached on another
-        // test's thread enabled here.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let _subscriber = tracing::subscriber::set_default(
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
             tracing_subscriber::fmt()
                 .json()
-                .with_writer(Arc::new(log.reopen().unwrap()))
+                .with_writer(logs.clone())
                 .finish(),
         );
         let mut settings: Settings =
@@ -443,7 +441,7 @@ mod tests {
         // (message, class or reason, suppressed) of each line since the last call.
         let mut seen = 0;
         let mut lines = || {
-            let output = std::fs::read_to_string(log.path()).unwrap();
+            let output = logs.text();
             let new: Vec<_> = output
                 .lines()
                 .skip(seen)
