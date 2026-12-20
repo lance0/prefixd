@@ -50,11 +50,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Expire rules close to their TTL.** While active, a one-second expiry tick
-  expires live rules for this POP in the window since the previous sweep,
-  without running a full reconciliation or retrying pending withdrawals. A full
-  pass still retries failed withdrawals. Normally removal is within about two
-  seconds of expiry; a running pass, lifecycle mutex, database or speaker can
-  still delay it. Standby does no expiry work. See
+  expires this POP's live rules whose expiry is at or before now, skipping rows
+  with an incomplete withdrawal request and without running a full
+  reconciliation. A failed expiry attempt waits for the next normal pass; a
+  failed read or delete pauses ticks until that pass, while a failed save skips
+  only that row. Normally removal is within about two seconds of expiry; a
+  running pass, lifecycle mutex, database or speaker can still delay it. A
+  ready pass runs before a due tick, and standby does no expiry work. See
   [timers](docs/reference/configuration.md#timers).
 - **Monitor withdrawal delays and stalled reconciliation.** The
   [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)

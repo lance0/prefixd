@@ -66,6 +66,9 @@ pub struct MockRepository {
     /// Runs as the next read of one pending withdrawal starts.
     #[cfg(test)]
     pub on_pending_read: MockHook,
+    /// Runs as the next due-expiry read for the on-time tick starts.
+    #[cfg(test)]
+    pub on_expiry_read: MockHook,
     /// Runs as the next admission starts, before its checks.
     #[cfg(test)]
     pub before_admission: MockHook,
@@ -130,9 +133,9 @@ pub struct MockRepository {
     mitigation_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pending_reads: std::sync::atomic::AtomicUsize,
-    /// Expiry-window reads made by the fixed expiry tick, for controlled tests.
+    /// Due-expiry reads made by the on-time tick, for controlled tests.
     #[cfg(test)]
-    pub expiry_window_reads: std::sync::atomic::AtomicUsize,
+    pub expiry_reads: std::sync::atomic::AtomicUsize,
     /// Withdrawal intent write attempts, including seeded failures.
     #[cfg(test)]
     pub withdrawal_begin_attempts: std::sync::atomic::AtomicUsize,
@@ -403,7 +406,7 @@ impl MockRepository {
             #[cfg(test)]
             pending_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
-            expiry_window_reads: std::sync::atomic::AtomicUsize::new(0),
+            expiry_reads: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             withdrawal_begin_attempts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -442,6 +445,8 @@ impl MockRepository {
             on_quota_read: Default::default(),
             #[cfg(test)]
             on_pending_read: Default::default(),
+            #[cfg(test)]
+            on_expiry_read: Default::default(),
             #[cfg(test)]
             before_admission: Default::default(),
             #[cfg(test)]
@@ -519,6 +524,60 @@ fn is_detector_prefix(
 }
 
 impl MockRepository {
+    async fn begin_withdrawal_inner(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<(WithdrawalRequest, bool)> {
+        #[cfg(test)]
+        self.withdrawal_begin_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
+            return Err(PrefixdError::Internal("seeded intent write failure".into()));
+        }
+        let bindings = self.speaker_bindings.lock().unwrap();
+        if bindings.pops.get(&request.pop).copied() != request.target_id {
+            return Err(crate::domain::binding_mismatch());
+        }
+        let mitigations = self.mitigations.lock().unwrap();
+        let mut withdrawals = self.withdrawals.lock().unwrap();
+        // PostgreSQL checks the fence last, after its lock waits.
+        let commit = || {
+            #[cfg(test)]
+            run_once(&self.before_withdrawal_commit);
+            fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch))
+        };
+        if let Some(existing) = withdrawals
+            .iter()
+            .find(|r| r.mitigation_id == request.mitigation_id)
+        {
+            return if existing.completed_at.is_none()
+                && existing.pop == request.pop
+                && existing.target_id == request.target_id
+            {
+                commit()?;
+                Ok((existing.clone(), false))
+            } else {
+                Err(crate::error::PrefixdError::Conflict(
+                    "withdrawal already completed".into(),
+                ))
+            };
+        }
+        if !mitigations.iter().any(|m| {
+            m.mitigation_id == request.mitigation_id
+                && m.is_active()
+                && m.updated_at == request.mitigation_updated_at
+                && m.pop == request.pop
+        }) {
+            return Err(crate::error::PrefixdError::Conflict(
+                "mitigation changed before withdrawal was persisted".into(),
+            ));
+        }
+        commit()?;
+        withdrawals.push(request.clone());
+        Ok((request.clone(), true))
+    }
+
     fn detector_event_ids(&self) -> std::collections::HashSet<Uuid> {
         self.events
             .lock()
@@ -1440,53 +1499,16 @@ impl RepositoryTrait for MockRepository {
         request: &WithdrawalRequest,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<WithdrawalRequest> {
-        #[cfg(test)]
-        self.withdrawal_begin_attempts
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if *self.fail_withdrawal_begin.lock().unwrap() == Some(request.mitigation_id) {
-            return Err(PrefixdError::Internal("seeded intent write failure".into()));
-        }
-        let bindings = self.speaker_bindings.lock().unwrap();
-        if bindings.pops.get(&request.pop).copied() != request.target_id {
-            return Err(crate::domain::binding_mismatch());
-        }
-        let mitigations = self.mitigations.lock().unwrap();
-        let mut withdrawals = self.withdrawals.lock().unwrap();
-        // PostgreSQL checks the fence last, after its lock waits.
-        let commit = || {
-            #[cfg(test)]
-            run_once(&self.before_withdrawal_commit);
-            fence.map_or(Ok(()), |(fence, epoch)| fence.ensure_epoch(epoch))
-        };
-        if let Some(existing) = withdrawals
-            .iter()
-            .find(|r| r.mitigation_id == request.mitigation_id)
-        {
-            return if existing.completed_at.is_none()
-                && existing.pop == request.pop
-                && existing.target_id == request.target_id
-            {
-                commit()?;
-                Ok(existing.clone())
-            } else {
-                Err(crate::error::PrefixdError::Conflict(
-                    "withdrawal already completed".into(),
-                ))
-            };
-        }
-        if !mitigations.iter().any(|m| {
-            m.mitigation_id == request.mitigation_id
-                && m.is_active()
-                && m.updated_at == request.mitigation_updated_at
-                && m.pop == request.pop
-        }) {
-            return Err(crate::error::PrefixdError::Conflict(
-                "mitigation changed before withdrawal was persisted".into(),
-            ));
-        }
-        commit()?;
-        withdrawals.push(request.clone());
-        Ok(request.clone())
+        Ok(self.begin_withdrawal_inner(request, fence).await?.0)
+    }
+
+    async fn begin_withdrawal_if_new(
+        &self,
+        request: &WithdrawalRequest,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<Option<WithdrawalRequest>> {
+        let (stored, inserted) = self.begin_withdrawal_inner(request, fence).await?;
+        Ok(inserted.then_some(stored))
     }
 
     async fn begin_safelisted_withdrawals(
@@ -1573,6 +1595,25 @@ impl RepositoryTrait for MockRepository {
             .unwrap()
             .iter()
             .find(|r| r.operation_id == operation_id && r.completed_at.is_none() && r.pop == pop)
+            .cloned())
+    }
+
+    async fn pending_withdrawal_for_mitigation(
+        &self,
+        mitigation_id: Uuid,
+        pop: Option<&str>,
+    ) -> Result<Option<WithdrawalRequest>> {
+        self.pending_ledger_available()?;
+        Ok(self
+            .withdrawals
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r.mitigation_id == mitigation_id
+                    && r.completed_at.is_none()
+                    && pop.is_none_or(|pop| r.pop == pop)
+            })
             .cloned())
     }
 
@@ -2410,14 +2451,15 @@ impl RepositoryTrait for MockRepository {
             .collect())
     }
 
-    async fn expired_mitigations_between(
+    async fn due_mitigations(
         &self,
         pop: Option<&str>,
-        after: chrono::DateTime<chrono::Utc>,
-        until: chrono::DateTime<chrono::Utc>,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<Mitigation>> {
         #[cfg(test)]
-        self.expiry_window_reads
+        run_once(&self.on_expiry_read);
+        #[cfg(test)]
+        self.expiry_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         if self
@@ -2425,7 +2467,7 @@ impl RepositoryTrait for MockRepository {
             .load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(crate::error::PrefixdError::Internal(
-                "expiry window unavailable".into(),
+                "due-expiry read unavailable".into(),
             ));
         }
         let mitigations = self.mitigations.lock().unwrap();
@@ -2434,8 +2476,7 @@ impl RepositoryTrait for MockRepository {
             .iter()
             .filter(|m| {
                 m.is_active()
-                    && m.expires_at > after
-                    && m.expires_at <= until
+                    && m.expires_at <= now
                     && pop.is_none_or(|pop| m.pop == pop)
                     && !withdrawals
                         .iter()
