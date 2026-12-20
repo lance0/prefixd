@@ -12371,6 +12371,12 @@ mod destination_chunks {
         }
 
         async fn event(&self, id: &str, action: &str, ports: &[u16]) -> Value {
+            let (status, answer) = self.post_event(id, action, ports).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            answer
+        }
+
+        async fn post_event(&self, id: &str, action: &str, ports: &[u16]) -> (StatusCode, Value) {
             let body = json!({"event_id":id,"timestamp":self.clock.now(),"source":"fastnetmon",
                 "victim_ip":"203.0.113.10","vector":"udp_flood","action":action,
                 "top_dst_ports":ports,"confidence":0.99});
@@ -12389,10 +12395,33 @@ mod destination_chunks {
             let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
                 .await
                 .unwrap();
-            let answer = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-            answer
+            (status, serde_json::from_slice(&bytes).unwrap())
         }
+    }
+
+    #[tokio::test]
+    async fn all_refused_chunks_retain_quota_reason_and_eligible_omissions() {
+        let f = Fixture::new(1).await;
+        f.event("fill-slot", "ban", &[53]).await;
+        let (status, answer) = f
+            .post_event("full", "ban", &[1, 2, 3, 4, 5, 6, 7, 8, 11, 11, 10])
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert!(
+            answer["error"].as_str().unwrap().contains("quota exceeded"),
+            "{answer}"
+        );
+        let (outcome, reason, ids): (String, String, Vec<Uuid>) = sqlx::query_as(
+            "SELECT outcome, outcome_reason, outcome_mitigation_ids FROM events WHERE external_event_id = 'full'"
+        ).fetch_one(&f.db.pool).await.unwrap();
+        assert_eq!(outcome, "guardrail_rejected");
+        assert!(reason.contains("quota exceeded: pop"), "{reason}");
+        assert!(
+            reason.contains("omitted by policy") && reason.ends_with("[11, 10]"),
+            "{reason}"
+        );
+        assert!(ids.is_empty());
+        assert_eq!(f.speaker.announced_count().await, 1);
     }
 
     #[tokio::test]

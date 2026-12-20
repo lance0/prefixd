@@ -1908,6 +1908,19 @@ fn storage_error(error: PrefixdError, context: &'static str) -> PrefixdError {
     }
 }
 
+fn append_omitted_ports(reason: &mut String, omitted: &[u16]) {
+    use std::fmt::Write;
+
+    if !omitted.is_empty() {
+        write!(
+            reason,
+            "; destination ports omitted by policy (first {} distinct eligible ports only): {omitted:?}",
+            crate::policy::MAX_DETECTOR_DESTINATIONS
+        )
+        .expect("writing to a String cannot fail");
+    }
+}
+
 /// The error a ban without an admitted rule answers: the first one that a resend
 /// can overcome, then the first server error, then the first refusal.
 fn ban_failure_rank(error: &PrefixdError) -> u8 {
@@ -2908,6 +2921,14 @@ async fn admit_ban(
                 .with_label_values(&[event.source.as_str(), "guardrail"])
                 .inc();
         }
+        if !decision.omitted_dst_ports.is_empty() {
+            let mut record = EventOutcomeRecord::from_error(&error, Vec::new());
+            append_omitted_ports(
+                record.outcome_reason.get_or_insert_default(),
+                &decision.omitted_dst_ports,
+            );
+            trace.outcome = Some(record);
+        }
         return Err(AppError(error));
     }
 
@@ -2968,13 +2989,7 @@ async fn admit_ban(
             coverage.push_str("; ");
             coverage.push_str(&notice);
         }
-        if !decision.omitted_dst_ports.is_empty() {
-            coverage.push_str(&format!(
-                "; destination ports omitted by policy (first {} distinct ports only): {:?}",
-                crate::policy::MAX_DETECTOR_DESTINATIONS,
-                decision.omitted_dst_ports
-            ));
-        }
+        append_omitted_ports(&mut coverage, &decision.omitted_dst_ports);
         warning = Some(coverage);
     }
     let outcome_reason = match (first_reason, &warning) {

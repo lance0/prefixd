@@ -89,8 +89,8 @@ pub struct AttackEventInput {
     pub bps: Option<i64>,
     #[serde(default)]
     pub pps: Option<i64>,
-    /// Destination ports, stored as sent. Destination-based steps take the first eight
-    /// distinct ports in report order, filter by service and split the sorted result
+    /// Destination ports, stored as sent. Destination-based steps filter by service,
+    /// take the first eight distinct eligible ports in report order and split the sorted result
     /// into rules of at most `guardrails.max_ports` ports (default five).
     #[serde(default)]
     pub top_dst_ports: Option<Vec<u16>>,

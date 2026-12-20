@@ -1,6 +1,5 @@
 use crate::config::{
-    AllowedPorts, AmplificationConfig, EventScope, IpContext, Playbook, PlaybookStep, Playbooks,
-    SrcPortsSpec,
+    AmplificationConfig, EventScope, IpContext, Playbook, PlaybookStep, Playbooks, SrcPortsSpec,
 };
 
 use crate::domain::{
@@ -16,14 +15,14 @@ pub struct PolicyDecision {
     /// event fell back.
     pub vector: AttackVector,
     pub intents: Vec<MitigationIntent>,
-    /// Distinct destinations beyond the detector selection limit, in report order.
+    /// Eligible destinations beyond the detector selection limit, in report order.
     pub omitted_dst_ports: Vec<u16>,
 }
 
 pub(crate) const MAX_DETECTOR_DESTINATIONS: usize = 8;
 
-/// Selection precedes service filtering. Don't sort the report, or let a
-/// repeated port displace a distinct one. Only large reports need a set.
+/// Keep service-eligible ports in detector order until the cutoff. Repeats
+/// cannot displace another port and are canonicalized later for small reports.
 fn select_destinations(mut ports: Vec<u16>) -> (Vec<u16>, Vec<u16>) {
     if ports.len() <= MAX_DETECTOR_DESTINATIONS {
         return (ports, Vec::new());
@@ -191,16 +190,15 @@ impl PolicyEngine {
             }));
         }
 
-        let (ports, omitted_dst_ports) = select_destinations(ports);
-        let dst_ports = crate::domain::canonicalize_ports(
-            self.compute_port_intersection(&ports, context, vector),
-        );
+        let eligible = self.compute_port_intersection(ports, context, vector);
         // An empty intersection must not turn explicit detector ports into a wildcard.
-        if !ports.is_empty() && dst_ports.is_empty() {
+        if has_ports && eligible.is_empty() {
             return Err(PrefixdError::GuardrailViolation(
                 GuardrailError::NoAllowedPorts,
             ));
         }
+        let (ranked, omitted_dst_ports) = select_destinations(eligible);
+        let dst_ports = canonical_ports(&ranked);
         if self.max_ports == 0 && !dst_ports.is_empty() {
             return Err(PrefixdError::GuardrailViolation(
                 GuardrailError::TooManyPorts {
@@ -227,7 +225,7 @@ impl PolicyEngine {
             self.timers(playbook, step),
             reason,
         )?;
-        let intents = self.destination_intents(intent, &ports)?;
+        let intents = self.destination_intents(intent, &ranked)?;
         Ok(Some(PolicyDecision {
             vector,
             intents,
@@ -252,7 +250,7 @@ impl PolicyEngine {
             if share == 0 {
                 return Err(PrefixdError::GuardrailViolation(
                     GuardrailError::InvalidAction(
-                        crate::domain::FlowSpecActionError::ZeroPoliceRate,
+                        crate::domain::FlowSpecActionError::PoliceShareTooSmall,
                     ),
                 ));
             }
@@ -427,37 +425,31 @@ impl PolicyEngine {
 
     fn compute_port_intersection(
         &self,
-        event_ports: &[u16],
+        mut event_ports: Vec<u16>,
         context: Option<&IpContext>,
         vector: AttackVector,
     ) -> Vec<u16> {
-        let default_ports = AllowedPorts::default();
-        let allowed = context.map(|c| &c.allowed_ports).unwrap_or(&default_ports);
-
-        let allowed_for_proto = match vector {
-            AttackVector::UdpFlood | AttackVector::UdpAmplification => &allowed.udp,
-            AttackVector::SynFlood | AttackVector::AckFlood => &allowed.tcp,
-            _ => return event_ports.to_vec(),
+        let Some(context) = context else {
+            return event_ports;
         };
-
-        if allowed_for_proto.is_empty() {
-            // No service-level port restriction, use event ports
-            return event_ports.to_vec();
+        let allowed = match vector {
+            AttackVector::UdpFlood | AttackVector::UdpAmplification => &context.allowed_ports.udp,
+            AttackVector::SynFlood | AttackVector::AckFlood => &context.allowed_ports.tcp,
+            _ => return event_ports,
+        };
+        if !allowed.is_empty() {
+            event_ports.retain(|port| allowed.contains(port));
         }
-
-        // Intersection
         event_ports
-            .iter()
-            .filter(|p| allowed_for_proto.contains(p))
-            .copied()
-            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Playbook, PlaybookAction, PlaybookMatch, PlaybookStep, PolicyProfile};
+    use crate::config::{
+        AllowedPorts, Playbook, PlaybookAction, PlaybookMatch, PlaybookStep, PolicyProfile,
+    };
     use crate::domain::{ActionType, AttackVector};
     use uuid::Uuid;
 
@@ -812,7 +804,7 @@ mod tests {
         let context = make_context("cust", vec![53, 123], vec![]);
 
         let result =
-            engine.compute_port_intersection(&event_ports, Some(&context), AttackVector::UdpFlood);
+            engine.compute_port_intersection(event_ports, Some(&context), AttackVector::UdpFlood);
         assert_eq!(result, vec![53]);
     }
 
@@ -825,7 +817,7 @@ mod tests {
         let context = make_context("cust", vec![53, 123], vec![]);
 
         let result =
-            engine.compute_port_intersection(&event_ports, Some(&context), AttackVector::UdpFlood);
+            engine.compute_port_intersection(event_ports, Some(&context), AttackVector::UdpFlood);
         assert!(result.is_empty());
     }
 
@@ -838,8 +830,8 @@ mod tests {
         let context = make_context("cust", vec![], vec![]);
 
         let result =
-            engine.compute_port_intersection(&event_ports, Some(&context), AttackVector::UdpFlood);
-        assert_eq!(result, event_ports);
+            engine.compute_port_intersection(event_ports, Some(&context), AttackVector::UdpFlood);
+        assert_eq!(result, [53, 80, 443]);
     }
 
     #[test]
@@ -851,7 +843,7 @@ mod tests {
         let context = make_context("cust", vec![53, 123], vec![]);
 
         let result =
-            engine.compute_port_intersection(&event_ports, Some(&context), AttackVector::UdpFlood);
+            engine.compute_port_intersection(event_ports, Some(&context), AttackVector::UdpFlood);
         assert!(result.is_empty());
     }
 
@@ -916,7 +908,7 @@ mod tests {
         let context = make_context("cust", vec![53], vec![80, 443]);
 
         let result =
-            engine.compute_port_intersection(&event_ports, Some(&context), AttackVector::SynFlood);
+            engine.compute_port_intersection(event_ports, Some(&context), AttackVector::SynFlood);
         assert_eq!(result, vec![80, 443]);
     }
 
@@ -927,8 +919,8 @@ mod tests {
         // No context - use event ports directly
         let event_ports = vec![53, 80, 443];
 
-        let result = engine.compute_port_intersection(&event_ports, None, AttackVector::UdpFlood);
-        assert_eq!(result, event_ports);
+        let result = engine.compute_port_intersection(event_ports, None, AttackVector::UdpFlood);
+        assert_eq!(result, [53, 80, 443]);
     }
 
     #[test]
@@ -1058,29 +1050,71 @@ mod tests {
     }
 
     #[test]
-    fn destination_cutoff_precedes_service_filter_and_never_backfills_or_widens() {
+    fn destination_cutoff_keeps_the_only_allowed_port_after_eight_ineligible_ports() {
+        let engine = PolicyEngine::new(test_playbooks(), "test".into(), 120);
+        let event = make_event("203.0.113.10", "udp_flood", &[1, 2, 3, 4, 5, 6, 7, 8, 53]);
+        let context = make_context("cust", vec![53], vec![]);
+        let decision = engine.evaluate(&event, Some(&context)).unwrap();
+        assert!(decision.omitted_dst_ports.is_empty());
+        assert_eq!(decision.intents.len(), 1);
+        assert_eq!(decision.intents[0].match_criteria.dst_ports, [53]);
+    }
+
+    #[test]
+    fn destination_cutoff_never_narrows_a_service_match_that_fits_one_rule() {
         let engine = PolicyEngine::new(test_playbooks(), "test".into(), 120);
         let event = make_event(
             "203.0.113.10",
             "udp_flood",
-            &[99, 99, 8, 7, 6, 5, 4, 3, 2, 1, 1, 0, 99],
+            &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
         );
-        let allowed = make_context("cust", vec![1, 2, 3, 4, 5, 6, 7, 8], vec![]);
+        let context = make_context("cust", vec![7, 8, 9, 10], vec![]);
+        let decision = engine.evaluate(&event, Some(&context)).unwrap();
+        assert_eq!(decision.intents.len(), 1);
+        assert_eq!(decision.intents[0].match_criteria.dst_ports, [7, 8, 9, 10]);
+        assert!(decision.omitted_dst_ports.is_empty());
+    }
+
+    #[test]
+    fn destination_cutoff_counts_only_distinct_eligible_ports_in_report_order() {
+        let engine = PolicyEngine::new(test_playbooks(), "test".into(), 120);
+        let event = make_event(
+            "203.0.113.10",
+            "udp_flood",
+            &[99, 10, 10, 9, 8, 7, 6, 5, 4, 3, 2, 98, 2, 1],
+        );
+        let allowed = make_context("cust", (1..=10).collect(), vec![]);
         let decision = engine.evaluate(&event, Some(&allowed)).unwrap();
-        assert_eq!(decision.omitted_dst_ports, [1, 0]);
+        assert_eq!(decision.omitted_dst_ports, [2, 1]);
         assert_eq!(decision.intents.len(), 2);
-        assert_eq!(decision.intents[0].match_criteria.dst_ports, [7, 8]);
+        assert_eq!(decision.intents[0].match_criteria.dst_ports, [8, 9, 10]);
         assert_eq!(
             decision.intents[1].match_criteria.dst_ports,
-            [2, 3, 4, 5, 6]
+            [3, 4, 5, 6, 7]
         );
-        let none = make_context("cust", vec![1], vec![]);
+        let none = make_context("cust", vec![53], vec![]);
         assert!(matches!(
             engine.evaluate(&event, Some(&none)),
             Err(PrefixdError::GuardrailViolation(
                 GuardrailError::NoAllowedPorts
             ))
         ));
+    }
+
+    #[test]
+    fn destination_share_below_one_bit_per_second_explains_the_split() {
+        let mut books = test_playbooks();
+        books.playbooks[0].steps[0].rate_bps = Some(1);
+        let engine = PolicyEngine::new(books, "test".into(), 120);
+        let event = make_event("203.0.113.10", "udp_flood", &[1, 2, 3, 4, 5, 6]);
+        let error = engine.evaluate(&event, None).unwrap_err();
+        assert_eq!(error.status_code().as_u16(), 422);
+        assert!(
+            error
+                .public_message()
+                .contains("per-rule share is below the smallest encodable rate of 1 bps"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -529,19 +529,15 @@ rule still counts one rule regardless of its address count.
 
 `max_ports` applies to the destination-port list and the source-port list
 separately: a rule with five of each passes the default. Repeated ports count
-once in each list. A manual request or static playbook source-port list over
-the cap is refused with `422`, never truncated. For a detector ban whose
-selected action step has destination ports, prefixd takes the first eight
-distinct reported ports before the service intersection, intersects them with
-[allowed ports](#allowed-ports), sorts them and packs them left to right into
-chunks of at most `max_ports`. Ports after the first eight are omitted by
-policy and reported in one warning; there is no backfill from the ninth when
-the service filter removes a port, and an empty intersection still refuses. A
-`max_ports` of `0` refuses a nonempty destination list. A detector's
-`from_event` source ports keep their existing rule splitting and library
-groups, so the 20-port library becomes four source-port rules at the default;
-fragment rules are never split. See
-[destination ports and splitting](api.md#destination-ports-and-splitting).
+once in each list. A manual request over the cap returns `422`; a static
+playbook source-port list over the cap is refused at startup, reload or
+playbook edit, never truncated. For a detector ban whose selected action step
+has destination ports, the service's `allowed_ports` filters first and eligible
+ports split into chunks of at most `max_ports`; see [destination ports and
+splitting](api.md#destination-ports-and-splitting). A `max_ports` of `0`
+refuses a nonempty destination list. A detector's `from_event` source ports
+keep their existing rule splitting and library groups, so the 20-port library
+becomes four source-port rules at the default; fragment rules are never split.
 
 The default is 5 because FRR 10.7.1 accepts at most five values in one FlowSpec
 component: a rule with more makes it send NOTIFICATION 3/9 and reset the
@@ -684,14 +680,8 @@ Other static rules keep their relative playbook order. Partial responses and
 `prefixd_event_rule_quota_rejections_total` groups them by quota, match kind
 and action without per-victim metric labels.
 
-For a detector action ban split across destination chunks, admission starts
-with the chunk containing the earliest reported eligible port, then the
-remaining chunks by their earliest reported member. Every chunk consumes one
-slot in each active quota and counts as a new mitigation against
-`max_new_per_minute`. All destination chunks of one ban share the existing
-single five-second database budget; there is no separate per-event rule cap
-beyond `ceil(8 / max_ports)` for positive caps. Existing scopes keep their
-original rate, and no cross-event rule or rate budget applies.
+Each new rule in a [destination split](api.md#destination-ports-and-splitting)
+counts separately. Extending a rule does not create another one.
 
 The same admission transaction then enforces `max_new_per_minute` per POP,
 under the admission lock and inside the deadline, before the insert. It counts
@@ -1545,14 +1535,9 @@ services:
 
 ### Allowed Ports
 
-For automatic UDP/TCP mitigation, `allowed_ports` limits which destination ports
-may be selected for mitigation. The policy intersects detector-reported ports
-with the service's list for that protocol. Two nonempty lists with no common
-port are rejected with a guardrail error, rather than creating an all-ports rule.
-For a detector action rule, the first eight distinct reported ports are selected
-before this intersection, so the service list cannot backfill a filtered port;
-an empty intersection still refuses, and the surviving ports are sorted and
-split into chunks of at most `max_ports`.
+For automatic UDP/TCP mitigation, `allowed_ports` filters the detector's ports
+before [selection and splitting](api.md#destination-ports-and-splitting).
+Two nonempty lists with no common port cause a refusal, never an all-ports rule.
 
 If the detector reports no ports, a police rule has no destination-port
 restriction. The service list never supplies missing attack ports. This
@@ -1645,14 +1630,8 @@ and a non-null rate on `discard` or `blackhole` are rejected on startup, reload
 and playbook edits. Correct the step before reloading; a failed playbook reload keeps the
 previous running playbooks.
 
-For a detector `police` action whose destination ports split across N planned
-chunks, the step's `rate_bps` is divided across those chunks. Each chunk gets
-the quotient rounded down to a positive rate exactly representable on the wire;
-a share that cannot produce a positive exact rate refuses admission. A refused
-chunk's share is not reallocated. Existing rules keep their original rate when
-extended, and rules from different events are not bounded by one combined
-rate. A multi-rule `rules` step sets `rate_bps` on each rule; its source-port
-and fragment rules are not part of destination splitting.
+A `police` action divides `rate_bps` across [destination chunks](api.md#destination-ports-and-splitting).
+A `rules` step sets `rate_bps` per rule instead.
 
 ### Prefix playbooks
 
@@ -1687,9 +1666,8 @@ interface, line card or system) is router-specific and must be measured during
 platform qualification before you rely on it. No router platform is qualified
 yet.
 
-An action step with destination ports uses the same first-eight selection and
-chunk splitting for a prefix rule. The prefix requirements above, bounds,
-whole-prefix ownership and safelist checks still decide admission.
+[Destination splitting](api.md#destination-ports-and-splitting) also applies
+to prefix actions. All prefix checks still apply.
 
 A host rule for an address inside an active prefix rule is more specific and
 takes precedence for that host (RFC 8955 §5.1). prefixd admits host and prefix
@@ -1865,11 +1843,8 @@ commented examples: the source-port rule discards and the fragment rule
 polices. The dashboard playbook editor cannot edit multi-rule steps yet; edit
 the file and reload.
 
-Destination-port splitting applies only to explicit `action` steps. A `rules`
-step is an alternative to an action step, not a source × destination product;
-its source-port and fragment rules keep their existing splitting. The fallback
-to a `udp_flood` action playbook may split destination ports, while fragment
-tails are never split.
+Only a fallback to a `udp_flood` action can [split destination ports](api.md#destination-ports-and-splitting)
+here. A `rules` step never multiplies source and destination chunks.
 
 ### Fallback
 

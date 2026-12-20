@@ -109,57 +109,19 @@ the victim unprotected, while silently truncating widens no rule but hides lost
 coverage. Instead, split the destination action into multiple rules, one per
 nonempty port chunk, retaining the existing one-rule-per-mitigation model.
 
-The first eight distinct reported destination ports are taken in detector order
-before intersecting with service `allowed_ports`. Ports after the first eight
-are omitted by policy, and the service filter never backfills from the ninth
-port; an empty service intersection still refuses as before. The surviving
-list is sorted and packed left to right into consecutive chunks of at most
-`max_ports`. A `max_ports` of `0` refuses a nonempty list. Six ports at
-`max_ports: 5` become chunks `[1, 2, 3, 4, 5]` and `[6]`; reporting the same set
-in another order or with repeats extends both chunks. Adding 7 extends the
-first chunk, creates `[6, 7]` and leaves `[6]` to expire; removing 7 reverses
-that or reuses `[6]` if still live. Removing 6 extends the first chunk and
-leaves `[6]` to expire; inserting a new lowest port can replace both chunks.
-Reordering more than eight distinct ports can change the selected eight. Rules
-match only exact scopes; there is no rewrite or overlap-based extension.
+Filter by service before taking the first eight distinct eligible ports in
+detector order. Denied ports and repeats must not displace a port the service
+allows. Refuse a nonempty report with no eligible ports rather than widening
+the match. Sort the selected ports and pack them from the left so a reordered
+set keeps the same rule identities. Admit chunks by earliest reported member.
+Extending a rule requires an exact scope match; old unmatched rules keep their
+expiry and rate.
 
-Admission starts with the chunk containing the earliest reported eligible port,
-then the remaining chunks by their earliest reported member. Each chunk is
-admitted independently under the existing guardrails, quotas, creation rate and
-immutable withdrawal intent, and every chunk shares the same single ban
-database budget. There is no separate per-event rule cap beyond
-`ceil(8 / max_ports)` for positive caps. A partial admission is accepted when
-at least one chunk is created or extended.
-
-For a `police` action, the step's `rate_bps` is divided by the number of planned
-destination chunks. Each chunk gets the quotient rounded down to a positive
-rate exactly representable by the speaker wire encoding; a share that cannot
-produce a positive exact rate refuses admission. A refused chunk's share is
-never reallocated. Existing scopes retain their original rates when extended.
-Rules from different events, and old chunks left live after a port-list change,
-are independent, so their combined rate can exceed one step rate; there is no
-cross-event rate or rule budget.
-
-An explicit destination action and a multi-rule source-port step are
-alternatives, so no source × destination product is created. Fragment rules
-are never split. The `udp_amplification` fallback to an action step can split
-destination ports; source-port library groups stay unchanged. Opted-in detector
-prefix action rules use the same selection and splitting, retaining prefix
-bounds, whole-prefix ownership, safelist, protocol and `require_top_ports`
-checks.
-
-One warning string distinguishes policy omissions from failed admissions. When
-more than eight distinct ports were reported, it includes
-`destination ports omitted by policy (first 8 distinct ports only): [..]`,
-listing omitted ports. A partial destination split records admitted and
-rejected group coverage in the same string, and a server-failure notice is
-appended there rather than adding a top-level field. Rule outcomes carry the
-existing canonical scope including `dst_ports`, outcome, mitigation ID and
-action type, plus the actual `rate_bps` on successful police rules and quota or
-reason on refusal. Single-event responses, batch results and generic webhook
-results project these rule outcomes; Alertmanager does not map destination
-ports. The stored `outcome_reason` records the same omission and partial
-coverage alongside linked mitigation IDs.
+Divide the step rate across planned chunks, not across events. Never reallocate
+a refused share. Keep the existing per-rule guardrails, quotas, withdrawal
+intent and shared database budget. Source-port steps remain an alternative,
+not a product. Distinguish policy omissions from failed admissions in the
+[response and stored outcome](../reference/api.md#destination-ports-and-splitting).
 
 Stored historical rules, withdrawals and events are not mutated. Legacy rules,
 including lists above the current `max_ports`, keep their original scopes,

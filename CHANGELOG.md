@@ -9,15 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **Review destination-port splitting and warnings.** Detector `discard` and
-  `police` action bans with destination ports now split into rules of at most
-  `guardrails.max_ports` ports after taking the first eight distinct reported
-  ports. Rates are divided across planned chunks; `rules[]` includes each
-  chunk and a successful police rule's actual `rate_bps`, and `warning` or
-  stored `outcome_reason` can report omitted ports or partial coverage.
-  Existing rules and events keep their scopes and rates; manual requests still
-  return `422` above the cap. See
-  [destination-port splitting](docs/how-to/upgrading.md#destination-port-splitting-and-rates).
 - **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
@@ -84,27 +75,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and reason need the Operator role. `status=withdrawing` lists these
   mitigations, and `/v1/health/detail` reports their number and oldest age.
   `prefixdctl` now escapes control characters in stored text.
-- **Detector destination-port bans split across rules.** A detector `discard` or
-  `police` action with destination ports takes the first eight distinct
-  reported ports before the service intersection, intersects them with service
-  `allowed_ports`, sorts them and packs them into chunks of at most
-  `guardrails.max_ports`. Ports beyond the first eight are omitted by policy
-  and reported in one `warning` string; partial destination-group admission and
-  any server-error notice use the same string, and stored `outcome_reason`
-  records the same information. `guardrails.max_ports: 0` refuses nonempty
-  lists. Each destination chunk is admitted independently under existing
-  quotas, creation rate, safeguards and the shared ban database budget;
-  `rules[]` in single-event, batch and generic webhook results carries the
-  canonical scope including `dst_ports`, outcome, mitigation ID, action type,
-  actual `rate_bps` for successful police rules and quota or reason on refusal.
-  A police step's rate is divided across planned chunks, rounded down to
-  positive exact wire rates and never reallocated after a refusal; existing
-  rules keep their original rates, and there is no cross-event rate or rule
-  budget. Source-port plans, fragment rules, manual creation and stored rules
-  and events are unchanged.
 
 ### Changed
 
+- **Detector bans can now create several rules instead of failing with `422`.**
+  prefixd [splits the first eight distinct service-allowed ports](docs/reference/api.md#destination-ports-and-splitting)
+  and divides the police rate across the rules. [Review quotas and alerts](docs/how-to/upgrading.md#destination-port-splitting-and-rates).
 - **Withdrawal answers distinguish saved work, completion and unknown outcomes.**
   A single withdrawal returns `202` with the original immutable
   `operation_id`, `requested_at`, `actor` and `reason` and the last known
@@ -206,12 +182,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
   covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
   [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
-- **Destination-port splitting.** The
-  [API reference](docs/reference/api.md#destination-ports-and-splitting) and
-  [configuration reference](docs/reference/configuration.md#guardrails) cover
-  rule chunks, rate division, warnings and stored outcomes; the
-  [upgrade guide](docs/how-to/upgrading.md#destination-port-splitting-and-rates)
-  lists what to review before rolling out.
 
 ## [0.30.0] - 2026-12-20
 
