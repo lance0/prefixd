@@ -1953,6 +1953,7 @@ mod tests {
             MitigationIntent, request_withdrawal,
         },
         error::{PrefixdError, Result},
+        test_support::{CapturedLogs, capture},
     };
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -6916,9 +6917,6 @@ mod tests {
     async fn forced_readds_count_as_repairs_unless_the_speaker_held_them_unchanged() {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
-        // A second live dispatcher keeps callsites first reached on another
-        // test's thread enabled here.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         // (lease re-adds, repairs), each (success, error).
         let counts = || {
             [&LEASE_READDS, &RECONCILIATION_REPAIRS].map(|counter| {
@@ -6990,11 +6988,11 @@ mod tests {
                         + speaker.flowspec_adds.load(SeqCst)
                         + speaker.leased_flowspec_adds.load(SeqCst)
                 };
-                let log = tempfile::NamedTempFile::new().unwrap();
-                let _subscriber = tracing::subscriber::set_default(
+                let logs = CapturedLogs::default();
+                let _subscriber = capture(
                     tracing_subscriber::fmt()
                         .with_ansi(false)
-                        .with_writer(Arc::new(log.reopen().unwrap()))
+                        .with_writer(logs.clone())
                         .finish(),
                 );
                 // The startup pass re-adds every leased row.
@@ -7005,7 +7003,7 @@ mod tests {
                 let mut expected = [[0.0; 2]; 2];
                 expected[usize::from(repair)][usize::from(fail)] = 1.0;
                 assert_eq!(rose(before), expected, "{case}");
-                let output = std::fs::read_to_string(log.path()).unwrap();
+                let output = logs.text();
                 let level = if repair { " WARN " } else { " INFO " };
                 let message = match (repair, blackhole) {
                     (false, false) => "re-adding leased FlowSpec rule",

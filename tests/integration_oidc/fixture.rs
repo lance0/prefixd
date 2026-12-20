@@ -6,7 +6,6 @@
 //! how an operator adds a private CA.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,25 +67,15 @@ pub(crate) use issuer_test;
 
 /// Everything the child logged, at trace level and from every dependency.
 #[derive(Clone, Default)]
-pub struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Logs {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
+pub struct Logs(common::log_capture::CapturedLogs);
 
 impl Logs {
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        self.0.text()
     }
 
     pub fn clear(&self) {
-        self.0.lock().unwrap().clear();
+        self.0.clear();
     }
 
     /// The fields of each "SSO sign-in failed" line since the last `clear`.
@@ -114,7 +103,7 @@ pub fn child(test: &str) -> Option<Env> {
         return None;
     }
     let logs = Logs::default();
-    let writer = logs.clone();
+    let writer = logs.0.clone();
     tracing_subscriber::fmt()
         .json()
         .with_max_level(tracing::Level::TRACE)

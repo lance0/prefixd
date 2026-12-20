@@ -649,6 +649,7 @@ mod tests {
         use crate::config::{AuthMode, BgpMode, Inventory, Playbooks, Settings, parse_yaml};
         use crate::db::{MockRepository, RepositoryTrait};
         use crate::domain::{AccessWriter, OperatorRole};
+        use crate::test_support::{CapturedLogs, capture};
         use argon2::{Argon2, PasswordHasher};
         use axum::body::Body;
         use axum::extract::ConnectInfo;
@@ -695,16 +696,14 @@ mod tests {
         let app = crate::api::create_test_router(state);
 
         // Every line at debug, as an operator debugging sign-in would see it.
-        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let log = tempfile::NamedTempFile::new().unwrap();
-        let _subscriber = tracing::subscriber::set_default(
+        let logs = CapturedLogs::default();
+        let _subscriber = capture(
             tracing_subscriber::fmt()
                 .json()
                 .with_max_level(tracing::Level::DEBUG)
-                .with_writer(Arc::new(log.reopen().unwrap()))
+                .with_writer(logs.clone())
                 .finish(),
         );
-        tracing::callsite::rebuild_interest_cache();
 
         let attempt = async |client: [u8; 4], username: &str| {
             let request = Request::post("/v1/auth/login")
@@ -729,7 +728,7 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
 
-        let output = std::fs::read_to_string(log.path()).unwrap();
+        let output = logs.text();
         for canary in [KNOWN, UNKNOWN, THIRD, PASSWORD, "seed-correct-password"] {
             assert!(!output.contains(canary), "log named {canary}: {output}");
         }
