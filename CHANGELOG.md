@@ -110,6 +110,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Bulk withdraw shows its targets and retries only failures.** The dashboard
+  button reads `Withdraw selected (N)`, and the confirmation lists each target's
+  scope, action and expiry from the snapshot taken when it opened. Changed or
+  ended rows are marked after refreshes, results name targets and failure
+  reasons, `Retry failed (N)` resends only failed targets with the same reason,
+  and a request with no answer is reported as an outcome unknown. Local
+  completion still does not verify router convergence or traffic filtering.
 - **Request IDs now cover every response and the work it starts.** A `429`
   from the rate limiter, an early `413` for an oversized body, and a directory
   callback refused before its session is saved now echo `x-request-id` and log

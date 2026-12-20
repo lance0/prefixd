@@ -62,6 +62,18 @@ const sourceOnly: Mitigation = {
 
 const detailPath = `/v1/mitigations/${targets[0].mitigation_id}`
 
+function makeTarget(id: string, victim: string, overrides: Partial<Mitigation> = {}): Mitigation {
+  return {
+    ...targets[0],
+    mitigation_id: id,
+    scope_hash: `scope-${id}`,
+    victim_ip: victim,
+    dst_prefix: `${victim}/32`,
+    expires_at: new Date(Date.now() + 630_000).toISOString(),
+    ...overrides,
+  }
+}
+
 /** Serves the mitigations an operator sees: the list and the first target's detail. */
 function serveMitigations(list: Mitigation[], detail: Mitigation) {
   controller.route("GET", "/v1/mitigations", () => json({ mitigations: list, count: list.length, next_cursor: null, has_more: false }))
@@ -124,9 +136,9 @@ async function openSingle(view: "list" | "detail") {
   return { trigger, dialog }
 }
 
-async function openBulk() {
+async function openBulk(count = 2) {
   fireEvent.click(screen.getByRole("checkbox", { name: "Select all active mitigations on this page" }))
-  const trigger = screen.getByRole("button", { name: "Withdraw all" })
+  const trigger = screen.getByRole("button", { name: `Withdraw selected (${count})` })
   act(() => trigger.focus())
   fireEvent.click(trigger)
   const dialog = await waitFor(() => screen.getByRole("alertdialog", { name: "Withdraw selected mitigations" }))
@@ -302,6 +314,161 @@ describe.each(["list", "detail"] as const)("source-only %s confirmation", { time
 })
 
 describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
+  it("labels the bulk withdrawal trigger with the selected count", async () => {
+    await renderView("list")
+    expect(screen.queryByRole("button", { name: /Withdraw selected/ })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select mitigation 203.0.113.10" }))
+    expect(screen.getByRole("button", { name: "Withdraw selected (1)" })).toBeVisible()
+
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select mitigation 203.0.113.11" }))
+    expect(screen.getByRole("button", { name: "Withdraw selected (2)" })).toBeVisible()
+  })
+
+  it("lists each target with scope, action and expiry, keeps the list keyboard-scrollable, and restores focus", async () => {
+    const plain = makeTarget("dialog-plain", "203.0.113.20", {
+      action_type: "discard",
+      expires_at: new Date(Date.now() + 630_000).toISOString(),
+    })
+
+    const scoped = makeTarget("dialog-scoped", "203.0.113.30", {
+      action_type: "mark",
+      dscp: 26,
+      expires_at: new Date(Date.now() + 1_830_000).toISOString(),
+      vpn_scope: sourceOnly.vpn_scope,
+    })
+
+    serveMitigations([plain, scoped], plain)
+    await renderView("list")
+    const { trigger, dialog } = await openBulk(2)
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    expect(dialog).toHaveTextContent("Request withdrawal of 2 FlowSpec rules")
+    expect(dialog).toHaveTextContent("Router convergence and traffic filtering are not verified here")
+
+    const list = within(dialog).getByRole("list", { name: "Selected mitigations" })
+    expect(list).toHaveAttribute("tabindex", "0")
+    expect(list.className).toContain("overflow-y-auto")
+    expect(list).toHaveTextContent("203.0.113.20/32")
+    expect(list).toHaveTextContent("Scope: Global")
+    expect(list).toHaveTextContent("discard")
+    expect(list).toHaveTextContent("Expires 10m")
+    expect(list).toHaveTextContent("203.0.113.30/32")
+    expect(list).toHaveTextContent("Scope: TRANSIT · VPNv4 · RD 64500:40 · RT 64500:777")
+    expect(list).toHaveTextContent("mark DSCP 26")
+    expect(list).toHaveTextContent("Expires 30m")
+    expect(within(dialog).getByRole("button", { name: "Withdraw 2" })).toBeVisible()
+
+    act(() => list.focus())
+    expect(list).toHaveFocus()
+    fireEvent.keyDown(list, { key: "PageDown" })
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(trigger).toHaveFocus())
+  })
+
+  it("keeps the count visible and the confirm button reachable with a long target list", async () => {
+    const many = Array.from({ length: 12 }, (_, index) =>
+      makeTarget(`long-${index}`, `203.0.113.${30 + index}`)
+    )
+
+    serveMitigations(many, many[0])
+    await renderView("list")
+    const { dialog } = await openBulk(12)
+
+    expect(dialog).toHaveTextContent("Request withdrawal of 12 FlowSpec rules")
+    const list = within(dialog).getByRole("list", { name: "Selected mitigations" })
+    expect(list).toHaveAttribute("tabindex", "0")
+    expect(list.className).toContain("overflow-y-auto")
+    expect(within(dialog).getByRole("button", { name: "Withdraw 12" })).toBeVisible()
+    expect(dialog.className).toContain("overflow-hidden")
+  })
+
+  it("keeps the opened snapshot and marks changed or ended rows after a refresh", async () => {
+    const first = makeTarget("snapshot-first", "203.0.113.40", {
+      action_type: "discard",
+      expires_at: new Date(Date.now() + 630_000).toISOString(),
+    })
+
+    const second = makeTarget("snapshot-second", "203.0.113.41", {
+      action_type: "discard",
+      expires_at: new Date(Date.now() + 630_000).toISOString(),
+    })
+
+    let live: Mitigation[] = [first, second]
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: live, count: live.length, next_cursor: null, has_more: false }))
+    controller.route("GET", detailPath, () => json(first))
+    await renderView("list")
+    const { dialog } = await openBulk(2)
+    const list = within(dialog).getByRole("list", { name: "Selected mitigations" })
+    expect(list).not.toHaveTextContent(/Changed while this dialog was open|Ended while this dialog was open/)
+    expect(list).not.toHaveTextContent("Ended or no longer listed while this dialog was open")
+
+    live = [
+      {
+        ...first,
+        action_type: "mark",
+        dscp: 26,
+        vpn_scope: sourceOnly.vpn_scope,
+        expires_at: new Date(Date.now() + 1_230_000).toISOString(),
+      },
+      { ...second, status: "expired" },
+    ]
+    await act(() => vi.advanceTimersByTimeAsync(5000))
+    await waitFor(() => {
+      expect(list).toHaveTextContent("Changed while this dialog was open")
+      expect(list).toHaveTextContent("Ended while this dialog was open: status is now expired")
+    })
+
+    const firstRow = list.querySelector(`[data-mitigation-id="${first.mitigation_id}"]`)
+
+    if (!(firstRow instanceof HTMLElement)) throw new Error("changed target row is missing")
+
+    expect(firstRow).toHaveTextContent("203.0.113.40/32")
+    expect(firstRow).toHaveTextContent("Scope: Global")
+    expect(firstRow).toHaveTextContent("discard")
+    expect(firstRow).toHaveTextContent("Expires 10m")
+    expect(firstRow).toHaveTextContent("action is now mark DSCP 26")
+    expect(firstRow).toHaveTextContent("scope is now TRANSIT · VPNv4 · RD 64500:40 · RT 64500:777")
+    expect(firstRow).toHaveTextContent("expiry is now")
+
+    const secondRow = list.querySelector(`[data-mitigation-id="${second.mitigation_id}"]`)
+
+    if (!(secondRow instanceof HTMLElement)) throw new Error("ended target row is missing")
+
+    expect(secondRow).toHaveTextContent("203.0.113.41/32")
+    expect(secondRow).toHaveTextContent("discard")
+    expect(secondRow).toHaveTextContent("Ended while this dialog was open: status is now expired")
+  })
+
+  it("shows no bulk withdrawal controls to a read-only user", async () => {
+    signIn(controller, "credentials", operatorResponse("viewer"))
+    await renderView("list")
+
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /Withdraw selected/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Withdraw mitigation" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Mitigate now" })).not.toBeInTheDocument()
+  })
+
+  it("reports an unknown outcome when the controller gives no response and does not label it failed or withdrawn", async () => {
+    bulkWithdrawals(() => Promise.reject(new Error("connection reset")))
+    await renderView("list")
+    const { dialog } = await openBulk()
+    const reason = within(dialog).getByLabelText("Withdrawal reason")
+    fireEvent.change(reason, { target: { value: "incident resolved" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw 2" }))
+
+    const alert = await waitFor(() => within(dialog).getByRole("alert"))
+    expect(alert).toHaveTextContent(/outcome is unknown/i)
+    expect(alert).not.toHaveTextContent(/failed|withdrawn/i)
+    const results = within(dialog).getByRole("list", { name: "Withdrawal results" })
+    expect(results).toHaveTextContent("203.0.113.10/32")
+    expect(results).toHaveTextContent("203.0.113.11/32")
+    expect(results).toHaveTextContent("Outcome unknown")
+    expect(results).not.toHaveTextContent(/Failed:|Completed locally|withdrawn/i)
+    expect(within(dialog).getByRole("button", { name: "Retry unknown (2)" })).toBeVisible()
+  })
+
   it("preserves partial results and reason, retries only failures, and blocks duplicate pending requests", async () => {
     const pending = deferred<BulkWithdrawResponse>()
     bulkWithdrawals(() => pending.promise.then(json), () => json(bulkSuccess([targets[1].mitigation_id])))
@@ -331,9 +498,12 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     expect(reason).toHaveValue("incident resolved")
     expect(within(dialog).getByRole("alert")).toHaveTextContent("1 completed locally, 1 failed")
     const results = within(dialog).getByRole("list", { name: "Withdrawal results" })
-    expect(results).toHaveTextContent(`${targets[0].mitigation_id}: Completed locally`)
-    expect(results).toHaveTextContent(`${targets[1].mitigation_id}: speaker withdrawal failed`)
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw 1" }))
+    expect(results).toHaveTextContent("203.0.113.10/32")
+    expect(results).toHaveTextContent("Completed locally")
+    expect(results).toHaveTextContent("203.0.113.11/32")
+    expect(results).toHaveTextContent("Failed: speaker withdrawal failed")
+    expect(results.parentElement).toHaveAttribute("aria-live", "polite")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry failed (1)" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     expect(bodies("POST", "/v1/mitigations/withdraw")).toEqual([
       { mitigation_ids: targets.map((target) => target.mitigation_id), reason: "incident resolved" },

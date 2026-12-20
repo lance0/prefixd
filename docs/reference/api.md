@@ -806,8 +806,16 @@ POP choices come from `/v1/pops`. Empty choices and the reserved lowercase POP
 identifier `all` are omitted; the API treats `pop=all` as the global listing scope.
 An identifier named `All` remains an exact filter. Search can still find historical
 customer IDs.
-Selection and select-all apply to the current page. An open bulk-withdrawal
-confirmation retains its selected IDs across refreshes until completion or cancel.
+Selection and select-all apply to the current page. The bulk action reads
+`Withdraw selected (N)`, and its confirmation lists the selected targets with
+their scope, action and expiry from the snapshot taken when it opened. A
+background refresh does not rewrite that snapshot; a row whose target ended or
+changed is marked on that row. Results name the targets and show each failure's
+reason. `Retry failed (N)` resends only failed targets with the same reason text;
+targets that succeeded are not resent. A request with no answer at all shows an
+unknown outcome, not failed or withdrawn. The target list scrolls by keyboard
+while the count and confirm action stay visible. Local completion is recorded in
+the audit log; router convergence and traffic filtering are not verified here.
 
 Dashboard CSV export walks every matching cursor page and downloads a file only
 when all pages succeed. It retains the completed export in browser memory, so

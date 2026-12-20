@@ -20,7 +20,7 @@ import {
 } from "@/components/ui/tooltip"
 import { useConfigInventory, useMitigations, usePops } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { getAllMitigations, formatRoutingScope, withdrawMitigation, bulkWithdrawMitigations, type BulkWithdrawResult, type Mitigation } from "@/lib/api"
+import { getAllMitigations, apiErrorStatus, formatRoutingScope, withdrawMitigation, bulkWithdrawMitigations, type Mitigation } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { downloadCsv } from "@/lib/csv"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
@@ -29,7 +29,7 @@ import { FlowSpecRuleDialog } from "@/components/dashboard/flowspec-rule-dialog"
 import { describeMatch } from "@/components/dashboard/flowspec-preview"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { formatRelative, formatTimeRemaining } from "@/lib/format"
+import { formatBps, formatRelative, formatTimeRemaining } from "@/lib/format"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { subscribeMitigateNow } from "@/lib/mitigate-now"
 
@@ -38,6 +38,54 @@ import { subscribeMitigateNow } from "@/lib/mitigate-now"
 const STATUS_FILTERS = ["active", "expired", "withdrawn"] as const
 
 const PENDING_REASON_NOTE = "Cleanup may still be pending; a pending request retains its original recorded reason."
+
+type BulkWithdrawOutcome =
+  | { kind: "withdrawn" }
+  | { kind: "failed"; error: string }
+  | { kind: "unknown" }
+
+function bulkTargetLabel(mitigation: Mitigation): string {
+  const target = mitigation.dst_prefix || mitigation.victim_ip
+
+  return mitigation.src_prefix ? `${target} from ${mitigation.src_prefix}` : target
+}
+
+function bulkActionLabel(mitigation: Mitigation): string {
+  if (mitigation.action_type === "police") {
+    return mitigation.rate_bps == null ? "police" : `police ${formatBps(mitigation.rate_bps)}`
+  }
+
+  if (mitigation.action_type === "mark") return `mark DSCP ${mitigation.dscp ?? "unavailable"}`
+
+  return mitigation.action_type
+}
+
+function bulkTargetChange(
+  snapshot: Mitigation,
+  live: Mitigation | undefined,
+  now: number,
+  formatTime: (value: string | number | Date, now?: number) => string,
+): string | null {
+  if (!live) return "Ended or no longer listed while this dialog was open."
+
+  if (live.status !== "active" && live.status !== "escalated") {
+    return `Ended while this dialog was open: status is now ${live.status}.`
+  }
+
+  const changes: string[] = []
+
+  if (live.status !== snapshot.status) changes.push(`status is now ${live.status}`)
+  const liveScope = formatRoutingScope(live.vpn_scope)
+
+  if (liveScope !== formatRoutingScope(snapshot.vpn_scope)) changes.push(`scope is now ${liveScope}`)
+  const liveAction = bulkActionLabel(live)
+
+  if (liveAction !== bulkActionLabel(snapshot)) changes.push(`action is now ${liveAction}`)
+
+  if (live.expires_at !== snapshot.expires_at) changes.push(`expiry is now ${formatTime(live.expires_at, now)}`)
+
+  return changes.length > 0 ? `Changed while this dialog was open: ${changes.join("; ")}.` : null
+}
 
 // A countdown under this many minutes reads as a warning.
 const EXPIRY_WARNING_MS = 5 * 60_000
@@ -75,7 +123,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [bulkWithdrawOpen, setBulkWithdrawOpen] = useState(false)
   const [bulkWithdrawError, setBulkWithdrawError] = useState<string | null>(null)
-  const [bulkWithdrawResults, setBulkWithdrawResults] = useState<BulkWithdrawResult[]>([])
+  const [bulkTargets, setBulkTargets] = useState<Mitigation[]>([])
+  const [bulkOutcomes, setBulkOutcomes] = useState<Map<string, BulkWithdrawOutcome>>(() => new Map())
   const bulkWithdrawTrigger = useRef<HTMLButtonElement | null>(null)
   const [customerFilter, setCustomerFilter] = useState<string | null>(null)
   const [popFilter, setPopFilter] = useState<string | null>(null)
@@ -211,27 +260,68 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   }
 
   const handleBulkWithdraw = async (reason: string) => {
-    if (selectedIds.size === 0) return false
+    if (bulkTargets.length === 0) return false
     setBulkWithdrawError(null)
+    const failedIds = bulkTargets.filter((target) => bulkOutcomes.get(target.mitigation_id)?.kind === "failed").map((target) => target.mitigation_id)
+    const unknownIds = bulkTargets.filter((target) => bulkOutcomes.get(target.mitigation_id)?.kind === "unknown").map((target) => target.mitigation_id)
+
+    const idsToSend = failedIds.length > 0
+      ? failedIds
+      : unknownIds.length > 0
+        ? unknownIds
+        : bulkTargets.map((target) => target.mitigation_id)
 
     try {
-      const result = await bulkWithdrawMitigations([...selectedIds], reason)
+      const result = await bulkWithdrawMitigations(idsToSend, reason)
+      const resultById = new Map(result.results.map((item) => [item.mitigation_id, item]))
+      const nextOutcomes = new Map(bulkOutcomes)
 
-      setBulkWithdrawResults(result.results)
-      setSelectedIds(new Set(result.results
-        .filter((item) => item.status !== "withdrawn")
-        .map((item) => item.mitigation_id)))
-      mutate()
+      for (const id of idsToSend) {
+        const item = resultById.get(id)
 
-      if (result.failed > 0) {
-        setBulkWithdrawError(`${result.withdrawn} completed locally, ${result.failed} failed. Retry the failed mitigations.`)
-
-        return false
+        if (!item) {
+          nextOutcomes.set(id, { kind: "unknown" })
+        } else if (item.status === "withdrawn") {
+          nextOutcomes.set(id, { kind: "withdrawn" })
+        } else {
+          nextOutcomes.set(id, { kind: "failed", error: item.error || "Withdrawal failed" })
+        }
       }
 
-      return true
+      setBulkOutcomes(nextOutcomes)
+      setSelectedIds(new Set(bulkTargets
+        .filter((target) => nextOutcomes.get(target.mitigation_id)?.kind !== "withdrawn")
+        .map((target) => target.mitigation_id)))
+      mutate()
+
+      const completed = bulkTargets.filter((target) => nextOutcomes.get(target.mitigation_id)?.kind === "withdrawn").length
+      const failed = bulkTargets.filter((target) => nextOutcomes.get(target.mitigation_id)?.kind === "failed").length
+      const unknown = bulkTargets.filter((target) => nextOutcomes.get(target.mitigation_id)?.kind === "unknown").length
+
+      if (failed === 0 && unknown === 0) return true
+
+      if (unknown > 0 && failed > 0) {
+        setBulkWithdrawError(`${completed} completed locally, ${failed} failed, and ${unknown} have an unknown outcome.`)
+      } else if (unknown > 0) {
+        setBulkWithdrawError(`The controller returned no result for ${unknown} target${unknown === 1 ? "" : "s"}; the outcome is unknown.`)
+      } else {
+        setBulkWithdrawError(`${completed} completed locally, ${failed} failed. Retry the failed mitigations.`)
+      }
+
+      return false
     } catch (e) {
-      setBulkWithdrawError(e instanceof Error ? e.message : "Bulk withdraw failed")
+      const error = e instanceof Error ? e : new Error("Bulk withdraw failed")
+
+      if (apiErrorStatus(error) === null) {
+        const nextOutcomes = new Map(bulkOutcomes)
+
+        for (const id of idsToSend) nextOutcomes.set(id, { kind: "unknown" })
+        setBulkOutcomes(nextOutcomes)
+        const unknown = bulkTargets.filter((target) => nextOutcomes.get(target.mitigation_id)?.kind === "unknown").length
+        setBulkWithdrawError(`No response arrived from the controller. The outcome is unknown for ${unknown} target${unknown === 1 ? "" : "s"}; nothing is confirmed.`)
+      } else {
+        setBulkWithdrawError(error.message)
+      }
 
       return false
     }
@@ -255,11 +345,26 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   }
 
   const now = Date.now()
+  const liveById = mitigations ? new Map(mitigations.map((mitigation) => [mitigation.mitigation_id, mitigation])) : null
+  const bulkFailedIds = bulkTargets.filter((target) => bulkOutcomes.get(target.mitigation_id)?.kind === "failed").map((target) => target.mitigation_id)
+  const bulkUnknownIds = bulkTargets.filter((target) => bulkOutcomes.get(target.mitigation_id)?.kind === "unknown").map((target) => target.mitigation_id)
+
+  const bulkOutcomeRows = bulkTargets.flatMap((target) => {
+    const outcome = bulkOutcomes.get(target.mitigation_id)
+
+    return outcome ? [{ target, outcome }] : []
+  })
+
+  const bulkSubmitLabel = bulkFailedIds.length > 0
+    ? `Retry failed (${bulkFailedIds.length})`
+    : bulkUnknownIds.length > 0
+      ? `Retry unknown (${bulkUnknownIds.length})`
+      : `Withdraw ${bulkTargets.length}`
 
   return (
     <div className="space-y-4">
       {permissions.canWithdraw && selectedIds.size > 0 && (
-        <div className="flex items-center gap-3 rounded-md border bg-card px-4 py-2">
+        <div className="flex flex-wrap items-center gap-2 rounded-md border bg-card px-4 py-2 sm:gap-3">
           <span className="text-sm font-medium tabular-nums">
             {selectedIds.size} selected
           </span>
@@ -268,13 +373,21 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
             size="sm"
             onClick={(event) => {
               bulkWithdrawTrigger.current = event.currentTarget
+
+              const snapshot = [...selectedIds].flatMap((id) => {
+                const mitigation = mitigations?.find((item) => item.mitigation_id === id)
+
+                return mitigation ? [mitigation] : []
+              })
+
+              setBulkTargets(snapshot)
+              setBulkOutcomes(new Map())
               setBulkWithdrawError(null)
-              setBulkWithdrawResults([])
               setBulkWithdrawOpen(true)
             }}
           >
             <Trash2 className="size-4" aria-hidden="true" />
-            Withdraw all
+            Withdraw selected ({selectedIds.size})
           </Button>
           <Button
             variant="ghost"
@@ -680,16 +793,17 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         onClose={() => {
           setBulkWithdrawOpen(false)
           setBulkWithdrawError(null)
-          setBulkWithdrawResults([])
+          setBulkTargets([])
+          setBulkOutcomes(new Map())
         }}
         title="Withdraw selected mitigations"
         description={<>
-          Request withdrawal of <span className="font-semibold">{selectedIds.size}</span> FlowSpec
-          {selectedIds.size === 1 ? " rule" : " rules"}. Local completion is recorded in the audit log.
+          Request withdrawal of <span className="font-semibold">{bulkTargets.length}</span> FlowSpec
+          {bulkTargets.length === 1 ? " rule" : " rules"}. Local completion is recorded in the audit log.
           Router convergence and traffic filtering are not verified here.
         </>}
         reasonPlaceholder="e.g., False positive wave, incident resolved"
-        submitLabel={`Withdraw ${selectedIds.size}`}
+        submitLabel={bulkSubmitLabel}
         pendingStatus="Waiting for local withdrawal completion..."
         onConfirm={handleBulkWithdraw}
         error={bulkWithdrawError}
@@ -697,14 +811,73 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         trigger={bulkWithdrawTrigger}
         fallback={searchInput}
       >
-        {bulkWithdrawResults.length > 0 && (
-          <ul aria-label="Withdrawal results" className="mt-2 max-h-48 space-y-1 overflow-y-auto text-sm">
-            {bulkWithdrawResults.map((item) => (
-              <li key={item.mitigation_id}>
-                <span className="break-all font-mono">{item.mitigation_id}</span>: {item.status === "withdrawn" ? "Completed locally" : item.error || "Withdrawal failed"}
-              </li>
-            ))}
-          </ul>
+        {bulkOutcomeRows.length > 0 && (
+          <div className="mt-3" aria-live="polite" aria-atomic="true">
+            <p className="mb-1 text-sm font-medium">Withdrawal results</p>
+            <ul aria-label="Withdrawal results" className="max-h-48 space-y-1.5 overflow-y-auto text-sm">
+              {bulkOutcomeRows.map(({ target, outcome }) => (
+                <li key={target.mitigation_id} className="rounded-md border border-border bg-muted/30 px-2.5 py-2">
+                  <span className="block break-all font-mono font-medium">{bulkTargetLabel(target)}</span>
+                  <span className="block break-all font-mono text-xs text-muted-foreground">{target.mitigation_id}</span>
+                  <span className="mt-1 block">
+                    {outcome.kind === "withdrawn"
+                      ? "Completed locally"
+                      : outcome.kind === "failed"
+                        ? `Failed: ${outcome.error}`
+                        : "Outcome unknown"}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+        {bulkTargets.length > 0 && (
+          <section className="mt-4">
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-medium">Selected mitigations</h3>
+              <span className="text-xs tabular-nums text-muted-foreground">{bulkTargets.length} selected</span>
+            </div>
+            <ul
+              aria-label="Selected mitigations"
+              tabIndex={0}
+              className="max-h-56 space-y-2 overflow-y-auto rounded-md border border-border bg-muted/20 p-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {bulkTargets.map((target) => {
+                const live = liveById?.get(target.mitigation_id)
+                const change = liveById ? bulkTargetChange(target, live, now, formatTime) : null
+
+                return (
+                  <li
+                    key={target.mitigation_id}
+                    data-mitigation-id={target.mitigation_id}
+                    className="rounded-md border border-border bg-background/80 p-2.5 text-sm"
+                  >
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between">
+                      <div className="min-w-0">
+                        <p className="break-all font-mono font-medium">{bulkTargetLabel(target)}</p>
+                        <p className="mt-0.5 break-words text-xs text-muted-foreground">
+                          Scope: {formatRoutingScope(target.vpn_scope)}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+                        <span className="text-xs text-muted-foreground">Action</span>
+                        <ActionBadge actionType={target.action_type} rateBps={target.rate_bps} dscp={target.dscp} />
+                        <span className="text-xs tabular-nums text-muted-foreground">
+                          Expires {formatTimeRemaining(target.expires_at, now)}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="mt-1 text-xs tabular-nums text-muted-foreground">
+                      <time dateTime={target.expires_at}>{formatTime(target.expires_at, now)}</time>
+                    </p>
+                    {change && (
+                      <p role="status" className="mt-1.5 text-xs text-warning">{change}</p>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          </section>
         )}
       </WithdrawConfirmDialog>
 

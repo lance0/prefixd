@@ -85,7 +85,7 @@ export function WithdrawConfirmDialog({
   return (
     <AlertDialog open={open} onOpenChange={(next) => { if (!next && !inFlight.current) close() }}>
       <AlertDialogContent
-        className="max-h-[calc(100dvh-2rem)] overflow-y-auto"
+        className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden"
         onOpenAutoFocus={() => { completed.current = false }}
         onCloseAutoFocus={(event) => {
           event.preventDefault()
@@ -95,11 +95,11 @@ export function WithdrawConfirmDialog({
           target?.focus()
         }}
       >
-        <AlertDialogHeader>
+        <AlertDialogHeader className="shrink-0">
           <AlertDialogTitle>{title}</AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
         </AlertDialogHeader>
-        <div className="py-4">
+        <div className="min-h-0 flex-1 overflow-y-auto py-4">
           <Label htmlFor={reasonId}>Withdrawal reason</Label>
           <Input
             id={reasonId}
@@ -124,7 +124,7 @@ export function WithdrawConfirmDialog({
           <p role="status" className="mt-2 text-sm text-muted-foreground">{busy ? pendingStatus : ""}</p>
           {children}
         </div>
-        <AlertDialogFooter>
+        <AlertDialogFooter className="shrink-0">
           <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
           <Button type="button" variant="destructive" onClick={confirm} disabled={busy || !reason.trim() || overLimit}>
             {busy && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
