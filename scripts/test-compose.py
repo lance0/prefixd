@@ -279,6 +279,60 @@ class Profiles(unittest.TestCase):
                 self.assertFalse(inventory["bind"].get("create_host_path", False))
                 self.assertEqual(mounts, {v["target"]: v for v in base[selected]["volumes"]})
 
+    def test_every_service_has_bounded_logging(self):
+        seen = set()
+        for profile in ("rustbgpd", "gobgp"):
+            with self.subTest(profile=profile):
+                services = self.model(profile)["services"]
+                seen.update(services.keys())
+                for name, service in services.items():
+                    with self.subTest(service=name):
+                        logging = service.get("logging")
+                        self.assertIsNotNone(logging, f"{name} must set logging limits")
+                        self.assertEqual(logging.get("driver"), "json-file")
+                        options = logging.get("options", {})
+                        self.assertEqual(options.get("max-size"), "50m")
+                        self.assertEqual(options.get("max-file"), "4")
+        # Ensure no unprofiled or unknown-profile service escaped the check.
+        all_services = set(
+            docker(
+                "compose",
+                "-f",
+                "docker-compose.yml",
+                "--profile",
+                "*",
+                "config",
+                "--services",
+            ).stdout.split()
+        )
+        self.assertEqual(seen, all_services)
+
+        # Verify the documented !reset null override clears both driver and options.
+        with tempfile.TemporaryDirectory() as directory:
+            override = Path(directory) / "docker-compose.logging.yml"
+            override.write_text(
+                "services:\n"
+                + "".join(f"  {name}:\n    logging: !reset null\n" for name in sorted(all_services))
+            )
+            for profile in ("rustbgpd", "gobgp"):
+                with self.subTest(reset_profile=profile):
+                    services = json.loads(
+                        docker(
+                            "compose",
+                            "-f",
+                            "docker-compose.yml",
+                            "-f",
+                            str(override),
+                            "--profile",
+                            profile,
+                            "config",
+                            "--format",
+                            "json",
+                        ).stdout
+                    )["services"]
+                    for name, service in services.items():
+                        self.assertNotIn("logging", service, f"{name} kept logging after !reset")
+
 
 class ConfigSeeding(unittest.TestCase):
     def test_recreated_initializer_preserves_edits_and_atomic_writes(self):

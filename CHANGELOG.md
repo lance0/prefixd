@@ -20,6 +20,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   FlowSpec is leased.
 - **Do not retry accepted VPN requests.** Preview can pass with the speaker
   offline. Creation can save intent and return `202` for later reconciliation.
+- **Compose limits container logs with `json-file` by default.** Every service
+  in `docker-compose.yml` now sets `driver: json-file` (`max-size: "50m"`,
+  `max-file: "4"`; ~200 MB per service, ~1.6 GB per profile). The next plain
+  `docker compose up -d` after updating the checkout recreates every service,
+  including PostgreSQL and the speaker, so BGP sessions drop and routers lose
+  all of the speaker's rules, leased or not, until prefixd announces them
+  again; plan a maintenance window. If
+  `docker info --format '{{.LoggingDriver}}'` is not `json-file`, add the
+  `logging: !reset null` override (Docker Compose v2.24.4+) before recreating
+  containers. See
+  [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
+  and [Log size](docs/how-to/deployment.md#log-size).
 
 ### Changed
 

@@ -699,6 +699,35 @@ build.
 Use matching version tags or digests for the controller and dashboard in a
 controlled deployment.
 
+## Compose container log limits
+
+After 0.30.0, `docker-compose.yml` sets Docker's `json-file` logging driver
+with `max-size: "50m"` and `max-file: "4"` on every service (at most about
+200 MB per service, or about 1.6 GB across all 8 services in a profile).
+
+- **Who is affected:** Compose deployments whose Docker daemon uses a logging
+  driver other than `json-file` (for example `journald`, `fluentd` or `syslog`).
+  Naming `driver: json-file` in `docker-compose.yml` overrides the host daemon's
+  default driver when containers are recreated.
+- **How to check:** run `docker info --format '{{.LoggingDriver}}'`. If it
+  prints `json-file`, no override is needed (and you can retire any custom
+  `docker-compose.logging.yml` that only added those limits).
+- **How to keep another host logging driver:** before recreating containers,
+  add the `docker-compose.logging.yml` override file in
+  [Log size](deployment.md#log-size) using `logging: !reset null` (requires
+  Docker Compose v2.24.4 or newer) so both `driver: json-file` and its
+  `max-size` / `max-file` options are removed (drivers such as `journald`
+  refuse `max-size` and fail to start containers). Run the check in
+  [Log size](deployment.md#log-size) (it needs `jq`); it must print no
+  service names (`!reset null` and your own `!override` both pass).
+
+Existing containers receive the new log configuration only when recreated. The
+next plain `docker compose up -d` after updating the checkout recreates every
+service, including PostgreSQL and the speaker, so BGP sessions drop, routers
+lose all of the speaker's rules, leased or not, until prefixd announces them
+again, and each recreated
+container's old logs are cleared. Plan a maintenance window.
+
 ## Source-bound ingest tokens
 
 The shared bearer token is removed. Named, hashed, revocable API tokens replace
