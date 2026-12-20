@@ -888,7 +888,7 @@ async fn persist_new_mitigation(
     mitigation: &mut Mitigation,
     actor: &CreationActor,
     turn: &Turn,
-    saved_error: Option<&'static str>,
+    saved_error: Option<fn(Uuid) -> PrefixdError>,
 ) -> crate::error::Result<Option<AnnouncementOutcome>> {
     let rule = flowspec_rule_for_admission(state, mitigation)?;
     turn.ensure()?;
@@ -990,10 +990,10 @@ async fn persist_new_mitigation(
                         return Ok(Some(AnnouncementOutcome::Unconfirmed));
                     }
                     error => {
-                        if let Some(message) = saved_error {
+                        if let Some(saved_error) = saved_error {
                             tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
                                 "local FlowSpec retirement after admission failed");
-                            return Err(PrefixdError::Internal(message.into()));
+                            return Err(saved_error(mitigation.mitigation_id));
                         }
                         return Err(error);
                     }
@@ -3368,7 +3368,7 @@ pub async fn get_mitigation(
         (status = 403, description = "A blackhole requires the Admin role; operator tokens map to Operator"),
         (status = 409, description = "Conflicting owner, pending withdrawal, an untracked local blackhole route at the prefix, or a FlowSpec match held at the speaker by another injection owner or by none"),
         (status = 422, description = "Guardrail rejection, including destination prefix bounds, any safelist overlap, match invariants, source-prefix/fragment/packet-length opt-ins, port-list limits, blackhole eligibility, TTL and quota checks"),
-        (status = 500, description = "Database work timed out or its outcome is unknown; a timeout before commit saved and sent nothing, while a later timeout says the mitigation was saved and may be active. Refresh the mitigation and audit before retrying"),
+        (status = 500, description = "Database work timed out or its outcome is unknown; a timeout before commit saved and sent nothing, while a later failure names the mitigation that was saved and may be active. Refresh the mitigation and audit before retrying"),
     )
 )]
 pub async fn create_mitigation(
@@ -3464,6 +3464,11 @@ pub async fn create_mitigation(
                         .unwrap_or("unknown")
                         .to_string(),
                 ),
+                // Only the source-only safeguards refuse with 400 at this check;
+                // a storage or configuration error refuses nothing.
+                (FlowSpecAdmissionCheck::Guardrails, PrefixdError::InvalidRequest(_)) => {
+                    Some("InvalidSourceOnly".into())
+                }
                 (
                     FlowSpecAdmissionCheck::CreationRate,
                     PrefixdError::GuardrailViolation(GuardrailError::NewMitigationRateExceeded {
@@ -3493,7 +3498,7 @@ pub async fn create_mitigation(
         &mut mitigation,
         &actor,
         &turn,
-        Some(crate::error::MANUAL_SAVED_UNCONFIRMED),
+        Some(crate::error::manual_saved_unconfirmed),
     )
     .await
     {

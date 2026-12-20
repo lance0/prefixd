@@ -1,10 +1,13 @@
 use thiserror::Error;
 use uuid::Uuid;
 
-/// Fixed answer when a manual admission committed before a later database
-/// timeout. The mitigation row exists and must be refreshed before retrying.
-pub(crate) const MANUAL_SAVED_UNCONFIRMED: &str =
-    "The mitigation was saved and may be active; refresh the mitigation and audit before retrying.";
+/// The answer when a manual admission committed before a later database
+/// failure. The mitigation row exists and must be refreshed before retrying.
+pub(crate) fn manual_saved_unconfirmed(id: Uuid) -> PrefixdError {
+    PrefixdError::Internal(format!(
+        "mitigation {id} was saved and may be active; refresh the mitigation and audit before retrying"
+    ))
+}
 
 /// Bounded reasons for a speaker's refusal to mutate an injection key or lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

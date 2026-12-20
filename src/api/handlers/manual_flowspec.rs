@@ -1441,7 +1441,12 @@ mod tests {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
             .await;
-        let labels = ["unknown", "TtlOutOfBounds", "NewMitigationRateExceeded"];
+        let labels = [
+            "unknown",
+            "InvalidSourceOnly",
+            "TtlOutOfBounds",
+            "NewMitigationRateExceeded",
+        ];
         let values = || {
             labels.map(|label| {
                 crate::observability::metrics::GUARDRAIL_REJECTIONS
@@ -1607,6 +1612,19 @@ mod tests {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
             .await;
+        let labels = [
+            "unknown",
+            "InvalidSourceOnly",
+            "Safelisted",
+            "SrcPrefixNotAllowed",
+        ];
+        let counts = || {
+            labels.map(|label| {
+                crate::observability::metrics::GUARDRAIL_REJECTIONS
+                    .with_label_values(&[label])
+                    .get()
+            })
+        };
         for case in [
             "scope",
             "optin",
@@ -1667,9 +1685,29 @@ mod tests {
                     .unwrap();
                 fixture.seeded_safelist.fetch_add(1, SeqCst);
             }
+            let before = counts();
+            fixture.post("/v1/vpn/source-rules/preview", &body).await;
+            assert_eq!(counts(), before, "preview changed counters: {case}");
             let (status, result) = fixture.post("/v1/vpn/source-rules", &body).await;
             assert!(status.is_client_error(), "{case}: {status} {result}");
             fixture.assert_no_mutations().await;
+            let refused = match case {
+                "optin" | "own" | "infrastructure" | "prefix" | "ttl-zero" | "ttl-long"
+                | "family" => {
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {result}");
+                    Some("InvalidSourceOnly")
+                }
+                "safelist" | "configured-safelist" => Some("Safelisted"),
+                "source-optin" => Some("SrcPrefixNotAllowed"),
+                _ => None,
+            };
+            for (index, label) in labels.iter().enumerate() {
+                assert_eq!(
+                    counts()[index],
+                    before[index] + f64::from(u8::from(Some(*label) == refused)),
+                    "{case}: {label}"
+                );
+            }
         }
     }
 

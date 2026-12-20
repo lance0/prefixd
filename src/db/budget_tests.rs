@@ -461,10 +461,28 @@ fn assert_timeout(
     phase: &str,
     cause: &str,
 ) {
+    assert_timeout_in(&logs.text(), operation, phase, cause);
+}
+
+/// A failed step after the admission also logs one warning that carries the
+/// error text. Exactly that line may repeat the timeout.
+fn assert_timeout_and_warning(
+    logs: &crate::test_support::CapturedLogs,
+    operation: &str,
+    phase: &str,
+    cause: &str,
+    warning: &str,
+) {
     let text = logs.text();
-    let mut lines = text.lines().filter(|line| {
-        line.contains("database work timed out before commit") && line.contains("cause=")
-    });
+    let (warnings, rest): (Vec<_>, Vec<_>) = text.lines().partition(|line| line.contains(warning));
+    assert_eq!(warnings.len(), 1, "{warning}: {text}");
+    assert_timeout_in(&rest.join("\n"), operation, phase, cause);
+}
+
+fn assert_timeout_in(text: &str, operation: &str, phase: &str, cause: &str) {
+    let mut lines = text
+        .lines()
+        .filter(|line| line.contains("database work timed out before commit"));
     let line = lines
         .next()
         .unwrap_or_else(|| panic!("missing timeout: {text}"));

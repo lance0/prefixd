@@ -2,7 +2,7 @@
 //! one lifecycle budget per creation, reserve, post-admission failures and the
 //! COMMIT boundary.
 use super::*;
-use crate::bgp::{FaultyBlackholes, FlowSpecWriter};
+use crate::bgp::{FaultyBlackholes, FlowSpecReader, FlowSpecWriter};
 use crate::config::{AuthMode, BgpMode, Inventory, OperationMode, Playbooks, Settings};
 use crate::db::turn_tests::lock_waiter;
 use crate::observability::metrics::{GUARDRAIL_REJECTIONS, METRICS_TEST_LOCK};
@@ -112,8 +112,10 @@ fn blackhole_body(host: &str) -> Value {
     })
 }
 
-fn manual_error(message: &str) -> String {
-    format!("internal error: {message}")
+fn saved_error(id: Uuid) -> String {
+    format!(
+        "internal error: mitigation {id} was saved and may be active; refresh the mitigation and audit before retrying"
+    )
 }
 
 fn public_database_error() -> String {
@@ -619,11 +621,6 @@ async fn manual_creation_post_admission_retirement_failures_report_saved_row() {
             StatusCode::INTERNAL_SERVER_ERROR,
             "{kind}/{at_finish}: {answer}"
         );
-        assert_eq!(
-            answer["error"],
-            manual_error(crate::error::MANUAL_SAVED_UNCONFIRMED),
-            "{kind}/{at_finish}: {answer}"
-        );
         assert!(
             !answer.to_string().contains("nothing was added"),
             "{kind}/{at_finish}: false refusal: {answer}"
@@ -633,7 +630,13 @@ async fn manual_creation_post_admission_retirement_failures_report_saved_row() {
         } else {
             "begin_withdrawal"
         };
-        assert_timeout(&logs, operation, "prepare", "client_deadline");
+        assert_timeout_and_warning(
+            &logs,
+            operation,
+            "prepare",
+            "client_deadline",
+            "retirement after admission failed",
+        );
         assert!(!logs.text().contains("database commit outcome unknown"));
         assert!(state.mitigation_lock.try_lock().is_ok());
 
@@ -644,6 +647,7 @@ async fn manual_creation_post_admission_retirement_failures_report_saved_row() {
             .await
             .unwrap_or_else(|| panic!("{kind}/{at_finish}: admitted row was lost"));
         assert_eq!(row_status, "active", "{kind}/{at_finish}");
+        assert_eq!(answer["error"], saved_error(id), "{kind}/{at_finish}");
         let actions = actions_for(&pool, id).await;
         assert_eq!(
             actions
@@ -679,7 +683,125 @@ async fn manual_creation_post_admission_retirement_failures_report_saved_row() {
         }
         assert_eq!(speaker.all_adds(), 1, "{kind}/{at_finish}");
         assert_eq!(speaker.all_deletes(), 0, "{kind}/{at_finish}");
+
+        let reconciler = crate::scheduler::ReconciliationLoop::new(
+            state.repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            state.fence.clone(),
+        )
+        .with_app_state(state.clone());
+        let result = reconciler.reconcile().await;
+        assert_foreign_route_kept(&speaker, kind).await;
+        assert_eq!(speaker.all_deletes(), 0, "{kind}/{at_finish}");
+        let (_, row_status) = row_for(&pool, &host).await.unwrap();
+        if at_finish {
+            // The saved local request completes without a speaker call.
+            result.unwrap();
+            assert_eq!(row_status, "withdrawn", "{kind}");
+            assert_eq!(speaker.all_adds(), 1, "{kind}");
+            continue;
+        }
+        // Nothing was requested: the row stays wanted and the pass reports the owner.
+        let error = result.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<PrefixdError>(),
+                Some(PrefixdError::InjectionOwnerMismatch { .. })
+            ),
+            "{kind}: {error:?}"
+        );
+        assert_eq!(row_status, "active", "{kind}");
+
+        // At expiry the request does name a delete, and the speaker refuses it.
+        sqlx::query("UPDATE mitigations SET expires_at = now() - interval '1 second' WHERE mitigation_id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        reconciler.reconcile().await.unwrap_err();
+        assert_foreign_route_kept(&speaker, kind).await;
+        let mut owners = speaker.flowspec_delete_owners.lock().unwrap().clone();
+        owners.extend(speaker.delete_owners.lock().unwrap().iter().cloned());
+        assert_eq!(owners, [""], "{kind}: the delete must carry our own owner");
+        let (_, row_status) = row_for(&pool, &host).await.unwrap();
+        assert_eq!(row_status, "active", "{kind}");
+        let pending = state.repo.pending_withdrawals(Some(POP)).await.unwrap();
+        assert_eq!(pending.len(), 1, "{kind}");
+        assert_eq!(pending[0].mitigation_id, id, "{kind}");
+        assert!(pending[0].speaker_delete_required, "{kind}");
     }
+}
+
+async fn assert_foreign_route_kept(speaker: &FaultyBlackholes, kind: &str) {
+    let mut owners: Vec<_> = speaker
+        .inner
+        .list_active()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|rule| rule.owner)
+        .collect();
+    owners.extend(speaker.routes().await.iter().map(|r| r.owner().to_string()));
+    assert_eq!(owners, ["foreign"], "{kind}");
+}
+
+/// A controller that lost the fence while its budgeted creation waited, and even
+/// took it back, stores and sends nothing.
+#[tokio::test]
+async fn manual_creation_that_outlives_its_fence_stores_and_sends_nothing() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let single = lifecycle_pool(&pool, MANUAL_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = manual_state(&single, speaker.clone(), manual_settings());
+    let app = crate::api::create_test_router(state.clone());
+    for (kind, body) in [
+        ("flowspec", flowspec_body("203.0.113.65")),
+        ("blackhole", blackhole_body("203.0.113.66")),
+    ] {
+        for (phase, hold, waiting) in [
+            (
+                "read",
+                "LOCK TABLE withdrawal_requests IN ACCESS EXCLUSIVE MODE",
+                "%FROM withdrawal_requests%",
+            ),
+            ("admission", ADMISSION_LOCK, "%1886545528%"),
+        ] {
+            let mut blocker = pool.begin().await.unwrap();
+            let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+                .fetch_one(&mut *blocker)
+                .await
+                .unwrap();
+            sqlx::query(hold).execute(&mut *blocker).await.unwrap();
+            let mut call = std::pin::pin!(post(&app, "/v1/mitigations", body.clone()));
+            tokio::select! {
+                result = &mut call => panic!("{kind}/{phase}: creation never blocked: {result:?}"),
+                _ = wait_on_lock(&pool, pid, MANUAL_APP, waiting) => {}
+            }
+            state.fence.set(false);
+            state.fence.set(true);
+            blocker.rollback().await.unwrap();
+            let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+                .await
+                .expect("creation ends after the blocker");
+            assert_eq!(
+                status,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{kind}/{phase}: {answer}"
+            );
+            wait_app_idle(&pool, MANUAL_APP).await;
+            assert_eq!(table_counts(&pool).await, (0, 0, 0), "{kind}/{phase}");
+            assert_eq!(speaker.all_adds(), 0, "{kind}/{phase}");
+            assert!(state.mitigation_lock.try_lock().is_ok());
+        }
+    }
+    original_pool_settings(&single).await;
+    // Control: the same request in a turn that lasts is stored and sent.
+    let (status, answer) = post(&app, "/v1/mitigations", flowspec_body("203.0.113.65")).await;
+    assert_eq!(status, StatusCode::CREATED, "{answer}");
+    assert_eq!(speaker.all_adds(), 1);
 }
 
 #[tokio::test]
@@ -750,17 +872,13 @@ async fn manual_creation_retirement_database_errors_name_the_mitigation_in_one_l
             StatusCode::INTERNAL_SERVER_ERROR,
             "{kind}: {answer}"
         );
-        assert_eq!(
-            answer["error"],
-            manual_error(crate::error::MANUAL_SAVED_UNCONFIRMED),
-            "{kind}: {answer}"
-        );
         assert!(
             !answer.to_string().contains(&marker),
             "{kind}: driver text leaked: {answer}"
         );
         let (id, row_status) = row_for(&pool, &host).await.unwrap();
         assert_eq!(row_status, "active", "{kind}");
+        assert_eq!(answer["error"], saved_error(id), "{kind}");
         let text = logs.text();
         let lines: Vec<_> = text.lines().filter(|line| line.contains(&marker)).collect();
         assert_eq!(lines.len(), 1, "{kind}: {text}");
@@ -853,7 +971,13 @@ async fn manual_blackhole_post_admission_safety_read_and_audit_failures_keep_sav
         assert_eq!(answer["announcement_outcome"], "unconfirmed", "{answer}");
         assert!(answer.get("error").is_none(), "{answer}");
         let id: Uuid = answer["mitigation_id"].as_str().unwrap().parse().unwrap();
-        assert_timeout(&logs, "is_safelisted", "read", "client_deadline");
+        assert_timeout_and_warning(
+            &logs,
+            "is_safelisted",
+            "read",
+            "client_deadline",
+            "blackhole intent retained after unconfirmed announcement",
+        );
         assert!(state.mitigation_lock.try_lock().is_ok());
         safelist_blocker.rollback().await.unwrap();
         wait_app_idle(&pool, MANUAL_APP).await;
@@ -928,12 +1052,12 @@ async fn manual_blackhole_post_admission_safety_read_and_audit_failures_keep_sav
         assert_eq!(status, StatusCode::CREATED, "{answer}");
         assert!(answer.get("announcement_outcome").is_none(), "{answer}");
         let id: Uuid = answer["mitigation_id"].as_str().unwrap().parse().unwrap();
-        assert_timeout(&logs, "insert_speaker_audit", "prepare", "client_deadline");
-        assert!(
-            logs.text()
-                .contains("blackhole add accepted but audit not confirmed"),
-            "{}",
-            logs.text()
+        assert_timeout_and_warning(
+            &logs,
+            "insert_speaker_audit",
+            "prepare",
+            "client_deadline",
+            "blackhole add accepted but audit not confirmed",
         );
         assert!(!logs.text().contains("database commit outcome unknown"));
         assert!(state.mitigation_lock.try_lock().is_ok());

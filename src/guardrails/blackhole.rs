@@ -486,7 +486,7 @@ pub(crate) async fn admit_manual_blackhole(
         lease,
         clock,
         turn,
-        Some(crate::error::MANUAL_SAVED_UNCONFIRMED),
+        Some(crate::error::manual_saved_unconfirmed),
     )
     .await
 }
@@ -508,7 +508,7 @@ async fn admit_blackhole_with(
     lease: Option<&LeaseKeeper>,
     clock: &dyn crate::clock::Clock,
     turn: &Turn,
-    saved_error: Option<&'static str>,
+    saved_error: Option<fn(Uuid) -> PrefixdError>,
 ) -> Result<BlackholeAdmission> {
     let config = &settings.blackhole;
     if !config.enabled {
@@ -667,10 +667,10 @@ async fn admit_blackhole_with(
                             });
                         }
                         error => {
-                            if let Some(message) = saved_error {
+                            if let Some(saved_error) = saved_error {
                                 tracing::warn!(mitigation_id = %mitigation.mitigation_id, error = %error,
                                     "local blackhole retirement after admission failed");
-                                return Err(PrefixdError::Internal(message.into()));
+                                return Err(saved_error(mitigation.mitigation_id));
                             }
                             return Err(error);
                         }
