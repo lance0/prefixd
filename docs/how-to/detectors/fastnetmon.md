@@ -542,32 +542,18 @@ commonly read as next-hop-self: RTBH needs the discard next hop that the edge
 routers map to null.
 
 **RPKI filters.** A blackhole `/32` or `/128` under a covering ROA is
-usually longer than maxLength, so wherever it is validated with an origin AS
-it is RPKI-Invalid. Up to rustbgpd 0.86.0, rustbgpd rates prefixd's
-injected routes NotFound because they carry no AS_PATH, and its own Invalid
-export filter passes them. From rustbgpd 0.87.0, rustbgpd validates locally
-injected empty-AS_PATH routes against its own AS; a covering ROA usually makes
-the blackhole Invalid, and an export policy that drops Invalid withholds it.
-FlowSpec rules are not affected: their export policy still sees NotFound.
-This version behavior comes from rustbgpd's 0.87.0 release notes; prefixd
-has not tested it.
-
-A receiving router also validates the route with the speaker's AS as origin;
-a policy that drops Invalid before it accepts BLACKHOLE drops every blackhole
-silently: the ban succeeds in prefixd and nothing reaches the edge. Match
-BLACKHOLE (`65535:666`) ahead of any filter that drops Invalid, or exempt the
-RTBH sessions, on every validating hop: the speaker and every receiving
-router. Then test one ban end to end. When the speaker withholds a
-blackhole, prefixd shows it as withheld with reason `export_policy` and
-explain code `policy_denied`; if no peer gets it,
-`PrefixdBlackholeNotExported` fires after five minutes. Add a BLACKHOLE
-permit before the Invalid deny inside each export policy that drops Invalid:
-in rustbgpd a permit continues to the next policy in the chain, so a separate
-earlier permit policy does not bypass a later Invalid deny. See
-[blackhole configuration](../../reference/configuration.md#blackhole) for an
-example. The dated
-[RPKI blackhole receipt](../../reference/qualification/blackhole-rpki-frr-2026-10-20.md)
-shows receiver behavior at rustbgpd 0.79.0 and FRR 10.7.1.
+usually longer than maxLength, so from rustbgpd 0.87.0 the speaker validates
+prefixd's injected empty-AS_PATH route against its own AS and an export
+filter that drops Invalid can withhold it (prefixd shows it as withheld with
+reason `export_policy`; if no peer gets it, `PrefixdBlackholeNotExported`
+fires after five minutes), while earlier versions pass it. Receiving
+routers validate with the speaker's AS as origin, so a policy that drops
+Invalid before it accepts BLACKHOLE drops every blackhole silently and
+nothing reaches the edge. Match BLACKHOLE (`65535:666`) ahead of any filter
+that drops Invalid, or exempt the RTBH sessions, on every validating hop,
+then test one ban end to end. FlowSpec rules are not affected. See
+[RPKI filters](../../reference/speaker-backends.md#router-and-speaker-requirements)
+for details and the export-chain rule.
 
 #### Blackhole TTL
 

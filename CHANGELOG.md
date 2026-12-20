@@ -80,30 +80,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for exactly 1 on a transport failure or a 400, 401, 403, 404 or 422 response
   must use the new code. See
   [exit codes](docs/reference/cli.md#exit-codes).
-- **RPKI export filters can withhold blackholes with rustbgpd 0.87.0 or
-  later.** Up to rustbgpd 0.86.0, rustbgpd rates prefixd's injected
-  blackholes NotFound because they carry no AS_PATH, and its own export
-  filter that drops RPKI-Invalid passes them. From rustbgpd 0.87.0, rustbgpd
-  validates locally injected empty-AS_PATH routes against its own AS; a
-  covering ROA usually makes the `/32` or `/128` Invalid, and an export
-  policy that drops Invalid withholds it. FlowSpec rules are not affected:
-  their export policy still sees NotFound. This version behavior comes from
-  rustbgpd's 0.87.0 release notes; prefixd has not tested it. Receiving
-  routers also validate with the speaker's AS as origin, so a policy that
-  drops Invalid before it accepts BLACKHOLE drops every blackhole silently.
-  If you already run rustbgpd 0.87.0 or later with RPKI caches, an export
-  filter that drops Invalid, and blackholes on, check health for active
-  blackholes withheld with reason `export_policy` or listed under
-  `speaker.blackhole_exports.unexported`; if no peer gets one,
-  `PrefixdBlackholeNotExported` fires after five minutes. Match BLACKHOLE
+- **Operators on rustbgpd 0.87.0 or later with RPKI caches, an export
+  filter that drops RPKI-Invalid routes, and blackholes enabled must act.**
+  From 0.87.0, rustbgpd validates prefixd's injected empty-AS_PATH blackhole
+  against its own AS, so a covering ROA usually makes the `/32` or `/128`
+  Invalid and the export filter withholds it; up to 0.86.0 such blackholes
+  pass as NotFound, and FlowSpec rules are not affected. Receiving routers also
+  validate with the speaker's AS as origin and can drop the blackhole if
+  their policy rejects Invalid before accepting BLACKHOLE. Match BLACKHOLE
   (`65535:666`) ahead of any filter that drops Invalid, or exempt the RTBH
-  sessions, on every validating hop: the speaker and every receiving router.
-  In rustbgpd, a permit continues to the next policy in an export chain, so
-  put the BLACKHOLE permit before the Invalid deny inside each policy that
-  drops Invalid and make sure no later policy denies BLACKHOLE; a separate
-  earlier permit policy does not bypass a later Invalid deny. Then test one
-  ban end to end. See
-  [blackhole configuration](docs/reference/configuration.md#blackhole).
+  sessions, on every validating hop: the speaker and every receiving router;
+  in rustbgpd, put the BLACKHOLE permit before the Invalid deny inside each
+  policy that drops Invalid, because a permit continues to the next policy in
+  the chain and an earlier permit policy does not bypass a later Invalid
+  deny. prefixd shows a withheld blackhole with reason `export_policy` and
+  explain code `policy_denied` (or under `speaker.blackhole_exports.unexported`
+  in health); if no peer gets it, `PrefixdBlackholeNotExported` fires after
+  five minutes. This comes from rustbgpd's 0.87.0 release notes (prefixd has
+  not tested it); test one ban end to end after the change, and see
+  [RPKI filters](docs/reference/speaker-backends.md#router-and-speaker-requirements)
+  for the full account and export-chain rule.
 
 ### Security
 
