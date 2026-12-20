@@ -2498,20 +2498,56 @@ Content-Type: application/json
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
 IPv4 form, because it would never protect the IPv4 host.
 
-Adding an entry also withdraws every live blackhole on this POP whose victim
-falls inside the prefix, under the lifecycle mutex, with the system reason
-`safelisted after admission` (ADR 027). `withdrawn_mitigation_ids` lists them
-and is empty when none were covered. Dry-run blackholes are retired without a
-speaker call. FlowSpec rules are not withdrawn.
+Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
+on this POP whose destination overlaps the prefix in either direction, under
+the lifecycle mutex, with the system reason `safelisted after admission`
+(ADR 027, ADR 038). Host FlowSpec rules and source-only FlowSpec rules are not
+covered. Dry-run rules are retired locally without a speaker call. Already
+pending withdrawals keep their original actor, reason and operation ID and are
+not this request's completions.
 
-When the covered blackholes could not be found or withdrawn, the entry is still
-stored and the response adds `withdrawal_error`. A failed lookup withdraws
-nothing; reconciliation withdraws covered enforced routes on its next pass.
+All covered withdrawal intents are saved in one transaction before any delete.
+Owners are checked against the active mitigations read under the lifecycle
+mutex before the transaction. The transaction then locks the covered rows in
+mitigation-ID order and rechecks the active version, POP, speaker target and
+existing pending intent. A conflicting row is left out and named in
+`withdrawal_error`; the remaining rows are still saved. A source-only rule is
+skipped before its destination is parsed; a malformed destination on another
+applicable row is reported without stopping the others.
+
+After recording commits, each saved request is finished in its own lifecycle
+lock turn, with its own five-second database budget and one bounded delete.
+`withdrawn_mitigation_ids` lists only completions acknowledged by this request,
+and only after all covered intents were recorded. A request reconciliation
+already completed is neither an error nor this request's completion. After the
+first failed delete, this request attempts no further deletes; saved requests
+remain pending for reconciliation. An addition that covers many rules finishes
+them one after another, so a client may give up before the answer; saved
+withdrawals then finish through reconciliation.
+
+The response is `201` once the safelist entry is stored. `withdrawal_error` is
+present when:
+
+- the lookup fails: no withdrawal intent is saved and nothing is deleted;
+- recording the covered intents is not confirmed: the time ran out, the
+  controller lost its fence, or the commit reply was lost. After a lost reply
+  every intent may have been saved. This request attempts no deletes, and the
+  message directs you to check active mitigations and pending withdrawals before
+  repeating the addition;
+- a covered row conflicts or has a malformed destination: that row is omitted,
+  while others are saved and may complete;
+- a saved withdrawal does not finish: completed IDs are still listed, and the
+  rest remain pending for reconciliation.
+
+Multiple reasons are joined with `; `. A `500` before the safelist commit is
+known does not prove the entry was not saved; a lost `COMMIT` reply leaves the
+outcome unknown, with no sweep attempted. Check `GET /v1/safelist` and active
+mitigations before retrying.
 
 ```json
 {
   "withdrawn_mitigation_ids": [],
-  "withdrawal_error": "covered blackhole lookup failed; nothing was withdrawn"
+  "withdrawal_error": "Safelist saved; withdrawal recording was not confirmed, and this request attempted no deletes. Check active mitigations and pending withdrawals, then repeat the safelist addition for remaining matches."
 }
 ```
 
@@ -3112,6 +3148,15 @@ store remains readable. A failed cookie-only session load stays unauthenticated
 and returns `500`. Public liveness at `/v1/health` remains available; unknown
 paths return `404` without loading a session.
 
+The controller waits at most **5 seconds** for health detail, including
+authentication and session storage. If that deadline expires it returns `503`
+without operational details. After authentication, peer, database and scrubber
+reads run concurrently with a three-second limit alongside the two-second
+daemon probe. A timed-out observation degrades an active controller.
+`active_mitigations` is `null` if the database read fails or times out. Only
+a successful count can report zero. GoBGP RPC failures report the operation
+and gRPC code, not the remote message.
+
 `mode` is the configured controller operation mode, `dry-run` or `enforced`.
 `database` is `connected`, or `error: unavailable` when the health read cannot
 reach PostgreSQL; the database error itself stays in the controller log.
@@ -3313,7 +3358,9 @@ neighbors remain non-Established. These strings distinguish neighbors on
 different links; they are not all bare IP literals. See
 [scoped neighbors](speaker-backends.md#scoped-and-interface-only-neighbors).
 
-`speaker.scrubbers` is present only when `scrubber.enabled` is true. It maps
+When `scrubber.enabled` is true but the profile read times out, the response
+sets `speaker.scrubbers_unavailable: true` and omits `speaker.scrubbers`.
+Both fields are absent when disabled. A successful `speaker.scrubbers` maps
 each configured profile ID to its `armed` and `ready` flags, `readiness`
 (`ready`, `not_ready` or `unknown`), the monitor's `observed_at` and any
 `latch_reason`. It carries no target, victim or monitor credential; see

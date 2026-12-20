@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Allow an unknown active count.** Update `prefixdctl` and
+  [health checks](docs/how-to/upgrading.md#after-0300) to accept
+  `active_mitigations: null` when PostgreSQL cannot answer.
 - **Replace `mitigation.escalated` filters before upgrading.** Check both
   `prefixd.yaml` and `alerting.yaml`. If this was the only event, choose
   specific events or remove the destination. Clearing the list can enable
@@ -68,6 +71,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   preparation fails that candidate without spending the next rule's time.
   Persistent database delays can still prevent withdrawals. See
   [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
+- **Safelist additions record and finish covered withdrawals in bounded
+  steps.** Covered blackhole and non-host FlowSpec withdrawal intents are saved
+  in one transaction before any delete, then finished one at a time, each with
+  its own five-second database budget under the lifecycle lock. A conflicting or
+  malformed row is logged and named in `withdrawal_error` without stopping the
+  others. If recording is not confirmed or a later delete fails, the response
+  still returns `201` with only acknowledged completions, and saved requests
+  stay pending for reconciliation. See
+  [Add to Safelist](docs/reference/api.md#add-to-safelist).
 - **rustbgpd replies must confirm the result.** Blackhole adds without an
   outcome remain unconfirmed. A missing page version or inconsistent row
   count fails the entire blackhole inventory read.
@@ -78,6 +90,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The running configuration stays unchanged. When `alerting.yaml` replaces
   inline alerting, startup, reload and `prefixd --check` no longer require
   the unused inline destinations' environment variables.
+- **Health detail returns `503` after five seconds**, including time spent
+  authenticating. After authentication, slow active counts and scrubber
+  reads can return as unknown alongside completed observations. GoBGP RPC
+  errors report the operation and code without the speaker's message.
 
 ## [0.30.0] - 2026-12-20
 
