@@ -76,7 +76,7 @@ impl<S: SessionStore> SessionStore for InspectionStore<S> {
 /// opposed to returning a row that will not decode.
 pub(super) fn is_outage(error: &PrefixdError) -> bool {
     match error {
-        PrefixdError::CredentialStoreUnavailable => true,
+        PrefixdError::CredentialStoreUnavailable | PrefixdError::DatabaseBudgetExceeded => true,
         PrefixdError::Database(error) => !matches!(
             error,
             sqlx::Error::ColumnDecode { .. }
