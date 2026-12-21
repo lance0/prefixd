@@ -21,6 +21,7 @@ pub(super) fn append(
     epoch: Option<u64>,
     peers: &DoctorPeers,
     rules: &[Mitigation],
+    peer_at: DateTime<Utc>,
     now: DateTime<Utc>,
 ) {
     let max_age =
@@ -130,7 +131,7 @@ pub(super) fn append(
                         };
                         // Same two-second rounding allowance as the health snapshot.
                         if at.is_some_and(|time| {
-                            (now - time).num_milliseconds() as f64 > (age + 2.0) * 1000.0
+                            (peer_at - time).num_milliseconds() as f64 > (age + 2.0) * 1000.0
                         }) {
                             return (Unobserved, "stale");
                         }

@@ -149,7 +149,7 @@ procedures below for authentication, peers, TLS and production deployment.
 
 ## Check FlowSpec bring-up
 
-After setting up authentication, run
+Use the [authentication setup](#authentication-setup) below, then run
 `prefixdctl doctor --expect-peer 192.0.2.1=ipv4_flowspec` with your router's
 address and family. Repeat the option for each required path. Check the
 fence, lease, session and negotiation separately. An Established session can

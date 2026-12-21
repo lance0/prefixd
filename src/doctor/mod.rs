@@ -92,6 +92,8 @@ impl DoctorCheck {
         reason: &str,
         observed_at: Option<DateTime<Utc>>,
     ) -> Self {
+        #[cfg(test)]
+        tests::assert_reason(reason);
         Self {
             check: check.into(),
             state,
@@ -171,7 +173,14 @@ async fn read<T>(
         if let Ok(answer) = result
             && Instant::now() < until
         {
-            return answer.map_err(|_| ReadError::Failed);
+            // A bounded SQL read can run out of usable statement time
+            // before the timer fires because it reserves time for release.
+            if !matches!(
+                answer,
+                Err(crate::error::PrefixdError::DatabaseBudgetExceeded)
+            ) {
+                return answer.map_err(|_| ReadError::Failed);
+            }
         }
     }
     Err(if request < own {
@@ -266,7 +275,7 @@ pub(crate) async fn observe(
 ) -> DoctorReport {
     let backend = state.announcer.backend();
     let pop = &state.settings.pop;
-    let start = state.clock.now();
+    let mut peer_at = state.clock.now();
     let bound = state.verified_speaker_binding().is_ok();
     let export_supported = state.announcer.flowspec_export_observer().is_some();
     let (db, daemon, peers, inventory, rules) = tokio::join!(
@@ -302,14 +311,8 @@ pub(crate) async fn observe(
                 observer.doctor_peers().await
             })
             .await?;
-            for peer in &mut peers.sessions {
-                if backend == "mock" && !peers.families.contains_key(&peer.name) {
-                    peer.name.clone_from(&peer.address);
-                }
-                if peer_identity(&peer.name).is_none() {
-                    return Err(ReadError::Failed);
-                }
-            }
+            peer_at = state.clock.now();
+            peers::canonicalize(&mut peers)?;
             Ok(peers)
         },
         async {
@@ -352,7 +355,7 @@ pub(crate) async fn observe(
     };
     checks.push(DoctorCheck::new("controller", status, reason, Some(now)));
     speaker(&mut checks, backend, daemon, &peers, now);
-    peers::append(&mut checks, &peers, &state.settings.bgp, backend, start);
+    peers::append(&mut checks, &peers, &state.settings.bgp, backend, peer_at);
     checks.push(match inventory {
         Ok(count) => {
             let reason = match backend {
@@ -372,7 +375,9 @@ pub(crate) async fn observe(
         _ if !bound => checks.push(ReadError::Unbound.row("export")),
         (_, Err(error)) => checks.push(error.row("export")),
         (Err(error), _) => checks.push(error.dependent("export")),
-        (Ok(peers), Ok(rules)) => exports::append(&mut checks, state, epoch, peers, &rules, now),
+        (Ok(peers), Ok(rules)) => {
+            exports::append(&mut checks, state, epoch, peers, &rules, peer_at, now)
+        }
     }
     let lease_health = state.lease.as_ref().map(|keeper| keeper.health());
     let active = epoch.is_some_and(|e| state.fence.ensure_epoch(e).is_ok());

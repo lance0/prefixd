@@ -1153,7 +1153,7 @@ impl Repository {
         statement: i32,
     ) -> Result<()> {
         let budget = match self.read_deadline {
-            Some(deadline) => Self::statement_budget(deadline)?,
+            Some(deadline) => Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?,
             None => i32::MAX,
         };
         let statement = statement.min(budget);
@@ -1174,16 +1174,12 @@ impl Repository {
     /// Milliseconds a statement may run before `deadline`. The server limit ends
     /// before the request deadline, so a cancelled statement has finished by the
     /// time the pool's release ping waits on it.
-    fn statement_budget(deadline: tokio::time::Instant) -> Result<i32> {
+    fn statement_budget(deadline: Instant) -> Option<i32> {
         let remaining = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .checked_sub(Duration::from_millis(500))
-            .ok_or(sqlx::Error::PoolTimedOut)?;
+            .saturating_duration_since(Instant::now())
+            .checked_sub(Duration::from_millis(500))?;
         let milliseconds = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
-        if milliseconds == 0 {
-            return Err(sqlx::Error::PoolTimedOut.into());
-        }
-        Ok(milliseconds)
+        (milliseconds > 0).then_some(milliseconds)
     }
 
     /// Credential reads wait, within their deadline, for one of `max - 1`
@@ -1229,7 +1225,8 @@ impl Repository {
             }
             let result = async {
                 let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
-                Self::limit_read_statement(&mut tx, deadline).await?;
+                let budget = Self::statement_budget(deadline).ok_or(sqlx::Error::PoolTimedOut)?;
+                Self::limit_read_statement(&mut tx, budget).await?;
                 Ok(read(&mut tx).await?)
             }
             .await;
@@ -1251,21 +1248,24 @@ impl Repository {
         let Some(deadline) = self.read_deadline else {
             return Ok(ReadConnection::Pooled(self.pool.acquire().await?));
         };
+        // Do not queue for a connection if the release reserve already consumes
+        // the budget. Recompute after checkout; a pool error is a different cause.
+        Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
         // The deadline covers the pool, BEGIN and its setup. Cancelling any of
         // them rolls back, as in `write_transaction`.
         tokio::time::timeout_at(deadline, async {
             let mut transaction = self.pool.begin_with("BEGIN READ ONLY").await?;
-            Self::limit_read_statement(&mut transaction, deadline).await?;
+            let budget =
+                Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
+            Self::limit_read_statement(&mut transaction, budget).await?;
             Ok(ReadConnection::ReadOnly(transaction))
         })
         .await
-        .map_err(|_| sqlx::Error::PoolTimedOut)?
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
     }
 
-    /// Lower the transaction's `statement_timeout` to what is left before
-    /// `deadline`. It never raises the current limit.
-    async fn limit_read_statement(connection: &mut PgConnection, deadline: Instant) -> Result<()> {
-        let milliseconds = Self::statement_budget(deadline)?;
+    /// Lower the transaction's `statement_timeout` without raising a stricter limit.
+    async fn limit_read_statement(connection: &mut PgConnection, milliseconds: i32) -> Result<()> {
         // pg_settings stores this GUC in milliseconds. Preserve a stricter
         // server limit; zero means disabled and must never be our new limit.
         let _: String = sqlx::query_scalar(
@@ -3577,7 +3577,8 @@ impl RepositoryTrait for Repository {
                 if let Some(deadline) = db.read_deadline {
                     // Spend only what is left: a slow version read must not
                     // push the count past the request deadline.
-                    Self::limit_read_statement(&mut connection, deadline).await?;
+                    let budget = Self::statement_budget(deadline).ok_or(PrefixdError::DatabaseBudgetExceeded)?;
+                    Self::limit_read_statement(&mut connection, budget).await?;
                 }
                 let (total, non_dry_run): (i64, i64) = sqlx::query_as(
                     "SELECT COUNT(*), COUNT(*) FILTER (WHERE pop = $1 AND origin_mode IS DISTINCT FROM 'dry-run') \

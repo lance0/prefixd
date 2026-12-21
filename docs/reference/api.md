@@ -3700,6 +3700,8 @@ mitigation, or have the detector start a new episode with a new ID.
 takes no target or POP parameter. Missing credentials return `401` when
 required. Ingest tokens and wrong-POP credentials return `403`. Authentication
 that exhausts the five-second request budget returns `503` without a report.
+Doctor does not update a token's `last_used_at` or refresh, save or delete
+sessions. A stale session is refused without changing its cookie or record.
 
 A completed report returns `200`, even on standby or when a check fails.
 `schema_version` is `1`. The report includes `pop`, `backend`, `mode`,
@@ -3733,6 +3735,24 @@ Reads run concurrently, without a routing write or lease renewal. Each has
 three seconds (two for daemon health). Its own timeout fails the read;
 a shorter remaining request budget gives `unobserved` (`deadline_exceeded`).
 Dependent facts stay unobserved. These observations are not atomic.
+
+`peer` uses canonical IP spelling and keeps the zone of a scoped address.
+An interface-only peer is `interface:NAME`. Interpret `reason` with `state`:
+a failed probe can leave a dependent check unobserved with the same reason.
+
+| Check | Reason codes |
+|---|---|
+| Reads and dependent checks | `unsupported`, `binding_mismatch`, `read_failed`, `timeout`, `deadline_exceeded` |
+| `controller`, `database`, `fence` | `ready`, `draining`, `binding_mismatch`, `readable`, `active`, `standby`, `fence_lost` |
+| `lease` | `disabled`, `standby`, `not_renewing`, `no_generation`, `missing_generation`, `live`, `expired`, `renewal_failing`, `renewal_overdue`, `renewal_stopped` |
+| `speaker`, `version` | `healthy`, `unhealthy`, `list_peer_complete`, `supported`, `too_old`, `unparsable` |
+| `roster` | `complete`, `empty`, `no_enabled_peers` |
+| `peer` | `established`, `admin_disabled`, `idle`, `connect`, `active`, `opensent`, `openconfirm`, `max_prefix_latched`, `session_crash_latched`, `pfx_ct`, `admin_state_unknown` |
+| `scope`, `family`, `vpn_coverage` | `scope_unread`, `intended`, `not_configured`, `not_established`, `negotiation_unavailable`, `negotiated`, `family_not_negotiated`, `no_intended_peer`, `coverage_unknown`, `no_negotiated_path` |
+| `inventory` | `retained_intent`, `accepted_local_rib`, `readable` |
+| `export` evidence | `committed`, `pending`, `not_established`, `no_local_route`, `no_eligible_rule`, `no_intended_peer`, `invalid_rule`, `scope_unread`, `missing_session`, `not_observed`, `export_budget_exhausted`, `stale`, `historical`, `standby`, `fence_lost` |
+| `export` disposition reasons | `no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed`, `other` |
+
 See [the CLI](cli.md#doctor) and [ADR 041](../adr/041-doctor.md).
 
 ### Health Detail (Authenticated)

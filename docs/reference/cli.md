@@ -241,6 +241,9 @@ locally. Use `ipv4_flowspec`, `ipv6_flowspec`, `l3vpn_ipv4_flowspec` or
 `l3vpn_ipv6_flowspec`. A missing, disabled or out-of-scope peer fails
 `expected_peer`; unread scope stays unobserved. Negotiation is a separate
 check. Expectations change the CLI result, not the controller configuration.
+Match interface-only peers as `interface:NAME`, for example
+`--expect-peer interface:eth0=ipv6_flowspec`. A pass proves neither router
+receipt nor enforcement.
 
 Unlike most read commands, doctor exits 0 only for an all-pass report.
 Failures take precedence over missing evidence. Exits 10 and 11 include a

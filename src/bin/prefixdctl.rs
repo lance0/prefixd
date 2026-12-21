@@ -95,7 +95,7 @@ enum Commands {
     /// Show BGP peer status
     Peers,
 
-    /// Check FlowSpec bring-up readiness (read-only; exits 10 on fail, 11 if unobserved)
+    /// Check controller and speaker evidence, not router enforcement (read-only; exits 10 on fail, 11 if unobserved)
     Doctor {
         /// Expect an intended FlowSpec peer for a family; repeatable
         #[arg(

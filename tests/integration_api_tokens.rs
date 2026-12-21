@@ -136,6 +136,35 @@ fn bearer(token: &str) -> String {
 }
 
 #[tokio::test]
+async fn doctor_refuses_stale_auth_hash_without_flushing_the_session() {
+    use tower_sessions::{SessionStore, session::Id};
+    let repo = Arc::new(MockRepository::new());
+    let store = MemoryStore::default();
+    let app = prefixd::api::create_test_router_with_session_store(
+        state(AuthMode::Credentials, "test-pop", repo.clone()),
+        store.clone(),
+    );
+    let cookie = login(&app, &repo, "changed-password", OperatorRole::Viewer).await;
+    let id: Id = cookie.strip_prefix("id=").unwrap().parse().unwrap();
+    let mut record = store.load(&id).await.unwrap().unwrap();
+    record.data.get_mut("axum-login.data").unwrap()["auth_hash"] = json!([0]);
+    store.save(&record).await.unwrap();
+    let headers = [("cookie", cookie.as_str())];
+    let (status, response, _) = send(&app, "GET", "/v1/doctor", &headers, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!response.contains_key("set-cookie"));
+    assert_eq!(store.load(&id).await.unwrap().unwrap().data, record.data);
+    // A normal route still sees and invalidates that same stale session.
+    assert_eq!(
+        send(&app, "GET", "/v1/health/detail", &headers, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(store.load(&id).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn doctor_authentication_is_local_and_does_not_stamp_tokens() {
     let path = "/v1/doctor";
     for mode in [AuthMode::None, AuthMode::Mtls] {

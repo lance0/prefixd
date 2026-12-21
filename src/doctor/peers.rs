@@ -2,6 +2,30 @@ use super::{DoctorCheck, DoctorPeers, DoctorState::*, FAMILIES, Observation};
 use crate::{config::BgpConfig, domain::VpnFlowSpecFamily};
 use chrono::{DateTime, Utc};
 
+/// Scope is keyed by the session identity. Keep the speaker address for
+/// disposition lookup, but emit the same spelling that --expect-peer uses.
+pub(super) fn canonicalize(peers: &mut DoctorPeers) -> Observation<()> {
+    use super::ReadError::Failed;
+    let mut changed = false;
+    for peer in &mut peers.sessions {
+        let name = super::peer_identity(&peer.name).ok_or(Failed)?;
+        if name != peer.name {
+            if let Some(scope) = peers.families.remove(&peer.name) {
+                peers.families.insert(name.clone(), scope);
+            }
+            peer.name = name;
+            changed = true;
+        }
+    }
+    if changed {
+        let mut names = std::collections::HashSet::new();
+        if peers.sessions.iter().any(|peer| !names.insert(&peer.name)) {
+            return Err(Failed);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn append(
     checks: &mut Vec<DoctorCheck>,
     peers: &Observation<DoctorPeers>,

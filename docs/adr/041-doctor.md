@@ -23,6 +23,11 @@ Deny ingest tokens and wrong-POP credentials before probing. Apply the existing
 never expose this as public readiness. Diagnose only the running POP and its
 registered target. No caller-supplied endpoint, cross-POP query or fan-out.
 
+Authentication is read-only too. Do not stamp a token's `last_used_at`,
+extend a session, save or delete a session, or set a cookie. Reject stale
+session credentials without flushing the stored session. Ordinary requests
+still apply their normal session invalidation rules.
+
 Return `200` for a completed report, including on standby. Bound the request
 including auth to five seconds; auth that exhausts the bound returns `503` and
 no report. Run independent reads concurrently, each bounded by min(3 s, time

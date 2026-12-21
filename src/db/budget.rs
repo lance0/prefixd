@@ -53,7 +53,7 @@ impl DbBudget {
         result: Option<Result<T>>,
     ) -> Result<T> {
         let cause = match result {
-            None => "client_deadline",
+            None | Some(Err(PrefixdError::DatabaseBudgetExceeded)) => "client_deadline",
             Some(Err(PrefixdError::Database(sqlx::Error::PoolTimedOut))) => "pool_timeout",
             Some(Err(PrefixdError::Database(sqlx::Error::Database(error)))) => {
                 // 57014 also covers cancellation by an administrator. Report the

@@ -21,9 +21,17 @@ fn state(speaker: Arc<dyn FlowSpecAnnouncer>, repo: Arc<MockRepository>) -> Arc<
     settings.storage.connection_string = "postgres://user:seeded_dsn@192.0.2.2/db".into();
     settings.http.auth.mode = AuthMode::None;
     settings.timers.reconciliation_interval_seconds = 30;
-    let binding = if speaker.backend() == "gobgp" {
-        settings.bgp.mode = BgpMode::Gobgp;
-        settings.bgp.gobgp_grpc = "http://192.0.2.1:50051".into();
+    let binding = if speaker.backend() != "mock" {
+        if speaker.backend() == "rustbgpd" {
+            settings.bgp.mode = BgpMode::Rustbgpd;
+            settings.bgp.rustbgpd = Some(crate::config::RustBgpdConfig {
+                endpoint: "http://192.0.2.1:50051".into(),
+                ..Default::default()
+            });
+        } else {
+            settings.bgp.mode = BgpMode::Gobgp;
+            settings.bgp.gobgp_grpc = "http://192.0.2.1:50051".into();
+        }
         Some(crate::domain::VerifiedSpeakerBinding::new(
             settings.pop.clone(),
             Uuid::new_v4(),
@@ -135,6 +143,95 @@ async fn canceled_doctor_does_not_write_or_hold_the_lifecycle_lock() {
         assert!(s.mitigation_lock.try_lock().is_ok());
     }
     assert!(s.mitigation_lock.try_lock().is_ok());
+}
+
+// Wire contract, deliberately independent of the upstream enum spellings.
+pub(super) fn assert_reason(reason: &str) {
+    const CODES: &str = "
+        unsupported binding_mismatch read_failed timeout deadline_exceeded
+        readable ready draining active standby fence_lost
+        disabled not_renewing renewal_stopped renewal_overdue missing_generation
+        no_generation live expired renewal_failing
+        healthy unhealthy list_peer_complete supported too_old unparsable
+        complete empty no_enabled_peers established admin_disabled idle connect
+        opensent openconfirm max_prefix_latched session_crash_latched pfx_ct admin_state_unknown
+        scope_unread not_configured intended not_established negotiation_unavailable
+        negotiated family_not_negotiated no_intended_peer coverage_unknown no_negotiated_path
+        retained_intent accepted_local_rib invalid_rule not_observed export_budget_exhausted
+        historical committed pending stale missing_session no_eligible_rule no_local_route
+        no_established_peer export_policy family_suppressed not_selected outbound_prefix_limit
+        exact_export_rejected export_rule selection_deferred mixed other";
+    assert!(
+        CODES.split_whitespace().any(|code| code == reason),
+        "unknown doctor reason: {reason}"
+    );
+}
+
+#[test]
+fn doctor_reason_codes_from_shared_enums_are_stable() {
+    use PeerAdminState::*;
+    use SessionState::*;
+    let session_codes = [Idle, Connect, Active, OpenSent, OpenConfirm].map(|state| {
+        PeerStatus {
+            state,
+            ..Default::default()
+        }
+        .down_state()
+    });
+    assert_eq!(
+        session_codes,
+        ["idle", "connect", "active", "opensent", "openconfirm"]
+    );
+    let latch_codes = [
+        MaxPrefixLatched,
+        SessionCrashLatched,
+        PrefixCountLimit,
+        AdminStateUnknown,
+    ]
+    .map(|admin_state| {
+        PeerStatus {
+            admin_state,
+            ..Default::default()
+        }
+        .down_state()
+    });
+    assert_eq!(
+        latch_codes,
+        [
+            "max_prefix_latched",
+            "session_crash_latched",
+            "pfx_ct",
+            "admin_state_unknown"
+        ]
+    );
+    let lease_codes = [LeaseState::NotRenewing, LeaseState::Standby].map(|s| s.as_str());
+    assert_eq!(lease_codes, ["not_renewing", "standby"]);
+    let reasons = crate::domain::UNEXPORTED_REASONS;
+    assert_eq!(
+        reasons,
+        [
+            "no_established_peer",
+            "export_policy",
+            "family_suppressed",
+            "family_not_negotiated",
+            "not_selected",
+            "outbound_prefix_limit",
+            "exact_export_rejected",
+            "export_rule",
+            "pending",
+            "selection_deferred",
+            "mixed",
+            "other"
+        ]
+    );
+    for code in session_codes
+        .into_iter()
+        .chain(latch_codes)
+        .chain(lease_codes)
+        .chain(reasons)
+    {
+        assert_reason(code);
+    }
 }
 
 fn find<'a>(rows: &'a [DoctorCheck], name: &str) -> &'a DoctorCheck {
@@ -264,6 +361,8 @@ enum Fault {
     Unreachable,
     Stalled,
     Empty,
+    Daemon,
+    Noncanonical,
 }
 #[async_trait::async_trait]
 impl FlowSpecWriter for Fault {
@@ -279,7 +378,14 @@ impl FlowSpecWriter for Fault {
 }
 impl FlowSpecAnnouncer for Fault {
     fn backend(&self) -> &'static str {
-        "gobgp"
+        if matches!(self, Self::Daemon) {
+            "rustbgpd"
+        } else {
+            "gobgp"
+        }
+    }
+    fn daemon_health_observer(&self) -> Option<&dyn DaemonHealthObserver> {
+        matches!(self, Self::Daemon).then_some(self)
     }
     fn peer_observer(&self) -> Option<&dyn PeerObserver> {
         (!matches!(self, Self::Unsupported)).then_some(self)
@@ -294,7 +400,8 @@ impl PeerObserver for Fault {
         match self {
             Self::Unreachable => Err(PrefixdError::Internal("seeded_rpc_error".into())),
             Self::Stalled => std::future::pending().await,
-            Self::Empty => Ok(vec![]),
+            Self::Empty | Self::Daemon => Ok(vec![]),
+            Self::Noncanonical => Ok(vec![peer("2001:0db8::1")]),
             Self::Unsupported => panic!("unsupported observer called"),
         }
     }
@@ -358,22 +465,202 @@ async fn request_and_probe_deadlines_have_different_verdicts() {
     assert_eq!(start.elapsed(), Duration::from_secs(2));
 }
 
+#[async_trait::async_trait]
+impl DaemonHealthObserver for Fault {
+    async fn daemon_health(&self) -> Result<DaemonHealth> {
+        Err(PrefixdError::Internal("seeded_daemon_error".into()))
+    }
+}
+
+#[tokio::test]
+async fn failed_daemon_health_fails_reachability_not_version() {
+    let s = state(Arc::new(Fault::Daemon), Arc::new(MockRepository::new()));
+    let report = observe(&s, Some(0), Instant::now() + Duration::from_secs(5)).await;
+    let speaker = find(&report.checks, "speaker");
+    assert_eq!(
+        (speaker.state, speaker.reason.as_str()),
+        (Fail, "read_failed")
+    );
+    assert_eq!(find(&report.checks, "version").state, Unobserved);
+    assert_eq!(find(&report.checks, "inventory").state, Pass);
+    assert!(!serde_json::to_string(&report).unwrap().contains("seeded_"));
+}
+
+#[tokio::test]
+async fn canonical_peer_identity_keeps_unread_scope_distinct_from_missing() {
+    let s = state(
+        Arc::new(Fault::Noncanonical),
+        Arc::new(MockRepository::new()),
+    );
+    let report = observe(&s, Some(0), Instant::now() + Duration::from_secs(5)).await;
+    assert_eq!(
+        find(&report.checks, "peer").peer.as_deref(),
+        Some("2001:db8::1")
+    );
+    let scope = find(&report.checks, "scope");
+    assert_eq!(scope.peer.as_deref(), Some("2001:db8::1"));
+    assert_eq!(scope.state, Unobserved);
+}
+
+#[tokio::test]
+async fn mock_observer_reports_addresses_instead_of_display_names() {
+    let rows = MockAnnouncer::new().doctor_peers().await.unwrap();
+    assert_eq!(rows.sessions[0].name, "127.0.0.1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn short_request_budget_is_not_a_database_outage() {
+    let pool = sqlx::postgres::PgPoolOptions::new().connect_lazy_with(Default::default());
+    // Closed pool: no network, and a real failure if we have time to try it.
+    pool.close().await;
+    let mut s = fixture();
+    Arc::get_mut(&mut s).unwrap().repo = Arc::new(crate::db::Repository::new(pool));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let report = observe(&s, Some(0), deadline).await;
+    assert_eq!(find(&report.checks, "database").state, Fail);
+    tokio::time::advance(Duration::from_millis(4700)).await;
+    let report = observe(&s, Some(0), deadline).await;
+    for name in ["database", "export"] {
+        let row = find(&report.checks, name);
+        assert_eq!(
+            (row.state, row.reason.as_str()),
+            (Unobserved, "deadline_exceeded")
+        );
+    }
+    assert_eq!(report.result, Unobserved);
+}
+
+struct Observed;
+#[async_trait::async_trait]
+impl FlowSpecWriter for Observed {
+    async fn announce(&self, _: &FlowSpecRule, _: AddAuth<'_>) -> Result<()> {
+        panic!("doctor announced")
+    }
+    async fn withdraw(&self, _: &FlowSpecRule, _: &Turn) -> Result<()> {
+        panic!("doctor withdrew")
+    }
+}
+impl FlowSpecAnnouncer for Observed {
+    fn backend(&self) -> &'static str {
+        "mock"
+    }
+    fn peer_observer(&self) -> Option<&dyn PeerObserver> {
+        Some(self)
+    }
+    fn reader(&self) -> Option<&dyn FlowSpecReader> {
+        Some(self)
+    }
+    fn flowspec_export_observer(&self) -> Option<&dyn ExportObserver> {
+        Some(self)
+    }
+}
+#[async_trait::async_trait]
+impl PeerObserver for Observed {
+    async fn session_status(&self) -> Result<Vec<PeerStatus>> {
+        unreachable!()
+    }
+    async fn doctor_peers(&self) -> Result<DoctorPeers> {
+        let mut p = peer("192.0.2.1");
+        p.session_age_seconds = Some(10.0);
+        let labels = Some(vec![FAMILIES[0].into()]);
+        Ok(DoctorPeers {
+            families: [(
+                p.name.clone(),
+                PeerFamilies {
+                    configured: labels.clone(),
+                    negotiated: labels,
+                },
+            )]
+            .into(),
+            sessions: vec![p],
+        })
+    }
+}
+#[async_trait::async_trait]
+impl FlowSpecReader for Observed {
+    async fn list_active(&self) -> Result<Vec<FlowSpecRule>> {
+        Ok(vec![])
+    }
+}
+#[async_trait::async_trait]
+impl ExportObserver for Observed {
+    async fn blackhole_exports(&self, _: &ipnet::IpNet) -> Result<Option<Vec<PeerExport>>> {
+        panic!("doctor probed exports")
+    }
+}
+
+async fn committed_fixture() -> (
+    Arc<AppState>,
+    Arc<MockRepository>,
+    Arc<crate::clock::ManualClock>,
+) {
+    let repo = Arc::new(MockRepository::new());
+    let now = Utc::now();
+    let clock = Arc::new(crate::clock::ManualClock::new(now));
+    let s = state(Arc::new(Observed), repo.clone())
+        .with_clock(clock.clone())
+        .unwrap();
+    let rule = active_rule(&s, now);
+    crate::db::RepositoryTrait::insert_mitigation(repo.as_ref(), &rule)
+        .await
+        .unwrap();
+    let at = now - chrono::Duration::seconds(10);
+    let evidence = BlackholeExportEvidence::from_read(
+        &Ok(Some(vec![PeerExport {
+            peer_address: "192.0.2.1".into(),
+            disposition: ExportDisposition::Committed,
+            reason: String::new(),
+            explain_code: String::new(),
+            detail: String::new(),
+            advertised_path_id: 0,
+        }])),
+        None,
+        at,
+    );
+    s.flowspec_export_evidence.replace(
+        at,
+        s.fence.epoch().unwrap(),
+        [(
+            rule.mitigation_id,
+            (rule.match_criteria.dst_prefix, evidence),
+        )]
+        .into(),
+    );
+    (s, repo, clock)
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_database_does_not_age_the_peer_session_sample() {
+    let (s, repo, clock) = committed_fixture().await;
+    let at = s.clock.now();
+    let pause = Arc::new(crate::db::MockPause::default());
+    *repo.during_health_count.lock().unwrap() = Some(pause.clone());
+    let pending = observe(
+        &s,
+        s.fence.epoch().ok(),
+        Instant::now() + Duration::from_secs(5),
+    );
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    clock.advance(chrono::Duration::milliseconds(2500));
+    pause.release.notify_one();
+    let report = pending.await;
+    assert_eq!(find(&report.checks, "peer").observed_at, Some(at));
+    assert_eq!(find(&report.checks, "export").reason, "committed");
+}
+
 #[tokio::test(start_paused = true)]
 async fn standby_and_reacquisition_cannot_attest_to_current_exports() {
-    let repo = Arc::new(MockRepository::new());
-    let s = state(Arc::new(MockAnnouncer::new()), repo.clone());
-    assert!(
-        !serde_json::to_string(
-            &observe(
-                &s,
-                s.fence.epoch().ok(),
-                Instant::now() + Duration::from_secs(5)
-            )
-            .await
-        )
-        .unwrap()
-        .contains("seeded_")
-    );
+    let (s, repo, _) = committed_fixture().await;
+    let before = observe(
+        &s,
+        s.fence.epoch().ok(),
+        Instant::now() + Duration::from_secs(5),
+    )
+    .await;
+    assert!(!serde_json::to_string(&before).unwrap().contains("seeded_"));
+    let export = find(&before.checks, "export");
+    assert_eq!((export.state, export.reason.as_str()), (Pass, "committed"));
     let _lock = s.mitigation_lock.lock().await;
     let pause = Arc::new(crate::db::MockPause::default());
     *repo.during_health_count.lock().unwrap() = Some(pause.clone());
@@ -389,7 +676,14 @@ async fn standby_and_reacquisition_cannot_attest_to_current_exports() {
     pause.release.notify_one();
     let report = pending.await;
     assert_eq!(find(&report.checks, "fence").reason, "fence_lost");
-    assert_eq!(find(&report.checks, "export").state, Unobserved);
+    let exports: Vec<_> = report
+        .checks
+        .iter()
+        .filter(|r| r.check == "export")
+        .map(|r| (r.state, r.reason.as_str()))
+        .collect();
+    assert_eq!(exports, [(Unobserved, "fence_lost")]);
+    assert_eq!(report.result, Fail);
     s.fence.set(false);
     let report = observe(&s, None, until).await;
     assert_eq!(find(&report.checks, "fence").state, Fail);
@@ -397,10 +691,7 @@ async fn standby_and_reacquisition_cannot_attest_to_current_exports() {
     assert_eq!(find(&report.checks, "inventory").count, Some(0));
 }
 
-#[test]
-fn exports_follow_rule_scope_session_age_epoch_and_read_cause() {
-    let s = fixture();
-    let now = s.clock.now();
+fn active_rule(s: &AppState, now: DateTime<Utc>) -> Mitigation {
     let mut rule = Mitigation::from_intent_at(
         MitigationIntent {
             event_id: Uuid::new_v4(),
@@ -422,6 +713,14 @@ fn exports_follow_rule_scope_session_age_epoch_and_read_cause() {
         now,
     );
     rule.activate_at(now);
+    rule
+}
+
+#[test]
+fn exports_follow_rule_scope_session_age_epoch_and_read_cause() {
+    let s = fixture();
+    let now = s.clock.now();
+    let mut rule = active_rule(&s, now);
     let at = now - chrono::Duration::seconds(10);
     let check =
         |rule: &Mitigation, peers: &DoctorPeers, evidence: BlackholeExportEvidence, epoch, time| {
@@ -441,6 +740,7 @@ fn exports_follow_rule_scope_session_age_epoch_and_read_cause() {
                 Some(epoch),
                 peers,
                 std::slice::from_ref(rule),
+                now,
                 time,
             );
             assert_eq!(rows.len(), 1, "{rows:?}");
