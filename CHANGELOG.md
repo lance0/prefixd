@@ -363,6 +363,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An in-flight mitigation no longer flashes Failed in the evidence ladder.**
+  A speaker inventory miss within the controller's three-second announcement
+  deadline after the row's last update reads Not yet. After that window a miss
+  still reads Failed. Ready speaker evidence now requires its freshness check,
+  so a read that predates the row cannot be treated as covering it.
 - **Reloading alerting settings no longer lets a trigger retry reopen a
   resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
   triggers and stop pending trigger retries across reloads, for both

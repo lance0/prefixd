@@ -50,6 +50,7 @@ function evidence(overrides: Partial<BlackholeExportEvidence> = {}): BlackholeEx
 }
 
 const CONTROLLER_POP = "iad1"
+const coversAll = () => true
 
 function renderLadder(mitigation: Mitigation, speaker?: SpeakerInventoryEvidence, controllerPop: string | null = CONTROLLER_POP) {
   render(<EvidenceLadder mitigation={mitigation} speaker={speaker} controllerPop={controllerPop} />)
@@ -76,7 +77,7 @@ describe("evidence ladder model", () => {
   it("ignores the owner, so a match claims only that a rule with the same match and action is present", () => {
     expect(speakerRuleMatchesMitigation({ ...localRule, owner: "another-injector" }, base)).toBe(true)
     expect(speakerRuleMatchesMitigation({ ...localRule, owner: undefined }, base)).toBe(true)
-    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "accepted_local_flow_spec_rib", routes: [{ ...localRule, owner: "another-injector" }] }
+    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "accepted_local_flow_spec_rib", routes: [{ ...localRule, owner: "another-injector" }], covers: coversAll }
     const ladder = renderLadder(base, ready)
     expect(ladder("observed")).toHaveTextContent("a rule with the same match and action is present (owner not checked)")
     expect(ladder("sent")).toHaveAttribute("data-state", "not_reported")
@@ -117,7 +118,7 @@ describe("evidence ladder model", () => {
     const rule = { ...localRule, nlri: { ...localRule.nlri, dst_prefix: "2001:0DB8:0:0:0:0:0:1/128" } }
     expect(speakerRuleMatchesMitigation(rule, v6)).toBe(true)
     expect(speakerRuleMatchesMitigation({ ...rule, nlri: { ...rule.nlri, dst_prefix: "2001:db8::2/128" } }, v6)).toBe(false)
-    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [rule] }
+    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [rule], covers: coversAll }
     expect(renderLadder(v6, ready)("observed")).toHaveAttribute("data-state", "confirmed")
     cleanup()
 
@@ -130,7 +131,7 @@ describe("evidence ladder model", () => {
   it("shows retained observations as Unknown after the row's refresh failed", () => {
     const committed = evidence({ peers: [{ peer_address: "192.0.2.1", disposition: "committed", reason: "", explain_code: "", detail: "", advertised_path_id: 0 }], counts: { committed: 1, withheld: 0, pending: 0 } })
     const blackhole = { ...base, action_type: "blackhole" as const, export_evidence: committed }
-    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule] }
+    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule], covers: coversAll }
 
     for (const [mitigation, rungs] of [[blackhole, ["observed", "exported"]], [base, ["observed"]]] as const) {
       render(<EvidenceLadder mitigation={mitigation} speaker={ready} controllerPop="iad1" refreshFailed />)
@@ -164,25 +165,25 @@ describe("speaker inventory query state", () => {
   const data: SpeakerRoutesResponse = { backend: "rustbgpd", observation_scope: "retained_local_flow_spec_intent", routes: [localRule] }
 
   it("reports a failed refresh as an error even while SWR keeps stale data", () => {
-    expect(speakerInventoryFromQuery({ data, error: new Error("API error 502: speaker read failed") })).toEqual({ state: "error" })
-    const rung = renderLadder(base, speakerInventoryFromQuery({ data, error: new Error("API error 502: speaker read failed") }))("observed")
+    expect(speakerInventoryFromQuery({ data, error: new Error("API error 502: speaker read failed") }, coversAll)).toEqual({ state: "error" })
+    const rung = renderLadder(base, speakerInventoryFromQuery({ data, error: new Error("API error 502: speaker read failed") }, coversAll))("observed")
     expect(rung).toHaveAttribute("data-state", "unknown")
     expect(within(rung).queryByText("Confirmed")).not.toBeInTheDocument()
   })
 
   it("reports 501 as unsupported", () => {
-    expect(speakerInventoryFromQuery({ error: new Error("API error 501: not supported") })).toEqual({ state: "unsupported" })
-    expect(speakerInventoryFromQuery({ data, error: new Error("API error 501: not supported") })).toEqual({ state: "unsupported" })
+    expect(speakerInventoryFromQuery({ error: new Error("API error 501: not supported") }, coversAll)).toEqual({ state: "unsupported" })
+    expect(speakerInventoryFromQuery({ data, error: new Error("API error 501: not supported") }, coversAll)).toEqual({ state: "unsupported" })
   })
 
   it("reports a refused read (403) as a failed read, so the rung is Unknown", () => {
-    expect(speakerInventoryFromQuery({ data, error: new Error("API error 403: forbidden") })).toEqual({ state: "error" })
-    expect(renderLadder(base, speakerInventoryFromQuery({ error: new Error("API error 403: forbidden") }))("observed")).toHaveAttribute("data-state", "unknown")
+    expect(speakerInventoryFromQuery({ data, error: new Error("API error 403: forbidden") }, coversAll)).toEqual({ state: "error" })
+    expect(renderLadder(base, speakerInventoryFromQuery({ error: new Error("API error 403: forbidden") }, coversAll))("observed")).toHaveAttribute("data-state", "unknown")
   })
 
   it("uses fresh data only when there is no error", () => {
-    expect(speakerInventoryFromQuery({})).toEqual({ state: "loading" })
-    expect(speakerInventoryFromQuery({ data })).toEqual({ state: "ready", observation_scope: data.observation_scope, routes: data.routes })
+    expect(speakerInventoryFromQuery({}, coversAll)).toEqual({ state: "loading" })
+    expect(speakerInventoryFromQuery({ data }, coversAll)).toEqual({ state: "ready", observation_scope: data.observation_scope, routes: data.routes, covers: coversAll })
   })
 })
 
@@ -219,7 +220,7 @@ describe("evidence ladder rungs", () => {
       { state: "loading" },
       { state: "unsupported" },
       { state: "error" },
-      { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [] },
+      { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [], covers: coversAll },
     ]
 
     for (const speaker of speakers) {
@@ -236,7 +237,7 @@ describe("evidence ladder rungs", () => {
     "accepted_local_flow_spec_rib",
     "adapter_local_flow_spec",
   ] as const)("keeps the sent rung Not reported when the %s inventory matches, since a match does not check the owner", (scope) => {
-    const ladder = renderLadder(base, { state: "ready", observation_scope: scope, routes: [localRule] })
+    const ladder = renderLadder(base, { state: "ready", observation_scope: scope, routes: [localRule], covers: coversAll })
     expect(ladder("observed")).toHaveAttribute("data-state", "confirmed")
     expect(ladder("sent")).toHaveAttribute("data-state", "not_reported")
     expect(ladder("sent")).toHaveTextContent("Active intent; RPC acceptance is not recorded.")
@@ -254,13 +255,38 @@ describe("evidence ladder rungs", () => {
     expect(rung).toHaveTextContent("The last speaker read predates this row's current version.")
     cleanup()
 
-    const fresh = renderLadder(base, { ...stale, covers: () => true })("observed")
+    const fresh = renderLadder(base, { ...stale, covers: coversAll })("observed")
     expect(fresh).toHaveAttribute("data-state", routes.length ? "confirmed" : "failed")
   })
 
+  it("shows Not yet for a speaker miss inside the guarded announcement deadline", () => {
+    const updatedAt = Date.parse(base.updated_at)
+
+    const rung = buildEvidenceLadder(base, {
+      speaker: { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [], covers: coversAll },
+      controllerPop: CONTROLLER_POP,
+      now: updatedAt + 2_999,
+    }).find((item) => item.id === "observed")!
+
+    expect(rung.state).toBe("not_yet")
+    expect(rung.detail).toContain("in flight")
+  })
+
+  it("shows Failed for a speaker miss after the guarded announcement deadline", () => {
+    const updatedAt = Date.parse(base.updated_at)
+
+    const rung = buildEvidenceLadder(base, {
+      speaker: { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [], covers: coversAll },
+      controllerPop: CONTROLLER_POP,
+      now: updatedAt + 3_000,
+    }).find((item) => item.id === "observed")!
+
+    expect(rung.state).toBe("failed")
+  })
+
   describe("speaker inventory applies only to live enforced rows on this controller's POP", () => {
-    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule] }
-    const empty: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [] }
+    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule], covers: coversAll }
+    const empty: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [], covers: coversAll }
 
     it.each(["withdrawn", "expired", "rejected"] as const)("a %s row is not reported even when a live rule has the same match", (status) => {
       const ladder = renderLadder({ ...base, status }, ready)
@@ -308,8 +334,8 @@ describe("evidence ladder rungs", () => {
   })
 
   const observedCases: [SpeakerInventoryEvidence, string, string, string][] = [
-    [{ state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule] }, "confirmed", "Confirmed", "In retained local FlowSpec intent, a rule with the same match and action is present (owner not checked)"],
-    [{ state: "ready", observation_scope: "accepted_local_flow_spec_rib", routes: [] }, "failed", "Failed", "Not present"],
+    [{ state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule], covers: coversAll }, "confirmed", "Confirmed", "In retained local FlowSpec intent, a rule with the same match and action is present (owner not checked)"],
+    [{ state: "ready", observation_scope: "accepted_local_flow_spec_rib", routes: [], covers: coversAll }, "failed", "Failed", "Not present"],
     [{ state: "loading" }, "not_yet", "Not yet", "loading"],
     [{ state: "unsupported" }, "not_reported", "Not reported", "does not report"],
     [{ state: "error" }, "unknown", "Unknown", "read failed"],
@@ -323,7 +349,7 @@ describe("evidence ladder rungs", () => {
   })
 
   it("blackholes are not reported by local FlowSpec inventory unless export detail reports the local route", () => {
-    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule] }
+    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule], covers: coversAll }
     const blackhole = { ...base, action_type: "blackhole" as const }
     const first = renderLadder(blackhole, ready)("observed")
     expect(first).toHaveAttribute("data-state", "not_reported")

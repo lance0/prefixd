@@ -34,11 +34,18 @@ export type SpeakerInventoryEvidence =
       observation_scope: SpeakerRoutesResponse["observation_scope"]
       routes: LocalFlowSpecRule[]
       /** Whether this read was sent after the client first saw the row's current version. */
-      covers?: (mitigation: Mitigation) => boolean
+      covers: (mitigation: Mitigation) => boolean
     }
 
 export const ROUTER_CAVEAT = "active intent; not confirmed by the router"
 export const DRY_RUN_NOTE = "dry run; nothing sent"
+
+/**
+ * Matches `GUARDED_RPC_DEADLINE` in `src/bgp/announcer.rs` (3 s); the API does
+ * not expose it. A row commits active before the bounded announcement RPC, so
+ * a speaker read can miss the rule while that one attempt is still in flight.
+ */
+const GUARDED_RPC_DEADLINE_MS = 3_000
 
 /** Shared speaker inventory poll for ladder views; slower than the inventory page. */
 export const LADDER_SPEAKER_REFRESH_MS = 30_000
@@ -55,10 +62,13 @@ export function mitigationRouterNote(mitigation: Pick<Mitigation, "status" | "or
   return mitigation.origin_mode === "dry-run" ? DRY_RUN_NOTE : null
 }
 
-export function speakerInventoryFromQuery(query: {
-  data?: SpeakerRoutesResponse
-  error?: Error | null
-}): SpeakerInventoryEvidence {
+export function speakerInventoryFromQuery(
+  query: {
+    data?: SpeakerRoutesResponse
+    error?: Error | null
+  },
+  covers: (mitigation: Mitigation) => boolean,
+): SpeakerInventoryEvidence {
   if (query.error) {
     return query.error.message.startsWith("API error 501:") ? { state: "unsupported" } : { state: "error" }
   }
@@ -69,6 +79,7 @@ export function speakerInventoryFromQuery(query: {
     state: "ready",
     observation_scope: query.data.observation_scope,
     routes: query.data.routes,
+    covers,
   }
 }
 
@@ -105,22 +116,15 @@ export function useLadderSpeakerEvidence(rows: Mitigation[] | undefined): Ladder
     void mutate()
   }, [versions, seenAt, mutate])
 
-  const speaker = speakerInventoryFromQuery(query)
   const requestedAt = query.data?.requestedAt
 
-  if (speaker.state !== "ready" || requestedAt === undefined) return { speaker, controllerPop }
+  const speaker = speakerInventoryFromQuery(query, (mitigation) => {
+    const seen = seenAt.get(rowVersion(mitigation))
 
-  return {
-    speaker: {
-      ...speaker,
-      covers: (mitigation) => {
-        const seen = seenAt.get(rowVersion(mitigation))
+    return requestedAt !== undefined && seen !== undefined && requestedAt > seen
+  })
 
-        return seen !== undefined && requestedAt > seen
-      },
-    },
-    controllerPop,
-  }
+  return { speaker, controllerPop }
 }
 
 const STATE_LABEL: Record<EvidenceState, string> = {
@@ -291,6 +295,13 @@ function isLive(mitigation: Pick<Mitigation, "status">): boolean {
   return mitigation.status === "active" || mitigation.status === "escalated"
 }
 
+/** A row is committed active before its bounded announcement RPC starts. */
+function announcementMayBeInFlight(mitigation: Pick<Mitigation, "updated_at">, now: number): boolean {
+  const updatedAt = Date.parse(mitigation.updated_at)
+
+  return Number.isFinite(updatedAt) && now >= updatedAt && now - updatedAt < GUARDED_RPC_DEADLINE_MS
+}
+
 const OWNER_NOT_CHECKED = "a rule with the same match and action is present (owner not checked)"
 
 type InventoryComparison =
@@ -435,6 +446,7 @@ function observedRung(
   mitigation: Mitigation,
   speaker: SpeakerInventoryEvidence | undefined,
   controllerPop: string | null | undefined,
+  now: number,
 ): EvidenceRung {
   const base = { id: "observed" as const, label: "Seen in speaker RIB", shortLabel: "Seen" }
 
@@ -469,6 +481,10 @@ function observedRung(
           detail: `In ${OBSERVATION_SCOPE_LABEL[comparison.scope]}, ${OWNER_NOT_CHECKED}. A local speaker observation does not prove export or router enforcement.`,
         }
       case "miss":
+        if (announcementMayBeInFlight(mitigation, now)) {
+          return { ...base, state: "not_yet", detail: "The announcement may still be in flight; the speaker has not reported this rule yet." }
+        }
+
         return { ...base, state: "failed", detail: "Not present in the speaker's complete local FlowSpec inventory." }
     }
   }
@@ -566,12 +582,14 @@ function retainedAfterFailedRefresh(rung: EvidenceRung, refreshFailed: boolean |
 
 export function buildEvidenceLadder(
   mitigation: Mitigation,
-  options: { speaker?: SpeakerInventoryEvidence; controllerPop?: string | null; refreshFailed?: boolean } = {},
+  options: { speaker?: SpeakerInventoryEvidence; controllerPop?: string | null; refreshFailed?: boolean; now?: number } = {},
 ): EvidenceRung[] {
+  const now = options.now ?? Date.now()
+
   return [
     intentRung(mitigation),
     sentRung(mitigation),
-    retainedAfterFailedRefresh(observedRung(mitigation, options.speaker, options.controllerPop), options.refreshFailed),
+    retainedAfterFailedRefresh(observedRung(mitigation, options.speaker, options.controllerPop, now), options.refreshFailed),
     retainedAfterFailedRefresh(exportedRung(mitigation), options.refreshFailed),
     enforcedRung(),
   ]
