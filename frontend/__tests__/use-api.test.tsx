@@ -18,7 +18,7 @@ describe("real API hooks", () => {
   })
 
   it("polls local speaker routes through the real API client every five seconds", async () => {
-    controller.route("GET", "/v1/speaker/routes", () => json({ backend: "gobgp", observation_scope: "accepted_local_flow_spec_rib", routes: [] }))
+    controller.route("GET", "/v1/speaker/routes", () => json({ backend: "gobgp", read_at: "2026-10-18T11:59:30Z", observation_scope: "accepted_local_flow_spec_rib", routes: [] }))
     vi.useFakeTimers()
 
     const { result } = renderHook(() => {
