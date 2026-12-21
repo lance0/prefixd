@@ -1294,19 +1294,24 @@ scrape_configs:
 | `prefixd_correlation_confidence` | Derived confidence distribution |
 | `prefixd_alerts_sent_total` | Webhook alert delivery outcomes by destination type and status |
 | `prefixd_alerts_dropped_total` | Webhook alert deliveries dropped because a destination queue was full |
+| `prefixd_build_info` | Running package version (`version` label, value `1`) on active and standby scrapes |
+| `prefixd_quota_usage` | Active FlowSpec and blackhole quota usage by `quota_type` and `pop` from the last successful read |
+| `prefixd_quota_limit` | Configured active quota limit for the same labels |
+| `prefixd_quota_read_ok` | `1` when the latest active quota read succeeded, `0` when it failed |
+| `prefixd_quota_last_success_timestamp_seconds` | Unix time of the last successful active quota read |
 
 ### Alerting
+
+The shipped rules are in
+[`grafana/prometheus-alerts.yml`](../../grafana/prometheus-alerts.yml), including
+`PrefixdBGPDown`, `PrefixdQuotaNearLimit`, `PrefixdQuotaRefused` and webhook
+delivery failures. See the [alert guide](grafana.md#alert-rules) for their gates,
+labels and promtool tests. Example additional rules:
 
 ```yaml
 groups:
   - name: prefixd
     rules:
-      - alert: PrefixdBGPDown
-        expr: prefixd_bgp_session_up == 0
-        for: 1m
-        labels:
-          severity: critical
-      
       - alert: PrefixdHighRejections
         expr: rate(prefixd_guardrail_rejections_total[5m]) > 10
         for: 5m
