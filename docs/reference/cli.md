@@ -162,7 +162,7 @@ prefixdctl status
 # Illustrative output with rustbgpd:
 # Status: healthy
 # Mode: enforced
-# Active Mitigations: 12
+# Active Mitigations: 12 (sent to the router; not confirmed by the router)
 # Speaker: rustbgpd
 #   Daemon version: <rustbgpd-version>
 #   Daemon uptime: 43200s
@@ -197,7 +197,9 @@ unknown` and JSON keeps `schema.applied: null`. Older controllers omit
 `schema`, so their output has no schema line.
 
 If the active count is unknown, `status` prints `Active Mitigations: unavailable`
-and JSON reports `active_mitigations: null`.
+and JSON reports `active_mitigations: null`. Human output adds `(sent to the
+router; not confirmed by the router)` to the active count; JSON keeps the count
+unchanged.
 `Scrubber readiness: unavailable` means the enabled scrubber's profile
 read timed out, not that every profile is unready.
 
@@ -349,7 +351,9 @@ the [API](api.md#list-mitigations): absent is unknown, `null` means checked and
 none is pending, and an object is pending; `actor` and `reason` are absent below
 Operator. A failed ledger read fails the command instead. `status` prints
 `unknown` when the backlog count is missing, and renders long oldest ages in
-days, hours and minutes.
+days, hours and minutes. In human output, `active` and `escalated` statuses
+read `active (sent to the router; not confirmed by the router)`; `-f json`
+keeps the API status value.
 
 ### Get Mitigation
 
@@ -358,7 +362,7 @@ prefixdctl mitigations get <id>
 
 # Example output:
 # Mitigation ID:  01936b8e-7c4d-7000-8000-000000000001
-# Status:         active
+# Status:         active (sent to the router; not confirmed by the router)
 # Victim IP:      203.0.113.10/32
 # Vector:         udp_flood
 # Action:         police
@@ -402,7 +406,7 @@ prefixdctl mitigations get <id>
 
 # Illustrative output for a blackhole:
 # Mitigation ID:  7f72a903-63d1-4a4a-a5db-0517e0a7df1d
-# Status:         active
+# Status:         active (sent to the router; not confirmed by the router)
 # Victim IP:      203.0.113.10
 # Vector:         unknown
 # Action:         blackhole

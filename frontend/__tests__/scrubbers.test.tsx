@@ -483,14 +483,14 @@ describe("scrubber re-arm and access", () => {
     const view = renderApp(<ScrubbersContent />, { url: "/scrubbers" })
     const table = await screen.findByRole("table", { name: "Peer export" })
 
-    expect(within(table).getByText("Committed")).toHaveAttribute("data-tone", "success")
+    expect(within(table).getByText("Sent to router")).toHaveAttribute("data-tone", "success")
     controller.route("GET", "/v1/diversions", () => failure(500))
     await act(async () => { await view.mutate()("scrubber-diversions").catch(() => {}) })
     expect(await screen.findByText("Scrubber observations could not be refreshed. Current state is unknown.")).toBeInTheDocument()
     const stale = screen.getByRole("table", { name: "Peer export" })
 
     expect(within(stale).getByRole("columnheader", { name: "Export at observation" })).toBeInTheDocument()
-    expect(within(stale).getByText("Committed")).toHaveAttribute("data-tone", "neutral")
+    expect(within(stale).getByText("Sent to router")).toHaveAttribute("data-tone", "neutral")
     expect(screen.getByText(/Historical observation from/)).toHaveTextContent("Current export is unknown: the diversions refresh failed")
     expect(screen.getByText("Active")).toHaveAttribute("data-tone", "neutral")
     expect(screen.getByText(/At the last read: Local intent observed/)).toBeInTheDocument()
@@ -513,7 +513,7 @@ describe("scrubber re-arm and access", () => {
 
     expect(within(table).getByRole("columnheader", { name: "Export at observation" })).toBeInTheDocument()
     expect(within(table).getByText("192.0.2.2")).toBeInTheDocument()
-    expect(within(table).getByText("Committed")).toHaveAttribute("data-tone", "neutral")
+    expect(within(table).getByText("Sent to router")).toHaveAttribute("data-tone", "neutral")
   })
 
   it("shows both legs, the return leg as destination any, and separate export evidence", async () => {
@@ -528,10 +528,10 @@ describe("scrubber re-arm and access", () => {
     const returnTable = screen.getByRole("table", { name: "Return leg peer export" })
 
     expect(within(inboundTable).getByText("192.0.2.2")).toBeInTheDocument()
-    expect(within(inboundTable).getByText("Committed")).toHaveAttribute("data-tone", "success")
+    expect(within(inboundTable).getByText("Sent to router")).toHaveAttribute("data-tone", "success")
     expect(within(inboundTable).queryByText("192.0.2.3")).not.toBeInTheDocument()
     expect(within(returnTable).getByText("192.0.2.3")).toBeInTheDocument()
-    expect(within(returnTable).getByText("Committed")).toHaveAttribute("data-tone", "neutral")
+    expect(within(returnTable).getByText("Sent to router")).toHaveAttribute("data-tone", "neutral")
     expect(screen.getByText(/Historical observation from/)).toHaveTextContent("Historical observation from 01 Jan 2030 00:00:05 UTC. Current export is unknown: scrubber export observation timed out")
     const dialog = await openWithdraw()
 

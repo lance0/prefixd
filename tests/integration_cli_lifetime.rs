@@ -1143,3 +1143,99 @@ async fn cli_withdraw_prints_json_answer_and_preserves_exit_codes() {
     assert!(stderr.contains("withdrawal outcome unknown"), "{stderr}");
     assert!(!stderr.contains("raw-server-detail"), "{stderr}");
 }
+
+#[tokio::test]
+async fn cli_human_status_list_and_get_say_sent_to_router_not_confirmed() {
+    const ID: &str = "7f72a903-63d1-4a4a-a5db-0517e0a7df1d";
+    const WORDING: &str = "(sent to the router; not confirmed by the router)";
+    let health = serde_json::json!({
+        "status": "healthy", "bgp_sessions": {}, "active_mitigations": 1,
+        "database": "connected", "gobgp": { "status": "connected" }
+    });
+    let settings = serde_json::json!({ "settings": { "mode": "enforced" } });
+    let mitigation = serde_json::json!({
+        "mitigation_id": ID, "status": "active", "customer_id": null,
+        "victim_ip": "203.0.113.10", "dst_prefix": "203.0.113.10/32",
+        "vector": "udp_flood", "action_type": "discard", "rate_bps": null,
+        "created_at": "2026-01-18T10:30:00Z", "expires_at": "2026-01-18T11:30:00Z",
+        "scope_hash": "scope"
+    });
+    let mitigation_detail = mitigation.clone();
+    let list = serde_json::json!({
+        "mitigations": [mitigation], "count": 1, "next_cursor": null, "has_more": false
+    });
+    let app = Router::new()
+        .route(
+            "/v1/health/detail",
+            get(move || async move { Json(health) }),
+        )
+        .route(
+            "/v1/config/settings",
+            get(move || async move { Json(settings) }),
+        )
+        .route("/v1/mitigations", get(move || async move { Json(list) }))
+        .route(
+            &format!("/v1/mitigations/{ID}"),
+            get(move || async move { Json(mitigation_detail) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    async fn run(api: &str, args: &[&str]) -> (Option<i32>, String, String) {
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+                .args(["--api", api, "--token", "wording-test-token"])
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    let (code, stdout, stderr) = run(&api, &["status"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains(&format!("Active Mitigations: 1 {WORDING}")),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = run(&api, &["mitigations", "list"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stdout.contains(&format!("active {WORDING}")), "{stdout}");
+
+    let (code, stdout, stderr) = run(&api, &["mitigations", "get", ID]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains(&format!("Status:         active {WORDING}")),
+        "{stdout}"
+    );
+
+    for args in [
+        vec!["--format", "json", "mitigations", "list"],
+        vec!["--format", "json", "mitigations", "get", ID],
+    ] {
+        let (code, stdout, stderr) = run(&api, &args).await;
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert!(!stdout.contains("not confirmed by the router"), "{stdout}");
+        let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let status = if printed.is_array() {
+            printed[0]["status"].clone()
+        } else {
+            printed["status"].clone()
+        };
+        assert_eq!(status, "active", "{stdout}");
+    }
+
+    server.abort();
+    let _ = server.await;
+}

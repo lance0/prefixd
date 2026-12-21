@@ -15,7 +15,7 @@ interface Pill {
 
 /** Committed is the speaker's Adj-RIB-Out for that peer, never router state. */
 export const DISPOSITION_LABEL: Record<ExportDisposition, Pill> = {
-  committed: { label: "Committed", tone: "success" },
+  committed: { label: "Sent to router", tone: "success" },
   withheld: { label: "Withheld", tone: "danger" },
   pending: { label: "Pending", tone: "warning" },
 }
@@ -28,7 +28,7 @@ function summary(evidence: BlackholeExportEvidence): Pill {
     case "observed":
       return evidence.warning
         ? { label: "Exported to no peer", tone: "danger" }
-        : { label: `Committed to ${evidence.counts.committed} of ${listed} Established peer${listed === 1 ? "" : "s"}`, tone: "success" }
+        : { label: `Sent to router: committed to ${evidence.counts.committed} of ${listed} Established peer${listed === 1 ? "" : "s"} (not confirmed by the router)`, tone: "success" }
     case "no_local_route":
       return { label: "No local route on the speaker", tone: "warning" }
     case "error":
@@ -143,7 +143,7 @@ export function ExportEvidenceCard({ evidence, now, kind = "blackhole" }: {
         )}
 
         <p className="text-xs text-muted-foreground">
-          Committed means the speaker placed the route in that peer&apos;s Adj-RIB-Out. BGP reports no receipt, so router enforcement is not verified here.
+          Committed means sent to the router: the speaker placed the route in that peer&apos;s Adj-RIB-Out. BGP reports no receipt, so it is not confirmed by the router and router enforcement is not verified here.
           {evidence.observed_at && <> Observed <time dateTime={evidence.observed_at} className="tabular-nums">{formatTime(evidence.observed_at, now)}</time>.</>}
         </p>
       </CardContent>

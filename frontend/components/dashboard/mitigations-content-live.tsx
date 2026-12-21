@@ -10,6 +10,7 @@ import { StatusBadge } from "@/components/dashboard/status-badge"
 import { OriginTag } from "@/components/dashboard/status-pill"
 import { DivertedIndicator, DiversionsUnknownNotice } from "@/components/dashboard/diverted-indicator"
 import { WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
+import { EvidenceLadder, mitigationRouterNote, speakerInventoryFromQuery } from "@/components/dashboard/evidence-ladder"
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -19,7 +20,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { useConfigInventory, useMitigations, usePops, useWithdrawalCache } from "@/hooks/use-api"
+import { useConfigInventory, useMitigations, usePops, useSpeakerRoutes, useWithdrawalCache } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useSingleWithdrawal, WITHDRAWAL_PENDING_NOTE } from "@/hooks/use-withdrawal"
 import {
@@ -272,6 +273,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   }
 
   const { data: mitigationsResp, error, isLoading, mutate } = useMitigations(listParams)
+  const speakerRoutes = useSpeakerRoutes()
+  const speakerEvidence = speakerInventoryFromQuery(speakerRoutes)
 
   const { data: inventory, error: inventoryError } = useConfigInventory()
   const { data: popInventory, error: popsError } = usePops()
@@ -1043,6 +1046,12 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                           <OriginTag origin={mitigation.origin_mode} />
                           <DivertedIndicator host={mitigation.victim_ip} scope={mitigation.vpn_scope?.identity ?? null} pop={mitigation.pop} />
                         </span>
+                        <div className="mt-1 space-y-1">
+                          {mitigationRouterNote(mitigation.status) && (
+                            <p className="text-xs text-muted-foreground">{mitigationRouterNote(mitigation.status)}</p>
+                          )}
+                          <EvidenceLadder mitigation={mitigation} speaker={speakerEvidence} compact />
+                        </div>
                       </TableCell>
                       <TableCell className="order-3 p-0 md:px-3 md:py-2">
                         <ActionBadge actionType={mitigation.action_type} rateBps={mitigation.rate_bps} dscp={mitigation.dscp} />

@@ -494,6 +494,14 @@ fn parse_reason(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+fn router_status_suffix(status: &str) -> &'static str {
+    if matches!(status, "active" | "escalated") {
+        " (sent to the router; not confirmed by the router)"
+    } else {
+        ""
+    }
+}
+
 /// Escape control characters for terminal output while keeping normal Unicode.
 fn human_text(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
@@ -1591,8 +1599,14 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
             }
             println!("Mode: {}", health.mode.as_deref().unwrap_or("unavailable"));
             match health.active_mitigations {
-                Some(count) => println!("Active Mitigations: {count}"),
-                None => println!("Active Mitigations: unavailable"),
+                Some(count) => println!(
+                    "Active Mitigations: {count}{}",
+                    router_status_suffix("active")
+                ),
+                None => println!(
+                    "Active Mitigations: unavailable{}",
+                    router_status_suffix("active")
+                ),
             }
             if let Some(speaker) = &health.speaker {
                 println!("Speaker: {}", speaker.backend);
@@ -1854,17 +1868,17 @@ async fn cmd_mitigations(
                     }
 
                     println!(
-                        "{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  MATCH",
+                        "{:<36}  {:<62}  {:<15}  {:<10}  {:<9}  {:<19}  MATCH",
                         "ID", "STATUS", "VICTIM_IP", "VECTOR", "ACTION", "EXPIRES"
                     );
-                    println!("{}", "-".repeat(120));
+                    println!("{}", "-".repeat(172));
 
                     for m in &resp.mitigations {
                         let expires = &m.expires_at[..19]; // Trim to datetime
                         println!(
-                            "{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  {}",
+                            "{:<36}  {:<62}  {:<15}  {:<10}  {:<9}  {:<19}  {}",
                             m.mitigation_id,
-                            m.status,
+                            format!("{}{}", m.status, router_status_suffix(&m.status)),
                             m.destination_label(),
                             m.vector,
                             if m.action_type == "mark" {
@@ -1902,7 +1916,11 @@ async fn cmd_mitigations(
                 }
                 OutputFormat::Table => {
                     println!("Mitigation ID:  {}", m.mitigation_id);
-                    println!("Status:         {}", m.status);
+                    println!(
+                        "Status:         {}{}",
+                        m.status,
+                        router_status_suffix(&m.status)
+                    );
                     println!("Victim IP:      {}", m.destination_label());
                     println!("Vector:         {}", m.vector);
                     println!("Action:         {}", m.action_type);
@@ -2761,6 +2779,20 @@ mod tests {
             32
         );
         assert_eq!(lines.last().unwrap(), "  and 8 more");
+    }
+
+    #[test]
+    fn active_status_wording_names_the_unconfirmed_router_evidence() {
+        assert_eq!(
+            router_status_suffix("active"),
+            " (sent to the router; not confirmed by the router)"
+        );
+        assert_eq!(
+            router_status_suffix("escalated"),
+            " (sent to the router; not confirmed by the router)"
+        );
+        assert_eq!(router_status_suffix("withdrawn"), "");
+        assert_eq!(router_status_suffix("expired"), "");
     }
 
     #[test]

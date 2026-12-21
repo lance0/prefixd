@@ -14,7 +14,7 @@ const mitigation: Mitigation = {
   created_at: "2026-10-18T11:59:00Z", updated_at: "2026-10-18T11:59:00Z",
   expires_at: "2026-10-18T12:00:45Z", withdrawn_at: null, withdrawal_pending: null,
   triggering_event_id: "event-1", last_event_id: "event-1", reason: "DNS flood detected",
-  acknowledged_at: null, acknowledged_by: null,
+  acknowledged_at: null, acknowledged_by: null, origin_mode: "enforced",
 }
 
 beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(now) })
@@ -61,7 +61,7 @@ describe("active mitigation worklist", () => {
     expect(third).not.toHaveTextContent(/dst |any/)
   })
 
-  it("shows actual reason, correlation, target, action and deadline with unobserved installation", () => {
+  it("shows actual reason, correlation, target, action and deadline with an evidence ladder", () => {
     render(<ActiveMitigationsMini mitigations={[{
       ...mitigation,
       correlation: { signal_group_id: "signal-1", source_count: 2, derived_confidence: 0.88, corroboration_met: true },
@@ -70,7 +70,10 @@ describe("active mitigation worklist", () => {
     expect(screen.getByText("DNS flood detected")).toBeInTheDocument()
     expect(screen.getByText(/2 sources · Confidence: 88%/)).toBeInTheDocument()
     expect(screen.getByText("discard")).toBeInTheDocument()
-    expect(screen.getByText("Unobserved")).toBeInTheDocument()
+    expect(screen.getByRole("list", { name: "Evidence ladder for 203.0.113.10" })).toBeInTheDocument()
+    expect(screen.getByText("Sent to the router")).toBeInTheDocument()
+    expect(screen.getByText("Not confirmed by the router")).toBeInTheDocument()
+    expect(screen.queryByText("Unobserved")).not.toBeInTheDocument()
     expect(screen.getByText("<1m")).toBeInTheDocument()
     expect(screen.getByText(/18 Oct,? 12:00:45 UTC/)).toBeInTheDocument()
     expect(screen.queryByText(/installed|enforced/i)).not.toBeInTheDocument()
@@ -111,7 +114,7 @@ describe("active mitigation worklist", () => {
     act(() => { vi.advanceTimersByTime(46_000) })
     expect(screen.getByText("Expiry due")).toBeInTheDocument()
     expect(screen.getByRole("link", { name: "203.0.113.10/32" })).toBeInTheDocument()
-    expect(screen.getByText("Unobserved")).toBeInTheDocument()
+    expect(screen.getByText("Not confirmed by the router")).toBeInTheDocument()
   })
 
   it("distinguishes loading from empty data", () => {

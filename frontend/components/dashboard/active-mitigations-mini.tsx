@@ -7,6 +7,7 @@ import { ActionBadge } from "./action-badge"
 import { compactDestinationPorts, destinationPortTitle } from "./flowspec-preview"
 import { OriginTag } from "./status-pill"
 import { WithdrawalPendingPill } from "./withdrawal-pending"
+import { EvidenceLadder, mitigationRouterNote, type SpeakerInventoryEvidence } from "./evidence-ladder"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import type { Mitigation } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
@@ -20,6 +21,7 @@ interface ActiveMitigationsMiniProps {
   error?: boolean
   hasMore?: boolean
   onRetry?: () => void
+  speakerEvidence?: SpeakerInventoryEvidence
 }
 
 export { formatTimeRemaining }
@@ -30,7 +32,7 @@ export function formatSourceCount(value?: number): string {
     : "Sources unavailable"
 }
 
-export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, hasMore, onRetry }: ActiveMitigationsMiniProps) {
+export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, hasMore, onRetry, speakerEvidence }: ActiveMitigationsMiniProps) {
   const { formatTime } = useTimeFormat()
   const [now, setNow] = useState<number | null>(null)
   useEffect(() => {
@@ -48,7 +50,7 @@ export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, 
       <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
         <div>
           <h2 id="active-mitigations-heading" className="text-sm font-semibold text-balance">Active mitigations</h2>
-          <p className="mt-0.5 text-sm text-muted-foreground text-pretty">Saved intent. Router installation is unobserved.</p>
+          <p className="mt-0.5 text-sm text-muted-foreground text-pretty">Saved intent. Each row shows stored, sent, observed and exported evidence; router enforcement is not confirmed by the router.</p>
         </div>
         <Link href="/mitigations?status=active" className="inline-flex items-center gap-1.5 rounded-sm text-sm font-medium text-primary hover:underline">View all<ArrowRight className="size-3.5" aria-hidden="true" /></Link>
       </div>
@@ -76,7 +78,7 @@ export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, 
                 <th scope="col" className="px-4 py-2.5 font-medium">Target</th>
                 <th scope="col" className="px-4 py-2.5 font-medium">Action</th>
                 <th scope="col" className="px-4 py-2.5 font-medium">Signal & reason</th>
-                <th scope="col" className="px-4 py-2.5 font-medium">Router installation</th>
+                <th scope="col" className="px-4 py-2.5 font-medium">Evidence</th>
                 <th scope="col" className="px-4 py-2.5 font-medium">Expires</th>
               </tr>
             </thead>
@@ -90,7 +92,7 @@ export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, 
                         dst {compactDestinationPorts(m.dst_ports)}
                       </span>
                     )}
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">{m.pop} · {m.status}<OriginTag origin={m.origin_mode} /><WithdrawalPendingPill pending={m.withdrawal_pending} now={now ?? Date.now()} /></div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">{m.pop} · {m.status}{mitigationRouterNote(m.status) ? ` — ${mitigationRouterNote(m.status)}` : ""}<OriginTag origin={m.origin_mode} /><WithdrawalPendingPill pending={m.withdrawal_pending} now={now ?? Date.now()} /></div>
                   </td>
                   <td className="px-4 align-top xl:py-4"><span className="mb-1 block text-xs text-muted-foreground xl:hidden">Action</span><ActionBadge actionType={m.action_type} rateBps={m.rate_bps} dscp={m.dscp} /></td>
                   <td className="col-span-2 row-start-2 px-4 align-top xl:w-1/3 xl:py-4">
@@ -98,7 +100,7 @@ export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, 
                     <p className="mt-1 line-clamp-2 text-muted-foreground text-pretty">{m.reason.trim() || "Reason unavailable"}</p>
                     <div className="mt-1 text-xs text-muted-foreground tabular-nums">{formatSourceCount(m.correlation?.source_count)} · Confidence: {formatConfidence(m.correlation?.derived_confidence)}</div>
                   </td>
-                  <td className="px-4 align-top xl:py-4"><span className="mb-1 block text-xs text-muted-foreground xl:hidden">Router installation</span><span className="text-muted-foreground">Unobserved</span></td>
+                  <td className="px-4 align-top xl:py-4"><span className="mb-1 block text-xs text-muted-foreground xl:hidden">Evidence</span><EvidenceLadder mitigation={m} speaker={speakerEvidence} compact /></td>
                   <td className="col-span-2 px-4 align-top xl:py-4">
                     <span className="mb-1 block text-xs text-muted-foreground xl:hidden">Expires</span>
                     <div className="font-medium tabular-nums">{now === null ? "Calculating…" : formatTimeRemaining(m.expires_at, now)}</div>
