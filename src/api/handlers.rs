@@ -127,7 +127,7 @@ use crate::domain::{
     MitigationStatus, PacketLengthRange, PortCoverage, TcpFlagsMatch, find_mitigation_owner,
     mitigation_rule, validate_confidence, validate_top_src_ports,
 };
-use crate::error::{GuardrailError, PrefixdError};
+use crate::error::{ApiErrorCode, GuardrailError, PrefixdError};
 use crate::fence::Turn;
 use crate::guardrails::Guardrails;
 use crate::observability::CreationActor;
@@ -571,16 +571,57 @@ pub struct EventsListResponse {
     has_more: bool,
 }
 
-#[derive(Serialize, ToSchema)]
+#[derive(Debug, Serialize, ToSchema)]
 pub struct ErrorResponse {
-    /// Error message
+    /// Stable machine-readable error code
+    code: ApiErrorCode,
+    /// Human-readable error message
     error: String,
+    /// Optional bounded context for the error
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
     /// Retry after seconds (for rate limiting)
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_seconds: Option<u32>,
     /// Stored result of a duplicate ban; IDs prove local intent, not enforcement.
     #[serde(skip_serializing_if = "Option::is_none")]
     event_outcome: Option<EventOutcomeRecord>,
+}
+
+impl ErrorResponse {
+    pub(crate) fn new(code: ApiErrorCode, error: impl Into<String>) -> Self {
+        Self {
+            code,
+            error: error.into(),
+            details: None,
+            retry_after_seconds: None,
+            event_outcome: None,
+        }
+    }
+
+    pub(crate) fn with_retry_after_seconds(mut self, retry_after_seconds: u32) -> Self {
+        self.retry_after_seconds = Some(retry_after_seconds);
+        self
+    }
+
+    pub(crate) fn with_event_outcome(mut self, event_outcome: EventOutcomeRecord) -> Self {
+        self.event_outcome = Some(event_outcome);
+        self
+    }
+
+    pub(crate) fn from_error(error: &PrefixdError) -> Self {
+        let mut body = Self::new(error.code(), error.public_message());
+        if let PrefixdError::DuplicateEvent { outcome, .. } = error {
+            body = body.with_event_outcome(outcome.clone());
+        }
+        if let PrefixdError::RateLimited {
+            retry_after_seconds,
+        } = error
+        {
+            body = body.with_retry_after_seconds(*retry_after_seconds);
+        }
+        body
+    }
 }
 
 // Request types
@@ -1060,7 +1101,7 @@ async fn persist_new_mitigation(
                 Err(error) => match turn.refuse(error) {
                     // The row is committed. It is still active, or the
                     // controller that took over settles its retirement.
-                    PrefixdError::Standby => {
+                    PrefixdError::Standby | PrefixdError::FenceLost => {
                         return Ok(Some(AnnouncementOutcome::Unconfirmed));
                     }
                     error => {
@@ -1360,7 +1401,9 @@ fn unban_answer(
 /// A failed read is not an empty one: the sender retries the 503. Refusals and
 /// standby keep their own answer.
 fn unban_storage_error(grant: &crate::api::auth::SourceGrant, error: PrefixdError) -> AppError {
-    if error.status_code().is_client_error() || matches!(error, PrefixdError::Standby) {
+    if error.status_code().is_client_error()
+        || matches!(error, PrefixdError::Standby | PrefixdError::FenceLost)
+    {
         return AppError(error);
     }
     tracing::warn!(%error, source = %grant.source(), "detector unban storage access failed");
@@ -3097,6 +3140,7 @@ async fn admit_ban(
         let error = match (error, &trace.retired) {
             (
                 PrefixdError::Standby
+                | PrefixdError::FenceLost
                 | PrefixdError::AutomationPaused
                 | PrefixdError::AutomationChanged
                 | PrefixdError::BanAdmissionChanged,
@@ -4626,7 +4670,7 @@ pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
 /// the error text.
 pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
     match error {
-        PrefixdError::Standby | PrefixdError::DatabaseBudgetExceeded => {}
+        PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::DatabaseBudgetExceeded => {}
         PrefixdError::Database(_) => log_database_error(error, context),
         _ => tracing::error!(error = %error, %context, "request failed"),
     }
@@ -4644,19 +4688,7 @@ impl IntoResponse for AppError {
     fn into_response(self) -> axum::response::Response {
         let status = self.0.status_code();
         log_database_error(&self.0, "request");
-        let body = Json(ErrorResponse {
-            error: self.0.public_message(),
-            event_outcome: match &self.0 {
-                PrefixdError::DuplicateEvent { outcome, .. } => Some(outcome.clone()),
-                _ => None,
-            },
-            retry_after_seconds: match &self.0 {
-                PrefixdError::RateLimited {
-                    retry_after_seconds,
-                } => Some(*retry_after_seconds),
-                _ => None,
-            },
-        });
+        let body = Json(ErrorResponse::from_error(&self.0));
         (status, body).into_response()
     }
 }
@@ -4684,6 +4716,37 @@ mod error_response_tests {
             let mapped = ban_storage_error(error);
             assert_eq!(mapped.status_code().as_u16(), status, "{name}");
             assert!(!mapped.public_message().contains("bad row"), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn seeded_database_secret_never_appears_in_error_or_details() {
+        let secret = "postgres://seed-user:seed-password@db.example/prefixd?password=seed-canary";
+        for (error, expected_code) in [
+            (
+                PrefixdError::Database(sqlx::Error::Protocol(secret.into())),
+                "internal_error",
+            ),
+            (
+                PrefixdError::WithdrawalCommitUnknown(sqlx::Error::Protocol(secret.into())),
+                "withdrawal_unknown",
+            ),
+        ] {
+            let response = AppError(error).into_response();
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], expected_code, "{text}");
+            assert_eq!(
+                body["error"],
+                "The database could not complete the request; check the current state before retrying."
+            );
+            assert!(body.get("details").is_none(), "{text}");
+            for fragment in ["seed-user", "seed-password", "seed-canary", "postgres://"] {
+                assert!(!text.contains(fragment), "{fragment} leaked in {text}");
+            }
         }
     }
 
@@ -9073,7 +9136,7 @@ mod unban_hold_tests {
         drop(guard);
         assert!(matches!(
             request.await,
-            Err(AppError(PrefixdError::Standby))
+            Err(AppError(PrefixdError::FenceLost))
         ));
         let after = only_row(&f).await;
         assert_eq!(after.expires_at, before.expires_at);
@@ -9597,7 +9660,7 @@ mod unban_hold_tests {
             };
             assert!(matches!(
                 request.await.unwrap(),
-                Err(AppError(PrefixdError::Standby))
+                Err(AppError(PrefixdError::FenceLost))
             ));
             assert!(f.state.fence.is_active());
             assert_eq!(stored(&f, row.mitigation_id).await, row);
@@ -9715,7 +9778,7 @@ mod unban_hold_tests {
                     pause.release.notify_one();
                     let answer = stale.await.unwrap();
                     assert!(
-                        matches!(answer, Err(AppError(PrefixdError::Standby))),
+                        matches!(answer, Err(AppError(PrefixdError::FenceLost))),
                         "{case}: {:?}",
                         answer.map(|(status, _)| status).map_err(|AppError(e)| e)
                     );
@@ -9777,7 +9840,7 @@ mod unban_hold_tests {
                         tokio::time::resume();
                     }
                     assert!(
-                        matches!(answer, Err(AppError(PrefixdError::Standby))),
+                        matches!(answer, Err(AppError(PrefixdError::FenceLost))),
                         "{case}: {:?}",
                         answer.map(|(status, _)| status).map_err(|AppError(e)| e)
                     );
@@ -9829,7 +9892,7 @@ mod unban_hold_tests {
                 };
                 let answer = request.await.unwrap();
                 assert!(
-                    matches!(answer, Err(AppError(PrefixdError::Standby))),
+                    matches!(answer, Err(AppError(PrefixdError::FenceLost))),
                     "during audit {during_audit}, regained {regained}"
                 );
                 let audited = audit(&f).await.iter().any(|entry| entry.action == "reject");

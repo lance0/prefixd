@@ -1089,7 +1089,7 @@ mod deadlines {
                     .map(drop)
             };
             assert!(
-                matches!(outcome, Err(PrefixdError::Standby)),
+                matches!(outcome, Err(PrefixdError::FenceLost)),
                 "{kind}: {outcome:?}"
             );
             assert_eq!(

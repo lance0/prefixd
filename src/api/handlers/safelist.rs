@@ -110,7 +110,9 @@ async fn record_covered_mitigations(
         Err(error) => {
             if !matches!(
                 error,
-                PrefixdError::DatabaseBudgetExceeded | PrefixdError::Standby
+                PrefixdError::DatabaseBudgetExceeded
+                    | PrefixdError::Standby
+                    | PrefixdError::FenceLost
             ) {
                 tracing::error!(target: "prefixd::api::handlers", %prefix, error = %error,
                     "overlapping mitigation lookup failed after safelist add; nothing withdrawn");
@@ -193,7 +195,9 @@ async fn record_covered_mitigations(
         Err(error) => {
             if !matches!(
                 error,
-                PrefixdError::DatabaseBudgetExceeded | PrefixdError::Standby
+                PrefixdError::DatabaseBudgetExceeded
+                    | PrefixdError::Standby
+                    | PrefixdError::FenceLost
             ) {
                 tracing::error!(target: "prefixd::api::handlers", %prefix, error = %error,
                     "failed to record safelisted withdrawals");
@@ -250,7 +254,9 @@ async fn finish_recorded_mitigations(
                             Err(error) => {
                                 if !matches!(
                                     error,
-                                    PrefixdError::DatabaseBudgetExceeded | PrefixdError::Standby
+                                    PrefixdError::DatabaseBudgetExceeded
+                                        | PrefixdError::Standby
+                                        | PrefixdError::FenceLost
                                 ) {
                                     tracing::error!(target: "prefixd::api::handlers",
                                         mitigation_id = %request.mitigation_id, error = %error,
@@ -360,7 +366,7 @@ pub async fn add_safelist(
             )
             .await
         {
-            if matches!(error, PrefixdError::Standby) {
+            if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {
                 return Err(error.status_code());
             }
             super::log_server_error(&error, "add_safelist");
@@ -428,7 +434,7 @@ pub async fn remove_safelist(
         .remove_safelist_fenced(&prefix, &operator_id, turn.held())
         .await
         .map_err(|error| {
-            if matches!(error, PrefixdError::Standby) {
+            if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {
                 return error.status_code();
             }
             super::log_server_error(&error, "remove_safelist");

@@ -5026,16 +5026,26 @@ The response body is a markdown document suitable for pasting into Slack, email,
 
 ## Error Responses
 
-Structured errors follow this format:
+Standard `ErrorResponse` bodies follow this flat format:
 
 ```json
 {
-  "error": "destination prefix must be /32",
-  "retry_after_seconds": null
+  "code": "validation_failed",
+  "error": "invalid request: destination prefix must be /32",
+  "details": {"field": "destination"}
 }
 ```
 
-`retry_after_seconds` is only present for rate-limit responses.
+`code` is a required stable snake_case value from the [error codes](#error-codes)
+table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
+allowlisted message; clients branch on `code`, not on `error` text. `details` is
+optional bounded context. `retry_after_seconds` is present for rate limiting
+and `event_outcome` for a duplicate ban; withdrawal routes also carry
+`withdrawal` and retain their documented body. Route-specific shapes documented
+on other endpoints (for example batch-item results, config validation lists,
+the scrubber API and admission previews) keep their fields until their own
+migration; boundary rejections (malformed JSON, query/path/body rejection,
+body limits, unknown routes and wrong methods) use this standard shape.
 
 When the database could not complete a request, `error` is the fixed message:
 
@@ -5045,22 +5055,107 @@ The database could not complete the request; check the current state before retr
 
 The database's own error text stays in the controller log. Check current mitigations, events and audit entries before retrying. Per-item errors in batch event, Alertmanager and webhook responses use the same fixed message. The admission preview and scrubber API keep their own fixed messages for failures they hide.
 
-Some handlers intentionally return status-only errors (no JSON body), especially for simple auth/CRUD failures.
+### Error codes
 
-### Common Error Codes
+Every code below has one HTTP status from `ApiErrorCode::status()`. Codes are
+never reused; adding a code is additive. `standby` means no active controller
+holds the POP fence; `fence_lost` means a request's fence tenure ended during
+work and may be retried against the active controller.
 
-| Status | Description |
-|--------|-------------|
-| 400 | Invalid request payload or validation failure |
-| 401 | Missing or invalid authentication, including an unknown, malformed, revoked or expired API token, or a session that ended before a new operator, password or API token was saved. A missing credential is refused before the body is read, except on password sign-in and webhook routes |
-| 403 | Insufficient permissions, an API token bound to another POP, an ingest token outside the ingest routes, or an ingest request claiming a source its credential is not bound to |
-| 404 | Resource not found |
-| 408 | The request body took more than 30 seconds to arrive, starting when the controller first read it; nothing was accepted |
-| 409 | Conflict (duplicate resource/event) |
-| 422 | Guardrail rejection |
-| 429 | Too many requests (includes `retry_after_seconds`) |
-| 500 | Internal server error |
-| 503 | Service unavailable, including a standby controller and an unreadable token store |
+| Code | HTTP | Meaning |
+|------|------|---------|
+| `validation_failed` | 400 | Invalid request, field, filter, cursor, date, scope or body value |
+| `invalid_reason` | 400 | Withdrawal reason is blank, contains NUL or exceeds 1,024 bytes |
+| `mitigation_not_active` | 400 | Withdrawal targeted a mitigation that is not active |
+| `malformed_json` | 400 | Request body is not valid JSON |
+| `invalid_body` | 422 | JSON body does not match the schema or has missing/unknown fields |
+| `config_invalid` | 422 | Configuration reload file is missing or invalid |
+| `invalid_action` | 422 | FlowSpec action is invalid |
+| `ttl_required` | 422 | TTL is required but absent |
+| `ttl_out_of_bounds` | 422 | TTL is outside configured bounds |
+| `lifetime_cap_exceeded` | 422 | Total FlowSpec lifetime exceeds the cap |
+| `prefix_length_violation` | 422 | Destination prefix length violates bounds |
+| `safelisted` | 422 | Target overlaps the safelist |
+| `not_owned` | 422 | Target is not owned by an inventory customer |
+| `too_many_ports` | 422 | Destination port list exceeds the limit |
+| `too_many_source_ports` | 422 | Source port list exceeds the limit |
+| `invalid_match` | 422 | FlowSpec match is invalid |
+| `fragment_match_not_allowed` | 422 | Fragment matching is disabled |
+| `packet_length_match_not_allowed` | 422 | Packet-length matching is disabled |
+| `tcp_flags_match_not_allowed` | 422 | TCP flags matching is disabled |
+| `quota_exceeded` | 422 | Active mitigation quota is full |
+| `new_mitigation_rate_exceeded` | 422 | Creation-rate limit is exceeded |
+| `src_prefix_not_allowed` | 422 | Source-prefix matching is disabled |
+| `detector_prefix_not_allowed` | 422 | Detector prefix matching is disabled |
+| `detector_prefix_source_not_allowed` | 422 | Detector source is not prefix-allowlisted |
+| `prefix_match_requires_ports` | 422 | Prefix rule lacks a required protocol/port match |
+| `prefix_blackhole_not_allowed` | 422 | Prefix event selected a blackhole action |
+| `no_allowed_ports` | 422 | No allowed ports for the service |
+| `destination_ports_required` | 422 | UDP/TCP discard requires destination ports |
+| `blackhole_disabled` | 422 | Blackhole mitigation is disabled |
+| `invalid_blackhole` | 422 | Blackhole request is refused |
+| `blackhole_source_not_allowed` | 422 | Source is not blackhole-allowlisted |
+| `unsupported_flowspec_scope` | 422 | Speaker does not support the FlowSpec family |
+| `no_playbook_found` | 422 | No playbook matched the event vector |
+| `request_body_timeout` | 408 | Request body exceeded the 30-second read limit |
+| `payload_too_large` | 413 | Request body exceeded the size limit |
+| `unsupported_media_type` | 415 | Request does not use a JSON content type |
+| `rate_limited` | 429 | Request was rate limited; includes `retry_after_seconds` |
+| `route_not_found` | 404 | Unknown route |
+| `not_found` | 404 | Resource was not found |
+| `method_not_allowed` | 405 | HTTP method is not allowed for the route |
+| `authentication_required` | 401 | Missing credential or session |
+| `invalid_credentials` | 401 | Password sign-in credentials are invalid |
+| `invalid_token` | 401 | API token is malformed or unknown |
+| `token_revoked` | 401 | API token was revoked |
+| `token_expired` | 401 | API token expired |
+| `ambiguous_authorization` | 401 | More than one Bearer Authorization header was sent |
+| `webhook_signature_invalid` | 401 | Webhook HMAC header is missing or invalid |
+| `session_ended` | 401 | Session ended after an account or credential change |
+| `forbidden` | 403 | Authenticated principal lacks permission |
+| `session_required` | 403 | Route requires a signed-in session |
+| `ingest_token_forbidden` | 403 | Ingest token was used outside ingest routes |
+| `token_pop_mismatch` | 403 | API token is bound to another POP |
+| `source_not_bound` | 403 | Ingest credential is not bound to the claimed source |
+| `login_disabled` | 403 | Password login is disabled in auth mode `none` |
+| `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
+| `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
+| `internal_error` | 500 | Unexpected internal error or unreadable stored row |
+| `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
+| `storage_unavailable` | 503 | Database could not complete the request; fixed message |
+| `lookup_unavailable` | 503 | Required read, lookup or safety check was unavailable |
+| `standby` | 503 | Controller is standby; another controller holds the fence |
+| `fence_lost` | 503 | Request's fence tenure ended during work |
+| `shutting_down` | 503 | Controller is shutting down |
+| `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
+| `automation_changed` | 503 | Automation pause/resume raced a ban; resend event |
+| `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
+| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; resend is safe |
+| `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
+| `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
+| `conflict_active_mitigation` | 409 | Active owner or mitigation already exists |
+| `conflict_pending_withdrawal` | 409 | Pending withdrawal blocks the route |
+| `automation_paused` | 409 | Automatic mitigations are paused at this POP |
+| `conflict_untracked_route` | 409 | Untracked local route or injection-owner mismatch |
+| `retired_at_admission` | 409 | Speaker refused add and the row was retired locally |
+| `conflict_dry_run_owner` | 409 | Dry-run simulation owns the FlowSpec match |
+| `conflict_manual_marking` | 409 | Manual marking intent cannot be extended by a detector |
+| `conflict_wrong_pop` | 409 | Resource or event belongs to another POP |
+| `conflict_ban_admission_unknown` | 409 | Historical ban admission outcome is unknown |
+| `conflict_ownership_changed` | 409 | Ownership or inventory ownership changed |
+| `conflict_speaker_target` | 409 | Speaker target ownership is missing or mismatched |
+| `conflict_unban_state` | 409 | Unban replay or target state mismatched |
+| `conflict_withdrawal_state` | 409 | Withdrawal intent or completion state mismatched |
+| `conflict_lifetime_state` | 409 | Lifetime extension is ineligible or changed |
+| `conflict_source_scope` | 409 | Persisted VPN source scope is missing or differs |
+| `conflict_pair_overlap` | 409 | Victim/source overlaps live or pending intent |
+| `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
+| `conflict_resource_exists` | 409 | Username, token name or identity already exists |
+| `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
+
+OIDC browser routes return `303` redirects with `sso_error` values rather than
+a JSON error body. Batch, adapter and withdrawal result envelopes keep their
+documented per-item fields; those migrations and consumer updates follow.
 
 ### Request body timeout
 
@@ -5070,7 +5165,7 @@ API token, that is after authorization, so a slow lookup uses none of it. After 
 seconds, the request gets `408` with a fixed body:
 
 ```json
-{"error": "request body timed out"}
+{"code": "request_body_timeout", "error": "request body timed out"}
 ```
 
 Nothing was accepted, so it is safe to send the same request again. Detectors should
@@ -5286,6 +5381,7 @@ instead. Other routes return:
 
 ```json
 {
+  "code": "rate_limited",
   "error": "rate_limited",
   "retry_after_seconds": 5
 }

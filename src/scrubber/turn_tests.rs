@@ -81,7 +81,7 @@ async fn a_request_that_waited_out_its_turn_reads_nothing() {
                 drop(guard);
                 let outcome = running.await;
                 assert!(
-                    matches!(outcome, Err(PrefixdError::Standby)),
+                    matches!(outcome, Err(PrefixdError::FenceLost)),
                     "{case}: {outcome:?}"
                 );
                 assert!(repo.on_safelist_read.lock().unwrap().is_some(), "{case}");
@@ -106,7 +106,7 @@ async fn an_enforced_request_needs_the_turn_of_the_last_pass() {
             let guard = state.mitigation_lock.lock().await;
             let outcome = act(&state, &request, op).now_or_never();
             assert!(
-                matches!(outcome, Some(Err(PrefixdError::Standby))),
+                matches!(outcome, Some(Err(PrefixdError::FenceLost))),
                 "{op}, {recorded:?}: {outcome:?}"
             );
             drop(guard);
@@ -147,7 +147,7 @@ async fn a_withdrawal_read_in_an_ended_turn_is_not_answered() {
                 .withdraw(&state, id, "admin", "operator withdrawal".into())
                 .await;
             assert!(
-                matches!(outcome, Err(PrefixdError::Standby)),
+                matches!(outcome, Err(PrefixdError::FenceLost)),
                 "{case}: {outcome:?}"
             );
             assert_eq!(told(&mut feed), 0, "{case}");
@@ -182,7 +182,7 @@ async fn a_creation_refused_in_an_ended_turn_is_not_answered() {
                 let error = state.scrubber.create(&state, &request, "admin").await;
                 let error = error.unwrap_err();
                 assert_eq!(
-                    matches!(error, PrefixdError::Standby),
+                    matches!(error, PrefixdError::FenceLost),
                     lost,
                     "{case}: {error}"
                 );
@@ -252,7 +252,7 @@ async fn an_admission_stored_as_its_turn_ended_goes_no_further() {
             *repo.after_admission.lock().unwrap() = Some(Box::new(end(&state, regained)));
             let outcome = state.scrubber.create(&state, &request, "admin").await;
             assert!(
-                matches!(outcome, Err(PrefixdError::Standby)),
+                matches!(outcome, Err(PrefixdError::FenceLost)),
                 "{case}: {outcome:?}"
             );
             assert_eq!(audits(&repo).await, 1, "{case}: the row is stored");
@@ -286,7 +286,7 @@ async fn a_pass_that_lost_its_turn_in_an_audit_writes_no_other() {
         let deadline = Instant::now() + EXPORT_BUDGET;
         let outcome = state.scrubber.pass(&state, probes, deadline).await;
         assert_eq!(
-            matches!(outcome, Err(PrefixdError::Standby)),
+            matches!(outcome, Err(PrefixdError::FenceLost)),
             lost,
             "{outcome:?}"
         );
@@ -307,7 +307,7 @@ async fn an_admission_that_outlived_its_turn_stores_and_sends_nothing() {
             *repo.before_admission_commit.lock().unwrap() = Some(Box::new(end(&state, regained)));
             let outcome = state.scrubber.create(&state, &request, "admin").await;
             assert!(
-                matches!(outcome, Err(PrefixdError::Standby)),
+                matches!(outcome, Err(PrefixdError::FenceLost)),
                 "{case}: {outcome:?}"
             );
             assert_eq!(audits(&repo).await, 0, "{case}");
@@ -377,7 +377,7 @@ async fn a_pass_that_waited_out_its_turn_writes_nothing() {
         drop(guard);
         let outcome = running.await;
         assert_eq!(
-            matches!(outcome, Err(PrefixdError::Standby)),
+            matches!(outcome, Err(PrefixdError::FenceLost)),
             lost,
             "{outcome:?}"
         );
@@ -407,7 +407,7 @@ async fn a_pass_that_waited_for_the_inventory_rechecks_its_turn() {
         drop(guard);
         let outcome = running.await;
         assert_eq!(
-            matches!(outcome, Err(PrefixdError::Standby)),
+            matches!(outcome, Err(PrefixdError::FenceLost)),
             lost,
             "{outcome:?}"
         );
@@ -457,7 +457,7 @@ async fn an_add_whose_save_was_refused_is_drained_by_the_next_owner() {
         ));
         let outcome = state.scrubber.create(state, &request, "admin").await;
         assert!(
-            matches!(outcome, Err(PrefixdError::Standby)),
+            matches!(outcome, Err(PrefixdError::FenceLost)),
             "{takeover}: {outcome:?}"
         );
         let rows = repo.list_diversions(&state.settings.pop).await.unwrap();
@@ -521,7 +521,7 @@ async fn a_delete_whose_save_was_refused_is_repeated_by_the_next_owner() {
             ));
             let outcome = withdraw(actor, reason).await;
             assert!(
-                matches!(outcome, Err(PrefixdError::Standby)),
+                matches!(outcome, Err(PrefixdError::FenceLost)),
                 "{case}: {outcome:?}"
             );
             assert_eq!(told(&mut feed), 0, "{case}");
@@ -719,7 +719,7 @@ async fn a_save_that_outlived_its_turn_stops_the_pass_for_every_row() {
                 assert_ne!(calls.load(SeqCst), usize::MAX, "{case}: no such save");
                 if ended.is_some() {
                     assert!(
-                        matches!(outcome, Err(PrefixdError::Standby)),
+                        matches!(outcome, Err(PrefixdError::FenceLost)),
                         "{case}: {outcome:?}"
                     );
                     assert_eq!(fake.writes.load(SeqCst), calls.load(SeqCst), "{case}");
@@ -832,7 +832,7 @@ async fn a_turn_that_ends_in_any_call_ends_the_operation() {
                 let seen = seen.lock().unwrap().take();
                 assert!(seen.is_some(), "{case}: no such call");
                 assert!(
-                    matches!(outcome, Err(PrefixdError::Standby)),
+                    matches!(outcome, Err(PrefixdError::FenceLost)),
                     "{case}: {outcome:?}"
                 );
                 let done = (fake.writes.load(SeqCst), audits(&repo).await);
@@ -907,7 +907,7 @@ async fn a_turn_that_ends_in_a_deciding_read_calls_no_speaker() {
                 assert_eq!(calls(fake) == seen, lost, "{case}: speaker calls");
                 assert_eq!(told(&mut feed) == 0, lost, "{case}");
                 assert_eq!(
-                    matches!(outcome, Err(PrefixdError::Standby)),
+                    matches!(outcome, Err(PrefixdError::FenceLost)),
                     lost,
                     "{case}: {outcome:?}"
                 );
@@ -1001,7 +1001,7 @@ async fn an_ended_turn_neither_arms_nor_refuses_a_profile() {
             let outcome = state.scrubber.arm(&state, "a", "fixture-v1", "admin").await;
             assert!(
                 match &outcome {
-                    Err(PrefixdError::Standby) => lost,
+                    Err(PrefixdError::FenceLost) => lost,
                     Err(PrefixdError::Conflict(_)) =>
                         !lost && matches!(result, "outstanding" | "held"),
                     Err(PrefixdError::Internal(_)) => !lost && result == "error",
@@ -1059,7 +1059,7 @@ async fn a_guarded_add_standby_stops_the_pass_before_another_row_and_latches_all
     ));
     fake.standby_add.store(true, SeqCst);
     let outcome = pass(&state).await;
-    assert!(matches!(outcome, Err(PrefixdError::Standby)));
+    assert!(matches!(outcome, Err(PrefixdError::FenceLost)));
     assert_eq!(
         fake.added.lock().unwrap().len(),
         1,
@@ -1600,7 +1600,7 @@ async fn a_failed_add_in_an_ended_turn_stops_before_readback_and_exports() {
         }),
     ));
     let outcome = pass(&state).await;
-    assert!(matches!(outcome, Err(PrefixdError::Standby)));
+    assert!(matches!(outcome, Err(PrefixdError::FenceLost)));
     assert_eq!(
         fake.reads.load(SeqCst),
         reads + 1,
@@ -1648,7 +1648,7 @@ async fn a_failed_renewal_in_an_ended_turn_stops_before_readback_and_exports() {
         }),
     ));
     let outcome = pass(&state).await;
-    assert!(matches!(outcome, Err(PrefixdError::Standby)));
+    assert!(matches!(outcome, Err(PrefixdError::FenceLost)));
     assert_eq!(
         fake.reads.load(SeqCst),
         reads + 1,

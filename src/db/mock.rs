@@ -3780,7 +3780,7 @@ mod unban_plan_tests {
                 .await
                 .err(),
         ] {
-            assert!(matches!(error, Some(PrefixdError::Standby)), "{error:?}");
+            assert!(matches!(error, Some(PrefixdError::FenceLost)), "{error:?}");
         }
         assert_eq!(repo.count_open_groups().await.unwrap(), 1);
         assert!(repo.list_signal_group_events(id).await.unwrap().is_empty());
@@ -3929,7 +3929,7 @@ mod unban_plan_tests {
                 .begin_unban_plan(&event, POP, &[], &[], &[], event.ingested_at, Some(&guard))
                 .await;
             if recorded {
-                assert!(matches!(outcome, Err(PrefixdError::Standby)));
+                assert!(matches!(outcome, Err(PrefixdError::FenceLost)));
             } else {
                 outcome.unwrap().committed();
             }

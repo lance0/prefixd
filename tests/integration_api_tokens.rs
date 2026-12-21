@@ -979,7 +979,8 @@ async fn unknown_paths_ignore_cookies_during_a_session_store_outage() {
                         StatusCode::NOT_FOUND,
                         "{mode:?} {method} {path}: {body}"
                     );
-                    assert!(body.is_empty(), "{body}");
+                    let error: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(error["code"], "route_not_found", "{body}");
                     assert!(!response_headers.contains_key("set-cookie"));
                     assert_eq!(response_headers["cache-control"], "no-store");
                 }
@@ -1024,7 +1025,10 @@ async fn a_token_store_outage_is_503_not_401() {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
             assert_eq!(
                 serde_json::from_str::<Value>(&body).unwrap(),
-                json!({"error": "credential store unavailable; retry"}),
+                json!({
+                    "code": "lookup_unavailable",
+                    "error": "credential store unavailable; retry"
+                }),
                 "{path} must not expose operational detail"
             );
             assert!(!body.contains(&token[8..]));

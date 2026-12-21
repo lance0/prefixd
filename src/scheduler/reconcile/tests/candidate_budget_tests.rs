@@ -484,7 +484,7 @@ async fn queued_orphan_stops_before_ledger_reads_after_fence_takeover() {
     let error = pass.await.unwrap_err();
     assert!(matches!(
         error.downcast_ref::<PrefixdError>(),
-        Some(PrefixdError::Standby)
+        Some(PrefixdError::FenceLost)
     ));
     assert_eq!(repo.lifecycle_read_counts(), counts);
     assert_eq!(speaker.all_deletes(), 0);

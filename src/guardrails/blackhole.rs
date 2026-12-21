@@ -663,7 +663,7 @@ async fn admit_blackhole_with(
                     Err(error) => match turn.refuse(error) {
                         // The row is committed. It is still active, or the
                         // controller that took over settles its retirement.
-                        PrefixdError::Standby => {
+                        PrefixdError::Standby | PrefixdError::FenceLost => {
                             return Ok(BlackholeAdmission {
                                 mitigation,
                                 unconfirmed: true,

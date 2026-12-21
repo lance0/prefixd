@@ -1124,7 +1124,10 @@ mod tests {
         state.fence.set(false);
         state.fence.set(true);
         drop(held);
-        assert!(matches!(running.await.unwrap(), Err(PrefixdError::Standby)));
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(PrefixdError::FenceLost)
+        ));
         assert_eq!(
             repo.get_mitigation(id).await.unwrap().unwrap().updated_at,
             m.updated_at

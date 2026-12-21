@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **API error bodies now carry `code`.** `ErrorResponse` responses add a
+  required snake_case `code` (and optional `details`) alongside the existing
+  `error`, `retry_after_seconds` and `event_outcome` fields. The change is
+  additive for callers that already parse those fields; callers may begin
+  branching on `code`. Boundary rejections such as malformed JSON, unknown
+  routes, wrong methods, oversized bodies, body timeouts and rate limiting now
+  return the same JSON shape instead of an empty or plain-text body. Withdrawal,
+  config-validation, scrubber, speaker and batch-item shapes keep their fields
+  for now; see [Error Responses](docs/reference/api.md#error-responses) and
+  [ADR 040](docs/adr/040-api-error-codes.md).
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
@@ -162,6 +172,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **API errors carry stable machine-readable codes.** `ErrorResponse` gains a
+  required `code` from the OpenAPI `ApiErrorCode` enum and optional `details`;
+  `PrefixdError` maps every variant to the same status table, `standby` and
+  `fence_lost` are distinct `503` codes, and malformed JSON, unknown routes,
+  wrong methods, body limits, body timeouts and rate limits use the JSON
+  boundary shape. See [Error Responses](docs/reference/api.md#error-responses).
 - The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
   for migrating releases. It checks for lost withdrawals, detector event IDs,
   token revocations and automation pauses when restoring a backup.

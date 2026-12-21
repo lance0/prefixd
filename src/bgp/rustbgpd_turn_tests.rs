@@ -373,7 +373,7 @@ async fn no_mutation_starts_without_a_live_turn_and_lifetime() {
                 assert_eq!(result.is_err(), end.stops(op), "{case}: {result:?}");
                 assert_eq!(daemon.sent().len(), usize::from(!end.stops(op)), "{case}");
                 if matches!(end, End::Lost | End::Regained) {
-                    assert!(matches!(result, Err(PrefixdError::Standby)), "{case}");
+                    assert!(matches!(result, Err(PrefixdError::FenceLost)), "{case}");
                 }
             }
         }

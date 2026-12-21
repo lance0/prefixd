@@ -123,7 +123,7 @@ impl ControllerFence {
             if current == Some(epoch) {
                 Ok(())
             } else {
-                Err(PrefixdError::Standby)
+                Err(PrefixdError::FenceLost)
             }
         })
     }
@@ -174,7 +174,7 @@ impl ControllerFence {
 }
 
 impl Turn {
-    /// `Standby` once the fence was lost, even if this controller holds it again.
+    /// `FenceLost` once the fence was lost, even if this controller holds it again.
     pub fn ensure(&self) -> Result<()> {
         self.fence.ensure_epoch(self.epoch)
     }
@@ -182,13 +182,13 @@ impl Turn {
     /// Also refuses a turn of another fence, whose equal epoch proves nothing.
     pub fn ensure_for(&self, expected: &Arc<ControllerFence>) -> Result<()> {
         if !Arc::ptr_eq(&self.fence, expected) {
-            return Err(PrefixdError::Standby);
+            return Err(PrefixdError::FenceLost);
         }
         self.ensure()
     }
 
     /// What to answer for a failed decision. A refusal read in a turn that
-    /// ended is not this controller's to give, so it becomes `Standby`. A
+    /// ended is not this controller's to give, so it becomes `FenceLost`. A
     /// committed retirement, and an error that decided nothing, are kept.
     pub fn refuse(&self, error: PrefixdError) -> PrefixdError {
         if matches!(error, PrefixdError::RetiredAtAdmission(_))
@@ -667,10 +667,10 @@ mod tests {
             fence.set(false);
             fence.set(regained);
             assert!(futures_util::poll!(&mut waiting).is_ready());
-            assert!(matches!(turn.ensure(), Err(PrefixdError::Standby)));
+            assert!(matches!(turn.ensure(), Err(PrefixdError::FenceLost)));
             assert!(matches!(
                 turn.ensure_for(&fence),
-                Err(PrefixdError::Standby)
+                Err(PrefixdError::FenceLost)
             ));
             // Nothing changes any more, so only the check itself can end this.
             assert!(turn.lost().now_or_never().is_some());
@@ -712,11 +712,11 @@ mod tests {
         );
         assert!(matches!(
             writer.announce(&rule, fixture::auth_in(&old)).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert!(matches!(
             writer.withdraw(&rule, &old).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(inner.announced_count().await, 0);
         assert!(writer.reader().is_some() && writer.peer_observer().is_some());
@@ -725,7 +725,7 @@ mod tests {
         // Holding the fence again does not revive work from before the loss.
         assert!(matches!(
             writer.announce(&rule, fixture::auth_in(&old)).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(inner.announced_count().await, 0);
         let fresh = fence.begin_turn().unwrap();
@@ -762,7 +762,7 @@ mod tests {
             fenced
                 .announce_blackhole(&route, fixture::auth_in(&turn))
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(stored().await, 0, "standby announce reached the speaker");
         fence.set(true);
@@ -775,7 +775,7 @@ mod tests {
         fence.set(false);
         assert!(matches!(
             fenced.withdraw_blackhole(&route.prefix(), "", &turn).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(stored().await, 1, "standby withdraw reached the speaker");
         // Reads stay available in standby.
@@ -793,7 +793,7 @@ mod tests {
             fenced
                 .announce_leased_blackhole(&leased, 60, fixture::auth_in(&turn))
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         let leases = writer
             .injection_leases()
@@ -1063,13 +1063,13 @@ mod tests {
         let stale = fixture::auth_in(&old);
         assert!(matches!(
             speaker.add_guarded(&rule, stamp, 30, stale).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert!(matches!(
             speaker
                 .renew_guarded("prefixd.scrub.a", stamp, stamp, 30, stale)
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         let unrelated_fence = Arc::new(ControllerFence::new(true));
         unrelated_fence.set(false);
@@ -1079,13 +1079,13 @@ mod tests {
         let auth = fixture::auth_in(&unrelated);
         assert!(matches!(
             speaker.add_guarded(&rule, stamp, 30, auth).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert!(matches!(
             speaker
                 .renew_guarded("prefixd.scrub.a", stamp, stamp, 30, auth)
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(
             inner.adds.load(SeqCst) + inner.renews.load(SeqCst),
@@ -1172,7 +1172,7 @@ mod tests {
         }
 
         for result in each_bounded!(&old) {
-            assert!(matches!(result, Err(PrefixdError::Standby)), "{result:?}");
+            assert!(matches!(result, Err(PrefixdError::FenceLost)), "{result:?}");
         }
         fence.set(true);
         let fresh = fence.begin_turn().unwrap();
@@ -1197,7 +1197,7 @@ mod tests {
         ]);
         assert_eq!(refused.len(), 12);
         for result in refused {
-            assert!(matches!(result, Err(PrefixdError::Standby)), "{result:?}");
+            assert!(matches!(result, Err(PrefixdError::FenceLost)), "{result:?}");
         }
         assert_eq!(inner.durable.load(SeqCst) + inner.bounded.load(SeqCst), 0);
 

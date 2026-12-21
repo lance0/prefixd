@@ -544,12 +544,12 @@ impl ScrubberController {
         }
     }
 
-    /// Latches every profile and answers `Standby` once `turn` has ended, or
+    /// Latches every profile and answers `FenceLost` once `turn` has ended, or
     /// while the last pass ran in another turn. Only a pass records its turn.
     fn ensure_epoch(runtime: &mut Runtime, turn: &Turn) -> Result<()> {
         if runtime.epoch != Some(turn.epoch()) || turn.ensure().is_err() {
             Self::latch_all(runtime, "controller ownership changed");
-            return Err(PrefixdError::Standby);
+            return Err(PrefixdError::FenceLost);
         }
         Ok(())
     }
@@ -911,9 +911,9 @@ impl ScrubberController {
         let mut row = match admitted {
             Ok(row) => row,
             // Nothing was stored, so the outcome is known.
-            Err(PrefixdError::Standby) => {
+            Err(error @ (PrefixdError::Standby | PrefixdError::FenceLost)) => {
                 Self::ensure_request(state, &mut runtime, &turn)?;
-                return Err(PrefixdError::Standby);
+                return Err(error);
             }
             Err(error) => {
                 if error.status_code().is_server_error() {
@@ -1377,9 +1377,9 @@ impl ScrubberController {
                     .await
                 {
                     Ok(_) => mutated.extend(&renewals),
-                    Err(PrefixdError::Standby) => {
+                    Err(PrefixdError::Standby | PrefixdError::FenceLost) => {
                         Self::ensure_epoch(runtime, turn)?;
-                        return Err(PrefixdError::Standby);
+                        return Err(PrefixdError::FenceLost);
                     }
                     Err(error) => {
                         Self::ensure_epoch(runtime, turn)?;
@@ -1418,9 +1418,9 @@ impl ScrubberController {
                             failure = conflict("diversion legs report different lease generations");
                             break;
                         }
-                        Err(PrefixdError::Standby) => {
+                        Err(PrefixdError::Standby | PrefixdError::FenceLost) => {
                             Self::ensure_epoch(runtime, turn)?;
-                            return Err(PrefixdError::Standby);
+                            return Err(PrefixdError::FenceLost);
                         }
                         Err(error) => {
                             Self::ensure_epoch(runtime, turn)?;

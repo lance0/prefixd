@@ -118,7 +118,10 @@ impl RepairFailures {
         error: crate::error::PrefixdError,
     ) -> crate::error::Result<()> {
         turn.ensure()?;
-        if matches!(error, crate::error::PrefixdError::Standby) {
+        if matches!(
+            error,
+            crate::error::PrefixdError::Standby | crate::error::PrefixdError::FenceLost
+        ) {
             return Err(error);
         }
         // A lost renewal drops protection, so a failed forced row keeps the
@@ -431,7 +434,10 @@ impl ReconciliationLoop {
                                 if !self.fence.is_active()
                                     || matches!(
                                         error.downcast_ref::<crate::error::PrefixdError>(),
-                                        Some(crate::error::PrefixdError::Standby)
+                                        Some(
+                                            crate::error::PrefixdError::Standby
+                                                | crate::error::PrefixdError::FenceLost
+                                        )
                                     ) => {}
                             Err(error) => {
                                 expiry_paused = true;
@@ -778,7 +784,10 @@ impl ReconciliationLoop {
                 Ok(_) => continue,
                 Err(error) => {
                     turn.ensure()?;
-                    if matches!(error, crate::error::PrefixdError::Standby) {
+                    if matches!(
+                        error,
+                        crate::error::PrefixdError::Standby | crate::error::PrefixdError::FenceLost
+                    ) {
                         return Err(error.into());
                     }
                     if is_tick {
@@ -849,7 +858,10 @@ impl ReconciliationLoop {
                             }
                             stored
                         }
-                        Err(error @ crate::error::PrefixdError::Standby) => {
+                        Err(
+                            error @ (crate::error::PrefixdError::Standby
+                            | crate::error::PrefixdError::FenceLost),
+                        ) => {
                             return Err(error.into());
                         }
                         Err(error) => {
@@ -884,7 +896,10 @@ impl ReconciliationLoop {
             .await
             {
                 Ok(mitigation) => mitigation,
-                Err(error @ crate::error::PrefixdError::Standby) => return Err(error.into()),
+                Err(
+                    error @ (crate::error::PrefixdError::Standby
+                    | crate::error::PrefixdError::FenceLost),
+                ) => return Err(error.into()),
                 Err(error) => {
                     turn.ensure()?;
                     tracing::warn!(mitigation_id = %request.mitigation_id, operation_id = %request.operation_id, error = %error, "withdrawal completion not confirmed");
@@ -5485,7 +5500,7 @@ mod tests {
                 // runs after that stage and only invalidates export evidence.
                 assert!(matches!(
                     result.unwrap_err().downcast_ref::<PrefixdError>(),
-                    Some(PrefixdError::Standby)
+                    Some(PrefixdError::FenceLost)
                 ));
             } else {
                 result.unwrap();

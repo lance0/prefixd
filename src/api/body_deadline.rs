@@ -16,6 +16,9 @@ use axum::response::{IntoResponse, Response};
 use http_body::{Frame, SizeHint};
 use tokio::time::{Instant, Sleep};
 
+use crate::api::handlers::ErrorResponse;
+use crate::error::ApiErrorCode;
+
 /// Measured from the first time the controller reads the body.
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -87,7 +90,10 @@ pub async fn body_deadline(request: Request, next: Next) -> Response {
     if !timed_out.load(Relaxed) {
         return response;
     }
-    let error = Json(serde_json::json!({ "error": "request body timed out" }));
+    let error = Json(ErrorResponse::new(
+        ApiErrorCode::RequestBodyTimeout,
+        "request body timed out",
+    ));
     (StatusCode::REQUEST_TIMEOUT, error).into_response()
 }
 
@@ -346,7 +352,11 @@ mod tests {
                 "{case}"
             );
             // The whole body is fixed, so it shows nothing from the request.
-            assert_eq!(reply, json!({"error": "request body timed out"}), "{case}");
+            assert_eq!(
+                reply,
+                json!({"code": "request_body_timeout", "error": "request body timed out"}),
+                "{case}"
+            );
             assert_eq!(headers["connection"], "close", "{case}");
             for name in ["x-request-id", "x-content-type-options", "cache-control"] {
                 assert!(headers.contains_key(name), "{case}: {name}");
@@ -383,7 +393,11 @@ mod tests {
             let (status, _, reply) = send(&open.app, request).await;
             assert_eq!(status, StatusCode::REQUEST_TIMEOUT, "{path}");
             assert_eq!(start.elapsed(), LIMIT, "{path}");
-            assert_eq!(reply, json!({"error": "request body timed out"}), "{path}");
+            assert_eq!(
+                reply,
+                json!({"code": "request_body_timeout", "error": "request body timed out"}),
+                "{path}"
+            );
         }
         let f = fixture(AuthMode::Credentials);
         let body = slowly(" ".repeat(100), Duration::from_secs(1));
@@ -470,7 +484,10 @@ mod tests {
             let closed = response.headers().contains_key("connection");
             assert_eq!(closed, !http2);
             let body = response.text().await.unwrap();
-            assert_eq!(body, r#"{"error":"request body timed out"}"#);
+            assert_eq!(
+                body,
+                r#"{"code":"request_body_timeout","error":"request body timed out"}"#
+            );
             let next = client.get(&url).send().await.unwrap();
             assert_eq!(next.status(), StatusCode::OK, "http2={http2}");
         }

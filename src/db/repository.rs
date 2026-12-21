@@ -5327,7 +5327,7 @@ mod unban_plan_under_lock {
         fence.set(false);
         assert!(matches!(
             repo.begin_withdrawal(&request, Some((&fence, epoch))).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         let saved = repo.begin_withdrawal(&request, None).await.unwrap();
         let mut retry = request;
@@ -5431,7 +5431,10 @@ mod unban_plan_under_lock {
             let outcome = repo
                 .begin_unban_plan(&event, POP, &[], &[], &[], now, Some(&guard))
                 .await;
-            assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+            assert!(
+                matches!(outcome, Err(PrefixdError::FenceLost)),
+                "{outcome:?}"
+            );
         }
 
         // Nor does it write the event's outcome after waiting for the row.
@@ -5469,7 +5472,10 @@ mod unban_plan_under_lock {
                 },
             )
             .await;
-            assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+            assert!(
+                matches!(outcome, Err(PrefixdError::FenceLost)),
+                "{outcome:?}"
+            );
             assert_eq!(recorded().await, None);
         }
         let fence = ControllerFence::new(true);
@@ -5548,7 +5554,10 @@ mod unban_plan_under_lock {
                 },
             )
             .await;
-            assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+            assert!(
+                matches!(outcome, Err(PrefixdError::FenceLost)),
+                "{outcome:?}"
+            );
             let pending = async || {
                 let pending = repo.pending_withdrawals(Some(POP)).await.unwrap();
                 pending
@@ -5581,7 +5590,10 @@ mod unban_plan_under_lock {
             })
             .await;
             // Waiting for the row would end in a lock timeout instead.
-            assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+            assert!(
+                matches!(outcome, Err(PrefixdError::FenceLost)),
+                "{outcome:?}"
+            );
             barrier.rollback().await.unwrap();
 
             fence.set(true);
@@ -5669,7 +5681,7 @@ mod unban_plan_under_lock {
             )
             .await;
             assert!(
-                matches!(outcome, Err(PrefixdError::Standby)),
+                matches!(outcome, Err(PrefixdError::FenceLost)),
                 "{case}: {outcome:?}"
             );
             let stored = repo.get_mitigation(target.mitigation_id).await.unwrap();
@@ -5730,7 +5742,10 @@ mod unban_plan_under_lock {
             },
         )
         .await;
-        assert!(matches!(outcome, Err(PrefixdError::Standby)), "{outcome:?}");
+        assert!(
+            matches!(outcome, Err(PrefixdError::FenceLost)),
+            "{outcome:?}"
+        );
         assert!(!guard.commit_sent());
         let row = repo
             .get_mitigation(target.mitigation_id)
