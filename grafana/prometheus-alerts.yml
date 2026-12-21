@@ -364,6 +364,63 @@ groups:
             withdrawals or repairs may be stalled; health liveness alone does
             not prove progress.
 
+      - alert: PrefixdBGPDown
+        expr: |
+          (prefixd_bgp_session_up{job="prefixd"} == 0)
+          and on (job, instance, fence_domain) prefixd:operational_active
+          and on (job, instance, fence_domain)
+          (prefixd_speaker_observation_supported == 1)
+          and on (job, instance, fence_domain)
+          (prefixd_speaker_observation_consecutive_failures == 0)
+          and on (job, instance, fence_domain) (
+            time() - prefixd_speaker_observation_last_completed_timestamp_seconds
+            <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds
+          )
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "BGP session down"
+          description: >-
+            An active enforced prefixd controller has a BGP session down with
+            a fresh successful peer observation. This is a BGP session state,
+            not proof of router forwarding failure; check the speaker session
+            and routing configuration.
+
+      - alert: PrefixdQuotaNearLimit
+        expr: |
+          (prefixd_quota_usage / on (job, instance, fence_domain, quota_type, pop)
+           (prefixd_quota_limit > 0)) >= 0.75
+          and on (job, instance, fence_domain) prefixd:operational_active
+          and on (job, instance, fence_domain) (prefixd_quota_read_ok == 1)
+          and on (job, instance, fence_domain) (
+            time() - prefixd_quota_last_success_timestamp_seconds <= 60
+          )
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Active quota is near its limit"
+          description: >-
+            An active enforced prefixd controller has used at least 75% of an
+            active quota for 2 minutes, based on a fresh successful database
+            sample. Check active mitigations and the configured quota; more
+            rules may be refused.
+
+      - alert: PrefixdQuotaRefused
+        expr: |
+          (increase(prefixd_event_rule_quota_rejections_total{job="prefixd"}[5m]) > 0)
+          and on (job, instance, fence_domain) prefixd:operational_active
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Event rule refused by an active quota"
+          description: >-
+            An active enforced prefixd controller refused an event rule
+            because an active quota was full in the last 5 minutes. Check the
+            quota and refused rules in the event audit.
+
   # The gauge is absent on a standby controller and after a failed read, so a
   # missing series is unknown, never "not paused". The newest sample per POP in
   # the past 10 minutes keeps the hold through failed reads, a restart or a
@@ -430,6 +487,36 @@ groups:
             rustbgpd v0.81.0 and later do not do for prefixd's blackholes;
             check the speaker version.{{ end }} Health
             detail lists each blackhole under speaker.blackhole_exports.
+
+  # Webhook delivery failures and drops, counted by destination type. The
+  # error series is seeded at zero per destination so the first failure fires.
+  - name: prefixd-alerting
+    rules:
+      - alert: PrefixdAlertDeliveryFailed
+        expr: increase(prefixd_alerts_sent_total{job="prefixd",status="error"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "prefixd alert delivery failed"
+          description: >-
+            prefixd failed an alert delivery in the last 5 minutes. Check the
+            destination configuration, network and provider response; a failing
+            destination does not delay other destinations or mitigation
+            handling.
+
+      - alert: PrefixdAlertDeliveryDropped
+        expr: increase(prefixd_alerts_dropped_total{job="prefixd"}[5m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "prefixd alert delivery dropped"
+          description: >-
+            prefixd dropped an alert delivery because that destination's queue
+            was full in the last 5 minutes. Check delivery latency and the
+            destination; a full destination does not delay other destinations
+            or mitigation handling.
 
   # Local-replacement evidence from the last hour. Startup exports the
   # configured POP's series at zero, so increase() sees the first replacement.

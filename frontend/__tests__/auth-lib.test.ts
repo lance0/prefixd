@@ -52,6 +52,41 @@ describe("auth API responses", () => {
     await expect(getCurrentUser()).resolves.toBeNull()
   })
 
+  it("returns null for a forbidden session check, as before", async () => {
+    mockFetch({ error: "forbidden" }, 403)
+
+    await expect(getCurrentUser()).resolves.toBeNull()
+  })
+
+  it("throws a retryable API error when the session lookup is unavailable", async () => {
+    mockFetch({ error: "session lookup timed out" }, 503)
+
+    await expect(getCurrentUser()).rejects.toThrow("API error 503: failed to get current user")
+  })
+
+  it("throws when the controller cannot be reached", async () => {
+    globalThis.fetch = vi.fn<typeof fetch>(async () => {
+      throw new TypeError("Failed to fetch")
+    })
+
+    await expect(getCurrentUser()).rejects.toThrow("Failed to reach the controller")
+  })
+
+  it("returns null for malformed JSON in a successful response", async () => {
+    globalThis.fetch = vi.fn<typeof fetch>(async () => new Response("{not-json", { status: 200 }))
+
+    await expect(getCurrentUser()).resolves.toBeNull()
+  })
+
+  it("throws when reading a successful response body fails", async () => {
+    const response = new Response("{}", { status: 200 })
+
+    Object.defineProperty(response, "json", { value: () => Promise.reject(new TypeError("network error")) })
+    globalThis.fetch = vi.fn<typeof fetch>(async () => response)
+
+    await expect(getCurrentUser()).rejects.toThrow("Failed to reach the controller")
+  })
+
   it("returns null when the operator payload is not the documented shape", async () => {
     mockFetch({ username: "admin", role: "admin" }, 200)
 

@@ -8,7 +8,6 @@ use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::set_header::SetResponseHeaderLayer;
-use tower_sessions_sqlx_store::PostgresStore;
 use utoipa::OpenApi;
 
 use super::{
@@ -17,7 +16,7 @@ use super::{
     ratelimit::{RateLimiter, rate_limit_middleware},
 };
 use crate::AppState;
-use crate::auth::{AuthBackend, AuthLayer, oidc};
+use crate::auth::{AuthBackend, AuthLayer, BoundedSessionStore, oidc};
 use crate::ws;
 
 /// Public routes that never read the session. They sit outside the auth
@@ -313,7 +312,7 @@ fn routes_with_sessions<S: tower_sessions::SessionStore + Clone>(
 }
 
 /// Create the production router with PostgreSQL session store
-pub fn create_router(state: Arc<AppState>, auth_layer: AuthLayer<PostgresStore>) -> Router {
+pub fn create_router(state: Arc<AppState>, auth_layer: AuthLayer<BoundedSessionStore>) -> Router {
     let router = super::error::with_fallbacks(
         routes_with_sessions(&state, auth_layer)
             .merge(sessionless_routes())
