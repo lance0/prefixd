@@ -1836,7 +1836,16 @@ struct BanTrace {
 pub(crate) async fn handle_ban(
     state: Arc<AppState>,
     grant: &crate::api::auth::SourceGrant,
+    input: AttackEventInput,
+) -> Result<(StatusCode, Json<EventResponse>), AppError> {
+    handle_ban_with_adapter(state, grant, input, None).await
+}
+
+async fn handle_ban_with_adapter(
+    state: Arc<AppState>,
+    grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
+    adapter: Option<&crate::correlation::CompiledAdapter>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // One turn for every rule of this event, begun before its first read.
@@ -1861,6 +1870,7 @@ pub(crate) async fn handle_ban(
         repo.as_ref(),
         grant,
         input,
+        adapter,
         &mut trace,
         &turn,
     )
@@ -2101,6 +2111,7 @@ async fn admit_ban(
     repo: &dyn crate::db::RepositoryTrait,
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
+    adapter: Option<&crate::correlation::CompiledAdapter>,
     trace: &mut BanTrace,
     turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
@@ -2635,8 +2646,19 @@ async fn admit_ban(
                 derived_confidence = derived_confidence,
                 "signal recorded, corroboration not met — no mitigation"
             );
+            // Retries must describe the stored event, even if the resend changed.
+            let score = if event.confidence.is_some() {
+                ConfidenceInput::Present
+            } else if adapter
+                .and_then(|mapping| mapping.confidence_value(event.raw_details.as_ref()?))
+                .is_some_and(|value| !value.is_null())
+            {
+                ConfidenceInput::Unusable
+            } else {
+                ConfidenceInput::Missing
+            };
             let reason = corroboration_reason(
-                event.confidence.is_none(),
+                score,
                 derived_confidence,
                 correlation_config.effective_confidence_threshold(playbook_override),
                 source_count as u32,
@@ -3156,8 +3178,14 @@ async fn admit_ban(
     ))
 }
 
+enum ConfidenceInput {
+    Present,
+    Missing,
+    Unusable,
+}
+
 fn corroboration_reason(
-    missing_confidence: bool,
+    score: ConfidenceInput,
     confidence: f32,
     threshold: f32,
     sources: u32,
@@ -3166,24 +3194,29 @@ fn corroboration_reason(
     use std::fmt::Write;
 
     let mut reason = String::from("No mitigation: ");
-    if missing_confidence {
-        reason.push_str("confidence not sent, counts as 0.0; ");
+    match score {
+        ConfidenceInput::Present => {}
+        ConfidenceInput::Missing => reason.push_str("confidence not sent, counts as 0.0; "),
+        ConfidenceInput::Unusable => {
+            reason.push_str("mapped webhook score was unusable, counts as 0.0; ")
+        }
     }
-    if confidence < threshold {
+    let comparison = confidence.partial_cmp(&threshold);
+    if comparison == Some(std::cmp::Ordering::Less) {
         // Fixed precision could print the same value on both sides of a near miss.
         write!(
             reason,
             "group confidence {confidence:?} is below the minimum {threshold:?}"
         )
         .expect("writing to a String cannot fail");
-        if sources < min_sources {
-            reason.push_str("; ");
-        }
-    } else if sources >= min_sources {
+    } else if comparison.is_none() {
         // An unordered score fails the >= gate without being below the minimum.
         reason.push_str("group confidence could not be compared with the minimum");
     }
     if sources < min_sources {
+        if matches!(comparison, None | Some(std::cmp::Ordering::Less)) {
+            reason.push_str("; ");
+        }
         let noun = if sources == 1 { "source" } else { "sources" };
         write!(reason, "{sources} distinct {noun}; minimum {min_sources}")
             .expect("writing to a String cannot fail");
@@ -4628,8 +4661,24 @@ mod tests {
     fn unordered_corroboration_score_has_an_explanation() {
         for (score, threshold) in [(0.5, f32::NAN), (f32::NAN, 0.5)] {
             assert_eq!(
-                super::corroboration_reason(false, score, threshold, 1, 1),
+                super::corroboration_reason(
+                    super::ConfidenceInput::Present,
+                    score,
+                    threshold,
+                    1,
+                    1
+                ),
                 "No mitigation: group confidence could not be compared with the minimum."
+            );
+            assert_eq!(
+                super::corroboration_reason(
+                    super::ConfidenceInput::Present,
+                    score,
+                    threshold,
+                    1,
+                    2
+                ),
+                "No mitigation: group confidence could not be compared with the minimum; 1 distinct source; minimum 2."
             );
         }
     }

@@ -462,7 +462,9 @@ the effective playbook override when one exists. Numbers use the shortest form
 that round-trips the stored `f32`, not two-decimal rounding. When this event
 sent no `confidence` (the field was missing or null), the reason adds
 `confidence not sent, counts as 0.0;` before the group comparison; an explicit
-`0.0` is sent and does not add that clause. Examples:
+`0.0` is sent and does not add that clause. For a generic webhook with a
+non-numeric mapped score such as `"0.9"`, the clause reads
+`mapped webhook score was unusable, counts as 0.0;` instead. Examples:
 
 - Missing confidence: `No mitigation: confidence not sent, counts as 0.0; group confidence 0.0 is below the minimum 0.5.`
 - Confidence below the minimum: `No mitigation: group confidence 0.0 is below the minimum 0.5.`
