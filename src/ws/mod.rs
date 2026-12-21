@@ -2,7 +2,7 @@ mod handler;
 mod messages;
 
 pub use handler::ws_handler;
-pub use messages::WsMessage;
+pub use messages::{OperationsIncidentEvent, WsMessage};
 
 use tokio::sync::broadcast;
 

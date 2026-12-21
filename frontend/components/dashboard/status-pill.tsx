@@ -74,6 +74,17 @@ export function auditActionTone(action: string): StatusTone {
   return normalized === "reject" || normalized === "escalate" ? "danger" : "neutral"
 }
 
+const OPERATIONS_CAUSE_LABELS = new Map([
+  ["withdrawal_pending", "pending withdrawals"],
+  ["speaker_observation", "speaker observation failing"],
+  ["reconciliation_failing", "reconciliation failing"],
+])
+
+/** Operator text for operations incident causes; an unknown cause shows its code. */
+export function operationsCauseText(causes: string[]): string {
+  return causes.map(cause => OPERATIONS_CAUSE_LABELS.get(cause) ?? cause).join(", ")
+}
+
 export const EVENT_OUTCOME_LABELS: Record<EventOutcome, string> = {
   mitigated: "Mitigation created",
   extended: "Mitigation extended",

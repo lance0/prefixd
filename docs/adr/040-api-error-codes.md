@@ -85,7 +85,7 @@ remain an explicit fallback because their handlers return status codes; the
 mitigation lookup, login, logout, account management and notification
 preferences use typed errors. Codes not yet emitted are documented as reserved:
 `invalid_reason`, `mitigation_not_active`, `mutation_outcome_unknown`,
-`no_playbook_found` and `automation_paused`. Scrubber API error
+`no_playbook_found`, `automation_paused` and `conflict_operations_incident`. Scrubber API error
 envelopes keep their `error` field and gain the standard `code`. Withdrawal
 routes keep their legacy `code` values (`not_active`, `wrong_pop`, `conflict`,
 `unavailable`, `standby`) until slice 2. Batch and adapter result envelopes will

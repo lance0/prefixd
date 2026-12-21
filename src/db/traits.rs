@@ -8,8 +8,8 @@ use crate::correlation::engine::{SignalGroup, SignalGroupEvent, SignalGroupFilte
 use crate::domain::{
     AccessWriter, ActingSession, ApiToken, AttackEvent, AutomationControl, AutomationGate,
     ClaimedOidcLogin, Mitigation, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant,
-    Operator, OperatorRole, PausedEvent, Sha256Hash, SsoAccount, WithdrawalBatchOutcome,
-    WithdrawalRequest,
+    OperationsIncident, OperationsIncidentTransition, Operator, OperatorRole, PausedEvent,
+    Sha256Hash, SsoAccount, WithdrawalBatchOutcome, WithdrawalRequest,
 };
 use crate::error::Result;
 use crate::observability::AuditEntry;
@@ -610,6 +610,43 @@ pub trait RepositoryTrait: Send + Sync {
         operation_id: Uuid,
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
+    /// Open the POP's incident, or update its active causes in place. The
+    /// unique partial index guarantees one open row per POP. An open row that
+    /// does not match `expected` (its ID and causes) is returned as `stale`
+    /// and left unchanged. The fence epoch
+    /// and `stop` are checked immediately before COMMIT; `stop` also abandons
+    /// preparation.
+    async fn record_operations_degraded(
+        &self,
+        pop: &str,
+        causes: &[String],
+        expected: Option<(Uuid, &[String])>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<OperationsIncidentTransition>;
+    /// Resolve the POP's open incident `incident_id`, returning it only when
+    /// this call closed it. Never closes a different episode, or one whose
+    /// causes differ from `causes`.
+    async fn resolve_operations_incident(
+        &self,
+        pop: &str,
+        incident_id: Uuid,
+        causes: &[String],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<OperationsIncident>>;
+    /// The POP's open incident.
+    async fn open_operations_incident(&self, pop: &str) -> Result<Option<OperationsIncident>>;
+    /// Delete at most `limit` of this POP's resolved incidents older than `cutoff`.
+    async fn delete_resolved_operations_incidents(
+        &self,
+        pop: &str,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<u64>;
+
     /// Pending withdrawal backlog for one POP on PostgreSQL's clock: total
     /// pending, oldest age clamped at zero, and
     /// whether any request time is ahead of the database clock. Fails on any

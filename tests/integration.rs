@@ -4652,6 +4652,48 @@ async fn notification_preferences_strip_removed_mute_and_refuse_it_on_put() {
 }
 
 #[tokio::test]
+async fn test_notification_preferences_accept_operations_mutes_only() {
+    let (app, cookie) = admin_session_app().await;
+    let put = |muted: serde_json::Value| {
+        let app = app.clone();
+        let cookie = cookie.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .header("cookie", &cookie)
+                    .method("PUT")
+                    .uri("/v1/preferences")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "muted_events": muted,
+                            "quiet_hours_start": null,
+                            "quiet_hours_end": null,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }
+    };
+    assert_eq!(
+        put(serde_json::json!([
+            "operations.degraded",
+            "operations.recovered"
+        ]))
+        .await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put(serde_json::json!(["operations.bogus"])).await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
 async fn test_notification_preferences_put_half_configured_quiet_hours() {
     let (app, cookie) = admin_session_app().await;
 

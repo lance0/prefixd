@@ -169,6 +169,25 @@ pub struct MockRepository {
     pub fail_active_reads: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) stall_active_count: std::sync::atomic::AtomicBool,
+    /// Every operations-incident read fails, as an unavailable database does.
+    #[cfg(test)]
+    pub fail_operations_reads: std::sync::atomic::AtomicBool,
+    /// Every operations-incident read waits forever.
+    #[cfg(test)]
+    pub stall_operations_reads: std::sync::atomic::AtomicBool,
+    /// The next operations-incident read pauses before it answers.
+    #[cfg(test)]
+    pub during_operations_read: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// The next health active-mitigation count pauses before it answers.
+    #[cfg(test)]
+    pub during_health_count: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// Every operations-incident write fails before COMMIT.
+    #[cfg(test)]
+    pub fail_operations_writes: std::sync::atomic::AtomicBool,
+    /// The next resolve commits, then reports an error, as a lost COMMIT
+    /// acknowledgement does.
+    #[cfg(test)]
+    pub lose_operations_resolve_ack: std::sync::atomic::AtomicBool,
     /// Highest migration the health read reports.
     #[cfg(test)]
     pub applied_schema: Mutex<Option<i32>>,
@@ -211,6 +230,7 @@ pub struct MockRepository {
     automation: Mutex<HashMap<String, AutomationControl>>,
     /// POP, pause revision and event of each ban a pause refused.
     paused_events: Mutex<Vec<(String, i64, Uuid)>>,
+    operations_incidents: Mutex<Vec<crate::domain::OperationsIncident>>,
 }
 
 #[cfg(test)]
@@ -500,6 +520,18 @@ impl MockRepository {
             #[cfg(test)]
             stall_active_count: Default::default(),
             #[cfg(test)]
+            fail_operations_reads: Default::default(),
+            #[cfg(test)]
+            stall_operations_reads: Default::default(),
+            #[cfg(test)]
+            during_operations_read: Default::default(),
+            #[cfg(test)]
+            during_health_count: Default::default(),
+            #[cfg(test)]
+            fail_operations_writes: Default::default(),
+            #[cfg(test)]
+            lose_operations_resolve_ack: Default::default(),
+            #[cfg(test)]
             fail_pending_reads: Default::default(),
             #[cfg(test)]
             fail_extension_audit: Default::default(),
@@ -533,6 +565,7 @@ impl MockRepository {
             corroborating_signals: Mutex::new(Vec::new()),
             automation: Default::default(),
             paused_events: Default::default(),
+            operations_incidents: Mutex::new(Vec::new()),
         }
     }
 
@@ -592,6 +625,17 @@ fn is_detector_prefix(
 }
 
 impl MockRepository {
+    /// Every operations incident ever opened for `pop`, open or resolved.
+    #[cfg(test)]
+    pub fn operations_incident_count(&self, pop: &str) -> usize {
+        self.operations_incidents
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|row| row.pop == pop)
+            .count()
+    }
+
     fn detector_event_ids(&self) -> std::collections::HashSet<Uuid> {
         self.events
             .lock()
@@ -1835,6 +1879,200 @@ impl RepositoryTrait for MockRepository {
             .cloned())
     }
 
+    async fn record_operations_degraded(
+        &self,
+        pop: &str,
+        causes: &[String],
+        expected: Option<(Uuid, &[String])>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<crate::domain::OperationsIncidentTransition> {
+        #[cfg(test)]
+        if self
+            .fail_operations_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(crate::error::PrefixdError::ShuttingDown);
+        }
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let raw: Vec<&str> = causes.iter().map(String::as_str).collect();
+        let causes = crate::domain::normalize_operations_causes(&raw).ok_or_else(|| {
+            crate::error::PrefixdError::Config("invalid operations incident cause".into())
+        })?;
+        let mut incidents = self.operations_incidents.lock().unwrap();
+        let now = Utc::now();
+        if let Some(row) = incidents
+            .iter_mut()
+            .find(|row| row.pop == pop && row.is_open())
+        {
+            if !crate::domain::operations_episode_matches(row, expected) {
+                return Ok(crate::domain::OperationsIncidentTransition {
+                    incident: row.clone(),
+                    opened: false,
+                    updated: false,
+                    stale: true,
+                });
+            }
+            let updated = row.causes != causes;
+            if updated {
+                row.causes = causes;
+                row.updated_at = now;
+            }
+            return Ok(crate::domain::OperationsIncidentTransition {
+                incident: row.clone(),
+                opened: false,
+                updated,
+                stale: false,
+            });
+        }
+        if let Some((closed, _)) = expected {
+            let row = incidents
+                .iter()
+                .find(|row| row.pop == pop && row.incident_id == closed)
+                .cloned()
+                .ok_or_else(|| {
+                    crate::error::PrefixdError::conflict(
+                        crate::error::ConflictCause::OperationsIncident,
+                        "operations incident episode not found",
+                    )
+                })?;
+            return Ok(crate::domain::OperationsIncidentTransition {
+                incident: row,
+                opened: false,
+                updated: false,
+                stale: true,
+            });
+        }
+        let row = crate::domain::OperationsIncident {
+            incident_id: Uuid::new_v4(),
+            pop: pop.into(),
+            causes,
+            opened_at: now,
+            updated_at: now,
+            resolved_at: None,
+        };
+        incidents.push(row.clone());
+        Ok(crate::domain::OperationsIncidentTransition {
+            incident: row,
+            opened: true,
+            updated: false,
+            stale: false,
+        })
+    }
+
+    async fn resolve_operations_incident(
+        &self,
+        pop: &str,
+        incident_id: Uuid,
+        causes: &[String],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<crate::domain::OperationsIncident>> {
+        #[cfg(test)]
+        if self
+            .fail_operations_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(crate::error::PrefixdError::ShuttingDown);
+        }
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut incidents = self.operations_incidents.lock().unwrap();
+        let Some(row) = incidents.iter_mut().find(|row| {
+            row.pop == pop
+                && row.is_open()
+                && crate::domain::operations_episode_matches(row, Some((incident_id, causes)))
+        }) else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        row.resolved_at = Some(now);
+        row.updated_at = now;
+        #[cfg(test)]
+        if self
+            .lose_operations_resolve_ack
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        Ok(Some(row.clone()))
+    }
+
+    async fn open_operations_incident(
+        &self,
+        pop: &str,
+    ) -> Result<Option<crate::domain::OperationsIncident>> {
+        #[cfg(test)]
+        if self
+            .fail_operations_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        #[cfg(test)]
+        if self
+            .stall_operations_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
+        #[cfg(test)]
+        pause_once(&self.during_operations_read).await;
+        Ok(self
+            .operations_incidents
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|row| row.pop == pop && row.is_open())
+            .cloned())
+    }
+
+    async fn delete_resolved_operations_incidents(
+        &self,
+        pop: &str,
+        cutoff: chrono::DateTime<Utc>,
+        limit: i64,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<u64> {
+        #[cfg(test)]
+        if self
+            .fail_operations_writes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(crate::error::PrefixdError::ShuttingDown);
+        }
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut incidents = self.operations_incidents.lock().unwrap();
+        let mut deleted = 0u64;
+        let mut index = 0;
+        while index < incidents.len() && (deleted as i64) < limit.max(0) {
+            if incidents[index].pop == pop
+                && incidents[index].resolved_at.is_some_and(|at| at < cutoff)
+            {
+                incidents.remove(index);
+                deleted += 1;
+            } else {
+                index += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
     async fn withdrawal_backlog(
         &self,
         pop: &str,
@@ -2570,6 +2808,8 @@ impl RepositoryTrait for MockRepository {
         {
             return std::future::pending().await;
         }
+        #[cfg(test)]
+        pause_once(&self.during_health_count).await;
         #[cfg(test)]
         {
             let delay = *self.health_count_delay.lock().unwrap();

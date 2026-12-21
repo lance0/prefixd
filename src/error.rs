@@ -104,6 +104,7 @@ pub enum ApiErrorCode {
     ConflictScrubberState,
     ConflictResourceExists,
     ConflictLastAdmin,
+    ConflictOperationsIncident,
     ConfigInvalid,
     InvalidAction,
     TtlRequired,
@@ -199,6 +200,7 @@ impl ApiErrorCode {
         Self::ConflictScrubberState,
         Self::ConflictResourceExists,
         Self::ConflictLastAdmin,
+        Self::ConflictOperationsIncident,
         Self::ConfigInvalid,
         Self::InvalidAction,
         Self::TtlRequired,
@@ -320,7 +322,8 @@ impl ApiErrorCode {
             | Self::ConflictPairOverlap
             | Self::ConflictScrubberState
             | Self::ConflictResourceExists
-            | Self::ConflictLastAdmin => StatusCode::CONFLICT,
+            | Self::ConflictLastAdmin
+            | Self::ConflictOperationsIncident => StatusCode::CONFLICT,
         }
     }
 }
@@ -346,6 +349,8 @@ pub enum ConflictCause {
     ScrubberState,
     ResourceExists,
     LastAdmin,
+    /// The operations incident episode a scheduler step expected is gone.
+    OperationsIncident,
 }
 
 impl ConflictCause {
@@ -367,6 +372,7 @@ impl ConflictCause {
         Self::ScrubberState,
         Self::ResourceExists,
         Self::LastAdmin,
+        Self::OperationsIncident,
     ];
 
     pub const fn code(self) -> ApiErrorCode {
@@ -388,6 +394,7 @@ impl ConflictCause {
             Self::ScrubberState => ApiErrorCode::ConflictScrubberState,
             Self::ResourceExists => ApiErrorCode::ConflictResourceExists,
             Self::LastAdmin => ApiErrorCode::ConflictLastAdmin,
+            Self::OperationsIncident => ApiErrorCode::ConflictOperationsIncident,
         }
     }
 }
@@ -1047,6 +1054,9 @@ mod tests {
                     ("conflict_resource_exists", StatusCode::CONFLICT)
                 }
                 ApiErrorCode::ConflictLastAdmin => ("conflict_last_admin", StatusCode::CONFLICT),
+                ApiErrorCode::ConflictOperationsIncident => {
+                    ("conflict_operations_incident", StatusCode::CONFLICT)
+                }
                 ApiErrorCode::ConfigInvalid => ("config_invalid", StatusCode::UNPROCESSABLE_ENTITY),
                 ApiErrorCode::InvalidAction => ("invalid_action", StatusCode::UNPROCESSABLE_ENTITY),
                 ApiErrorCode::TtlRequired => ("ttl_required", StatusCode::UNPROCESSABLE_ENTITY),
@@ -1178,6 +1188,7 @@ mod tests {
                 ConflictCause::ScrubberState => ApiErrorCode::ConflictScrubberState,
                 ConflictCause::ResourceExists => ApiErrorCode::ConflictResourceExists,
                 ConflictCause::LastAdmin => ApiErrorCode::ConflictLastAdmin,
+                ConflictCause::OperationsIncident => ApiErrorCode::ConflictOperationsIncident,
             };
             assert_eq!(cause.code(), expected, "{cause:?}");
             assert_eq!(error.code(), expected, "{cause:?}");

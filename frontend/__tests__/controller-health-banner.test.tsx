@@ -83,6 +83,57 @@ describe("controller health banner", () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })
 
+  it("shows an open operations incident with its causes", async () => {
+    served!.operations = {
+      status: "degraded",
+      incident: {
+        incident_id: "incident-1",
+        pop: "test",
+        causes: ["withdrawal_pending", "reconciliation_failing"],
+        opened_at: "2026-12-21T02:00:00Z",
+        updated_at: "2026-12-21T02:01:00Z",
+        resolved_at: null,
+      },
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(/^Operations incident open since 21 Dec( 2026)? 02:00:00 UTC \(.+ ago\): pending withdrawals, reconciliation failing\.$/)
+  })
+
+  it.each([
+    [undefined, "Operations incident state is unavailable."],
+    ["read_failed", "Operations incident state is unavailable."],
+    ["not_confirmed", "Operations state is not confirmed: evidence is missing or still being confirmed."],
+  ] as const)("tells an unconfirmed evaluation apart from a failed read: %s", async (reason, text) => {
+    served!.operations = { status: "unknown", reason, incident: null }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(new RegExp(`^${text.replace(".", "\\.")}$`))
+  })
+
+  it("names an old pending withdrawal while evaluation is unconfirmed", async () => {
+    served!.withdrawal_backlog = { status: "observed", pending: 2, oldest_age_seconds: 150.4 }
+    served!.operations = { status: "unknown", reason: "not_confirmed", incident: null }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(/^Operations state is not confirmed: evidence is missing or still being confirmed\. Oldest pending withdrawal: 150s\.$/)
+  })
+
+  it("keeps an enforcement warning ahead of an open operations incident", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "flowspec_export_unexported", message: "unexported" }]
+    served!.operations = {
+      status: "degraded",
+      incident: {
+        incident_id: "incident-1",
+        pop: "test",
+        causes: ["reconciliation_failing"],
+        opened_at: "2026-12-21T02:00:00Z",
+        updated_at: "2026-12-21T02:01:00Z",
+        resolved_at: null,
+      },
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
+  })
+
   it("shows a down router with active rules using its description", async () => {
     served!.status = "degraded"
     served!.reasons = [{ code: "router_session_down", message: "An enabled router session is not Established; active rules are not applied there. See router_sessions." }]

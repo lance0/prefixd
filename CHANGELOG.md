@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
+- **Database schema 31 is one-way.** Back up PostgreSQL and stop all
+  controllers sharing it first. Migration 031 adds the
+  `operations_incidents` table. Upgrade controllers sharing a database
+  together; older binaries refuse schema 31 and downgrade requires a restore.
+  Existing alert destinations receive no new events in this release.
+  See [operations incidents](docs/how-to/upgrading.md#operations-incidents-and-migration-031).
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
   safelist add or delete now answers `500` if its audit write fails, and the
@@ -113,6 +119,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Operational incidents in health, the dashboard and the WebSocket feed.**
+  The active enforced controller records one durable incident per POP for
+  withdrawal, speaker observation and reconciliation degradation, with
+  hysteresis and failover adoption. Health detail adds `operations`, the
+  WebSocket feed adds `operations_incident`, the dashboard shows the active
+  causes in the controller banner and Admin Status, and notification
+  preferences accept `operations.degraded`/`operations.recovered` mutes.
+  Delivery opt-in and senders remain future work.
 - **See gaps in destination port coverage.** `GET /v1/events`, IP history
   and the duplicate ban's `409` `event_outcome` now include `port_coverage`.
   The dashboard flags partial admissions and admission errors. Event details

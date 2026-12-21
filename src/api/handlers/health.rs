@@ -64,8 +64,95 @@ pub struct HealthResponse {
     automation: super::AutomationStatus,
     /// Enabled/disabled router session summary from health's fresh peer read.
     router_sessions: RouterSessionsHealth,
+    /// Operations incident state for this POP: ok, degraded, unknown or
+    /// not_evaluated (standby, dry run, or before the first reconciliation pass).
+    operations: OperationsHealth,
     /// Every cause currently making `status` degraded; empty otherwise.
     reasons: Vec<HealthReason>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct OperationsHealth {
+    /// `ok` (within 15 s, an evaluator step read every supported input, none
+    /// confirmed degradation, and no incident is open), `degraded`, `unknown`
+    /// or `not_evaluated`.
+    status: &'static str,
+    /// Why the state is `unknown`: `read_failed` (the incident read failed or
+    /// timed out) or `not_confirmed` (no clean evaluator step within 15 s,
+    /// including a step with an unread input or a pending confirmation hold).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    /// The open incident, when one exists and the read succeeded.
+    incident: Option<crate::domain::OperationsIncident>,
+}
+
+impl OperationsHealth {
+    fn not_evaluated() -> Self {
+        Self {
+            status: "not_evaluated",
+            reason: None,
+            incident: None,
+        }
+    }
+    fn unknown(reason: &'static str) -> Self {
+        Self {
+            status: "unknown",
+            reason: Some(reason),
+            incident: None,
+        }
+    }
+}
+
+/// The operations state, and the fence epoch of its snapshot and read. The
+/// caller checks that epoch against the fence it reports `status` from.
+async fn observe_operations(
+    state: &AppState,
+    deadline: tokio::time::Instant,
+) -> (OperationsHealth, Option<u64>) {
+    // `health_detail` already read `is_active`; `epoch` refuses a standby.
+    if state.is_dry_run() {
+        return (OperationsHealth::not_evaluated(), None);
+    }
+    let Ok(epoch) = state.fence.epoch() else {
+        return (OperationsHealth::not_evaluated(), None);
+    };
+    let snapshot = state.observations.current(Some(epoch));
+    if snapshot.reconciliation.is_none() {
+        return (OperationsHealth::not_evaluated(), Some(epoch));
+    }
+    let repo = match state.repo.clone().for_bounded_reads(deadline) {
+        Ok(repo) => repo,
+        Err(error) => {
+            tracing::warn!(%error, "operations incident health check failed");
+            return (OperationsHealth::unknown("read_failed"), Some(epoch));
+        }
+    };
+    let health = match repo.open_operations_incident(&state.settings.pop).await {
+        Ok(Some(incident)) => OperationsHealth {
+            status: "degraded",
+            reason: None,
+            incident: Some(incident),
+        },
+        // `ok` needs a recent clean evaluator step in this epoch, not just no
+        // row. Three missed 5-second ticks mean the evaluator may be wedged.
+        Ok(None)
+            if snapshot
+                .incidents_evaluated_at
+                .is_some_and(|at| at.elapsed() <= std::time::Duration::from_secs(15)) =>
+        {
+            OperationsHealth {
+                status: "ok",
+                reason: None,
+                incident: None,
+            }
+        }
+        Ok(None) => OperationsHealth::unknown("not_confirmed"),
+        Err(error) => {
+            tracing::warn!(%error, "operations incident health check failed");
+            OperationsHealth::unknown("read_failed")
+        }
+    };
+    (health, Some(epoch))
 }
 
 #[derive(Serialize, ToSchema)]
@@ -475,7 +562,7 @@ pub async fn health_detail(
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
     let health_pop = state.settings.pop.clone();
-    let (peers, daemon, database_reads, scrubbers, withdrawal_backlog, automation) = tokio::join!(
+    let (peers, daemon, database_reads, scrubbers, withdrawal_backlog, automation, operations) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
         // Another binary can migrate a shared database while this one is
@@ -496,7 +583,8 @@ pub async fn health_detail(
             }
         },
         tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state)),
-        super::automation::observe(&state, &principal, deadline)
+        super::automation::observe(&state, &principal, deadline),
+        tokio::time::timeout_at(deadline, observe_operations(&state, deadline))
     );
     let (applied, active_counts) = match database_reads {
         Ok(Ok((applied, counts))) => (
@@ -671,6 +759,19 @@ pub async fn health_detail(
             Some(_) => {}
         }
     }
+    // The operations read and `status` must describe one tenure. The fence
+    // can change after that read while a sibling probe is still pending.
+    let operations = match operations {
+        Err(_) => {
+            tracing::warn!("operations incident health check timed out");
+            OperationsHealth::unknown("read_failed")
+        }
+        Ok((_, Some(_))) if !fence_active => OperationsHealth::not_evaluated(),
+        Ok((_, Some(epoch))) if state.fence.epoch().ok() != Some(epoch) => {
+            OperationsHealth::unknown("not_confirmed")
+        }
+        Ok((operations, _)) => operations,
+    };
     let status = if !fence_active {
         "standby"
     } else if reasons.is_empty() {
@@ -714,6 +815,7 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
+        operations,
         reasons,
     }))
 }

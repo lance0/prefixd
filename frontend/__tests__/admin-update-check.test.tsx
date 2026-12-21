@@ -1,6 +1,7 @@
-import { cleanup, screen } from "@testing-library/react"
+import { cleanup, screen, waitFor } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
+import type { HealthResponse } from "@/lib/api"
 import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -48,5 +49,43 @@ describe("Administration status update check", () => {
     expect(await screen.findByRole("button", { name: "Check for updates" })).toBeInTheDocument()
     expect(screen.getByText("0.29.0")).toBeInTheDocument()
     expect(screen.getByText(/Checks GitHub from this browser/)).toBeInTheDocument()
+  })
+})
+
+describe("Administration operations incident status", () => {
+  async function pill(operations: HealthResponse["operations"]) {
+    const health: Omit<HealthResponse, "bgp_session_up"> = {
+      status: "healthy", version: "0.29.0", pop: "edge-1", uptime_seconds: 3600, bgp_sessions: {},
+      active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials",
+    }
+
+    if (operations) health.operations = operations
+    controller.route("GET", "/v1/health/detail", () => json(health))
+    renderApp(<AdminPage />, { url: "/admin" })
+
+    return waitFor(() => {
+      const shown = screen.getByText("Operations incident").closest("[data-slot=card]")?.querySelector("[data-tone]")
+
+      expect(shown).toBeInstanceOf(HTMLElement)
+
+      return shown!
+    })
+  }
+
+  it.each([
+    ["ok", "success"],
+    ["not_evaluated", "neutral"],
+    ["unknown", "neutral"],
+    ["degraded", "warning"],
+  ] as const)("shows %s with the %s tone", async (status, tone) => {
+    const shown = await pill({ status, incident: null })
+    expect(shown).toHaveTextContent(status)
+    expect(shown).toHaveAttribute("data-tone", tone)
+  })
+
+  it("never shows a missing operations field as healthy", async () => {
+    const shown = await pill(undefined)
+    expect(shown).toHaveTextContent("unavailable")
+    expect(shown).toHaveAttribute("data-tone", "neutral")
   })
 })

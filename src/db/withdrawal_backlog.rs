@@ -52,20 +52,20 @@ pub(super) async fn query(
     .map_err(|_| sqlx::Error::PoolTimedOut)?
 }
 
-async fn read(
+/// A pool connection that leaves one slot free for lifecycle work. It never
+/// waits for a busy pool: when no spare slot exists it fails at once.
+pub(super) async fn spare_connection(
     pool: &PgPool,
-    pop: &str,
-    target: Option<Uuid>,
     open_timeout: Duration,
-) -> Result<WithdrawalBacklog> {
-    // Leave a slot for a writer. Pool counters aren't reservations, so
-    // check again after checkout, before starting any SQL.
+) -> Result<sqlx::pool::PoolConnection<sqlx::Postgres>> {
+    // Pool counters aren't reservations, so check again after checkout,
+    // before starting any SQL.
     let in_use = || pool.size().saturating_sub(pool.num_idle() as u32);
     let max = pool.options().get_max_connections();
     if in_use() + 1 >= max {
         return Err(sqlx::Error::PoolTimedOut.into());
     }
-    let mut connection = match pool.try_acquire() {
+    let connection = match pool.try_acquire() {
         Some(idle) => idle,
         None if pool.size() + 1 < max => {
             // Poll once to claim a free permit. Don't wait for a busy
@@ -86,6 +86,17 @@ async fn read(
     if in_use() >= max {
         return Err(sqlx::Error::PoolTimedOut.into());
     }
+    Ok(connection)
+}
+
+async fn read(
+    pool: &PgPool,
+    pop: &str,
+    target: Option<Uuid>,
+    open_timeout: Duration,
+) -> Result<WithdrawalBacklog> {
+    // Leave a slot for a writer.
+    let mut connection = spare_connection(pool, open_timeout).await?;
     let mut tx = connection.begin_with("BEGIN READ ONLY").await?;
     // Both pg_settings values are milliseconds. Keep stricter server limits.
     sqlx::query(
