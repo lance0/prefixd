@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react"
 import { SWRConfig } from "swr"
 import { useEffect, type ReactNode } from "react"
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { getAllMitigations, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
@@ -60,6 +60,39 @@ async function nextPage(page: number) {
   fireEvent.click(screen.getByRole("button", { name: "Next" }))
   await screen.findByText(`Page ${page}`)
 }
+
+describe("mitigation row decision", () => {
+  const summary = {
+    status: "recorded", version: "v1", reason: "udp_flood matched playbook flood_police",
+    selection: {
+      playbook: "flood_police", step_index: 0, rule_index: null, chunk_index: 0,
+      original_vector: "udp_flood", effective_vector: "udp_flood", fallback_reason: null,
+    },
+  } as const
+
+  it.each([
+    [summary, summary.reason],
+    [{ status: "unreadable" }, "The stored decision can’t be read."],
+    [undefined, "Decision not recorded at admission. Current group: Pending · 1 source · 25% confidence"],
+  ] as const)("describes the decision on keyboard focus: %s", async (policy_decision, expected) => {
+    // Radix measures the tooltip with ResizeObserver, which jsdom lacks.
+    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+    onTestFinished(() => { vi.unstubAllGlobals() })
+    served = [{ ...rows[0], policy_decision, reason: "Withdrawn by operator", correlation: {
+      signal_group_id: "current", derived_confidence: 0.25, source_count: 1, corroboration_met: false,
+    } }]
+    renderApp(<MitigationsContentLive />)
+    const details = await screen.findByRole("button", { name: "View mitigation details" })
+    await act(async () => { details.focus() })
+    expect(details).toHaveFocus()
+    // Mouse users see the hint; the button's label already names the action.
+    expect(screen.getByRole("tooltip").textContent).toBe(`${expected}Open details`)
+    expect(details).toHaveAccessibleDescription(expected)
+    fireEvent.keyDown(details, { key: "Escape" })
+    expect(screen.queryByRole("tooltip")).toBeNull()
+    expect(details).toHaveFocus()
+  })
+})
 
 describe("complete mitigation navigation", () => {
   it("reaches rows beyond 100 while rendering only one page, and returns through server cursors", async () => {
