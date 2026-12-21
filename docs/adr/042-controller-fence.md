@@ -80,9 +80,9 @@ speak for a tenure that ended.
 
 `FencedAnnouncer` applies `turn.ensure_for` immediately before each FlowSpec,
 blackhole, and guarded-FlowSpec writer call: adds, leased adds, bounded adds,
-withdrawals, and guarded windows, adds, renewals, and deletes. Reads and observations pass
-through, so a standby controller can still observe health, peering, leases,
-and export state. Callers also re-check their turn before their durable commits
+withdrawals, and guarded windows, adds, renewals, and deletes. Reads and
+observations pass through, so a standby controller can still observe health,
+peering, leases, and export state. Callers also re-check their turn before their durable commits
 and after speaker calls; repository fenced helpers in
 [src/db/repository.rs](../../src/db/repository.rs) carry the same held epoch to
 the final commit check.

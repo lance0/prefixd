@@ -174,14 +174,21 @@ and OpenAPI publishes one schema for it:
   have replaced the handler's answer (`500` `mutation_outcome_unknown`), any
   other non-`503` `5xx` reaching the withdrawal boundary unclassified
   (`withdrawal_refusal`, `diversion_withdrawal_refusal`), and any refusal
-  whose code the route's predicate does not accept (`refused`). Clients must
+  whose code the route's predicate does not accept (`refused`). On a
+  diversion withdrawal, an unconfirmed first save keeps its cause's code:
+  `500` `mutation_outcome_unknown` for a database failure, or `503`
+  `fence_lost` when the turn also ended
+  ([src/scrubber/controller.rs](../../src/scrubber/controller.rs),
+  [src/scrubber/api.rs](../../src/scrubber/api.rs)). A controller error not
+  classified at its site defaults to `unknown` through
+  `From<PrefixdError> for DiversionWithdrawalFailure`. Clients must
   check the mitigation or diversion detail, terminal status and audit before
   retrying and must never recreate the rule. A `not_saved` answer whose code
   the route does not accept at that status is treated as unknown.
 
-`fence_lost` and `conflict_scrubber_state` can mean either `not_saved` or
-`pending` on a diversion withdrawal, so clients read `withdrawal`, not the code
-alone.
+On a diversion withdrawal, `fence_lost` can mean `not_saved`, `unknown` or
+`pending`, and `conflict_scrubber_state` can mean `not_saved` or `pending`, so
+clients read `withdrawal`, not the code alone.
 
 Bulk withdrawal uses the same marker per item: item statuses are `withdrawn`,
 `pending`, `not_saved` and `unknown`, with `failed` counting only `not_saved`
