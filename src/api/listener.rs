@@ -104,6 +104,7 @@ pub(crate) mod tests {
     use tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
+        sync::Notify,
     };
 
     use super::*;
@@ -241,14 +242,27 @@ pub(crate) mod tests {
         );
     }
 
+    struct Listener {
+        address: SocketAddr,
+        /// Notified when a `/slow` handler starts, after the server has read
+        /// the head. `/` does not notify, so no permit is left over.
+        entered: Arc<Notify>,
+    }
+
     /// Serves `/`, `/slow/{seconds}` and a WebSocket echo at `/ws` through
     /// [`bounded_server`].
-    async fn listen() -> SocketAddr {
+    async fn listen() -> Listener {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let slow = |Path(seconds): Path<u64>| async move {
-            tokio::time::sleep(Duration::from_secs(seconds)).await;
-            "ok"
+        let entered = Arc::new(Notify::new());
+        let slow_entered = entered.clone();
+        let slow = move |Path(seconds): Path<u64>| {
+            let entered = slow_entered.clone();
+            async move {
+                entered.notify_one();
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                "ok"
+            }
         };
         let router = Router::new()
             .route("/", get(|| async { "ok" }))
@@ -266,7 +280,22 @@ pub(crate) mod tests {
                 }),
             );
         tokio::spawn(bounded_server(listener).serve(router.into_make_service()));
-        address
+        Listener { address, entered }
+    }
+
+    /// Runs `future` while Tokio's paused clock cannot auto-advance. A
+    /// `spawn_blocking` task inhibits auto-advance until it finishes; this one
+    /// waits on a channel and is released when the future returns. Hold it
+    /// around socket I/O that must reach the server before a paused timer.
+    pub(crate) async fn hold_auto_advance<F: Future>(future: F) -> F::Output {
+        let (release, wait) = tokio::sync::oneshot::channel::<()>();
+        let guard = tokio::task::spawn_blocking(move || {
+            let _ = wait.blocking_recv();
+        });
+        let output = future.await;
+        let _ = release.send(());
+        guard.await.expect("the paused-clock guard task");
+        output
     }
 
     /// Fails after a wall-clock minute. A paused-time timeout would fire as soon
@@ -309,16 +338,51 @@ pub(crate) mod tests {
         start.elapsed()
     }
 
-    /// Sends one keep-alive request for `path` and reads its whole response.
-    async fn request(socket: &mut TcpStream, path: &str) {
+    async fn send_request(socket: &mut TcpStream, path: &str) {
         let head = format!("GET {path} HTTP/1.1\r\nhost: x\r\n\r\n");
         socket.write_all(head.as_bytes()).await.unwrap();
+    }
+
+    async fn read_response(socket: &mut TcpStream) {
         let mut response = Vec::new();
         while !response.ends_with(b"\r\n\r\nok") {
             let byte = socket.read_u8().await;
             response.push(byte.expect("the listener closed the connection"));
         }
         assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    }
+
+    /// Sends one keep-alive request for `path` and reads its whole response,
+    /// with the paused clock held so kernel delivery cannot race its timers.
+    async fn request(socket: &mut TcpStream, path: &str) {
+        within_a_wall_clock_minute(
+            hold_auto_advance(async {
+                send_request(socket, path).await;
+                read_response(socket).await;
+            }),
+            "the listener sent no response",
+        )
+        .await;
+    }
+
+    /// Sends one request whose handler sleeps for `wait`, advancing paused time
+    /// only after the server has read the head and entered the handler.
+    async fn request_after_handler_wait(
+        socket: &mut TcpStream,
+        path: &str,
+        wait: Duration,
+        entered: &Notify,
+    ) {
+        within_a_wall_clock_minute(
+            hold_auto_advance(async {
+                send_request(socket, path).await;
+                entered.notified().await;
+                tokio::time::advance(wait).await;
+                read_response(socket).await;
+            }),
+            "the slow handler sent no response",
+        )
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -335,7 +399,8 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_client_that_sends_nothing_is_closed_at_the_first_request_timeout() {
-        let mut socket = TcpStream::connect(listen().await).await.unwrap();
+        let listener = listen().await;
+        let mut socket = TcpStream::connect(listener.address).await.unwrap();
         let closed = closed_after(&mut socket).await;
         assert_eq!(closed.as_secs(), FIRST_REQUEST_TIMEOUT.as_secs());
     }
@@ -343,7 +408,8 @@ pub(crate) mod tests {
     /// Before the first request, the shorter first-request limit applies.
     #[tokio::test(start_paused = true)]
     async fn a_partial_first_request_head_is_closed_at_the_first_request_timeout() {
-        let mut socket = TcpStream::connect(listen().await).await.unwrap();
+        let listener = listen().await;
+        let mut socket = TcpStream::connect(listener.address).await.unwrap();
         socket
             .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n")
             .await
@@ -354,7 +420,8 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_idle_keep_alive_connection_is_closed_at_the_header_read_timeout() {
-        let mut socket = TcpStream::connect(listen().await).await.unwrap();
+        let listener = listen().await;
+        let mut socket = TcpStream::connect(listener.address).await.unwrap();
         request(&mut socket, "/").await;
         let closed = closed_after(&mut socket).await;
         assert_eq!(closed.as_secs(), HEADER_READ_TIMEOUT.as_secs());
@@ -364,7 +431,8 @@ pub(crate) mod tests {
     /// before the head counts.
     #[tokio::test(start_paused = true)]
     async fn a_partial_later_request_head_is_closed_at_the_header_read_timeout() {
-        let mut socket = TcpStream::connect(listen().await).await.unwrap();
+        let listener = listen().await;
+        let mut socket = TcpStream::connect(listener.address).await.unwrap();
         request(&mut socket, "/").await;
         let start = Instant::now();
         tokio::time::sleep(HEADER_READ_TIMEOUT / 2).await;
@@ -381,13 +449,20 @@ pub(crate) mod tests {
     /// connection, both answer.
     #[tokio::test(start_paused = true)]
     async fn slow_handlers_are_not_cut_by_either_limit() {
-        let mut socket = TcpStream::connect(listen().await).await.unwrap();
+        let listener = listen().await;
+        let mut socket = TcpStream::connect(listener.address).await.unwrap();
         for wait in [
             FIRST_REQUEST_TIMEOUT + Duration::from_secs(5),
             HEADER_READ_TIMEOUT + Duration::from_secs(30),
         ] {
             let start = Instant::now();
-            request(&mut socket, &format!("/slow/{}", wait.as_secs())).await;
+            request_after_handler_wait(
+                &mut socket,
+                &format!("/slow/{}", wait.as_secs()),
+                wait,
+                &listener.entered,
+            )
+            .await;
             assert_eq!(start.elapsed().as_secs(), wait.as_secs());
         }
     }
@@ -395,19 +470,27 @@ pub(crate) mod tests {
     /// Once upgraded, a WebSocket is outside both limits.
     #[tokio::test(start_paused = true)]
     async fn an_upgraded_websocket_outlives_both_limits() {
-        let mut socket = TcpStream::connect(listen().await).await.unwrap();
-        socket
-            .write_all(
-                b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n\
-                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(socket.read_u8().await.unwrap());
-        }
+        let listener = listen().await;
+        let mut socket = TcpStream::connect(listener.address).await.unwrap();
+        let head = within_a_wall_clock_minute(
+            hold_auto_advance(async {
+                socket
+                    .write_all(
+                        b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n\
+                          Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                head
+            }),
+            "no WebSocket upgrade response",
+        )
+        .await;
         assert!(head.starts_with(b"HTTP/1.1 101"), "{head:?}");
         tokio::time::sleep(FIRST_REQUEST_TIMEOUT + HEADER_READ_TIMEOUT * 3).await;
         // A masked text frame carrying "hi".
