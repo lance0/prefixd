@@ -4963,3 +4963,1242 @@ async fn historical_mark_scope_policy_never_blocks_exact_key_delete_rpc() {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum BatchRpc {
+    Path,
+    FlowSpec,
+}
+
+#[derive(Clone)]
+enum BatchAnswer {
+    Absent,
+    Error {
+        code: &'static str,
+        message: &'static str,
+    },
+    Found(Vec<pb::PathExportDispositionEntry>),
+}
+
+const BATCH_NOT_FOUND_FIRST: usize = 1;
+const BATCH_NOT_FOUND_LATER: usize = 2;
+const BATCH_UNAVAILABLE: usize = 3;
+const BATCH_DENIED_LATER: usize = 4;
+const BATCH_REPEATED_TOKEN: usize = 5;
+const BATCH_KEY_ORDER: usize = 6;
+const BATCH_KEY_MISMATCH: usize = 7;
+const BATCH_MISSING_KEY: usize = 8;
+const BATCH_EOF_GAP: usize = 9;
+const BATCH_FOUND_CHANGED: usize = 10;
+const BATCH_FALSE_WITH_PEERS: usize = 11;
+const BATCH_ABORT_FIRST: usize = 12;
+const BATCH_ERROR_MALFORMED: usize = 13;
+const BATCH_KEY_SPLIT_IN_PAGE: usize = 14;
+
+#[derive(Clone)]
+struct BatchFlat<K> {
+    key: K,
+    found: bool,
+    peer: Option<pb::PathExportDispositionEntry>,
+    error: Option<(String, String)>,
+}
+
+#[derive(Clone)]
+struct BatchGroup<K> {
+    key: K,
+    found: bool,
+    peers: Vec<pb::PathExportDispositionEntry>,
+    error: Option<(String, String)>,
+}
+
+fn flatten_batch_answer<K: Clone>(key: &K, answer: BatchAnswer, entries: &mut Vec<BatchFlat<K>>) {
+    match answer {
+        BatchAnswer::Absent => entries.push(BatchFlat {
+            key: key.clone(),
+            found: false,
+            peer: None,
+            error: None,
+        }),
+        BatchAnswer::Error { code, message } => entries.push(BatchFlat {
+            key: key.clone(),
+            found: false,
+            peer: None,
+            error: Some((code.into(), message.into())),
+        }),
+        BatchAnswer::Found(rows) if rows.is_empty() => entries.push(BatchFlat {
+            key: key.clone(),
+            found: true,
+            peer: None,
+            error: None,
+        }),
+        BatchAnswer::Found(rows) => {
+            for row in rows {
+                entries.push(BatchFlat {
+                    key: key.clone(),
+                    found: true,
+                    peer: Some(row),
+                    error: None,
+                });
+            }
+        }
+    }
+}
+
+/// Serves one page at the configured entry cap and applies a malformed-page
+/// mode. Tokens are opaque cursor strings; a repeated token never advances.
+fn batch_page<K: Clone + PartialEq>(
+    entries: &[BatchFlat<K>],
+    request_token: &str,
+    page_entries: usize,
+    mode: usize,
+) -> (Vec<BatchGroup<K>>, String) {
+    let offset = if request_token.is_empty() {
+        0
+    } else {
+        request_token
+            .strip_prefix("cursor:")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    let page: Vec<_> = entries
+        .iter()
+        .skip(offset)
+        .take(page_entries)
+        .cloned()
+        .collect();
+    let mut next_page_token = if offset + page.len() < entries.len() {
+        format!("cursor:{}", offset + page.len())
+    } else {
+        String::new()
+    };
+    let mut groups: Vec<BatchGroup<K>> = Vec::new();
+    for entry in page {
+        let BatchFlat {
+            key,
+            found,
+            peer,
+            error,
+        } = entry;
+        if let Some(last) = groups.last_mut()
+            && last.key == key
+        {
+            if let Some(peer) = peer.clone() {
+                last.peers.push(peer);
+            }
+            if last.error.is_none() {
+                last.error = error.clone();
+            }
+            continue;
+        }
+        groups.push(BatchGroup {
+            key,
+            found,
+            peers: peer.into_iter().collect(),
+            error,
+        });
+    }
+    match mode {
+        BATCH_REPEATED_TOKEN if !request_token.is_empty() => {
+            next_page_token = request_token.to_owned();
+        }
+        BATCH_KEY_ORDER if groups.len() >= 2 => groups.reverse(),
+        BATCH_EOF_GAP if next_page_token.is_empty() && !groups.is_empty() => {
+            groups.pop();
+        }
+        BATCH_FOUND_CHANGED if !request_token.is_empty() => {
+            if let Some(first) = groups.first_mut() {
+                first.found = !first.found;
+                if !first.found {
+                    first.peers.clear();
+                    first.error = None;
+                }
+            }
+        }
+        BATCH_FALSE_WITH_PEERS => {
+            if let Some(group) = groups.iter_mut().find(|group| !group.peers.is_empty()) {
+                group.found = false;
+            }
+        }
+        BATCH_ERROR_MALFORMED => {
+            if let Some(group) = groups.iter_mut().find(|group| group.error.is_some()) {
+                group.found = true;
+                group.peers.push(pb::PathExportDispositionEntry::default());
+            }
+        }
+        // Two adjacent groups for one key with disjoint peers on one page.
+        BATCH_KEY_SPLIT_IN_PAGE => {
+            if let Some(index) = groups.iter().position(|group| group.peers.len() >= 2) {
+                let mut tail = groups[index].clone();
+                tail.peers = groups[index].peers.split_off(1);
+                groups.insert(index + 1, tail);
+            }
+        }
+        _ => {}
+    }
+    (groups, next_page_token)
+}
+
+/// Paged batch export fake. Single-key export RPCs stay unimplemented so a
+/// fallback to one RPC per key fails the positive batch tests.
+#[derive(Clone)]
+struct BatchExportFake {
+    path_default: Arc<Mutex<BatchAnswer>>,
+    flow_default: Arc<Mutex<BatchAnswer>>,
+    path_overrides: Arc<Mutex<Vec<(pb::LeasedPathKey, BatchAnswer)>>>,
+    flow_overrides: Arc<Mutex<Vec<(pb::LeasedFlowSpecKey, BatchAnswer)>>>,
+    page_entries: Arc<AtomicUsize>,
+    mode: Arc<AtomicUsize>,
+    /// Calls answered ABORTED once mid-walk, or on every page in abort-first mode.
+    aborts: Arc<AtomicUsize>,
+    path_calls: Arc<AtomicUsize>,
+    flow_calls: Arc<AtomicUsize>,
+    path_requests: Arc<Mutex<Vec<pb::BatchListPathExportDispositionsRequest>>>,
+    flow_requests: Arc<Mutex<Vec<pb::BatchListFlowSpecExportDispositionsRequest>>>,
+}
+
+impl Default for BatchExportFake {
+    fn default() -> Self {
+        Self {
+            path_default: Arc::new(Mutex::new(BatchAnswer::Absent)),
+            flow_default: Arc::new(Mutex::new(BatchAnswer::Absent)),
+            path_overrides: Arc::new(Mutex::new(Vec::new())),
+            flow_overrides: Arc::new(Mutex::new(Vec::new())),
+            page_entries: Arc::new(AtomicUsize::new(crate::bgp::MAX_EXPORT_KEYS)),
+            mode: Arc::new(AtomicUsize::new(0)),
+            aborts: Arc::new(AtomicUsize::new(0)),
+            path_calls: Arc::new(AtomicUsize::new(0)),
+            flow_calls: Arc::new(AtomicUsize::new(0)),
+            path_requests: Arc::new(Mutex::new(Vec::new())),
+            flow_requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl BatchExportFake {
+    fn reset(&self) {
+        self.mode.store(0, SeqCst);
+        self.aborts.store(0, SeqCst);
+        self.page_entries.store(crate::bgp::MAX_EXPORT_KEYS, SeqCst);
+        self.path_calls.store(0, SeqCst);
+        self.flow_calls.store(0, SeqCst);
+        self.path_requests.lock().unwrap().clear();
+        self.flow_requests.lock().unwrap().clear();
+        *self.path_default.lock().unwrap() = BatchAnswer::Absent;
+        *self.flow_default.lock().unwrap() = BatchAnswer::Absent;
+        self.path_overrides.lock().unwrap().clear();
+        self.flow_overrides.lock().unwrap().clear();
+    }
+
+    fn calls(&self, kind: BatchRpc) -> usize {
+        match kind {
+            BatchRpc::Path => self.path_calls.load(SeqCst),
+            BatchRpc::FlowSpec => self.flow_calls.load(SeqCst),
+        }
+    }
+
+    fn tokens(&self, kind: BatchRpc) -> Vec<String> {
+        match kind {
+            BatchRpc::Path => self
+                .path_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.page_token.clone())
+                .collect(),
+            BatchRpc::FlowSpec => self
+                .flow_requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.page_token.clone())
+                .collect(),
+        }
+    }
+
+    fn clear_requests(&self, kind: BatchRpc) {
+        match kind {
+            BatchRpc::Path => {
+                self.path_requests.lock().unwrap().clear();
+                self.path_calls.store(0, SeqCst);
+            }
+            BatchRpc::FlowSpec => {
+                self.flow_requests.lock().unwrap().clear();
+                self.flow_calls.store(0, SeqCst);
+            }
+        }
+    }
+
+    fn assert_walk_requests(&self, kind: BatchRpc, expected_keys_len: usize) {
+        match kind {
+            BatchRpc::Path => {
+                let requests = self.path_requests.lock().unwrap();
+                assert!(!requests.is_empty(), "no path batch request recorded");
+                for request in requests.iter() {
+                    assert_eq!(
+                        request.page_size,
+                        crate::bgp::MAX_EXPORT_KEYS as u32,
+                        "batch page_size"
+                    );
+                    assert!(request.include_configured);
+                    assert_eq!(request.keys.len(), expected_keys_len);
+                    assert_eq!(request.keys, requests[0].keys);
+                }
+            }
+            BatchRpc::FlowSpec => {
+                let requests = self.flow_requests.lock().unwrap();
+                assert!(!requests.is_empty(), "no FlowSpec batch request recorded");
+                for request in requests.iter() {
+                    assert_eq!(
+                        request.page_size,
+                        crate::bgp::MAX_EXPORT_KEYS as u32,
+                        "batch page_size"
+                    );
+                    assert!(request.include_configured);
+                    assert_eq!(request.keys.len(), expected_keys_len);
+                    assert_eq!(request.keys, requests[0].keys);
+                }
+            }
+        }
+    }
+
+    fn guard(&self, page_token: &str) -> std::result::Result<(), Status> {
+        let first = page_token.is_empty();
+        let mode = self.mode.load(SeqCst);
+        match mode {
+            BATCH_NOT_FOUND_FIRST if first => {
+                return Err(Status::not_found("no local route"));
+            }
+            BATCH_NOT_FOUND_LATER if !first => {
+                return Err(Status::not_found("no local route"));
+            }
+            BATCH_UNAVAILABLE => return Err(Status::unavailable("speaker restarting")),
+            BATCH_DENIED_LATER if !first => {
+                return Err(Status::permission_denied("denied"));
+            }
+            _ => {}
+        }
+        if (mode == BATCH_ABORT_FIRST || !first) && self.aborts.load(SeqCst) > 0 {
+            self.aborts.fetch_sub(1, SeqCst);
+            return Err(Status::aborted("export walk changed"));
+        }
+        Ok(())
+    }
+
+    fn path_page(
+        &self,
+        request: &pb::BatchListPathExportDispositionsRequest,
+    ) -> (Vec<pb::PathExportDispositions>, String) {
+        let mode = self.mode.load(SeqCst);
+        let default = self.path_default.lock().unwrap().clone();
+        let overrides = self.path_overrides.lock().unwrap().clone();
+        let mut entries = Vec::new();
+        for key in &request.keys {
+            let answer = overrides
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, answer)| answer.clone())
+                .unwrap_or_else(|| default.clone());
+            flatten_batch_answer(key, answer, &mut entries);
+        }
+        let (groups, next_page_token) = batch_page(
+            &entries,
+            &request.page_token,
+            self.page_entries.load(SeqCst),
+            mode,
+        );
+        let mut routes: Vec<pb::PathExportDispositions> = groups
+            .into_iter()
+            .map(|group| pb::PathExportDispositions {
+                key: Some(group.key),
+                found: group.found,
+                peers: group.peers,
+                error: group
+                    .error
+                    .map(|(code, message)| pb::PathKeyError { code, message }),
+            })
+            .collect();
+        match mode {
+            BATCH_MISSING_KEY => {
+                if let Some(route) = routes.first_mut() {
+                    route.key = None;
+                }
+            }
+            BATCH_KEY_MISMATCH => {
+                if let Some(key) = routes.first_mut().and_then(|route| route.key.as_mut()) {
+                    key.prefix_length = key.prefix_length.wrapping_add(1);
+                }
+            }
+            _ => {}
+        }
+        (routes, next_page_token)
+    }
+
+    fn flow_page(
+        &self,
+        request: &pb::BatchListFlowSpecExportDispositionsRequest,
+    ) -> (Vec<pb::FlowSpecExportDispositions>, String) {
+        let mode = self.mode.load(SeqCst);
+        let default = self.flow_default.lock().unwrap().clone();
+        let overrides = self.flow_overrides.lock().unwrap().clone();
+        let mut entries = Vec::new();
+        for key in &request.keys {
+            let answer = overrides
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, answer)| answer.clone())
+                .unwrap_or_else(|| default.clone());
+            flatten_batch_answer(key, answer, &mut entries);
+        }
+        let (groups, next_page_token) = batch_page(
+            &entries,
+            &request.page_token,
+            self.page_entries.load(SeqCst),
+            mode,
+        );
+        let mut rules: Vec<pb::FlowSpecExportDispositions> = groups
+            .into_iter()
+            .map(|group| pb::FlowSpecExportDispositions {
+                key: Some(group.key),
+                found: group.found,
+                peers: group.peers,
+                error: group
+                    .error
+                    .map(|(code, message)| pb::FlowSpecKeyError { code, message }),
+            })
+            .collect();
+        match mode {
+            BATCH_MISSING_KEY => {
+                if let Some(rule) = rules.first_mut() {
+                    rule.key = None;
+                }
+            }
+            BATCH_KEY_MISMATCH => {
+                if let Some(key) = rules.first_mut().and_then(|rule| rule.key.as_mut()) {
+                    key.afi_safi = match key.afi_safi {
+                        3 => 4,
+                        4 => 3,
+                        13 => 14,
+                        14 => 13,
+                        _ => 3,
+                    };
+                }
+            }
+            _ => {}
+        }
+        (rules, next_page_token)
+    }
+}
+
+#[tonic::async_trait]
+impl pb::injection_service_server::InjectionService for BatchExportFake {
+    async fn batch_list_path_export_dispositions(
+        &self,
+        request: Request<pb::BatchListPathExportDispositionsRequest>,
+    ) -> std::result::Result<Response<pb::BatchListPathExportDispositionsResponse>, Status> {
+        self.path_calls.fetch_add(1, SeqCst);
+        auth(&request)?;
+        let request = request.into_inner();
+        self.path_requests.lock().unwrap().push(request.clone());
+        self.guard(&request.page_token)?;
+        let (routes, next_page_token) = self.path_page(&request);
+        Ok(Response::new(pb::BatchListPathExportDispositionsResponse {
+            routes,
+            next_page_token,
+        }))
+    }
+
+    async fn batch_list_flow_spec_export_dispositions(
+        &self,
+        request: Request<pb::BatchListFlowSpecExportDispositionsRequest>,
+    ) -> std::result::Result<Response<pb::BatchListFlowSpecExportDispositionsResponse>, Status>
+    {
+        self.flow_calls.fetch_add(1, SeqCst);
+        auth(&request)?;
+        let request = request.into_inner();
+        self.flow_requests.lock().unwrap().push(request.clone());
+        self.guard(&request.page_token)?;
+        let (rules, next_page_token) = self.flow_page(&request);
+        Ok(Response::new(
+            pb::BatchListFlowSpecExportDispositionsResponse {
+                rules,
+                next_page_token,
+            },
+        ))
+    }
+}
+
+async fn batch_export_speaker() -> (
+    RustBgpdAnnouncer,
+    BatchExportFake,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let fake = BatchExportFake::default();
+    let incoming = futures_util::stream::unfold(listener, |listener| async {
+        Some((listener.accept().await.map(|(stream, _)| stream), listener))
+    });
+    let server = tonic::transport::Server::builder()
+        .add_service(pb::injection_service_server::InjectionServiceServer::new(
+            fake.clone(),
+        ))
+        .serve_with_incoming(incoming);
+    let server = tokio::spawn(async move { server.await.unwrap() });
+    let config = RustBgpdConfig {
+        endpoint: format!("http://{address}"),
+        bearer_token_env: "unused".into(),
+        ..Default::default()
+    };
+    let speaker = RustBgpdAnnouncer::connect_with_token(&config, "test-secret")
+        .await
+        .unwrap();
+    (speaker, fake, server)
+}
+
+fn batch_roster() -> Vec<pb::PathExportDispositionEntry> {
+    use pb::PathExportDisposition::{Committed, Pending, Withheld};
+    vec![
+        export_row("192.0.2.1", Committed, "", ""),
+        export_row("192.0.2.2", Withheld, "export_policy", "policy_denied"),
+        export_row("2001:db8::4", Pending, "not_yet_committed", ""),
+    ]
+}
+
+fn expected_peer_exports(rows: &[pb::PathExportDispositionEntry]) -> Vec<PeerExport> {
+    rows.iter()
+        .cloned()
+        .map(|row| decode_export(row).unwrap())
+        .collect()
+}
+
+fn batch_path_key(prefix: &ipnet::IpNet) -> pb::LeasedPathKey {
+    pb::LeasedPathKey {
+        prefix: prefix.addr().to_string(),
+        prefix_length: prefix.prefix_len().into(),
+        path_id: 0,
+    }
+}
+
+fn batch_flow_key(nlri: &FlowSpecNlri) -> pb::LeasedFlowSpecKey {
+    let (afi_safi, components) =
+        encode_components(nlri, crate::bgp::is_return_shape(nlri)).unwrap();
+    pb::LeasedFlowSpecKey {
+        afi_safi,
+        components,
+        rd: nlri
+            .scope
+            .as_ref()
+            .map_or_else(String::new, |scope| scope.rd().to_owned()),
+    }
+}
+
+fn batch_path_three() -> Vec<ipnet::IpNet> {
+    ["192.0.2.0/24", "2001:db8::/64", "198.51.100.0/24"]
+        .into_iter()
+        .map(|prefix| prefix.parse().unwrap())
+        .collect()
+}
+
+fn batch_flow_three() -> Vec<FlowSpecNlri> {
+    vec![
+        FlowSpecNlri {
+            dst_prefix: "203.0.113.0/24".into(),
+            dst_ports: vec![443, 80],
+            ..Default::default()
+        },
+        FlowSpecNlri {
+            dst_prefix: "2001:db8::/32".into(),
+            dst_ports: vec![53],
+            ..Default::default()
+        },
+        FlowSpecNlri {
+            dst_prefix: "198.51.100.0/24".into(),
+            protocol: Some(17),
+            ..Default::default()
+        },
+    ]
+}
+
+async fn call_batch(
+    speaker: &RustBgpdAnnouncer,
+    kind: BatchRpc,
+    take: usize,
+) -> crate::error::Result<Vec<crate::bgp::ExportRead>> {
+    match kind {
+        BatchRpc::Path => {
+            let keys = batch_path_three();
+            speaker.blackhole_export_batch(&keys[..take]).await
+        }
+        BatchRpc::FlowSpec => {
+            let keys = batch_flow_three();
+            let refs: Vec<&FlowSpecNlri> = keys[..take].iter().collect();
+            speaker.flowspec_export_batch(&refs).await
+        }
+    }
+}
+
+fn set_batch_default(fake: &BatchExportFake, kind: BatchRpc, answer: BatchAnswer) {
+    match kind {
+        BatchRpc::Path => *fake.path_default.lock().unwrap() = answer,
+        BatchRpc::FlowSpec => *fake.flow_default.lock().unwrap() = answer,
+    }
+}
+
+fn override_batch_key(fake: &BatchExportFake, kind: BatchRpc, index: usize, answer: BatchAnswer) {
+    match kind {
+        BatchRpc::Path => {
+            let keys = batch_path_three();
+            let key = batch_path_key(&keys[index]);
+            fake.path_overrides.lock().unwrap().push((key, answer));
+        }
+        BatchRpc::FlowSpec => {
+            let keys = batch_flow_three();
+            let key = batch_flow_key(&keys[index]);
+            fake.flow_overrides.lock().unwrap().push((key, answer));
+        }
+    }
+}
+
+fn set_batch_page_entries(fake: &BatchExportFake, entries: usize) {
+    fake.page_entries.store(entries, SeqCst);
+}
+
+#[tokio::test]
+async fn batch_export_enforces_max_keys_and_requests_1000_for_both_rpcs() {
+    let (speaker, fake, server) = batch_export_speaker().await;
+    assert_eq!(speaker.export_batch_size(), crate::bgp::MAX_EXPORT_KEYS);
+    assert_eq!(crate::bgp::MAX_EXPORT_KEYS, 1000);
+
+    let no_path: [ipnet::IpNet; 0] = [];
+    assert!(speaker.blackhole_export_batch(&no_path).await.is_err());
+    assert_eq!(fake.calls(BatchRpc::Path), 0);
+    let no_flow: [&FlowSpecNlri; 0] = [];
+    assert!(speaker.flowspec_export_batch(&no_flow).await.is_err());
+    assert_eq!(fake.calls(BatchRpc::FlowSpec), 0);
+
+    let over_paths: Vec<ipnet::IpNet> = (0..=1000)
+        .map(|i| format!("10.{}.{}.1/32", i / 256, i % 256).parse().unwrap())
+        .collect();
+    assert_eq!(over_paths.len(), 1001);
+    assert!(speaker.blackhole_export_batch(&over_paths).await.is_err());
+    assert_eq!(fake.calls(BatchRpc::Path), 0);
+    let over_flow: Vec<FlowSpecNlri> = (0..=1000)
+        .map(|i| FlowSpecNlri {
+            dst_prefix: format!("10.{}.{}.1/32", i / 256, i % 256),
+            ..Default::default()
+        })
+        .collect();
+    let over_refs: Vec<&FlowSpecNlri> = over_flow.iter().collect();
+    assert!(speaker.flowspec_export_batch(&over_refs).await.is_err());
+    assert_eq!(fake.calls(BatchRpc::FlowSpec), 0);
+
+    let paths = &over_paths[..1000];
+    let reads = speaker.blackhole_export_batch(paths).await.unwrap();
+    assert_eq!(reads.len(), 1000);
+    assert!(reads.iter().all(|read| read.as_ref().unwrap().is_none()));
+    assert_eq!(fake.calls(BatchRpc::Path), 1);
+    fake.assert_walk_requests(BatchRpc::Path, 1000);
+    {
+        let path_requests = fake.path_requests.lock().unwrap();
+        assert_eq!(path_requests.len(), 1);
+        assert!(path_requests[0].page_token.is_empty());
+        assert_eq!(
+            path_requests[0].keys,
+            paths.iter().map(batch_path_key).collect::<Vec<_>>()
+        );
+    }
+
+    let flows = &over_flow[..1000];
+    let reads = speaker
+        .flowspec_export_batch(&over_refs[..1000])
+        .await
+        .unwrap();
+    assert_eq!(reads.len(), 1000);
+    assert!(reads.iter().all(|read| read.as_ref().unwrap().is_none()));
+    assert_eq!(fake.calls(BatchRpc::FlowSpec), 1);
+    fake.assert_walk_requests(BatchRpc::FlowSpec, 1000);
+    let flow_requests = fake.flow_requests.lock().unwrap();
+    assert_eq!(flow_requests.len(), 1);
+    assert!(flow_requests[0].page_token.is_empty());
+    assert_eq!(
+        flow_requests[0].keys,
+        flows.iter().map(batch_flow_key).collect::<Vec<_>>()
+    );
+    drop(flow_requests);
+    server.abort();
+}
+
+#[tokio::test]
+async fn batch_export_blackholes_dedup_and_fan_out() {
+    let (speaker, fake, server) = batch_export_speaker().await;
+    let roster = batch_roster();
+    let expected = expected_peer_exports(&roster);
+    set_batch_default(&fake, BatchRpc::Path, BatchAnswer::Found(roster.clone()));
+    let absent: ipnet::IpNet = "198.51.100.9/32".parse().unwrap();
+    let absent_key = batch_path_key(&absent);
+    fake.path_overrides
+        .lock()
+        .unwrap()
+        .push((absent_key.clone(), BatchAnswer::Absent));
+    let v4_host: ipnet::IpNet = "192.0.2.7/32".parse().unwrap();
+    let v6: ipnet::IpNet = "2001:db8::1/128".parse().unwrap();
+    let v4_duplicate: ipnet::IpNet = "192.0.2.7/32".parse().unwrap();
+    // Admission stores host routes only, so host bits never reach a real
+    // pass. rustbgpd masks them, though, and refuses a batch naming one key
+    // twice: these two must encode as one network key.
+    let network: ipnet::IpNet = "198.51.100.0/24".parse().unwrap();
+    let host_bits: ipnet::IpNet = "198.51.100.5/24".parse().unwrap();
+    let keys = vec![v4_host, v6, absent, v4_duplicate, network, host_bits];
+    let reads = speaker.blackhole_export_batch(&keys).await.unwrap();
+    assert_eq!(reads.len(), 6);
+    for index in [0, 1, 3, 4, 5] {
+        assert_eq!(
+            reads[index].as_ref().unwrap().as_ref().unwrap(),
+            &expected,
+            "index {index}"
+        );
+    }
+    assert!(reads[2].as_ref().unwrap().is_none());
+    assert_eq!(
+        reads[0].as_ref().unwrap(),
+        reads[3].as_ref().unwrap(),
+        "duplicate keys fan out"
+    );
+    assert_eq!(fake.calls(BatchRpc::Path), 1);
+    fake.assert_walk_requests(BatchRpc::Path, 4);
+    let requests = fake.path_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].page_token.is_empty());
+    assert_eq!(
+        requests[0].keys,
+        vec![
+            batch_path_key(&v4_host),
+            batch_path_key(&v6),
+            absent_key,
+            batch_path_key(&network),
+        ]
+    );
+    assert_eq!(
+        requests[0].keys[0],
+        pb::LeasedPathKey {
+            prefix: "192.0.2.7".into(),
+            prefix_length: 32,
+            path_id: 0,
+        }
+    );
+    drop(requests);
+    let first = &reads[0].as_ref().unwrap().as_ref().unwrap()[0];
+    assert_eq!(first.peer_address, roster[0].peer_address);
+    assert_eq!(first.disposition, ExportDisposition::Committed);
+    assert_eq!(first.reason, roster[0].reason);
+    assert_eq!(first.explain_code, roster[0].explain_code);
+    assert_eq!(first.detail, roster[0].detail);
+    assert_eq!(first.advertised_path_id, roster[0].advertised_path_id);
+    server.abort();
+}
+
+#[tokio::test]
+async fn batch_export_flowspec_canonicalize_dedup_and_mix_scope_families() {
+    let (speaker, fake, server) = batch_export_speaker().await;
+    let roster = batch_roster();
+    let expected = expected_peer_exports(&roster);
+    set_batch_default(
+        &fake,
+        BatchRpc::FlowSpec,
+        BatchAnswer::Found(roster.clone()),
+    );
+    let global_v4 = FlowSpecNlri {
+        dst_prefix: "203.0.113.0/24".into(),
+        dst_ports: vec![443, 80],
+        ..Default::default()
+    };
+    let global_v6 = FlowSpecNlri {
+        dst_prefix: "2001:db8::/32".into(),
+        dst_ports: vec![53],
+        ..Default::default()
+    };
+    let vpn_v4 = FlowSpecNlri {
+        scope: Some(
+            crate::domain::VpnFlowSpecIdentity::new(
+                crate::domain::VpnFlowSpecFamily::Ipv4,
+                "64500:40",
+            )
+            .unwrap(),
+        ),
+        dst_prefix: "192.0.2.0/24".into(),
+        dst_ports: vec![179],
+        ..Default::default()
+    };
+    let vpn_v6 = FlowSpecNlri {
+        scope: Some(
+            crate::domain::VpnFlowSpecIdentity::new(
+                crate::domain::VpnFlowSpecFamily::Ipv6,
+                "64500:41",
+            )
+            .unwrap(),
+        ),
+        dst_prefix: "2001:db8:1::/48".into(),
+        dst_ports: vec![80],
+        ..Default::default()
+    };
+    let absent = FlowSpecNlri {
+        dst_prefix: "198.51.100.0/24".into(),
+        ..Default::default()
+    };
+    let duplicate_global = FlowSpecNlri {
+        dst_prefix: "203.0.113.0/24".into(),
+        dst_ports: vec![80, 443],
+        ..Default::default()
+    };
+    let duplicate_vpn = vpn_v4.clone();
+    let absent_key = batch_flow_key(&absent);
+    fake.flow_overrides
+        .lock()
+        .unwrap()
+        .push((absent_key.clone(), BatchAnswer::Absent));
+    let keys = vec![
+        &global_v4,
+        &global_v6,
+        &vpn_v4,
+        &vpn_v6,
+        &duplicate_global,
+        &duplicate_vpn,
+        &absent,
+    ];
+    let reads = speaker.flowspec_export_batch(&keys).await.unwrap();
+    assert_eq!(reads.len(), keys.len());
+    for index in [0, 1, 2, 3, 4, 5] {
+        assert_eq!(
+            reads[index].as_ref().unwrap().as_ref().unwrap(),
+            &expected,
+            "index {index}"
+        );
+    }
+    assert!(reads[6].as_ref().unwrap().is_none());
+    assert_eq!(reads[0].as_ref().unwrap(), reads[4].as_ref().unwrap());
+    assert_eq!(reads[2].as_ref().unwrap(), reads[5].as_ref().unwrap());
+    assert_eq!(fake.calls(BatchRpc::FlowSpec), 1);
+    fake.assert_walk_requests(BatchRpc::FlowSpec, 5);
+    let requests = fake.flow_requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].page_token.is_empty());
+    assert_eq!(
+        requests[0].keys,
+        vec![
+            batch_flow_key(&global_v4),
+            batch_flow_key(&global_v6),
+            batch_flow_key(&vpn_v4),
+            batch_flow_key(&vpn_v6),
+            absent_key,
+        ]
+    );
+    assert_eq!(
+        requests[0]
+            .keys
+            .iter()
+            .map(|key| (key.afi_safi, key.rd.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (3, ""),
+            (4, ""),
+            (13, "64500:40"),
+            (14, "64500:41"),
+            (3, ""),
+        ]
+    );
+    drop(requests);
+    server.abort();
+}
+
+#[tokio::test]
+async fn batch_export_split_pages_stitch_adjacent_keys_for_both_rpcs() {
+    for kind in [BatchRpc::Path, BatchRpc::FlowSpec] {
+        let (speaker, fake, server) = batch_export_speaker().await;
+        let roster = batch_roster();
+        let expected = expected_peer_exports(&roster);
+        set_batch_default(&fake, kind, BatchAnswer::Found(roster));
+        set_batch_page_entries(&fake, 2);
+        let reads = call_batch(&speaker, kind, 2).await.unwrap();
+        assert_eq!(reads.len(), 2);
+        for read in &reads {
+            assert_eq!(
+                read.as_ref().unwrap().as_ref().unwrap(),
+                &expected,
+                "{kind:?}"
+            );
+        }
+        assert_eq!(fake.calls(kind), 3, "{kind:?}");
+        fake.assert_walk_requests(kind, 2);
+        assert_eq!(
+            fake.tokens(kind),
+            vec![
+                String::new(),
+                "cursor:2".to_string(),
+                "cursor:4".to_string()
+            ],
+            "{kind:?}"
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn batch_export_aborted_restarts_once_then_fails_for_both_rpcs() {
+    for kind in [BatchRpc::Path, BatchRpc::FlowSpec] {
+        for first_page in [false, true] {
+            let (speaker, fake, server) = batch_export_speaker().await;
+            let roster = batch_roster();
+            let expected = expected_peer_exports(&roster);
+            set_batch_default(&fake, kind, BatchAnswer::Found(roster));
+            set_batch_page_entries(&fake, 2);
+            if first_page {
+                fake.mode.store(BATCH_ABORT_FIRST, SeqCst);
+            }
+            fake.aborts.store(1, SeqCst);
+            let reads = call_batch(&speaker, kind, 2).await.unwrap();
+            assert_eq!(reads.len(), 2, "{kind:?} first_page={first_page}");
+            for read in &reads {
+                assert_eq!(
+                    read.as_ref().unwrap().as_ref().unwrap(),
+                    &expected,
+                    "{kind:?} first_page={first_page}"
+                );
+            }
+            fake.assert_walk_requests(kind, 2);
+            let expected_tokens = if first_page {
+                vec![
+                    String::new(),
+                    String::new(),
+                    "cursor:2".to_string(),
+                    "cursor:4".to_string(),
+                ]
+            } else {
+                vec![
+                    String::new(),
+                    "cursor:2".to_string(),
+                    String::new(),
+                    "cursor:2".to_string(),
+                    "cursor:4".to_string(),
+                ]
+            };
+            assert_eq!(
+                fake.tokens(kind),
+                expected_tokens,
+                "{kind:?} first_page={first_page}"
+            );
+
+            fake.clear_requests(kind);
+            fake.aborts.store(2, SeqCst);
+            let read = call_batch(&speaker, kind, 2).await;
+            assert!(read.is_err(), "{kind:?} first_page={first_page}");
+            let tokens = fake.tokens(kind);
+            assert_eq!(
+                tokens.iter().filter(|token| token.is_empty()).count(),
+                2,
+                "one restart only for {kind:?} first_page={first_page}"
+            );
+            assert_eq!(
+                tokens.len(),
+                if first_page { 2 } else { 4 },
+                "{kind:?} first_page={first_page}"
+            );
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn batch_export_rpc_errors_fail_whole_walk_for_both_rpcs() {
+    for kind in [BatchRpc::Path, BatchRpc::FlowSpec] {
+        let (speaker, fake, server) = batch_export_speaker().await;
+        let roster = batch_roster();
+        for (mode, page_entries, expected_calls, second_page) in [
+            (BATCH_NOT_FOUND_FIRST, 1000usize, 1usize, false),
+            (BATCH_NOT_FOUND_LATER, 1usize, 2usize, true),
+            (BATCH_DENIED_LATER, 1usize, 2usize, true),
+            (BATCH_UNAVAILABLE, 1000usize, 3usize, false),
+        ] {
+            fake.reset();
+            set_batch_default(&fake, kind, BatchAnswer::Found(roster.clone()));
+            set_batch_page_entries(&fake, page_entries);
+            fake.mode.store(mode, SeqCst);
+            let read = call_batch(&speaker, kind, 2).await;
+            assert!(read.is_err(), "{kind:?} mode {mode}");
+            assert_eq!(fake.calls(kind), expected_calls, "{kind:?} mode {mode}");
+            let tokens = fake.tokens(kind);
+            assert_eq!(tokens[0], "", "{kind:?} mode {mode}");
+            if second_page {
+                assert_eq!(tokens[1], "cursor:1", "{kind:?} mode {mode}");
+            }
+            if mode == BATCH_NOT_FOUND_FIRST {
+                assert_eq!(tokens.len(), 1, "{kind:?} mode {mode}");
+            }
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn batch_export_malformed_pages_fail_whole_walk_for_both_rpcs() {
+    for kind in [BatchRpc::Path, BatchRpc::FlowSpec] {
+        let (speaker, fake, server) = batch_export_speaker().await;
+        let roster = batch_roster();
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Absent);
+        fake.mode.store(BATCH_KEY_ORDER, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 2).await.is_err(),
+            "{kind:?} key order"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} key order");
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Absent);
+        fake.mode.store(BATCH_KEY_MISMATCH, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 2).await.is_err(),
+            "{kind:?} key mismatch"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} key mismatch");
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Absent);
+        fake.mode.store(BATCH_MISSING_KEY, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 2).await.is_err(),
+            "{kind:?} missing key"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} missing key");
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Absent);
+        fake.mode.store(BATCH_EOF_GAP, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 2).await.is_err(),
+            "{kind:?} EOF gap"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} EOF gap");
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(roster.clone()));
+        set_batch_page_entries(&fake, 2);
+        fake.mode.store(BATCH_REPEATED_TOKEN, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 2).await.is_err(),
+            "{kind:?} repeated token"
+        );
+        assert_eq!(fake.calls(kind), 2, "{kind:?} repeated token");
+        assert_eq!(
+            fake.tokens(kind),
+            vec![String::new(), "cursor:2".to_string()],
+            "{kind:?} repeated token"
+        );
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(roster.clone()));
+        set_batch_page_entries(&fake, 2);
+        fake.mode.store(BATCH_FOUND_CHANGED, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 1).await.is_err(),
+            "{kind:?} found changed"
+        );
+        assert_eq!(fake.calls(kind), 2, "{kind:?} found changed");
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(roster.clone()));
+        fake.mode.store(BATCH_FALSE_WITH_PEERS, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 1).await.is_err(),
+            "{kind:?} false with peers"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} false with peers");
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Absent);
+        override_batch_key(
+            &fake,
+            kind,
+            1,
+            BatchAnswer::Error {
+                code: "invalid_key",
+                message: "keys[1]: malformed key",
+            },
+        );
+        fake.mode.store(BATCH_ERROR_MALFORMED, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 2).await.is_err(),
+            "{kind:?} malformed key error"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} malformed key error");
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(roster.clone()));
+        fake.mode.store(BATCH_KEY_SPLIT_IN_PAGE, SeqCst);
+        assert!(
+            call_batch(&speaker, kind, 1).await.is_err(),
+            "{kind:?} key repeated within one page"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} key repeated within one page");
+
+        let duplicate_row = export_row("192.0.2.1", pb::PathExportDisposition::Committed, "", "");
+        let duplicate_rows = vec![duplicate_row.clone(), duplicate_row];
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(duplicate_rows.clone()));
+        assert!(
+            call_batch(&speaker, kind, 1).await.is_err(),
+            "{kind:?} duplicate peer on one page"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} duplicate peer on one page");
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(duplicate_rows));
+        set_batch_page_entries(&fake, 1);
+        assert!(
+            call_batch(&speaker, kind, 1).await.is_err(),
+            "{kind:?} duplicate peer across pages"
+        );
+        assert_eq!(fake.calls(kind), 2, "{kind:?} duplicate peer across pages");
+
+        let mut bad_row = export_row("192.0.2.1", pb::PathExportDisposition::Committed, "", "");
+        bad_row.disposition = 999;
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(vec![bad_row]));
+        assert!(
+            call_batch(&speaker, kind, 1).await.is_err(),
+            "{kind:?} invalid row"
+        );
+        assert_eq!(fake.calls(kind), 1, "{kind:?} invalid row");
+
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn batch_export_peer_rosters_are_scoped_and_must_match_for_both_rpcs() {
+    for kind in [BatchRpc::Path, BatchRpc::FlowSpec] {
+        let (speaker, fake, server) = batch_export_speaker().await;
+        let mut scoped_roster = vec![
+            export_row(
+                "fe80::1",
+                pb::PathExportDisposition::NotEstablished,
+                "not_established",
+                "",
+            ),
+            export_row(
+                "fe80::1",
+                pb::PathExportDisposition::NotEstablished,
+                "not_established",
+                "",
+            ),
+            export_row("192.0.2.7", pb::PathExportDisposition::Committed, "", ""),
+        ];
+        scoped_roster[0].peer_interface = "eth0".into();
+        scoped_roster[1].peer_interface = "eth1".into();
+        set_batch_default(&fake, kind, BatchAnswer::Found(scoped_roster.clone()));
+        let reads = call_batch(&speaker, kind, 2).await.unwrap();
+        let expected = expected_peer_exports(&scoped_roster);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|peer| peer.peer_address.as_str())
+                .collect::<Vec<_>>(),
+            vec!["fe80::1%eth0", "fe80::1%eth1", "192.0.2.7"]
+        );
+        for read in &reads {
+            assert_eq!(
+                read.as_ref().unwrap().as_ref().unwrap(),
+                &expected,
+                "{kind:?}"
+            );
+        }
+        fake.assert_walk_requests(kind, 2);
+
+        let full = batch_roster();
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(full.clone()));
+        override_batch_key(&fake, kind, 1, BatchAnswer::Found(vec![full[0].clone()]));
+        assert!(
+            call_batch(&speaker, kind, 2).await.is_err(),
+            "{kind:?} missing peer roster"
+        );
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(full.clone()));
+        let mut extra = full[0].clone();
+        extra.peer_address = "198.51.100.9".into();
+        override_batch_key(
+            &fake,
+            kind,
+            1,
+            BatchAnswer::Found(vec![full[0].clone(), extra]),
+        );
+        assert!(
+            call_batch(&speaker, kind, 2).await.is_err(),
+            "{kind:?} extra peer roster"
+        );
+
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn batch_export_per_key_errors_and_empty_absent_states_for_both_rpcs() {
+    for kind in [BatchRpc::Path, BatchRpc::FlowSpec] {
+        let (speaker, fake, server) = batch_export_speaker().await;
+        let roster = batch_roster();
+        let expected = expected_peer_exports(&roster);
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(roster));
+        override_batch_key(
+            &fake,
+            kind,
+            1,
+            BatchAnswer::Error {
+                code: "invalid_key",
+                message: "keys[1]: malformed key",
+            },
+        );
+        let reads = call_batch(&speaker, kind, 3).await.unwrap();
+        assert_eq!(reads.len(), 3);
+        assert_eq!(reads[0].as_ref().unwrap().as_ref().unwrap(), &expected);
+        // Stable across passes: no batch position, no daemon free text.
+        assert_eq!(
+            reads[1].as_ref().unwrap_err().to_string(),
+            "internal error: rustbgpd rejected export key: invalid_key",
+            "{kind:?} per-key error"
+        );
+        assert_eq!(reads[2].as_ref().unwrap().as_ref().unwrap(), &expected);
+        fake.assert_walk_requests(kind, 3);
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Found(vec![]));
+        override_batch_key(&fake, kind, 1, BatchAnswer::Absent);
+        let reads = call_batch(&speaker, kind, 3).await.unwrap();
+        assert_eq!(reads.len(), 3);
+        assert!(
+            reads[0].as_ref().unwrap().as_ref().unwrap().is_empty(),
+            "{kind:?} observed empty"
+        );
+        assert!(reads[1].as_ref().unwrap().is_none(), "{kind:?} absent");
+        assert!(
+            reads[2].as_ref().unwrap().as_ref().unwrap().is_empty(),
+            "{kind:?} observed empty"
+        );
+        fake.assert_walk_requests(kind, 3);
+
+        fake.reset();
+        set_batch_default(&fake, kind, BatchAnswer::Absent);
+        override_batch_key(&fake, kind, 1, BatchAnswer::Found(vec![]));
+        let reads = call_batch(&speaker, kind, 3).await.unwrap();
+        assert!(reads[0].as_ref().unwrap().is_none(), "{kind:?} absent");
+        assert!(
+            reads[1].as_ref().unwrap().as_ref().unwrap().is_empty(),
+            "{kind:?} observed empty"
+        );
+        assert!(reads[2].as_ref().unwrap().is_none(), "{kind:?} absent");
+
+        server.abort();
+    }
+}
