@@ -42,8 +42,6 @@ const correlation = {
     source_count: 2,
     corroboration_met: true,
     contributing_sources: ["fastnetmon", "alertmanager"],
-    explanation:
-      'Corroboration achieved: 2 of 2 required sources confirmed UDP flood on 203.0.113.10. Derived confidence 88% (threshold 50%). Sources: fastnetmon (95% × 1.0), alertmanager (80% × 0.8).',
 }
 
 const correlatedMitigation: Mitigation = { ...baseMitigation, correlation }
@@ -195,15 +193,9 @@ describe("Mitigation detail – Decision", () => {
     serve({ ...correlatedMitigation, policy_decision: { status: "unreadable" } }, signalGroupDetailData)
     await renderPage()
     expect(decisionCard()).toHaveTextContent("The stored decision can’t be read.")
-    expect(screen.queryByText(/Corroboration achieved/)).toBeNull()
+    expect(decisionCard()).not.toHaveTextContent("Current group")
     expect(screen.queryByRole("meter")).toBeNull()
     expect(controller.calls("GET", `/v1/signal-groups/${correlation.signal_group_id}`)).toHaveLength(0)
-  })
-
-  it("labels a legacy group without an explanation as current, not recorded", async () => {
-    serve({ ...baseMitigation, correlation: { ...correlation, explanation: null } }, signalGroupDetailData)
-    await renderPage()
-    expect(decisionCard()).toHaveTextContent("Decision not recorded at admission. Current group: Corroborated · 2 sources · 88% confidence")
   })
 })
 
@@ -226,7 +218,7 @@ describe("Mitigation Detail – Correlation Section", () => {
     expect(screen.getByText("88%")).toBeTruthy()
 
     // Source count
-    expect(screen.getByText(/2 sources/)).toBeTruthy()
+    expect(within(screen.getByTestId("correlation-card")).getByText(/2 sources/)).toBeTruthy()
 
     // Contributing source names (badge + table)
     expect(screen.getAllByText("fastnetmon").length).toBeGreaterThanOrEqual(1)
@@ -235,8 +227,8 @@ describe("Mitigation Detail – Correlation Section", () => {
     // Corroboration badge
     expect(screen.getByText("Corroborated")).toBeTruthy()
 
-    // Why explanation text
-    expect(decisionCard()).toHaveTextContent(`Decision not recorded at admission. Current group: ${correlation.explanation}`)
+    // A legacy row has no recorded explanation, so the card labels the group's current state.
+    expect(decisionCard()).toHaveTextContent("Decision not recorded at admission. Current group: Corroborated · 2 sources · 88% confidence")
   })
 
   // JSON cannot carry NaN, so the API's invalid confidence is an out-of-range fraction.
@@ -301,7 +293,6 @@ describe("Mitigation Detail – Correlation Section", () => {
         source_count: 1,
         corroboration_met: false,
         contributing_sources: ["fastnetmon"],
-        explanation: "Awaiting additional sources for corroboration.",
       },
     })
 

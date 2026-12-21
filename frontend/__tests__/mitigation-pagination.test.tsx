@@ -85,7 +85,8 @@ describe("mitigation row decision", () => {
     const details = await screen.findByRole("button", { name: "View mitigation details" })
     await act(async () => { details.focus() })
     expect(details).toHaveFocus()
-    expect(screen.getByRole("tooltip").textContent).toBe(expected)
+    // Mouse users see the hint; the button's label already names the action.
+    expect(screen.getByRole("tooltip").textContent).toBe(`${expected}Open details`)
     expect(details).toHaveAccessibleDescription(expected)
     fireEvent.keyDown(details, { key: "Escape" })
     expect(screen.queryByRole("tooltip")).toBeNull()

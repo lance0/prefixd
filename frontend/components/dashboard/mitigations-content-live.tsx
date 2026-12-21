@@ -1091,6 +1091,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                             </TooltipTrigger>
                             <TooltipContent className="max-w-xs whitespace-normal [overflow-wrap:anywhere]">
                               {decisionReason(mitigation)}
+                              {/* The button's label already names this action for assistive technology. */}
+                              <span aria-hidden="true" className="mt-1 block opacity-70">Open details</span>
                             </TooltipContent>
                           </Tooltip>
                           {permissions.canWithdraw && isSelectable && (

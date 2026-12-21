@@ -11,8 +11,7 @@ export function decisionReason({ policy_decision: decision, correlation }: Mitig
 
   if (!correlation) return missing
 
-  const summary = correlation.explanation ||
-    `${correlation.corroboration_met ? "Corroborated" : "Pending"} · ${correlation.source_count} source${correlation.source_count === 1 ? "" : "s"} · ${formatConfidence(correlation.derived_confidence)} confidence`
+  const summary = `${correlation.corroboration_met ? "Corroborated" : "Pending"} · ${correlation.source_count} source${correlation.source_count === 1 ? "" : "s"} · ${formatConfidence(correlation.derived_confidence)} confidence`
 
   return `${missing} Current group: ${summary}`
 }
