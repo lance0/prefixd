@@ -373,7 +373,7 @@ impl AppState {
         let now = Utc::now();
         *inventory_guard = inventory;
         *inventory_loaded_at = now;
-        playbooks.log_warnings(&self.settings);
+        playbooks.log_warnings(&self.settings, &inventory_guard);
         *playbooks_guard = playbooks;
         *playbooks_loaded_at = now;
         *correlation_guard = correlation;

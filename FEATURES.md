@@ -594,7 +594,7 @@ Real-time visibility into mitigation state:
 
 - **Overview** - Active mitigations, BGP session status, quota usage, 24h activity chart
 - **Mitigations** - List with filtering, sorting, pagination, inline withdraw, bulk withdraw (multi-select), CSV export
-- **Mitigate Now** - Operator shortcut (`n`, command palette action) to the manual FlowSpec rule form, prefilled with the protocol, action, rate and TTL of the playbook for a chosen attack vector; it creates a manual mitigation audited under the operator's account
+- **Mitigate Now** - Operator shortcut (`n`, command palette action) to the manual FlowSpec rule form, prefilled with the protocol, action, rate and TTL of the first general playbook for a chosen attack vector (playbooks limited to a source, customer, service or attack size are skipped); it creates a manual mitigation audited under the operator's account
 - **Rule** - Operator form for one manual FlowSpec rule, including source prefix, source ports, non-first fragments and packet length, with client checks that name the guardrail
 - **Events** - Attack event history with CSV export
 - **IP History** - Unified timeline per IP (events + mitigations + customer context), with incident report generation

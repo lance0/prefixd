@@ -5,11 +5,15 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::bgp::FlowSpecMatchSupport;
-use crate::config::GuardrailsConfig;
+use crate::config::{GuardrailsConfig, Inventory};
 use crate::domain::{
     ActionType, AttackVector, FlowSpecAction, FlowSpecNlri, FragmentMatch, MatchCriteria,
     MatchedConstraints, MatchedFloor, PacketLengthRange, canonical_ports,
 };
+
+/// 2^53 - 1, the largest integer the dashboard's JSON numbers carry exactly. A
+/// larger floor would be rounded by an unrelated save from the editor.
+const MAX_FLOOR: u64 = (1 << 53) - 1;
 
 /// Unknown keys fail closed at every level: an ignored match key would widen a
 /// playbook, and an ignored step or override key would change its response.
@@ -573,6 +577,18 @@ impl Playbooks {
                 }
             }
 
+            for (key, floor) in [
+                ("min_pps", pb.match_criteria.min_pps),
+                ("min_bps", pb.match_criteria.min_bps),
+            ] {
+                if floor.is_some_and(|floor| floor > MAX_FLOOR) {
+                    errors.push(format!(
+                        "playbook[{i}] ({:?}): match.{key} must be at most {MAX_FLOOR}",
+                        pb.name
+                    ));
+                }
+            }
+
             // ADR 033: only UDP police may run without a destination port.
             if pb.match_criteria.scope != EventScope::Prefix {
                 continue;
@@ -726,9 +742,51 @@ impl Playbooks {
             .collect()
     }
 
+    /// Playbooks whose customer or service `inventory` does not hold, so they
+    /// match nothing. A warning: the two files can be updated separately.
+    pub fn inventory_warnings(&self, inventory: &Inventory) -> Vec<String> {
+        self.playbooks
+            .iter()
+            .filter_map(|playbook| {
+                let criteria = &playbook.match_criteria;
+                let customer = criteria.customer_id.as_ref();
+                let mut customers = inventory
+                    .customers
+                    .iter()
+                    .filter(|c| customer.is_none_or(|id| *id == c.customer_id))
+                    .peekable();
+                let missing = match (customer, &criteria.service_id) {
+                    (Some(id), _) if customers.peek().is_none() => {
+                        format!("customer_id {id:?}, which inventory.yaml does not contain")
+                    }
+                    (_, Some(id))
+                        if !customers.any(|c| c.services.iter().any(|s| s.service_id == *id)) =>
+                    {
+                        match customer {
+                            Some(customer) => format!(
+                                "service_id {id:?}, which inventory.yaml does not contain for customer {customer:?}"
+                            ),
+                            None => {
+                                format!("service_id {id:?}, which inventory.yaml does not contain")
+                            }
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(format!(
+                    "playbook {:?} matches {missing}; it matches no events until the inventory has it",
+                    playbook.name
+                ))
+            })
+            .collect()
+    }
+
     /// Log the non-fatal warnings once playbooks take effect, at startup,
     /// reload and `PUT /v1/config/playbooks`.
-    pub fn log_warnings(&self, settings: &crate::config::Settings) {
+    pub fn log_warnings(&self, settings: &crate::config::Settings, inventory: &Inventory) {
+        for warning in self.inventory_warnings(inventory) {
+            tracing::warn!(%warning, "playbook names an unknown customer or service");
+        }
         for warning in self.prefix_scope_warnings(&settings.guardrails) {
             tracing::warn!(%warning, "prefix playbook is unreachable");
         }
@@ -2158,7 +2216,7 @@ mod matcher_tests {
             (", min_pps: 0", none, false),
             (", min_bps: 0", none, false),
             (", min_pps: 0", negative, false),
-            (", min_pps: 18446744073709551615", base, false),
+            (", min_pps: 9007199254740991", base, false),
             (
                 ", source: fastnetmon, customer_id: cust, service_id: svc, min_pps: 1000, min_bps: 2000",
                 base,
@@ -2239,6 +2297,10 @@ mod matcher_tests {
             (", source: a", ""),
             (", source: a", ", customer_id: a"),
             (", customer_id: c", ", service_id: s"),
+            (", service_id: s", ""),
+            (", service_id: s", ", service_id: t"),
+            (", min_bps: 101", ", min_bps: 100"),
+            (", min_bps: 101", ""),
             (", min_pps: 101", ", min_pps: 100"),
             // A floor of 0 still needs a value.
             (", min_pps: 0", ""),
@@ -2297,6 +2359,74 @@ mod matcher_tests {
         for value in ["-1", "1.5"] {
             let yaml = ordered(&[("only", &format!(", min_pps: {value}"))]);
             assert!(Playbooks::from_yaml(&yaml).is_err(), "{value}");
+        }
+    }
+
+    /// The dashboard's numbers are exact only up to 2^53 - 1.
+    #[test]
+    fn a_floor_the_dashboard_would_round_is_refused() {
+        for key in ["min_pps", "min_bps"] {
+            let books = |floor: u64| parsed(&ordered(&[("only", &format!(", {key}: {floor}"))]));
+            assert!(books(9007199254740991).validate().is_empty(), "{key}");
+            for floor in [9007199254740992, 9007199254740993, u64::MAX] {
+                assert_eq!(
+                    books(floor).validate(),
+                    [format!(
+                        "playbook[0] (\"only\"): match.{key} must be at most 9007199254740991"
+                    )]
+                );
+            }
+        }
+    }
+
+    /// A customer or service the inventory lacks warns, and never refuses.
+    #[test]
+    fn an_unknown_customer_or_service_warns() {
+        let inventory = Inventory::from_yaml(
+            "customers:
+  - {customer_id: a, name: A, prefixes: [203.0.113.0/24], services: [{service_id: dns, name: DNS}]}
+  - {customer_id: b, name: B, prefixes: [198.51.100.0/24]}
+",
+        )
+        .unwrap();
+        for (criteria, expected) in [
+            ("", None),
+            (", source: gone", None),
+            (", customer_id: b", None),
+            (", service_id: dns", None),
+            (", customer_id: a, service_id: dns", None),
+            (
+                ", customer_id: gone",
+                Some("customer_id \"gone\", which inventory.yaml does not contain;"),
+            ),
+            (
+                ", customer_id: gone, service_id: dns",
+                Some("customer_id \"gone\", which inventory.yaml does not contain;"),
+            ),
+            (
+                ", service_id: web",
+                Some("service_id \"web\", which inventory.yaml does not contain;"),
+            ),
+            (
+                ", customer_id: b, service_id: dns",
+                Some(
+                    "service_id \"dns\", which inventory.yaml does not contain for customer \"b\";",
+                ),
+            ),
+        ] {
+            let books = Playbooks::from_yaml(&ordered(&[("only", criteria)])).unwrap();
+            let warnings = books.inventory_warnings(&inventory);
+            assert_eq!(
+                warnings.len(),
+                usize::from(expected.is_some()),
+                "{criteria}: {warnings:?}"
+            );
+            if let Some(expected) = expected {
+                assert!(
+                    warnings[0].starts_with(&format!("playbook \"only\" matches {expected}")),
+                    "{warnings:?}"
+                );
+            }
         }
     }
 

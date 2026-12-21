@@ -252,11 +252,41 @@ A `udp_amplification` event that falls back to a `udp_flood` playbook now uses
 that playbook's correlation thresholds, not those of the `udp_amplification`
 playbook. If you relied on a stricter `udp_amplification` override to hold such
 events, set the same `correlation` on the `udp_flood` playbook. A signal group
-that passed under one playbook no longer admits an event that selects another.
+that passed under one playbook no longer admits an event that selects another,
+except for groups left open by the earlier release.
 
-Before a downgrade, remove the new fields. Releases 0.27.0 to 0.30.0 refuse
-them. Releases up to 0.26.0 ignore them and apply the playbook to every event of
-its vector. Update the dashboard with the controller.
+Those groups keep the playbook name and pass that release stored. It could store
+a pass one playbook earned under the name of another, so until its window ends
+such a group can still admit an event for the playbook it names, even if that
+playbook's thresholds were never met. [Stop every controller that shares the
+database](#policy-decisions-and-migration-032) before starting the new release:
+an earlier controller left running keeps writing such passes. For a clean
+boundary, pause the detectors and wait
+[`correlation.window_seconds`](../reference/configuration.md#correlation)
+(300 by default) before you start the new release. A group that passed with no
+playbook recorded stays without one and admits no event that selects a playbook.
+
+An event that waits at the selected playbook's gate does not extend a rule
+another playbook created, so that rule can expire during the attack. Before you
+add a playbook for one customer or for larger attacks, make sure its
+`correlation` is no stricter than the general playbook's if one source may be
+all you get. A larger event also does not change the action or rate of an active
+rule with the same match; see
+[match criteria](../reference/configuration.md#match-criteria).
+
+`--check` also warns about a `customer_id` or `service_id` that `inventory.yaml`
+does not contain. Correct the ID or add the entry; the playbook matches nothing
+until then.
+
+Before a downgrade, restore the `playbooks.yaml` from before you added the new
+fields, or remove or replace the affected playbooks as a whole. **Do not delete
+only the fields.** A discard limited to one customer would then match every event
+of its vector. Check the order and `correlation` of what remains, and run the
+target release's `prefixd --check` if it has one. Releases 0.27.0 to 0.30.0
+refuse the fields. Releases up to 0.26.0 ignore them and apply the playbook to
+every event of its vector. The
+[database downgrade procedure](#database-schema-version-and-downgrade) still
+applies. Update the dashboard with the controller.
 
 ### Withdrawal answers
 

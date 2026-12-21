@@ -1420,8 +1420,8 @@ Content-Type: application/json
 
 Directly create a mitigation with the exact parameters provided, skipping playbook
 evaluation. The dashboard's "Rule" and "Mitigate now" forms post here; "Mitigate
-now" prefills the form from the playbook for the chosen attack vector and posts no
-event, so the rule is audited under the operator who submitted it.
+now" prefills the form from the first playbook for the chosen attack vector that sets
+no source, customer, service or size matcher, and posts no event, so the rule is audited under the operator who submitted it.
 
 **Request:**
 
@@ -2434,6 +2434,10 @@ Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting
 | `timestamp` | `alerts[].startsAt`, parsed as RFC3339 | Required |
 | `event_id` (dedup) | `alerts[].fingerprint` plus canonical UTC `startsAt` with nanosecond precision | Both required |
 | `source` | hardcoded `"alertmanager"` | — |
+
+`annotations.bps` and `annotations.pps` must be plain integers. Any other value,
+such as `5G`, `1.5e9` or `100.0`, counts as missing, so the event never reaches a
+playbook's [`min_bps` or `min_pps`](configuration.md#match-criteria).
 
 Both firing and resolved notifications use the same ID for one firing. A later
 `startsAt` identifies a new firing even when the fingerprint is unchanged.
@@ -4729,6 +4733,8 @@ Content-Type: application/json
 - First step must not have escalation requirements
 - `match.source`, `match.customer_id` and `match.service_id` must not be empty,
   and no `match` field may be `null`; omit a field to leave it unset
+- `match.min_pps` and `match.min_bps` must be at most 9007199254740991, the
+  largest integer a JavaScript client handles exactly
 - No playbook may be covered by an earlier one
   ([match criteria](configuration.md#playbooks-that-can-never-be-selected))
 
@@ -4738,9 +4744,10 @@ because a dropped matcher widens the playbook.
 
 A playbook may carry more than one step. These rules accept that shape, but the
 controller executes only the first step. After a successful update it logs the
-same warnings as startup and reload: one for each playbook with more than one
-step, and one when a `scope: prefix` playbook is unreachable under the current
-guardrails. Warnings do not change the response; see
+same warnings as startup and reload: for a playbook with more than one step, a
+`scope: prefix` playbook that is unreachable under the current guardrails, a
+`discard` or `blackhole` playbook without any constraint, and a customer or
+service missing from the running inventory. Warnings do not change the response; see
 [step selection](configuration.md#step-selection).
 
 **Error response (400):**
@@ -4756,7 +4763,7 @@ guardrails. Warnings do not change the response; see
 A body that does not decode, such as an unknown key at any level of a
 playbook, also returns `400` with one sanitized entry in `details.errors`:
 the JSON path and `unknown field`, `missing field` or `duplicate field` with
-the key, such as ``playbooks[0]: unknown field `source` ``, or
+the key, such as ``playbooks[0]: unknown field `detector` ``, or
 `<path>: invalid type or value`. Submitted values are never echoed. The
 dashboard's playbook editors show these entries verbatim.
 

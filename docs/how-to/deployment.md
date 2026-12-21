@@ -444,7 +444,7 @@ The adapter maps Alertmanager fields to prefixd events:
 | `labels.instance` or `annotations.victim_ip` | `victim_ip` | Required — alert is skipped without it |
 | `labels.vector` or `annotations.vector` | `vector` | Falls back to `unknown` |
 | `labels.severity` | `confidence` | critical=0.9, warning=0.7, info=0.5 |
-| `annotations.bps`, `annotations.pps` | Traffic metrics | Optional |
+| `annotations.bps`, `annotations.pps` | Traffic metrics | Optional; plain integers only, such as `"5000000000"`. Any other value, such as `5G`, `1.5e9` or `100.0`, counts as missing and never reaches a playbook's [`min_bps` or `min_pps`](../reference/configuration.md#match-criteria) |
 | `fingerprint` and `startsAt` | Dedup key | Both required; one key per firing, shared by firing and resolved notifications |
 
 Resolved alerts (status=`resolved`) withdraw mitigations whose last creating or

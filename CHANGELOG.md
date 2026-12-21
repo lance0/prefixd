@@ -134,7 +134,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Startup now refuses a playbook that an earlier one makes unreachable and
   applies every check the playbook editor applies. A `udp_amplification` event
   that falls back to `udp_flood` uses the `udp_flood` playbook's correlation
-  thresholds. Remove the new `match` fields before a downgrade.
+  thresholds. Stop every controller that shares the database before starting
+  this release; signal groups open at that point keep their old pass until
+  their window ends. Before a downgrade, restore the earlier file or remove the
+  playbooks that use the new `match` fields. Deleting only the fields makes a
+  narrow playbook match every event of its vector.
 - **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
   Startup, reload and `PUT /v1/config/playbooks` reject `min_sources: 0` and
   non-finite or out-of-range `confidence_threshold` values. Use a finite score
@@ -240,10 +244,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `source`, `customer_id`, `service_id`, `min_pps` and `min_bps`. Every field
   set must match, and the [first match in file order](docs/reference/configuration.md#match-criteria)
   wins. Customer and service come from the inventory, never from detector
-  labels. An event without a measurement never reaches a floor. The recorded
+  labels. An event without a measurement never reaches a floor. A larger event
+  does not change the action or rate of an active rule with the same match; a
+  blackhole is added as a separate rule. The recorded
   decision and `prefixdctl mitigations get` show the matched values. Startup,
   reload, `--check` and `PUT` warn about a `discard` or `blackhole` playbook
-  that answers any size of attack.
+  that answers any size of attack, and about customers and services the
+  inventory does not contain. Mitigate now skips playbooks that set these
+  fields and prefills from the first general one.
 - **[API token expiry alerts](docs/how-to/grafana.md#api-token-expiry-alerts)**
   warn 14 days before expiry and flag recently used ingest tokens that have
   expired. A separate warning covers missing or stale samples. The counts

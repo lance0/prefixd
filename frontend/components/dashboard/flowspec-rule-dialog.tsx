@@ -311,9 +311,10 @@ export interface PlaybookPrefill {
 }
 
 /**
- * The rule fields implied by the playbook the controller would pick for `vector`: the first
- * host-scope playbook for the vector, matched as policy matches it. A single-action step names
- * no destination ports, so the operator's ports stay as entered.
+ * The rule fields implied by the first general playbook for `vector`: host scope, and none of the
+ * matchers on source, customer, service or size. The dialog doesn't know those values, so a
+ * playbook that sets one never fills the form, even if policy would pick it for an event. A
+ * single-action step names no destination ports, so the operator's ports stay as entered.
  */
 export function playbookPrefill(vector: string, playbooks: ConfigPlaybook[], form: Pick<RuleForm, "victimIp" | "dstPorts">): PlaybookPrefill {
   const entry = MITIGATE_NOW_VECTORS.find((candidate) => candidate.value === vector)
@@ -322,9 +323,10 @@ export function playbookPrefill(vector: string, playbooks: ConfigPlaybook[], for
   const hasPorts = (parsePorts(form.dstPorts) ?? []).length > 0
 
   const playbook = playbooks.find((candidate) => candidate.match.vector === vector &&
-    (candidate.match.scope ?? "host") === "host" && (!candidate.match.require_top_ports || hasPorts))
+    (candidate.match.scope ?? "host") === "host" && (!candidate.match.require_top_ports || hasPorts) &&
+    [candidate.match.source, candidate.match.customer_id, candidate.match.service_id, candidate.match.min_pps, candidate.match.min_bps].every((matcher) => matcher === undefined))
 
-  if (!playbook) return { playbook: null, fields: { protocol }, note: "No playbook matches this vector. Choose the action." }
+  if (!playbook) return { playbook: null, fields: { protocol }, note: "No general playbook matches this vector. Choose the action." }
   const step = playbook.steps[0]
   const fields: Partial<RuleForm> = { protocol }
 
@@ -385,7 +387,7 @@ interface FlowSpecRuleDialogProps {
   onOpenChange: (open: boolean) => void
   /** Source-only rules deny every destination in a VRF and require an administrator. */
   canSourceOnly?: boolean
-  /** Mitigate now: start from the playbook for a chosen attack vector. */
+  /** Mitigate now: start from the first general playbook for a chosen attack vector. */
   fromPlaybook?: boolean
   /** Opened without a trigger (shortcut, palette, deep link): focus here on close. */
   fallbackFocus?: RefObject<HTMLElement | null>
@@ -742,7 +744,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
               {fromPlaybook ? "Mitigate now" : "Create FlowSpec rule"}
             </DialogTitle>
             <DialogDescription className="text-pretty text-xs">
-              {fromPlaybook ? "Start from the playbook for the attack vector, then adjust the rule. It is created as a manual mitigation, audited under your account. " : ""}
+              {fromPlaybook ? "Start from the first general playbook for the attack vector, then adjust the rule. It is created as a manual mitigation, audited under your account. " : ""}
               Define the traffic match and action. The controller checks ownership, safelists
               and deployment guardrails before saving intent.
             </DialogDescription>
@@ -761,7 +763,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
             <p id="fs-vector-help" className="text-xs text-muted-foreground" aria-live="polite">
               {playbooksError ? "Playbooks could not be loaded. Set the rule fields directly."
                 : prefill?.playbook ? `Protocol, action, rate and TTL from playbook ${prefill.playbook}, unless you change them. Destination ports stay as entered.`
-                  : "Sets protocol, action, rate and TTL from the playbook policy would use for this vector."}
+                  : "Sets protocol, action, rate and TTL from the first general playbook for this vector. Playbooks limited to a source, customer, service or attack size are skipped."}
             </p>
             {prefill?.note ? <p className="text-xs text-warning">{prefill.note}</p> : null}
           </div> : null}

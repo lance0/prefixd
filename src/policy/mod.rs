@@ -1832,6 +1832,9 @@ playbooks:
   - name: large
     match: {vector: udp_flood, source: fastnetmon, min_bps: 100}
     steps: [{action: police, rate_bps: 1000000, ttl_seconds: 120}]
+  - name: hole
+    match: {vector: icmp_flood, service_id: svc_1, min_pps: 10}
+    steps: [{action: blackhole, ttl_seconds: 120}]
   - name: service
     match: {vector: udp_flood, customer_id: cust, service_id: svc_1}
     steps: [{action: police, rate_bps: 2000000, ttl_seconds: 120}]
@@ -1929,6 +1932,43 @@ playbooks:
                 }),
                 ..Default::default()
             })
+        );
+    }
+
+    /// Blackhole and `rules` steps build their records separately from a
+    /// single-action step, and must carry the matched values too.
+    #[test]
+    fn blackhole_and_rules_steps_record_what_matched() {
+        use crate::domain::{MatchedConstraints, MatchedFloor};
+        let engine = PolicyEngine::new(Playbooks::from_yaml(MATCHERS).unwrap(), "p".into(), 120);
+        let known = make_context("cust", vec![], vec![]);
+        let mut event = matcher_event("203.0.113.10", "icmp_flood", "x", None);
+        event.pps = Some(12);
+        let hole = engine.evaluate(&event, Some(&known)).unwrap().intents;
+        assert_eq!(hole[0].intent.action_type, ActionType::Blackhole);
+        let event = matcher_event("203.0.113.10", "udp_amplification", "x", Some(250));
+        let rules = engine.evaluate(&event, Some(&known)).unwrap().intents;
+        assert_eq!(rules[0].selection.rule_index, Some(0));
+        assert_eq!(
+            [&hole[0], &rules[0]].map(|selected| selected.selection.matched.clone()),
+            [
+                Some(MatchedConstraints {
+                    service_id: Some("svc_1".into()),
+                    pps: Some(MatchedFloor {
+                        minimum: 10,
+                        actual: 12
+                    }),
+                    ..Default::default()
+                }),
+                Some(MatchedConstraints {
+                    customer_id: Some("cust".into()),
+                    bps: Some(MatchedFloor {
+                        minimum: 100,
+                        actual: 250
+                    }),
+                    ..Default::default()
+                }),
+            ]
         );
     }
 

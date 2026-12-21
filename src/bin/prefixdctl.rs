@@ -5006,7 +5006,7 @@ mod tests {
                     "effective_vector": "udp_flood",
                     "fallback_reason": "no_reflector_ports",
                     "matched": {
-                        "source": "arbor\u{1b}[0m", "customer_id": "cust",
+                        "source": "arbor\u{1b}[0m", "customer_id": "cust\nforged",
                         "pps": {"minimum": 1000, "actual": 2500}
                     }
                 },
@@ -5031,7 +5031,7 @@ mod tests {
                 "Policy:         playbook dns\\u{1b}[31m\\nplaybook, step 0, rule none, chunk 2",
                 "Policy vector:  udp_amplification -> udp_flood",
                 "Policy reason:  chose café\\u{1b}[2J\\nnext",
-                "Policy match:   source arbor\\u{1b}[0m, customer cust, pps 2500 (minimum 1000)",
+                "Policy match:   source arbor\\u{1b}[0m, customer cust\\nforged, pps 2500 (minimum 1000)",
                 "Fallback:       no reflector source ports",
                 "Correlation:    group 7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
                 "Sources:        2 (minimum 2): arbor\\u{1b}[0m, fastnetmon",

@@ -225,7 +225,9 @@ async fn main() -> anyhow::Result<()> {
     if !playbook_errors.is_empty() {
         anyhow::bail!("playbooks.yaml: {}", playbook_errors.join("; "));
     }
-    config.playbooks.log_warnings(&config.settings);
+    config
+        .playbooks
+        .log_warnings(&config.settings, &config.inventory);
     // Recover a live generation before admitting leased writes (ADR 027).
     let blackhole = &config.settings.blackhole;
     let leased_flowspec = config

@@ -488,6 +488,12 @@ impl AppConfig {
                     .into_iter()
                     .chain(playbooks.unexecuted_steps_warnings())
                     .chain(playbooks.catch_all_warnings())
+                    .chain(
+                        loaded
+                            .inventory
+                            .iter()
+                            .flat_map(|inventory| playbooks.inventory_warnings(inventory)),
+                    )
                     .chain(playbooks.unban_hold_warnings(settings))
                     .map(|warning| format!("{}: {warning}", path.display())),
             );
@@ -1300,6 +1306,21 @@ mod tests {
                 "{}: playbook \"two_steps\" has 2 steps; only the first step runs",
                 directory.path().join("playbooks.yaml").display()
             )),
+            "{:?}",
+            check.warnings
+        );
+        // A customer the inventory lacks is a warning too, not an error.
+        std::fs::write(
+            directory.path().join("playbooks.yaml"),
+            "playbooks:\n  - name: typo\n    match: {vector: udp_flood, customer_id: cust_exmaple}\n    steps:\n      \
+             - {action: police, rate_bps: 5000000, ttl_seconds: 120}\n",
+        )
+        .unwrap();
+        let check = AppConfig::check(directory.path());
+        assert!(check.is_ok(), "{:?}", check.errors);
+        assert_eq!(check.warnings.len(), 1, "{:?}", check.warnings);
+        assert!(
+            check.warnings[0].contains("playbook \"typo\" matches customer_id \"cust_exmaple\""),
             "{:?}",
             check.warnings
         );

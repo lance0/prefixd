@@ -1685,7 +1685,13 @@ write specific playbooks above general ones.
 | `min_pps`, `min_bps` | The event's own `pps` or `bps`, floor included. An event without the value never matches, not even a floor of `0` |
 
 A set field needs a value: `source:` with nothing after it is refused, not
-treated as unset.
+treated as unset. `min_pps` and `min_bps` can be at most 9007199254740991, the
+largest integer the dashboard handles exactly; a larger floor is refused.
+
+Startup, reload, `--check` and `PUT` warn about a `customer_id` or `service_id`
+that `inventory.yaml` does not contain, or a service that belongs to another
+customer. Such a playbook matches nothing until the inventory has the entry. It
+is a warning because you can update the inventory later.
 
 If the selected playbook's action is refused by a guardrail, the event is
 refused. prefixd does not try the next playbook. The only fallback is from
@@ -1695,16 +1701,26 @@ the `udp_flood` playbooks apply their own matchers to the event.
 With correlation enabled, the selected playbook's
 [overrides](#per-playbook-correlation-overrides) gate the event. If a signal
 group passed under one playbook, an event that selects another playbook must
-pass that playbook's own gate.
+pass that playbook's own gate. The pass is tied to the playbook's name, so
+raising thresholds under the same name does not revoke a pass in an open group;
+reordering playbooks is fine.
 
-An event for a rule that already exists extends it, even if the event selects a
-different playbook. The action, rate and [recorded decision](api.md#get-mitigation)
+An admitted event for a rule that already exists extends it, even if the event
+selects a different playbook. The action, rate and [recorded decision](api.md#get-mitigation)
 stay as admitted, and the event's outcome names both playbooks. A different
 match, such as other ports, creates another mitigation. Detector unbans and
 operator withdrawals never consult playbooks.
 
-This example gives large FastNetMon attacks on one customer a higher
-police rate, blackholes only very large ones and polices everything else:
+An event that does not meet the selected playbook's own gate is not admitted.
+It waits for corroboration and **does not extend the existing rule**, which can
+then expire during the attack. This happens when an attack grows past a floor
+into a playbook with stricter thresholds. If one source may be all you get, do
+not give a playbook for one customer or for larger attacks a higher
+`min_sources` or `confidence_threshold` than the general playbook below it.
+
+This example gives one customer a higher police rate, adds a blackhole when
+FastNetMon reports a very large attack on that customer, and polices everything
+else:
 
 ```yaml
 playbooks:
@@ -1718,12 +1734,10 @@ playbooks:
       - action: blackhole       # needs blackhole.enabled
         ttl_seconds: 1900
 
-  - name: fnm_large_udp
+  - name: cust_example_udp
     match:
       vector: udp_flood
-      source: fastnetmon
       customer_id: cust_example
-      min_bps: 5000000000
     steps:
       - action: police
         rate_bps: 200000000
@@ -1738,12 +1752,21 @@ playbooks:
         ttl_seconds: 120
 ```
 
+**A floor does not change a rule that is already active.** Police and discard
+rules with the same match are the same rule. If a small event creates a 5 Mbit/s
+rule and a later, larger event selects another `police` or `discard` playbook
+with the same match, the rule is extended and keeps its first action and rate.
+A blackhole is a separate rule, so the example works for an attack that ramps
+up: the large event creates the blackhole next to the police rule. Use a floor
+to choose between `police` and `discard`, or between two rates, only when the
+first event already reports the size that should decide.
+
 #### Playbooks that can never be selected
 
 A playbook is refused when an earlier one matches every event it would match:
 
 ```text
-playbook[1] ("fnm_large_udp") can never be selected: playbook[0] ("udp_flood_default") comes first and matches every event it matches; remove one, move "fnm_large_udp" first or narrow "udp_flood_default"
+playbook[1] ("cust_example_udp") can never be selected: playbook[0] ("udp_flood_default") comes first and matches every event it matches; remove one, move "cust_example_udp" first or narrow "udp_flood_default"
 ```
 
 The earlier playbook covers the later one when both have the same `vector` and
@@ -2289,8 +2312,9 @@ Each error is printed to stderr on its own line with the full path of the file
 it came from, and the exit code is 1. A clean run prints a one-line summary and
 exits 0. The playbook warnings startup logs are printed to stderr too: for
 unreachable `scope: prefix` playbooks, steps after the first that are not
-executed, and `discard` or `blackhole` playbooks without any constraint. They
-do not change the exit code. Errors use startup's redacted
+executed, `discard` or `blackhole` playbooks without any constraint, and
+customers or services missing from the inventory. They do not change the exit
+code. Errors use startup's redacted
 text, so a secret is never echoed. A
 command-line usage error, such as `--check` combined with
 `--adopt-legacy-speaker`, exits 2.

@@ -9684,6 +9684,63 @@ async fn reload_warns_about_unknown_keys() {
     assert!(warnings(&capture).is_empty());
 }
 
+/// Reload checks playbook customers against the inventory it is loading, and
+/// `PUT` against the running one. Both apply the playbooks and only warn.
+#[tokio::test]
+async fn reload_and_put_warn_about_customers_missing_from_the_inventory() {
+    let capture = log_capture::CapturedLogs::default();
+    let _subscriber = log_capture::capture(
+        tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_writer(capture.clone())
+            .finish(),
+    );
+    let directory = tempfile::tempdir().unwrap();
+    reload::complete(directory.path(), &test_settings());
+    let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+    let warnings = || -> Vec<String> {
+        capture
+            .text()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| {
+                event["fields"]["message"] == "playbook names an unknown customer or service"
+            })
+            .map(|event| event["fields"]["warning"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let expected = [
+        "playbook \"gone\" matches customer_id \"cust_gone\", which inventory.yaml does not contain; it matches no events until the inventory has it",
+    ];
+    // Only the file on disk holds cust_new until the reload publishes it.
+    std::fs::write(
+        directory.path().join("inventory.yaml"),
+        "customers:\n  - {customer_id: cust_new, name: New, prefixes: [198.51.100.0/24]}\n",
+    )
+    .unwrap();
+    let playbook = |name: &str, customer: &str| {
+        serde_json::json!({
+            "name": name, "match": {"vector": "udp_flood", "customer_id": customer},
+            "steps": [{"action": "police", "rate_bps": 5_000_000, "ttl_seconds": 120}],
+        })
+    };
+    let body = serde_json::json!({
+        "playbooks": [playbook("new", "cust_new"), playbook("gone", "cust_gone")],
+    })
+    .to_string();
+    std::fs::write(directory.path().join("playbooks.yaml"), &body).unwrap();
+    let (status, answer) = correlation_config_request(&app, "POST", "/v1/config/reload", "").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(warnings(), expected);
+
+    capture.clear();
+    let (status, answer) =
+        correlation_config_request(&app, "PUT", "/v1/config/playbooks", &body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(warnings(), expected);
+}
+
 /// Reload refuses the removed `bearer` mode with 422, and the refused reload
 /// applies nothing: a valid playbook change in the same reload is not loaded.
 #[tokio::test]
