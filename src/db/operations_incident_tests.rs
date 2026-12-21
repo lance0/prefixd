@@ -558,3 +558,42 @@ async fn operations_incident_writes_refuse_an_episode_the_caller_has_not_adopted
         "cause order does not matter"
     );
 }
+
+#[tokio::test]
+async fn operations_incident_upsert_for_a_closed_episode_opens_nothing() {
+    let (_container, pool) = postgres().await;
+    let repo = Repository::new(pool.clone());
+    let closed = repo
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION, CAUSE_RECONCILIATION_FAILING]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .incident;
+    // A previous owner's late resolve lands between our re-reads.
+    repo.resolve_operations_incident("pop-a", closed.incident_id, &closed.causes, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    // Our partial-recovery upsert still expects the closed episode.
+    let refused = repo
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_RECONCILIATION_FAILING]),
+            Some((closed.incident_id, closed.causes.as_slice())),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(refused.stale && !refused.opened && !refused.updated);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM operations_incidents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "a closed episode's upsert opened a new incident");
+}

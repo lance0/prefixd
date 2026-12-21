@@ -402,7 +402,9 @@ impl IncidentEvaluator {
             // No durable row. Only a cause degraded right now opens one. A
             // healthy cause recovered, or our own resolve landed. An unknown
             // cause neither opens nor clears an incident, so it is dropped
-            // here and must be confirmed again before it can open one.
+            // here and must be confirmed again before it can open one. That
+            // can delay a reopen by one confirmation hold, for example when
+            // inputs were unreadable during a database outage.
             self.active
                 .retain(|cause, _| signal_for(signals, cause) == ConditionSignal::Degraded);
             let causes: Vec<String> = self.active.keys().cloned().collect();
@@ -526,11 +528,15 @@ impl IncidentEvaluator {
                     .await
                     .map(|transition| {
                         if transition.stale {
-                            // Someone else changed the open episode. Adopt it;
-                            // its causes need recovery evidence before removal.
+                            // Someone else changed or closed the episode. Adopt
+                            // an open one now; its causes need recovery evidence
+                            // before removal. A closed one is re-read next step,
+                            // which takes the no-row branch of `decide`.
                             self.note_unconfirmed();
-                            self.adopt(Some(transition.incident));
-                            self.last_reread = Some(now);
+                            if transition.incident.is_open() {
+                                self.adopt(Some(transition.incident));
+                                self.last_reread = Some(now);
+                            }
                             return;
                         }
                         if transition.opened || transition.updated {
@@ -1688,5 +1694,80 @@ mod incident_evaluator_tests {
                 .is_some(),
             "resolved without a fresh recovery hold"
         );
+    }
+
+    /// Staggered recovery: the speaker recovers while reconciliation is still
+    /// inside its hold, and the adopted episode closed externally between
+    /// re-reads. The partial upsert must not open a new incident unless the
+    /// remaining cause reads degraded.
+    #[tokio::test(start_paused = true)]
+    async fn partial_recovery_after_an_external_close_opens_only_on_degraded_evidence() {
+        for degraded in [false, true] {
+            let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+            let turn = state.fence.begin_turn().unwrap();
+            let open = repo
+                .record_operations_degraded(
+                    "test",
+                    &[
+                        CAUSE_RECONCILIATION_FAILING.into(),
+                        CAUSE_SPEAKER_OBSERVATION.into(),
+                    ],
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .incident;
+            let (_tx, stop) = watch::channel(false);
+            let mut evaluator = IncidentEvaluator::default();
+            let unknown_reconciliation = |state: &AppState, speaker: Stream| Snapshot {
+                speaker: Some(SpeakerSample::Observed(speaker)),
+                reconciliation: Some(stream(1)),
+                ..healthy_snapshot(state)
+            };
+            // t0: adopt; both causes unknown. The speaker is healthy from t0 + 5 s.
+            set_snapshot(&state, &turn, unknown_reconciliation(&state, stream(1)));
+            evaluator.step(&state, &turn, &stop).await.unwrap();
+            for _ in 0..12 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                set_snapshot(&state, &turn, unknown_reconciliation(&state, stream(0)));
+                evaluator.step(&state, &turn, &stop).await.unwrap();
+            }
+            // After the t0 + 60 s re-read, a late COMMIT closes the episode.
+            repo.resolve_operations_incident("test", open.incident_id, &open.causes, None, None)
+                .await
+                .unwrap();
+            for _ in 0..30 {
+                tokio::time::advance(Duration::from_secs(5)).await;
+                let snapshot = if degraded {
+                    Snapshot {
+                        reconciliation: Some(Stream {
+                            failure_start: Instant::now() - Duration::from_secs(120),
+                            ..stream(3)
+                        }),
+                        ..healthy_snapshot(&state)
+                    }
+                } else {
+                    unknown_reconciliation(&state, stream(0))
+                };
+                set_snapshot(&state, &turn, snapshot);
+                let _ = evaluator.step(&state, &turn, &stop).await;
+            }
+            let reopened = repo.open_operations_incident("test").await.unwrap();
+            if degraded {
+                assert_eq!(
+                    reopened.map(|row| row.causes),
+                    Some(vec![CAUSE_RECONCILIATION_FAILING.to_string()]),
+                    "a degraded cause must reopen"
+                );
+            } else {
+                assert_eq!(
+                    repo.operations_incident_count("test"),
+                    1,
+                    "a new incident opened without degraded evidence"
+                );
+            }
+        }
     }
 }

@@ -1917,6 +1917,23 @@ impl RepositoryTrait for MockRepository {
                 stale: false,
             });
         }
+        if let Some((closed, _)) = expected {
+            let row = incidents
+                .iter()
+                .find(|row| row.pop == pop && row.incident_id == closed)
+                .cloned()
+                .ok_or_else(|| {
+                    crate::error::PrefixdError::Conflict(
+                        "operations incident episode not found".into(),
+                    )
+                })?;
+            return Ok(crate::domain::OperationsIncidentTransition {
+                incident: row,
+                opened: false,
+                updated: false,
+                stale: true,
+            });
+        }
         let row = crate::domain::OperationsIncident {
             incident_id: Uuid::new_v4(),
             pop: pop.into(),

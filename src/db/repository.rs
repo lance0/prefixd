@@ -2488,18 +2488,37 @@ impl RepositoryTrait for Repository {
                         (row, false, true, false)
                     }
                     Some(row) => (row, false, false, false),
-                    None => {
-                        let row = sqlx::query_as::<_, OperationsIncidentRow>(
-                            "INSERT INTO operations_incidents (pop, causes)
-                             VALUES ($1, $2)
-                             RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
-                        )
-                        .bind(pop)
-                        .bind(&causes)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        (row, true, false, false)
-                    }
+                    // The episode the caller expected already closed, for
+                    // example by a previous owner's late resolve. Only a
+                    // caller that knows of no episode may open one.
+                    None => match expected {
+                        Some((closed, _)) => {
+                            let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                                "SELECT incident_id, pop, causes, opened_at, updated_at, resolved_at
+                                 FROM operations_incidents WHERE incident_id = $1 AND pop = $2",
+                            )
+                            .bind(closed)
+                            .bind(pop)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                            .ok_or_else(|| {
+                                PrefixdError::Conflict("operations incident episode not found".into())
+                            })?;
+                            (row, false, false, true)
+                        }
+                        None => {
+                            let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                                "INSERT INTO operations_incidents (pop, causes)
+                                 VALUES ($1, $2)
+                                 RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
+                            )
+                            .bind(pop)
+                            .bind(&causes)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                            (row, true, false, false)
+                        }
+                    },
                 })
             })
             .await?;
