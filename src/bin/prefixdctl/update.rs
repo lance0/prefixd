@@ -14,7 +14,7 @@ const LIMIT: usize = 1024 * 1024;
 
 type Version = [u32; 3];
 
-fn version(text: &str) -> Option<Version> {
+pub(super) fn version(text: &str) -> Option<Version> {
     let mut parts = text.split('.');
     let mut numbers = [0; 3];
     for n in &mut numbers {

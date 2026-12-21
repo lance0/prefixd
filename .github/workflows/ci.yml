@@ -14,6 +14,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  PREFIXD_BUILD_REF: ${{ github.event_name == 'push' && 'main' || 'dev' }}
+  PREFIXD_BUILD_SHA: ${{ github.sha }}
+  PREFIXD_BUILD_DIRTY: 'false'
 
 jobs:
   scope:
@@ -316,6 +319,10 @@ jobs:
       - name: Build release binary
         run: just build
 
+      - name: Check binary revision
+        run: |
+          target/release/prefixdctl version | grep -Fx "Local build: $PREFIXD_BUILD_REF ${GITHUB_SHA:0:12} clean"
+
       - name: Upload binary artifact
         uses: actions/upload-artifact@v7
         with:
@@ -487,11 +494,21 @@ jobs:
         with:
           context: ${{ matrix.context }}
           load: ${{ matrix.image == 'prefixd' }}
+          build-args: &build-args |
+            PREFIXD_BUILD_REF=${{ env.PREFIXD_BUILD_REF }}
+            PREFIXD_BUILD_SHA=${{ env.PREFIXD_BUILD_SHA }}
+            PREFIXD_BUILD_DIRTY=${{ env.PREFIXD_BUILD_DIRTY }}
           tags: ${{ matrix.image }}:ci
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
           # Cache export failures must not fail an otherwise successful build.
           cache-to: type=gha,scope=${{ env.CACHE_SCOPE }},mode=max,ignore-error=true
+
+      - name: Check controller image revision
+        if: matrix.image == 'prefixd'
+        run: |
+          test "$(docker image inspect prefixd:ci --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')" = "$GITHUB_SHA"
+          docker run --rm --entrypoint prefixdctl prefixd:ci version | grep -Fx "Local build: $PREFIXD_BUILD_REF ${GITHUB_SHA:0:12} clean"
 
       - name: Check that the SSO callback query stays out of nginx logs
         if: matrix.image == 'prefixd'
@@ -514,6 +531,7 @@ jobs:
         with:
           context: ${{ matrix.context }}
           tags: ${{ env.REPOSITORY }}
+          build-args: *build-args
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true
 

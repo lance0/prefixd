@@ -5,6 +5,7 @@ import { cn } from "@/lib/utils"
 import { Skeleton } from "@/components/ui/skeleton"
 import { StatusPill, healthTone } from "@/components/dashboard/status-pill"
 import { useTimeFormat } from "@/components/time-zone-provider"
+import { compactControllerBuild } from "@/lib/controller-build"
 
 export function formatControllerUptime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "unavailable"
@@ -27,6 +28,7 @@ export function BgpSessionStatus() {
   const daemonAvailable = daemon?.status === "observed" && !stale
 
   const observed = error || stale ? undefined : health
+  const controllerBuild = observed ? compactControllerBuild(observed.build) : null
   const router = observed?.router_sessions
   const routerConfigured = router?.configured ?? 0
   const routerDisabled = router?.disabled ?? 0
@@ -88,7 +90,7 @@ export function BgpSessionStatus() {
           </span>
           {!stale && age !== null && <span className="text-muted-foreground">Received {Math.floor(age / 1000)}s ago</span>}
           <span className="text-muted-foreground">Database <span className={cn(health.database === "connected" ? "text-foreground" : "text-destructive")}>{health.database === "connected" ? "connected" : "unavailable"}</span></span>
-          <span className="text-muted-foreground sm:ml-auto">Controller <span className="font-mono text-foreground">v{health.version}</span> · up <span className="tabular-nums">{formatControllerUptime(health.uptime_seconds)}</span></span>
+          <span className="text-muted-foreground sm:ml-auto">Controller <span className="font-mono text-foreground">v{health.version}</span>{controllerBuild && <> · <span className="font-mono text-foreground">{controllerBuild}</span></>} · up <span className="tabular-nums">{formatControllerUptime(health.uptime_seconds)}</span></span>
         </>
       )}
     </section>

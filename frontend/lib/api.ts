@@ -696,10 +696,20 @@ export interface RouterSessionsHealth {
   down?: RouterDownPeer[]
 }
 
+export type ControllerBuildChannel = "main" | "release" | "dev" | "unknown"
+
+export interface ControllerBuildIdentity {
+  channel: ControllerBuildChannel
+  commit: string | null
+  dirty: boolean | null
+}
+
 export interface HealthResponse {
   status: string
   mode?: "dry-run" | "enforced"
   version: string
+  /** Build identity; additive, absent from older controllers. */
+  build?: ControllerBuildIdentity
   pop: string
   uptime_seconds: number
   bgp_sessions: Record<string, string>
@@ -1002,8 +1012,21 @@ export async function getHealth(): Promise<PublicHealthResponse> {
   return fetchApi<PublicHealthResponse>("/v1/health")
 }
 
+/** Never display an arbitrary ref or path supplied by a controller. */
+function parseControllerBuild(value: JsonValue | undefined): ControllerBuildIdentity | undefined {
+  if (!isRecord(value)) return undefined
+
+  const { channel, commit, dirty } = value
+
+  return {
+    channel: channel === "main" || channel === "release" || channel === "dev" ? channel : "unknown",
+    commit: isText(commit) && /^[0-9a-f]{12}$/.test(commit) ? commit : null,
+    dirty: dirty === true || dirty === false ? dirty : null,
+  }
+}
+
 export async function getHealthDetail(): Promise<HealthResponse> {
-  const data = await fetchApi<Omit<HealthResponse, 'bgp_session_up'>>("/v1/health/detail")
+  const data = await fetchApi<Omit<HealthResponse, "bgp_session_up" | "build"> & { build?: JsonValue }>("/v1/health/detail")
   const sessions = Object.values(data.bgp_sessions ?? {})
   const router = data.router_sessions
 
@@ -1016,6 +1039,7 @@ export async function getHealthDetail(): Promise<HealthResponse> {
 
   return {
     ...data,
+    build: parseControllerBuild(data.build),
     bgp_session_up: bgpSessionUp,
   }
 }

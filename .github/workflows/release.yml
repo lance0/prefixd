@@ -72,6 +72,8 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       sha: ${{ steps.check.outputs.sha }}
       previous: ${{ steps.info.outputs.previous }}
+      # A dispatch rehearses packaging from main; it does not establish a release tag.
+      build_ref: ${{ steps.check.outputs.publish == 'true' && steps.check.outputs.tag || 'main' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -216,15 +218,23 @@ jobs:
         run: apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev
 
       - name: Build release binaries
+        env:
+          PREFIXD_BUILD_REF: ${{ needs.verify.outputs.build_ref }}
+          PREFIXD_BUILD_SHA: ${{ needs.verify.outputs.sha }}
+          PREFIXD_BUILD_DIRTY: 'false'
         run: cargo build --locked --release --bins
 
       - name: Package and smoke-test
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+          CHANNEL: ${{ needs.verify.outputs.publish == 'true' && 'release' || 'main' }}
         run: |
           set -euo pipefail
           mkdir -p staging release-assets
           cp target/release/prefixd target/release/prefixdctl LICENSE staging/
           test "$(staging/prefixdctl --version)" = "prefixdctl $VERSION"
           test "$(staging/prefixd --version)" = "prefixd $VERSION"
+          staging/prefixdctl version | grep -Fx "Local build: $CHANNEL ${SHA:0:12} clean"
           # Version-less name, so releases/latest/download/ URLs stay stable.
           tar -C staging -czf "release-assets/prefixd-linux-${{ matrix.arch }}.tar.gz" prefixd prefixdctl LICENSE
 
@@ -314,11 +324,22 @@ jobs:
           context: ${{ matrix.context }}
           load: true
           tags: ${{ matrix.image }}:verify
+          build-args: &build-args |
+            PREFIXD_BUILD_REF=${{ needs.verify.outputs.build_ref }}
+            PREFIXD_BUILD_SHA=${{ needs.verify.outputs.sha }}
+            PREFIXD_BUILD_DIRTY=false
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
 
       - name: Smoke-test image
         run: scripts/release-smoke-image.sh "${{ matrix.image }}" "${{ matrix.image }}:verify" "$VERSION" "$SHA"
+
+      - name: Check controller image revision
+        if: matrix.image == 'prefixd'
+        env:
+          CHANNEL: ${{ needs.verify.outputs.publish == 'true' && 'release' || 'main' }}
+        run: |
+          docker run --rm --entrypoint prefixdctl prefixd:verify version | grep -Fx "Local build: $CHANNEL ${SHA:0:12} clean"
 
       - name: Log in to GitHub Container Registry
         if: needs.verify.outputs.publish == 'true'
@@ -335,6 +356,7 @@ jobs:
         with:
           context: ${{ matrix.context }}
           tags: ${{ env.REPOSITORY }}
+          build-args: *build-args
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ env.CACHE_SCOPE }}
           outputs: type=image,push-by-digest=true,name-canonical=true,push=true

@@ -1409,6 +1409,7 @@ async fn test_health_endpoint() {
     );
     // Sensitive fields should NOT be present on public health
     assert!(json.get("schema").is_none());
+    assert!(json.get("build").is_none());
     assert!(
         json["bgp_sessions"].is_null(),
         "bgp_sessions should not be on public health"
@@ -1514,7 +1515,11 @@ async fn test_health_detail_endpoint() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     assert!(json["status"].is_string(), "status should be a string");
-    assert!(json["version"].is_string(), "version should be a string");
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        json["build"],
+        serde_json::to_value(prefixd::BuildIdentity::current()).unwrap()
+    );
     assert!(
         json["bgp_sessions"].is_object(),
         "bgp_sessions should be present on detail"
