@@ -331,9 +331,11 @@ unchanged. No speaker upgrade or routing change is required.
 | --- | --- | --- |
 | Current positive evidence | `live` / positive countdown | pass `live` only if renewal is healthy |
 | Renewal failed, positive time remains | `renewal_failing` / positive countdown | fail `renewal_failing` |
-| Estimate elapsed, confirmation pending | `estimate_lapsed` / null | unobserved `estimate_lapsed` |
+| Estimate elapsed, confirmation pending | `estimate_lapsed` / null | fail `renewal_overdue` after two missed intervals; otherwise unobserved `estimate_lapsed` |
 | Complete read confirms held generation dead | `expired` / `0` | fail `expired` |
-| Read failed, timed out, malformed, stale, unsupported or consumed in transit | `unknown` / null | fail `read_failed` or `timeout`; unobserved `unsupported` |
+| Read failed, timed out, malformed or unsupported | `unknown` / null | fail `read_failed` or `timeout`; unobserved `unsupported` |
+| Evidence no longer applies after handoff or generation loss | `unknown` / null | fail `stale` |
+| Transit or the earliest unresolved renewal cap consumed the positive sample | `unknown` / null | fail `consumed` |
 
 In a doctor report, confirmed `expired` takes precedence over
 `renewal_stopped`, `renewal_overdue` and `missing_generation`; those failures
@@ -355,7 +357,7 @@ exit 10 and exit 11 keep their meanings. The report shape is unchanged.
   `estimate_lapsed` and `unknown` (or their health reasons) and the
   independent overdue gauge. Treat `expired` as confirmed death of the old
   pair, not as an elapsed deadline. Update doctor parsers and allowlists for
-  `estimate_lapsed`, `read_failed`, `timeout` and `unsupported`.
+  `estimate_lapsed`, `read_failed`, `timeout`, `stale`, `consumed` and `unsupported`.
 - **Metrics.** `prefixd_injection_lease_state{state}` is one-hot over all eight
   labels, including `estimate_lapsed` and `unknown`, and exports every label
   at zero in every deployment. It is built from one snapshot per scrape,

@@ -73,7 +73,7 @@ impl LeaseKeeper {
         }
         if let Some(c) = &held.confirmation {
             if c.stale() {
-                return (Unknown, None, Some("read_failed"));
+                return (Unknown, None, Some("stale"));
             }
             match c.answer {
                 Answer::Dead => return (Expired, Some(0), None),
@@ -160,15 +160,16 @@ impl LeaseKeeper {
                 // charge transit to the sample, never to the next retry.
                 let deadline = started + Duration::from_millis(u64::from(row.remaining_ms - 1));
                 let deadline = held.renewal_cap.map_or(deadline, |cap| deadline.min(cap));
-                if deadline <= now || held.generation.is_none() {
-                    // A lost writer cannot be restored by a diagnostic read.
-                    Answer::Unknown("read_failed")
+                if let (Some(_), Some(sample)) = (held.generation, held.live.as_mut()) {
+                    if deadline <= now {
+                        Answer::Unknown("consumed")
+                    } else {
+                        sample.deadline = deadline;
+                        Answer::Positive
+                    }
                 } else {
-                    held.live
-                        .as_mut()
-                        .expect("held generation has live evidence")
-                        .deadline = deadline;
-                    Answer::Positive
+                    // A diagnostic read cannot restore a lost writer.
+                    Answer::Unknown("stale")
                 }
             }
         };
@@ -191,7 +192,11 @@ impl LeaseKeeper {
             let due = self.next_confirmation(&self.held.lock().unwrap(), active, Instant::now());
             tokio::select! {
                 _ = self.confirmation_changed.notified() => {},
-                _ = async { if let Some(role) = &mut role { let _ = role.changed().await; } }, if role.is_some() => {},
+                result = async { role.as_mut()?.changed().await.ok() }, if role.is_some() => {
+                    if result.is_none() {
+                        role = None;
+                    }
+                },
                 _ = async { if let Some(at) = due { tokio::time::sleep_until(at).await; } }, if due.is_some() => {
                     self.confirm_lapse(leases).await;
                 }

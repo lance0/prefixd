@@ -77,6 +77,12 @@ async fn doctor_lease_rows_keep_failure_and_incomplete_exit_categories() {
             "unobserved lease - estimate_lapsed",
         ),
         (
+            json!({"check":"lease","state":"fail","reason":"renewal_overdue"}),
+            "fail",
+            10,
+            "fail lease - renewal_overdue",
+        ),
+        (
             json!({"check":"lease","state":"fail","reason":"read_failed"}),
             "fail",
             10,

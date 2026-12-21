@@ -11,6 +11,66 @@ const PAIR: LeaseGeneration = LeaseGeneration {
 };
 const LEASE: Duration = Duration::from_secs(60);
 
+#[tokio::test(start_paused = true)]
+async fn positive_read_before_late_renewal_cannot_restore_long_deadline() {
+    for attempts in [1, 2] {
+        let speaker = LostRenewal {
+            before_apply: Some(Notify::new()),
+            ..LostRenewal::new()
+        };
+        let keeper = LeaseKeeper::new(OWNER.into(), 60);
+        keeper.recover(&speaker).await.unwrap();
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        let due = Instant::now() + LEASE;
+        for _ in 0..attempts {
+            keeper.renew_once(&speaker).await;
+            assert_eq!(keeper.health().last_renewal_result, Some("error"));
+        }
+        advance(due - Instant::now()).await;
+        keeper.confirm_lapse(&speaker).await;
+        // Only now does the server apply the first timed-out request.
+        assert!(speaker.inner.renew_lease(OWNER, PAIR, 60).await.unwrap());
+        let remote = speaker.observe_lease(OWNER).await.unwrap().unwrap();
+        assert_eq!(remote.remaining_ms, 60_000);
+        let health = keeper.health();
+        assert_eq!(health.remaining_seconds, None, "attempts={attempts}");
+        assert_eq!(health.state, LeaseState::Unknown);
+        assert_eq!(health.confirmation_error, Some("consumed"));
+        keeper.renew_once(&speaker.inner).await;
+        assert_eq!(keeper.health().remaining_seconds, Some(60));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn positive_read_inside_renewal_flight_stays_under_cap() {
+    let speaker = LostRenewal {
+        before_apply: Some(Notify::new()),
+        ..LostRenewal::new()
+    };
+    let keeper = LeaseKeeper::new(OWNER.into(), 60);
+    keeper.recover(&speaker).await.unwrap();
+    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+    advance(Duration::from_secs(55)).await;
+    let mut renewal = std::pin::pin!(keeper.renew_once(&speaker));
+    assert!(futures_util::poll!(&mut renewal).is_pending());
+    advance(Duration::from_secs(5)).await;
+    assert_eq!(
+        speaker
+            .observe_lease(OWNER)
+            .await
+            .unwrap()
+            .unwrap()
+            .remaining_ms,
+        120_000
+    );
+    keeper.confirm_lapse(&speaker).await;
+    speaker.before_apply.as_ref().unwrap().notify_one();
+    speaker.release.notify_one();
+    renewal.await;
+    assert_eq!(keeper.health().last_renewal_result, Some("error"));
+    assert_eq!(keeper.health().remaining_seconds, Some(55));
+}
+
 fn active() -> LeaseKeeper {
     let keeper = LeaseKeeper::new(OWNER.into(), 60);
     keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
@@ -278,6 +338,7 @@ async fn consumed_samples_replacement_and_handoff_never_grant_authority() {
     advance(Duration::from_millis(500)).await;
     speaker.release.notify_one();
     read.await;
+    assert_eq!(keeper.health().confirmation_error, Some("consumed"));
     assert_eq!(keeper.health().state, LeaseState::Unknown);
     assert_eq!(keeper.health().remaining_seconds, None);
     advance(Duration::from_secs(2)).await;
@@ -296,5 +357,6 @@ async fn consumed_samples_replacement_and_handoff_never_grant_authority() {
     fence.set(false);
     fence.set(true);
     assert_eq!(keeper.health().state, LeaseState::Unknown);
+    assert_eq!(keeper.health().confirmation_error, Some("stale"));
     assert_eq!(keeper.health().remaining_seconds, None);
 }

@@ -151,7 +151,7 @@ pub(super) fn assert_reason(reason: &str) {
         unsupported binding_mismatch read_failed timeout deadline_exceeded
         readable ready draining active standby fence_lost
         disabled not_renewing renewal_stopped renewal_overdue missing_generation
-        no_generation live expired renewal_failing estimate_lapsed
+        no_generation live expired renewal_failing estimate_lapsed consumed
         healthy unhealthy list_peer_complete supported too_old unparsable
         complete empty no_enabled_peers established admin_disabled idle connect
         opensent openconfirm max_prefix_latched session_crash_latched pfx_ct admin_state_unknown
@@ -427,6 +427,25 @@ fn lease_requires_a_live_generation_and_timely_renewal() {
     assert_eq!(lease(Some(keeper.health()), false, now).state, Unobserved);
 }
 
+#[tokio::test(start_paused = true)]
+async fn lease_pending_confirmation_does_not_hide_a_stalled_renewal_task() {
+    let keeper = LeaseKeeper::new("seeded_owner".into(), 60);
+    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+    keeper.observe_add(LeaseGeneration {
+        incarnation: 1,
+        sequence: 1,
+    });
+    tokio::time::advance(std::time::Duration::from_secs(60)).await;
+    let health = keeper.health();
+    assert_eq!(health.state, LeaseState::EstimateLapsed);
+    assert!(!health.renewal_overdue, "public warning is live-only");
+    let check = lease(Some(health), true, Utc::now());
+    assert_eq!(
+        (check.state, check.reason.as_str()),
+        (Fail, "renewal_overdue")
+    );
+}
+
 #[test]
 fn lease_live_zero_estimate_unknown_and_confirmed_expiry_are_distinct() {
     let keeper = LeaseKeeper::new("seeded_owner".into(), 90);
@@ -478,6 +497,8 @@ fn lease_live_zero_estimate_unknown_and_confirmed_expiry_are_distinct() {
         (Some("read_failed"), Fail, "read_failed"),
         (Some("timeout"), Fail, "timeout"),
         (Some("unsupported"), Unobserved, "unsupported"),
+        (Some("stale"), Fail, "stale"),
+        (Some("consumed"), Fail, "consumed"),
         (Some("unexpected"), Fail, "read_failed"),
     ] {
         unknown.confirmation_error = error;

@@ -84,6 +84,9 @@ pub struct LeaseHealth {
     /// Doctor distinguishes an unsupported observation from a failed one.
     #[serde(skip)]
     pub(crate) confirmation_error: Option<&'static str>,
+    /// Doctor still checks proof age while the public countdown is pending.
+    #[serde(skip)]
+    pub(crate) overdue_at_lapse: bool,
     /// A held live or failing lease has missed two renewal intervals, or
     /// renewal stopped at the TTL bound. This does not prove remote expiry.
     pub renewal_overdue: bool,
@@ -196,7 +199,8 @@ struct Held {
     lost: Option<LeaseGeneration>,
     revision: u64,
     confirmation: Option<Confirmation>,
-    /// A renewal may be about to shorten an owner sample taken concurrently.
+    /// Earliest unresolved renewal. A lost reply does not cancel the RPC:
+    /// it can still shorten a deadline sampled by a later owner read.
     renewal_cap: Option<Instant>,
     last_renewal: Option<(DateTime<Utc>, &'static str)>,
     /// Latest leased-intent expiry a successful read saw, raised by every
@@ -662,7 +666,7 @@ impl LeaseKeeper {
             let started = Instant::now();
             let cap = started + self.lease_duration();
             held.revision = held.revision.wrapping_add(1);
-            held.renewal_cap = Some(cap);
+            held.renewal_cap = Some(held.renewal_cap.map_or(cap, |old| old.min(cap)));
             if let Some(sample) = &mut held.live {
                 sample.deadline = sample.deadline.min(cap);
             }
@@ -678,10 +682,7 @@ impl LeaseKeeper {
             Ok(Ok(true)) => "success",
             Ok(Ok(false)) => "not_live",
             // Not reached through the fenced speaker, which does not gate renewal.
-            Ok(Err(PrefixdError::Standby | PrefixdError::FenceLost)) => {
-                self.held.lock().unwrap().renewal_cap = None;
-                return;
-            }
+            Ok(Err(PrefixdError::Standby | PrefixdError::FenceLost)) => return,
             Ok(Err(error)) => {
                 tracing::warn!(owner = %self.owner, error = %error, "injection lease renewal failed");
                 "error"
@@ -701,10 +702,10 @@ impl LeaseKeeper {
             if held.generation != Some(generation) {
                 return;
             }
-            held.renewal_cap = None;
             held.revision = held.revision.wrapping_add(1);
             match outcome {
                 "success" => {
+                    held.renewal_cap = None;
                     held.confirmation = None;
                     held.state = LeaseState::Live;
                     // An add dispatched later may already have joined this pair.
@@ -749,6 +750,9 @@ impl LeaseKeeper {
             generation: held.generation,
             remaining_seconds,
             confirmation_error,
+            overdue_at_lapse: state == LeaseState::EstimateLapsed
+                && held.generation.is_some()
+                && self.renewal_overdue_with_held(&held),
             renewal_overdue: matches!(state, LeaseState::Live | LeaseState::RenewalFailing)
                 && self.renewal_overdue_with_held(&held),
             has_leased_intent: held.has_leased_intent,
@@ -2578,6 +2582,7 @@ mod tests {
 
     struct LostRenewal {
         inner: RestartLoopSpeaker,
+        before_apply: Option<tokio::sync::Notify>,
         release: tokio::sync::Notify,
         read_delay: Duration,
     }
@@ -2595,6 +2600,7 @@ mod tests {
                     renewals: std::sync::atomic::AtomicUsize::new(0),
                     renewed: tokio::sync::Notify::new(),
                 },
+                before_apply: None,
                 release: tokio::sync::Notify::new(),
                 read_delay: Duration::ZERO,
             }
@@ -2621,6 +2627,9 @@ mod tests {
             generation: LeaseGeneration,
             seconds: u32,
         ) -> Result<bool> {
+            if let Some(gate) = &self.before_apply {
+                gate.notified().await;
+            }
             assert!(self.inner.renew_lease(owner, generation, seconds).await?);
             self.release.notified().await;
             Err(PrefixdError::Internal("reply lost".into()))

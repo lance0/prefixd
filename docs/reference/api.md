@@ -3843,9 +3843,11 @@ otherwise `unobserved` if any evidence is missing, otherwise `pass`.
   storage, continuous ownership and lease evidence. `lease` reports a check,
   not a copy of the state: `expired` requires a complete speaker read that
   confirmed the held generation is no longer live. An elapsed local estimate
-  is unobserved `estimate_lapsed`, and failed, malformed, stale, consumed or
-  unsupported evidence fails `read_failed` or `timeout`, or is unobserved
-  `unsupported`. Confirmed `expired` takes precedence over stopped, overdue and
+  is unobserved `estimate_lapsed` unless renewal is independently overdue.
+  Failed or malformed reads fail `read_failed`, timeouts fail `timeout`, and
+  unsupported reads are unobserved `unsupported`. A successful read can still
+  fail `stale` after a handoff or loss of the held generation, or `consumed`
+  when no safe time remains. Confirmed `expired` takes precedence over stopped, overdue and
   missing-generation failures; those precede uncertain evidence. Standby and
   dry-run remain unobserved. A blackhole lease alone does not cover FlowSpec.
   Standby fails `fence` and cannot attest to current exports.
@@ -3880,7 +3882,7 @@ a failed probe can leave a dependent check unobserved with the same reason.
 |---|---|
 | Reads and dependent checks | `unsupported`, `binding_mismatch`, `read_failed`, `timeout`, `deadline_exceeded` |
 | `controller`, `database`, `fence` | `ready`, `draining`, `binding_mismatch`, `readable`, `active`, `standby`, `fence_lost` |
-| `lease` | `disabled`, `standby`, `not_renewing`, `no_generation`, `missing_generation`, `live`, `estimate_lapsed`, `expired`, `renewal_failing`, `renewal_overdue`, `renewal_stopped` |
+| `lease` | `disabled`, `standby`, `not_renewing`, `no_generation`, `missing_generation`, `live`, `estimate_lapsed`, `expired`, `renewal_failing`, `renewal_overdue`, `renewal_stopped`, `stale`, `consumed` |
 | `speaker`, `version` | `healthy`, `unhealthy`, `list_peer_complete`, `supported`, `too_old`, `unparsable` |
 | `roster` | `complete`, `empty`, `no_enabled_peers` |
 | `peer` | `established`, `admin_disabled`, `idle`, `connect`, `active`, `opensent`, `openconfirm`, `max_prefix_latched`, `session_crash_latched`, `pfx_ct`, `admin_state_unknown` |
@@ -4269,7 +4271,9 @@ it is seeded from the remaining milliseconds rustbgpd reports for the adopted
 generation, measured from the adoption request start; this can be longer or
 shorter than the current `lease_seconds`. A renewal attempt can shorten the
 estimate to the configured duration because rustbgpd may apply it even if the
-reply is lost. The attempt alone never extends the estimate. A successful
+reply is lost. Owner reads respect the earliest unresolved attempt's cap,
+even across retries. Once that cap passes, a positive read alone reports
+`unknown`, not a new deadline. The attempt alone never extends the estimate. A successful
 renewal resets it to the configured duration. A leased add can extend the same
 generation but cannot shorten it. `last_renewal_at` records attempts,
 including failures. RPC delay limits its accuracy. It proves neither route

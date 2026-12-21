@@ -315,11 +315,15 @@ The `lease` row reports a check, not a copy of the state. It passes as `live`
 only for a held generation with positive remaining time and healthy renewal.
 A speaker-confirmed expiry fails as `expired`, ahead of `renewal_stopped`,
 `renewal_overdue` and `missing_generation`; those fail ahead of uncertain
-evidence. `estimate_lapsed` and `no_generation` are unobserved, as are
+evidence. Doctor checks renewal age even while confirmation is pending:
+two missed intervals still fail `renewal_overdue` (exit 10). Otherwise
+`estimate_lapsed` and `no_generation` are unobserved, as are
 standby, dry-run and disabled leases; a `live` snapshot with a zero or missing
 countdown is unobserved `estimate_lapsed`. An `unknown` lease fails
-`read_failed`, or `timeout` when the confirmation read timed out, and is
-unobserved `unsupported` when the read is unsupported. An elapsed local
+`read_failed` for a failed or malformed read, `timeout` for a timeout,
+`stale` for evidence that no longer belongs to this controller or held
+generation, or `consumed` when transit or an unresolved renewal cap leaves
+no safe time. Unsupported reads are unobserved `unsupported`. An elapsed local
 estimate alone never fails as `expired`. The report shape and exit codes are
 unchanged.
 

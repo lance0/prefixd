@@ -210,9 +210,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `expired` now means a complete speaker read confirmed the held lease
   generation is no longer live. Health adds the `lease_estimate_lapsed` and
   `lease_unknown` degraded reasons. `prefixdctl doctor` reports
-  `estimate_lapsed` unobserved, fails `expired` ahead of stopped, overdue and
-  missing-generation failures, and reports failed, timed-out or unsupported
-  confirmation reads as `read_failed`, `timeout` or unobserved `unsupported`.
+  `estimate_lapsed` unobserved unless renewal is overdue or stopped or the
+  generation is missing. Confirmed `expired` takes precedence. Allow for
+  `stale` after a handoff or generation loss and `consumed` when a positive
+  sample has no safe time left, alongside `read_failed`, `timeout` and
+  unobserved `unsupported`.
   Update filters that page only on `expired`, `lease_expired` or the old
   estimated-deadline behavior; `renewal_overdue`, the independent
   `prefixd_injection_lease_renewal_overdue` gauge and
@@ -589,8 +591,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lease_unknown` degraded reasons with the same known-empty suppression, and
   the dashboard shows both states. Doctor fails confirmed `expired`
   (preceding stopped, overdue and missing-generation failures) and reports
-  `estimate_lapsed` unobserved, `read_failed` or `timeout` on failed
-  confirmation, and `unsupported` unobserved, with exit codes unchanged.
+  `estimate_lapsed` unobserved unless an independent failure applies.
+  It distinguishes `stale` and `consumed` samples from `read_failed` and
+  `timeout`. Unsupported reads stay unobserved. A lost renewal reply can no
+  longer let a later owner read overstate the remaining lease.
   `prefixd_injection_lease_state` is one-hot from one snapshot per scrape so
   overlapping scrapes cannot leave it non-one-hot or freeze `live`.
   `renewal_overdue` is still true only for `live` or `renewal_failing`, and
