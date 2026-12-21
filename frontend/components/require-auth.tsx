@@ -5,28 +5,45 @@ import { useRouter } from "next/navigation"
 import { useAuth } from "@/hooks/use-auth"
 import { usePermissions } from "@/hooks/use-permissions"
 import { Loader2 } from "lucide-react"
+import { AuthRetryingNotice } from "@/components/auth-retrying-notice"
 
 interface RequireAuthProps {
   children: React.ReactNode
 }
 
 export function RequireAuth({ children }: RequireAuthProps) {
-  const { isAuthenticated, isLoading } = useAuth()
+  const { isAuthenticated, isLoading, isRetrying } = useAuth()
   const { settled, authDisabled } = usePermissions()
   const router = useRouter()
 
   useEffect(() => {
-    // Wait until both auth and health have resolved before redirecting
-    if (settled && !authDisabled && !isAuthenticated) {
+    // A controller outage keeps the current session and must not redirect to /login.
+    if (settled && !authDisabled && !isAuthenticated && !isRetrying) {
       router.push("/login")
     }
-  }, [settled, authDisabled, isAuthenticated, router])
+  }, [settled, authDisabled, isAuthenticated, isRetrying, router])
 
-  // Still resolving auth or health state
-  if (!settled || isLoading) {
+  if (isLoading) {
     return (
       <div className="min-h-dvh flex items-center justify-center">
-        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground motion-reduce:animate-none" />
+      </div>
+    )
+  }
+
+  if (isRetrying && !isAuthenticated && !authDisabled) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center bg-background p-4">
+        <AuthRetryingNotice className="w-full max-w-md rounded-md border" />
+      </div>
+    )
+  }
+
+  // Still resolving auth or health state
+  if (!settled) {
+    return (
+      <div className="min-h-dvh flex items-center justify-center">
+        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground motion-reduce:animate-none" />
       </div>
     )
   }
@@ -40,5 +57,10 @@ export function RequireAuth({ children }: RequireAuthProps) {
     return null
   }
 
-  return <>{children}</>
+  return (
+    <>
+      {isRetrying ? <AuthRetryingNotice className="border-b" /> : null}
+      {children}
+    </>
+  )
 }

@@ -69,28 +69,39 @@ export async function logout(): Promise<void> {
 }
 
 export async function getCurrentUser(): Promise<Operator | null> {
+  let res: Response
+
   try {
-    const res = await fetch(`${API_BASE}/v1/auth/me`, {
+    res = await fetch(`${API_BASE}/v1/auth/me`, {
       credentials: "include",
       signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
     })
+  } catch (error) {
+    throw new Error("Failed to reach the controller", { cause: error })
+  }
 
-    if (!res.ok) {
-      if (res.status === 401) {
-        return null
-      }
-
-      throw new Error("Failed to get current user")
+  // 401 and 403 both leave the dashboard without an operator; only server
+  // failures are retryable, so callers never interpret an unavailable session
+  // check as a signed-out user.
+  if (!res.ok) {
+    if (res.status >= 500) {
+      throw new Error(`API error ${res.status}: failed to get current user`)
     }
 
-    const data: OperatorResponse = await res.json()
+    return null
+  }
 
-    if (!data?.operator_id) {
-      return null
-    }
+  let data: OperatorResponse
 
-    return { id: data.operator_id, username: data.username, role: data.role, displayName: data.display_name }
+  try {
+    data = await res.json()
   } catch {
     return null
   }
+
+  if (!data?.operator_id) {
+    return null
+  }
+
+  return { id: data.operator_id, username: data.username, role: data.role, displayName: data.display_name }
 }

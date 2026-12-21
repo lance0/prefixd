@@ -333,6 +333,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A controller outage no longer signs you out.** When `/v1/auth/me` answers
+  `503` or cannot be reached, the dashboard keeps the current operator, shows
+  a keyboard- and screen-reader-accessible "Can't reach the controller.
+  Retrying automatically." state, and retries with bounded exponential backoff
+  (1 s up to 30 s) until the page unmounts. Only a `401` clears the operator
+  and redirects to `/login`; `403` keeps its existing behavior. This applies at
+  first load and after sign-in, including OIDC deployments.
 - **A failed sign-out keeps you signed in on screen.** The dashboard used to
   clear the operator and go to the sign-in page even when the server failed to
   end the session, so the session cookie could still work. Now only a
