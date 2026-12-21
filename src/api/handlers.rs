@@ -125,8 +125,8 @@ use crate::domain::{
     ActionParams, ActionType, AdmissionCorrelation, AttackEvent, AttackEventInput, DecisionVersion,
     EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch, MatchCriteria, Mitigation,
     MitigationIntent, MitigationRoute, MitigationStatus, PacketLengthRange, PolicyDecisionRecord,
-    PolicySelection, PortCoverage, TcpFlagsMatch, find_mitigation_owner, mitigation_rule,
-    validate_confidence, validate_top_src_ports,
+    PolicySelection, PortCoverage, StoredPolicyDecision, TcpFlagsMatch, find_mitigation_owner,
+    mitigation_rule, validate_confidence, validate_top_src_ports,
 };
 use crate::error::{
     ApiErrorCode, ConflictCause, ForbiddenCause, GuardrailError, PrefixdError, UnauthorizedCause,
@@ -339,7 +339,15 @@ impl CorrelationContext {
 
 /// The original detector decision, even after an extension or withdrawal.
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
-pub struct PolicyDecisionResponse {
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PolicyDecisionResponse {
+    Recorded(RecordedPolicyDecision),
+    /// Stored by a newer controller or damaged. Lifecycle never depends on it.
+    Unreadable,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+pub struct RecordedPolicyDecision {
     pub version: DecisionVersion,
     pub selection: PolicySelection,
     /// Compact explanation based only on the captured selection.
@@ -350,7 +358,10 @@ pub struct PolicyDecisionResponse {
 }
 
 impl PolicyDecisionResponse {
-    fn summary(record: &PolicyDecisionRecord) -> Self {
+    fn summary(stored: &StoredPolicyDecision) -> Self {
+        let Some(record) = stored.record() else {
+            return Self::Unreadable;
+        };
         let selection = &record.selection;
         let reason = match selection.fallback_reason {
             Some(why) => format!(
@@ -362,12 +373,12 @@ impl PolicyDecisionResponse {
                 selection.effective_vector, selection.playbook
             ),
         };
-        Self {
+        Self::Recorded(RecordedPolicyDecision {
             version: record.version,
             selection: selection.clone(),
             reason,
             correlation: None,
-        }
+        })
     }
 }
 
@@ -589,7 +600,7 @@ impl From<&Mitigation> for MitigationResponse {
             reason: m.reason.clone(),
             policy_decision: m
                 .policy_decision
-                .as_deref()
+                .as_ref()
                 .map(PolicyDecisionResponse::summary)
                 .map(Box::new),
             acknowledged_at: m.acknowledged_at.map(|t| t.to_rfc3339()),
@@ -607,8 +618,7 @@ impl From<&Mitigation> for MitigationResponse {
                     deferred_at: d.deferred_at.to_rfc3339(),
                 }),
             correlation: m
-                .policy_decision
-                .as_ref()
+                .policy_record()
                 .and_then(|d| CorrelationContext::at_admission(&d.correlation, false)),
             blackhole: m.action_params.blackhole.as_ref().map(Into::into),
             export_evidence: None,
@@ -2658,14 +2668,19 @@ async fn admit_ban(
     // If correlation.enabled, find/create a signal group and add the event.
     let correlation_config = state.correlation_config.read().await.clone();
 
-    // Find the matching playbook's correlation override
-    let vector = event.attack_vector();
+    // The gate uses the effective selection's playbook, so an amplification
+    // fallback is corroborated under the playbook that chose its action.
     let event_ports = event.top_dst_ports();
-    let has_ports = !event_ports.is_empty();
-    let event_scope = crate::domain::parse_flowspec_destination(&event.victim_ip)
-        .map(|destination| EventScope::for_destination(&destination))
-        .unwrap_or_default();
-    let matching_playbook = playbooks.find_playbook(vector, has_ports, event_scope);
+    let matching_playbook = decision
+        .as_ref()
+        .ok()
+        .and_then(|decision| decision.intents.first())
+        .and_then(|selected| {
+            playbooks
+                .playbooks
+                .iter()
+                .find(|playbook| playbook.name == selected.selection.playbook)
+        });
     let playbook_override = matching_playbook.and_then(|p| p.correlation.as_ref());
 
     let mut admission_correlation = AdmissionCorrelation::Disabled;
@@ -2914,28 +2929,42 @@ async fn admit_ban(
             .with_label_values(&[&vector_str])
             .observe(source_count as f64);
 
-        // Build contributing sources list
+        // The record is copied into every rule, so it names a bounded number
+        // of sources, first seen first.
         let unique_sources: Vec<String> = {
             let mut seen = std::collections::HashSet::new();
             source_names
                 .into_iter()
                 .filter(|s| seen.insert(s.clone()))
+                .take(crate::domain::MAX_RECORDED_SOURCES)
                 .collect()
         };
 
-        // Build explanation
-        let contributions: Vec<crate::correlation::SourceContribution> = group_events
-            .iter()
-            .map(|ge| {
-                let conf = ge.confidence.unwrap_or(0.0);
-                crate::correlation::SourceContribution {
-                    source: ge.source.clone().unwrap_or_default(),
-                    confidence: conf,
-                    weight: ge.source_weight,
-                    weighted_confidence: conf * ge.source_weight,
+        // One entry per source, its strongest event, so a chatty detector
+        // cannot crowd the others out of the explanation.
+        let mut contributions: Vec<crate::correlation::SourceContribution> = Vec::new();
+        let mut by_source = std::collections::HashMap::new();
+        for ge in &group_events {
+            let conf = ge.confidence.unwrap_or(0.0);
+            let contribution = crate::correlation::SourceContribution {
+                source: ge.source.clone().unwrap_or_default(),
+                confidence: conf,
+                weight: ge.source_weight,
+                weighted_confidence: conf * ge.source_weight,
+            };
+            match by_source.entry(contribution.source.clone()) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(contributions.len());
+                    contributions.push(contribution);
                 }
-            })
-            .collect();
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    let kept = &mut contributions[*slot.get()];
+                    if contribution.weighted_confidence > kept.weighted_confidence {
+                        *kept = contribution;
+                    }
+                }
+            }
+        }
 
         let explanation = CorrelationEngine::compute_explanation(
             &updated_group,
@@ -2953,6 +2982,9 @@ async fn admit_ban(
             source_count,
             contributing_sources: unique_sources,
             explanation: explanation.explanation,
+            gate_playbook: playbook_override
+                .and(matching_playbook)
+                .map(|playbook| playbook.name.clone()),
         };
 
         tracing::info!(
@@ -3080,8 +3112,7 @@ async fn admit_ban(
                     mitigation_id: Some(existing.mitigation_id),
                     code: None,
                     reason: existing
-                        .policy_decision
-                        .as_ref()
+                        .policy_record()
                         .filter(|original| original.selection.playbook != selection.playbook)
                         .map(|original| {
                             format!(
@@ -3936,10 +3967,13 @@ pub async fn get_mitigation(
         });
     }
 
-    if let (Some(record), Some(view)) = (mitigation.policy_decision, &mut response.policy_decision)
-    {
-        response.correlation = CorrelationContext::at_admission(&record.correlation, true);
-        view.correlation = Some(record.correlation);
+    if let Some(view) = response.policy_decision.as_deref_mut() {
+        if let (Some(record), PolicyDecisionResponse::Recorded(view)) =
+            (mitigation.policy_record(), view)
+        {
+            response.correlation = CorrelationContext::at_admission(&record.correlation, true);
+            view.correlation = Some(record.correlation.clone());
+        }
     } else if let Some(group_id) = mitigation.signal_group_id
         && let Ok(Some(group)) = state.repo.get_signal_group(group_id).await
     {
@@ -7260,7 +7294,7 @@ mod tests {
                 intent,
                 &grant.creation_actor(0),
                 original.vector,
-                original.policy_decision.clone().unwrap(),
+                Box::new(original.policy_record().unwrap().clone()),
                 &state.fence.begin_turn().unwrap(),
             )
             .await
@@ -7341,7 +7375,7 @@ mod tests {
             assert_eq!(stored.action_type, crate::domain::ActionType::Blackhole);
             assert_eq!(stored.origin_mode, Some(OperationMode::DryRun));
             assert_eq!(stored.vector, crate::domain::AttackVector::UdpFlood);
-            let selection = &stored.policy_decision.as_ref().unwrap().selection;
+            let selection = &stored.policy_record().unwrap().selection;
             assert_eq!(selection.playbook, "rtbh");
             assert_eq!(selection.rule_index, None);
             assert_eq!(stored.customer_id.as_deref(), Some("customer-a"));
@@ -7883,7 +7917,8 @@ mod amplification_tests {
     };
     use crate::db::{MitigationListParams, MockRepository, RepositoryTrait};
     use crate::domain::{
-        ActionType, AttackEventInput, AttackVector, FragmentMatch, Mitigation, MitigationStatus,
+        ActionType, AdmissionCorrelation, AttackEventInput, AttackVector, FragmentMatch,
+        Mitigation, MitigationStatus,
     };
     use crate::error::PrefixdError;
     use uuid::Uuid;
@@ -8935,7 +8970,12 @@ playbooks:
             .iter()
             .zip([(Some(0), 2), (Some(1), 0)])
         {
-            let selection = get(&f, *id).await.policy_decision.unwrap().selection;
+            let selection = get(&f, *id)
+                .await
+                .policy_record()
+                .unwrap()
+                .selection
+                .clone();
             assert_eq!((selection.rule_index, selection.chunk_index), expected);
         }
         assert_eq!(response.rules[2].scope.src_ports, [53, 123]);
@@ -9130,7 +9170,7 @@ playbooks:
             // The portless fallback polices UDP without inventing service ports.
             let rule = &saved[0];
             assert_eq!(rule.vector, AttackVector::UdpFlood, "{name}");
-            let selection = &rule.policy_decision.as_ref().unwrap().selection;
+            let selection = &rule.policy_record().unwrap().selection;
             assert_eq!(selection.playbook, "udp_flood_police");
             assert_eq!(selection.original_vector, AttackVector::UdpAmplification);
             assert_eq!(selection.effective_vector, AttackVector::UdpFlood);
@@ -9214,6 +9254,153 @@ playbooks:
         ban(&f, event("max", "udp_amplification", Some(&too_many[..64])))
             .await
             .unwrap();
+    }
+
+    fn correlated(min_sources: u32) -> impl FnOnce(&mut Settings, &mut Playbooks) {
+        move |settings, _| {
+            settings.correlation.enabled = true;
+            settings.correlation.min_sources = min_sources;
+            settings.correlation.confidence_threshold = 0.5;
+        }
+    }
+
+    fn recorded_gate(m: &Mitigation) -> (u32, f32, Option<String>) {
+        match &m.policy_record().unwrap().correlation {
+            AdmissionCorrelation::Recorded {
+                min_sources,
+                confidence_threshold,
+                gate_playbook,
+                ..
+            } => (*min_sources, *confidence_threshold, gate_playbook.clone()),
+            AdmissionCorrelation::Disabled => panic!("correlation was enabled"),
+        }
+    }
+
+    /// The correlation gate uses the playbook that chose the action, so a
+    /// fallback is never gated by the amplification playbook or by global
+    /// thresholds that the record does not name.
+    #[tokio::test]
+    async fn correlation_gate_uses_the_effective_playbook() {
+        // Enforced admissions move process-global announcement series.
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        use crate::correlation::PlaybookCorrelationOverride;
+        let flood = PlaybookCorrelationOverride {
+            min_sources: Some(1),
+            confidence_threshold: Some(0.85),
+            ..Default::default()
+        };
+        let amplification = PlaybookCorrelationOverride {
+            min_sources: Some(3),
+            ..Default::default()
+        };
+        type Tweak = Box<dyn FnOnce(&mut Playbooks)>;
+        type Gate = (u32, f32, Option<&'static str>);
+        let cases: [(&str, Tweak, Gate); 3] = [
+            (
+                "no-reflector-ports",
+                Box::new({
+                    let (flood, amplification) = (flood.clone(), amplification.clone());
+                    move |books: &mut Playbooks| {
+                        books.playbooks[0].correlation = Some(flood);
+                        books.playbooks[1].correlation = Some(amplification);
+                    }
+                }),
+                (1, 0.85, Some("udp_flood_police")),
+            ),
+            (
+                "no-amplification-playbook",
+                Box::new({
+                    let flood = flood.clone();
+                    move |books: &mut Playbooks| {
+                        books.playbooks[0].correlation = Some(flood);
+                        books.playbooks.retain(|p| p.name != "udp_amplification");
+                    }
+                }),
+                (1, 0.85, Some("udp_flood_police")),
+            ),
+            (
+                "global-thresholds",
+                Box::new(move |books: &mut Playbooks| {
+                    books.playbooks[1].correlation = Some(amplification);
+                }),
+                (1, 0.5, None),
+            ),
+        ];
+        for (name, tweak, (min, threshold, gate)) in cases {
+            let f = fixture(OperationMode::Enforced, |settings, books| {
+                correlated(1)(settings, books);
+                assert_eq!(books.playbooks[0].name, "udp_flood_police");
+                assert_eq!(books.playbooks[1].name, "udp_amplification");
+                tweak(books);
+            });
+            let response = ban(&f, event(name, "udp_amplification", None))
+                .await
+                .unwrap();
+            assert_eq!(outcomes(&response), [RuleOutcome::Created], "{name}");
+            let saved = rows(&f).await;
+            assert_eq!(
+                saved[0].policy_record().unwrap().selection.playbook,
+                "udp_flood_police"
+            );
+            assert_eq!(
+                recorded_gate(&saved[0]),
+                (min, threshold, gate.map(String::from)),
+                "{name}"
+            );
+        }
+    }
+
+    /// A large signal group stores a bounded record: one explanation entry
+    /// per source, at most `MAX_RECORDED_SOURCES` named.
+    #[tokio::test]
+    async fn recorded_correlation_is_bounded_for_a_large_group() {
+        // Enforced admissions move process-global announcement series.
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        const SOURCES: usize = 20;
+        let f = fixture(OperationMode::Enforced, correlated(SOURCES as u32));
+        let send = |id: String, source: String| {
+            let mut input = event(&id, "udp_flood", None);
+            input.source = source;
+            ban(&f, input)
+        };
+        for repeat in 0..5 {
+            send(format!("chatty-{repeat}"), "chatty".into())
+                .await
+                .unwrap();
+        }
+        let long = "s".repeat(1000);
+        for source in 1..SOURCES {
+            send(format!("long-{source}"), format!("{source:02}-{long}"))
+                .await
+                .unwrap();
+        }
+        let saved = rows(&f).await;
+        assert_eq!(saved.len(), 1);
+        let AdmissionCorrelation::Recorded {
+            source_count,
+            contributing_sources,
+            explanation,
+            ..
+        } = &saved[0].policy_record().unwrap().correlation
+        else {
+            panic!("correlation was enabled");
+        };
+        assert_eq!(*source_count, SOURCES as i32);
+        assert_eq!(
+            contributing_sources.len(),
+            crate::domain::MAX_RECORDED_SOURCES
+        );
+        assert_eq!(contributing_sources[0], "chatty");
+        assert_eq!(explanation.matches("chatty(").count(), 1, "{explanation}");
+        assert!(explanation.ends_with(", +12 more"), "{explanation}");
+        let size = serde_json::to_string(saved[0].policy_decision.as_ref().unwrap())
+            .unwrap()
+            .len();
+        assert!(size < 20_000, "{size} bytes");
     }
 }
 

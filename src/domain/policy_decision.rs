@@ -47,10 +47,19 @@ pub enum AdmissionCorrelation {
         confidence_threshold: f32,
         derived_confidence: f32,
         source_count: i32,
+        /// Distinct sources in first-seen order, at most
+        /// `MAX_RECORDED_SOURCES`; `source_count` counts them all.
         contributing_sources: Vec<String>,
         explanation: String,
+        /// Playbook whose correlation override set the gate; null means the
+        /// global thresholds. The gate uses the effective selection's playbook.
+        #[schema(required = true)]
+        gate_playbook: Option<String>,
     },
 }
+
+/// Bounds the sources stored in each record and named in its explanation.
+pub const MAX_RECORDED_SOURCES: usize = 8;
 
 impl AdmissionCorrelation {
     pub fn signal_group_id(&self) -> Option<Uuid> {
@@ -70,9 +79,33 @@ pub enum DecisionVersion {
 }
 
 /// Stored once with detector intent. No event payload, configuration or operator text.
+///
+/// Rows are immutable, so only additive changes (a new optional field) may
+/// keep `V1`. Renaming or removing a field, or adding an enum variant that an
+/// older controller cannot read, needs a version bump.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PolicyDecisionRecord {
     pub version: DecisionVersion,
     pub selection: PolicySelection,
     pub correlation: AdmissionCorrelation,
+}
+
+/// A row's stored decision. Reading a row never fails on this column: a
+/// record from a newer controller or a damaged value is `Unreadable`, so
+/// expiry, withdrawal and reconciliation never depend on decoding it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoredPolicyDecision {
+    Recorded(Box<PolicyDecisionRecord>),
+    /// Kept as stored, so a rewrite of the row cannot lose it.
+    Unreadable(serde_json::Value),
+}
+
+impl StoredPolicyDecision {
+    pub fn record(&self) -> Option<&PolicyDecisionRecord> {
+        match self {
+            Self::Recorded(record) => Some(record),
+            Self::Unreadable(_) => None,
+        }
+    }
 }

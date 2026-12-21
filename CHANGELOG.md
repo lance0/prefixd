@@ -90,7 +90,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Upgrade controllers together for migration 032](docs/how-to/upgrading.md#policy-decisions-and-migration-032).**
   Back up PostgreSQL and stop all controllers sharing it first. Downgrading
   requires a restore. Older rows have no recorded policy decision or
-  correlation explanation.
+  correlation explanation. Check correlation overrides on amplification and
+  UDP flood playbooks: an amplification fallback is now gated by the UDP flood
+  playbook's override.
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
   safelist add or delete now answers `500` if its audit write fails, and the
@@ -181,8 +183,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
   and `prefixdctl mitigations get` show the original playbook, rule, port
-  group, fallback and correlation evidence, even after withdrawal. An event
-  that extends a mitigation under another playbook names both playbooks.
+  group, fallback and correlation evidence, even after withdrawal. List rows
+  and WebSocket mitigation messages carry a `policy_decision` summary. An event
+  that extends a mitigation under another playbook names both playbooks. A
+  decision this controller cannot read has `status: "unreadable"` and never
+  blocks expiry, withdrawal or reconciliation.
 - **Tell main and release builds apart.** `prefixdctl status`, the dashboard
   and authenticated health detail show the controller's build channel, short
   commit and dirty state when known. `prefixdctl version` describes the local
@@ -293,6 +298,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prefixdctl` now escapes control characters in stored text.
 
 ### Changed
+
+- **Correlation now gates a mitigation with the playbook that chose its
+  action.** An amplification event that falls back to UDP flood uses the UDP
+  flood playbook's correlation override, not the amplification playbook's or
+  the global thresholds. The recorded decision names that playbook in
+  `gate_playbook`, or `null` for the global thresholds.
+- **`correlation` on detector mitigations is the admission snapshot.**
+  Mitigations admitted since migration 032 report the group's confidence and
+  sources as they were at admission, with `corroboration_met: true`, instead of
+  the group's current values. `mitigation_updated` and the other WebSocket
+  mitigation messages now carry `correlation`; before, it was `null`. Detail no
+  longer rebuilds `explanation` for older correlated rows, so it is `null`
+  there. A recorded explanation names at most eight sources, one entry each.
 
 - **The dashboard, CLI and FastNetMon script use API error codes.** The
   dashboard shows readable errors instead of raw responses. The CLI keeps its

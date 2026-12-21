@@ -128,6 +128,7 @@ use crate::error::ApiErrorCode;
             super::handlers::WithdrawRequest,
             MitigationResponse,
             super::handlers::PolicyDecisionResponse,
+            super::handlers::RecordedPolicyDecision,
             crate::domain::DecisionVersion,
             crate::domain::PolicySelection,
             crate::domain::PolicyFallback,
@@ -731,8 +732,12 @@ mod tests {
                 .contains(&"null".into())
         );
         let correlation = schemas["AdmissionCorrelation"].to_string();
-        for state in ["disabled", "recorded"] {
+        for state in ["disabled", "recorded", "gate_playbook"] {
             assert!(correlation.contains(state), "{correlation}");
+        }
+        let decision = schemas["PolicyDecisionResponse"].to_string();
+        for state in ["recorded", "unreadable", "RecordedPolicyDecision"] {
+            assert!(decision.contains(state), "{decision}");
         }
         assert!(schemas["AttackVector"].is_object());
     }

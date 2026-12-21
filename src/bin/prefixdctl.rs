@@ -3,7 +3,6 @@
 
 use argon2::{Argon2, PasswordHasher};
 use clap::{Parser, Subcommand};
-use prefixd::api::handlers::PolicyDecisionResponse;
 use prefixd::error::ApiErrorCode;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -795,9 +794,10 @@ struct MitigationResponse {
     )]
     withdrawal_pending: Option<Option<WithdrawalPending>>,
     /// Recorded policy selection and admission correlation. Absent for manual,
-    /// legacy and older-controller rows; list rows omit it unless recorded.
+    /// legacy and older-controller rows. Kept as sent and parsed per part, so
+    /// a newer controller's variant never fails a list or get.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    policy_decision: Option<PolicyDecisionResponse>,
+    policy_decision: Option<serde_json::Value>,
 }
 
 /// Keep a present JSON `null` distinct from an absent field.
@@ -869,63 +869,89 @@ impl MitigationResponse {
     /// correlation, or unavailable for manual, legacy and older rows. Every
     /// line is escaped for terminal output.
     fn policy_decision_lines(&self) -> Vec<String> {
-        let Some(decision) = &self.policy_decision else {
-            return vec![
-                human_text("Policy:         unavailable"),
-                human_text("Correlation:    unavailable"),
-            ];
-        };
-        let selection = &decision.selection;
-        let rule = selection
-            .rule_index
-            .map_or_else(|| "none".to_string(), |index| index.to_string());
-        let vectors = if selection.original_vector == selection.effective_vector {
-            selection.effective_vector.to_string()
-        } else {
-            format!(
-                "{} -> {}",
-                selection.original_vector, selection.effective_vector
-            )
-        };
-        let mut lines = vec![
-            format!(
-                "Policy:         playbook {}, step {}, rule {}, chunk {}",
-                selection.playbook, selection.step_index, rule, selection.chunk_index
-            ),
-            format!("Policy vector:  {vectors}"),
-            format!("Policy reason:  {}", decision.reason),
-        ];
-        if let Some(fallback) = &selection.fallback_reason {
-            lines.push(format!("Fallback:       {fallback}"));
-        }
-        match &decision.correlation {
-            None => lines.push("Correlation:    unavailable".into()),
-            Some(prefixd::domain::AdmissionCorrelation::Disabled) => {
-                lines.push("Correlation:    disabled".into())
+        use prefixd::domain::{AdmissionCorrelation, PolicySelection};
+        let decision = match &self.policy_decision {
+            None | Some(serde_json::Value::Null) => {
+                return vec![
+                    human_text("Policy:         unavailable"),
+                    human_text("Correlation:    unavailable"),
+                ];
             }
-            Some(prefixd::domain::AdmissionCorrelation::Recorded {
-                signal_group_id,
-                min_sources,
-                confidence_threshold,
-                derived_confidence,
-                source_count,
-                contributing_sources,
-                explanation,
-            }) => {
-                lines.push(format!("Correlation:    group {signal_group_id}"));
-                let sources = if contributing_sources.is_empty() {
-                    "none".to_string()
+            Some(decision) if decision["status"] == "unreadable" => {
+                return vec!["Policy:         unreadable (newer controller or damaged)".into()];
+            }
+            Some(decision) => decision,
+        };
+        let mut lines = Vec::new();
+        match PolicySelection::deserialize(&decision["selection"]) {
+            Err(_) => lines.push("Policy:         unrecognized".into()),
+            Ok(selection) => {
+                let rule = selection
+                    .rule_index
+                    .map_or_else(|| "none".to_string(), |index| index.to_string());
+                let vectors = if selection.original_vector == selection.effective_vector {
+                    selection.effective_vector.to_string()
                 } else {
-                    contributing_sources.join(", ")
+                    format!(
+                        "{} -> {}",
+                        selection.original_vector, selection.effective_vector
+                    )
                 };
                 lines.push(format!(
-                    "Sources:        {source_count} (minimum {min_sources}): {sources}"
+                    "Policy:         playbook {}, step {}, rule {}, chunk {}",
+                    selection.playbook, selection.step_index, rule, selection.chunk_index
                 ));
-                lines.push(format!(
-                    "Confidence:     {derived_confidence} derived (threshold {confidence_threshold})"
-                ));
-                lines.push(format!("Explanation:    {explanation}"));
+                lines.push(format!("Policy vector:  {vectors}"));
+                if let Some(reason) = decision["reason"].as_str() {
+                    lines.push(format!("Policy reason:  {reason}"));
+                }
+                if let Some(fallback) = &selection.fallback_reason {
+                    lines.push(format!("Fallback:       {fallback}"));
+                }
             }
+        }
+        match decision.get("correlation") {
+            None | Some(serde_json::Value::Null) => {
+                lines.push("Correlation:    unavailable".into())
+            }
+            Some(correlation) => match AdmissionCorrelation::deserialize(correlation) {
+                Err(_) => lines.push("Correlation:    unrecognized".into()),
+                Ok(AdmissionCorrelation::Disabled) => lines.push("Correlation:    disabled".into()),
+                Ok(AdmissionCorrelation::Recorded {
+                    signal_group_id,
+                    min_sources,
+                    confidence_threshold,
+                    derived_confidence,
+                    source_count,
+                    contributing_sources,
+                    explanation,
+                    gate_playbook,
+                }) => {
+                    lines.push(format!("Correlation:    group {signal_group_id}"));
+                    let mut sources = if contributing_sources.is_empty() {
+                        "none".to_string()
+                    } else {
+                        contributing_sources.join(", ")
+                    };
+                    let unnamed = usize::try_from(source_count)
+                        .unwrap_or(0)
+                        .saturating_sub(contributing_sources.len());
+                    if unnamed > 0 {
+                        sources.push_str(&format!(", +{unnamed} more"));
+                    }
+                    lines.push(format!(
+                        "Sources:        {source_count} (minimum {min_sources}): {sources}"
+                    ));
+                    let gate = gate_playbook.map_or_else(
+                        || "global thresholds".to_string(),
+                        |playbook| format!("playbook {playbook}"),
+                    );
+                    lines.push(format!(
+                        "Confidence:     {derived_confidence} derived (threshold {confidence_threshold}, {gate})"
+                    ));
+                    lines.push(format!("Explanation:    {explanation}"));
+                }
+            },
         }
         lines.into_iter().map(|line| human_text(&line)).collect()
     }
@@ -4674,53 +4700,11 @@ mod tests {
                     "derived_confidence": 0.9,
                     "source_count": 2,
                     "contributing_sources": ["arbor\u{1b}[0m", "fastnetmon"],
-                    "explanation": "sources agreed\u{1b}[33m\n\u{202e}forged"
+                    "explanation": "sources agreed\u{1b}[33m\n\u{202e}forged",
+                    "gate_playbook": "dns\u{1b}[31m"
                 }
             }
         }));
-        let decision = response.policy_decision.as_ref().unwrap();
-        let selection = &decision.selection;
-        assert_eq!(selection.playbook, "dns\u{1b}[31m\nplaybook");
-        assert_eq!(selection.step_index, 0);
-        assert!(selection.rule_index.is_none());
-        assert_eq!(selection.chunk_index, 2);
-        assert_eq!(
-            selection.original_vector,
-            prefixd::domain::AttackVector::UdpAmplification
-        );
-        assert_eq!(
-            selection.effective_vector,
-            prefixd::domain::AttackVector::UdpFlood
-        );
-        assert_eq!(
-            selection.fallback_reason,
-            Some(prefixd::domain::PolicyFallback::NoReflectorPorts)
-        );
-        assert_eq!(decision.reason, "chose café\u{1b}[2J\nnext");
-        let Some(prefixd::domain::AdmissionCorrelation::Recorded {
-            signal_group_id,
-            min_sources,
-            confidence_threshold,
-            derived_confidence,
-            source_count,
-            contributing_sources,
-            explanation,
-        }) = decision.correlation.as_ref()
-        else {
-            panic!("expected recorded correlation");
-        };
-        assert_eq!(
-            signal_group_id.to_string(),
-            "7f72a903-63d1-4a4a-a5db-0517e0a7df1d"
-        );
-        assert_eq!(*min_sources, 2);
-        assert!((*confidence_threshold - 0.8).abs() < 1e-6);
-        assert!((*derived_confidence - 0.9).abs() < 1e-6);
-        assert_eq!(*source_count, 2);
-        let expected_sources = vec!["arbor\u{1b}[0m".to_string(), "fastnetmon".to_string()];
-        assert_eq!(contributing_sources, &expected_sources);
-        assert_eq!(explanation, "sources agreed\u{1b}[33m\n\u{202e}forged");
-
         let lines = response.policy_decision_lines();
         assert_eq!(
             lines,
@@ -4731,7 +4715,7 @@ mod tests {
                 "Fallback:       no reflector source ports",
                 "Correlation:    group 7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
                 "Sources:        2 (minimum 2): arbor\\u{1b}[0m, fastnetmon",
-                "Confidence:     0.9 derived (threshold 0.8)",
+                "Confidence:     0.9 derived (threshold 0.8, playbook dns\\u{1b}[31m)",
                 "Explanation:    sources agreed\\u{1b}[33m\\n\\u{202e}forged",
             ]
         );
@@ -4804,15 +4788,6 @@ mod tests {
                 "Correlation:    disabled",
             ]
         );
-        assert!(matches!(
-            disabled
-                .policy_decision
-                .as_ref()
-                .unwrap()
-                .correlation
-                .as_ref(),
-            Some(prefixd::domain::AdmissionCorrelation::Disabled)
-        ));
 
         let no_correlation = mitigation_with_policy_decision(serde_json::json!({
             "policy_decision": {
@@ -4844,6 +4819,73 @@ mod tests {
     }
 
     #[test]
+    fn mitigation_policy_decision_reads_newer_controller_variants() {
+        let newer = serde_json::json!({
+            "status": "recorded",
+            "version": "v2",
+            "selection": {
+                "playbook": "udp_default",
+                "step_index": 0,
+                "rule_index": null,
+                "chunk_index": 0,
+                "original_vector": "udp_amplification",
+                "effective_vector": "udp_flood",
+                "fallback_reason": "a_future_reason"
+            },
+            "reason": "fell back",
+            "correlation": { "status": "a_future_status" }
+        });
+        // Control: the server's strict type rejects this fixture.
+        assert!(
+            serde_json::from_value::<prefixd::api::handlers::PolicyDecisionResponse>(newer.clone())
+                .is_err()
+        );
+        let listed: Vec<MitigationResponse> = serde_json::from_value(serde_json::json!([
+            mitigation_with_policy_decision(serde_json::json!({ "policy_decision": newer })),
+            mitigation_with_policy_decision(serde_json::json!({
+                "policy_decision": { "status": "unreadable" }
+            })),
+        ]))
+        .unwrap();
+        assert_eq!(
+            listed[0].policy_decision_lines(),
+            vec![
+                "Policy:         unrecognized",
+                "Correlation:    unrecognized"
+            ]
+        );
+        assert_eq!(
+            listed[1].policy_decision_lines(),
+            vec!["Policy:         unreadable (newer controller or damaged)"]
+        );
+        // JSON output passes the decision through unchanged.
+        assert_eq!(
+            serde_json::to_value(&listed[0]).unwrap()["policy_decision"],
+            newer
+        );
+
+        let capped = mitigation_with_policy_decision(serde_json::json!({
+            "policy_decision": {
+                "selection": newer["selection"].clone(),
+                "correlation": {
+                    "status": "recorded",
+                    "signal_group_id": "01936b8e-7c4d-7000-8000-000000000001",
+                    "min_sources": 2,
+                    "confidence_threshold": 0.5,
+                    "derived_confidence": 0.9,
+                    "source_count": 11,
+                    "contributing_sources": ["a", "b"],
+                    "explanation": "capped",
+                    "gate_playbook": null
+                }
+            }
+        }));
+        let lines = capped.policy_decision_lines();
+        assert_eq!(lines[0], "Policy:         unrecognized");
+        assert_eq!(lines[2], "Sources:        11 (minimum 2): a, b, +9 more");
+    }
+
+    #[test]
     fn mitigation_policy_decision_recorded_sources_render_empty_list() {
         let response = mitigation_with_policy_decision(serde_json::json!({
             "policy_decision": {
@@ -4866,7 +4908,8 @@ mod tests {
                     "derived_confidence": 0.5,
                     "source_count": 0,
                     "contributing_sources": [],
-                    "explanation": "none recorded"
+                    "explanation": "none recorded",
+                    "gate_playbook": null
                 }
             }
         }));
@@ -4876,7 +4919,7 @@ mod tests {
             [
                 "Correlation:    group 01936b8e-7c4d-7000-8000-000000000001",
                 "Sources:        0 (minimum 1): none",
-                "Confidence:     0.5 derived (threshold 0.5)",
+                "Confidence:     0.5 derived (threshold 0.5, global thresholds)",
                 "Explanation:    none recorded",
             ]
         );

@@ -1255,10 +1255,13 @@ treat `null` as unknown, never as enforced. The field is always present.
 lowers `expires_at` to `unban_hold_until`.
 
 For detector mitigations admitted since migration 032, `policy_decision`
-contains `version`, `selection` and a short `reason`. The list omits the
-decision's correlation snapshot. [Get Mitigation](#get-mitigation) returns
-the full decision. Manual and older mitigations omit `policy_decision`:
-the controller cannot recover a decision from the current playbooks.
+has `status: "recorded"` with `version`, `selection` and a short `reason`.
+The list omits the decision's correlation snapshot. [Get Mitigation](#get-mitigation)
+returns the full decision. Manual and older mitigations omit `policy_decision`:
+the controller cannot recover a decision from the current playbooks. A stored
+decision this controller cannot read, from a newer controller or damaged, is
+`{"status": "unreadable"}`; the row itself still expires, withdraws and
+reconciles normally.
 
 For correlated mitigations, the separate `correlation` field summarizes
 the group at admission. Older rows can show the group's last known values:
@@ -1894,6 +1897,7 @@ not change it. The top-level `reason` can change on withdrawal.
 ```json
 {
   "policy_decision": {
+    "status": "recorded",
     "version": "v1",
     "selection": {
       "playbook": "udp_flood_police",
@@ -1917,10 +1921,14 @@ reflector rules it counts fixed library groups, including skipped groups.
 `fallback_reason` is `null`, `no_matching_playbook` or `no_reflector_ports`.
 
 With correlation enabled, `policy_decision.correlation` has `status: "recorded"`,
-`min_sources`, `confidence_threshold`, `signal_group_id`, `derived_confidence`,
-`source_count`, `contributing_sources` and `explanation`. These are the
-thresholds and evidence at admission, not a fresh evaluation. A group can
-remain corroborated after confidence falls below the threshold.
+`min_sources`, `confidence_threshold`, `gate_playbook`, `signal_group_id`,
+`derived_confidence`, `source_count`, `contributing_sources` and
+`explanation`. These are the thresholds and evidence at admission, not a fresh
+evaluation. The gate uses the selected playbook's correlation override;
+`gate_playbook` names it, or is `null` when the global thresholds applied.
+`contributing_sources` and the explanation name at most eight sources, first
+seen first; `source_count` counts them all. A group can remain corroborated
+after confidence falls below the threshold.
 
 The separate top-level `correlation` object includes these fields when
 available. Older mitigations have no recorded explanation:
@@ -4869,8 +4877,10 @@ Requires session authentication (send session cookie).
 `mitigation` uses the [mitigation response](#get-mitigation) shape, including
 the `blackhole` object for blackholes. Every new mitigation, from a detector
 or from `POST /v1/mitigations` (including a manual blackhole), broadcasts
-`mitigation_created`. Mitigation messages carry the list form of
-`policy_decision` when available. Fetch the detail for the admission snapshot.
+`mitigation_created`. `mitigation_created` carries the full top-level
+`correlation`; other mitigation messages carry its list form. Every mitigation
+message carries the list form of `policy_decision` when available. Fetch the
+detail for the admission snapshot.
 
 `diversion_updated` carries a [diversion](#manual-scrubber-diversion) after
 admission, withdrawal and each durable lifecycle transition, including

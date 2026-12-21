@@ -1439,7 +1439,7 @@ impl Repository {
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.actor.as_str()))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.reason.as_str()))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.deferred_at))
-        .bind(m.policy_decision.as_deref().map(sqlx::types::Json))
+        .bind(m.policy_decision.as_ref().map(sqlx::types::Json))
         .execute(connection)
         .await?;
         Ok(())

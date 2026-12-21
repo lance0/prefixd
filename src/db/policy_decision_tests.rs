@@ -5,7 +5,7 @@ use super::*;
 use crate::domain::{
     ActionParams, ActionType, AdmissionCorrelation, AttackEvent, AttackEventInput, AttackVector,
     DecisionVersion, MatchCriteria, Mitigation, MitigationIntent, MitigationStatus,
-    PolicyDecisionRecord, PolicyFallback, PolicySelection, WithdrawalRequest,
+    PolicyDecisionRecord, PolicyFallback, PolicySelection, StoredPolicyDecision, WithdrawalRequest,
 };
 use crate::observability::CreationActor;
 use chrono::{DateTime, Duration, Utc};
@@ -49,6 +49,7 @@ fn record(
                 source_count: 3,
                 contributing_sources: vec!["alertmanager".into(), "fastnetmon".into()],
                 explanation: "two sources corroborated the attack".into(),
+                gate_playbook: Some(playbook.into()),
             }
         } else {
             AdmissionCorrelation::Disabled
@@ -88,7 +89,8 @@ fn sample_mitigation(
     mitigation.status = MitigationStatus::Active;
     mitigation.updated_at = created_at;
     mitigation.expires_at = expires_at;
-    mitigation.policy_decision = policy_decision.map(Box::new);
+    mitigation.policy_decision =
+        policy_decision.map(|record| StoredPolicyDecision::Recorded(Box::new(record)));
     mitigation
 }
 
@@ -110,7 +112,7 @@ fn ban_event(source: &str, victim: &str) -> AttackEvent {
 }
 
 fn assert_recorded(mitigation: &Mitigation, expected: &PolicyDecisionRecord) {
-    assert_eq!(mitigation.policy_decision.as_deref(), Some(expected));
+    assert_eq!(mitigation.policy_record(), Some(expected));
 }
 
 async fn stored_decision(pool: &PgPool, id: Uuid) -> Option<Value> {
@@ -211,7 +213,11 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
     let mut updated = expected.clone();
     updated.expires_at = now + Duration::minutes(20);
     updated.updated_at = now + Duration::seconds(30);
-    updated.policy_decision = Some(Box::new(record("playbook-b", None, false)));
+    updated.policy_decision = Some(StoredPolicyDecision::Recorded(Box::new(record(
+        "playbook-b",
+        None,
+        false,
+    ))));
     repo.extend_mitigation_for_event(
         &expected,
         &updated,
@@ -543,7 +549,9 @@ async fn mock_updates_and_extensions_keep_policy_decision() {
     let mut updated = mitigation.clone();
     updated.updated_at = now + Duration::seconds(10);
     updated.expires_at = now + Duration::minutes(20);
-    updated.policy_decision = Some(Box::new(record("other", None, true)));
+    updated.policy_decision = Some(StoredPolicyDecision::Recorded(Box::new(record(
+        "other", None, true,
+    ))));
     mock.update_mitigation(&updated).await.unwrap();
     let stored = mock
         .get_mitigation(mitigation.mitigation_id)

@@ -579,8 +579,11 @@ claims the rule was sent. `-f json` keeps the API status value.
 
 `Policy` shows the admitting playbook and zero-based step, rule and chunk.
 A single-action step shows `rule none`. A fallback shows both vectors and
-the reason. `Correlation` shows the admission evidence or `disabled`.
-Manual and older rows show `unavailable`. In JSON, `mitigations list`
+the reason. `Correlation` shows the admission evidence, including the
+playbook or global thresholds that gated it, or `disabled`. Manual and older
+rows show `unavailable`. A decision the controller could not read shows
+`unreadable`, and a field from a newer controller shows `unrecognized` without
+failing the command. In JSON, `mitigations list`
 returns the [decision summary](api.md#get-mitigation) and `mitigations get`
 adds the recorded correlation snapshot.
 

@@ -1002,9 +1002,12 @@ playbooks:
         ttl_seconds: 120
 ```
 
-When a playbook has no `correlation` override, the effective global defaults
-from `correlation.yaml` are used (or the inline `prefixd.yaml` section when
-that file is absent).
+The override of the playbook the policy engine selects applies. An
+amplification event that falls back to a UDP flood playbook uses that
+playbook's override, not the amplification playbook's. When the selected
+playbook has no `correlation` override, the effective global defaults from
+`correlation.yaml` are used (or the inline `prefixd.yaml` section when that
+file is absent).
 
 | Override Field | Type | Description |
 |----------------|------|-------------|

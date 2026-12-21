@@ -5553,6 +5553,79 @@ async fn policy_decision_survives_reload_extension_and_withdrawal() {
     assert_eq!(withdrawn["correlation"], first["correlation"]);
 }
 
+/// A correlated row stored before migration 032 has no decision. Detail and
+/// list read the live group for it, never recompute an explanation, and a
+/// recorded row beside it keeps its admission snapshot.
+#[tokio::test]
+async fn legacy_correlated_rows_read_the_live_group_beside_recorded_rows() {
+    let repo = Arc::new(MockRepository::new());
+    let state = AppState::new(
+        test_settings_with_correlation(true, 1, 0.5),
+        test_inventory(),
+        test_playbooks(),
+        repo.clone(),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let app = create_test_router(state);
+    let (_, created) = post_event(&app, &make_event_json("detector_a", "203.0.113.10", 0.9)).await;
+    let recorded_id: uuid::Uuid = created["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let recorded = repo.get_mitigation(recorded_id).await.unwrap().unwrap();
+    // The legacy row's group as stored now, unlike any admission snapshot.
+    let mut group =
+        prefixd::correlation::CorrelationEngine::create_group("203.0.113.11", "udp_flood", 300);
+    group.derived_confidence = 0.42;
+    group.source_count = 7;
+    group.corroboration_met = true;
+    let group_id = repo
+        .insert_signal_group(&group, None)
+        .await
+        .unwrap()
+        .group_id;
+
+    let mut legacy = recorded.clone();
+    legacy.mitigation_id = uuid::Uuid::new_v4();
+    legacy.victim_ip = "203.0.113.11".into();
+    legacy.match_criteria.dst_prefix = "203.0.113.11/32".into();
+    legacy.scope_hash = "legacy-scope".into();
+    legacy.policy_decision = None;
+    legacy.signal_group_id = Some(group_id);
+    repo.insert_mitigation(&legacy).await.unwrap();
+
+    let get = |path: String| {
+        let app = app.clone();
+        async move {
+            let (status, body) = correlation_config_request(&app, "GET", &path, "").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let detail = get(format!("/v1/mitigations/{}", legacy.mitigation_id)).await;
+    assert!(detail.get("policy_decision").is_none(), "{detail}");
+    let correlation = &detail["correlation"];
+    assert_eq!(correlation["signal_group_id"], group_id.to_string());
+    assert_eq!(correlation["source_count"], 7);
+    assert!((correlation["derived_confidence"].as_f64().unwrap() - 0.42).abs() < 1e-6);
+    assert_eq!(correlation["contributing_sources"], serde_json::json!([]));
+    assert!(correlation["explanation"].is_null(), "{correlation}");
+
+    let list = get("/v1/mitigations".into()).await;
+    let rows = list["mitigations"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let row = |id: uuid::Uuid| {
+        rows.iter()
+            .find(|row| row["mitigation_id"] == id.to_string())
+            .unwrap()
+    };
+    let (legacy_row, recorded_row) = (row(legacy.mitigation_id), row(recorded_id));
+    assert!(legacy_row.get("policy_decision").is_none());
+    assert_eq!(legacy_row["correlation"]["source_count"], 7);
+    assert_eq!(recorded_row["policy_decision"]["status"], "recorded");
+    assert_eq!(recorded_row["correlation"]["source_count"], 1);
+    assert_eq!(recorded_row["correlation"]["corroboration_met"], true);
+}
+
 #[tokio::test]
 async fn test_correlation_detail_has_full_context_list_has_summary() {
     let app = setup_app_correlation(true, 1, 0.5).await;

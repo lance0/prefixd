@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use sqlx::FromRow;
 use uuid::Uuid;
 
-use super::{AttackVector, PolicyDecisionRecord};
+use super::{AttackVector, PolicyDecisionRecord, StoredPolicyDecision};
 use crate::config::OperationMode;
 use crate::error::{PrefixdError, Result};
 
@@ -482,7 +482,7 @@ pub struct MitigationRow {
     pub reason: Option<String>,
     pub rejection_reason: Option<String>,
     #[sqlx(json(nullable))]
-    pub policy_decision: Option<Box<PolicyDecisionRecord>>,
+    pub policy_decision: Option<StoredPolicyDecision>,
     pub acknowledged_at: Option<DateTime<Utc>>,
     pub acknowledged_by: Option<String>,
     pub signal_group_id: Option<Uuid>,
@@ -521,7 +521,7 @@ pub struct Mitigation {
     pub reason: String,
     /// Immutable detector admission evidence. Manual and pre-032 rows have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policy_decision: Option<Box<PolicyDecisionRecord>>,
+    pub policy_decision: Option<StoredPolicyDecision>,
     /// Legacy column and response field: set only on `rejected` rows stored by
     /// 0.19 and earlier; current rows leave it null.
     pub rejection_reason: Option<String>,
@@ -700,7 +700,12 @@ impl Mitigation {
 
     pub(crate) fn record_policy(&mut self, decision: Box<PolicyDecisionRecord>) {
         self.signal_group_id = decision.correlation.signal_group_id();
-        self.policy_decision = Some(decision);
+        self.policy_decision = Some(StoredPolicyDecision::Recorded(decision));
+    }
+
+    /// The readable admission record; `None` for manual, legacy and unreadable rows.
+    pub fn policy_record(&self) -> Option<&PolicyDecisionRecord> {
+        self.policy_decision.as_ref()?.record()
     }
 
     pub fn is_active(&self) -> bool {
