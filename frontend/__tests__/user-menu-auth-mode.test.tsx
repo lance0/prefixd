@@ -51,16 +51,6 @@ async function settleLogout(response: Deferred<Response>, result: Response | Err
   })
 }
 
-/** Past sonner's frame and 200 ms removal delays. */
-async function waitPastToastRemoval() {
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 50))
-  })
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 250))
-  })
-}
-
 /** The Retry callback sonner holds for the sign-out error, as a stale toast would still run it. */
 function retryCallback() {
   const entry = toast.getHistory().find((item) => item.id === "logout-failed")
@@ -207,8 +197,7 @@ describe("operator menu authentication mode", () => {
     expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
     await settleLogout(second, new Response(null, { status: 204 }))
     expect(router.push).toHaveBeenCalledWith("/login")
-    await waitPastToastRemoval()
-    expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument())
   })
 
   it("keeps the error when a retry fails fast", async () => {
@@ -231,9 +220,9 @@ describe("operator menu authentication mode", () => {
     fireEvent.click(retry)
     expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
     await settleLogout(second, failure(502, "bad gateway"))
-    await waitPastToastRemoval()
 
-    expect(screen.getByText("Sign-out did not finish")).toBeInTheDocument()
+    // A toast sonner has started removing stays mounted for its exit animation.
+    expect(screen.getByText("Sign-out did not finish").closest("[data-sonner-toast]")).toHaveAttribute("data-removed", "false")
     expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument()
     expect(router.push).not.toHaveBeenCalled()
   })
@@ -264,8 +253,7 @@ describe("operator menu authentication mode", () => {
     expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(1)
     expect(toast.getToasts().some((item) => item.id === "logout-failed")).toBe(false)
     // Sonner keeps a dismissed toast on screen for its exit animation.
-    await waitPastToastRemoval()
-    expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument())
   })
 
   it("drops a sign-out failure that lands after the session changed", async () => {
