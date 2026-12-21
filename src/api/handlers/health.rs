@@ -64,8 +64,72 @@ pub struct HealthResponse {
     automation: super::AutomationStatus,
     /// Enabled/disabled router session summary from health's fresh peer read.
     router_sessions: RouterSessionsHealth,
+    /// Operations incident state for this POP: observed, degraded, unknown or
+    /// not_evaluated (standby, dry run, or before the first reconciliation pass).
+    operations: OperationsHealth,
     /// Every cause currently making `status` degraded; empty otherwise.
     reasons: Vec<HealthReason>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct OperationsHealth {
+    /// `ok`, `degraded`, `unknown` or `not_evaluated`.
+    status: &'static str,
+    /// The open incident, when one exists and the read succeeded.
+    incident: Option<crate::domain::OperationsIncident>,
+}
+
+impl OperationsHealth {
+    fn not_evaluated() -> Self {
+        Self {
+            status: "not_evaluated",
+            incident: None,
+        }
+    }
+    fn unknown() -> Self {
+        Self {
+            status: "unknown",
+            incident: None,
+        }
+    }
+}
+
+async fn observe_operations(state: &AppState, deadline: tokio::time::Instant) -> OperationsHealth {
+    if !state.fence.is_active() || state.is_dry_run() {
+        return OperationsHealth::not_evaluated();
+    }
+    let Ok(epoch) = state.fence.epoch() else {
+        return OperationsHealth::not_evaluated();
+    };
+    if state
+        .observations
+        .current(Some(epoch))
+        .reconciliation
+        .is_none()
+    {
+        return OperationsHealth::not_evaluated();
+    }
+    let repo = match state.repo.clone().for_bounded_reads(deadline) {
+        Ok(repo) => repo,
+        Err(error) => {
+            tracing::warn!(%error, "operations incident health check failed");
+            return OperationsHealth::unknown();
+        }
+    };
+    match repo.open_operations_incident(&state.settings.pop).await {
+        Ok(Some(incident)) => OperationsHealth {
+            status: "degraded",
+            incident: Some(incident),
+        },
+        Ok(None) => OperationsHealth {
+            status: "ok",
+            incident: None,
+        },
+        Err(error) => {
+            tracing::warn!(%error, "operations incident health check failed");
+            OperationsHealth::unknown()
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -475,7 +539,7 @@ pub async fn health_detail(
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
     let health_pop = state.settings.pop.clone();
-    let (peers, daemon, database_reads, scrubbers, withdrawal_backlog, automation) = tokio::join!(
+    let (peers, daemon, database_reads, scrubbers, withdrawal_backlog, automation, operations) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
         // Another binary can migrate a shared database while this one is
@@ -496,7 +560,8 @@ pub async fn health_detail(
             }
         },
         tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state)),
-        super::automation::observe(&state, &principal, deadline)
+        super::automation::observe(&state, &principal, deadline),
+        tokio::time::timeout_at(deadline, observe_operations(&state, deadline))
     );
     let (applied, active_counts) = match database_reads {
         Ok(Ok((applied, counts))) => (
@@ -714,6 +779,10 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
+        operations: operations.unwrap_or_else(|_| {
+            tracing::warn!("operations incident health check timed out");
+            OperationsHealth::unknown()
+        }),
         reasons,
     }))
 }

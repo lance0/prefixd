@@ -74,8 +74,8 @@ pub use signals::{
 mod health;
 pub use health::{
     __path_health, __path_health_detail, __path_ready, ComponentHealth, DaemonHealthObservation,
-    HealthResponse, PublicHealthResponse, ReadinessResponse, ReadinessStatus, SchemaHealth,
-    SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, ready,
+    HealthResponse, OperationsHealth, PublicHealthResponse, ReadinessResponse, ReadinessStatus,
+    SchemaHealth, SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, ready,
 };
 
 mod manual_flowspec;

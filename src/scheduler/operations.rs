@@ -400,6 +400,9 @@ impl IncidentEvaluator {
                     .repo
                     .record_operations_degraded(&state.settings.pop, &causes, Some(turn.held()))
                     .await?;
+                if transition.opened || transition.updated {
+                    broadcast_incident(state, &transition.incident, "open");
+                }
                 self.note_upsert(transition, causes);
             }
             IncidentAction::Resolve(incident_id) => {
@@ -411,8 +414,10 @@ impl IncidentEvaluator {
                         Some(turn.held()),
                     )
                     .await?;
+                if let Some(incident) = resolved {
+                    broadcast_incident(state, &incident, "resolved");
+                }
                 self.note_resolved();
-                let _ = resolved;
             }
         }
         if self
@@ -431,6 +436,22 @@ impl IncidentEvaluator {
         }
         Ok(())
     }
+}
+
+fn broadcast_incident(state: &AppState, incident: &OperationsIncident, status: &str) {
+    let _ = state
+        .ws_broadcast
+        .send(crate::ws::WsMessage::OperationsIncident {
+            incident: crate::ws::OperationsIncidentEvent {
+                incident_id: incident.incident_id,
+                pop: incident.pop.clone(),
+                status: status.into(),
+                causes: incident.causes.clone(),
+                opened_at: incident.opened_at,
+                updated_at: incident.updated_at,
+                resolved_at: incident.resolved_at,
+            },
+        });
 }
 
 fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
