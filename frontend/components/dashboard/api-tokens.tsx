@@ -519,6 +519,21 @@ interface CreatedSecret {
   token: string
 }
 
+interface UnresolvedAttempt {
+  name: string
+  conflict: boolean
+}
+
+/** A coded refusal before any write from this request; an unknown outcome is not one. */
+function isDefiniteRotationRefusal(error: Error): error is ApiError {
+  return error instanceof ApiError && (
+    (error.status >= 400 && error.status < 500)
+    || error.code === "standby"
+    || error.code === "fence_lost"
+    || error.code === "shutting_down"
+  )
+}
+
 function replacementName(original: string, tokens: ApiToken[]) {
   const used = new Set(tokens.map((token) => token.name))
   const suffix = /-r(\d+)$/.exec(original)
@@ -564,6 +579,7 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
   const [confirmedNever, setConfirmedNever] = useState(false)
   const needsConfirmation = original?.expires_at && expiry === "never"
   const [uncertain, setUncertain] = useState<{ name: string; expires_at: string | null } | null>(null)
+  const [unresolved, setUnresolved] = useState<UnresolvedAttempt[]>([])
   const [collision, setCollision] = useState(false)
   const form = useRef<HTMLFormElement>(null)
   const pending = useRef(false)
@@ -626,21 +642,34 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
       }
 
       setCreated({ name, scope: response.scope, source: response.source, token: response.token })
+      setUncertain(null)
       refresh()
     } catch (e) {
       if (!form.current) return
+      const failure = e instanceof Error ? e : new Error("Failed to update the token")
 
       if (!original) {
-        setError(e instanceof Error ? apiErrorMessage(e) : "Failed to create the token")
+        setError(apiErrorMessage(failure))
 
         return
       }
 
-      if (e instanceof ApiError && e.status === 409) {
-        setCollision(true)
-        setError("This name is already used. Check the creator and rotation audit before choosing another name. Never revoke an unrelated token.")
-      } else if (e instanceof ApiError && [400, 401, 403, 404, 422].includes(e.status)) {
-        setError("Rotation refused. Check the original, your Admin session, the name and the expiry. The controller must support rotation.")
+      const prior = uncertain
+
+      if (isDefiniteRotationRefusal(failure)) {
+        const conflict = failure.status === 409
+
+        if (prior) {
+          setUncertain(null)
+          setUnresolved((attempts) => [...attempts, { name: prior.name, conflict }])
+        }
+
+        if (conflict) {
+          setCollision(true)
+          setError(prior ? null : "This name is already used. Check the creator and rotation audit before choosing another name. Never revoke an unrelated token.")
+        } else {
+          setError(apiErrorMessage(failure))
+        }
       } else {
         setUncertain(request)
       }
@@ -664,6 +693,26 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
 
   const snippets = created ? tokenSnippets(created, apiBase.trim().replace(/\/+$/, ""), bearerAdapters) : []
 
+  const unresolvedNotes = unresolved.length > 0 ? (
+    <div role="alert" className="space-y-1 rounded-md border border-warning/60 bg-warning/10 p-3 text-xs [overflow-wrap:anywhere]">
+      {unresolved.map((attempt, index) => (
+        <p key={`${attempt.name}-${index}`}>
+          {attempt.conflict ? (
+            <>
+              The earlier request for <strong>{attempt.name}</strong> probably succeeded: its name is already used and its secret is lost.
+              Confirm the token's creator and rotation audit, then revoke it if it is yours before issuing under a new name.
+            </>
+          ) : (
+            <>
+              The outcome of the earlier request for <strong>{attempt.name}</strong> is still unknown until it is checked.
+              Check the token list, creator and rotation audit.
+            </>
+          )}
+        </p>
+      ))}
+    </div>
+  ) : null
+
   return (
     <Dialog open onOpenChange={(next) => { if (!next) requestClose() }}>
       <DialogContent className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-2xl" onCloseAutoFocus={(event) => {
@@ -679,6 +728,7 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
                 Copy the token now. It is shown only once: prefixd stores only its hash, and closing this dialog clears it.
               </DialogDescription>
             </DialogHeader>
+            {unresolvedNotes}
             {original && (
               <p className="rounded-md border bg-muted/40 p-3 text-sm [overflow-wrap:anywhere]">
                 Install the new token on every client, reload each one and confirm delivery.
@@ -761,6 +811,7 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
                 <span className="font-mono">token:&lt;name&gt;</span>.
               </DialogDescription>
             </DialogHeader>}
+            {unresolvedNotes}
             <div className="space-y-1.5">
               <Label htmlFor={`${id}-name`}>{original ? "Replacement name" : "Name"}</Label>
               <Input id={`${id}-name`} value={name} disabled={isCreating || !!uncertain} onChange={(event) => {
