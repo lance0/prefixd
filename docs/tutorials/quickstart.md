@@ -94,9 +94,11 @@ never enters the container's environment, a command line or the Docker API.
 controller, and it never affects the rules the controller holds.
 
 The shipped main config enables credentials, enforced operation and
-[leased FlowSpec](../reference/configuration.md#leased-flowspec):
-if prefixd stops while rustbgpd keeps running, rustbgpd withdraws its rules
-within one lease (60 seconds by default). The sample inventory/playbooks are examples: adapt them to
+[leased FlowSpec](../reference/configuration.md#leased-flowspec). What a stopped
+controller leaves at the speaker, including the different behavior of leased
+FlowSpec and unleased blackholes, is in
+[controller stop and failure behavior](../reference/speaker-backends.md#controller-stop-and-failure-behavior).
+The sample inventory/playbooks are examples: adapt them to
 your network before sending real attack events. A healthy local API or speaker
 is not proof of a BGP session or router enforcement.
 
@@ -373,12 +375,10 @@ withdrawn, not announced. The first pass logs each re-announced FlowSpec rule:
 - **rustbgpd:** `repairing local announcement` with `reason` `missing`, once
   per rule. A restart of only the controller logs `re-adding leased FlowSpec
   rule` with `reason` `lease re-add` instead, for each rule rustbgpd still
-  holds. With the shipped [leased FlowSpec](../reference/configuration.md#leased-flowspec),
-  a controller that stops while rustbgpd keeps running lets its rules lapse
-  within one lease, 60 seconds by default.
+  holds. What a controller stop leaves at the speaker is in
+  [controller stop and failure behavior](../reference/speaker-backends.md#controller-stop-and-failure-behavior).
 - **GoBGP:** `repairing local announcement` with `reason` `missing`, once per
-  rule. That is expected after a speaker restart. GoBGP keeps no rule across
-  its own restart, and keeps every rule while only the controller is stopped.
+  rule. That is expected after a speaker restart.
 
 To replace only the controller and keep the speaker's sessions and rules, see
 [controller restart](../how-to/upgrading.md#controller-restart).
@@ -403,10 +403,9 @@ nginx serves HTTP/WebSocket on port 80. The selected speaker publishes BGP port
 179; Prometheus publishes 9091 and Grafana 3001 on host loopback only. PostgreSQL,
 controller HTTP and speaker management are not published separately. Public
 application proxies block metrics. Use HTTPS at the public ingress for a
-remote deployment. The running controller enforces TTLs. With the shipped
-rustbgpd configuration, stopping it lets its rules lapse within one lease, 60
-seconds by default. With GoBGP, or with `leased_flowspec: false`, stopping it
-alone does not expire rules.
+remote deployment. The running controller enforces TTLs. For what a controller
+stop, crash loop, PostgreSQL outage or speaker restart leaves at the speaker,
+see [controller stop and failure behavior](../reference/speaker-backends.md#controller-stop-and-failure-behavior).
 
 ### Host ports
 

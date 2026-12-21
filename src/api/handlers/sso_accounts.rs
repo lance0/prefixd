@@ -2,8 +2,8 @@
 //! holds personal data, so unlike `GET /v1/operators` no API token, mTLS client
 //! or `none` mode can read it.
 
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::{Path, State},
     http::StatusCode,
 };

@@ -1,5 +1,5 @@
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::{ConnectInfo, Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -692,13 +692,9 @@ pub async fn update_notification_preferences(
     }
     for evt in &prefs.muted_events {
         if evt.as_str() == crate::alerting::REMOVED_ESCALATED_EVENT {
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "errors": [crate::alerting::REMOVED_ESCALATED_MUTE_ERROR],
-                })),
-            )
-                .into_response());
+            return Ok(super::configuration::validation_failed(vec![
+                crate::alerting::REMOVED_ESCALATED_MUTE_ERROR.into(),
+            ]));
         }
         if !crate::alerting::AlertEventType::ALL_STRINGS.contains(&evt.as_str())
             && !matches!(

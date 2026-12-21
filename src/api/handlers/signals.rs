@@ -1,5 +1,5 @@
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -20,7 +20,7 @@ use crate::api::auth::{
 use crate::auth::AuthSession;
 use crate::db::ListParams;
 use crate::domain::{AttackEventInput, AttackVector, validate_confidence};
-use crate::error::PrefixdError;
+use crate::error::{ApiErrorCode, PrefixdError};
 
 use super::{
     AnnouncementOutcome, AppError, ErrorResponse, EventResponse, EventRuleOutcome, UnbanSelection,
@@ -286,6 +286,9 @@ pub struct AlertmanagerAlertResult {
     /// Error message (if processing failed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable machine-readable error code when this alert failed; omitted on success.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<ApiErrorCode>,
     /// Unmet thresholds for `awaiting_corroboration` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -405,19 +408,22 @@ async fn ingest_alertmanager_inner(
     let grant = authorize_ingest(&principal, "alertmanager").map_err(AppError)?;
 
     // Parse body as JSON — return 400 for malformed payloads
-    let payload: AlertmanagerWebhookPayload = serde_json::from_slice(&body).map_err(|e| {
+    let malformed = |reason: String| {
         AppError(PrefixdError::InvalidRequest(format!(
-            "malformed Alertmanager payload: {}",
-            e
+            "malformed Alertmanager payload: {reason}"
         )))
-    })?;
+    };
+    // A duplicate member at any depth, such as a second `status`, is refused
+    // rather than letting the last one decide between firing and resolved.
+    let raw = crate::api::error::unique_json(&body).map_err(malformed)?;
+    let payload: AlertmanagerWebhookPayload =
+        crate::api::error::decode_value(&raw).map_err(malformed)?;
 
     // Validate version
     if payload.version != "4" {
-        return Err(AppError(PrefixdError::InvalidRequest(format!(
-            "unsupported Alertmanager webhook version: '{}', expected '4'",
-            payload.version
-        ))));
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "unsupported Alertmanager webhook version, expected '4'".into(),
+        )));
     }
 
     // Validate alerts array is not empty
@@ -435,13 +441,14 @@ async fn ingest_alertmanager_inner(
     let mut retry = false;
 
     for (index, alert) in payload.alerts.into_iter().enumerate() {
-        match process_alertmanager_alert(&state, &grant, &alert, index, &mut retry).await {
+        match process_alertmanager_alert(&state, &grant, &alert, index).await {
             Ok(result) => {
                 processed += 1;
                 results.push(result);
             }
-            Err(message) => {
+            Err(AlertError { code, message }) => {
                 failed += 1;
+                retry |= code.status().is_server_error();
                 results.push(AlertmanagerAlertResult {
                     announcement_outcome: None,
                     index,
@@ -449,6 +456,7 @@ async fn ingest_alertmanager_inner(
                     event_id: None,
                     mitigation_id: None,
                     error: Some(message),
+                    code: Some(code),
                     reason: None,
                     warning: None,
                 });
@@ -477,22 +485,47 @@ async fn ingest_alertmanager_inner(
     ))
 }
 
-/// Return the processed alert or its public error message.
+/// One failed alert's stable code and public message.
+struct AlertError {
+    code: ApiErrorCode,
+    message: String,
+}
+
+impl AlertError {
+    fn validation(message: impl Into<String>) -> Self {
+        Self {
+            code: ApiErrorCode::ValidationFailed,
+            message: message.into(),
+        }
+    }
+
+    fn from_error(error: PrefixdError) -> Self {
+        Self {
+            code: error.code(),
+            message: error.public_message(),
+        }
+    }
+}
+
+/// Return the processed alert or its coded error.
 async fn process_alertmanager_alert(
     state: &Arc<AppState>,
     grant: &SourceGrant,
     alert: &AlertmanagerAlert,
     index: usize,
-    retry: &mut bool,
-) -> Result<AlertmanagerAlertResult, String> {
-    let vector_str = extract_vector(&alert.labels)
-        .ok_or("missing vector: neither labels.vector nor labels.alertname present")?;
+) -> Result<AlertmanagerAlertResult, AlertError> {
+    let vector_str = extract_vector(&alert.labels).ok_or_else(|| {
+        AlertError::validation("missing vector: neither labels.vector nor labels.alertname present")
+    })?;
     let vector: AttackVector = vector_str.parse().unwrap_or(AttackVector::Unknown);
 
-    let victim_ip = extract_victim_ip(&alert.labels)
-        .ok_or("missing victim_ip: neither labels.victim_ip nor labels.instance present")?;
+    let victim_ip = extract_victim_ip(&alert.labels).ok_or_else(|| {
+        AlertError::validation(
+            "missing victim_ip: neither labels.victim_ip nor labels.instance present",
+        )
+    })?;
     if victim_ip.parse::<IpAddr>().is_err() {
-        return Err(format!("invalid IP address: '{victim_ip}'"));
+        return Err(AlertError::validation("invalid IP address in victim_ip"));
     }
 
     // Extract optional fields
@@ -511,7 +544,9 @@ async fn process_alertmanager_alert(
     // Source ports matter only for a ban; a bad annotation never blocks an unban.
     let top_src_ports = match alert.annotations.get("top_src_ports") {
         Some(raw) if action == "ban" => Some(parse_port_list(raw).ok_or_else(|| {
-            format!("invalid annotations.top_src_ports: '{raw}' (expected comma-separated ports)")
+            AlertError::validation(
+                "invalid annotations.top_src_ports (expected comma-separated ports)",
+            )
         })?),
         _ => None,
     };
@@ -520,13 +555,15 @@ async fn process_alertmanager_alert(
         .fingerprint
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .ok_or("fingerprint is required and must not be blank")?;
+        .ok_or_else(|| AlertError::validation("fingerprint is required and must not be blank"))?;
     let timestamp = alert
         .starts_at
         .as_deref()
         .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
         .map(|timestamp| timestamp.with_timezone(&Utc))
-        .ok_or("startsAt is required and must be an RFC3339 timestamp")?;
+        .ok_or_else(|| {
+            AlertError::validation("startsAt is required and must be an RFC3339 timestamp")
+        })?;
     // One identity for firing/resolved, independent of timestamp spelling.
     let external_event_id = format!(
         "{fingerprint}:{}",
@@ -565,13 +602,13 @@ async fn process_alertmanager_alert(
                     event_id: Some(resp.event_id),
                     mitigation_id: resp.mitigation_id,
                     error: None,
+                    code: None,
                     reason: resp.reason,
                     warning: resp.warning,
                 }),
                 Err(AppError(e)) => {
-                    *retry |= e.status_code().is_server_error();
                     super::log_database_error(&e, "alertmanager alert");
-                    Err(e.public_message())
+                    Err(AlertError::from_error(e))
                 }
             }
         }
@@ -583,6 +620,7 @@ async fn process_alertmanager_alert(
                 event_id: Some(resp.event_id),
                 mitigation_id: resp.mitigation_id,
                 error: None,
+                code: None,
                 reason: resp.reason,
                 warning: resp.warning,
             }),
@@ -593,13 +631,13 @@ async fn process_alertmanager_alert(
                 event_id: None,
                 mitigation_id: None,
                 error: None,
+                code: None,
                 reason: None,
                 warning: None,
             }),
             Err(AppError(e)) => {
-                *retry |= e.status_code().is_server_error();
                 super::log_database_error(&e, "alertmanager alert");
-                Err(e.public_message())
+                Err(AlertError::from_error(e))
             }
         },
     }
@@ -849,13 +887,15 @@ async fn ingest_fastnetmon_inner(
     // Keep the payload as sent for `raw_details`: the typed parse drops every
     // field the adapter does not model. The body is the detector's JSON only,
     // under the request body cap; headers, and so credentials, are not in it.
-    let malformed = |e: serde_json::Error| {
+    let malformed = |reason: String| {
         AppError(PrefixdError::InvalidRequest(format!(
-            "malformed FastNetMon payload: {e}"
+            "malformed FastNetMon payload: {reason}"
         )))
     };
-    let raw: serde_json::Value = serde_json::from_slice(&body).map_err(malformed)?;
-    let payload: FastNetMonPayload = FastNetMonPayload::deserialize(&raw).map_err(malformed)?;
+    // A duplicate member at any depth, such as a second `action`, is refused
+    // rather than letting the last one decide between ban and unban.
+    let raw = crate::api::error::unique_json(&body).map_err(malformed)?;
+    let payload: FastNetMonPayload = crate::api::error::decode_value(&raw).map_err(malformed)?;
     // A host alert is `fastnetmon`; any other scope is a hostgroup alert,
     // which has its own source so prefix authority stays separate (ADR 034 §12).
     let claimed = match payload.alert_scope.as_deref() {
@@ -868,10 +908,10 @@ async fn ingest_fastnetmon_inner(
         Some("hostgroup") => {
             return ingest_fastnetmon_hostgroup(state, &grant, payload, raw).await;
         }
-        Some(other) => {
-            return Err(AppError(PrefixdError::InvalidRequest(format!(
-                "unsupported alert_scope {other:?}; prefixd maps host alerts and FastNetMon Advanced total-hostgroup alerts (\"hostgroup\")"
-            ))));
+        Some(_) => {
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "unsupported alert_scope; prefixd maps host alerts and FastNetMon Advanced total-hostgroup alerts (\"hostgroup\")".into(),
+            )));
         }
     }
 
@@ -884,9 +924,9 @@ async fn ingest_fastnetmon_inner(
 
     // Validate IP address
     if ip.parse::<IpAddr>().is_err() {
-        return Err(AppError(PrefixdError::InvalidRequest(format!(
-            "invalid IP address: '{ip}'"
-        ))));
+        return Err(AppError(PrefixdError::InvalidRequest(
+            "ip: invalid IP address".into(),
+        )));
     }
 
     if payload.action.is_empty() {
@@ -980,15 +1020,15 @@ fn classify_fastnetmon_hostgroup(
     ]) {
         *value = match counter {
             Some(count) if count >= 0 => count,
-            Some(count) => return Err(malformed(format!("{name} is negative ({count})"))),
+            Some(_) => return Err(malformed(format!("{name} is negative"))),
             None => return Err(malformed(format!("{name} is required"))),
         };
     }
     let [_, tcp, syn, _] = counters;
     if syn > tcp {
-        return Err(malformed(format!(
-            "incoming_syn_tcp_pps ({syn}) exceeds incoming_tcp_pps ({tcp})"
-        )));
+        return Err(malformed(
+            "incoming_syn_tcp_pps exceeds incoming_tcp_pps".into(),
+        ));
     }
     Ok(classify_fastnetmon_vector(details))
 }
@@ -1016,12 +1056,11 @@ fn fastnetmon_hostgroup_network(networks: Option<&[String]>) -> Result<String, P
     };
     match network.parse::<ipnet::IpNet>() {
         Ok(prefix) if prefix.prefix_len() < prefix.max_prefix_len() => Ok(network.clone()),
-        Ok(_) => Err(invalid(format!(
-            "hostgroup network {network:?} is a single address; a total hostgroup maps only to a prefix event"
-        ))),
-        Err(_) => Err(invalid(format!(
-            "hostgroup network {network:?} is not a CIDR prefix"
-        ))),
+        Ok(_) => Err(invalid(
+            "hostgroup_networks[0] is a single address; a total hostgroup maps only to a prefix event"
+                .into(),
+        )),
+        Err(_) => Err(invalid("hostgroup_networks[0] is not a CIDR prefix".into())),
     }
 }
 
@@ -1140,6 +1179,9 @@ pub struct WebhookEventResult {
     pub mitigation_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Stable machine-readable error code when this event failed; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<ApiErrorCode>,
     /// Unmet thresholds for `awaiting_corroboration` only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1154,6 +1196,32 @@ pub struct WebhookResponse {
     pub processed: u32,
     pub failed: u32,
     pub results: Vec<WebhookEventResult>,
+}
+
+/// Do not echo submitted values or mapping expressions.
+fn mapping_failure(error: &crate::correlation::MapError) -> (ApiErrorCode, String) {
+    use crate::correlation::MapError;
+    match error {
+        MapError::InvalidIp(_) => (
+            ApiErrorCode::ValidationFailed,
+            "invalid IP address in victim_ip".into(),
+        ),
+        MapError::InvalidTimestamp(_) => (
+            ApiErrorCode::ValidationFailed,
+            "invalid timestamp in payload".into(),
+        ),
+        MapError::MissingRequired(_)
+        | MapError::WrongType { .. }
+        | MapError::InvalidValue { .. } => (ApiErrorCode::ValidationFailed, error.to_string()),
+        MapError::InvalidPath { .. }
+        | MapError::InvalidRegex { .. }
+        | MapError::InvalidMultiplier { .. }
+        | MapError::UnsupportedTransformField(_)
+        | MapError::TransformTypeMismatch { .. } => (
+            ApiErrorCode::ConfigInvalid,
+            "invalid webhook mapping configuration".into(),
+        ),
+    }
 }
 
 /// Ingest signals from a generic configured webhook adapter
@@ -1251,9 +1319,10 @@ async fn ingest_webhook_inner(
     };
 
     // Parse body
-    let payload: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
+    // A duplicate member is refused: the mapping must not pick the last one.
+    let payload = crate::api::error::unique_json(&body).map_err(|reason| {
         AppError(PrefixdError::InvalidRequest(format!(
-            "malformed JSON payload: {e}"
+            "malformed JSON payload: {reason}"
         )))
     })?;
 
@@ -1307,6 +1376,7 @@ async fn ingest_webhook_inner(
         match mapped_event {
             Err(e) => {
                 failed += 1;
+                let (code, message) = mapping_failure(&e);
                 results.push(WebhookEventResult {
                     rules: Vec::new(),
                     announcement_outcome: None,
@@ -1314,7 +1384,8 @@ async fn ingest_webhook_inner(
                     status: "error".into(),
                     event_id: None,
                     mitigation_id: None,
-                    error: Some(e.to_string()),
+                    error: Some(message),
+                    code: Some(code),
                     reason: None,
                     warning: None,
                 });
@@ -1333,6 +1404,7 @@ async fn ingest_webhook_inner(
                          fields.source_id to resolve to an ID",
                         adapter.name
                     )),
+                    code: Some(ApiErrorCode::ValidationFailed),
                     reason: None,
                     warning: None,
                 });
@@ -1349,6 +1421,7 @@ async fn ingest_webhook_inner(
                             event_id: Some(resp.event_id),
                             mitigation_id: resp.mitigation_id,
                             error: None,
+                            code: None,
                             reason: resp.reason,
                             warning: resp.warning,
                         });
@@ -1365,6 +1438,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
+                            code: Some(e.code()),
                             reason: None,
                             warning: None,
                         });
@@ -1388,6 +1462,7 @@ async fn ingest_webhook_inner(
                             event_id: Some(resp.event_id),
                             mitigation_id: resp.mitigation_id,
                             error: None,
+                            code: None,
                             reason: resp.reason,
                             warning: resp.warning,
                         });
@@ -1402,6 +1477,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: None,
+                            code: None,
                             reason: None,
                             warning: None,
                         });
@@ -1418,6 +1494,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
+                            code: Some(e.code()),
                             reason: None,
                             warning: None,
                         });
@@ -1510,7 +1587,7 @@ pub struct CorroboratorResponse {
 pub async fn ingest_corroborator(
     State(state): State<Arc<AppState>>,
     IngestPrincipal(principal): IngestPrincipal,
-    Json(input): Json<CorroboratorInput>,
+    crate::api::error::UniqueJson(input): crate::api::error::UniqueJson<CorroboratorInput>,
 ) -> impl IntoResponse {
     require_ingest(&principal).map_err(AppError)?;
     if input.source.len() > super::MAX_STRING_LEN {
@@ -2416,6 +2493,113 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(classify_fastnetmon_vector(&details), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn alertmanager_item_errors_map_to_api_codes() {
+        use super::AlertError;
+        use crate::error::{ApiErrorCode, GuardrailError, PrefixdError};
+
+        assert_eq!(
+            AlertError::validation("missing vector").code,
+            ApiErrorCode::ValidationFailed
+        );
+        for (error, expected) in [
+            (
+                PrefixdError::GuardrailViolation(GuardrailError::Safelisted {
+                    ip: "203.0.113.10".into(),
+                }),
+                ApiErrorCode::Safelisted,
+            ),
+            (
+                PrefixdError::StorageUnavailable,
+                ApiErrorCode::StorageUnavailable,
+            ),
+            (
+                PrefixdError::WithdrawalIncomplete("pending".into()),
+                ApiErrorCode::WithdrawalIncomplete,
+            ),
+        ] {
+            let message = error.public_message();
+            let mapped = AlertError::from_error(error);
+            assert_eq!(mapped.code, expected, "{message}");
+            assert_eq!(mapped.message, message);
+        }
+    }
+
+    #[test]
+    fn webhook_mapping_errors_map_to_api_codes() {
+        use super::mapping_failure;
+        use crate::correlation::MapError;
+        use crate::error::ApiErrorCode;
+
+        let cases = [
+            (
+                MapError::MissingRequired("victim_ip"),
+                ApiErrorCode::ValidationFailed,
+            ),
+            (
+                MapError::WrongType {
+                    field: "victim_ip",
+                    expected: "string",
+                },
+                ApiErrorCode::ValidationFailed,
+            ),
+            (
+                MapError::InvalidIp("not-an-ip".into()),
+                ApiErrorCode::ValidationFailed,
+            ),
+            (
+                MapError::InvalidTimestamp("bad".into()),
+                ApiErrorCode::ValidationFailed,
+            ),
+            (
+                MapError::InvalidValue {
+                    field: "action",
+                    expected: "\"ban\" or \"unban\"",
+                },
+                ApiErrorCode::ValidationFailed,
+            ),
+            (
+                MapError::InvalidPath {
+                    field: "victim_ip".into(),
+                    path: "$[".into(),
+                    source: serde_json_path::JsonPath::parse("$[").unwrap_err(),
+                },
+                ApiErrorCode::ConfigInvalid,
+            ),
+            (
+                MapError::InvalidRegex {
+                    field: "vector".into(),
+                    pattern: "[".into(),
+                    source: regex::Error::Syntax("invalid character class".into()),
+                },
+                ApiErrorCode::ConfigInvalid,
+            ),
+            (
+                MapError::InvalidMultiplier {
+                    field: "bps".into(),
+                    value: f64::INFINITY,
+                },
+                ApiErrorCode::ConfigInvalid,
+            ),
+            (
+                MapError::UnsupportedTransformField("other".into()),
+                ApiErrorCode::ConfigInvalid,
+            ),
+            (
+                MapError::TransformTypeMismatch {
+                    field: "bps".into(),
+                    variant: "regex_extract",
+                    expected: "numeric",
+                },
+                ApiErrorCode::ConfigInvalid,
+            ),
+        ];
+        for (error, expected) in cases {
+            let message = error.to_string();
+            assert_eq!(mapping_failure(&error).0, expected, "{message}");
         }
     }
 }

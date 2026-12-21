@@ -3,12 +3,12 @@ use super::{WithdrawalPendingResponse, complete_withdrawal, storage_error, withd
 use crate::{
     AppState,
     domain::{Mitigation, WithdrawalRequest, persist_withdrawal_at},
-    error::PrefixdError,
+    error::{ApiErrorCode, PrefixdError},
     fence::Turn,
 };
 use axum::{
     Json,
-    extract::{MatchedPath, Request},
+    extract::{FromRequest, MatchedPath, Request},
     http::{StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -56,14 +56,34 @@ pub struct WithdrawalError {
     /// `not_saved` applies to this attempt only. `unknown` requires a fresh read.
     #[schema(inline)]
     withdrawal: Failure,
-    code: &'static str,
+    code: ApiErrorCode,
     error: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     retry_after_seconds: Option<u32>,
 }
 
 impl WithdrawalError {
-    fn refused(status: StatusCode, code: &'static str, error: &'static str) -> Self {
+    fn rejection(rejection: &axum::extract::rejection::JsonRejection) -> Self {
+        use axum::extract::rejection::JsonRejection;
+        let status = rejection.status();
+        let code = match rejection {
+            JsonRejection::JsonDataError(_) => ApiErrorCode::InvalidBody,
+            JsonRejection::JsonSyntaxError(_) => ApiErrorCode::MalformedJson,
+            JsonRejection::MissingJsonContentType(_) => ApiErrorCode::UnsupportedMediaType,
+            _ => crate::api::error::status_fallback(status).0,
+        };
+        Self::refused(
+            status,
+            code,
+            "Invalid withdrawal request. No withdrawal saved.",
+        )
+    }
+
+    fn refused(status: StatusCode, code: ApiErrorCode, error: &'static str) -> Self {
+        debug_assert!(
+            code.allows_status(status),
+            "withdrawal code {code:?} does not allow status {status}"
+        );
         Self {
             status,
             withdrawal: Failure::NotSaved,
@@ -76,19 +96,57 @@ impl WithdrawalError {
     pub(super) fn reason() -> Self {
         Self::refused(
             StatusCode::BAD_REQUEST,
-            "invalid_reason",
+            ApiErrorCode::InvalidReason,
             "invalid request: reason must contain text and be at most 1024 UTF-8 bytes",
         )
     }
 
-    fn unknown(status: StatusCode, error: &'static str) -> Self {
+    fn unknown(status: StatusCode, code: ApiErrorCode, error: &'static str) -> Self {
+        debug_assert!(
+            code.allows_status(status),
+            "withdrawal code {code:?} does not allow status {status}"
+        );
         Self {
             status,
             withdrawal: Failure::Unknown,
-            code: "withdrawal_unknown",
+            code,
             error,
             retry_after_seconds: None,
         }
+    }
+}
+
+/// Map one withdrawal failure to the stable code of its typed cause. Routing
+/// safety lives in the `withdrawal` field: only an initial COMMIT reply we
+/// could not confirm is `unknown`; every other failure here saved nothing.
+fn failure(error: PrefixdError) -> WithdrawalError {
+    let status = error.status_code();
+    match error {
+        PrefixdError::WithdrawalCommitUnknown(_) => WithdrawalError::unknown(
+            status,
+            ApiErrorCode::WithdrawalUnknown,
+            "Withdrawal commit was not confirmed. Check the mitigation's pending withdrawal and audit before retrying. Do not recreate the rule.",
+        ),
+        PrefixdError::Standby => WithdrawalError::refused(
+            status,
+            ApiErrorCode::Standby,
+            "Controller lost ownership. This request saved no withdrawal.",
+        ),
+        PrefixdError::FenceLost => WithdrawalError::refused(
+            status,
+            ApiErrorCode::FenceLost,
+            "Controller lost ownership. This request saved no withdrawal.",
+        ),
+        PrefixdError::Conflict { cause, .. } => WithdrawalError::refused(
+            status,
+            cause.code(),
+            "Mitigation or ownership changed. This request saved no withdrawal.",
+        ),
+        error => WithdrawalError::refused(
+            status,
+            error.code(),
+            "This request saved no withdrawal and sent no delete. Check the mitigation before retrying.",
+        ),
     }
 }
 
@@ -101,9 +159,96 @@ impl IntoResponse for WithdrawalError {
     }
 }
 
+/// Typed JSON extractor for the operator withdrawal routes. A rejection keeps
+/// the withdrawal error envelope and names its cause: syntax, schema and
+/// missing content type are distinct codes instead of the status fallback.
+pub struct WithdrawalJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for WithdrawalJson<T>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = WithdrawalError;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(request, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(WithdrawalError::rejection(&rejection)),
+        }
+    }
+}
+
+/// Rewrite a refusal that never reached a classified handler answer. The
+/// outcome comes from the status: a 5xx other than 503 may have replaced a
+/// handler's answer after a mutation, so it stays `unknown`.
+fn withdrawal_refusal(
+    status: StatusCode,
+    embedded: Option<ApiErrorCode>,
+    retry_after_seconds: Option<u32>,
+) -> WithdrawalError {
+    if status.is_server_error() && status != StatusCode::SERVICE_UNAVAILABLE {
+        let code = if status == StatusCode::INTERNAL_SERVER_ERROR {
+            ApiErrorCode::MutationOutcomeUnknown
+        } else {
+            embedded.unwrap_or_else(|| crate::api::error::status_fallback(status).0)
+        };
+        return WithdrawalError::unknown(
+            status,
+            code,
+            "Withdrawal outcome unknown. Check the mitigation and audit before retrying.",
+        );
+    }
+    if embedded == Some(ApiErrorCode::WithdrawalUnknown) {
+        return WithdrawalError::unknown(
+            status,
+            ApiErrorCode::WithdrawalUnknown,
+            "Withdrawal outcome unknown. Check the mitigation and audit before retrying.",
+        );
+    }
+    // Every other 503 here becomes `not_saved`, so it must come from a gate
+    // that runs before any withdrawal write: the fence, standby, draining,
+    // binding, auth lookups or storage before the handler. A code that means
+    // the withdrawal was possibly saved must never be mapped to `not_saved`;
+    // classify it in `failure` or above instead.
+    debug_assert!(
+        status != StatusCode::SERVICE_UNAVAILABLE
+            || matches!(
+                embedded,
+                None | Some(
+                    ApiErrorCode::Unavailable
+                        | ApiErrorCode::Standby
+                        | ApiErrorCode::FenceLost
+                        | ApiErrorCode::ShuttingDown
+                        | ApiErrorCode::LookupUnavailable
+                        | ApiErrorCode::StorageUnavailable
+                )
+            ),
+        "unclassified withdrawal 503 code {embedded:?} could mean possibly saved"
+    );
+    let message = match status {
+        StatusCode::UNAUTHORIZED => "Authentication required. No withdrawal saved.",
+        StatusCode::FORBIDDEN => "Withdrawal not permitted. No withdrawal saved.",
+        StatusCode::SERVICE_UNAVAILABLE => {
+            "Controller unavailable (standby or service failure). This request saved no withdrawal."
+        }
+        StatusCode::CONFLICT => "Speaker ownership unavailable. This request saved no withdrawal.",
+        StatusCode::TOO_MANY_REQUESTS => "Rate limited. No withdrawal saved.",
+        _ => "Invalid withdrawal request. No withdrawal saved.",
+    };
+    let code = embedded.unwrap_or_else(|| crate::api::error::status_fallback(status).0);
+    let mut error = WithdrawalError::refused(status, code, message);
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        error.retry_after_seconds = retry_after_seconds;
+    }
+    error
+}
+
 // Extractors, session middleware and the standby gate can refuse a request
-// before the handler runs. Never forward arbitrary rejection text or strip
-// headers such as Retry-After, Set-Cookie and the CORS policy.
+// before the handler runs. This middleware sits inside the shared `/v1` error
+// boundary, which leaves the JSON written here untouched. Never forward
+// arbitrary rejection text or strip headers such as Retry-After, Set-Cookie
+// and the CORS policy.
 pub(in crate::api) async fn withdrawal_errors(request: Request, next: Next) -> Response {
     let operator = matches!(
         request
@@ -112,57 +257,24 @@ pub(in crate::api) async fn withdrawal_errors(request: Request, next: Next) -> R
             .map(MatchedPath::as_str),
         Some("/v1/mitigations/{id}/withdraw" | "/v1/mitigations/withdraw")
     );
-    let mut response = next.run(request).await;
+    let response = next.run(request).await;
     let status = response.status();
     if !operator || status.is_success() || response.extensions().get::<Classified>().is_some() {
         return response;
     }
-    let error = match status {
-        StatusCode::UNAUTHORIZED => WithdrawalError::refused(
-            status,
-            "unauthorized",
-            "Authentication required. No withdrawal saved.",
-        ),
-        StatusCode::FORBIDDEN => WithdrawalError::refused(
-            status,
-            "forbidden",
-            "Withdrawal not permitted. No withdrawal saved.",
-        ),
-        StatusCode::SERVICE_UNAVAILABLE => WithdrawalError::refused(
-            status,
-            "unavailable",
-            "Controller unavailable (standby or service failure). This request saved no withdrawal.",
-        ),
-        StatusCode::CONFLICT => WithdrawalError::refused(
-            status,
-            "conflict",
-            "Speaker ownership unavailable. This request saved no withdrawal.",
-        ),
-        StatusCode::TOO_MANY_REQUESTS => WithdrawalError {
-            retry_after_seconds: response
-                .extensions()
-                .get::<crate::api::ratelimit::RetryAfterSeconds>()
-                .map(|delay| delay.0),
-            ..WithdrawalError::refused(status, "rate_limited", "Rate limited. No withdrawal saved.")
-        },
-        // A session error can also replace the response after the handler ran.
-        s if s.is_server_error() => WithdrawalError::unknown(
-            status,
-            "Withdrawal outcome unknown. Check the mitigation and audit before retrying.",
-        ),
-        _ => WithdrawalError::refused(
-            status,
-            "invalid_request",
-            "Invalid withdrawal request. No withdrawal saved.",
-        ),
-    };
-    response.headers_mut().remove(header::CONTENT_LENGTH);
-    response.headers_mut().insert(
+    let (mut parts, _) = response.into_parts();
+    let embedded = parts.extensions.get::<ApiErrorCode>().copied();
+    let retry_after_seconds = parts
+        .extensions
+        .get::<crate::api::ratelimit::RetryAfterSeconds>()
+        .map(|delay| delay.0);
+    let error = withdrawal_refusal(status, embedded, retry_after_seconds);
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/json"),
     );
-    *response.body_mut() = Json(error).into_response().into_body();
-    response
+    Response::from_parts(parts, Json(error).into_response().into_body())
 }
 
 type Answer = Result<(Mitigation, Option<WithdrawalPendingResponse>), WithdrawalError>;
@@ -186,27 +298,7 @@ pub(super) async fn withdraw_one(
         } else if status == StatusCode::CONFLICT {
             tracing::warn!(mitigation_id = %id, %status, %error, "withdrawal refused");
         }
-        match error {
-            PrefixdError::WithdrawalCommitUnknown(_) => WithdrawalError::unknown(
-                status,
-                "Withdrawal commit was not confirmed. Check the mitigation's pending withdrawal and audit before retrying. Do not recreate the rule.",
-            ),
-            PrefixdError::Standby | PrefixdError::FenceLost => WithdrawalError::refused(
-                status,
-                "standby",
-                "Controller lost ownership. This request saved no withdrawal.",
-            ),
-            PrefixdError::Conflict { .. } => WithdrawalError::refused(
-                status,
-                "conflict",
-                "Mitigation or ownership changed. This request saved no withdrawal.",
-            ),
-            _ => WithdrawalError::refused(
-                status,
-                "withdrawal_not_saved",
-                "This request saved no withdrawal and sent no delete. Check the mitigation before retrying.",
-            ),
-        }
+        failure(error)
     };
     turn.ensure().map_err(failed)?;
     let _guard = state.mitigation_lock.lock().await;
@@ -217,21 +309,21 @@ pub(super) async fn withdraw_one(
     let row = found.map_err(failed)?.ok_or_else(|| {
         WithdrawalError::refused(
             StatusCode::NOT_FOUND,
-            "not_found",
+            ApiErrorCode::NotFound,
             "Mitigation not found. No withdrawal saved.",
         )
     })?;
     if row.pop != state.settings.pop {
         return Err(WithdrawalError::refused(
             StatusCode::CONFLICT,
-            "wrong_pop",
+            ApiErrorCode::ConflictWrongPop,
             "Mitigation belongs to another POP. No withdrawal saved.",
         ));
     }
     if !row.is_active() {
         return Err(WithdrawalError::refused(
             StatusCode::BAD_REQUEST,
-            "not_active",
+            ApiErrorCode::MitigationNotActive,
             "Mitigation is not active. No withdrawal saved.",
         ));
     }
@@ -294,12 +386,12 @@ pub enum BulkWithdrawResult {
     },
     NotSaved {
         mitigation_id: Uuid,
-        code: &'static str,
+        code: ApiErrorCode,
         error: &'static str,
     },
     Unknown {
         mitigation_id: Uuid,
-        code: &'static str,
+        code: ApiErrorCode,
         error: &'static str,
     },
 }
@@ -356,5 +448,331 @@ impl BulkWithdrawResponse {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::create_test_router;
+    use crate::bgp::MockAnnouncer;
+    use crate::config::{AuthMode, BgpMode, Inventory, Playbooks, Settings, parse_yaml};
+    use crate::db::MockRepository;
+    use crate::domain::TokenScope;
+    use crate::error::ConflictCause;
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{HeaderMap, Request as HttpRequest, header};
+    use serde_json::Value;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    fn assert_outcome(
+        error: WithdrawalError,
+        status: StatusCode,
+        code: ApiErrorCode,
+        withdrawal: &str,
+    ) -> Value {
+        let value = serde_json::to_value(&error).unwrap();
+        assert_eq!(error.status, status, "{value}");
+        assert_eq!(value["code"], serde_json::to_value(code).unwrap());
+        assert_eq!(value["withdrawal"], withdrawal);
+        assert!(value.get("status").is_none(), "{value}");
+        assert!(code.allows_status(status), "{code:?} {status}");
+        value
+    }
+
+    #[test]
+    fn withdrawal_failures_map_to_typed_codes_and_safety_outcomes() {
+        for (error, status, code, withdrawal) in [
+            (
+                WithdrawalError::reason(),
+                StatusCode::BAD_REQUEST,
+                ApiErrorCode::InvalidReason,
+                "not_saved",
+            ),
+            (
+                failure(PrefixdError::Standby),
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiErrorCode::Standby,
+                "not_saved",
+            ),
+            (
+                failure(PrefixdError::FenceLost),
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiErrorCode::FenceLost,
+                "not_saved",
+            ),
+            (
+                failure(PrefixdError::WithdrawalCommitUnknown(
+                    sqlx::Error::Protocol("withdrawal-secret".into()),
+                )),
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiErrorCode::WithdrawalUnknown,
+                "unknown",
+            ),
+            (
+                failure(super::super::storage_error(
+                    PrefixdError::DatabaseBudgetExceeded,
+                    "test withdrawal",
+                )),
+                StatusCode::SERVICE_UNAVAILABLE,
+                ApiErrorCode::StorageUnavailable,
+                "not_saved",
+            ),
+            (
+                failure(super::super::storage_error(
+                    PrefixdError::Database(sqlx::Error::Decode("bad row".into())),
+                    "test withdrawal",
+                )),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ApiErrorCode::InternalError,
+                "not_saved",
+            ),
+            (
+                failure(PrefixdError::InvalidRequest("bad".into())),
+                StatusCode::BAD_REQUEST,
+                ApiErrorCode::ValidationFailed,
+                "not_saved",
+            ),
+        ] {
+            let value = assert_outcome(error, status, code, withdrawal);
+            assert!(!value.to_string().contains("withdrawal-secret"), "{value}");
+            assert!(!value.to_string().contains("bad row"), "{value}");
+        }
+        for cause in [ConflictCause::WrongPop, ConflictCause::WithdrawalState] {
+            let error = failure(PrefixdError::conflict(cause, "changed"));
+            let value = assert_outcome(error, StatusCode::CONFLICT, cause.code(), "not_saved");
+            assert!(!value["error"].as_str().unwrap().is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn withdrawal_middleware_refusals_use_codes_and_safety_fields() {
+        use ApiErrorCode as Code;
+        for (status, embedded, code, outcome) in [
+            (
+                StatusCode::UNAUTHORIZED,
+                None,
+                Code::AuthenticationRequired,
+                "not_saved",
+            ),
+            (StatusCode::FORBIDDEN, None, Code::Forbidden, "not_saved"),
+            (
+                StatusCode::BAD_REQUEST,
+                None,
+                Code::ValidationFailed,
+                "not_saved",
+            ),
+            (StatusCode::CONFLICT, None, Code::Conflict, "not_saved"),
+            (
+                StatusCode::CONFLICT,
+                Some(Code::ConflictSpeakerTarget),
+                Code::ConflictSpeakerTarget,
+                "not_saved",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                None,
+                Code::Unavailable,
+                "not_saved",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some(Code::WithdrawalUnknown),
+                Code::WithdrawalUnknown,
+                "unknown",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+                Code::MutationOutcomeUnknown,
+                "unknown",
+            ),
+        ] {
+            assert_outcome(
+                withdrawal_refusal(status, embedded, None),
+                status,
+                code,
+                outcome,
+            );
+        }
+    }
+
+    /// A 503 whose code may mean the withdrawal was saved never reaches the
+    /// `not_saved` fallback silently.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "could mean possibly saved")]
+    fn withdrawal_refusal_rejects_unclassified_possibly_saved_503() {
+        withdrawal_refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(ApiErrorCode::WithdrawalIncomplete),
+            None,
+        );
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn withdrawal_json_extractor_distinguishes_syntax_schema_and_content_type() {
+        let app = Router::new().route(
+            "/test",
+            axum::routing::post(
+                |WithdrawalJson(_): WithdrawalJson<super::super::WithdrawRequest>| async { "ok" },
+            ),
+        );
+        let send = |body: &'static str, content_type: Option<&'static str>| {
+            let app = app.clone();
+            async move {
+                let mut request = HttpRequest::builder().method("POST").uri("/test");
+                if let Some(content_type) = content_type {
+                    request = request.header(header::CONTENT_TYPE, content_type);
+                }
+                let response = app
+                    .oneshot(request.body(Body::from(body)).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                (status, json_body(response).await)
+            }
+        };
+        let (status, value) = send("{", Some("application/json")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["code"], "malformed_json", "{value}");
+        assert_eq!(value["withdrawal"], "not_saved", "{value}");
+
+        let (status, value) = send("{}", Some("application/json")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{value}");
+        assert_eq!(value["code"], "invalid_body", "{value}");
+        assert_eq!(value["withdrawal"], "not_saved", "{value}");
+
+        let (status, value) = send(r#"{"reason":"test"}"#, None).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{value}");
+        assert_eq!(value["code"], "unsupported_media_type", "{value}");
+        assert_eq!(value["withdrawal"], "not_saved", "{value}");
+    }
+
+    fn test_routes(
+        auth: AuthMode,
+        rate: (u32, u32),
+        active: bool,
+    ) -> (Router, Arc<MockRepository>) {
+        let mut settings: Settings =
+            parse_yaml(include_str!("../../../configs/prefixd.yaml")).unwrap();
+        settings.bgp.mode = BgpMode::Mock;
+        settings.bgp.rustbgpd = None;
+        settings.http.auth.mode = auth;
+        settings.http.rate_limit.events_per_second = rate.0;
+        settings.http.rate_limit.burst = rate.1;
+        let repo = Arc::new(MockRepository::new());
+        let state = AppState::new(
+            settings,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            repo.clone(),
+            Arc::new(MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap();
+        state.fence.set(active);
+        (create_test_router(state), repo)
+    }
+
+    async fn post_json(
+        app: &Router,
+        path: &str,
+        body: &str,
+        content_type: Option<&str>,
+        bearer: Option<&str>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut request = HttpRequest::builder().method("POST").uri(path);
+        if let Some(content_type) = content_type {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        if let Some(token) = bearer {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        (status, headers, json_body(response).await)
+    }
+
+    #[tokio::test]
+    async fn withdrawal_routes_emit_middleware_codes_over_http() {
+        let single = "/v1/mitigations/00000000-0000-0000-0000-000000000001/withdraw";
+        let single_body = r#"{"reason":"operator review"}"#;
+        let bulk_body = r#"{"mitigation_ids":[],"reason":"operator review"}"#;
+
+        let (router, _) = test_routes(AuthMode::None, (1_000, 1_000), false);
+        for (path, body) in [
+            (single, single_body),
+            ("/v1/mitigations/withdraw", bulk_body),
+        ] {
+            let (status, headers, value) =
+                post_json(&router, path, body, Some("application/json"), None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{value}");
+            assert_eq!(value["code"], "standby", "{value}");
+            assert_eq!(value["withdrawal"], "not_saved", "{value}");
+            assert!(
+                headers[header::CONTENT_TYPE]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("application/json")
+            );
+        }
+
+        let (router, repo) = test_routes(AuthMode::Credentials, (1_000, 1_000), true);
+        let (status, _, value) =
+            post_json(&router, single, single_body, Some("application/json"), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+        assert_eq!(value["code"], "authentication_required", "{value}");
+        assert_eq!(value["withdrawal"], "not_saved", "{value}");
+
+        let (status, _, value) = post_json(
+            &router,
+            single,
+            single_body,
+            Some("application/json"),
+            Some("not-a-token"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+        assert_eq!(value["code"], "invalid_token", "{value}");
+        assert_eq!(value["withdrawal"], "not_saved", "{value}");
+
+        let ingest =
+            repo.mint_token_for_test("withdraw-ingest", TokenScope::Ingest, Some("fastnetmon"));
+        let (status, _, value) = post_json(
+            &router,
+            single,
+            single_body,
+            Some("application/json"),
+            Some(&ingest),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{value}");
+        assert_eq!(value["code"], "ingest_token_forbidden", "{value}");
+        assert_eq!(value["withdrawal"], "not_saved", "{value}");
+
+        let (router, _) = test_routes(AuthMode::None, (1, 1), true);
+        let (status, _, _) = post_json(&router, single, "{", Some("application/json"), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _, value) =
+            post_json(&router, single, single_body, Some("application/json"), None).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{value}");
+        assert_eq!(value["code"], "rate_limited", "{value}");
+        assert_eq!(value["withdrawal"], "not_saved", "{value}");
+        assert!(value["retry_after_seconds"].is_u64(), "{value}");
     }
 }

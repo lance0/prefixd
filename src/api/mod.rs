@@ -1,7 +1,7 @@
 pub(crate) mod auth;
 mod body_deadline;
 mod connection_close;
-mod error;
+pub(crate) mod error;
 pub mod handlers;
 mod https;
 mod listener;

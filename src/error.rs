@@ -109,6 +109,7 @@ pub enum ApiErrorCode {
     ConflictScrubberState,
     ConflictResourceExists,
     ConflictLastAdmin,
+    AcknowledgmentRejected,
     ConfigInvalid,
     InvalidAction,
     TtlRequired,
@@ -204,6 +205,7 @@ impl ApiErrorCode {
         Self::ConflictScrubberState,
         Self::ConflictResourceExists,
         Self::ConflictLastAdmin,
+        Self::AcknowledgmentRejected,
         Self::ConfigInvalid,
         Self::InvalidAction,
         Self::TtlRequired,
@@ -338,7 +340,8 @@ impl ApiErrorCode {
             | Self::ConflictPairOverlap
             | Self::ConflictScrubberState
             | Self::ConflictResourceExists
-            | Self::ConflictLastAdmin => StatusCode::CONFLICT,
+            | Self::ConflictLastAdmin
+            | Self::AcknowledgmentRejected => StatusCode::CONFLICT,
         }
     }
 }
@@ -489,6 +492,9 @@ pub enum PrefixdError {
     // API errors
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    #[error("invalid request: {0}")]
+    InvalidReason(&'static str),
 
     #[error("conflict: {message}")]
     Conflict {
@@ -833,6 +839,7 @@ impl PrefixdError {
     /// same table, so a code and its HTTP status cannot drift.
     pub fn code(&self) -> ApiErrorCode {
         match self {
+            Self::InvalidReason(_) => ApiErrorCode::InvalidReason,
             Self::InvalidRequest(_)
             | Self::InvalidIpAddress(_)
             | Self::InvalidPrefix(_)
@@ -1082,6 +1089,9 @@ mod tests {
                     ("conflict_resource_exists", StatusCode::CONFLICT)
                 }
                 ApiErrorCode::ConflictLastAdmin => ("conflict_last_admin", StatusCode::CONFLICT),
+                ApiErrorCode::AcknowledgmentRejected => {
+                    ("acknowledgment_rejected", StatusCode::CONFLICT)
+                }
                 ApiErrorCode::ConfigInvalid => ("config_invalid", StatusCode::UNPROCESSABLE_ENTITY),
                 ApiErrorCode::InvalidAction => ("invalid_action", StatusCode::UNPROCESSABLE_ENTITY),
                 ApiErrorCode::TtlRequired => ("ttl_required", StatusCode::UNPROCESSABLE_ENTITY),
