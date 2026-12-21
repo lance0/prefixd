@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::OperationMode;
-use crate::error::{GuardrailError, PrefixdError, Result};
+use crate::error::{ConflictCause, GuardrailError, PrefixdError, Result};
 use crate::observability::{ActorType, AuditEntry};
 
 use super::{ActionType, Mitigation, MitigationIntent, MitigationRoute};
@@ -39,8 +39,9 @@ impl LifetimeExtension {
             || current.expires_at != self.expected.expires_at
             || current.scope_hash != self.expected.scope_hash
         {
-            return Err(PrefixdError::Conflict(
-                "mitigation changed before lifetime extension".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::LifetimeState,
+                "mitigation changed before lifetime extension",
             ));
         }
         Ok(())
@@ -82,8 +83,9 @@ fn validate_live(mitigation: &Mitigation, pop: &str, now: DateTime<Utc>) -> Resu
         || mitigation.expires_at <= now
         || mitigation.withdrawn_at.is_some()
     {
-        return Err(PrefixdError::Conflict(
-            "lifetime extension requires a live ordinary FlowSpec rule on this POP".into(),
+        return Err(PrefixdError::conflict(
+            ConflictCause::LifetimeState,
+            "lifetime extension requires a live ordinary FlowSpec rule on this POP",
         ));
     }
     Ok(())
@@ -107,87 +109,88 @@ pub async fn extend_flowspec_lifetime(
     // through COMMIT, which is outside the cancellable work.
     let start = tokio::time::Instant::now();
     let deadline = start + std::time::Duration::from_secs(5);
-    let reads = tokio::time::timeout_at(deadline, async {
-        let guard = state.mitigation_lock.lock().await;
-        let writer = state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
-            Some(start..deadline),
-            std::time::Duration::ZERO,
-        ))?;
-        let fence_epoch = state.fence.epoch()?;
-        if state.settings.mode != OperationMode::Enforced {
-            return Err(PrefixdError::Conflict(
-                "lifetime extension requires enforced mode; simulations cannot be extended".into(),
-            ));
-        }
-        let binding = state.verified_speaker_binding()?;
-        let read_repo = state.repo.clone().for_bounded_reads(deadline)?;
-        let expected = read_repo
-            .get_mitigation(id)
-            .await?
-            .ok_or(PrefixdError::MitigationNotFound(id))?;
-        validate_live(&expected, &state.settings.pop, Utc::now())?;
-        let rule = super::mitigation_rule(&expected)?;
-        if let Some(binding) = binding {
-            if !rule.owner.is_empty() && rule.owner != binding.owner() {
-                return Err(super::binding_mismatch());
-            }
-        }
-        let owner = super::find_mitigation_owner(
-            read_repo.as_ref(),
-            &state.settings.pop,
-            &MitigationRoute::of(&expected),
-            &expected.scope_hash,
-        )
-        .await?;
-        if owner.is_none_or(|owner| {
-            owner.mitigation_id != expected.mitigation_id || owner.updated_at != expected.updated_at
-        }) {
-            return Err(PrefixdError::Conflict(
-                "mitigation no longer uniquely owns this FlowSpec match".into(),
-            ));
-        }
-        let source_only = expected.match_criteria.dst_prefix.is_empty();
-        let protected_prefix = if source_only {
-            expected
-                .match_criteria
-                .src_prefix
-                .as_deref()
-                .ok_or_else(|| {
-                    PrefixdError::InvalidRequest("source-only rule has no source".into())
-                })?
-        } else {
-            &expected.match_criteria.dst_prefix
-        };
-        let destination = super::parse_flowspec_destination(protected_prefix)
-            .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
-        if !source_only {
-            let inventory = state.inventory.read().await;
-            let context = if destination.prefix_len() == destination.max_prefix_len() {
-                inventory.lookup_ip(&expected.victim_ip)
-            } else {
-                // An invalid inventory refuses the extension, never an unowned prefix.
-                inventory.lookup_prefix(&destination)?
-            };
-            if context.is_none_or(|context| {
-                expected.customer_id.as_deref() != Some(context.customer_id.as_str())
-                    || expected
-                        .service_id
-                        .as_deref()
-                        .is_some_and(|service| context.service_id.as_deref() != Some(service))
-            }) {
-                return Err(PrefixdError::Conflict(
-                    "destination inventory ownership changed or is unavailable".into(),
+    let reads =
+        tokio::time::timeout_at(deadline, async {
+            let guard = state.mitigation_lock.lock().await;
+            let writer = state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
+                Some(start..deadline),
+                std::time::Duration::ZERO,
+            ))?;
+            let fence_epoch = state.fence.epoch()?;
+            if state.settings.mode != OperationMode::Enforced {
+                return Err(PrefixdError::conflict(
+                    ConflictCause::LifetimeState,
+                    "lifetime extension requires enforced mode; simulations cannot be extended",
                 ));
             }
-            drop(inventory);
-        }
-        let configured_safelisted =
-            state
-                .settings
-                .safelist
-                .prefixes
-                .iter()
-                .try_fold(false, |overlap, configured| {
+            let binding = state.verified_speaker_binding()?;
+            let read_repo = state.repo.clone().for_bounded_reads(deadline)?;
+            let expected = read_repo
+                .get_mitigation(id)
+                .await?
+                .ok_or(PrefixdError::MitigationNotFound(id))?;
+            validate_live(&expected, &state.settings.pop, Utc::now())?;
+            let rule = super::mitigation_rule(&expected)?;
+            if let Some(binding) = binding {
+                if !rule.owner.is_empty() && rule.owner != binding.owner() {
+                    return Err(super::binding_mismatch());
+                }
+            }
+            let owner = super::find_mitigation_owner(
+                read_repo.as_ref(),
+                &state.settings.pop,
+                &MitigationRoute::of(&expected),
+                &expected.scope_hash,
+            )
+            .await?;
+            if owner.is_none_or(|owner| {
+                owner.mitigation_id != expected.mitigation_id
+                    || owner.updated_at != expected.updated_at
+            }) {
+                return Err(PrefixdError::conflict(
+                    ConflictCause::OwnershipChanged,
+                    "mitigation no longer uniquely owns this FlowSpec match",
+                ));
+            }
+            let source_only = expected.match_criteria.dst_prefix.is_empty();
+            let protected_prefix = if source_only {
+                expected
+                    .match_criteria
+                    .src_prefix
+                    .as_deref()
+                    .ok_or_else(|| {
+                        PrefixdError::InvalidRequest("source-only rule has no source".into())
+                    })?
+            } else {
+                &expected.match_criteria.dst_prefix
+            };
+            let destination = super::parse_flowspec_destination(protected_prefix)
+                .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))?;
+            if !source_only {
+                let inventory = state.inventory.read().await;
+                let context = if destination.prefix_len() == destination.max_prefix_len() {
+                    inventory.lookup_ip(&expected.victim_ip)
+                } else {
+                    // An invalid inventory refuses the extension, never an unowned prefix.
+                    inventory.lookup_prefix(&destination)?
+                };
+                if context.is_none_or(|context| {
+                    expected.customer_id.as_deref() != Some(context.customer_id.as_str())
+                        || expected
+                            .service_id
+                            .as_deref()
+                            .is_some_and(|service| context.service_id.as_deref() != Some(service))
+                }) {
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::OwnershipChanged,
+                        "destination inventory ownership changed or is unavailable",
+                    ));
+                }
+                drop(inventory);
+            }
+            let configured_safelisted = state.settings.safelist.prefixes.iter().try_fold(
+                false,
+                |overlap, configured| {
                     let prefix = configured
                         .parse::<ipnet::IpNet>()
                         .or_else(|_| {
@@ -201,74 +204,75 @@ pub async fn extend_flowspec_lifetime(
                     Ok::<_, PrefixdError>(
                         overlap || prefix.contains(&destination) || destination.contains(&prefix),
                     )
-                })?;
-        let safelisted =
-            read_repo.is_safelisted(&destination.to_string()).await? || configured_safelisted;
-        let intent = MitigationIntent {
-            event_id: expected.triggering_event_id,
-            customer_id: expected.customer_id.clone(),
-            service_id: expected.service_id.clone(),
-            pop: expected.pop.clone(),
-            match_criteria: expected.match_criteria.clone(),
-            action_type: expected.action_type,
-            action_params: expected.action_params.clone(),
-            ttl_seconds,
-            reason: expected.reason.clone(),
+                },
+            )?;
+            let safelisted =
+                read_repo.is_safelisted(&destination.to_string()).await? || configured_safelisted;
+            let intent = MitigationIntent {
+                event_id: expected.triggering_event_id,
+                customer_id: expected.customer_id.clone(),
+                service_id: expected.service_id.clone(),
+                pop: expected.pop.clone(),
+                match_criteria: expected.match_criteria.clone(),
+                action_type: expected.action_type,
+                action_params: expected.action_params.clone(),
+                ttl_seconds,
+                reason: expected.reason.clone(),
 
-            unban_hold_seconds: 0,
-        };
-        let guardrails = crate::guardrails::Guardrails::with_timers(
-            state.settings.guardrails.clone(),
-            state.settings.quotas.clone(),
-            &state.settings.timers,
-        );
-        if source_only {
-            crate::guardrails::validate_source_only(state, &intent).await?;
-        }
-        // Extension is database-only.
-        guardrails.validate_rule(&intent, safelisted)?;
-        guardrails.validate_remaining_ttl(chrono::Duration::seconds(ttl_seconds.into()))?;
-        // Unlike new admission, extension does not consume another quota/rate slot.
-        state.announcer.match_support().require(&rule.nlri)?;
-        validate_live(&expected, &state.settings.pop, Utc::now())?;
-        state.verified_speaker_binding()?;
-        let max_lifetime_seconds = if source_only {
-            let scope = expected.match_criteria.scope.as_ref().ok_or_else(|| {
-                PrefixdError::InvalidRequest("source-only requires VPN scope".into())
-            })?;
-            let policy = state
-                .settings
-                .bgp
-                .vpn_scopes
-                .get(&scope.name)
-                .ok_or_else(|| {
-                    PrefixdError::Config("source-only scope is no longer configured".into())
+                unban_hold_seconds: 0,
+            };
+            let guardrails = crate::guardrails::Guardrails::with_timers(
+                state.settings.guardrails.clone(),
+                state.settings.quotas.clone(),
+                &state.settings.timers,
+            );
+            if source_only {
+                crate::guardrails::validate_source_only(state, &intent).await?;
+            }
+            // Extension is database-only.
+            guardrails.validate_rule(&intent, safelisted)?;
+            guardrails.validate_remaining_ttl(chrono::Duration::seconds(ttl_seconds.into()))?;
+            // Unlike new admission, extension does not consume another quota/rate slot.
+            state.announcer.match_support().require(&rule.nlri)?;
+            validate_live(&expected, &state.settings.pop, Utc::now())?;
+            state.verified_speaker_binding()?;
+            let max_lifetime_seconds = if source_only {
+                let scope = expected.match_criteria.scope.as_ref().ok_or_else(|| {
+                    PrefixdError::InvalidRequest("source-only requires VPN scope".into())
                 })?;
-            Some(
-                state
+                let policy = state
                     .settings
-                    .guardrails
-                    .max_lifetime_seconds
-                    .map_or(policy.max_source_only_ttl_seconds, |limit| {
-                        limit.min(policy.max_source_only_ttl_seconds)
-                    }),
-            )
-        } else {
-            state.settings.guardrails.max_lifetime_seconds
-        };
-        let request = LifetimeExtension {
-            expected,
-            ttl_seconds,
-            max_lifetime_seconds,
-            actor,
-            reason,
-            target_id: binding.map(super::VerifiedSpeakerBinding::target_id),
-            fence_epoch,
-        };
-        request.ensure_fence(&state.fence)?;
-        Ok::<_, PrefixdError>((guard, request, writer))
-    })
-    .await;
+                    .bgp
+                    .vpn_scopes
+                    .get(&scope.name)
+                    .ok_or_else(|| {
+                        PrefixdError::Config("source-only scope is no longer configured".into())
+                    })?;
+                Some(
+                    state
+                        .settings
+                        .guardrails
+                        .max_lifetime_seconds
+                        .map_or(policy.max_source_only_ttl_seconds, |limit| {
+                            limit.min(policy.max_source_only_ttl_seconds)
+                        }),
+                )
+            } else {
+                state.settings.guardrails.max_lifetime_seconds
+            };
+            let request = LifetimeExtension {
+                expected,
+                ttl_seconds,
+                max_lifetime_seconds,
+                actor,
+                reason,
+                target_id: binding.map(super::VerifiedSpeakerBinding::target_id),
+                fence_epoch,
+            };
+            request.ensure_fence(&state.fence)?;
+            Ok::<_, PrefixdError>((guard, request, writer))
+        })
+        .await;
     let (_guard, request, writer) = crate::db::DbBudget::before_commit(
         "extend_flowspec_lifetime",
         "read",
@@ -1124,7 +1128,10 @@ mod tests {
         state.fence.set(false);
         state.fence.set(true);
         drop(held);
-        assert!(matches!(running.await.unwrap(), Err(PrefixdError::Standby)));
+        assert!(matches!(
+            running.await.unwrap(),
+            Err(PrefixdError::FenceLost)
+        ));
         assert_eq!(
             repo.get_mitigation(id).await.unwrap().unwrap().updated_at,
             m.updated_at

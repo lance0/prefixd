@@ -6,6 +6,16 @@ pub const CAUSE_WITHDRAWAL_PENDING: &str = "withdrawal_pending";
 pub const CAUSE_SPEAKER_OBSERVATION: &str = "speaker_observation";
 pub const CAUSE_RECONCILIATION_FAILING: &str = "reconciliation_failing";
 
+/// A cause code in plain words, for alert text.
+pub fn operations_cause_text(cause: &str) -> &str {
+    match cause {
+        CAUSE_WITHDRAWAL_PENDING => "pending withdrawals",
+        CAUSE_SPEAKER_OBSERVATION => "speaker session state unreadable",
+        CAUSE_RECONCILIATION_FAILING => "reconciliation passes failing",
+        other => other,
+    }
+}
+
 pub const OPERATIONS_DEGRADED: &str = "operations.degraded";
 pub const OPERATIONS_RECOVERED: &str = "operations.recovered";
 

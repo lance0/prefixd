@@ -12,6 +12,7 @@ use super::ErrorResponse;
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::{require_auth, require_role};
+use crate::error::ApiErrorCode;
 use crate::state::ReloadError;
 
 #[derive(Serialize, ToSchema)]
@@ -61,19 +62,17 @@ pub async fn reload_config(
             crate::observability::CONFIG_RELOADS
                 .with_label_values(&["error"])
                 .inc();
-            let status = match e {
-                ReloadError::Invalid { .. } => StatusCode::UNPROCESSABLE_ENTITY,
-                ReloadError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            let (status, code) = match e {
+                ReloadError::Invalid { .. } => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ApiErrorCode::ConfigInvalid,
+                ),
+                ReloadError::Internal(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ApiErrorCode::InternalError,
+                ),
             };
-            Ok((
-                status,
-                Json(ErrorResponse {
-                    error: e.public_message(),
-                    retry_after_seconds: None,
-                    event_outcome: None,
-                }),
-            )
-                .into_response())
+            Ok((status, Json(ErrorResponse::new(code, e.public_message()))).into_response())
         }
     }
 }
@@ -408,7 +407,7 @@ pub async fn update_alerting_config(
     let mut new_config = match body {
         Ok(Json(AlertingUpdate::Valid(config))) => config,
         Ok(Json(AlertingUpdate::Invalid(value))) => {
-            let errors = crate::alerting::AlertingConfig::removed_escalated_event_errors(&value);
+            let errors = crate::alerting::AlertingConfig::refused_event_errors(&value);
             if errors.is_empty() {
                 return Err(invalid_payload());
             }

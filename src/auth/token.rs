@@ -17,7 +17,7 @@ use crate::db::RepositoryTrait;
 use crate::domain::{
     AccessWriter, ApiToken, TokenScope, is_valid_token_name, is_valid_token_source,
 };
-use crate::error::{PrefixdError, Result};
+use crate::error::{ForbiddenCause, PrefixdError, Result, UnauthorizedCause};
 use crate::observability::{ActorType, AuditEntry};
 
 /// The fixed prefix that lets secret scanners recognize a leaked token.
@@ -212,13 +212,19 @@ pub async fn verify(
     local_pop: &str,
     now: DateTime<Utc>,
 ) -> Result<ApiToken> {
-    let hash =
-        parse(presented).ok_or_else(|| PrefixdError::Unauthorized("malformed API token".into()))?;
+    let hash = parse(presented).ok_or_else(|| {
+        PrefixdError::unauthorized(UnauthorizedCause::InvalidToken, "malformed API token")
+    })?;
     let token = match repo.get_api_token_by_hash(&hash).await {
         Ok(Some(token)) => token,
-        Ok(None) => return Err(PrefixdError::Unauthorized("invalid API token".into())),
+        Ok(None) => {
+            return Err(PrefixdError::unauthorized(
+                UnauthorizedCause::InvalidToken,
+                "invalid API token",
+            ));
+        }
         Err(error) if super::sessions::is_outage(&error) => {
-            tracing::error!("API token lookup failed");
+            tracing::error!(error = %error, "API token lookup failed");
             return Err(PrefixdError::CredentialStoreUnavailable);
         }
         // A corrupt record, such as an unknown scope, is not an outage:
@@ -230,19 +236,26 @@ pub async fn verify(
     };
     if token.revoked_at.is_some() {
         tracing::warn!(token = %token.name, "revoked API token presented");
-        return Err(PrefixdError::Unauthorized("API token revoked".into()));
+        return Err(PrefixdError::unauthorized(
+            UnauthorizedCause::TokenRevoked,
+            "API token revoked",
+        ));
     }
     if token.is_expired(now) {
         tracing::warn!(token = %token.name, "expired API token presented");
-        return Err(PrefixdError::Unauthorized("API token expired".into()));
+        return Err(PrefixdError::unauthorized(
+            UnauthorizedCause::TokenExpired,
+            "API token expired",
+        ));
     }
     if let Some(bound) = token.pop.as_deref()
         && bound != local_pop
     {
         tracing::warn!(token = %token.name, bound_pop = %bound, pop = %local_pop, "API token bound to another POP");
-        return Err(PrefixdError::Forbidden(format!(
-            "API token is bound to POP {bound:?}"
-        )));
+        return Err(PrefixdError::forbidden(
+            ForbiddenCause::TokenPopMismatch,
+            format!("API token is bound to POP {bound:?}"),
+        ));
     }
     Ok(token)
 }
@@ -473,7 +486,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(error, PrefixdError::Conflict(_)), "{error}");
+        assert!(matches!(error, PrefixdError::Conflict { .. }), "{error}");
     }
 
     #[tokio::test]

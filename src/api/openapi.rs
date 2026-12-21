@@ -20,6 +20,7 @@ use crate::correlation::engine::{
 };
 use crate::correlation::webhook::{WebhookAdapter, WebhookAuth, WebhookFieldMap};
 use crate::db::{GlobalStats, NotificationPreferences, PopInfo, PopStats, SafelistEntry};
+use crate::error::ApiErrorCode;
 
 #[derive(OpenApi)]
 #[openapi(
@@ -187,6 +188,7 @@ use crate::db::{GlobalStats, NotificationPreferences, PopInfo, PopStats, Safelis
             crate::bgp::GuardedRule,
             crate::bgp::GuardedStamp,
             ErrorResponse,
+            ApiErrorCode,
             ReloadResponse,
             GlobalStats,
             PopStats,
@@ -443,6 +445,32 @@ mod tests {
             "stale NOT_IN_OPENAPI entry, or route listed twice"
         );
         operations
+    }
+
+    #[test]
+    fn openapi_api_error_code_enum_matches_rust_registry() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let openapi: BTreeSet<String> = doc["components"]["schemas"]["ApiErrorCode"]["enum"]
+            .as_array()
+            .expect("ApiErrorCode schema has an enum")
+            .iter()
+            .map(|value| value.as_str().expect("enum value is a string").to_owned())
+            .collect();
+        let rust: BTreeSet<String> = ApiErrorCode::ALL
+            .iter()
+            .map(|code| {
+                serde_json::to_value(code)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(openapi, rust);
+        assert_eq!(
+            doc["components"]["schemas"]["ErrorResponse"]["required"],
+            serde_json::json!(["code", "error"])
+        );
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::{
     config::OperationMode,
     db::{DbBudget, RepositoryTrait},
     domain::*,
-    error::{PrefixdError, Result},
+    error::{ConflictCause, PrefixdError, Result},
     fence::Turn,
 };
 use serde::{Deserialize, Serialize};
@@ -461,8 +461,9 @@ impl ScrubberController {
 
     fn profile<'a>(state: &'a AppState, id: &str) -> Result<&'a ScrubberProfile> {
         if !state.settings.scrubber.enabled {
-            return Err(PrefixdError::Conflict(
-                "scrubber diversion is disabled".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "scrubber diversion is disabled",
             ));
         }
         state
@@ -562,12 +563,12 @@ impl ScrubberController {
         }
     }
 
-    /// Latches every profile and answers `Standby` once `turn` has ended, or
+    /// Latches every profile and answers `FenceLost` once `turn` has ended, or
     /// while the last pass ran in another turn. Only a pass records its turn.
     fn ensure_epoch(runtime: &mut Runtime, turn: &Turn) -> Result<()> {
         if runtime.epoch != Some(turn.epoch()) || turn.ensure().is_err() {
             Self::latch_all(runtime, "controller ownership changed");
-            return Err(PrefixdError::Standby);
+            return Err(PrefixdError::FenceLost);
         }
         Ok(())
     }
@@ -611,7 +612,10 @@ impl ScrubberController {
     pub async fn arm(&self, state: &AppState, id: &str, revision: &str, actor: &str) -> Result<()> {
         let profile = Self::profile(state, id)?;
         if profile.revision != revision {
-            return Err(PrefixdError::Conflict("profile revision changed".into()));
+            return Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "profile revision changed",
+            ));
         }
         let fresh = self.probe(profile).await?;
         let mut runtime = self.runtime.lock().await;
@@ -620,8 +624,9 @@ impl ScrubberController {
         let turn = state.fence.begin_turn()?;
         state.verified_speaker_binding()?;
         let refused = || {
-            PrefixdError::Conflict(
-                "re-arm requires fresh readiness and completed local withdrawal".into(),
+            PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "re-arm requires fresh readiness and completed local withdrawal",
             )
         };
         if !runtime.initialized
@@ -644,7 +649,10 @@ impl ScrubberController {
             .get(id)
             .is_some_and(|profile| profile.armed)
         {
-            return Err(PrefixdError::Conflict("profile is already armed".into()));
+            return Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "profile is already armed",
+            ));
         }
         // Successful issue proves the released guarded entry point, without adding a rule.
         let speaker = state
@@ -655,11 +663,12 @@ impl ScrubberController {
         let inventory = speaker.guarded_inventory().await;
         Self::ensure_epoch(&mut runtime, &turn)?;
         if inventory?.iter().any(|entry| entry.rule.owner == owner) {
-            return Err(PrefixdError::Conflict(
-                "profile owner still holds guarded intent; re-arm is refused".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "profile owner still holds guarded intent; re-arm is refused",
             ));
         }
-        let issued = speaker.issue_window(&owner, WINDOW_SECONDS).await;
+        let issued = speaker.issue_window(&owner, WINDOW_SECONDS, &turn).await;
         Self::ensure_epoch(&mut runtime, &turn)?;
         issued?;
         let audit = crate::observability::AuditEntry::new(
@@ -677,8 +686,9 @@ impl ScrubberController {
             .valid_until
             .is_some_and(|until| Instant::now() < until)
         {
-            return Err(PrefixdError::Conflict(
-                "readiness expired before re-arm".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "readiness expired before re-arm",
             ));
         }
         runtime.profiles.insert(
@@ -921,8 +931,9 @@ impl ScrubberController {
                     .get(&row.profile.id)
                     .is_some_and(ProfileState::eligible))
         {
-            return Err(PrefixdError::Conflict(
-                "profile must be ready and explicitly armed".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "profile must be ready and explicitly armed",
             ));
         }
         let admitted = db
@@ -938,9 +949,9 @@ impl ScrubberController {
         let mut row = match admitted {
             Ok(row) => row,
             // Nothing was stored, so the outcome is known.
-            Err(PrefixdError::Standby) => {
+            Err(error @ (PrefixdError::Standby | PrefixdError::FenceLost)) => {
                 Self::ensure_request(state, &mut runtime, &turn)?;
-                return Err(PrefixdError::Standby);
+                return Err(error);
             }
             Err(error) => {
                 if error.status_code().is_server_error() {
@@ -1009,8 +1020,9 @@ impl ScrubberController {
         Self::ensure_request(state, &mut runtime, &turn)?;
         let mut row = found?.ok_or_else(|| PrefixdError::NotFound("unknown diversion".into()))?;
         if row.pop != state.settings.pop {
-            return Err(PrefixdError::Conflict(
-                "diversion belongs to another POP".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::WrongPop,
+                "diversion belongs to another POP",
             ));
         }
         if row.status.outstanding() {
@@ -1150,7 +1162,8 @@ impl ScrubberController {
     ) -> Result<Vec<Option<PrefixdError>>> {
         use DiversionStatus::{Active, Pending, Withdrawing, Withdrawn};
         let state = db.state;
-        let conflict = |reason: &str| Some(PrefixdError::Conflict(reason.into()));
+        let conflict =
+            |reason: &str| Some(PrefixdError::conflict(ConflictCause::ScrubberState, reason));
         Self::expire_readiness(runtime);
         state.verified_speaker_binding()?;
         let speaker = state
@@ -1210,7 +1223,7 @@ impl ScrubberController {
             // never removes a newer admission or a foreign rule.
             let mut failure = None;
             for leg in row.legs() {
-                if let Err(error) = speaker.delete_guarded(leg).await {
+                if let Err(error) = speaker.delete_guarded(leg, turn).await {
                     failure.get_or_insert(error);
                 }
             }
@@ -1350,7 +1363,7 @@ impl ScrubberController {
         for (profile, members) in owners {
             Self::ensure_epoch(runtime, turn)?;
             let owner = rows[members[0]].rule.owner.clone();
-            let window = match self.window(runtime, speaker, &profile, &owner).await {
+            let window = match self.window(runtime, speaker, &profile, &owner, turn).await {
                 Ok(window) => window,
                 Err(error) => {
                     tracing::warn!(code = %error.status_code(), "scrubber window unavailable");
@@ -1419,9 +1432,9 @@ impl ScrubberController {
                     .await
                 {
                     Ok(_) => mutated.extend(&renewals),
-                    Err(PrefixdError::Standby) => {
+                    Err(PrefixdError::Standby | PrefixdError::FenceLost) => {
                         Self::ensure_epoch(runtime, turn)?;
-                        return Err(PrefixdError::Standby);
+                        return Err(PrefixdError::FenceLost);
                     }
                     Err(error) => {
                         Self::ensure_epoch(runtime, turn)?;
@@ -1460,9 +1473,9 @@ impl ScrubberController {
                             failure = conflict("diversion legs report different lease generations");
                             break;
                         }
-                        Err(PrefixdError::Standby) => {
+                        Err(PrefixdError::Standby | PrefixdError::FenceLost) => {
                             Self::ensure_epoch(runtime, turn)?;
-                            return Err(PrefixdError::Standby);
+                            return Err(PrefixdError::FenceLost);
                         }
                         Err(error) => {
                             Self::ensure_epoch(runtime, turn)?;
@@ -1627,6 +1640,7 @@ impl ScrubberController {
         speaker: &dyn GuardedFlowSpecSpeaker,
         profile: &str,
         owner: &str,
+        turn: &Turn,
     ) -> Result<GuardedStamp> {
         let started = Instant::now();
         if let Some((stamp, until)) = runtime.windows.get(profile)
@@ -1634,7 +1648,7 @@ impl ScrubberController {
         {
             return Ok(*stamp);
         }
-        let issued = speaker.issue_window(owner, WINDOW_SECONDS).await?;
+        let issued = speaker.issue_window(owner, WINDOW_SECONDS, turn).await?;
         // Anchor the conservative cache horizon before the RPC, rather than
         // adding network delay to the server's remaining time.
         let until =

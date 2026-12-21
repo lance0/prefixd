@@ -1483,9 +1483,12 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
     for path in ["/v1/health/detail", "/v1/auth/me", "/v1/mitigations"] {
         let (status, body) = read(send(path, Some(&cookie)).await.unwrap()).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
-        assert!(body.is_empty(), "{path} leaked {body:?}");
-        let (status, _) = read(send(path, None).await.unwrap()).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "lookup_unavailable", "{path}: {json}");
+        let (status, body) = read(send(path, None).await.unwrap()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} without a cookie");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["code"].is_string(), "{path}: {json}");
     }
 }
 
@@ -3122,6 +3125,63 @@ async fn update_alerting_refuses_removed_escalated_event_with_guidance() {
     let (status, body) = correlation_config_request(&app, "PUT", uri, &valid.to_string()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(path.exists());
+}
+
+/// Operational events are selected only by `operations: true`; listing them
+/// in `events` is refused with guidance, and the opt-in round-trips.
+#[tokio::test]
+async fn update_alerting_refuses_operations_events_and_keeps_the_opt_in() {
+    const CANARY: &str = "hunter2-canary";
+    let dir = tempfile::tempdir().unwrap();
+    let app = setup_app_with_config_dir(dir.path().to_path_buf()).await;
+    let uri = "/v1/config/alerting";
+    let path = dir.path().join("alerting.yaml");
+    for name in ["operations.degraded", "operations.recovered"] {
+        for (body, expected_path) in [
+            (serde_json::json!({"events": [name]}), "events[0]:"),
+            (
+                serde_json::json!({
+                    "destinations": [{
+                        "type": "generic",
+                        "url": "https://example.invalid/hook",
+                        "secret": CANARY,
+                        "events": ["mitigation.created", name],
+                    }],
+                    "events": [],
+                }),
+                "destinations[0].events[1]:",
+            ),
+        ] {
+            let (status, response) =
+                correlation_config_request(&app, "PUT", uri, &body.to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            let errors = response["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1, "{response}");
+            let error = errors[0].as_str().unwrap();
+            assert!(error.starts_with(expected_path), "{error}");
+            assert!(error.contains("set `operations: true`"), "{error}");
+            assert!(!error.contains(CANARY), "{error}");
+            assert!(!path.exists(), "rejected PUT wrote alerting.yaml");
+        }
+    }
+
+    let valid = serde_json::json!({
+        "destinations": [
+            {"type": "generic", "url": "https://example.invalid/hook", "operations": true},
+            {"type": "generic", "url": "https://example.invalid/other"},
+        ],
+        "events": ["mitigation.created"],
+    });
+    let (status, body) = correlation_config_request(&app, "PUT", uri, &valid.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, current) = correlation_config_request(&app, "GET", uri, "").await;
+    assert_eq!(current["destinations"][0]["operations"], true, "{current}");
+    assert!(
+        current["destinations"][1].get("operations").is_none(),
+        "{current}"
+    );
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("operations: true"), "{saved}");
 }
 
 #[tokio::test]
@@ -14848,11 +14908,19 @@ mod anonymous_auth {
     #[tokio::test]
     async fn logout_reports_a_failed_session_delete() {
         use tower_sessions::session_store::Error;
-        let cases: [(StoreFailure, StatusCode); 2] = [
-            (Error::Backend, StatusCode::SERVICE_UNAVAILABLE),
-            (Error::Encode, StatusCode::INTERNAL_SERVER_ERROR),
+        let cases: [(StoreFailure, StatusCode, &str); 2] = [
+            (
+                Error::Backend,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+            ),
+            (
+                Error::Encode,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
         ];
-        for (error, status) in cases {
+        for (error, status, code) in cases {
             let repo = Arc::new(MockRepository::new());
             let operator = operator(&repo, "logout-failure").await;
             let store = FailingDelete::default();
@@ -14868,6 +14936,10 @@ mod anonymous_auth {
                 .await
                 .unwrap();
             assert!(!String::from_utf8_lossy(&body).contains("secret"));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                code
+            );
             assert!(store.load(&id).await.unwrap().is_some());
             assert_eq!(
                 request(&app, "GET", "/v1/auth/me", Some(&cookie), None)
@@ -15790,7 +15862,9 @@ mod list_filter_validation {
             message.contains(&format!("invalid {field} filter")),
             "{path}: {json}"
         );
-        assert_eq!(json.as_object().unwrap().len(), 1);
+        let object = json.as_object().unwrap();
+        assert_eq!(object.len(), 2, "{path}: {json}");
+        assert_eq!(json["code"], "validation_failed", "{path}: {json}");
     }
 
     fn mitigation(id: u128, at: DateTime<Utc>, status: MitigationStatus) -> Mitigation {

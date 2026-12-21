@@ -979,7 +979,8 @@ async fn unknown_paths_ignore_cookies_during_a_session_store_outage() {
                         StatusCode::NOT_FOUND,
                         "{mode:?} {method} {path}: {body}"
                     );
-                    assert!(body.is_empty(), "{body}");
+                    let error: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(error["code"], "route_not_found", "{body}");
                     assert!(!response_headers.contains_key("set-cookie"));
                     assert_eq!(response_headers["cache-control"], "no-store");
                 }
@@ -1024,7 +1025,10 @@ async fn a_token_store_outage_is_503_not_401() {
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}: {body}");
             assert_eq!(
                 serde_json::from_str::<Value>(&body).unwrap(),
-                json!({"error": "credential store unavailable; retry"}),
+                json!({
+                    "code": "lookup_unavailable",
+                    "error": "credential store unavailable; retry"
+                }),
                 "{path} must not expose operational detail"
             );
             assert!(!body.contains(&token[8..]));
@@ -1037,9 +1041,13 @@ async fn a_token_store_outage_is_503_not_401() {
         }
         let (status, _, body) = send(&app, "GET", path, &[("cookie", &cookie)], None).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
-        assert!(body.is_empty(), "{path} leaked {body}");
-        let (status, _, _) = send(&app, "GET", path, &[], None).await;
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["code"], "lookup_unavailable", "{path} leaked {body}");
+        assert!(!body.contains(&token[8..]));
+        let (status, _, body) = send(&app, "GET", path, &[], None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
+        let json: Value = serde_json::from_str(&body).unwrap();
+        assert!(json["code"].is_string(), "{path}: {body}");
     }
     let (status, _, body) = send(&app, "GET", "/v1/health", &[("cookie", &cookie)], None).await;
     assert_eq!(status, StatusCode::OK, "{body}");

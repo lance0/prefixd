@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 use crate::bgp::{FlowSpecAnnouncer, RetryPolicy};
 use crate::db::RepositoryTrait;
-use crate::error::{PrefixdError, Result};
+use crate::error::{ConflictCause, PrefixdError, Result};
 use crate::fence::{HeldEpoch, Turn};
 
 use super::{
@@ -707,10 +707,10 @@ pub async fn find_mitigation_owner(
         }
     }
     if owners.len() > 1 {
-        return Err(PrefixdError::Conflict(format!(
-            "{} has multiple active owners",
-            route.noun()
-        )));
+        return Err(PrefixdError::conflict(
+            ConflictCause::ActiveMitigation,
+            format!("{} has multiple active owners", route.noun()),
+        ));
     }
     Ok(owners.into_iter().next())
 }
@@ -749,7 +749,10 @@ pub(crate) fn check_owner_in(
         .iter()
         .find(|owner| owner.mitigation_id == request.mitigation_id)
         .ok_or_else(|| {
-            PrefixdError::Conflict("withdrawal intent no longer matches mitigation".into())
+            PrefixdError::conflict(
+                ConflictCause::WithdrawalState,
+                "withdrawal intent no longer matches mitigation",
+            )
         })?;
     validate_withdrawal_owner(request, current, owners, now)
 }
@@ -769,8 +772,9 @@ pub(crate) fn validate_withdrawal_owner(
         || MitigationRoute::of(current).kind() != request.rule_kind
         || request_identity(current)? != request.nlri_hash
     {
-        return Err(PrefixdError::Conflict(
-            "withdrawal intent no longer matches mitigation".into(),
+        return Err(PrefixdError::conflict(
+            ConflictCause::WithdrawalState,
+            "withdrawal intent no longer matches mitigation",
         ));
     }
     let route = MitigationRoute::of(current);
@@ -782,10 +786,10 @@ pub(crate) fn validate_withdrawal_owner(
             && owner.expires_at > now
             && MitigationRoute::of(owner).ownership_key() == key
     }) {
-        return Err(PrefixdError::Conflict(format!(
-            "{} has another active owner",
-            route.noun()
-        )));
+        return Err(PrefixdError::conflict(
+            ConflictCause::ActiveMitigation,
+            format!("{} has another active owner", route.noun()),
+        ));
     }
     Ok(())
 }
@@ -899,17 +903,21 @@ async fn complete_request(
         .pending_withdrawal(request.operation_id, &request.pop)
         .await?
         .filter(|pending| pending.mitigation_id == request.mitigation_id)
-        .ok_or_else(|| PrefixdError::Conflict(WITHDRAWAL_NO_LONGER_PENDING.into()))?;
+        .ok_or_else(|| {
+            PrefixdError::conflict(ConflictCause::WithdrawalState, WITHDRAWAL_NO_LONGER_PENDING)
+        })?;
     // Do not trust the caller's clone: validate the freshly fetched persisted intent.
     validate_target(&request)?;
     if request.speaker_delete_required && dry_run {
-        return Err(PrefixdError::Conflict(
-            "pending withdrawal requires enforced mode".into(),
+        return Err(PrefixdError::conflict(
+            ConflictCause::PendingWithdrawal,
+            "pending withdrawal requires enforced mode",
         ));
     }
     if request.speaker_delete_required && announcer.is_none() {
-        return Err(PrefixdError::Conflict(
-            "pending withdrawal requires a speaker deletion".into(),
+        return Err(PrefixdError::conflict(
+            ConflictCause::PendingWithdrawal,
+            "pending withdrawal requires a speaker deletion",
         ));
     }
     check_withdrawal_owner_at(repo, &request, clock.now()).await?;
@@ -935,8 +943,9 @@ async fn complete_request(
             PersistedRoute::Blackhole(rule) => {
                 // The recorded owner, never the current configuration or an override.
                 let blackhole = announcer.blackhole().ok_or_else(|| {
-                    PrefixdError::Conflict(
-                        "pending blackhole withdrawal requires a blackhole-capable speaker".into(),
+                    PrefixdError::conflict(
+                        ConflictCause::PendingWithdrawal,
+                        "pending blackhole withdrawal requires a blackhole-capable speaker",
                     )
                 })?;
                 if bounded {
@@ -959,7 +968,10 @@ async fn complete_request(
         .finish_withdrawal(&request, fence)
         .await?
         .ok_or_else(|| {
-            PrefixdError::Conflict("withdrawal completion no longer matches mitigation".into())
+            PrefixdError::conflict(
+                ConflictCause::WithdrawalState,
+                "withdrawal completion no longer matches mitigation",
+            )
         })?;
     if request.speaker_delete_required
         && let Some(announcer) = announcer
@@ -1002,10 +1014,13 @@ pub async fn dry_run_intent(repo: &dyn RepositoryTrait, pop: &str) -> Result<Vec
 pub async fn check_enforced_startup(repo: &dyn RepositoryTrait, pop: &str) -> Result<()> {
     let count = dry_run_intent(repo, pop).await?.len();
     if count > 0 {
-        return Err(PrefixdError::Conflict(format!(
-            "{count} unexpired dry-run mitigation(s) at POP {pop} would become enforced intent; \
-             retire them locally once with {RETIRE_DRY_RUN_FLAG}"
-        )));
+        return Err(PrefixdError::conflict(
+            ConflictCause::DryRunOwner,
+            format!(
+                "{count} unexpired dry-run mitigation(s) at POP {pop} would become enforced intent; \
+                 retire them locally once with {RETIRE_DRY_RUN_FLAG}"
+            ),
+        ));
     }
     Ok(())
 }
@@ -1090,7 +1105,7 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(
-            matches!(&error, PrefixdError::Conflict(message) if message == "withdrawal intent no longer matches mitigation"),
+            matches!(&error, PrefixdError::Conflict { message, .. } if message == "withdrawal intent no longer matches mitigation"),
             "{error}"
         );
     }
@@ -1263,7 +1278,7 @@ mod tests {
                 None
             )
             .await,
-            Err(PrefixdError::Conflict(message)) if message == "FlowSpec rule has another active owner"
+            Err(PrefixdError::Conflict { message, .. }) if message == "FlowSpec rule has another active owner"
         ));
         assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
     }
@@ -1294,7 +1309,7 @@ mod tests {
         repo.insert_mitigation(&other).await.unwrap();
         assert!(matches!(
             request_deferred_withdrawal(&repo, &current, false, None, deferred_at, None).await,
-            Err(PrefixdError::Conflict(message))
+            Err(PrefixdError::Conflict { message, .. })
                 if message == "FlowSpec rule has another active owner"
         ));
         assert!(repo.pending_withdrawals(None).await.unwrap().is_empty());
@@ -1517,7 +1532,7 @@ mod tests {
         let mut targeted = request.clone();
         targeted.target_id = Some(Uuid::new_v4());
         let binding = |result: Result<Mitigation>| {
-            matches!(result, Err(PrefixdError::Conflict(message))
+            matches!(result, Err(PrefixdError::Conflict { message, .. })
                 if message == "speaker target ownership is missing or mismatched")
         };
         assert!(binding(
@@ -1572,7 +1587,7 @@ mod tests {
             assert!(
                 matches!(
                     check_withdrawal_owner(&repo, &drifted).await,
-                    Err(PrefixdError::Conflict(message))
+                    Err(PrefixdError::Conflict { message, .. })
                         if message == "withdrawal intent no longer matches mitigation"
                 ),
                 "case {case}"
@@ -2344,7 +2359,7 @@ mod tests {
                 &twin.scope_hash
             )
             .await,
-            Err(PrefixdError::Conflict(message)) if message == "blackhole route has multiple active owners"
+            Err(PrefixdError::Conflict { message, .. }) if message == "blackhole route has multiple active owners"
         ));
     }
 

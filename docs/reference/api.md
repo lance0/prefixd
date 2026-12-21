@@ -23,7 +23,8 @@ lookup can hold its connection until PostgreSQL ends the query, within the
 three seconds. Other work, including session writes and cleanup, shares the
 pool. This limit does not reserve a connection for a particular writer.
 
-A failed lookup or a full pool returns `503`. A corrupt operator or
+A failed lookup or a full pool returns `503` with code
+`lookup_unavailable`. A corrupt operator or
 directory account row, such as an unknown role or a value that will not
 decode, returns `500`. Keep the cookie:
 the controller could not verify the credential. This also applies when a
@@ -1578,7 +1579,7 @@ pass the same checks as `udp_amplification` playbook rules, in `dry-run` and
   needs `guardrails.allow_packet_length_match: true`.
 
 A refusal returns `422` with the reason, for example
-`{"error": "guardrail violation: fragment matching not allowed (guardrails.allow_fragment_match=false)"}`,
+`{"code": "fragment_match_not_allowed", "error": "guardrail violation: fragment matching not allowed (guardrails.allow_fragment_match=false)"}`,
 and increments `prefixd_guardrail_rejections_total` with `reason`
 `InvalidMatch`, `TooManySourcePorts`, `FragmentMatchNotAllowed` or
 `PacketLengthMatchNotAllowed`. A component the selected speaker cannot encode
@@ -3109,10 +3110,11 @@ A request with no session has nothing to delete and answers `200` in every mode.
 
 | Status | Meaning |
 | --- | --- |
-| `503` | Deleting the session failed because the session store is unavailable. The session stays valid; retry. |
-| `500` | The session could not be deleted for another reason. The session stays valid. |
+| `503` | `storage_unavailable`: deleting the session failed because the session store is unavailable. The session stays valid; retry. |
+| `500` | `internal_error`: the session could not be deleted for another reason. The session stays valid. |
 
-On an error the cookie is not cleared, and the response has no body.
+On an error the cookie is not cleared, and the response carries the standard
+JSON error body with its `code`.
 
 The session layer loads the session before logout runs. If loading the
 cookie's session or its user fails before the handler runs, logout answers
@@ -4368,7 +4370,8 @@ Returns configured alert destinations with secrets redacted.
       "routing_key": "***",
       "routing_key_env": "PAGERDUTY_ROUTING_KEY",
       "events_url": "https://events.pagerduty.com/v2/enqueue",
-      "events": ["mitigation.created"]
+      "events": ["mitigation.created"],
+      "operations": true
     }
   ],
   "events": ["mitigation.created", "mitigation.expired"]
@@ -4381,6 +4384,8 @@ not secret; their values are never returned. See
 [alert destination secrets](configuration.md#alert-destination-secrets).
 
 **Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
+
+**Operational incidents:** `operations` is a per-destination boolean, default `false`, returned only when `true`. A destination with `operations: true` receives `operations.degraded` and `operations.recovered`; filters never select them. Startup, reload and `PUT /v1/config/alerting` reject either name in the global or a destination's `events` list with `400` and `{"errors": ["..."]}`, each error naming the key path and telling the operator to set `operations: true` instead. The editor's `PUT` keeps the flag as sent. See [operational incidents](../how-to/alerting.md#send-operational-incidents).
 
 ### Update Alerting Config
 
@@ -4610,6 +4615,7 @@ these files hold secrets.
 
 ```json
 {
+  "code": "config_invalid",
   "error": "reload failed: prefixd.yaml is invalid; running configuration unchanged; see controller log"
 }
 ```
@@ -5108,16 +5114,32 @@ The response body is a markdown document suitable for pasting into Slack, email,
 
 ## Error Responses
 
-Structured errors follow this format:
+Standard `ErrorResponse` bodies follow this flat format:
 
 ```json
 {
-  "error": "destination prefix must be /32",
-  "retry_after_seconds": null
+  "code": "invalid_body",
+  "error": "invalid request body",
+  "details": {"reason": "Failed to deserialize the JSON body into the target type: missing field `protocol`"}
 }
 ```
 
-`retry_after_seconds` is only present for rate-limit responses.
+`code` is a required stable snake_case value from the [error codes](#error-codes)
+table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
+allowlisted message; clients branch on `code`, not on `error` text. `details` is
+optional bounded context. Boundary rejections include `details.reason`, a
+control-stripped, 200-character-bounded framework message for JSON, query, path
+and body rejections; `details.field` is reserved for a later slice. `retry_after_seconds`
+is present for rate limiting and `event_outcome` for a duplicate ban.
+`retry_after_seconds` and `Allow` headers are preserved on boundary rewrites.
+The withdrawal routes keep their own `code` values (`not_active`, `wrong_pop`,
+`conflict`, `unavailable`, `standby`) until their migration; they also carry
+`withdrawal` and retain their documented body. Route-specific shapes documented
+on other endpoints (for example batch-item results, config validation lists,
+the scrubber API and admission previews) keep their fields until their own
+migration. Scrubber API errors keep their `error` field and add the standard
+`code`. Every empty or non-JSON error response on `/v1` is rewritten to this
+standard shape while keeping its status and headers.
 
 When the database could not complete a request, `error` is the fixed message:
 
@@ -5127,22 +5149,120 @@ The database could not complete the request; check the current state before retr
 
 The database's own error text stays in the controller log. Check current mitigations, events and audit entries before retrying. Per-item errors in batch event, Alertmanager and webhook responses use the same fixed message. The admission preview and scrubber API keep their own fixed messages for failures they hide.
 
-Some handlers intentionally return status-only errors (no JSON body), especially for simple auth/CRUD failures.
+### Error codes
 
-### Common Error Codes
+Every code below has one HTTP status from `ApiErrorCode::status()`, except the
+two fallback codes: `validation_failed` may carry any `4xx` status that has no
+specific code, and `internal_error` any `5xx` status except `503`. A response
+keeps its status; it is never rewritten to fit a code. Codes are never reused;
+adding a code is additive. `standby` means this controller does not hold the
+POP fence; another controller may be active. `fence_lost` means a request's
+fence tenure ended during work and may be retried against the active
+controller. A status-only route that does not have a typed cause yet uses a
+generic code for its status: `validation_failed` (any other `4xx`),
+`authentication_required` (401), `forbidden` (403), `not_found` (404),
+`conflict` (409), `rate_limited` (429), `unavailable` (503) or `internal_error`
+(any other `5xx`). The fallback never guesses a specific cause. Codes marked **reserved** are not
+emitted in the standard `ErrorResponse` by this slice; the legacy withdrawal
+envelope keeps its own codes until slice 2.
 
-| Status | Description |
-|--------|-------------|
-| 400 | Invalid request payload or validation failure |
-| 401 | Missing or invalid authentication, including an unknown, malformed, revoked or expired API token, or a session that ended before a new operator, password or API token was saved. A missing credential is refused before the body is read, except on password sign-in and webhook routes |
-| 403 | Insufficient permissions, an API token bound to another POP, an ingest token outside the ingest routes, or an ingest request claiming a source its credential is not bound to |
-| 404 | Resource not found |
-| 408 | The request body took more than 30 seconds to arrive, starting when the controller first read it; nothing was accepted |
-| 409 | Conflict (duplicate resource/event) |
-| 422 | Guardrail rejection |
-| 429 | Too many requests (includes `retry_after_seconds`) |
-| 500 | Internal server error |
-| 503 | Service unavailable, including a standby controller and an unreadable token store |
+| Code | HTTP | Meaning |
+|------|------|---------|
+| `validation_failed` | 400 | Invalid request, field, filter, cursor, date, scope or body value; also the fallback for a status-only `4xx` route with no specific code, which keeps its own status |
+| `invalid_reason` | 400 | **reserved in standard `ErrorResponse`**; withdrawal route keeps this legacy string in its own shape until slice 2. Reason is blank, contains NUL or exceeds 1,024 bytes |
+| `mitigation_not_active` | 400 | **reserved in standard `ErrorResponse`**; withdrawal route keeps its legacy `not_active` string until slice 2. Withdrawal targeted a mitigation that is not active |
+| `malformed_json` | 400 | Request body is not valid JSON |
+| `invalid_body` | 422 | JSON body does not match the schema or has missing/unknown fields |
+| `config_invalid` | 422 | Configuration reload file is missing or invalid |
+| `invalid_action` | 422 | FlowSpec action is invalid |
+| `ttl_required` | 422 | TTL is required but absent |
+| `ttl_out_of_bounds` | 422 | TTL is outside configured bounds |
+| `lifetime_cap_exceeded` | 422 | Total FlowSpec lifetime exceeds the cap |
+| `prefix_length_violation` | 422 | Destination prefix length violates bounds |
+| `safelisted` | 422 | Target overlaps the safelist |
+| `not_owned` | 422 | Target is not owned by an inventory customer |
+| `too_many_ports` | 422 | Destination port list exceeds the limit |
+| `too_many_source_ports` | 422 | Source port list exceeds the limit |
+| `invalid_match` | 422 | FlowSpec match is invalid |
+| `fragment_match_not_allowed` | 422 | Fragment matching is disabled |
+| `packet_length_match_not_allowed` | 422 | Packet-length matching is disabled |
+| `tcp_flags_match_not_allowed` | 422 | TCP flags matching is disabled |
+| `quota_exceeded` | 422 | Active mitigation quota is full |
+| `new_mitigation_rate_exceeded` | 422 | Creation-rate limit is exceeded |
+| `src_prefix_not_allowed` | 422 | Source-prefix matching is disabled |
+| `detector_prefix_not_allowed` | 422 | Detector prefix matching is disabled |
+| `detector_prefix_source_not_allowed` | 422 | Detector source is not prefix-allowlisted |
+| `prefix_match_requires_ports` | 422 | Prefix rule lacks a required protocol/port match |
+| `prefix_blackhole_not_allowed` | 422 | Prefix event selected a blackhole action |
+| `no_allowed_ports` | 422 | No allowed ports for the service |
+| `destination_ports_required` | 422 | UDP/TCP discard requires destination ports |
+| `blackhole_disabled` | 422 | Blackhole mitigation is disabled |
+| `invalid_blackhole` | 422 | Blackhole request is refused |
+| `blackhole_source_not_allowed` | 422 | Source is not blackhole-allowlisted |
+| `unsupported_flowspec_scope` | 422 | Speaker does not support the FlowSpec family |
+| `no_playbook_found` | 422 | **reserved**; an event with no matching playbook is accepted (`202`, `accepted_no_playbook`). No playbook matched the event vector |
+| `request_body_timeout` | 408 | Request body exceeded the 30-second read limit |
+| `payload_too_large` | 413 | Request body exceeded the size limit |
+| `unsupported_media_type` | 415 | Request does not use a JSON content type |
+| `rate_limited` | 429 | Request was rate limited; includes `retry_after_seconds` |
+| `route_not_found` | 404 | Unknown route |
+| `not_found` | 404 | Resource was not found |
+| `method_not_allowed` | 405 | HTTP method is not allowed for the route |
+| `authentication_required` | 401 | Missing credential or session; also the fallback for a status-only 401 route |
+| `invalid_credentials` | 401 | Password sign-in credentials are invalid |
+| `invalid_token` | 401 | API token is malformed or unknown |
+| `token_revoked` | 401 | API token was revoked |
+| `token_expired` | 401 | API token expired |
+| `ambiguous_authorization` | 401 | More than one Bearer Authorization header was sent |
+| `webhook_signature_invalid` | 401 | Webhook HMAC header is missing or invalid |
+| `session_ended` | 401 | Session ended after an account or credential change |
+| `forbidden` | 403 | Authenticated principal lacks permission |
+| `session_required` | 403 | Route requires a signed-in session |
+| `ingest_token_forbidden` | 403 | Ingest token was used outside ingest routes |
+| `token_pop_mismatch` | 403 | API token is bound to another POP |
+| `source_not_bound` | 403 | Ingest credential is not bound to the claimed source |
+| `login_disabled` | 403 | Password login is disabled in auth mode `none` |
+| `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
+| `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
+| `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
+| `mutation_outcome_unknown` | 500 | **reserved** in standard `ErrorResponse` until slice 2; mutation may have committed; refresh before retrying |
+| `storage_unavailable` | 503 | Database could not complete the request; fixed message |
+| `unavailable` | 503 | Status-derived fallback for a status-only 503 route |
+| `lookup_unavailable` | 503 | Required read, lookup or safety check was unavailable |
+| `standby` | 503 | This controller does not hold the POP fence; another controller may be active |
+| `fence_lost` | 503 | Request's fence tenure ended during work |
+| `shutting_down` | 503 | Controller is shutting down |
+| `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
+| `automation_changed` | 503 | Automation pause/resume raced a ban; resend event |
+| `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
+| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; resend is safe |
+| `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
+| `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
+| `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |
+| `conflict_active_mitigation` | 409 | Active owner or mitigation already exists |
+| `conflict_pending_withdrawal` | 409 | Pending withdrawal blocks the route |
+| `automation_paused` | 409 | **reserved**; a paused ban is answered as a recorded event outcome, not an error. Automatic mitigations are paused at this POP |
+| `conflict_untracked_route` | 409 | Untracked local route or injection-owner mismatch |
+| `retired_at_admission` | 409 | Speaker refused add and the row was retired locally |
+| `conflict_dry_run_owner` | 409 | Dry-run simulation owns the FlowSpec match |
+| `conflict_manual_marking` | 409 | Manual marking intent cannot be extended by a detector |
+| `conflict_wrong_pop` | 409 | Resource or event belongs to another POP |
+| `conflict_ban_admission_unknown` | 409 | Historical ban admission outcome is unknown |
+| `conflict_ownership_changed` | 409 | Ownership or inventory ownership changed |
+| `conflict_speaker_target` | 409 | Speaker target ownership is missing or mismatched |
+| `conflict_unban_state` | 409 | Unban replay or target state mismatched |
+| `conflict_withdrawal_state` | 409 | Withdrawal intent or completion state mismatched |
+| `conflict_lifetime_state` | 409 | Lifetime extension is ineligible or changed |
+| `conflict_source_scope` | 409 | Persisted VPN source scope is missing or differs |
+| `conflict_pair_overlap` | 409 | Victim/source overlaps live or pending intent |
+| `conflict_scrubber_state` | 409 | Scrubber profile/readiness/intent conflict |
+| `conflict_resource_exists` | 409 | Username, token name or identity already exists |
+| `conflict_last_admin` | 409 | Last local Admin cannot be deleted |
+
+OIDC browser routes return `303` redirects with `sso_error` values rather than
+a JSON error body. Batch, adapter and withdrawal result envelopes keep their
+documented per-item fields; withdrawal routes also retain their legacy `code`
+values until slice 2, while the migrations and consumer updates follow.
 
 ### Request body timeout
 
@@ -5152,7 +5272,7 @@ API token, that is after authorization, so a slow lookup uses none of it. After 
 seconds, the request gets `408` with a fixed body:
 
 ```json
-{"error": "request body timed out"}
+{"code": "request_body_timeout", "error": "request body timed out"}
 ```
 
 Nothing was accepted, so it is safe to send the same request again. Detectors should
@@ -5233,9 +5353,14 @@ validation:
 
 ```json
 {
+  "code": "standby",
   "error": "controller is in standby: another controller holds this POP's fence; retry against the active controller"
 }
 ```
+
+A request that began while this controller held the fence and then lost it
+answers `503` with code `fence_lost` instead of `standby`; retry against the
+active controller.
 
 `GET` requests, login, logout, `GET /v1/health` and `/metrics` keep working,
 `GET /v1/ready` returns `503` and `GET /v1/health/detail` reports
@@ -5330,7 +5455,7 @@ Content-Type: application/json
 }
 ```
 
-Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events produce toasts: `mitigation.created` and `operations.degraded`. `operations.recovered` obeys quiet hours. A muted event never produces a toast, critical or not. Set both to `null` to disable quiet hours.
+Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events produce toasts: `mitigation.created` and `operations.degraded`. `operations.recovered` obeys quiet hours. A muted event never produces a toast, critical or not. Set both to `null` to disable quiet hours. Mutes and quiet hours apply to this operator's dashboard toasts only; they never change what alert destinations receive.
 
 **Response:** `200 OK` with no body on success.
 
@@ -5368,6 +5493,7 @@ instead. Other routes return:
 
 ```json
 {
+  "code": "rate_limited",
   "error": "rate_limited",
   "retry_after_seconds": 5
 }
@@ -5456,7 +5582,8 @@ Withdrawal requires a JSON body `{"reason": "..."}` with non-whitespace text of
 at most 1,024 UTF-8 bytes, sent with `Content-Type: application/json`. A blank
 or overlong reason returns `400` with a JSON error and an omitted reason (`{}`)
 `422`. A request with no body and no JSON content type returns `415`, and an
-empty body with that content type `400`, both with plain-text bodies. The first withdrawal reason and requester are immutable; a
+empty body with that content type `400`; both return JSON errors in the
+withdrawal route's documented shape. The first withdrawal reason and requester are immutable; a
 later request, or a controller latch that already recorded a reason, keeps
 them. A later request still needs a valid reason, which is not recorded.
 

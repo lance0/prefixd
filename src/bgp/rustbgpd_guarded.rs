@@ -474,7 +474,12 @@ impl RustBgpdAnnouncer {
 
 #[async_trait]
 impl GuardedFlowSpecSpeaker for RustBgpdAnnouncer {
-    async fn issue_window(&self, owner: &str, seconds: u32) -> Result<IssuedWindow> {
+    async fn issue_window(
+        &self,
+        owner: &str,
+        seconds: u32,
+        _turn: &crate::fence::Turn,
+    ) -> Result<IssuedWindow> {
         if !(1..=120).contains(&seconds)
             || owner.is_empty()
             || owner.len() > 64
@@ -587,7 +592,7 @@ impl GuardedFlowSpecSpeaker for RustBgpdAnnouncer {
         Ok(response.lease_remaining_ms)
     }
 
-    async fn delete_guarded(&self, rule: &GuardedRule) -> Result<()> {
+    async fn delete_guarded(&self, rule: &GuardedRule, _turn: &crate::fence::Turn) -> Result<()> {
         let payload = encode_guarded(rule)?;
         self.register_scope(rule.nlri.scope.as_ref())?;
         let mut client =

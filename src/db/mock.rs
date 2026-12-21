@@ -19,7 +19,7 @@ use crate::domain::{
     Operator, OperatorRole, PausedEvent, Sha256Hash, SsoAccount, WithdrawalBatchOutcome,
     WithdrawalConflict, WithdrawalRequest,
 };
-use crate::error::{PrefixdError, Result};
+use crate::error::{ConflictCause, PrefixdError, Result, UnauthorizedCause};
 use crate::observability::AuditEntry;
 
 #[derive(Default)]
@@ -688,8 +688,9 @@ fn check_access_writer(
     if live {
         Ok(())
     } else {
-        Err(PrefixdError::Unauthorized(
-            "the session has ended; sign in again".into(),
+        Err(PrefixdError::unauthorized(
+            UnauthorizedCause::SessionEnded,
+            "the session has ended; sign in again",
         ))
     }
 }
@@ -775,8 +776,9 @@ impl RepositoryTrait for MockRepository {
         }) || diversions.iter().any(|row| {
             row.pop == intent.pop && row.status.outstanding() && row.victim() == intent.victim()
         }) {
-            return Err(PrefixdError::Conflict(
-                "victim has live or pending mitigation intent".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::PairOverlap,
+                "victim has live or pending mitigation intent",
             ));
         }
         // Mirrors the repository's victim-as-source checks (ADR 030 R5).
@@ -809,8 +811,9 @@ impl RepositoryTrait for MockRepository {
             })
         };
         if source_conflict {
-            return Err(PrefixdError::Conflict(
-                "victim is the source of live or pending mitigation intent".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::PairOverlap,
+                "victim is the source of live or pending mitigation intent",
             ));
         }
         let rules = |rows: &mut dyn Iterator<Item = &&crate::scrubber::Diversion>| {
@@ -937,11 +940,12 @@ impl RepositoryTrait for MockRepository {
                     && row.pop == intent.pop
             })
             .ok_or_else(|| {
-                crate::error::PrefixdError::Conflict("scrubber intent changed".into())
+                PrefixdError::conflict(ConflictCause::ScrubberState, "scrubber intent changed")
             })?;
         if row.immutable_snapshot()? != intent.immutable_snapshot()? || !intent.may_replace(row) {
-            return Err(crate::error::PrefixdError::Conflict(
-                "diversion action snapshot is immutable".into(),
+            return Err(crate::error::PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "diversion action snapshot is immutable",
             ));
         }
         let mut audit = self.audit.lock().unwrap();
@@ -1014,8 +1018,10 @@ impl RepositoryTrait for MockRepository {
             .iter()
             .any(|r| r.pop == pop && r.target_id.is_none());
         if !adopt_legacy && ((assigned.is_none() && legacy) || unbound) {
-            return Err(crate::error::PrefixdError::Conflict(
-                "legacy speaker state requires explicit original-target adoption with --adopt-legacy-speaker".into()));
+            return Err(crate::error::PrefixdError::conflict(
+                ConflictCause::SpeakerTarget,
+                "legacy speaker state requires explicit original-target adoption with --adopt-legacy-speaker",
+            ));
         }
         if known.is_none() {
             bindings.targets.push((target_id, target.clone()));
@@ -1144,8 +1150,9 @@ impl RepositoryTrait for MockRepository {
             .await?
         {
             crate::domain::UnbanPlanOutcome::Committed(commit) => Ok(commit.requests),
-            crate::domain::UnbanPlanOutcome::AlreadyRecorded(_) => Err(PrefixdError::Conflict(
-                "detector unban was already recorded".into(),
+            crate::domain::UnbanPlanOutcome::AlreadyRecorded(_) => Err(PrefixdError::conflict(
+                ConflictCause::UnbanState,
+                "detector unban was already recorded",
             )),
         }
     }
@@ -1206,8 +1213,9 @@ impl RepositoryTrait for MockRepository {
                     || request.pop != pop
                     || request.detector_source.as_deref() != Some(event.source.as_str())
                 {
-                    return Err(PrefixdError::Conflict(
-                        "detector withdrawal target changed".into(),
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::UnbanState,
+                        "detector withdrawal target changed",
                     ));
                 }
                 crate::domain::validate_withdrawal_owner(request, current, &owners, now)?;
@@ -1219,13 +1227,15 @@ impl RepositoryTrait for MockRepository {
                     .find(|m| m.mitigation_id == deferral.mitigation_id)
                     .ok_or(PrefixdError::MitigationNotFound(deferral.mitigation_id))?;
                 if current != &deferral.expected || current.pop != pop {
-                    return Err(PrefixdError::Conflict(
-                        "detector unban target changed".into(),
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::UnbanState,
+                        "detector unban target changed",
                     ));
                 }
                 if current.deferred_by.is_none() && deferral.deferred.source != event.source {
-                    return Err(PrefixdError::Conflict(
-                        "detector unban target changed".into(),
+                    return Err(PrefixdError::conflict(
+                        ConflictCause::UnbanState,
+                        "detector unban target changed",
                     ));
                 }
                 let probe = WithdrawalRequest::new(
@@ -1264,8 +1274,9 @@ impl RepositoryTrait for MockRepository {
                         || existing.pop != pop
                         || existing.target_id != request.target_id
                     {
-                        return Err(PrefixdError::Conflict(
-                            "withdrawal already completed".into(),
+                        return Err(PrefixdError::conflict(
+                            ConflictCause::WithdrawalState,
+                            "withdrawal already completed",
                         ));
                     }
                     requests.push(existing.clone());
@@ -1759,8 +1770,9 @@ impl RepositoryTrait for MockRepository {
                 commit()?;
                 Ok(existing.clone())
             } else {
-                Err(crate::error::PrefixdError::Conflict(
-                    "withdrawal already completed".into(),
+                Err(crate::error::PrefixdError::conflict(
+                    ConflictCause::WithdrawalState,
+                    "withdrawal already completed",
                 ))
             };
         }
@@ -1770,8 +1782,9 @@ impl RepositoryTrait for MockRepository {
                 && m.updated_at == request.mitigation_updated_at
                 && m.pop == request.pop
         }) {
-            return Err(crate::error::PrefixdError::Conflict(
-                "mitigation changed before withdrawal was persisted".into(),
+            return Err(crate::error::PrefixdError::conflict(
+                ConflictCause::WithdrawalState,
+                "mitigation changed before withdrawal was persisted",
             ));
         }
         commit()?;
@@ -1923,8 +1936,9 @@ impl RepositoryTrait for MockRepository {
                 .find(|row| row.pop == pop && row.incident_id == closed)
                 .cloned()
                 .ok_or_else(|| {
-                    crate::error::PrefixdError::Conflict(
-                        "operations incident episode not found".into(),
+                    crate::error::PrefixdError::conflict(
+                        crate::error::ConflictCause::OperationsIncident,
+                        "operations incident episode not found",
                     )
                 })?;
             return Ok(crate::domain::OperationsIncidentTransition {
@@ -2240,8 +2254,9 @@ impl RepositoryTrait for MockRepository {
                         .addr(),
                 )
         }) {
-            return Err(crate::error::PrefixdError::Conflict(
-                "victim has live or pending scrubber diversion".into(),
+            return Err(crate::error::PrefixdError::conflict(
+                ConflictCause::PairOverlap,
+                "victim has live or pending scrubber diversion",
             ));
         }
         // A pair's return leg selects its victim as source (ADR 030 R5).
@@ -2260,8 +2275,9 @@ impl RepositoryTrait for MockRepository {
                         .is_some_and(|victim| source.contains(&victim))
             })
         {
-            return Err(crate::error::PrefixdError::Conflict(
-                "source contains the victim of a live or pending scrubber return leg".into(),
+            return Err(crate::error::PrefixdError::conflict(
+                ConflictCause::PairOverlap,
+                "source contains the victim of a live or pending scrubber return leg",
             ));
         }
         if m.action_type != crate::domain::ActionType::Blackhole {
@@ -2438,8 +2454,9 @@ impl RepositoryTrait for MockRepository {
         if withdrawals.iter().any(|withdrawal| {
             withdrawal.mitigation_id == current.mitigation_id && withdrawal.completed_at.is_none()
         }) {
-            return Err(PrefixdError::Conflict(
-                "mitigation has a pending withdrawal".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::PendingWithdrawal,
+                "mitigation has a pending withdrawal",
             ));
         }
         let protection_prefix = if current.match_criteria.dst_prefix.is_empty() {
@@ -3190,7 +3207,10 @@ impl RepositoryTrait for MockRepository {
         let mut operators = self.operators.lock().unwrap();
         check_access_writer(&operators, writer, &OperatorRole::Admin)?;
         if operators.iter().any(|op| op.username == username) {
-            return Err(PrefixdError::Conflict("username already exists".into()));
+            return Err(PrefixdError::conflict(
+                ConflictCause::ResourceExists,
+                "username already exists",
+            ));
         }
         if self
             .fail_account_audit
@@ -3263,8 +3283,9 @@ impl RepositoryTrait for MockRepository {
         let mut operators = self.operators.lock().unwrap();
         let mut admins = operators.iter().filter(|o| o.role == OperatorRole::Admin);
         if admins.next().is_some_and(|o| o.operator_id == id) && admins.next().is_none() {
-            return Err(PrefixdError::Conflict(
-                "the last local admin cannot be deleted".into(),
+            return Err(PrefixdError::conflict(
+                ConflictCause::LastAdmin,
+                "the last local admin cannot be deleted",
             ));
         }
         let Some(target) = operators.iter().find(|o| o.operator_id == id).cloned() else {
@@ -3385,10 +3406,13 @@ impl RepositoryTrait for MockRepository {
         )?;
         let mut tokens = self.api_tokens.lock().unwrap();
         if tokens.iter().any(|(stored, _)| stored.name == token.name) {
-            return Err(PrefixdError::Conflict(format!(
-                "token name {:?} is already used; names are never reused",
-                token.name
-            )));
+            return Err(PrefixdError::conflict(
+                ConflictCause::ResourceExists,
+                format!(
+                    "token name {:?} is already used; names are never reused",
+                    token.name
+                ),
+            ));
         }
         if tokens.iter().any(|(_, hash)| hash == token_hash) {
             return Err(PrefixdError::Internal("duplicate token hash".into()));
@@ -3527,7 +3551,10 @@ impl RepositoryTrait for MockRepository {
             return Ok(groups[index].clone());
         }
         if groups.iter().any(|g| g.group_id == group.group_id) {
-            return Err(PrefixdError::Conflict("duplicate signal group ID".into()));
+            return Err(PrefixdError::conflict(
+                ConflictCause::ResourceExists,
+                "duplicate signal group ID",
+            ));
         }
         if let Some(index) = existing {
             groups[index].status = SignalGroupStatus::Expired;
@@ -4038,7 +4065,7 @@ mod unban_plan_tests {
                 .await
                 .err(),
         ] {
-            assert!(matches!(error, Some(PrefixdError::Standby)), "{error:?}");
+            assert!(matches!(error, Some(PrefixdError::FenceLost)), "{error:?}");
         }
         assert_eq!(repo.count_open_groups().await.unwrap(), 1);
         assert!(repo.list_signal_group_events(id).await.unwrap().is_empty());
@@ -4187,7 +4214,7 @@ mod unban_plan_tests {
                 .begin_unban_plan(&event, POP, &[], &[], &[], event.ingested_at, Some(&guard))
                 .await;
             if recorded {
-                assert!(matches!(outcome, Err(PrefixdError::Standby)));
+                assert!(matches!(outcome, Err(PrefixdError::FenceLost)));
             } else {
                 outcome.unwrap().committed();
             }

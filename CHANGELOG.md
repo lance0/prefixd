@@ -12,10 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Handle `503` during sign-in and session restoration.** Keep the session
   cookie and check PostgreSQL before asking the operator to sign in again.
   See [authentication failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
+- **API error bodies now carry `code`.** `ErrorResponse` responses add a
+  required snake_case `code` (and optional `details`) alongside the existing
+  `error`, `retry_after_seconds` and `event_outcome` fields. The change is
+  additive for callers that already parse those fields; callers may begin
+  branching on `code`. Boundary rejections such as malformed JSON, unknown
+  routes, wrong methods, oversized bodies, body timeouts and rate limiting now
+  return the same JSON shape instead of an empty or plain-text body. Withdrawal,
+  config-validation, scrubber, speaker and batch-item shapes keep their fields
+  for now; see [Error Responses](docs/reference/api.md#error-responses) and
+  [ADR 040](docs/adr/040-api-error-codes.md).
 - **Expect logout errors when the session is not deleted.**
-  `POST /v1/auth/logout` now answers `503` when deleting the session fails
-  because the session store is unavailable (it was a generic `500`), and
-  `500` when the delete fails for another reason. In both cases the session
+  `POST /v1/auth/logout` now answers `503` `storage_unavailable` when
+  deleting the session fails because the session store is unavailable (it was
+  a generic `500`), and `500` `internal_error` when the delete fails for
+  another reason. In both cases the session
   stays valid; treat it as still signed in and retry. A store failure while
   loading the session or its user, before logout runs, is now also `503`,
   with no cookie change. See [Logout](docs/reference/api.md#logout).
@@ -26,7 +37,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controllers sharing it first. Migration 031 adds the
   `operations_incidents` table. Upgrade controllers sharing a database
   together; older binaries refuse schema 31 and downgrade requires a restore.
-  Existing alert destinations receive no new events in this release.
+  Existing alert destinations receive no new events until they set
+  `operations: true`.
   See [operations incidents](docs/how-to/upgrading.md#operations-incidents-and-migration-031).
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
@@ -118,7 +130,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   WebSocket feed adds `operations_incident`, the dashboard shows the active
   causes in the controller banner and Admin Status, and notification
   preferences accept `operations.degraded`/`operations.recovered` mutes.
-  Delivery opt-in and senders remain future work.
+- **[Send operational incidents to alert destinations](docs/how-to/alerting.md#send-operational-incidents).**
+  A destination with `operations: true` receives `operations.degraded`
+  (warning) when an incident opens or its causes change and
+  `operations.recovered` (info) when it resolves. PagerDuty and Opsgenie key
+  both on the incident ID, so recovery resolves the incident that degradation
+  opened. The generic webhook adds `incident_id`, `causes`, `causes_text`,
+  `opened_at` and `resolved_at`. Event filters don't select these events and
+  refuse their names. The dashboard editor has an **Operational incidents**
+  checkbox. Delivery is at most once.
 - **See gaps in destination port coverage.** `GET /v1/events`, IP history
   and the duplicate ban's `409` `event_outcome` now include `port_coverage`.
   The dashboard flags partial admissions and admission errors. Event details
@@ -186,6 +206,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **API errors carry stable machine-readable codes.** `ErrorResponse` gains a
+  required `code` from the OpenAPI `ApiErrorCode` enum and optional `details`;
+  conflict, unauthorized and forbidden errors carry typed causes so rewording a
+  message cannot change its code, `standby` and `fence_lost` are distinct `503`
+  codes, and every empty or non-JSON error body on `/v1` uses the JSON boundary
+  shape while preserving its status and headers. A status-only error gets the
+  generic code for its status, such as `authentication_required`, `conflict`
+  or `internal_error`, never a guessed cause. Framework rejection detail is
+  bounded in `details.reason`. Guarded scrubber window issuance and guarded
+  deletion check the request's fence turn before calling the speaker, so a
+  request whose tenure ended answers `503` `fence_lost`, not `standby`, even
+  after the controller regains the fence, and sends nothing. See
+  [Error Responses](docs/reference/api.md#error-responses).
 - **`prefixdctl update verify` compares running mounts and network mode.**
   Running containers must match the rendered Compose volume and bind sources,
   targets, read-only mode and network mode, and a bind that shadows

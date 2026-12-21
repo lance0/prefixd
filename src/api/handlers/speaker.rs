@@ -13,6 +13,7 @@ use crate::api::auth::AuthPrincipal;
 use crate::api::auth::require_auth;
 use crate::bgp::GUARDED_RPC_DEADLINE;
 use crate::domain::FlowSpecRule;
+use crate::error::ApiErrorCode;
 
 use super::ErrorResponse;
 
@@ -55,11 +56,10 @@ pub async fn list_speaker_routes(
     let Some(reader) = state.announcer.reader() else {
         return Ok((
             StatusCode::NOT_IMPLEMENTED,
-            Json(ErrorResponse {
-                error: "Local FlowSpec observation is unsupported by this speaker".into(),
-                retry_after_seconds: None,
-                event_outcome: None,
-            }),
+            Json(ErrorResponse::new(
+                ApiErrorCode::SpeakerObservationUnsupported,
+                "Local FlowSpec observation is unsupported by this speaker",
+            )),
         )
             .into_response());
     };
@@ -88,11 +88,10 @@ pub async fn list_speaker_routes(
             };
             return Ok((
                 StatusCode::BAD_GATEWAY,
-                Json(ErrorResponse {
+                Json(ErrorResponse::new(
+                    ApiErrorCode::SpeakerObservationFailed,
                     error,
-                    retry_after_seconds: None,
-                    event_outcome: None,
-                }),
+                )),
             )
                 .into_response());
         }

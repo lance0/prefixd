@@ -124,7 +124,11 @@ fn response<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
             } else {
                 error.to_string()
             };
-            (code, Json(serde_json::json!({"error":text}))).into_response()
+            (
+                code,
+                Json(serde_json::json!({"code": error.code(), "error": text})),
+            )
+                .into_response()
         }
     }
 }

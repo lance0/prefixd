@@ -1595,7 +1595,10 @@ async fn released_return_leg_reaches_only_its_peers_with_exact_bytes() {
             export_community: None,
         };
         let ret = derive_return(&inbound, Some(&leg)).unwrap().unwrap();
-        let window = speaker.issue_window(owner, 30).await.unwrap();
+        let window = speaker
+            .issue_window(owner, 30, authority::turn())
+            .await
+            .unwrap();
         let generation = speaker
             .add_guarded(&ret, window.stamp, 30, authority::auth())
             .await
@@ -1701,10 +1704,21 @@ async fn released_return_leg_reaches_only_its_peers_with_exact_bytes() {
         for rule in [&ret, &inbound] {
             let mut stale = rule.clone();
             stale.revision += 1;
-            assert!(speaker.delete_guarded(&stale).await.is_err());
+            assert!(
+                speaker
+                    .delete_guarded(&stale, authority::turn())
+                    .await
+                    .is_err()
+            );
         }
-        speaker.delete_guarded(&ret).await.unwrap();
-        speaker.delete_guarded(&ret).await.unwrap();
+        speaker
+            .delete_guarded(&ret, authority::turn())
+            .await
+            .unwrap();
+        speaker
+            .delete_guarded(&ret, authority::turn())
+            .await
+            .unwrap();
         let mut replacement = ret.clone();
         replacement.revision += 1;
         speaker
@@ -1712,17 +1726,29 @@ async fn released_return_leg_reaches_only_its_peers_with_exact_bytes() {
             .await
             .unwrap();
         assert!(
-            speaker.delete_guarded(&ret).await.is_err(),
+            speaker
+                .delete_guarded(&ret, authority::turn())
+                .await
+                .is_err(),
             "a late delete cannot remove a newer admission at the return key"
         );
-        speaker.delete_guarded(&replacement).await.unwrap();
-        speaker.delete_guarded(&inbound).await.unwrap();
+        speaker
+            .delete_guarded(&replacement, authority::turn())
+            .await
+            .unwrap();
+        speaker
+            .delete_guarded(&inbound, authority::turn())
+            .await
+            .unwrap();
         assert!(speaker.guarded_inventory().await.unwrap().is_empty());
         // Another tool's destination-less rule occupies its key without
         // failing the guarded read or becoming prefixd intent.
         let mut foreign = ret.clone();
         foreign.owner = "other.tool".into();
-        let foreign_window = speaker.issue_window(&foreign.owner, 30).await.unwrap();
+        let foreign_window = speaker
+            .issue_window(&foreign.owner, 30, authority::turn())
+            .await
+            .unwrap();
         speaker
             .add_guarded(&foreign, foreign_window.stamp, 30, authority::auth())
             .await
@@ -1730,7 +1756,10 @@ async fn released_return_leg_reaches_only_its_peers_with_exact_bytes() {
         let inventory = speaker.guarded_inventory().await.unwrap();
         assert!(inventory.is_empty());
         assert!(inventory.has_key(&ret.nlri));
-        speaker.delete_guarded(&foreign).await.unwrap();
+        speaker
+            .delete_guarded(&foreign, authority::turn())
+            .await
+            .unwrap();
         assert!(
             !speaker
                 .guarded_inventory()

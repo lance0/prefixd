@@ -123,7 +123,7 @@ impl ControllerFence {
             if current == Some(epoch) {
                 Ok(())
             } else {
-                Err(PrefixdError::Standby)
+                Err(PrefixdError::FenceLost)
             }
         })
     }
@@ -174,7 +174,7 @@ impl ControllerFence {
 }
 
 impl Turn {
-    /// `Standby` once the fence was lost, even if this controller holds it again.
+    /// `FenceLost` once the fence was lost, even if this controller holds it again.
     pub fn ensure(&self) -> Result<()> {
         self.fence.ensure_epoch(self.epoch)
     }
@@ -182,13 +182,13 @@ impl Turn {
     /// Also refuses a turn of another fence, whose equal epoch proves nothing.
     pub fn ensure_for(&self, expected: &Arc<ControllerFence>) -> Result<()> {
         if !Arc::ptr_eq(&self.fence, expected) {
-            return Err(PrefixdError::Standby);
+            return Err(PrefixdError::FenceLost);
         }
         self.ensure()
     }
 
     /// What to answer for a failed decision. A refusal read in a turn that
-    /// ended is not this controller's to give, so it becomes `Standby`. A
+    /// ended is not this controller's to give, so it becomes `FenceLost`. A
     /// committed retirement, and an error that decided nothing, are kept.
     pub fn refuse(&self, error: PrefixdError) -> PrefixdError {
         if matches!(error, PrefixdError::RetiredAtAdmission(_))
@@ -279,9 +279,10 @@ pub async fn acquire_for_maintenance(
     try_acquire(options, fence_lock_key(owner))
         .await?
         .ok_or_else(|| {
-            PrefixdError::Conflict(format!(
-                "another controller holds the fence for owner {owner}; stop it first"
-            ))
+            PrefixdError::conflict(
+                crate::error::ConflictCause::ActiveMitigation,
+                format!("another controller holds the fence for owner {owner}; stop it first"),
+            )
         })
 }
 
@@ -447,18 +448,28 @@ impl FlowSpecAnnouncer for FencedAnnouncer {
     }
 }
 
-/// Adds and renewals check the turn that selected their rows because a stale
-/// window could recreate a withdrawn rule or shorten a newer window's lease.
-/// Deleting names the exact rule and revision; issuing a window and reading are
-/// bounded or side-effect free; ordinary lease renewal is unfenced by design.
+/// Every guarded mutation checks its turn before the RPC: a stale turn gets
+/// `FenceLost` and nothing is sent, because a stale window could recreate a
+/// withdrawn rule or shorten a newer window's lease. There is no check after
+/// the call. An RPC already sent when the fence is lost may still land, and
+/// discarding its result would hide that: the delete names the exact rule and
+/// revision and is idempotent, the withdrawal row stays durably `Withdrawing`,
+/// and a window is time-bounded, so reconciliation settles it from the durable
+/// row. Callers re-check their epoch after each call. Reading is side-effect
+/// free, and ordinary lease renewal is unfenced by design.
 #[async_trait]
 impl crate::bgp::GuardedFlowSpecSpeaker for FencedAnnouncer {
-    async fn issue_window(&self, owner: &str, seconds: u32) -> Result<crate::bgp::IssuedWindow> {
-        self.fence.ensure_active()?;
+    async fn issue_window(
+        &self,
+        owner: &str,
+        seconds: u32,
+        turn: &Turn,
+    ) -> Result<crate::bgp::IssuedWindow> {
+        turn.ensure_for(&self.fence)?;
         self.inner
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?
-            .issue_window(owner, seconds)
+            .issue_window(owner, seconds, turn)
             .await
     }
     async fn add_guarded(
@@ -490,12 +501,12 @@ impl crate::bgp::GuardedFlowSpecSpeaker for FencedAnnouncer {
             .renew_guarded(owner, generation, window, seconds, auth)
             .await
     }
-    async fn delete_guarded(&self, rule: &crate::bgp::GuardedRule) -> Result<()> {
-        self.fence.ensure_active()?;
+    async fn delete_guarded(&self, rule: &crate::bgp::GuardedRule, turn: &Turn) -> Result<()> {
+        turn.ensure_for(&self.fence)?;
         self.inner
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?
-            .delete_guarded(rule)
+            .delete_guarded(rule, turn)
             .await
     }
     async fn guarded_inventory(&self) -> Result<crate::bgp::GuardedInventory> {
@@ -667,10 +678,10 @@ mod tests {
             fence.set(false);
             fence.set(regained);
             assert!(futures_util::poll!(&mut waiting).is_ready());
-            assert!(matches!(turn.ensure(), Err(PrefixdError::Standby)));
+            assert!(matches!(turn.ensure(), Err(PrefixdError::FenceLost)));
             assert!(matches!(
                 turn.ensure_for(&fence),
-                Err(PrefixdError::Standby)
+                Err(PrefixdError::FenceLost)
             ));
             // Nothing changes any more, so only the check itself can end this.
             assert!(turn.lost().now_or_never().is_some());
@@ -712,11 +723,11 @@ mod tests {
         );
         assert!(matches!(
             writer.announce(&rule, fixture::auth_in(&old)).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert!(matches!(
             writer.withdraw(&rule, &old).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(inner.announced_count().await, 0);
         assert!(writer.reader().is_some() && writer.peer_observer().is_some());
@@ -725,7 +736,7 @@ mod tests {
         // Holding the fence again does not revive work from before the loss.
         assert!(matches!(
             writer.announce(&rule, fixture::auth_in(&old)).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(inner.announced_count().await, 0);
         let fresh = fence.begin_turn().unwrap();
@@ -762,7 +773,7 @@ mod tests {
             fenced
                 .announce_blackhole(&route, fixture::auth_in(&turn))
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(stored().await, 0, "standby announce reached the speaker");
         fence.set(true);
@@ -775,7 +786,7 @@ mod tests {
         fence.set(false);
         assert!(matches!(
             fenced.withdraw_blackhole(&route.prefix(), "", &turn).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(stored().await, 1, "standby withdraw reached the speaker");
         // Reads stay available in standby.
@@ -793,7 +804,7 @@ mod tests {
             fenced
                 .announce_leased_blackhole(&leased, 60, fixture::auth_in(&turn))
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         let leases = writer
             .injection_leases()
@@ -985,7 +996,12 @@ mod tests {
 
     #[async_trait]
     impl crate::bgp::GuardedFlowSpecSpeaker for GuardedRecorder {
-        async fn issue_window(&self, _: &str, seconds: u32) -> Result<crate::bgp::IssuedWindow> {
+        async fn issue_window(
+            &self,
+            _: &str,
+            seconds: u32,
+            _: &Turn,
+        ) -> Result<crate::bgp::IssuedWindow> {
             self.issues
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::bgp::IssuedWindow {
@@ -1021,7 +1037,7 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(30_000)
         }
-        async fn delete_guarded(&self, _: &crate::bgp::GuardedRule) -> Result<()> {
+        async fn delete_guarded(&self, _: &crate::bgp::GuardedRule, _: &Turn) -> Result<()> {
             self.deletes
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
@@ -1033,7 +1049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guarded_add_and_renew_refuse_a_lost_turn_but_other_calls_stay_as_they_were() {
+    async fn guarded_mutations_refuse_a_stale_turn_before_any_rpc() {
         use std::sync::atomic::Ordering::SeqCst;
         let inner = Arc::new(GuardedRecorder::default());
         let fence = Arc::new(ControllerFence::new(true));
@@ -1063,13 +1079,13 @@ mod tests {
         let stale = fixture::auth_in(&old);
         assert!(matches!(
             speaker.add_guarded(&rule, stamp, 30, stale).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert!(matches!(
             speaker
                 .renew_guarded("prefixd.scrub.a", stamp, stamp, 30, stale)
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         let unrelated_fence = Arc::new(ControllerFence::new(true));
         unrelated_fence.set(false);
@@ -1079,26 +1095,32 @@ mod tests {
         let auth = fixture::auth_in(&unrelated);
         assert!(matches!(
             speaker.add_guarded(&rule, stamp, 30, auth).await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert!(matches!(
             speaker
                 .renew_guarded("prefixd.scrub.a", stamp, stamp, 30, auth)
                 .await,
-            Err(PrefixdError::Standby)
+            Err(PrefixdError::FenceLost)
         ));
         assert_eq!(
             inner.adds.load(SeqCst) + inner.renews.load(SeqCst),
             0,
             "no stale guarded add or renewal reached the inner speaker"
         );
-        // The accepted gap: these calls stay guarded only by active state or
-        // exact revision, not by the selecting turn.
-        speaker.issue_window("prefixd.scrub.a", 30).await.unwrap();
-        speaker.delete_guarded(&rule).await.unwrap();
+        // These calls were selected in the old, ended turn: a loss and regain
+        // must answer FenceLost, not Standby, and reach no RPC.
+        assert!(matches!(
+            speaker.issue_window("prefixd.scrub.a", 30, &old).await,
+            Err(PrefixdError::FenceLost)
+        ));
+        assert!(matches!(
+            speaker.delete_guarded(&rule, &old).await,
+            Err(PrefixdError::FenceLost)
+        ));
         assert_eq!(
             (inner.issues.load(SeqCst), inner.deletes.load(SeqCst)),
-            (1, 1)
+            (0, 0)
         );
         fence.set(false);
         speaker.guarded_inventory().await.unwrap();
@@ -1106,6 +1128,15 @@ mod tests {
 
         fence.set(true);
         let fresh = fence.begin_turn().unwrap();
+        speaker
+            .issue_window("prefixd.scrub.a", 30, &fresh)
+            .await
+            .unwrap();
+        speaker.delete_guarded(&rule, &fresh).await.unwrap();
+        assert_eq!(
+            (inner.issues.load(SeqCst), inner.deletes.load(SeqCst)),
+            (1, 1)
+        );
         let auth = fixture::auth_in(&fresh);
         speaker.add_guarded(&rule, stamp, 30, auth).await.unwrap();
         speaker
@@ -1172,7 +1203,7 @@ mod tests {
         }
 
         for result in each_bounded!(&old) {
-            assert!(matches!(result, Err(PrefixdError::Standby)), "{result:?}");
+            assert!(matches!(result, Err(PrefixdError::FenceLost)), "{result:?}");
         }
         fence.set(true);
         let fresh = fence.begin_turn().unwrap();
@@ -1197,7 +1228,7 @@ mod tests {
         ]);
         assert_eq!(refused.len(), 12);
         for result in refused {
-            assert!(matches!(result, Err(PrefixdError::Standby)), "{result:?}");
+            assert!(matches!(result, Err(PrefixdError::FenceLost)), "{result:?}");
         }
         assert_eq!(inner.durable.load(SeqCst) + inner.bounded.load(SeqCst), 0);
 

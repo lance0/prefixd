@@ -1,6 +1,9 @@
 use std::{cell::Cell, fmt, sync::Arc};
 
-use axum::{http::StatusCode, response::Response};
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use sqlx::PgPool;
 use tower_sessions::{
     SessionStore,
@@ -42,11 +45,13 @@ pub(super) fn lookup_failed() -> PrefixdError {
 pub(crate) async fn with_lookup_status(request: impl Future<Output = Response>) -> Response {
     LOOKUP_FAILED
         .scope(Cell::new(false), async {
-            let mut response = request.await;
+            let response = request.await;
             if response.status() == StatusCode::INTERNAL_SERVER_ERROR
                 && LOOKUP_FAILED.with(Cell::get)
             {
-                *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                // axum-login's empty 500 carries nothing worth keeping.
+                return crate::api::handlers::AppError(PrefixdError::CredentialStoreUnavailable)
+                    .into_response();
             }
             response
         })

@@ -453,7 +453,7 @@ async fn speaker_audit_refuses_commit_after_epoch_loss_without_unknown_log() {
         .await
         .expect("stale epoch returns")
         .unwrap_err();
-    assert!(matches!(error, PrefixdError::Standby), "{error:?}");
+    assert!(matches!(error, PrefixdError::FenceLost), "{error:?}");
     wait_app_idle(&pool, APP).await;
     assert_no_commit_unknown_or_timeout(&logs);
     assert_eq!(audit_count(&pool, entry.audit_id).await, 0);
