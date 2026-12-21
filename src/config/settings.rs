@@ -1297,12 +1297,10 @@ fn reject_removed_keys(content: &str) -> Result<()> {
         ));
     }
     if let Some(alerting) = document.get("alerting") {
-        errors.extend(
-            crate::alerting::AlertingConfig::removed_escalated_event_errors_at(
-                alerting,
-                "alerting.",
-            ),
-        );
+        errors.extend(crate::alerting::AlertingConfig::refused_event_errors_at(
+            alerting,
+            "alerting.",
+        ));
     }
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
     Ok(())

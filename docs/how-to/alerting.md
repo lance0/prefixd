@@ -379,6 +379,8 @@ secrets shown as `***`. Editing and sending a test alert need the admin role.
 1. Select **Edit**, then **Add destination** and the platform.
 2. Fill in the fields. A secret you type is saved inline in `alerting.yaml`.
 3. Choose events per destination, or leave them unset to use the global list.
+   Check **Operational incidents** on each destination that should receive
+   [operational incidents](#send-operational-incidents).
 4. Select **Save**. The controller validates the whole configuration, writes
    `alerting.yaml`, keeps the previous file as `alerting.yaml.bak` and applies
    it at once. The audit log records the change and who made it.
@@ -411,7 +413,10 @@ was removed and is refused in a file or editor save, at the top level or on a
 destination, naming the key and what to do: remove it and list the events the
 filter should keep. Clearing a list can widen delivery. `test` is not a
 filter value: the test alert ignores filters, and a file or editor save that
-lists `test` is refused.
+lists `test` is refused. `operations.degraded` and `operations.recovered` are
+not filter values either; a file or editor save that lists them is refused
+with guidance to set [`operations: true`](#send-operational-incidents)
+instead.
 
 A destination with a nonempty `events` list receives only those events. A
 destination whose list is absent or empty, including `events: []`, uses the
@@ -433,6 +438,84 @@ destinations:
 ```
 
 There is no switch to pause a destination; remove it to stop its alerts.
+
+## Send operational incidents
+
+The active enforced controller records an operational incident for its POP when
+withdrawals stay pending, the speaker's session state can't be read, or
+reconciliation passes keep failing. The dashboard banner and health detail
+always show it. A destination also receives it once it sets
+`operations: true`:
+
+```yaml
+destinations:
+  - type: pagerduty
+    routing_key_env: PAGERDUTY_ROUTING_KEY
+    events: [mitigation.created, mitigation.withdrawn, mitigation.expired]
+    operations: true
+  - type: slack
+    webhook_url_env: SLACK_WEBHOOK_URL
+```
+
+`operations` defaults to `false`, and it is the only switch. Event filters,
+the destination's own and the top-level list, don't select operational
+incidents and don't block them. A destination without `operations: true`
+receives none, even with no filter at all.
+
+| Event | Sent when | Severity |
+|-------|-----------|----------|
+| `operations.degraded` | An incident opens, and again when a cause joins or clears while it stays open | warning |
+| `operations.recovered` | The controller resolves the incident | info |
+
+| Cause | Plain text in the alert |
+|-------|-------------------------|
+| `withdrawal_pending` | pending withdrawals |
+| `speaker_observation` | speaker session state unreadable |
+| `reconciliation_failing` | reconciliation passes failing |
+
+The message reads `Operations degraded at pop-a: pending withdrawals, speaker
+session state unreadable`, or `Operations recovered at pop-a`. Every alert for
+one incident carries the same `incident_id`. PagerDuty uses it as the
+deduplication key and Opsgenie as the alert alias, so `operations.degraded`
+opens one provider incident, a cause change updates it, and
+`operations.recovered` resolves it. Mitigation incidents keep their mitigation
+ID, so the two never collide. The generic webhook adds `incident_id`, `causes`,
+`causes_text`, `opened_at` and, on recovery, `resolved_at` to the usual JSON:
+
+```json
+{
+  "event_type": "operations.degraded",
+  "severity": "warning",
+  "title": "Operations Degraded",
+  "message": "Operations degraded at pop-a: pending withdrawals",
+  "source": "prefixd",
+  "timestamp": "2026-01-15T10:30:00Z",
+  "pop": "pop-a",
+  "incident_id": "6f1c2a7e-0d4b-4d8e-9a51-3c2b7f0e8d11",
+  "causes": ["withdrawal_pending"],
+  "causes_text": ["pending withdrawals"],
+  "opened_at": "2026-01-15T10:29:30Z"
+}
+```
+
+prefixd sends an operational alert only after the incident change commits,
+and never from a standby or a dry-run controller. A controller that takes over
+adopts the open incident without sending it again, and sends
+`operations.recovered` when it resolves it.
+
+Delivery is at most once. prefixd keeps no record of which destination
+received which incident, so an alert lost to a controller crash, a full
+destination queue or a delivery that fails after its
+[retries](#current-limits) is not sent again. If `operations.degraded` is lost,
+the dashboard still shows the incident and a later `operations.recovered` still
+arrives. If `operations.recovered` is lost, close the PagerDuty incident or
+Opsgenie alert by hand. A row closed by hand with the
+[upgrade guide's SQL](upgrading.md#operations-incidents-and-migration-031)
+sends no `operations.recovered`, so close the provider incident too.
+
+Dashboard notification mutes and quiet hours for `operations.degraded` and
+`operations.recovered` apply to dashboard toasts only; they don't change what
+alert destinations receive.
 
 ## Send a test alert
 
@@ -462,7 +545,8 @@ command.
 
 The test is sent as a `test` event titled **Test Alert** at `info` severity, for
 `203.0.113.1`, `udp_flood`, `discard`, customer `test_customer` and POP `test`.
-It reaches every configured destination, whatever its event filter, and
+It reaches every configured destination, whatever its event filter or
+`operations` setting, and
 `results` lists one entry per destination: `index` is the destination's position
 in the running configuration, counted from 0, which identifies its card in the
 editor. The dashboard keys each result by `index`, not by the entry's position
@@ -490,6 +574,8 @@ details.
 | `mitigation.created` | Mitigation Created | warning | `discard mitigation for 203.0.113.10 (udp_flood) in iad1` |
 | `mitigation.withdrawn` | Mitigation Withdrawn | info | `Withdrawn discard for 203.0.113.10` |
 | `mitigation.expired` | Mitigation Expired | info | `TTL expired for 203.0.113.10 (udp_flood)` |
+| `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
+| `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
 
 | Destination | Format |
 |-------------|--------|
@@ -501,7 +587,10 @@ details.
 | Opsgenie | Alert with priority P3 for warning and P5 for info, tags `prefixd` and the event, and the details |
 | Generic | The JSON [shown above](#generic-webhook) |
 
-Customer and POP appear only when the mitigation has them. A dry-run
+Operational alerts carry the POP and incident ID instead of mitigation
+details; Slack, Discord, Teams and Telegram show the incident ID, and PagerDuty
+and Opsgenie add `incident_id`, `causes`, `opened_at` and `resolved_at` to their
+details. Customer and POP appear only when the mitigation has them. A dry-run
 mitigation's alerts say so: the title starts with `Dry Run: `, the message ends
 with `— dry run, not announced`, and the generic webhook JSON adds
 `"dry_run": true`. Chat, incident and webhook payloads carry the same marker in
@@ -676,9 +765,9 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
   controller task caused the change. Use the audit log; naming the origin and
   actor in alerts is planned.
 - **Trigger and resolve ordering is best effort.** For PagerDuty and Opsgenie,
-  a withdrawal or expiry stops pending retries of that mitigation's trigger at
-  the same destination, and the resolve waits for a trigger request already in
-  flight before it is sent. A trigger request that timed out may still arrive
+  a withdrawal, expiry or `operations.recovered` stops pending retries of that
+  mitigation's or incident's trigger at the same destination, and the resolve
+  waits for a trigger request already in flight before it is sent. A trigger request that timed out may still arrive
   at the provider after the resolve. The ordering state is in memory: a
   controller restart or configuration reload starts fresh, so a trigger retry
   from before the reload is not stopped by a later resolve. Chat and generic

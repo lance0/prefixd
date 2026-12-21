@@ -134,6 +134,34 @@ function DestinationEventsFilter({ dest, onChange }: { dest: DraftDestination; o
   )
 }
 
+// The only switch for operational incident alerts. Unchecked removes the key,
+// so an untouched destination round-trips unchanged.
+function DestinationOperationsToggle({ dest, onChange }: { dest: DraftDestination; onChange: (d: DraftDestination) => void }) {
+  const id = useId()
+
+  const toggle = (checked: boolean) => {
+    const { operations: _previous, ...rest } = dest
+    onChange(checked ? { ...rest, operations: true } : rest)
+  }
+
+  return (
+    <div className="mt-3 pt-3 border-t border-border/50">
+      <div className="flex items-center gap-1.5">
+        <Checkbox
+          id={`${id}-operations`}
+          checked={dest.operations === true}
+          onCheckedChange={(checked) => toggle(checked === true)}
+          aria-describedby={`${id}-operations-help`}
+        />
+        <Label htmlFor={`${id}-operations`} className="cursor-pointer">Operational incidents</Label>
+      </div>
+      <p id={`${id}-operations-help`} className="text-xs text-muted-foreground mt-1">
+        Send operations.degraded when the controller detects pending withdrawals, an unreadable speaker or failing reconciliation, and operations.recovered when it clears. Event filters do not apply.
+      </p>
+    </div>
+  )
+}
+
 function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange: (d: DraftDestination) => void }) {
   const id = useId()
   const update = (field: string, value: string) => onChange({ ...dest, [field]: value })
@@ -274,6 +302,7 @@ function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange:
       )}
       <div className="sm:col-span-2">
         <DestinationEventsFilter dest={dest} onChange={onChange} />
+        <DestinationOperationsToggle dest={dest} onChange={onChange} />
       </div>
     </div>
   )
@@ -301,11 +330,12 @@ function ReadOnlyDestCard({ dest, testResult }: { dest: AlertingDestination; tes
           )
         )}
       </div>
-      {dest.events && dest.events.length > 0 && (
+      {((dest.events && dest.events.length > 0) || dest.operations) && (
         <div className="flex flex-wrap gap-1 mt-1.5 ml-11">
-          {dest.events.map((e) => (
+          {dest.events?.map((e) => (
             <Badge key={e} variant="outline" className="py-0">{e}</Badge>
           ))}
+          {dest.operations ? <Badge variant="outline" className="py-0">operational incidents</Badge> : null}
         </div>
       )}
     </div>

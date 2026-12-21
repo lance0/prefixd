@@ -3124,6 +3124,63 @@ async fn update_alerting_refuses_removed_escalated_event_with_guidance() {
     assert!(path.exists());
 }
 
+/// Operational events are selected only by `operations: true`; listing them
+/// in `events` is refused with guidance, and the opt-in round-trips.
+#[tokio::test]
+async fn update_alerting_refuses_operations_events_and_keeps_the_opt_in() {
+    const CANARY: &str = "hunter2-canary";
+    let dir = tempfile::tempdir().unwrap();
+    let app = setup_app_with_config_dir(dir.path().to_path_buf()).await;
+    let uri = "/v1/config/alerting";
+    let path = dir.path().join("alerting.yaml");
+    for name in ["operations.degraded", "operations.recovered"] {
+        for (body, expected_path) in [
+            (serde_json::json!({"events": [name]}), "events[0]:"),
+            (
+                serde_json::json!({
+                    "destinations": [{
+                        "type": "generic",
+                        "url": "https://example.invalid/hook",
+                        "secret": CANARY,
+                        "events": ["mitigation.created", name],
+                    }],
+                    "events": [],
+                }),
+                "destinations[0].events[1]:",
+            ),
+        ] {
+            let (status, response) =
+                correlation_config_request(&app, "PUT", uri, &body.to_string()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+            let errors = response["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1, "{response}");
+            let error = errors[0].as_str().unwrap();
+            assert!(error.starts_with(expected_path), "{error}");
+            assert!(error.contains("set `operations: true`"), "{error}");
+            assert!(!error.contains(CANARY), "{error}");
+            assert!(!path.exists(), "rejected PUT wrote alerting.yaml");
+        }
+    }
+
+    let valid = serde_json::json!({
+        "destinations": [
+            {"type": "generic", "url": "https://example.invalid/hook", "operations": true},
+            {"type": "generic", "url": "https://example.invalid/other"},
+        ],
+        "events": ["mitigation.created"],
+    });
+    let (status, body) = correlation_config_request(&app, "PUT", uri, &valid.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, current) = correlation_config_request(&app, "GET", uri, "").await;
+    assert_eq!(current["destinations"][0]["operations"], true, "{current}");
+    assert!(
+        current["destinations"][1].get("operations").is_none(),
+        "{current}"
+    );
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("operations: true"), "{saved}");
+}
+
 #[tokio::test]
 async fn test_update_alerting_operator_forbidden() {
     let dir = tempfile::tempdir().unwrap();

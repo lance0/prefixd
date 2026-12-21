@@ -22,8 +22,9 @@ Back up PostgreSQL and stop all controllers sharing the database before
 upgrading them together. Migration 031 creates the `operations_incidents` table
 and its indexes. It alters no existing table and rewrites no rows. The active
 controller records open operations incidents there. Health detail, the
-WebSocket feed and the dashboard show them. Alert filters and destinations get
-no new events in this release.
+WebSocket feed and the dashboard show them. Existing alert destinations get no
+new events; set `operations: true` on a destination to
+[send it operational incidents](alerting.md#send-operational-incidents).
 
 The migration is one-way. Older controllers refuse schema 31. Any downgrade
 needs a restore from the backup; follow the
@@ -50,7 +51,9 @@ WHERE pop = '<pop>' AND resolved_at IS NULL;
 ```
 
 Start the controllers again. A cause that is still present opens a new
-incident after the first reconciliation pass.
+incident after the first reconciliation pass. Closing a row this way sends no
+`operations.recovered` alert, so also close any PagerDuty incident or Opsgenie
+alert it opened.
 
 ### Check configuration symlinks
 

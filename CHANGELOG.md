@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controllers sharing it first. Migration 031 adds the
   `operations_incidents` table. Upgrade controllers sharing a database
   together; older binaries refuse schema 31 and downgrade requires a restore.
-  Existing alert destinations receive no new events in this release.
+  Existing alert destinations receive no new events until they set
+  `operations: true`.
   See [operations incidents](docs/how-to/upgrading.md#operations-incidents-and-migration-031).
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
@@ -115,7 +116,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   WebSocket feed adds `operations_incident`, the dashboard shows the active
   causes in the controller banner and Admin Status, and notification
   preferences accept `operations.degraded`/`operations.recovered` mutes.
-  Delivery opt-in and senders remain future work.
+- **[Send operational incidents to alert destinations](docs/how-to/alerting.md#send-operational-incidents).**
+  A destination with `operations: true` receives `operations.degraded`
+  (warning) when an incident opens or its causes change and
+  `operations.recovered` (info) when it resolves. PagerDuty and Opsgenie key
+  both on the incident ID, so recovery resolves the incident that degradation
+  opened. The generic webhook adds `incident_id`, `causes`, `causes_text`,
+  `opened_at` and `resolved_at`. Event filters don't select these events and
+  refuse their names. The dashboard editor has an **Operational incidents**
+  checkbox. Delivery is at most once.
 - **See gaps in destination port coverage.** `GET /v1/events`, IP history
   and the duplicate ban's `409` `event_outcome` now include `port_coverage`.
   The dashboard flags partial admissions and admission errors. Event details

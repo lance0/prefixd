@@ -47,6 +47,9 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
     if let Some(ref pop) = alert.pop {
         fields.push(serde_json::json!({"name": "POP", "value": pop, "inline": true}));
     }
+    if let Some(ref incident) = alert.incident_id {
+        fields.push(serde_json::json!({"name": "Incident ID", "value": incident, "inline": false}));
+    }
 
     let embed = serde_json::json!({
         "title": alert.title,
