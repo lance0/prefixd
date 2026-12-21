@@ -7,14 +7,15 @@ pub use metrics::*;
 /// Characters that must not reach a terminal or display name raw: controls,
 /// line and paragraph separators, and the invisible format characters that
 /// reorder text or hide content (soft hyphen, bidirectional marks, embeddings,
-/// overrides and isolates, zero-width characters, invisible operators,
+/// overrides and isolates, zero-width characters other than the joiners
+/// U+200C and U+200D that Persian, Indic and emoji text need, invisible operators,
 /// deprecated format controls, the byte order mark, interlinear annotation
 /// and tag characters). Combining marks and other visible Unicode pass.
 pub fn is_unsafe_display_char(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{00AD}' | '\u{061C}' | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
+            | '\u{200B}' | '\u{200E}' | '\u{200F}'
             | '\u{2028}' | '\u{2029}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
@@ -145,8 +146,6 @@ mod tests {
             '\u{61c}',
             '\u{180e}',
             '\u{200b}',
-            '\u{200c}',
-            '\u{200d}',
             '\u{200f}',
             '\u{2028}',
             '\u{2029}',
@@ -168,6 +167,8 @@ mod tests {
         for c in [
             'a',
             'é',
+            '\u{200c}',
+            '\u{200d}',
             '\u{301}',
             '\u{2010}',
             '\u{fffc}',

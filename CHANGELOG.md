@@ -429,11 +429,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   historical.
 - **`prefixdctl` human output escapes invisible format characters.** Besides
   control characters, table and text output now escapes line and paragraph
-  separators, bidirectional controls, zero-width characters, the byte order
-  mark and tag characters as `\u{...}`, so a server-supplied value such as a
-  peer name cannot reorder or hide terminal text. Doctor escapes every text
-  field of its table, including peer names. Combining marks and other visible
-  Unicode print unchanged. OIDC display names drop the same set.
+  separators, bidirectional controls, zero-width characters other than the
+  joiners U+200C and U+200D, the byte order mark and tag characters as
+  `\u{...}`, so a server-supplied value such as a peer name cannot reorder or
+  hide terminal text. Doctor escapes every text field of its table, including
+  peer names. Combining marks and other visible Unicode, including the joiners
+  that Persian, Indic and emoji text need, print unchanged. OIDC display names drop the same set, which now also covers the
+  soft hyphen, invisible operators, deprecated format controls and tag
+  characters.
 - **Bounded reads cut by the client statement limit log `database request
   failed` with `sqlstate="57014"`.** The API status, code and public message are
   unchanged. The error's message no longer includes the driver text, so no

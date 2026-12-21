@@ -3005,6 +3005,8 @@ mod tests {
             "a\\u{2066}b\\u{2069}c\\u{feff}d\\u{202e}e\\u{200b}f"
         );
         assert_eq!(human_text("e\u{301}"), "e\u{301}");
+        // Joiners that Persian, Indic and emoji text need stay raw.
+        assert_eq!(human_text("a\u{200c}b\u{200d}c"), "a\u{200c}b\u{200d}c");
     }
 
     #[test]
