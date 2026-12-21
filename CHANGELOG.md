@@ -413,6 +413,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Doctor keeps a current-tenure export inventory failure as a failed check.**
+  After a fence regain it no longer reports the failure as historical while
+  retaining routes from the earlier tenure; an earlier tenure's failure stays
+  historical. Peer names in the doctor table now use the same terminal escaping
+  as other CLI text.
+- **Bounded reads cut by the client statement limit log `database request
+  failed` with `sqlstate="57014"`.** The API status, code and public message are
+  unchanged, and the log omits the wrapped driver error text.
 - **API errors no longer repeat rejected path or query values.** If a
   parameter cannot be decoded, `details.reason` names the parameter and
   the problem. The HTTP status and error code stay the same.

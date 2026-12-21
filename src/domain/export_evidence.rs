@@ -387,9 +387,15 @@ impl From<BlackholeExportSummary> for FlowSpecExportSummary {
     }
 }
 
+#[derive(Debug)]
+struct InventoryFailure {
+    error: String,
+    epoch: u64,
+}
+
 #[derive(Debug, Default)]
 struct Snapshot {
-    inventory_error: Option<String>,
+    inventory_error: Option<InventoryFailure>,
     observed_at: Option<DateTime<Utc>>,
     epoch: Option<u64>,
     routes: HashMap<Uuid, StoredEvidence>,
@@ -464,12 +470,14 @@ impl ExportEvidenceStore {
         };
     }
 
-    /// The candidate set is unknown: keep prior complete observations, never an empty set.
-    pub fn inventory_failed(&self, error: String) {
+    /// The candidate set is unknown in `epoch`: keep prior complete
+    /// observations, never an empty set. A failure from an earlier epoch does
+    /// not apply to a later tenure.
+    pub fn inventory_failed(&self, epoch: u64, error: String) {
         self.0
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
-            .inventory_error = Some(error);
+            .inventory_error = Some(InventoryFailure { error, epoch });
     }
 
     /// Borrow one route for projection without cloning peer details or errors.
@@ -481,29 +489,38 @@ impl ExportEvidenceStore {
     ) {
         let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
         let stored = snapshot.routes.get(&id);
+        let inventory_failed = snapshot
+            .inventory_error
+            .as_ref()
+            .is_some_and(|failure| Some(failure.epoch) == epoch);
         visit(
             stored.map(|s| &s.evidence),
             stored.is_some_and(|s| Some(s.epoch) != epoch),
-            snapshot.inventory_error.is_some(),
+            inventory_failed,
         );
     }
 
     pub fn get(&self, mitigation_id: Uuid, epoch: Option<u64>) -> Option<BlackholeExportEvidence> {
         let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
+        let inventory_error = snapshot
+            .inventory_error
+            .as_ref()
+            .filter(|failure| Some(failure.epoch) == epoch)
+            .map(|failure| failure.error.as_str());
         let mut evidence = match snapshot.routes.get(&mitigation_id) {
             Some(stored) => {
                 let mut evidence = stored.evidence.clone();
                 evidence.historical = epoch != Some(stored.epoch);
                 evidence
             }
-            None if snapshot.inventory_error.is_some() => {
+            None if inventory_error.is_some() => {
                 BlackholeExportEvidence::unobserved(ExportObservation::Error)
             }
             None => return None,
         };
-        if let Some(error) = &snapshot.inventory_error {
+        if let Some(error) = inventory_error {
             evidence.status = ExportObservation::Error;
-            evidence.error = Some(error.clone());
+            evidence.error = Some(error.to_owned());
             if !evidence.historical {
                 evidence.counts = Default::default();
             }
@@ -551,6 +568,10 @@ impl ExportEvidenceStore {
         epoch: Option<u64>,
         with_historical: bool,
     ) -> BlackholeExportSummary {
+        let inventory_failed = snapshot
+            .inventory_error
+            .as_ref()
+            .is_some_and(|failure| Some(failure.epoch) == epoch);
         let mut summary = BlackholeExportSummary {
             historical: snapshot.observed_at.is_some() && snapshot.epoch != epoch,
             observed_at: snapshot.observed_at,
@@ -569,7 +590,7 @@ impl ExportEvidenceStore {
             if historical && !with_historical {
                 continue;
             }
-            if snapshot.inventory_error.is_none() {
+            if !inventory_failed {
                 summary.counts.committed += evidence.counts.committed;
                 summary.counts.withheld += evidence.counts.withheld;
                 summary.counts.pending += evidence.counts.pending;
@@ -582,7 +603,7 @@ impl ExportEvidenceStore {
                 });
             }
         }
-        if snapshot.inventory_error.is_some() {
+        if inventory_failed {
             // One inventory-level failure when no candidate keys are known yet.
             summary.errors = snapshot.routes.len().max(1);
         }
@@ -628,6 +649,37 @@ mod tests {
             session_age_seconds: age,
             ..PeerStatus::default()
         }
+    }
+
+    #[test]
+    fn inventory_failure_applies_only_to_its_own_epoch() {
+        let store = ExportEvidenceStore::default();
+        let id = Uuid::new_v4();
+        let observed_at = Utc::now();
+        let committed = BlackholeExportEvidence::from_read(
+            &Ok(Some(vec![peer(
+                "192.0.2.1",
+                ExportDisposition::Committed,
+                "",
+            )])),
+            None,
+            observed_at,
+        );
+        store.replace(
+            observed_at,
+            7,
+            HashMap::from([(id, ("192.0.2.10/32".to_string(), committed))]),
+        );
+        store.inventory_failed(7, "seeded_failure".into());
+        let current = store.get(id, Some(7)).unwrap();
+        assert_eq!(current.status, ExportObservation::Error);
+        assert!(!current.historical);
+        assert_eq!(store.current_summary(Some(7)).errors, 1);
+
+        let historical = store.get(id, Some(8)).unwrap();
+        assert!(historical.historical);
+        assert_eq!(historical.status, ExportObservation::Observed);
+        assert_eq!(store.current_summary(Some(8)).errors, 0);
     }
 
     #[test]

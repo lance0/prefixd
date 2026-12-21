@@ -815,7 +815,7 @@ impl PrefixdError {
     /// could carry a credential, such as a row in a constraint detail.
     pub fn sqlstate(&self) -> Option<String> {
         match self {
-            Self::Database(error) => error
+            Self::Database(error) | Self::ReadStatementLimit(error) => error
                 .as_database_error()
                 .and_then(|error| error.code())
                 .map(Into::into),
