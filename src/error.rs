@@ -731,6 +731,12 @@ pub enum PrefixdError {
     IpNotOwned(String),
 
     // BGP errors
+    #[error("injection lease observation is unsupported")]
+    LeaseReadUnsupported,
+
+    #[error("injection lease observation timed out")]
+    LeaseReadTimeout,
+
     #[error("{backend} does not support FlowSpec family {family}")]
     UnsupportedFlowSpecScope { backend: &'static str, family: i32 },
 
@@ -969,7 +975,9 @@ impl PrefixdError {
             | Self::DatabaseBudgetExceeded
             | Self::Json(_)
             | Self::Config(_) => ApiErrorCode::InternalError,
-            Self::BgpAnnouncementFailed(_)
+            Self::LeaseReadUnsupported
+            | Self::LeaseReadTimeout
+            | Self::BgpAnnouncementFailed(_)
             | Self::BgpWithdrawalFailed(_)
             | Self::BgpSessionError { .. }
             | Self::Migration(_)

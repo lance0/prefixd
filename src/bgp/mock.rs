@@ -623,6 +623,10 @@ pub struct FaultyBlackholes {
     pub block_flowspec_adds: std::sync::atomic::AtomicBool,
     pub flowspec_add_entered: tokio::sync::Notify,
     pub release_flowspec_add: tokio::sync::Notify,
+    /// Hold a leased add reply after the speaker applied the operation.
+    pub delay_lease_reply: std::sync::atomic::AtomicBool,
+    pub lease_applied: tokio::sync::Notify,
+    pub release_lease_reply: tokio::sync::Notify,
     /// Lost and taken back once the next mutation applied, before its reply.
     pub flicker_before_reply:
         std::sync::Mutex<Option<std::sync::Arc<crate::fence::ControllerFence>>>,
@@ -630,6 +634,17 @@ pub struct FaultyBlackholes {
 
 #[cfg(test)]
 impl FaultyBlackholes {
+    async fn leased_reply<T>(&self, result: Result<T>) -> Result<T> {
+        if self
+            .delay_lease_reply
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.lease_applied.notify_one();
+            self.release_lease_reply.notified().await;
+        }
+        self.reply(result)
+    }
+
     async fn pause_delete(&self) {
         if self
             .block_deletes
@@ -773,7 +788,8 @@ impl FlowSpecWriter for FaultyBlackholes {
                 "AddLeasedFlowSpec RPC failed: Unimplemented".into(),
             ));
         }
-        self.reply(self.inner.announce_leased(rule, lease_seconds, auth).await)
+        self.leased_reply(self.inner.announce_leased(rule, lease_seconds, auth).await)
+            .await
     }
     async fn withdraw(&self, rule: &FlowSpecRule, turn: &crate::fence::Turn) -> Result<()> {
         turn.ensure()?;
@@ -844,11 +860,12 @@ impl BlackholeSpeaker for FaultyBlackholes {
             ));
         }
         self.inject_before_add().await;
-        self.reply(
+        self.leased_reply(
             self.inner
                 .announce_leased_blackhole(route, lease_seconds, auth)
                 .await,
         )
+        .await
     }
     async fn withdraw_blackhole(
         &self,

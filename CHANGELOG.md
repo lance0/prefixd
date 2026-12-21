@@ -201,18 +201,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket now name the path, the failed check and the mode or UID instead of a
   fixed phrase. See
   [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
-- **Don't assume `remaining_seconds` is at most `lease_seconds`.** After a
-  restart it starts from the time rustbgpd reports for the adopted generation.
-  A renewal attempt can shorten that estimate even if the reply is lost.
-- **Check monitors keyed only on lease renewal overdue.** At the estimated
-  deadline, health now reports `speaker.lease.state: expired`
-  with `renewal_overdue: false` and the `lease_expired` reason instead of
-  `lease_renewal_overdue`, and doctor reports `expired`. Match both reasons, or
-  alert on `prefixd_injection_lease_renewal_overdue`, which still fires. See
-  [controller health and lease warnings](docs/how-to/upgrading.md#controller-health-and-lease-warnings).
+- **Don't assume `remaining_seconds` is at most `lease_seconds`.** At adoption
+  it starts from the remaining milliseconds rustbgpd reports, measured from
+  the request start and rounded up for display. A renewal attempt can shorten
+  that estimate even if the reply is lost.
+- **Update lease state monitors, dashboards and doctor parsers.** Health and
+  `prefixd_injection_lease_state{state}` add `estimate_lapsed` and `unknown`,
+  and `expired` now means a complete speaker read confirmed the held lease
+  generation is no longer live. Health adds the `lease_estimate_lapsed` and
+  `lease_unknown` degraded reasons. `prefixdctl doctor` reports
+  `estimate_lapsed` unobserved unless renewal is overdue or stopped or the
+  generation is missing. Confirmed `expired` takes precedence. Allow for
+  `stale` after a handoff or generation loss and `consumed` when a positive
+  sample has no safe time left, alongside `read_failed`, `timeout` and
+  unobserved `unsupported`.
+  Update filters that page only on `expired`, `lease_expired` or the old
+  estimated-deadline behavior; `renewal_overdue`, the independent
+  `prefixd_injection_lease_renewal_overdue` gauge and
+  `PrefixdLeasedMitigationsAtRisk` are unchanged and still fire. Deploy the
+  matching dashboard and `prefixdctl`. See
+  [update lease state monitors](docs/how-to/upgrading.md#update-lease-state-monitors).
 
 ### Added
 
+- **The dashboard shows why the policy engine chose an action.** Hover over
+  or focus **View mitigation details** in the list for the reason. The
+  **Decision** card shows the selected playbook, step, rule, fallback and
+  correlation evidence at admission. It distinguishes an unreadable record
+  from an older mitigation with only current signal group data.
 - **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
   and `prefixdctl mitigations get` show the original playbook, rule, port
   group, fallback and correlation evidence, even after withdrawal. List rows
@@ -562,22 +578,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   peers takes three 50-key walks and refreshes 150 rules per pass instead of
   shrinking to one key. See
   [export evidence](docs/reference/speaker-backends.md#export-evidence).
-- **A held lease reads `expired` at its estimated deadline.**
-  Failed renewals already read `expired` after a lease; a stalled renewal task
-  and a TTL refresh after a stop at the bound now do too, and the lease stays
-  `expired` until a successful renewal or leased add restores `live`.
-  Before, a stalled task kept `state: live` with `renewal_overdue: true`, the
-  `lease_renewal_overdue` health reason, doctor `renewal_overdue` and the
-  dashboard's "Lease renewal overdue", and a refreshed bound returned an
-  expired lease to `live`. Now health reports `state: expired`,
-  `remaining_seconds: 0` and `renewal_overdue: false` with the `lease_expired`
-  reason, doctor fails with `expired` (a renewal stopped at the bound still
-  reports `renewal_stopped`), and the dashboard shows "Injection lease
-  expired". `prefixd_injection_lease_state` is now refreshed on every metrics
-  scrape, so it agrees with health while the renewal task is stalled.
-  `prefixd_injection_lease_renewal_overdue` is unchanged and stays `1`.
-  Expiry is still a local estimate from elapsed time, not a speaker read. This
-  changes the reported state, not the renewal schedule or the TTL bound.
+- **Injection lease expiry is confirmed by the speaker, not inferred from an
+  elapsed estimate.** Health and `prefixd_injection_lease_state{state}` add
+  `estimate_lapsed` (the local estimate passed and confirmation is pending,
+  null `remaining_seconds`) and `unknown` (confirmation failed, timed out, was
+  malformed or stale, is unsupported, or was consumed in transit, null
+  `remaining_seconds`). `expired`
+  now requires a complete owner read confirming the old held generation is no
+  longer live, with `remaining_seconds: 0`; matching zero, complete absence or
+  a different generation confirms only that old pair. At the earlier of a full
+  lease since confirmed live proof or the sampled remote deadline, a bounded,
+  single-flight owner read checks the speaker off the request path and retries
+  unresolved reads at a bounded cadence. It runs only for an active controller
+  or a renewing standby; a stopped standby stays `standby` and does not read.
+  It never blocks renewal, restart detection, health, doctor or scrape. A
+  matching positive read updates only the displayed remote countdown, measured
+  from the monotonic request start plus the reported remaining milliseconds,
+  rounded up, and schedules another check; it does not refresh local proof,
+  `renew_until`, attempt history or local overdue, and it triggers no write,
+  re-add, renewal change or TTL exemption. A restart or refused renewal still
+  invalidates immediately and re-adds under the fence while retaining the lost
+  pair for confirmation. Health adds `lease_estimate_lapsed` and
+  `lease_unknown` degraded reasons with the same known-empty suppression, and
+  the dashboard shows both states. Doctor fails confirmed `expired`
+  (preceding stopped, overdue and missing-generation failures) and reports
+  `estimate_lapsed` unobserved unless an independent failure applies.
+  It distinguishes `stale` and `consumed` samples from `read_failed` and
+  `timeout`. Unsupported reads stay unobserved. A lost renewal reply can no
+  longer let a later owner read overstate the remaining lease.
+  `prefixd_injection_lease_state` is one-hot from one snapshot per scrape so
+  overlapping scrapes cannot leave it non-one-hot or freeze `live`.
+  `renewal_overdue` is still true only for `live` or `renewal_failing`, and
+  the independent `prefixd_injection_lease_renewal_overdue` gauge and
+  `PrefixdLeasedMitigationsAtRisk` alert are unchanged. Dry-run, stopped
+  standby, disabled and GoBGP behavior are unchanged, and this changes no
+  routing, renewal schedule or TTL bound.
 - **A standby start accepts an owned leased rule or route committed during the
   startup read race.** When the speaker holds rules or routes under this
   controller's injection owner that the first ledger read cannot explain,

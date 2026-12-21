@@ -3436,6 +3436,16 @@ async fn failed_lease_rpcs_never_imply_absence_or_fall_back_to_add_path() {
     assert!(fake.paths.lock().unwrap().is_empty());
     assert!(speaker.observe_lease(LEASE_OWNER).await.is_err());
     assert!(speaker.renew_lease(LEASE_OWNER, live(), 60).await.is_err());
+    *fake.refusal.lock().unwrap() = Some(Status::unimplemented("not supported"));
+    assert!(matches!(
+        speaker.observe_lease(LEASE_OWNER).await,
+        Err(PrefixdError::LeaseReadUnsupported)
+    ));
+    *fake.refusal.lock().unwrap() = Some(Status::deadline_exceeded("timed out"));
+    assert!(matches!(
+        speaker.observe_lease(LEASE_OWNER).await,
+        Err(PrefixdError::LeaseReadTimeout)
+    ));
     server.abort();
 }
 

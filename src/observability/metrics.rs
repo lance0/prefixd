@@ -1,4 +1,5 @@
 use once_cell::sync::Lazy;
+use prometheus::core::Collector;
 use prometheus::{
     Counter, CounterVec, Encoder, Gauge, GaugeVec, HistogramVec, TextEncoder, register_counter,
     register_counter_vec, register_gauge, register_gauge_vec, register_histogram_vec,
@@ -298,16 +299,6 @@ pub static INJECTION_LEASE_RENEWALS: Lazy<CounterVec> = Lazy::new(|| {
     .unwrap()
 });
 
-/// One-hot injection lease state: none, live, renewal_failing, expired, not_renewing or standby (ADR 027).
-pub static INJECTION_LEASE_STATE: Lazy<GaugeVec> = Lazy::new(|| {
-    register_gauge_vec!(
-        "prefixd_injection_lease_state",
-        "1 for this controller's current injection lease state (none, live, renewal_failing, expired, not_renewing, standby), 0 for the others",
-        &["state"]
-    )
-    .unwrap()
-});
-
 pub static INJECTION_LEASE_RENEWAL_OVERDUE: Lazy<Gauge> = Lazy::new(|| {
     register_gauge!(
         "prefixd_injection_lease_renewal_overdue",
@@ -315,10 +306,10 @@ pub static INJECTION_LEASE_RENEWAL_OVERDUE: Lazy<Gauge> = Lazy::new(|| {
     ).unwrap()
 });
 
+/// Refreshes the independent overdue alarm. The one-hot injection lease state
+/// series is built from a single keeper snapshot per collection in
+/// `gather_controller_metrics`, never from a shared mutable vector.
 pub fn update_lease_metrics(lease: Option<&crate::domain::LeaseKeeper>) {
-    if let Some(lease) = lease {
-        lease.publish_state();
-    }
     INJECTION_LEASE_RENEWAL_OVERDUE.set(f64::from(u8::from(
         lease.is_some_and(|lease| lease.renewal_overdue()),
     )));
@@ -656,6 +647,44 @@ pub static SIGNAL_GROUP_DECAY_REFRESHES_TOTAL: Lazy<Counter> = Lazy::new(|| {
     .unwrap()
 });
 
+/// A fresh injection lease state vector owned by one collection. Scrapes never
+/// share it with each other or with a publisher.
+fn lease_state_gauge() -> GaugeVec {
+    GaugeVec::new(
+        prometheus::Opts::new(
+            "prefixd_injection_lease_state",
+            "1 for this controller's current injection lease state (none, live, renewal_failing, estimate_lapsed, expired, unknown, not_renewing, standby), 0 for the others",
+        ),
+        &["state"],
+    )
+    .expect("valid lease state gauge")
+}
+
+/// Write every state label from one snapshot: always one-hot, and all zero
+/// when no keeper is configured.
+fn write_lease_state(
+    gauge: &GaugeVec,
+    current: Option<crate::domain::LeaseState>,
+    labels: &[crate::domain::LeaseState],
+) {
+    for &state in labels {
+        gauge
+            .with_label_values(&[state.as_str()])
+            .set(f64::from(u8::from(Some(state) == current)));
+    }
+}
+
+fn lease_state_family(
+    current: Option<crate::domain::LeaseState>,
+) -> prometheus::proto::MetricFamily {
+    let gauge = lease_state_gauge();
+    write_lease_state(&gauge, current, &crate::domain::LeaseState::ALL);
+    let mut families = gauge.collect();
+    families
+        .pop()
+        .expect("lease state gauge exports one family")
+}
+
 /// Append only observed samples to this scrape. Registering zero-initialized
 /// global gauges would invent successes before the first read and on takeover.
 pub(crate) fn gather_controller_metrics(
@@ -663,11 +692,18 @@ pub(crate) fn gather_controller_metrics(
     epoch: Option<u64>,
 ) -> String {
     use crate::scheduler::operations::{SpeakerSample, freshness};
-    use prometheus::core::Collector;
     use prometheus::proto::{Gauge, Metric, MetricFamily, MetricType};
 
     CONTROLLER_FENCE_ACTIVE.set(f64::from(epoch.is_some()));
     let mut families = prometheus::gather();
+    // Sample the keeper once, then build this scrape's own series from that
+    // snapshot. Overlapping scrapes and state transitions cannot share or
+    // interleave label writes.
+    let lease_state = state
+        .lease
+        .as_deref()
+        .map(|lease| lease.metric_state(epoch));
+    families.push(lease_state_family(lease_state));
     let mut gauge = |name: &str, help: &str, value: f64| {
         let mut sample = Gauge::default();
         sample.set_value(value);
@@ -914,9 +950,6 @@ pub fn init_metrics(pop: &str) {
     for result in ["success", "not_live", "error"] {
         INJECTION_LEASE_RENEWALS.with_label_values(&[result]);
     }
-    for state in crate::domain::LeaseState::ALL {
-        INJECTION_LEASE_STATE.with_label_values(&[state.as_str()]);
-    }
     Lazy::force(&INJECTION_LEASE_RENEWAL_OVERDUE);
     for disposition in crate::bgp::ExportDisposition::ALL {
         BLACKHOLE_EXPORT_PEERS.with_label_values(&[disposition.as_str()]);
@@ -975,6 +1008,53 @@ pub fn update_db_pool_metrics(pool: &sqlx::PgPool) {
 mod tests {
     use super::*;
     use crate::bgp::{FlowSpecAnnouncer, FlowSpecWriter, MockAnnouncer};
+
+    fn assert_one_hot(text: &str, expected: crate::domain::LeaseState) {
+        for state in crate::domain::LeaseState::ALL {
+            let sample = format!(
+                "prefixd_injection_lease_state{{state=\"{}\"}} {}",
+                state.as_str(),
+                u8::from(state == expected)
+            );
+            assert!(
+                text.lines().any(|line| line == sample),
+                "missing {sample}:\n{text}"
+            );
+        }
+    }
+
+    /// Pause the old scrape just after writing live=1. A shared vector would
+    /// then lose both live (second scrape) and estimate_lapsed (first scrape).
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_scrapes_keep_one_hot_state_from_their_own_snapshot() {
+        let lease = crate::domain::LeaseKeeper::new("metrics-scrape.0123456789abcdef".into(), 60);
+        lease.observe_add(crate::bgp::LeaseGeneration {
+            incarnation: 1,
+            sequence: 1,
+        });
+        lease.observe_intent_expiry(Some(chrono::Utc::now() + chrono::Duration::hours(1)));
+        let epoch = Some(0);
+
+        // Scrape A samples before the transition and keeps its own vector.
+        let old_state = lease.metric_state(epoch);
+        assert_eq!(old_state, crate::domain::LeaseState::Live);
+        let old_gauge = lease_state_gauge();
+        let labels = crate::domain::LeaseState::ALL;
+        let (first, rest) =
+            labels.split_at(labels.iter().position(|s| *s == old_state).unwrap() + 1);
+        write_lease_state(&old_gauge, Some(old_state), first);
+
+        // Paused time passes the local deadline without a renewal tick; the
+        // stalled renewal must derive the lapsed estimate.
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        let new_state = lease.metric_state(epoch);
+        assert_eq!(new_state, crate::domain::LeaseState::EstimateLapsed);
+        let new = encode_metrics(&[lease_state_family(Some(new_state))]);
+        write_lease_state(&old_gauge, Some(old_state), rest);
+        assert_one_hot(&encode_metrics(&old_gauge.collect()), old_state);
+        assert_one_hot(&new, new_state);
+        assert!(lease.renewal_overdue(), "independent of the owner read");
+    }
 
     #[test]
     fn init_exports_the_configured_pop_replacement_counter_at_zero() {

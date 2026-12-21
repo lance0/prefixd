@@ -1745,6 +1745,22 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
     assert_ne!(readded, generation);
     assert_eq!(harness.ours().await.len(), 2);
 
+    // Let a stopped observer's one-second proof window end while the
+    // ten-second speaker lease is live. Read the raw upper bound first.
+    let observer = prefixd::domain::LeaseKeeper::new(owner.clone(), 1);
+    observer.recover(harness.speaker.as_ref()).await.unwrap();
+    observer.seed_from_active_rows(&[]);
+    let due = tokio::time::Instant::now() + Duration::from_secs(1);
+    tokio::time::sleep_until(due).await;
+    assert!(observer.health().renewal_stopped.is_some());
+    let raw_ms = harness.ours().await[0].3;
+    observer.confirm_lapse(harness.speaker.as_ref()).await;
+    let confirmed = observer.health();
+    assert_eq!(confirmed.generation, Some(readded));
+    assert_eq!(confirmed.state, prefixd::domain::LeaseState::Live);
+    assert!(confirmed.remaining_seconds.unwrap() <= u64::from(raw_ms.div_ceil(1000)));
+    assert!(confirmed.renewal_stopped.is_some());
+
     // rustbgpd restarts: liveness invalidates the lease before another renewal.
     harness
         .fixture
@@ -1771,8 +1787,14 @@ async fn live_rustbgpd_leased_blackhole_renewal_restart_and_expiry() {
     );
     assert_eq!(
         returned.health().state,
+        prefixd::domain::LeaseState::EstimateLapsed
+    );
+    returned.confirm_lapse(harness.speaker.as_ref()).await;
+    assert_eq!(
+        returned.health().state,
         prefixd::domain::LeaseState::Expired
     );
+    assert_eq!(returned.health().remaining_seconds, Some(0));
     assert!(
         tokio::time::timeout(Duration::from_millis(100), returned.readd_requested())
             .await

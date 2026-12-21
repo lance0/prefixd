@@ -61,7 +61,9 @@ const degradedText = {
   flowspec_export_no_local_route: "The speaker holds no local FlowSpec route for an active rule.",
   flowspec_export_unexported: "An active FlowSpec rule is not exported to any Established router.",
   lease_renewal_failing: "Injection lease renewal is failing.",
+  lease_estimate_lapsed: "Injection lease estimate elapsed; waiting for the speaker to confirm it.",
   lease_expired: "Injection lease expired.",
+  lease_unknown: "Injection lease state is unknown.",
   lease_renewal_overdue: "Injection lease renewal is overdue.",
   router_session_down: "An enabled router session is not connected.",
   schema_mismatch: "Database and controller schema versions differ.",
@@ -126,6 +128,9 @@ function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerP
       case "live":
         break
 
+      case "estimate_lapsed":
+        return "Injection lease estimate elapsed. Waiting for the speaker to confirm the lease; leased mitigations may lapse."
+
       case "expired":
         return "Injection lease expired. Leased mitigations may no longer be active."
 
@@ -134,6 +139,9 @@ function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerP
 
       case "not_renewing":
         return "Injection lease is not renewing. Leased mitigations may lapse."
+
+      case "unknown":
+        return "Injection lease state is unknown. Leased mitigations may not be active. Refresh health before acting."
 
       default:
         return "Injection lease state is unknown. Refresh health before acting."

@@ -242,6 +242,7 @@ pub(crate) async fn add_checked_blackhole(
                     rule.prefix, rule.owner
                 ))
             })?;
+        let started = tokio::time::Instant::now();
         let added = match policy {
             RetryPolicy::Bounded => {
                 speaker
@@ -256,7 +257,7 @@ pub(crate) async fn add_checked_blackhole(
         };
         turn.ensure()?;
         let (generation, outcome) = added?;
-        lease.observe_add(generation);
+        lease.observe_add_at(generation, started);
         outcome
     };
     let backend = crate::observability::metrics::backend_label(announcer.backend());
