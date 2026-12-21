@@ -302,7 +302,7 @@ pub(crate) struct IncidentEvaluator {
     /// unknown COMMIT outcome means the durable row must be read again.
     last_reread: Option<Instant>,
     /// Committed transitions waiting for the alerting lock, in commit order.
-    alerts: Option<mpsc::UnboundedSender<crate::alerting::Alert>>,
+    alerts: Option<AlertQueue>,
     #[cfg(test)]
     queued: usize,
 }
@@ -597,25 +597,20 @@ impl IncidentEvaluator {
         Ok(signals.clean())
     }
 
+    /// An evaluator for one fence tenure that queues its alerts on `alerts`,
+    /// the runner's queue, so alerts stay in commit order across tenures.
+    pub(crate) fn new(alerts: AlertQueue) -> Self {
+        Self {
+            alerts: Some(alerts),
+            ..Self::default()
+        }
+    }
+
     /// Queue a committed transition for the alert destinations that opted in.
-    /// One worker per evaluator calls `notify` in commit order, so a stale
-    /// degraded alert never reaches a provider after its recovery. The step
-    /// never waits: the send does not block, and only the worker waits for
-    /// the alerting lock a configuration reload can hold. Delivery is at most
-    /// once; nothing replays an alert lost to a crash or a failed delivery.
-    /// When the evaluator ends, the worker drains its queue and exits.
-    // ponytail: unbounded, but a step queues at most one transition every 5 s.
+    /// The step never waits: the send does not block. An evaluator built
+    /// without a queue starts its own on first use.
     fn alert(&mut self, state: &AppState, incident: &OperationsIncident) {
-        let sender = self.alerts.get_or_insert_with(|| {
-            let (sender, mut queue) = mpsc::unbounded_channel();
-            let alerting = Arc::clone(&state.alerting);
-            tokio::spawn(async move {
-                while let Some(alert) = queue.recv().await {
-                    alerting.read().await.notify(alert);
-                }
-            });
-            sender
-        });
+        let sender = self.alerts.get_or_insert_with(|| alert_queue(state));
         let _ = sender.send(crate::alerting::Alert::operations_incident(incident));
         #[cfg(test)]
         {
@@ -721,7 +716,30 @@ fn signal_for(signals: &IncidentSignals, cause: &str) -> ConditionSignal {
 /// The active controller evaluates incidents every 5 seconds from the same
 /// observation snapshot; the interval only bounds detection latency and takes
 /// no lifecycle lock or database queue slot.
+/// The queue operational alerts wait in for the alerting lock.
+pub(crate) type AlertQueue = mpsc::UnboundedSender<crate::alerting::Alert>;
+
+/// Start the one worker that calls `notify` in queue order, so a stale
+/// degraded alert never reaches a provider after its recovery. Only the worker
+/// waits for the alerting lock a configuration reload can hold. Delivery is at
+/// most once; nothing replays an alert lost to a crash or a failed delivery.
+/// The worker drains the queue and exits once every sender is dropped.
+// ponytail: unbounded, but the evaluator queues at most one transition every 5 s.
+fn alert_queue(state: &AppState) -> AlertQueue {
+    let (sender, mut queue) = mpsc::unbounded_channel();
+    let alerting = Arc::clone(&state.alerting);
+    tokio::spawn(async move {
+        while let Some(alert) = queue.recv().await {
+            alerting.read().await.notify(alert);
+        }
+    });
+    sender
+}
+
 pub async fn run_incident_evaluator(state: Arc<AppState>) {
+    // One queue for the life of the runner: an old tenure's alerts still
+    // waiting for the alerting lock reach it before the next tenure's.
+    let alerts = alert_queue(&state);
     let mut shutdown = state.subscribe_shutdown();
     let mut fence = state.fence.subscribe();
     let mut last_busy_warning: Option<Instant> = None;
@@ -734,7 +752,7 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
         let Ok(turn) = state.fence.begin_turn() else {
             continue;
         };
-        let mut evaluator = IncidentEvaluator::default();
+        let mut evaluator = IncidentEvaluator::new(alerts.clone());
         let mut ticks = tokio::time::interval(Duration::from_secs(5));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let lost = turn.lost();
@@ -2220,6 +2238,64 @@ mod incident_evaluator_tests {
                     .iter()
                     .all(|alert| alert.incident_id == notified[0].incident_id)
             );
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A fence loss replaces the evaluator while a reload holds the alerting
+    /// lock. The old tenure's degraded alert still reaches alerting before
+    /// the new tenure's recovery, because both tenures share one queue.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn alerts_stay_in_order_across_fence_tenures() {
+        tokio::spawn(async {
+            let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+            let service = Arc::clone(&*state.alerting.read().await);
+            let alerts = alert_queue(&state);
+            let (_tx, stop) = watch::channel(false);
+            let reload = state.alerting.write().await;
+
+            let turn = state.fence.begin_turn().unwrap();
+            let mut old = IncidentEvaluator::new(alerts.clone());
+            set_snapshot(&state, &turn, speaker_degraded(&state));
+            old.step(&state, &turn, &stop).await.unwrap();
+            drop(old);
+            drop(turn);
+            state.fence.set(false);
+            state.fence.set(true);
+
+            let turn = state.fence.begin_turn().unwrap();
+            let mut new = IncidentEvaluator::new(alerts.clone());
+            set_snapshot(&state, &turn, healthy_snapshot(&state));
+            new.step(&state, &turn, &stop).await.unwrap();
+            for healthy_since in new.active.values_mut() {
+                *healthy_since = Some(Instant::now() - Duration::from_secs(61));
+            }
+            set_snapshot(&state, &turn, healthy_snapshot(&state));
+            new.step(&state, &turn, &stop).await.unwrap();
+            assert!(
+                repo.open_operations_incident("test")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(new.queued, 1);
+            assert!(
+                service.lock_notified().is_empty(),
+                "notify ran under the reload lock"
+            );
+            drop(reload);
+
+            let notified = notified_since(&service, 0, 2).await;
+            let events: Vec<_> = notified.iter().map(|alert| alert.event_type).collect();
+            assert_eq!(
+                events,
+                vec![
+                    crate::alerting::AlertEventType::OperationsDegraded,
+                    crate::alerting::AlertEventType::OperationsRecovered,
+                ]
+            );
+            assert_eq!(notified[0].incident_id, notified[1].incident_id);
         })
         .await
         .unwrap();
