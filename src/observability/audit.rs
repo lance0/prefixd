@@ -152,6 +152,9 @@ impl AuditEntry {
             "origin_mode": m.origin_mode.map(crate::config::OperationMode::as_str),
             "reason": m.reason,
         });
+        if !m.match_criteria.dst_prefix.is_empty() {
+            details["destination_owned"] = serde_json::json!(m.customer_id.is_some());
+        }
         if let Some((event_id, source)) = detector {
             details["event_id"] = serde_json::json!(event_id);
             details["source"] = serde_json::json!(source);

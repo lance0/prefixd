@@ -66,8 +66,8 @@ pub use signals::{
 mod health;
 pub use health::{
     __path_health, __path_health_detail, __path_ready, ComponentHealth, DaemonHealthObservation,
-    HealthResponse, PublicHealthResponse, ReadinessResponse, ReadinessStatus, SpeakerHealth,
-    WithdrawalBacklogHealth, health, health_detail, ready,
+    HealthResponse, PublicHealthResponse, ReadinessResponse, ReadinessStatus, SchemaHealth,
+    SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, ready,
 };
 
 mod manual_flowspec;
@@ -5975,6 +5975,60 @@ mod tests {
                 .map(|reason| reason["code"].as_str().unwrap())
                 .collect();
             assert!(codes.contains(&"blackhole_export_historical"), "{codes:?}");
+        }
+
+        #[tokio::test]
+        async fn health_ranks_schema_mismatch_after_export_reasons() {
+            use crate::bgp::{
+                ExportDisposition, MockAnnouncer, PeerExport, PeerStatus, SessionState,
+            };
+            let repo = Arc::new(MockRepository::new());
+            *repo.applied_schema.lock().unwrap() = Some(crate::db::migrate::LATEST_VERSION - 1);
+            let speaker = Arc::new(MockAnnouncer::with_peers(vec![PeerStatus {
+                name: "192.0.2.10".into(),
+                address: "192.0.2.10".into(),
+                state: SessionState::Established,
+                session_age_seconds: Some(1.0),
+                ..PeerStatus::default()
+            }]));
+            let state = state(OperationMode::Enforced, repo, speaker, AuthMode::None);
+            let now = chrono::Utc::now();
+            let observed_at = now - chrono::Duration::seconds(100);
+            let id = uuid::Uuid::new_v4();
+            let complete = crate::domain::BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }])),
+                None,
+                observed_at,
+            );
+            let epoch = state.fence.with_observation_epoch(|epoch| epoch).unwrap();
+            state.export_evidence.replace(
+                observed_at,
+                epoch,
+                std::collections::HashMap::from([(id, ("203.0.113.10/32".to_string(), complete))]),
+            );
+            let app = crate::api::create_test_router(state);
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            assert_eq!(health["status"], "degraded", "{health}");
+            let codes: Vec<_> = health["reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|reason| reason["code"].as_str().unwrap())
+                .collect();
+            // The dashboard shows only the first reason.
+            assert_eq!(
+                codes.first(),
+                Some(&"blackhole_export_historical"),
+                "{codes:?}"
+            );
+            assert_eq!(codes.last(), Some(&"schema_mismatch"), "{codes:?}");
         }
 
         #[tokio::test]
