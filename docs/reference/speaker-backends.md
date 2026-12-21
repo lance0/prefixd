@@ -1043,17 +1043,22 @@ RPCs without retries. Twenty configured peers take 50 keys a walk, so 1,000
 rules take 20 RPCs. When the budget ends first, the walks that finished are
 published and the next pass starts at the first unread mitigation.
 
-A page bounds rows, not time, so each kind also has a walk cap, starting at
-1,000 keys and kept in process memory. When the budget cuts off a walk before
-any walk in the pass returned a complete batch, the next pass caps that kind
-at half the keys the cut walk took, down to one key. After a pass in which no
-walk was cut off, both caps double, up to 1,000. A walk takes the smaller of
-its page size and its cap, and a restart resets both caps. A walk that is too
-slow therefore shrinks until one fits, and the cursor and rotation are
-unchanged. If even a one-key walk cannot finish within the budget, nothing is
-refreshed: each pass cuts off its first walk, and every unread key keeps its
-budget-exhausted cause and counts in `flowspec_errors` or `blackhole_errors`
-with `budget_exhausted` set.
+A page bounds rows, not time, so prefixd also sizes walks from observed cost.
+For each kind it keeps the last cost per row in process memory; a restart
+clears it. A complete walk sets the cost to its elapsed time over the rows it
+listed, counting one row for a key with no peer rows. A cut-off walk raises
+the cost to at least its elapsed time over its estimated rows, its keys times
+`R`, and never lowers it. Once a cost is known, a walk takes no more rows than
+fit a quarter of the budget, 2.5 seconds, still within one page and at least
+one key. Until then the page and probe rules above apply. So a walk the
+budget cuts off makes the next walk smaller, and the next complete walk
+restores the size its measured cost allows. Recovery needs no pass free of
+cutoffs. While each row costs the same, the size settles after the first
+complete walk and stays there. Walks are never published in part, and
+the cursor and rotation are unchanged. If even a one-key walk cannot finish
+within the budget, nothing is refreshed: each pass cuts off its first walk,
+and every unread key keeps its budget-exhausted cause and counts in
+`flowspec_errors` or `blackhole_errors` with `budget_exhausted` set.
 
 A cutoff fails the unfinished walk and marks unread keys as over budget.
 A failed or cut-off read keeps the blackhole's

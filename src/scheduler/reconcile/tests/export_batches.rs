@@ -17,7 +17,7 @@ struct CountingSpeaker {
     /// Configured peers listed for every found key; 0 means one.
     peers: usize,
     /// Time per EXPORT_PAGE_ROWS rows; a walk takes time in proportion to its rows.
-    page: Duration,
+    page: Mutex<Duration>,
 }
 
 impl CountingSpeaker {
@@ -52,7 +52,8 @@ impl CountingSpeaker {
     /// Walk time in proportion to the rows listed, every key found.
     async fn walk(&self, keys: usize) {
         let rows = (keys * self.peers.max(1)) as u32;
-        tokio::time::sleep(self.page * rows / EXPORT_PAGE_ROWS as u32).await;
+        let page = *self.page.lock().unwrap();
+        tokio::time::sleep(page * rows / EXPORT_PAGE_ROWS as u32).await;
     }
 }
 
@@ -226,7 +227,7 @@ async fn large_roster_batches_fit_one_page_and_refresh_every_pass() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     let speaker = Arc::new(CountingSpeaker {
         peers: 20,
-        page: Duration::from_millis(1500),
+        page: Mutex::new(Duration::from_millis(1500)),
         ..Default::default()
     });
     let reconciler = speaker.reconciler();
@@ -400,12 +401,13 @@ async fn summary_counts_warnings_kept_across_a_cutoff() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     let speaker = paused();
     let reconciler = speaker.reconciler();
-    // Pass 1 observes 1,000 rules and cuts off the last 50.
+    // Pass 1 reads after the pause point, so it observes every rule.
+    speaker.reads.lock().unwrap().extend([0, 0]);
     reconciler
         .observe_exports(None, Some(rules()), Some(&idle()), Some(0))
         .await;
-    // Pass 2 starts at those 50, so its paused second walk cuts off 50 rules
-    // that already carry an observed warning.
+    // Pass 2's paused second walk cuts off 50 rules that already carry an
+    // observed warning.
     speaker.reads.lock().unwrap().clear();
     let (logs, _capture) = json_logs();
     reconciler
@@ -433,7 +435,7 @@ async fn summary_counts_warnings_kept_across_a_cutoff() {
 fn slow_walks(page: Duration) -> Arc<CountingSpeaker> {
     Arc::new(CountingSpeaker {
         peers: 20,
-        page,
+        page: Mutex::new(page),
         ..Default::default()
     })
 }
@@ -460,75 +462,124 @@ fn observed(
         .collect()
 }
 
+/// Runs one pass and returns its walk sizes, refreshed rules and cursor.
+async fn pass(
+    speaker: &CountingSpeaker,
+    reconciler: &ReconciliationLoop,
+    rules: &[(uuid::Uuid, FlowSpecNlri)],
+    sessions: Option<&Result<Vec<PeerStatus>>>,
+) -> (Vec<usize>, usize, usize) {
+    reconciler
+        .observe_exports(None, Some(rules.to_vec()), sessions, Some(0))
+        .await;
+    (
+        std::mem::take(&mut *speaker.reads.lock().unwrap()),
+        observed(reconciler, rules).len(),
+        reconciler.export_cursor.load(SeqCst),
+    )
+}
+
 /// A page bounds rows, not time. At 12 s per 1,000 rows, the one-page walk of
-/// 50 keys × 20 peers never fits the 10 s budget, but 25 keys take 6 s. After
-/// a first-walk cutoff the next pass halves the walk and refreshes again;
-/// a pass with no cutoff doubles it back.
+/// 50 keys × 20 peers never fits the 10 s budget. Its cutoff shows at least
+/// 10 ms a row, so the next walk takes the 12 keys that fit 2.5 s; that walk
+/// measures 12 ms a row, and every later walk is 10 keys, pass after pass.
 #[tokio::test(start_paused = true)]
-async fn first_walk_cutoff_halves_the_next_walk() {
+async fn walks_size_from_observed_cost_and_stay_steady() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     let speaker = slow_walks(Duration::from_secs(12));
     let reconciler = speaker.reconciler();
     let rules: Vec<_> = rules().into_iter().take(1000).collect();
     let roster = sessions(20, SessionState::Idle);
     let mut passes = Vec::new();
-    let mut refreshed = HashSet::new();
-    for _ in 0..3 {
-        reconciler
-            .observe_exports(None, Some(rules.clone()), Some(&roster), Some(0))
-            .await;
-        let pass = observed(&reconciler, &rules);
-        passes.push((
-            std::mem::take(&mut *speaker.reads.lock().unwrap()),
-            pass.len(),
-            reconciler.export_cursor.load(SeqCst),
-        ));
-        refreshed.extend(pass);
+    for _ in 0..6 {
+        passes.push(pass(&speaker, &reconciler, &rules, Some(&roster)).await);
     }
-    // An empty pass still moves the cursor one key; each later pass refreshes
-    // 25 new rules and moves the cursor exactly that far.
-    assert_eq!(refreshed.len(), 50);
+    // An empty pass still moves the cursor one key; each later pass moves it
+    // exactly the keys it refreshed. Steady cost keeps a steady walk size.
     assert_eq!(
         passes,
         [
             (vec![50], 0, 1),
-            (vec![25, 25], 25, 26),
-            (vec![25, 25], 25, 51),
+            (vec![12, 10, 10, 10], 32, 33),
+            (vec![10; 5], 40, 73),
+            (vec![10; 5], 40, 113),
+            (vec![10; 5], 40, 153),
+            (vec![10; 5], 40, 193),
         ]
     );
-
-    // 40 rules fit as 25 + 15 keys (9.6 s), so the cap doubles back to 50
-    // and the next pass reads all 40 in one walk.
-    let few = &rules[..40];
-    for _ in 0..2 {
-        reconciler
-            .observe_exports(None, Some(few.to_vec()), Some(&roster), Some(0))
-            .await;
-    }
-    assert_eq!(*speaker.reads.lock().unwrap(), [25, 15, 40]);
 }
 
-/// When even one key cannot finish inside the budget, the cap stops at one
-/// key, nothing refreshes and every row keeps the budget-exhausted cause.
+/// The reviewer's scenario: 1,000 rules and 20 peers. A stall shrinks walks
+/// to one key, which still cannot fit, so nothing refreshes and every row
+/// keeps the budget-exhausted cause. The first healthy one-key walk measures
+/// the recovered cost, and the same pass climbs back to one-page walks.
 #[tokio::test(start_paused = true)]
-async fn walks_shrink_to_one_key_and_keep_the_budget_signal() {
+async fn walks_recover_from_a_stall_without_a_pass_free_of_cutoffs() {
     let _guard = RECONCILIATION_TEST_LOCK.lock().await;
     // 1 key × 20 peers = 20 rows = 20 s.
     let speaker = slow_walks(Duration::from_secs(1000));
     let reconciler = speaker.reconciler();
-    let rules: Vec<_> = rules().into_iter().take(100).collect();
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
     let roster = sessions(20, SessionState::Idle);
-    for _ in 0..7 {
-        reconciler
-            .observe_exports(None, Some(rules.clone()), Some(&roster), Some(0))
-            .await;
+    let mut stall = Vec::new();
+    for _ in 0..5 {
+        stall.push(pass(&speaker, &reconciler, &rules, Some(&roster)).await);
     }
-    assert_eq!(*speaker.reads.lock().unwrap(), [50, 25, 12, 6, 3, 1, 1]);
-    assert!(observed(&reconciler, &rules).is_empty());
+    assert_eq!(
+        stall,
+        [
+            (vec![50], 0, 1),
+            (vec![12], 0, 2),
+            (vec![3], 0, 3),
+            (vec![1], 0, 4),
+            (vec![1], 0, 5),
+        ]
+    );
     let store = &reconciler.state.as_ref().unwrap().flowspec_export_evidence;
     assert!(
         rules
             .iter()
             .all(|(id, _)| store.get(*id, Some(0)).unwrap().budget_exhausted())
+    );
+
+    // Healthy again at 1.5 s a page, with more keys than one budget reads:
+    // every pass still ends in a cutoff.
+    *speaker.page.lock().unwrap() = Duration::from_millis(1500);
+    let mut walks = 0;
+    for healthy in 0..20 {
+        let (reads, refreshed, cursor) = pass(&speaker, &reconciler, &rules, Some(&roster)).await;
+        walks += reads.len();
+        if healthy == 0 {
+            assert_eq!(
+                (reads, refreshed, cursor),
+                (vec![1, 50, 50, 50, 50, 50, 50, 50], 301, 306)
+            );
+        } else {
+            assert_eq!((reads, refreshed), (vec![50; 7], 300), "pass {healthy}");
+        }
+    }
+    assert_eq!(walks, 8 + 19 * 7);
+}
+
+/// With the session read failed, each pass probes one key for the roster.
+/// The probe also measures the cost, so the sized walks after it fit.
+#[tokio::test(start_paused = true)]
+async fn failed_session_read_sizes_walks_from_the_probe() {
+    let _guard = RECONCILIATION_TEST_LOCK.lock().await;
+    let speaker = slow_walks(Duration::from_secs(12));
+    let reconciler = speaker.reconciler();
+    let rules: Vec<_> = rules().into_iter().take(1000).collect();
+    let failed = Err(PrefixdError::Internal("unavailable".into()));
+    let mut passes = Vec::new();
+    for _ in 0..3 {
+        passes.push(pass(&speaker, &reconciler, &rules, Some(&failed)).await);
+    }
+    assert_eq!(
+        passes,
+        [
+            (vec![1, 10, 10, 10, 10, 10], 41, 41),
+            (vec![1, 10, 10, 10, 10, 10], 41, 82),
+            (vec![1, 10, 10, 10, 10, 10], 41, 123),
+        ]
     );
 }
