@@ -77,7 +77,8 @@ command palette still need complete pagination.
   it does not fence other writers to the physical speaker.
 - Qualify router receipt and traffic enforcement separately for each tested
   backend, vendor, software version and topology. Preserve historical GoBGP
-  results; qualify rustbgpd against FRR/Juniper and Arista/Cisco independently.
+  results; rustbgpd has dated FRR and virtual Juniper receipts, while hardware
+  and Arista/Cisco qualification remain open.
 - Replace the remaining bounded audit and command-palette subsets with
   complete server-backed filtering and pagination. Verify the operator workflow
   at the tested scale and accessibility settings, including large-history memory
@@ -94,8 +95,9 @@ command palette still need complete pagination.
 [Directory sign-in](docs/adr/035-directory-group-mapping.md) for the dashboard shipped
 in 0.29.0. It uses one OIDC issuer per installation. Live
 Entra, AD FS, production HTTPS and a full sign-in through nginx
-and the dashboard still need testing. Accepting a single string as the role claim
-also depends on what those issuers send. See the [setup guide](docs/how-to/oidc.md).
+and the dashboard still need testing. The role claim must be an array of
+strings; a single string is refused as `malformed_claim`. See the
+[setup guide](docs/how-to/oidc.md).
 
 Provider-scoped upstream RTBH for saturated transit or exchange ports is
 an accepted design in [ADR 029](docs/adr/029-upstream-blackholing.md), with no

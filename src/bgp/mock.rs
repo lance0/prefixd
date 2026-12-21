@@ -318,7 +318,15 @@ impl FlowSpecWriter for MockAnnouncer {
 #[async_trait]
 impl FlowSpecReader for MockAnnouncer {
     async fn list_active(&self) -> Result<Vec<FlowSpecRule>> {
-        Ok(self.rules.read().await.clone())
+        let rules = self.rules.read().await;
+        for rule in rules.iter() {
+            for action in &rule.actions {
+                action
+                    .validate()
+                    .map_err(|error| PrefixdError::Internal(format!("mock: {error}")))?;
+            }
+        }
+        Ok(rules.clone())
     }
 }
 /// The daemon's upsert, reporting the outcome against the previous local route.
@@ -1086,13 +1094,19 @@ mod tests {
                     .actions = payload.actions.clone();
                 let mut wrong_owner = payload.clone();
                 wrong_owner.owner = "foreign-owner".into();
+                let error = speaker
+                    .withdraw(&wrong_owner, crate::fence::fixture::turn())
+                    .await
+                    .unwrap_err();
                 assert!(
-                    speaker
-                        .withdraw(&wrong_owner, crate::fence::fixture::turn())
-                        .await
-                        .is_err()
+                    matches!(error, PrefixdError::InjectionOwnerMismatch { .. }),
+                    "{error:?}"
                 );
-                assert_eq!(speaker.list_active().await.unwrap().len(), 3);
+                assert!(
+                    speaker.list_active().await.is_err(),
+                    "the invalid stored mark fails the whole read"
+                );
+                assert_eq!(speaker.rules.read().await.len(), 3);
                 repo.insert_mitigation(&historical).await.unwrap();
                 let request = request_withdrawal(
                     &repo,
@@ -1153,6 +1167,78 @@ mod tests {
                         .is_empty()
                 );
             }
+        }
+    }
+
+    fn vpn_mark_rule(prefix: &str, dscp: u8, owner: &str) -> FlowSpecRule {
+        FlowSpecRule::new(
+            FlowSpecNlri {
+                scope: Some(
+                    crate::domain::VpnFlowSpecIdentity::new(
+                        crate::domain::VpnFlowSpecFamily::Ipv4,
+                        "64500:40",
+                    )
+                    .unwrap(),
+                ),
+                dst_prefix: prefix.into(),
+                ..Default::default()
+            },
+            FlowSpecAction::mark(dscp),
+        )
+        .with_owner(owner)
+        .with_route_targets(vec!["64500:777".into()])
+    }
+
+    #[tokio::test]
+    async fn vpn_mark_dscp_range_is_checked_on_add_leased_and_read() {
+        let valid = MockAnnouncer::new();
+        let unleased = vpn_mark_rule("192.0.2.1/32", 63, "");
+        valid
+            .announce(&unleased, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let leased = vpn_mark_rule("192.0.2.2/32", 63, "controller-owner");
+        valid
+            .announce_leased(&leased, 60, crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        let active = valid.list_active().await.unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().all(|rule| rule.actions[0].dscp == Some(63)));
+
+        for dscp in [64, 255] {
+            let speaker = MockAnnouncer::new();
+            let normal = vpn_mark_rule("192.0.2.1/32", dscp, "");
+            let error = speaker
+                .announce(&normal, crate::fence::fixture::auth())
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("DSCP {dscp}")),
+                "{error}"
+            );
+            let leased = vpn_mark_rule("192.0.2.2/32", dscp, "controller-owner");
+            let error = speaker
+                .announce_leased(&leased, 60, crate::fence::fixture::auth())
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("DSCP {dscp}")),
+                "{error}"
+            );
+            assert!(speaker.rules.read().await.is_empty());
+
+            let sibling = vpn_mark_rule("192.0.2.3/32", 63, "");
+            speaker
+                .announce(&sibling, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            speaker.rules.write().await.push(normal);
+            let error = speaker.list_active().await.unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("DSCP {dscp}")),
+                "{error}"
+            );
         }
     }
 

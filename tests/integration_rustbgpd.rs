@@ -205,7 +205,7 @@ async fn live_rustbgpd_startup_refuses_a_release_older_than_the_minimum() {
 
 #[tokio::test]
 #[ignore = "requires isolated pinned Linux Docker speaker; run scripts/test-rustbgpd.sh"]
-async fn live_rustbgpd_v081_inventory_refuses_unrepresented_attributes_without_mutation() {
+async fn live_rustbgpd_inventory_refuses_unrepresented_attributes_without_mutation() {
     use prefixd::bgp::rustbgpd_pb as pb;
 
     fn request<T>(body: T) -> tonic::Request<T> {
@@ -341,7 +341,7 @@ async fn live_rustbgpd_v081_inventory_refuses_unrepresented_attributes_without_m
 
 #[tokio::test]
 #[ignore = "requires isolated pinned Linux Docker speaker; run scripts/test-rustbgpd.sh"]
-async fn live_rustbgpd_v080_observes_unbound_interface_neighbor_identity() {
+async fn live_rustbgpd_observes_unbound_interface_neighbor_identity() {
     let version = std::env::var("PREFIXD_RUSTBGPD_TEST_VERSION").unwrap_or("0.88.0".into());
     let fixture = fixture::Speaker::start_observation_neighbors().await;
     let speaker = fixture.connect().await;
