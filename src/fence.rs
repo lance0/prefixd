@@ -448,10 +448,15 @@ impl FlowSpecAnnouncer for FencedAnnouncer {
     }
 }
 
-/// Adds and renewals check the turn that selected their rows because a stale
-/// window could recreate a withdrawn rule or shorten a newer window's lease.
-/// Deleting names the exact rule and revision; issuing a window and reading are
-/// bounded or side-effect free; ordinary lease renewal is unfenced by design.
+/// Every guarded mutation checks its turn before the RPC: a stale turn gets
+/// `FenceLost` and nothing is sent, because a stale window could recreate a
+/// withdrawn rule or shorten a newer window's lease. There is no check after
+/// the call. An RPC already sent when the fence is lost may still land, and
+/// discarding its result would hide that: the delete names the exact rule and
+/// revision and is idempotent, the withdrawal row stays durably `Withdrawing`,
+/// and a window is time-bounded, so reconciliation settles it from the durable
+/// row. Callers re-check their epoch after each call. Reading is side-effect
+/// free, and ordinary lease renewal is unfenced by design.
 #[async_trait]
 impl crate::bgp::GuardedFlowSpecSpeaker for FencedAnnouncer {
     async fn issue_window(
@@ -461,14 +466,11 @@ impl crate::bgp::GuardedFlowSpecSpeaker for FencedAnnouncer {
         turn: &Turn,
     ) -> Result<crate::bgp::IssuedWindow> {
         turn.ensure_for(&self.fence)?;
-        let result = self
-            .inner
+        self.inner
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?
             .issue_window(owner, seconds, turn)
-            .await;
-        turn.ensure_for(&self.fence)?;
-        result
+            .await
     }
     async fn add_guarded(
         &self,
@@ -501,14 +503,11 @@ impl crate::bgp::GuardedFlowSpecSpeaker for FencedAnnouncer {
     }
     async fn delete_guarded(&self, rule: &crate::bgp::GuardedRule, turn: &Turn) -> Result<()> {
         turn.ensure_for(&self.fence)?;
-        let result = self
-            .inner
+        self.inner
             .guarded_flowspec()
             .ok_or_else(|| PrefixdError::Config("guarded FlowSpec unsupported".into()))?
             .delete_guarded(rule, turn)
-            .await;
-        turn.ensure_for(&self.fence)?;
-        result
+            .await
     }
     async fn guarded_inventory(&self) -> Result<crate::bgp::GuardedInventory> {
         self.inner
@@ -1050,7 +1049,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn guarded_add_and_renew_refuse_a_lost_turn_but_other_calls_stay_as_they_were() {
+    async fn guarded_mutations_refuse_a_stale_turn_before_any_rpc() {
         use std::sync::atomic::Ordering::SeqCst;
         let inner = Arc::new(GuardedRecorder::default());
         let fence = Arc::new(ControllerFence::new(true));

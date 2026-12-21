@@ -657,22 +657,41 @@ mod tests {
         }
     }
 
+    /// Each refusal has its own code: no principal needs authentication, a
+    /// session without the role is forbidden, and a token, mTLS client or `none`
+    /// mode needs a signed-in session whatever its role.
     #[test]
-    fn token_management_needs_an_admin_session() {
+    fn identity_management_refusals_keep_their_own_codes() {
+        use crate::error::ApiErrorCode;
+        let code =
+            |principal: &AuthPrincipal, role| require_session(principal, role).unwrap_err().code();
         assert!(require_admin_session(&operator(OperatorRole::Admin, session())).is_ok());
-        for credential in [Credential::Token, Credential::Mtls, Credential::Anonymous] {
-            assert!(
-                matches!(
-                    require_admin_session(&operator(OperatorRole::Admin, credential.clone())),
-                    Err(PrefixdError::Forbidden { .. })
-                ),
-                "{credential:?}"
+        assert_eq!(
+            code(&AuthPrincipal(None), OperatorRole::Admin),
+            ApiErrorCode::AuthenticationRequired
+        );
+        for (role, required) in [
+            (OperatorRole::Operator, OperatorRole::Admin),
+            (OperatorRole::Viewer, OperatorRole::Operator),
+        ] {
+            assert_eq!(
+                code(&operator(role.clone(), session()), required.clone()),
+                ApiErrorCode::Forbidden,
+                "{role} session for {required}"
             );
         }
-        assert!(matches!(
-            require_admin_session(&operator(OperatorRole::Operator, session())),
-            Err(PrefixdError::Forbidden { .. })
-        ));
+        for credential in [Credential::Token, Credential::Mtls, Credential::Anonymous] {
+            for role in [OperatorRole::Admin, OperatorRole::Viewer] {
+                assert_eq!(
+                    code(
+                        &operator(role.clone(), credential.clone()),
+                        OperatorRole::Admin
+                    ),
+                    ApiErrorCode::SessionRequired,
+                    "{credential:?} as {role}"
+                );
+            }
+        }
     }
 
     /// A stamp spawned while the fence was held, but not yet run when the

@@ -64,21 +64,28 @@ session requirement to `session_required` and an insufficient role to
 `standby` and `fence_lost` are distinct. `standby` means no active controller
 holds the POP fence; `fence_lost` means a request's fence tenure ended during
 work, even if the controller has since regained the fence. Both retain `503`.
-Guarded window issuance and guarded deletion are tied to the request's turn, so
-they return `fence_lost` after a mid-request loss rather than `standby`.
+Guarded window issuance and guarded deletion check the request's turn before
+the speaker call, so a turn that ended earlier in the request returns
+`fence_lost` rather than `standby` and sends nothing. There is no check after
+the call: an RPC already sent when the fence is lost may still land, and the
+exact-revision delete, the durable `Withdrawing` row and the time-bounded window
+let reconciliation settle it. Callers re-check their epoch after each call.
 
 The API error boundary emits `ErrorResponse` with `code` for every empty or
 non-JSON `4xx` or `5xx` response on `/v1`, keeping the status, `Retry-After`
 and `Allow` headers, response extensions and any framework reason. It preserves
 the status of typed responses and leaves 2xx, 207, 303, 101, `/metrics`, static
 assets and route-specific JSON shapes untouched. A typed cause supplies the
-code where one exists; remaining status-only routes fall back to the
-status-derived generic codes `unauthorized`, `forbidden`, `not_found`,
-`rate_limited`, `internal` or `unavailable`. The auth guards remain an explicit
-fallback because their handlers return status codes; the mitigation lookup,
-login, account management and notification preferences use typed errors.
-Codes not yet emitted are documented as reserved: `invalid_reason`,
-`mitigation_not_active` and `mutation_outcome_unknown`. Scrubber API error
+code where one exists; remaining status-only routes fall back to the generic
+code for their status: `validation_failed`, `authentication_required`,
+`forbidden`, `not_found`, `conflict`, `rate_limited`, `unavailable`, or
+`internal_error` for any other server error. The fallback never guesses a
+specific cause, and no fallback code duplicates a typed one. The auth guards
+remain an explicit fallback because their handlers return status codes; the
+mitigation lookup, login, logout, account management and notification
+preferences use typed errors. Codes not yet emitted are documented as reserved:
+`invalid_reason`, `mitigation_not_active`, `mutation_outcome_unknown`,
+`no_playbook_found` and `automation_paused`. Scrubber API error
 envelopes keep their `error` field and gain the standard `code`. Withdrawal
 routes keep their legacy `code` values (`not_active`, `wrong_pop`, `conflict`,
 `unavailable`, `standby`) until slice 2. Batch and adapter result envelopes will

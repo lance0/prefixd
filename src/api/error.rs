@@ -33,15 +33,22 @@ fn bounded_reason(text: &str) -> Option<String> {
     (!reason.is_empty()).then(|| reason.to_owned())
 }
 
+/// The generic code for a status-only response. It never guesses a specific
+/// cause: a typed error supplies that. Any other 5xx falls back to
+/// `internal_error` and any other 4xx to `validation_failed`, keeping the
+/// response's own status.
 fn status_fallback(status: StatusCode) -> (ApiErrorCode, &'static str) {
     match status {
         StatusCode::BAD_REQUEST => (ApiErrorCode::ValidationFailed, "invalid request"),
-        StatusCode::UNAUTHORIZED => (ApiErrorCode::Unauthorized, "unauthorized"),
+        StatusCode::UNAUTHORIZED => (
+            ApiErrorCode::AuthenticationRequired,
+            "authentication required",
+        ),
         StatusCode::FORBIDDEN => (ApiErrorCode::Forbidden, "forbidden"),
         StatusCode::NOT_FOUND => (ApiErrorCode::NotFound, "not found"),
         StatusCode::METHOD_NOT_ALLOWED => (ApiErrorCode::MethodNotAllowed, "method not allowed"),
         StatusCode::REQUEST_TIMEOUT => (ApiErrorCode::RequestBodyTimeout, "request body timed out"),
-        StatusCode::CONFLICT => (ApiErrorCode::ConflictActiveMitigation, "conflict"),
+        StatusCode::CONFLICT => (ApiErrorCode::Conflict, "conflict"),
         StatusCode::PAYLOAD_TOO_LARGE => (ApiErrorCode::PayloadTooLarge, "request body too large"),
         StatusCode::UNSUPPORTED_MEDIA_TYPE => (
             ApiErrorCode::UnsupportedMediaType,
@@ -49,13 +56,8 @@ fn status_fallback(status: StatusCode) -> (ApiErrorCode, &'static str) {
         ),
         StatusCode::UNPROCESSABLE_ENTITY => (ApiErrorCode::InvalidBody, "invalid request body"),
         StatusCode::TOO_MANY_REQUESTS => (ApiErrorCode::RateLimited, "rate_limited"),
-        StatusCode::NOT_IMPLEMENTED => (
-            ApiErrorCode::SpeakerObservationUnsupported,
-            "not implemented",
-        ),
-        StatusCode::BAD_GATEWAY => (ApiErrorCode::SpeakerObservationFailed, "bad gateway"),
         StatusCode::SERVICE_UNAVAILABLE => (ApiErrorCode::Unavailable, "unavailable"),
-        _ if status.is_server_error() => (ApiErrorCode::Internal, "internal error"),
+        _ if status.is_server_error() => (ApiErrorCode::InternalError, "internal error"),
         _ => (ApiErrorCode::ValidationFailed, "invalid request"),
     }
 }
@@ -269,6 +271,34 @@ mod tests {
         assert!(reason.contains("missing field `protocol`"), "{body}");
     }
 
+    /// A status-only response gets the one generic code for its status, never
+    /// a guessed cause and never a second code for a condition a typed code
+    /// already names.
+    #[test]
+    fn status_fallback_uses_only_generic_codes() {
+        for (status, code) in [
+            (StatusCode::BAD_REQUEST, ApiErrorCode::ValidationFailed),
+            (
+                StatusCode::UNAUTHORIZED,
+                ApiErrorCode::AuthenticationRequired,
+            ),
+            (StatusCode::FORBIDDEN, ApiErrorCode::Forbidden),
+            (StatusCode::NOT_FOUND, ApiErrorCode::NotFound),
+            (StatusCode::CONFLICT, ApiErrorCode::Conflict),
+            (StatusCode::TOO_MANY_REQUESTS, ApiErrorCode::RateLimited),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ApiErrorCode::InternalError,
+            ),
+            (StatusCode::NOT_IMPLEMENTED, ApiErrorCode::InternalError),
+            (StatusCode::BAD_GATEWAY, ApiErrorCode::InternalError),
+            (StatusCode::GATEWAY_TIMEOUT, ApiErrorCode::InternalError),
+            (StatusCode::SERVICE_UNAVAILABLE, ApiErrorCode::Unavailable),
+        ] {
+            assert_eq!(status_fallback(status).0, code, "{status}");
+        }
+    }
+
     #[test]
     fn framework_reason_drops_controls_and_is_bounded() {
         let text = format!("\u{7}{}\n{}", "x".repeat(220), "y".repeat(10));
@@ -319,14 +349,26 @@ mod tests {
         assert_eq!(body["code"], "rate_limited", "{body}");
     }
 
-    fn credentials_app() -> (Router, String) {
+    /// The walk sends admin writes in `none` and `mtls`, so configuration
+    /// writes land in a temporary directory that lives as long as the router.
+    fn walk_app(mode: AuthMode) -> (Router, String, tempfile::TempDir) {
         let mut settings: Settings =
             parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
         settings.bgp.mode = BgpMode::Mock;
         settings.bgp.rustbgpd = None;
-        settings.http.auth.mode = AuthMode::Credentials;
+        settings.http.auth.mode = mode;
+        if mode == AuthMode::Mtls {
+            // Router requests stand for requests after native TLS verified the
+            // client certificate; the paths are never opened.
+            settings.http.tls = Some(crate::config::TlsConfig {
+                cert_path: "cert.pem".into(),
+                key_path: "key.pem".into(),
+                ca_path: Some("ca.pem".into()),
+            });
+        }
         settings.http.rate_limit.events_per_second = 10_000;
         settings.http.rate_limit.burst = 10_000;
+        let config_dir = tempfile::tempdir().unwrap();
         let repo = Arc::new(MockRepository::new());
         let operator = repo.mint_token_for_test("walk-operator", TokenScope::Operator, None);
         let state = AppState::new(
@@ -335,10 +377,10 @@ mod tests {
             Playbooks { playbooks: vec![] },
             repo,
             Arc::new(crate::bgp::MockAnnouncer::new()),
-            ".".into(),
+            config_dir.path().into(),
         )
         .unwrap();
-        (crate::api::create_test_router(state), operator)
+        (crate::api::create_test_router(state), operator, config_dir)
     }
 
     fn concrete_path(path: &str) -> String {
@@ -399,15 +441,22 @@ mod tests {
         (status, value, headers)
     }
 
-    #[tokio::test]
-    async fn every_v1_route_error_is_json_with_code() {
-        let (app, operator) = credentials_app();
+    #[derive(Default, Debug)]
+    struct Walk {
+        checked: usize,
+        unauthenticated: usize,
+        wrong_role: usize,
+        forbidden: usize,
+        not_found: usize,
+        session_required: usize,
+    }
+
+    /// Send every documented `/v1` method once without a credential and, when
+    /// `token` is given, once with that Operator token. Every error answer must
+    /// be a JSON object; every 401, 403 and 404 must carry a code.
+    async fn walk(app: &Router, token: Option<&str>) -> Walk {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let mut checked = 0;
-        let mut wrong_role = 0;
-        let mut unauthorized = 0;
-        let mut forbidden = 0;
-        let mut not_found = 0;
+        let mut walk = Walk::default();
         for (path, item) in doc["paths"].as_object().unwrap() {
             if !path.starts_with("/v1/") {
                 continue;
@@ -417,79 +466,84 @@ mod tests {
                 if !matches!(method.as_str(), "get" | "post" | "put" | "delete" | "patch") {
                     continue;
                 }
-                let (status, body, headers) = walk_request(&app, method, &concrete, None).await;
-                if status.is_client_error() || status.is_server_error() {
+                let credentials = if token.is_some() {
+                    vec![None, token]
+                } else {
+                    vec![None]
+                };
+                for credential in credentials {
+                    let (status, body, headers) =
+                        walk_request(app, method, &concrete, credential).await;
+                    if !(status.is_client_error() || status.is_server_error()) {
+                        continue;
+                    }
+                    let label = format!(
+                        "{method} {concrete} {}: {status} {body}",
+                        if credential.is_some() {
+                            "with operator"
+                        } else {
+                            "bare"
+                        }
+                    );
                     assert!(
                         headers
                             .get(header::CONTENT_TYPE)
                             .and_then(|value| value.to_str().ok())
                             .is_some_and(|value| value.starts_with("application/json")),
-                        "{method} {concrete}: {status} {body}"
+                        "{label}"
                     );
-                    assert!(body.is_object(), "{method} {concrete}: {status} {body}");
-                    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                        assert!(
-                            body["code"].is_string(),
-                            "{method} {concrete}: {status} {body}"
-                        );
-                        if status == StatusCode::UNAUTHORIZED {
-                            unauthorized += 1;
-                        } else {
-                            forbidden += 1;
+                    assert!(body.is_object(), "{label}");
+                    walk.checked += 1;
+                    if matches!(
+                        status,
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+                    ) {
+                        assert!(body["code"].is_string(), "{label}");
+                    }
+                    match (status, credential) {
+                        (StatusCode::UNAUTHORIZED, None) => walk.unauthenticated += 1,
+                        (StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN, Some(_)) => {
+                            walk.wrong_role += 1
+                        }
+                        _ => {}
+                    }
+                    if status == StatusCode::FORBIDDEN {
+                        walk.forbidden += 1;
+                        if body["code"] == "session_required" {
+                            walk.session_required += 1;
                         }
                     }
                     if status == StatusCode::NOT_FOUND {
-                        assert!(body["code"].is_string(), "{method} {concrete}: {body}");
-                        not_found += 1;
-                    }
-                    checked += 1;
-                }
-                if matches!(method.as_str(), "get" | "delete") {
-                    let (status, body, headers) =
-                        walk_request(&app, method, &concrete, Some(&operator)).await;
-                    if status.is_client_error() || status.is_server_error() {
-                        assert!(
-                            headers
-                                .get(header::CONTENT_TYPE)
-                                .and_then(|value| value.to_str().ok())
-                                .is_some_and(|value| value.starts_with("application/json")),
-                            "{method} {concrete} with operator: {status} {body}"
-                        );
-                        assert!(
-                            body.is_object(),
-                            "{method} {concrete} with operator: {status} {body}"
-                        );
-                        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
-                            assert!(
-                                body["code"].is_string(),
-                                "{method} {concrete} with operator: {status} {body}"
-                            );
-                            wrong_role += 1;
-                            if status == StatusCode::FORBIDDEN {
-                                forbidden += 1;
-                            }
-                        } else if status == StatusCode::NOT_FOUND {
-                            assert!(
-                                body["code"].is_string(),
-                                "{method} {concrete} with operator: {body}"
-                            );
-                            not_found += 1;
-                        }
+                        walk.not_found += 1;
                     }
                 }
             }
         }
-        assert!(
-            checked > 20,
-            "route walk checked only {checked} error answers"
-        );
-        assert!(wrong_role > 0, "route walk saw no wrong-role refusal");
-        assert!(
-            unauthorized > 0,
-            "route walk saw no unauthenticated refusal"
-        );
-        assert!(forbidden > 0, "route walk saw no forbidden refusal");
-        assert!(not_found > 0, "route walk saw no not-found refusal");
+        walk
+    }
+
+    /// `credentials` walks bare and with an Operator token, every method.
+    /// `none` and `mtls` resolve every request to an Admin without a session at
+    /// the router (the TLS listener verifies the client before it), so their
+    /// walk is the bare one, and identity management must refuse it with
+    /// `session_required`.
+    #[tokio::test]
+    async fn every_v1_route_error_is_json_with_code() {
+        for mode in [AuthMode::None, AuthMode::Mtls] {
+            let (app, _, _config_dir) = walk_app(mode);
+            let walk = walk(&app, None).await;
+            assert!(walk.checked > 20, "{mode:?}: {walk:?}");
+            assert!(walk.not_found > 0, "{mode:?}: {walk:?}");
+            assert!(walk.session_required > 0, "{mode:?}: {walk:?}");
+        }
+
+        let (app, operator, _config_dir) = walk_app(AuthMode::Credentials);
+        let walk = walk(&app, Some(&operator)).await;
+        assert!(walk.checked > 20, "{walk:?}");
+        assert!(walk.wrong_role > 0, "{walk:?}");
+        assert!(walk.unauthenticated > 0, "{walk:?}");
+        assert!(walk.forbidden > 0, "{walk:?}");
+        assert!(walk.not_found > 0, "{walk:?}");
 
         let (status, body, _) = walk_request(&app, "get", "/v1/operators", Some(&operator)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");

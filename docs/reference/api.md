@@ -3078,8 +3078,8 @@ A request with no session has nothing to delete and answers `200` in every mode.
 
 | Status | Meaning |
 | --- | --- |
-| `503` | Deleting the session failed because the session store is unavailable. The session stays valid; retry. |
-| `500` | The session could not be deleted for another reason. The session stays valid. |
+| `503` | `storage_unavailable`: deleting the session failed because the session store is unavailable. The session stays valid; retry. |
+| `500` | `internal_error`: the session could not be deleted for another reason. The session stays valid. |
 
 On an error the cookie is not cleared, and the response has no body.
 
@@ -5082,11 +5082,13 @@ Every code below has one HTTP status from `ApiErrorCode::status()`. Codes are
 never reused; adding a code is additive. `standby` means no active controller
 holds the POP fence; `fence_lost` means a request's fence tenure ended during
 work and may be retried against the active controller. A status-only route that
-does not have a typed cause yet uses the status-derived fallback codes
-`unauthorized`, `forbidden`, `not_found`, `rate_limited`, `internal` or
-`unavailable`. Codes marked **reserved** are not emitted in the standard
-`ErrorResponse` by this slice; the legacy withdrawal envelope keeps its own
-codes until slice 2.
+does not have a typed cause yet uses a generic code for its status:
+`validation_failed` (400), `authentication_required` (401), `forbidden` (403),
+`not_found` (404), `conflict` (409), `rate_limited` (429), `unavailable` (503)
+or `internal_error` (any other 5xx). The fallback never guesses a specific
+cause, and the response keeps its own status. Codes marked **reserved** are not
+emitted in the standard `ErrorResponse` by this slice; the legacy withdrawal
+envelope keeps its own codes until slice 2.
 
 | Code | HTTP | Meaning |
 |------|------|---------|
@@ -5122,7 +5124,7 @@ codes until slice 2.
 | `invalid_blackhole` | 422 | Blackhole request is refused |
 | `blackhole_source_not_allowed` | 422 | Source is not blackhole-allowlisted |
 | `unsupported_flowspec_scope` | 422 | Speaker does not support the FlowSpec family |
-| `no_playbook_found` | 422 | No playbook matched the event vector |
+| `no_playbook_found` | 422 | **reserved**; an event with no matching playbook is accepted (`202`, `accepted_no_playbook`). No playbook matched the event vector |
 | `request_body_timeout` | 408 | Request body exceeded the 30-second read limit |
 | `payload_too_large` | 413 | Request body exceeded the size limit |
 | `unsupported_media_type` | 415 | Request does not use a JSON content type |
@@ -5130,8 +5132,7 @@ codes until slice 2.
 | `route_not_found` | 404 | Unknown route |
 | `not_found` | 404 | Resource was not found |
 | `method_not_allowed` | 405 | HTTP method is not allowed for the route |
-| `authentication_required` | 401 | Missing credential or session |
-| `unauthorized` | 401 | Status-derived fallback for a status-only 401 route |
+| `authentication_required` | 401 | Missing credential or session; also the fallback for a status-only 401 route |
 | `invalid_credentials` | 401 | Password sign-in credentials are invalid |
 | `invalid_token` | 401 | API token is malformed or unknown |
 | `token_revoked` | 401 | API token was revoked |
@@ -5147,8 +5148,7 @@ codes until slice 2.
 | `login_disabled` | 403 | Password login is disabled in auth mode `none` |
 | `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
 | `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
-| `internal_error` | 500 | Unexpected internal error or unreadable stored row |
-| `internal` | 500 | Status-derived fallback for a status-only 500 route |
+| `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only 5xx route |
 | `mutation_outcome_unknown` | 500 | **reserved** in standard `ErrorResponse` until slice 2; mutation may have committed; refresh before retrying |
 | `storage_unavailable` | 503 | Database could not complete the request; fixed message |
 | `unavailable` | 503 | Status-derived fallback for a status-only 503 route |
@@ -5162,9 +5162,10 @@ codes until slice 2.
 | `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; resend is safe |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
+| `conflict` | 409 | Status-derived fallback for a status-only 409 route |
 | `conflict_active_mitigation` | 409 | Active owner or mitigation already exists |
 | `conflict_pending_withdrawal` | 409 | Pending withdrawal blocks the route |
-| `automation_paused` | 409 | Automatic mitigations are paused at this POP |
+| `automation_paused` | 409 | **reserved**; a paused ban is answered as a recorded event outcome, not an error. Automatic mitigations are paused at this POP |
 | `conflict_untracked_route` | 409 | Untracked local route or injection-owner mismatch |
 | `retired_at_admission` | 409 | Speaker refused add and the row was retired locally |
 | `conflict_dry_run_owner` | 409 | Dry-run simulation owns the FlowSpec match |

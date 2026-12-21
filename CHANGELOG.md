@@ -20,9 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for now; see [Error Responses](docs/reference/api.md#error-responses) and
   [ADR 040](docs/adr/040-api-error-codes.md).
 - **Expect logout errors when the session is not deleted.**
-  `POST /v1/auth/logout` now answers `503` when deleting the session fails
-  because the session store is unavailable (it was a generic `500`), and
-  `500` when the delete fails for another reason. In both cases the session
+  `POST /v1/auth/logout` now answers `503` `storage_unavailable` when
+  deleting the session fails because the session store is unavailable (it was
+  a generic `500`), and `500` `internal_error` when the delete fails for
+  another reason. In both cases the session
   stays valid; treat it as still signed in and retry. A store failure while
   loading the session, before logout runs, is answered by the session layer
   and is currently a `500`. See [Logout](docs/reference/api.md#logout).
@@ -184,8 +185,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   conflict, unauthorized and forbidden errors carry typed causes so rewording a
   message cannot change its code, `standby` and `fence_lost` are distinct `503`
   codes, and every empty or non-JSON error body on `/v1` uses the JSON boundary
-  shape while preserving its status and headers. Framework rejection detail is
-  bounded in `details.reason`. See [Error Responses](docs/reference/api.md#error-responses).
+  shape while preserving its status and headers. A status-only error gets the
+  generic code for its status, such as `authentication_required`, `conflict`
+  or `internal_error`, never a guessed cause. Framework rejection detail is
+  bounded in `details.reason`. Guarded scrubber window issuance and guarded
+  deletion check the request's fence turn before calling the speaker, so a
+  request whose tenure ended answers `503` `fence_lost`, not `standby`, even
+  after the controller regains the fence, and sends nothing. See
+  [Error Responses](docs/reference/api.md#error-responses).
 - **`prefixdctl update verify` compares running mounts and network mode.**
   Running containers must match the rendered Compose volume and bind sources,
   targets, read-only mode and network mode, and a bind that shadows

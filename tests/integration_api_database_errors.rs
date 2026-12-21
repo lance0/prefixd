@@ -559,7 +559,7 @@ async fn status_only_read_database_error_text_is_in_the_log_once() {
     let (status, body) = get(&app, "/v1/safelist").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(json["code"], "internal", "{body}");
+    assert_eq!(json["code"], "internal_error", "{body}");
     assert!(!body.contains(MARKER), "{body}");
     assert_logged_once(&logs, MARKER);
 }

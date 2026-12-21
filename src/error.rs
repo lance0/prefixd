@@ -54,7 +54,6 @@ pub enum ApiErrorCode {
     RouteNotFound,
     MethodNotAllowed,
     AuthenticationRequired,
-    Unauthorized,
     InvalidCredentials,
     InvalidToken,
     TokenRevoked,
@@ -72,7 +71,6 @@ pub enum ApiErrorCode {
     SpeakerObservationUnsupported,
     SpeakerObservationFailed,
     InternalError,
-    Internal,
     MutationOutcomeUnknown,
     StorageUnavailable,
     Unavailable,
@@ -86,6 +84,7 @@ pub enum ApiErrorCode {
     WithdrawalIncomplete,
     WithdrawalUnknown,
     DuplicateEvent,
+    Conflict,
     ConflictActiveMitigation,
     ConflictPendingWithdrawal,
     AutomationPaused,
@@ -150,7 +149,6 @@ impl ApiErrorCode {
         Self::RouteNotFound,
         Self::MethodNotAllowed,
         Self::AuthenticationRequired,
-        Self::Unauthorized,
         Self::InvalidCredentials,
         Self::InvalidToken,
         Self::TokenRevoked,
@@ -168,7 +166,6 @@ impl ApiErrorCode {
         Self::SpeakerObservationUnsupported,
         Self::SpeakerObservationFailed,
         Self::InternalError,
-        Self::Internal,
         Self::MutationOutcomeUnknown,
         Self::StorageUnavailable,
         Self::Unavailable,
@@ -182,6 +179,7 @@ impl ApiErrorCode {
         Self::WithdrawalIncomplete,
         Self::WithdrawalUnknown,
         Self::DuplicateEvent,
+        Self::Conflict,
         Self::ConflictActiveMitigation,
         Self::ConflictPendingWithdrawal,
         Self::AutomationPaused,
@@ -275,7 +273,6 @@ impl ApiErrorCode {
             Self::RouteNotFound | Self::NotFound => StatusCode::NOT_FOUND,
             Self::MethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
             Self::AuthenticationRequired
-            | Self::Unauthorized
             | Self::InvalidCredentials
             | Self::InvalidToken
             | Self::TokenRevoked
@@ -291,9 +288,7 @@ impl ApiErrorCode {
             | Self::LoginDisabled => StatusCode::FORBIDDEN,
             Self::SpeakerObservationUnsupported => StatusCode::NOT_IMPLEMENTED,
             Self::SpeakerObservationFailed => StatusCode::BAD_GATEWAY,
-            Self::InternalError | Self::Internal | Self::MutationOutcomeUnknown => {
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
+            Self::InternalError | Self::MutationOutcomeUnknown => StatusCode::INTERNAL_SERVER_ERROR,
             Self::StorageUnavailable
             | Self::Unavailable
             | Self::LookupUnavailable
@@ -306,6 +301,7 @@ impl ApiErrorCode {
             | Self::WithdrawalIncomplete
             | Self::WithdrawalUnknown => StatusCode::SERVICE_UNAVAILABLE,
             Self::DuplicateEvent
+            | Self::Conflict
             | Self::ConflictActiveMitigation
             | Self::ConflictPendingWithdrawal
             | Self::AutomationPaused
@@ -940,7 +936,6 @@ mod tests {
                 ApiErrorCode::AuthenticationRequired => {
                     ("authentication_required", StatusCode::UNAUTHORIZED)
                 }
-                ApiErrorCode::Unauthorized => ("unauthorized", StatusCode::UNAUTHORIZED),
                 ApiErrorCode::InvalidCredentials => {
                     ("invalid_credentials", StatusCode::UNAUTHORIZED)
                 }
@@ -973,7 +968,6 @@ mod tests {
                 ApiErrorCode::InternalError => {
                     ("internal_error", StatusCode::INTERNAL_SERVER_ERROR)
                 }
-                ApiErrorCode::Internal => ("internal", StatusCode::INTERNAL_SERVER_ERROR),
                 ApiErrorCode::MutationOutcomeUnknown => (
                     "mutation_outcome_unknown",
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -1005,6 +999,7 @@ mod tests {
                     ("withdrawal_unknown", StatusCode::SERVICE_UNAVAILABLE)
                 }
                 ApiErrorCode::DuplicateEvent => ("duplicate_event", StatusCode::CONFLICT),
+                ApiErrorCode::Conflict => ("conflict", StatusCode::CONFLICT),
                 ApiErrorCode::ConflictActiveMitigation => {
                     ("conflict_active_mitigation", StatusCode::CONFLICT)
                 }

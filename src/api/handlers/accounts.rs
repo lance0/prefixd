@@ -224,7 +224,7 @@ pub async fn login(
         (status = 503, description = "The session store is unavailable; the session may still be valid")
     )
 )]
-pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
+pub async fn logout(auth_session: crate::auth::AuthSession) -> Result<StatusCode, AppError> {
     // For a directory session either deletion ends access. The grant goes first
     // so a session that another request saves again has nothing to use.
     let grant = auth_session
@@ -237,15 +237,15 @@ pub async fn logout(auth_session: crate::auth::AuthSession) -> StatusCode {
     }
     // A failed delete can leave the session valid, so never report success.
     match auth_session.logout().await {
-        Ok(_) => StatusCode::OK,
+        Ok(_) => Ok(StatusCode::OK),
         Err(e) => {
             tracing::error!(target: "prefixd::api::handlers", error = %e, "logout failed");
-            match e {
+            Err(AppError(match e {
                 axum_login::Error::Session(tower_sessions::session::Error::Store(
                     tower_sessions::session_store::Error::Backend(_),
-                )) => StatusCode::SERVICE_UNAVAILABLE,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            }
+                )) => PrefixdError::StorageUnavailable,
+                _ => PrefixdError::Internal("logout failed".into()),
+            }))
         }
     }
 }
@@ -472,7 +472,10 @@ pub async fn delete_operator(
         .delete_operator(id, &admin.username)
         .await
         .map_err(|e| {
-            tracing::error!(target: "prefixd::api::handlers", error = %e, "delete_operator failed");
+            // AppError logs a database failure itself.
+            if !matches!(e, PrefixdError::Database(_)) {
+                tracing::error!(target: "prefixd::api::handlers", error = %e, "delete_operator failed");
+            }
             AppError(e)
         })?;
 
