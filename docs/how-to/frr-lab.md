@@ -30,8 +30,10 @@ scripts/compose-bootstrap.sh rustbgpd
 The overlay adds `frr` at `192.0.2.1` on a private lab network and places the
 selected speaker at `192.0.2.2`; it removes the speaker's host port 179. The
 shipped speaker configs already name `192.0.2.1` (AS 65001) as the peer, so no
-config file changes. For GoBGP, replace `--profile rustbgpd` with
-`--profile gobgp` and `prefixd-rustbgpd` with `prefixd-gobgp` below.
+config file changes. For GoBGP, use `scripts/compose-bootstrap.sh env gobgp`
+and `scripts/compose-bootstrap.sh gobgp`, and replace `--profile rustbgpd`
+with `--profile gobgp` and `prefixd-rustbgpd` with `prefixd-gobgp` below,
+including the teardown command.
 
 Check that the session is established:
 
