@@ -4,7 +4,7 @@
 use super::*;
 use crate::bgp::{FaultyBlackholes, FlowSpecReader, FlowSpecWriter};
 use crate::config::{AuthMode, BgpMode, Inventory, OperationMode, Playbooks, Settings};
-use crate::db::turn_tests::lock_waiter;
+use crate::db::turn_tests::{configure_synchronous_standby, lock_waiter};
 use crate::observability::metrics::{GUARDRAIL_REJECTIONS, METRICS_TEST_LOCK};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -445,35 +445,6 @@ pub(super) async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
     tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .expect("COMMIT waits for the synchronous standby")
-}
-
-pub(super) async fn configure_synchronous_standby(
-    pool: &PgPool,
-    sql: &'static str,
-    expected: &str,
-) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
-    let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(reloaded, "configuration reload requested");
-    let applied = async {
-        loop {
-            let current: String =
-                sqlx::query_scalar("SELECT current_setting('synchronous_standby_names')")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if current == expected {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), applied)
-        .await
-        .unwrap_or_else(|_| panic!("synchronous_standby_names did not become {expected:?}"));
 }
 
 async fn row_for(pool: &PgPool, host: &str) -> Option<(Uuid, String)> {
@@ -1248,13 +1219,14 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
     // A lost reply after the COMMIT landed leaves the row durable and logs unknown.
     {
         let (_container, pool) = postgres().await;
+        let single = lifecycle_pool(&pool, MANUAL_APP).await;
         configure_synchronous_standby(
             &pool,
+            &[&single],
             "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
             "prefixd_missing_standby",
         )
         .await;
-        let single = lifecycle_pool(&pool, MANUAL_APP).await;
         let speaker = Arc::new(FaultyBlackholes::default());
         let state = manual_state(&single, speaker.clone(), manual_settings());
         let app = crate::api::create_test_router(state.clone());
@@ -1317,8 +1289,13 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
                 .iter()
                 .any(|action| action == "create")
         );
-        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
-            .await;
+        configure_synchronous_standby(
+            &pool,
+            &[&single],
+            "ALTER SYSTEM RESET synchronous_standby_names",
+            "",
+        )
+        .await;
         original_pool_settings(&single).await;
     }
 
@@ -1400,6 +1377,7 @@ async fn lost_withdrawal_commit_after_local_save_is_unknown_until_read_back() {
     state.repo.insert_mitigation(&m).await.unwrap();
     configure_synchronous_standby(
         &pool,
+        &[&single],
         "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
         "prefixd_missing_standby",
     )
@@ -1425,7 +1403,13 @@ async fn lost_withdrawal_commit_after_local_save_is_unknown_until_read_back() {
     assert_eq!(answer["code"], "withdrawal_unknown");
     assert!(!answer.to_string().contains("SQLSTATE"));
     wait_backend_gone(&pool, pid).await;
-    configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "").await;
+    configure_synchronous_standby(
+        &pool,
+        &[&single],
+        "ALTER SYSTEM RESET synchronous_standby_names",
+        "",
+    )
+    .await;
     let saved = state.repo.pending_withdrawals(Some(POP)).await.unwrap();
     assert_eq!(saved.len(), 1);
     let (status, replay) = post(&app, &path, json!({"reason":"replacement"})).await;

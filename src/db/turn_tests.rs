@@ -38,6 +38,46 @@ pub(crate) async fn postgres() -> (ContainerAsync<Postgres>, PgPool) {
     (container, init_postgres_pool(&url).await.unwrap())
 }
 
+/// Applies a synchronous-standby setting and waits until the configured pool
+/// and every dependent backend pool report it. A reload reaches existing
+/// backends asynchronously; checking only the main pool lets a lifecycle
+/// connection commit with its old setting.
+pub(crate) async fn configure_synchronous_standby(
+    pool: &PgPool,
+    dependents: &[&PgPool],
+    sql: &'static str,
+    expected: &str,
+) {
+    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(reloaded, "configuration reload requested");
+    let applied = async {
+        loop {
+            let mut all = true;
+            for candidate in std::iter::once(pool).chain(dependents.iter().copied()) {
+                let current: String =
+                    sqlx::query_scalar("SELECT current_setting('synchronous_standby_names')")
+                        .fetch_one(candidate)
+                        .await
+                        .unwrap();
+                all &= current == expected;
+            }
+            if all {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), applied)
+        .await
+        .unwrap_or_else(|_| {
+            panic!("synchronous_standby_names did not become {expected:?} on every backend")
+        });
+}
+
 /// Returns the backend running a statement like `query` once it waits for a lock.
 pub(crate) async fn lock_waiter(pool: &PgPool, query: &str) -> i32 {
     let waiting = async {

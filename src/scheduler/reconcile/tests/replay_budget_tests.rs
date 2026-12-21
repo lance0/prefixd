@@ -3,7 +3,7 @@
 //! slow successful speaker delete that leaves Finish its own share.
 
 use super::*;
-use crate::db::turn_tests::postgres;
+use crate::db::turn_tests::{configure_synchronous_standby, postgres};
 use crate::db::{ListParams, Repository, RepositoryTrait};
 use crate::domain::{DeferredUnban, FlowSpecRule, WithdrawalRequest};
 use crate::error::PrefixdError;
@@ -814,31 +814,6 @@ async fn slow_successful_rpc_leaves_finish_its_share() {
 
 const COMPLETION_APP: &str = "scheduler-withdraw-completion";
 
-async fn configure_synchronous_standby(pool: &PgPool, sql: &'static str, expected: &str) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
-    let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(reloaded, "configuration reload requested");
-    let applied = async {
-        loop {
-            let current: String =
-                sqlx::query_scalar("SELECT current_setting('synchronous_standby_names')")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if current == expected {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), applied)
-        .await
-        .unwrap_or_else(|_| panic!("synchronous_standby_names did not become {expected:?}"));
-}
-
 async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
     let waiting = async {
         loop {
@@ -1003,6 +978,7 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
         let request = observer.begin_withdrawal(&request, None).await.unwrap();
         configure_synchronous_standby(
             &pool,
+            &[&completion_pool],
             "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
             "prefixd_missing_standby",
         )
@@ -1078,8 +1054,13 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
             "blackhole={blackhole}"
         );
         assert!(state.mitigation_lock.try_lock().is_ok());
-        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
-            .await;
+        configure_synchronous_standby(
+            &pool,
+            &[&completion_pool, &single],
+            "ALTER SYSTEM RESET synchronous_standby_names",
+            "",
+        )
+        .await;
         completion_pool.close().await;
         single.close().await;
     }
@@ -1108,6 +1089,7 @@ async fn lost_withdrawal_commit_reply_is_not_repeated_by_the_next_pass() {
         };
         configure_synchronous_standby(
             &pool,
+            &[&f.single],
             "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
             "prefixd_missing_standby",
         )
@@ -1132,8 +1114,13 @@ async fn lost_withdrawal_commit_reply_is_not_repeated_by_the_next_pass() {
             "finish={finish}: unknown commit reported success: {error:?}"
         );
         wait_backend_gone(&pool, pid).await;
-        configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "")
-            .await;
+        configure_synchronous_standby(
+            &pool,
+            &[&f.single],
+            "ALTER SYSTEM RESET synchronous_standby_names",
+            "",
+        )
+        .await;
 
         let request = request_row(&pool, id)
             .await

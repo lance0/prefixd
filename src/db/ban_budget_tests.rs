@@ -1,8 +1,7 @@
 //! Detector bans against PostgreSQL: one lifecycle budget for the lookup, reads,
 //! event, correlation and rules of a ban, its reserve, and the COMMIT boundary.
 use super::manual_budget_tests::{
-    ADMISSION_LOCK, configure_synchronous_standby, post, public_database_error, wait_backend_gone,
-    wait_sync_rep,
+    ADMISSION_LOCK, post, public_database_error, wait_backend_gone, wait_sync_rep,
 };
 use super::*;
 use crate::bgp::FaultyBlackholes;
@@ -11,6 +10,7 @@ use crate::correlation::{
     CorrelationEngine, CorroboratingSignal, EventDimensions, MatchDimension, SourceConfig,
     SourceMode,
 };
+use crate::db::turn_tests::configure_synchronous_standby;
 use crate::db::turn_tests::lock_waiter;
 use crate::observability::metrics::METRICS_TEST_LOCK;
 use axum::http::StatusCode;
@@ -984,8 +984,19 @@ async fn ban_outcome_commit_outlives_the_budget() {
 async fn require_missing_standby(ban: &Ban) {
     configure_synchronous_standby(
         &ban.pool,
+        &[&ban.single],
         "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
         MISSING_STANDBY,
+    )
+    .await;
+}
+
+async fn allow_commits(ban: &Ban) {
+    configure_synchronous_standby(
+        &ban.pool,
+        &[&ban.single],
+        "ALTER SYSTEM RESET synchronous_standby_names",
+        "",
     )
     .await;
 }
@@ -999,9 +1010,11 @@ async fn lose_commit_reply(ban: &Ban, pid: i32) {
         .unwrap();
     assert!(terminated);
     wait_backend_gone(&ban.pool, pid).await;
-    // Later commits of the same turn must not wait for the standby too.
+    // The terminated lifecycle connection is gone; reset through the main pool
+    // so later commits in this turn open a connection with the cleared setting.
     configure_synchronous_standby(
         &ban.pool,
+        &[],
         "ALTER SYSTEM RESET synchronous_standby_names",
         "",
     )
@@ -1024,6 +1037,7 @@ async fn ban_lost_event_commit_reply_is_retryable_with_the_same_id() {
     assert!(polled.is_pending(), "the COMMIT was cut off: {polled:?}");
     lose_commit_reply(&ban, pid).await;
     let (status, answer) = finish(&mut call).await;
+    allow_commits(&ban).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     let text = logs.text();
     assert!(text.contains("database commit outcome unknown"), "{text}");
@@ -1044,6 +1058,17 @@ async fn ban_lost_event_commit_reply_is_retryable_with_the_same_id() {
 async fn ban_lost_rule_commit_reply_stays_a_duplicate() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let ban = fixture(ban_settings()).await;
+    // The event is stored before the rule commits; keep that first transaction
+    // from waiting on the standby so the rule commit is the one that waits.
+    sqlx::raw_sql(
+        "CREATE FUNCTION keep_ban_event_insert_async() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM set_config('synchronous_commit', 'off', true); RETURN NEW; END $$;
+         CREATE TRIGGER keep_ban_event_insert_async BEFORE INSERT ON events
+           FOR EACH ROW EXECUTE FUNCTION keep_ban_event_insert_async();",
+    )
+    .execute(&ban.pool)
+    .await
+    .unwrap();
     for (case, lock, pattern, operation) in [
         (
             "lost-admit",
@@ -1061,10 +1086,10 @@ async fn ban_lost_rule_commit_reply_stays_a_duplicate() {
         let body = udp_event(case, "203.0.113.42");
         // Hold the rule until the event is stored and its COMMIT must wait.
         let (held, pid) = hold(&ban.pool, lock).await;
+        require_missing_standby(&ban).await;
         let (logs, _capture) = capture_timeouts();
         let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
         until_blocked(&ban, &mut call, pid, pattern).await;
-        require_missing_standby(&ban).await;
         held.rollback().await.unwrap();
         let pid = tokio::select! {
             result = &mut call => panic!("{case}: the COMMIT never waited: {result:?}"),
@@ -1072,6 +1097,7 @@ async fn ban_lost_rule_commit_reply_stays_a_duplicate() {
         };
         lose_commit_reply(&ban, pid).await;
         let (status, answer) = finish(&mut call).await;
+        allow_commits(&ban).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {answer}");
         let text = logs.text();
         assert!(text.contains("database commit outcome unknown"), "{text}");

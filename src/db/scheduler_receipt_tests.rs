@@ -1,7 +1,7 @@
 //! Scheduler receipt writes: fenced standalone speaker audits, preparation
 //! failures and both lost COMMIT outcomes against PostgreSQL.
 use super::*;
-use crate::db::turn_tests::lock_waiter;
+use crate::db::turn_tests::{configure_synchronous_standby, lock_waiter};
 use crate::fence::ControllerFence;
 use crate::observability::{ActorType, AuditEntry};
 
@@ -142,31 +142,6 @@ async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
     tokio::time::timeout(Duration::from_secs(5), waiting)
         .await
         .expect("COMMIT waits for the synchronous standby")
-}
-
-async fn configure_synchronous_standby(pool: &PgPool, sql: &'static str, expected: &str) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
-    let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(reloaded, "configuration reload requested");
-    let applied = async {
-        loop {
-            let current: String =
-                sqlx::query_scalar("SELECT current_setting('synchronous_standby_names')")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if current == expected {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), applied)
-        .await
-        .unwrap_or_else(|_| panic!("synchronous_standby_names did not become {expected:?}"));
 }
 
 #[tokio::test]
@@ -324,13 +299,14 @@ async fn delayed_speaker_audit_commit_ack_survives_budget_and_post_dispatch_epoc
 async fn durable_lost_speaker_audit_commit_reply_keeps_row_after_sync_rep_termination() {
     let (_container, pool) = postgres().await;
     let id = seed_mitigation(&pool, 63).await;
+    let single = lifecycle_pool(&pool, APP).await;
     configure_synchronous_standby(
         &pool,
+        &[&single],
         "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
         "prefixd_missing_standby",
     )
     .await;
-    let single = lifecycle_pool(&pool, APP).await;
     let entry = speaker_entry(id, "announce");
     let fence = ControllerFence::new(true);
     let epoch = fence.epoch().unwrap();
@@ -363,7 +339,13 @@ async fn durable_lost_speaker_audit_commit_reply_keeps_row_after_sync_rep_termin
     wait_backend_gone(&pool, pid).await;
     assert_commit_unknown(&logs, id, entry.audit_id);
     assert_stored_audit(&pool, &entry).await;
-    configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "").await;
+    configure_synchronous_standby(
+        &pool,
+        &[&single],
+        "ALTER SYSTEM RESET synchronous_standby_names",
+        "",
+    )
+    .await;
     let fresh = scoped(&single, DbBudget::new(None, Duration::from_secs(1)));
     let next = speaker_entry(id, "withdraw");
     fresh
