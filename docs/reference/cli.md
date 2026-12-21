@@ -205,6 +205,14 @@ prefixdctl status
 #   ○ 192.0.2.1 - idle (admin_state: max_prefix_latched)
 #   ● 192.0.2.2 - established (admin_state: enabled)
 #   ○ 192.0.2.3 - active (admin_state: operator_disabled)
+#
+# Illustrative degraded output:
+# Status: degraded
+# Reason: flowspec_export_unexported: An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported.
+#   FlowSpec unexported 203.0.113.10/32: no_established_peer - No peer session is Established, so no router is sent the route.
+# Reason: router_session_down: An enabled router session is not Established; active rules are not applied there. See router_sessions.
+# Mode: enforced
+# ...
 ```
 
 `Mode` is the running operation mode, `enforced` or `dry-run`, read from
@@ -238,15 +246,31 @@ read timed out, not that every profile is unready.
 
 When health is `degraded`, status prints one `Reason: <code>: <message>` line
 for each entry in the health response's stable `reasons` list (for example
-`router_session_down` when active rules reach no Established enabled router).
-`router_sessions` prints enabled/disabled/established counts and each down
-enabled peer's name or description and state, including latch states such as
+`router_session_down` when active rules reach no Established enabled router, or
+`flowspec_export_unexported`). For `flowspec_export_unexported` and
+`blackhole_export_unexported`, status also prints one indented line for each
+entry in the existing `speaker.flowspec_exports.unexported` or
+`speaker.blackhole_exports.unexported` list, with its prefix, bounded export
+reason and message (for example `no_established_peer`). It prints at most 32
+of these lines per list, then `and N more` for the rest; the full list stays
+in `/v1/health/detail`. All reason and export text uses the same
+terminal-safe escaping as peer names. `router_sessions` prints
+enabled/disabled/established counts and each down enabled peer's name or description and state, including latch states such as
 `max_prefix_latched`, `session_crash_latched` and `pfx_ct`. When enabled peers
 exist but none is Established, status prints `No router session established`.
 `unknown` and `error` router-session reads print distinct unavailable/unknown
-lines. The `-f json` output includes the additive `reasons` and
-`router_sessions` fields. A successful health read still exits 0 when status is
+lines. The `-f json` output keeps its established fields, including the
+additive `reasons` and `router_sessions` fields; the indented export-reason
+lines are human-only. A successful health read still exits 0 when status is
 `degraded`; exit codes describe request success, not health.
+
+In dry-run mode, a simulated mitigation is local intent and is not announced.
+The FlowSpec and blackhole export summaries exclude dry-run rows, and
+`router_session_down` applies only in enforced mode. With one fresh dry-run
+mitigation and no other fault, `prefixdctl status` prints `Status: healthy` and
+no `Reason:` lines on either the rustbgpd profile or GoBGP; GoBGP has no export
+observer, so it cannot report `flowspec_export_unexported` there. Any
+independent degradation reason still appears.
 
 `router_sessions.admin_state` maps each peer name exactly as `bgp_sessions` to
 its administrative or latch state: `unspecified`, `enabled`,
@@ -1261,8 +1285,13 @@ preview --file REQUEST.json` returns the complete match/target confirmation;
 `diversions create --file REQUEST.json --confirmation VALUE` records that manual
 intent. `diversions list`, `diversions get ID` and `diversions withdraw ID
 --reason TEXT` inspect and drain it; the reason is recorded in the audit log.
-These commands print JSON. For a profile with a
-[return leg](../how-to/scrubber-diversion.md#add-a-symmetric-return-leg),
+These commands print JSON. A failed `diversions withdraw` reads the response's
+`withdrawal` marker: `not_saved` reports that nothing was saved, `pending`
+reports that the withdrawal is saved and completion is unconfirmed, and
+`unknown` requires checking the diversion and audit before retrying. A missing
+marker, as from an older controller, a `not_saved` marker without a recognized
+`code`, and an unreadable success answer are reported as unknown. For a profile
+with a [return leg](../how-to/scrubber-diversion.md#add-a-symmetric-return-leg),
 `scrubbers list` includes each profile's `return_leg`, and a pair's preview and
 diversion output include `return_rule` and `return_export_observation`. The
 preview confirmation then covers both legs; pass it to `create` unchanged.

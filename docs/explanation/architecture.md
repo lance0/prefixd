@@ -244,7 +244,7 @@ interprocess lease or recognize DNS aliases.
 
 Before connecting to the speaker, each controller takes a PostgreSQL session
 advisory lock keyed on its POP and target owner
-([ADR 027](../adr/027-blackhole-mitigations.md)). Without it, the controller
+([ADR 042](../adr/042-controller-fence.md)). Without it, the controller
 stays in standby and mutates nothing, so a second controller sharing the
 database cannot write to the speaker. The lock cannot see a controller using
 another database or another tool writing to the same physical speaker. See

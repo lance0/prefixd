@@ -48,6 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Read configuration validation messages from `details.errors`.** Validation
   failures on configuration writes no longer carry a top-level `errors` list;
   the same list moved to `details.errors`.
+- **Read the diversion withdrawal marker.** `POST /v1/diversions/{id}/withdraw`
+  errors now include `withdrawal`: `not_saved`, `unknown` or `pending`.
+  `not_saved` means the controller refused before any durable write; `unknown`
+  means the write's outcome is unconfirmed; `pending` means withdrawal intent
+  was saved and completion is unconfirmed. Upgrade the dashboard and
+  `prefixdctl` with the controller; an older controller omits the field, and
+  the new clients treat a missing marker as unknown. See
+  [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
 - **Update withdrawal clients, including the dashboard and `prefixdctl`.**
   Replace `not_active` with `mitigation_not_active` and `wrong_pop` with
   `conflict_wrong_pop`. Handle specific `conflict_*` codes, `fence_lost`
@@ -292,8 +300,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller sends `withdrawal: "unknown"` for a refusal code outside that
   set. A refused admission preview keeps its check and reason for any coded
   client refusal. A failed diversion withdrawal with no clear answer shows an
-  unknown outcome, and a `fence_lost` or `conflict_scrubber_state` answer warns
-  that the withdrawal may already be saved and in progress. `prefixdctl doctor`
+  unknown outcome. Every diversion-withdraw error carries a server-set
+  `withdrawal` marker (`not_saved`, `unknown` or `pending`); the dashboard and
+  CLI read it instead of guessing from `fence_lost` or
+  `conflict_scrubber_state`. `prefixdctl doctor`
   gives the credential hint only for a bare 401 or 403 or a matching
   authentication code, and still never prints the response body. FastNetMon
   retries `rate_limited` with a wait capped at 15 seconds by default and stops
@@ -462,9 +472,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **A held lease reads `expired` one lease after its last live observation.**
-  This now applies whether or not renewal stopped at the TTL bound: a stalled
-  renewal task, failed renewals, and a TTL refresh after a stop all leave the
-  lease `expired` until a successful renewal or leased add restores `live`.
+  Failed renewals already read `expired` after a lease; a stalled renewal task
+  and a TTL refresh after a stop at the bound now do too, and the lease stays
+  `expired` until a successful renewal or leased add restores `live`.
   Before, a stalled task kept `state: live` with `renewal_overdue: true`, the
   `lease_renewal_overdue` health reason, doctor `renewal_overdue` and the
   dashboard's "Lease renewal overdue", and a refreshed bound returned an
@@ -477,6 +487,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prefixd_injection_lease_renewal_overdue` is unchanged and stays `1`.
   Expiry is still a local estimate from elapsed time, not a speaker read. This
   changes the reported state, not the renewal schedule or the TTL bound.
+- **`prefixdctl status` explains degraded health and escapes reason text.**
+  Human output already prints each stable health reason; it now also prints
+  the bounded export reason from the existing speaker summary for
+  unexported FlowSpec rules and blackholes, such as `no_established_peer`, at
+  most 32 lines per list followed by `and N more`, and runs all reason and
+  export text through terminal-safe escaping. An unreadable export summary
+  is skipped rather than failing status. JSON status
+  keeps its established shape, and exit codes are unchanged. In dry-run mode
+  simulated mitigations are excluded from export evidence, so one fresh
+  dry-run mitigation shows `Status: healthy` with no reason lines unless
+  another condition degrades health. See
+  [`prefixdctl status`](docs/reference/cli.md#status).
 - **A refused Unix rustbgpd socket names the failed check, path and owner or
   mode.** Startup errors and the `retrying rustbgpd RPC` log now say whether a
   directory or socket has the wrong mode or owner, is a symlink or not a socket,

@@ -1494,6 +1494,97 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
 }
 
 #[tokio::test]
+async fn dry_run_mitigation_health_is_healthy_without_export_reason() {
+    use prefixd::bgp::{ExportDisposition, PeerExport};
+    use prefixd::scheduler::ReconciliationLoop;
+
+    let repo: Arc<dyn RepositoryTrait> = Arc::new(MockRepository::new());
+    let announcer = Arc::new(MockAnnouncer::new());
+    let state = AppState::new(
+        test_settings(),
+        test_inventory(),
+        test_playbooks(),
+        repo.clone(),
+        announcer.clone(),
+        std::path::PathBuf::from("."),
+    )
+    .expect("failed to create app state");
+    let app = create_test_router(state.clone());
+    let body = serde_json::json!({
+        "reason": "manual mitigation",
+        "victim_ip": "203.0.113.10",
+        "protocol": "udp",
+        "dst_ports": [53],
+        "action": "discard",
+        "ttl_seconds": 120
+    });
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/mitigations")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(created.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id = created["mitigation_id"].as_str().unwrap().parse().unwrap();
+    let mitigation = repo.get_mitigation(id).await.unwrap().unwrap();
+    // Were the simulation observed, the speaker would report its rule unexported
+    // because no peer is Established.
+    announcer.set_flowspec_exports(
+        &prefixd::domain::mitigation_rule(&mitigation).unwrap().nlri,
+        Ok(vec![PeerExport {
+            peer_address: "192.0.2.10".into(),
+            disposition: ExportDisposition::NotEstablished,
+            reason: String::new(),
+            explain_code: String::new(),
+            detail: String::new(),
+            advertised_path_id: 0,
+        }]),
+    );
+    // One full pass, export observation included.
+    ReconciliationLoop::new(repo, announcer, 30, true, state.fence.clone())
+        .with_app_state(state)
+        .reconcile()
+        .await
+        .unwrap();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/health/detail")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["mode"], "dry-run");
+    assert_eq!(json["active_mitigations"], 1);
+    assert_eq!(json["status"], "healthy", "{json}");
+    assert_eq!(json["reasons"], serde_json::json!([]));
+    assert_eq!(json["speaker"]["flowspec_exports"]["rules"], 0, "{json}");
+    assert_eq!(
+        json["speaker"]["flowspec_exports"]["unexported"],
+        serde_json::json!([])
+    );
+}
+
+#[tokio::test]
 async fn test_health_detail_endpoint() {
     let app = setup_app().await;
 
@@ -15997,12 +16088,73 @@ mod anonymous_auth {
                     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                     assert_eq!(body["code"], code, "{body}");
                     assert!(body["error"].is_string());
+                    if path == withdraw.as_str() {
+                        assert_eq!(body["withdrawal"], "not_saved", "{body}");
+                    }
                 }
             }
             // Scrubbers are disabled in this fixture, so even Admin persists nothing;
             // the 403s above, not this check, prove the role boundary.
             assert!(repo.list_diversions("test1").await.unwrap().is_empty());
         }
+    }
+
+    async fn assert_diversion_not_saved(
+        response: axum::response::Response,
+        status: StatusCode,
+        code: &str,
+    ) {
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], code, "{body}");
+        assert_eq!(body["withdrawal"], "not_saved", "{body}");
+        assert!(body["error"].is_string(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn diversion_withdrawal_auth_errors_are_not_saved() {
+        let repo = Arc::new(MockRepository::new());
+        let admin = operator(&repo, &unique("diversion-admin")).await;
+        let viewer = viewer(&repo, &unique("diversion-viewer")).await;
+        let app = router(AuthMode::Credentials, repo, MemoryStore::default());
+        let id = uuid::Uuid::new_v4();
+        let path = format!("/v1/diversions/{id}/withdraw");
+        let reason = serde_json::json!({"reason":"attack ended"});
+
+        let anonymous = request(&app, "POST", &path, None, Some(reason.clone())).await;
+        assert_diversion_not_saved(
+            anonymous,
+            StatusCode::UNAUTHORIZED,
+            "authentication_required",
+        )
+        .await;
+
+        let viewer_cookie = login(&app, &viewer.username).await;
+        let forbidden = request(
+            &app,
+            "POST",
+            &path,
+            Some(&viewer_cookie),
+            Some(reason.clone()),
+        )
+        .await;
+        assert_diversion_not_saved(forbidden, StatusCode::FORBIDDEN, "forbidden").await;
+
+        let admin_cookie = login(&app, &admin.username).await;
+        let blank = request(
+            &app,
+            "POST",
+            &path,
+            Some(&admin_cookie),
+            Some(serde_json::json!({"reason":" "})),
+        )
+        .await;
+        assert_diversion_not_saved(blank, StatusCode::BAD_REQUEST, "invalid_reason").await;
+        let missing = request(&app, "POST", &path, Some(&admin_cookie), Some(reason)).await;
+        assert_diversion_not_saved(missing, StatusCode::NOT_FOUND, "not_found").await;
     }
 
     #[tokio::test]
