@@ -2,6 +2,7 @@
 
 import type { HealthResponse } from "@/lib/api"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
+import { heldPeerAdminState } from "@/components/dashboard/peer-admin-state"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { formatRelative } from "@/lib/format"
 
@@ -21,12 +22,30 @@ function routerDownWarning(health: HealthResponse): string | null {
   }
 
   const hidden = Math.max(0, (router?.configured ?? 0) - (router?.disabled ?? 0) - (router?.established ?? 0) - 32)
-  const names = down.map(peer => peer.description?.trim() || peer.peer)
-  const listed = hidden > 0 ? [...names, `${hidden} more`] : names
-  const subject = listed.length === 1 ? "Router" : "Routers"
-  const verb = listed.length === 1 ? "is" : "are"
 
-  return `${subject} ${listed.join(", ")} ${verb} not connected. Active rules are not applied there.`
+  const entries = down.map(peer => ({
+    name: peer.description?.trim() || peer.peer,
+    held: heldPeerAdminState(router?.admin_state, peer.peer, peer.state),
+  }))
+
+  if (entries.every(entry => entry.held === null)) {
+    const names = entries.map(entry => entry.name)
+    const listed = hidden > 0 ? [...names, `${hidden} more`] : names
+    const subject = listed.length === 1 ? "Router" : "Routers"
+    const verb = listed.length === 1 ? "is" : "are"
+
+    return `${subject} ${listed.join(", ")} ${verb} not connected. Active rules are not applied there.`
+  }
+
+  const clauses = entries.map(entry => entry.held
+    ? `${entry.name} is ${entry.held.banner}`
+    : `${entry.name} is not connected`)
+
+  if (hidden > 0) clauses.push(`${hidden} more ${hidden === 1 ? "is" : "are"} not connected`)
+
+  const warning = clauses.length === 1 ? `Router ${clauses[0]}` : `Routers: ${clauses.join("; ")}`
+
+  return `${warning}. Active rules are not applied there.`
 }
 
 const degradedText = {

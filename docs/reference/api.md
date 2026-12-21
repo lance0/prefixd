@@ -3811,7 +3811,7 @@ A completed report returns `200`, even on standby or when a check fails.
 `schema_version` is `1`. The report includes `pop`, `backend`, `mode`,
 `checked_at` (RFC 3339), `leased_flowspec`, `result` and `checks`. Each check
 has `check`, `state`, `reason` (a code) and `observed_at` (RFC 3339 or null).
-Depending on the check it can include `peer`, `family`, `mitigation_id`,
+Depending on the check it can include `peer`, `admin_state`, `family`, `mitigation_id`,
 `version`, `minimum` or `count`. Versions are numeric `major.minor.patch`
 strings. A failed read has no count. `result` is `fail` if any check fails,
 otherwise `unobserved` if any evidence is missing, otherwise `pass`.
@@ -3821,7 +3821,10 @@ otherwise `unobserved` if any evidence is missing, otherwise `pass`.
   alone does not cover FlowSpec. Standby fails `fence` and cannot attest to
   current exports.
 - `speaker`, `version`, `roster` and `peer` distinguish daemon health from
-  session state. `scope` identifies enabled peers configured for each
+  session state. Only `peer` checks include the optional `admin_state` field.
+  Its values match [health detail](#health-detail-authenticated). A disabled
+  peer still has reason `admin_disabled`, regardless of who disabled it.
+  `scope` identifies enabled peers configured for each
   FlowSpec family. `family` checks negotiation only for those peers.
   `vpn_coverage` checks for a negotiated path per configured VPN family.
 - `inventory` counts retained local rustbgpd rules or accepted local GoBGP
@@ -3893,6 +3896,20 @@ and gRPC code, not the remote message.
 `database` is `connected` when the mitigation count succeeds, or
 `error: unavailable` if it fails or times out.
 
+`version` is the package version. `build` identifies the controller binary, not
+the dashboard or BGP speaker. Only health detail includes it. Older controllers
+omit the object.
+
+| Field | Meaning |
+|-------|---------|
+| `build.channel` | `release` for a clean build stamped with the matching release tag and a commit, `main` for a main build, `dev` for other development builds, or `unknown` without a recognized ref |
+| `build.commit` | First 12 lowercase hexadecimal digits of the source commit, or `null` if unavailable |
+| `build.dirty` | `true` for local changes, `false` for a clean tree, `null` if unknown |
+
+These values are self-reported, not a signature check. Missing metadata does
+not degrade health. Public liveness and update checks still use the package
+version alone.
+
 `schema.applied` is the highest version recorded in `schema_migrations`.
 Each request reads it first, then the mitigation count, on one bounded
 connection under the same deadline. A failed count still reports the version,
@@ -3920,6 +3937,7 @@ unchanged.
   "status": "healthy",
   "mode": "enforced",
   "version": "<prefixd-version>",
+  "build": {"channel": "main", "commit": "faa8f701847f", "dirty": false},
   "pop": "iad1",
   "uptime_seconds": 86400,
   "bgp_sessions": {
@@ -4010,6 +4028,10 @@ unchanged.
     "configured": 2,
     "disabled": 0,
     "established": 2,
+    "admin_state": {
+      "172.30.30.3": "enabled",
+      "172.30.31.3": "enabled"
+    },
     "down": []
   },
   "reasons": [],
@@ -4057,6 +4079,22 @@ after-authentication budget. `status` is `observed` (read succeeded), `no_peers`
 (configured count is zero), `unknown` (peer observation is not supported by the
 speaker) or `error` (the read failed or timed out). Counters `configured`,
 `disabled` and `established` are absent for `unknown` and `error`, never zero.
+
+`router_sessions.admin_state` uses the same peer names as `bgp_sessions`,
+including scoped IPv6 addresses. It covers the full roster, not just `down`.
+It is `{}` for `no_peers` and absent for `unknown` or `error`. Older
+controllers omit it. A value of `unknown` for one peer means the speaker
+reported an unrecognized administrative state, not that the read failed.
+
+| Administrative state | Meaning |
+|---|---|
+| `enabled`, `unspecified` | Use the session FSM to determine availability. |
+| `operator_disabled`, `config_admin_down` | A rustbgpd operator disabled the peer at runtime or the configuration holds it down, respectively. |
+| `admin_disabled` | GoBGP reports a disabled peer without distinguishing the source. |
+| `max_prefix_latched`, `session_crash_latched` | rustbgpd holds the peer down after a prefix limit or session crash. |
+| `pfx_ct` | GoBGP holds the peer down at the prefix-count limit. |
+| `unknown` | Count the peer as down, with reason `admin_state_unknown`. |
+
 `configured` counts configured live peers; `disabled` counts peers an
 administrator disabled and excludes them from `down` and from the session-down
 condition; `established` counts enabled Established peers that are not held
@@ -4145,8 +4183,10 @@ present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
 failed but the lease may still be live), `expired` (the speaker refused the
 generation, no renewal succeeded for a whole lease, or renewal stopped at the
-TTL bound while this controller still held the fence and one more lease has
-passed, so the speaker holds none of the leased routes), `not_renewing`
+TTL bound while this controller still held the fence and one lease has passed
+since its last live observation, so the lease is expected to have lapsed; this
+is a local estimate, not a speaker read, and another controller's renewal or an
+earlier run's longer lease can keep it live), `not_renewing`
 (dry-run, which never renews) or `standby` (this controller does not hold the
 fence and stopped renewing at its TTL bound because it cannot read leased
 intent; another controller may still keep the lease live). During a
@@ -4176,11 +4216,14 @@ true. Only explicit false suppresses lease-specific health degradation and
 banner warnings, so a historical expired generation does not alarm forever on
 an idle controller. Unknown intent does not suppress a lease warning.
 `last_renewal_result` is `success`, `not_live` or `error`. `renew_until` is the
-latest `expires_at` among the leased routes this owner holds: the read at the
-start of each reconciliation pass (on a timer in standby) sets it, and every
-leased admission or TTL extension raises it. An empty leased set sets it to
-the read itself, and it is null before the first read or leased write.
-Renewal is unfenced but stops one margin after `renew_until`, the larger of
+latest `expires_at` among the leased routes this owner holds. A leased enforced
+controller sets it at startup from the POP's active leased rows before its
+first renewal; otherwise it is null before the first read or leased write. The
+read at the start of each reconciliation pass (on a timer in standby) sets it,
+and every leased admission or TTL extension raises it. An empty leased set
+sets it to the read itself. An already-past startup expiry or empty startup
+seed stops renewal at once. Renewal is unfenced but runtime reads stop one
+margin after `renew_until`, the larger of
 `blackhole.lease_seconds` and `timers.reconciliation_interval_seconds` plus a
 third of the lease: the last renewal is sent only if its deadline ends by then.
 A database outage therefore cannot renew leased routes past the owner's latest

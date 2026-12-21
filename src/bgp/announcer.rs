@@ -322,18 +322,23 @@ impl PeerStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, utoipa::ToSchema)]
+#[schema(rename_all = "snake_case")]
 pub enum PeerAdminState {
     Enabled,
     #[default]
     Unspecified,
-    /// Disabled by an administrator, by configuration or at runtime.
+    /// GoBGP does not distinguish the source of a disable.
     AdminDisabled,
+    OperatorDisabled,
+    ConfigAdminDown,
     MaxPrefixLatched,
     SessionCrashLatched,
     /// GoBGP prefix-count limit hold-down (`ADMIN_STATE_PFX_CT`).
+    #[schema(rename = "pfx_ct")]
     PrefixCountLimit,
     /// The backend reported an admin state this controller does not know.
+    #[schema(rename = "unknown")]
     AdminStateUnknown,
 }
 
@@ -344,16 +349,38 @@ pub(crate) fn bounded_peer_description(description: &str) -> Option<String> {
 
 impl PeerAdminState {
     pub fn is_admin_disabled(self) -> bool {
-        matches!(self, Self::AdminDisabled)
+        matches!(
+            self,
+            Self::AdminDisabled | Self::OperatorDisabled | Self::ConfigAdminDown
+        )
+    }
+
+    /// Administrative observation, independent of the FSM and doctor reason.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Unspecified => "unspecified",
+            Self::AdminDisabled => "admin_disabled",
+            Self::OperatorDisabled => "operator_disabled",
+            Self::ConfigAdminDown => "config_admin_down",
+            Self::MaxPrefixLatched => "max_prefix_latched",
+            Self::SessionCrashLatched => "session_crash_latched",
+            Self::PrefixCountLimit => "pfx_ct",
+            Self::AdminStateUnknown => "unknown",
+        }
     }
 
     pub fn down_state_name(self) -> Option<&'static str> {
         match self {
-            Self::MaxPrefixLatched => Some("max_prefix_latched"),
-            Self::SessionCrashLatched => Some("session_crash_latched"),
-            Self::PrefixCountLimit => Some("pfx_ct"),
+            Self::MaxPrefixLatched | Self::SessionCrashLatched | Self::PrefixCountLimit => {
+                Some(self.as_str())
+            }
             Self::AdminStateUnknown => Some("admin_state_unknown"),
-            Self::Enabled | Self::Unspecified | Self::AdminDisabled => None,
+            Self::Enabled
+            | Self::Unspecified
+            | Self::AdminDisabled
+            | Self::OperatorDisabled
+            | Self::ConfigAdminDown => None,
         }
     }
 }

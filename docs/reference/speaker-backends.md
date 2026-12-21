@@ -89,9 +89,19 @@ deadline; health does not perform a second peer RPC for it). It reports `status`
 `observed`, `no_peers`, `unknown` or `error`, configured/disabled/established
 counts (absent for `unknown`/`error`), and a sorted bounded `down` list of
 enabled peers that are not Established or are held down with their state and
-optional description. rustbgpd decodes `NeighborState.admin_state` and
+optional description.
+
+`router_sessions.admin_state` covers every key in `bgp_sessions`, even
+when the `down` list reaches its cap. An empty successful read returns `{}`;
+an unsupported or failed read omits the map. Doctor uses the same
+[administrative states](api.md#health-detail-authenticated) on `peer` checks.
+The dashboard distinguishes disabled peers from latched peers.
+`prefixd_bgp_session_up` still reports only the FSM, without an admin label.
+
+rustbgpd decodes `NeighborState.admin_state` and
 `NeighborConfig.description`/`uptime_seconds`; `OPERATOR_DISABLED` and
-`CONFIG_ADMIN_DOWN` are administratively disabled, while `MAX_PREFIX_LATCHED`
+`CONFIG_ADMIN_DOWN` appear as `operator_disabled` and `config_admin_down`.
+Both are administratively disabled, while `MAX_PREFIX_LATCHED`
 and `SESSION_CRASH_LATCHED` are enabled down states named in `down.state`, even
 while the FSM reports Established. GoBGP decodes
 `PeerConf.admin_down`/`PeerState.admin_state` (`ADMIN_STATE_DOWN` is disabled;
@@ -227,15 +237,15 @@ bgp:
   router_id: "10.10.0.10"
 ```
 
-Both processes must run as the same UID. The immediate directory must be 0700
-and the socket 0600, owned by that UID, without symlink traversal. The client
-checks filesystem ownership and the server's Unix peer identity on connection
-and reconnect. This path authenticates rustbgpd's implicit local operator.
-Do not share the private volume with unrelated containers. Every ancestor must
-be owned by root or the controller UID and prevent untrusted directory
-replacement; writable ancestors require the sticky bit. Root and the controller
-UID are trusted to maintain these paths. A listener declaring `token_file` also
-requires `bearer_token_env` in prefixd.
+Both processes must run as the same UID. The immediate directory must be 0700 or
+stricter and the socket 0600 or stricter, owned by that UID, without symlink
+traversal. The client checks filesystem ownership and the server's Unix peer
+identity on connection and reconnect. This path authenticates rustbgpd's
+implicit local operator. Do not share the private volume with unrelated
+containers. Every ancestor must be owned by root or the controller UID and
+prevent untrusted directory replacement; writable ancestors require the sticky
+bit. Root and the controller UID are trusted to maintain these paths. A listener
+declaring `token_file` also requires `bearer_token_env` in prefixd.
 
 ### Remote mTLS
 
@@ -390,10 +400,12 @@ When prefixd cannot reach rustbgpd at startup, it exits with
 `rustbgpd connection to <host:port> failed: <cause>`. For a Unix endpoint the
 target is `unix:<path>`. The target is the endpoint's host and port, never its
 userinfo. The cause comes from the error's source chain, not from rustbgpd's
-log, and is always one of these fixed phrases, so no token, credential path,
-certificate field or peer-supplied text reaches it. A TLS alert proves only
-what its description says, so an alert cause names the refusal and the
-Meaning column lists likely reasons.
+log. TCP and TLS causes are fixed phrases below, so no token, credential path,
+certificate field or peer-supplied text reaches them. Unix socket
+owner-check refusals name the safe path, failed check, actual mode or UID and
+required value, as listed in [Unix socket owner checks](#unix-socket-owner-checks).
+A TLS alert proves only what its description says, so an alert cause names the
+refusal and the Meaning column lists likely reasons.
 
 | Cause | Meaning |
 | --- | --- |
@@ -419,12 +431,38 @@ Meaning column lists likely reasons.
 | `the server closed the connection` | The speaker or something in the path reset or closed the connection during setup. |
 | `permission denied` | The operating system refused the connection, for example a local firewall or SELinux policy. |
 | `no such socket` | The Unix socket does not exist. |
-| `permission denied: a Unix socket and its directory must be owner-only` | The Unix socket or its directory is not owned by the controller's user, or is group- or world-accessible. |
 | `unclassified error` | The connection failed in a way prefixd does not classify. |
 
 The controller exits nonzero as before. A durable RPC that fails while the
 channel reconnects logs `retrying rustbgpd RPC` with the same phrase in its
 `cause` field, and its final error ends with `RPC failed: Unavailable: <cause>`.
+
+#### Unix socket owner checks
+
+The controller's user must own the immediate directory and socket. The immediate
+directory must be mode `0700` or stricter, the socket `0600` or stricter, and
+neither may contain group or world permissions. Every higher ancestor must be a
+real directory owned by root or the controller's UID, with group and world write
+off or the sticky bit set. The socket must be a real Unix socket, the immediate
+directory path must resolve to itself, and the connected peer's UID must match
+the controller's UID.
+
+| Check | Refusal cause | Fix |
+| --- | --- | --- |
+| Missing parent directory | `socket path {path} has no parent directory; prefixd requires mode 0700 or stricter and owner uid {expected_uid}` | Use a socket path with a private directory. |
+| Immediate directory is a symlink | `socket directory {path} is a symbolic link, not a directory; prefixd requires 0700 or stricter and owner uid {expected_uid}` | Point `endpoint` at the real directory, not a symlink. |
+| Immediate directory is not a directory | `socket directory {path} is not a directory; prefixd requires 0700 or stricter and owner uid {expected_uid}` | Replace it with a directory owned by the controller's UID, mode 0700. |
+| Immediate directory wrong owner | `socket directory {path} is owned by uid {actual}; prefixd requires 0700 or stricter and owner uid {expected_uid}` | Run both processes as the same UID or `chown` the directory to `{expected_uid}`. |
+| Immediate directory too permissive | `socket directory {path} has mode {actual:04o}; prefixd requires 0700 or stricter and owner uid {expected_uid}` | Set the directory to `chmod 0700`. |
+| Ancestor is a symlink or not a directory | `socket ancestor {path} is a symbolic link, not a directory; prefixd requires a directory owned by uid 0 or {expected_uid}` / `socket ancestor {path} is not a directory; prefixd requires a directory owned by uid 0 or {expected_uid}` | Use a real directory path with no symlink traversal. |
+| Ancestor wrong owner | `socket ancestor {path} is owned by uid {actual}; prefixd requires owner uid 0 or {expected_uid}` | Make the ancestor owned by root or the controller UID. |
+| Ancestor too permissive | `socket ancestor {path} has mode {actual:04o}; prefixd requires group and world write to be off or the sticky bit set (for example 0755 or 1777)` | Remove group/world write or set the sticky bit. |
+| Socket is not a Unix socket | `socket {path} is not a Unix socket; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}` | Point `endpoint` at the daemon's Unix socket. |
+| Socket is a symlink | `socket {path} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}` | Use the real socket path. |
+| Socket wrong owner | `socket {path} is owned by uid {actual}; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}` | Run both processes as the same UID or `chown` the socket. |
+| Socket too permissive | `socket {path} has mode {actual:04o}; prefixd requires 0600 or stricter and owner uid {expected_uid}` | Set the socket to `chmod 0600`. |
+| Parent resolves elsewhere | `socket directory {path} resolves to {canonical}; prefixd requires a real directory path with mode 0700 or stricter and owner uid {expected_uid}` | Use the canonical directory path in `endpoint`. |
+| Peer UID mismatch | `socket {path} is served by peer uid {actual}; prefixd requires uid {expected_uid}` | Run rustbgpd and prefixd as the same UID. |
 
 ### Scoped and interface-only neighbors
 
@@ -628,10 +666,10 @@ timers.
 
 | Rule kind | Speaker and setting | Controller stop | Controller crash loop | PostgreSQL outage | Speaker restart |
 | --- | --- | --- | --- | --- | --- |
-| FlowSpec | rustbgpd, shipped config (`bgp.rustbgpd.leased_flowspec: true`) | Leased. rustbgpd withdraws the rules within one lease after the last renewal, plus its RIB queue lag. When prefixd returns, reconciliation expires overdue mitigations and re-adds still-desired rules. | A start that passes the startup checks adopts the owner's live lease and renews it at once, before reconciliation and without the fence; until a database read refreshes the bound, that renewal is bounded to one margin after that start. An active start that reaches reconciliation also re-adds active leased rules. A start refused before renewal does not extend the lease, and a gap longer than one lease lets rustbgpd withdraw the rules. A restart loop that fails after the startup checks, for example on a port in use, TLS or the scrubber check, can therefore keep leased rules past their TTLs. | Renewal is unfenced and continues until the TTL bound: one margin after the latest leased `expires_at` from the last successful read or leased write. Renewal then stops, and rustbgpd withdraws the rules within one more lease, plus its RIB queue lag. | rustbgpd loses its local routes and lease generations. A running controller detects the changed incarnation or a refused renewal and wakes a full leased re-add at once; a stopped controller re-adds at its next startup. |
+| FlowSpec | rustbgpd, shipped config (`bgp.rustbgpd.leased_flowspec: true`) | Leased. rustbgpd withdraws the rules within one lease after the last renewal, plus its RIB queue lag. When prefixd returns, reconciliation expires overdue mitigations and re-adds still-desired rules. | A start that passes the startup checks adopts the owner's live lease and seeds the TTL bound from the POP's stored active leased rows. It renews at once, before reconciliation and without the fence, only when those rows have a future latest expiry; an empty or overdue stored set stops renewal until a read or leased write confirms active intent. A restart loop therefore cannot keep leased rules past the latest stored leased `expires_at` plus the margin and one lease. An active start that reaches reconciliation also re-adds active leased rules. A start refused before renewal does not extend the lease, and a gap longer than one lease lets rustbgpd withdraw the rules. | Renewal is unfenced and continues until the TTL bound: one margin after the latest leased `expires_at` from the last successful read or leased write, including an expiry already past. Renewal then stops, and rustbgpd withdraws the rules within one more lease, plus its RIB queue lag. | rustbgpd loses its local routes and lease generations. A running controller detects the changed incarnation or a refused renewal and wakes a full leased re-add at once; a stopped controller re-adds at its next startup. |
 | FlowSpec | rustbgpd, `leased_flowspec: false` or the key omitted (code default) | Unleased. Rules stay announced until prefixd returns or an operator withdraws them; TTL expiry waits for the controller. When prefixd returns, reconciliation expires overdue mitigations. | Unleased; rules stay announced. A start that reaches reconciliation expires overdue rows, but nothing withdraws active rules while the controller is down. | Rules stay announced. Expiry, repair and new mutations wait for the database and a fence turn. | rustbgpd loses its local routes. A running controller repairs missing rules on its next reconciliation pass; a stopped controller leaves them absent until it returns. |
 | FlowSpec | GoBGP profile (no lease) | Unleased. Rules stay announced until prefixd returns or an operator withdraws them; TTL expiry waits for the controller. When prefixd returns, reconciliation expires overdue mitigations. | Unleased; rules stay announced. A start that reaches reconciliation expires overdue rows, but nothing withdraws active rules while the controller is down. | Rules stay announced. Expiry, repair and new mutations wait for the database and a fence turn. | GoBGP loses its local rules. A running controller re-announces them from persisted intent on its next reconciliation pass; a stopped controller leaves them absent until it returns. |
-| Blackhole | rustbgpd, `blackhole.enabled: true` and `blackhole.leased: true` | Leased. rustbgpd withdraws the routes within one lease after the last renewal, plus its RIB queue lag. When prefixd returns, reconciliation expires overdue mitigations and re-adds still-desired routes. | As leased FlowSpec: a start that passes the startup checks renews the shared lease at once, before reconciliation and without the fence, and an active start that reaches reconciliation also re-adds the routes. A start refused before renewal does not extend the lease, and a gap longer than one lease removes the routes. A restart loop that fails after the startup checks can therefore keep leased routes past their TTLs. | Uses the same owner lease and TTL bound as leased FlowSpec, and the bound counts both kinds together; renewal stops at the bound and rustbgpd withdraws the routes within one more lease, plus its RIB queue lag. | rustbgpd loses its local routes and lease generations. A running controller detects the changed incarnation or a refused renewal and wakes a full leased re-add for both kinds at once; a stopped controller re-adds at its next startup. |
+| Blackhole | rustbgpd, `blackhole.enabled: true` and `blackhole.leased: true` | Leased. rustbgpd withdraws the routes within one lease after the last renewal, plus its RIB queue lag. When prefixd returns, reconciliation expires overdue mitigations and re-adds still-desired routes. | As leased FlowSpec: a start that passes the startup checks seeds the shared lease's TTL bound from the stored active leased rows and renews it at once, before reconciliation and without the fence, only when those rows have a future latest expiry; an empty or overdue stored set stops renewal. A restart loop therefore cannot keep leased routes past the latest stored leased `expires_at` plus the margin and one lease, and an active start that reaches reconciliation also re-adds the routes. A start refused before renewal does not extend the lease, and a gap longer than one lease removes the routes. | Uses the same owner lease and TTL bound as leased FlowSpec, and the bound counts both kinds together; renewal stops at the bound and rustbgpd withdraws the routes within one more lease, plus its RIB queue lag. | rustbgpd loses its local routes and lease generations. A running controller detects the changed incarnation or a refused renewal and wakes a full leased re-add for both kinds at once; a stopped controller re-adds at its next startup. |
 | Blackhole | rustbgpd, `blackhole.enabled: true` and `blackhole.leased: false` (default) | Unleased. Routes stay announced until prefixd returns or an operator withdraws them; TTL expiry waits for the controller. When prefixd returns, reconciliation expires overdue mitigations. | Unleased; routes stay announced. A start that reaches reconciliation expires overdue rows, but nothing withdraws active routes while the controller is down. | Routes stay announced. Expiry, repair and new mutations wait for the database and a fence turn. | rustbgpd loses its local routes. A running controller repairs them on its next reconciliation pass; a stopped controller leaves them absent until it returns. |
 
 **The default is split.** `blackhole.leased` defaults to `false`, and the
@@ -653,7 +691,10 @@ leaves the scrape down, so `PrefixdDown` and, while leased mitigations are
 active, `PrefixdLeasedMitigationsAtRisk` fire; see the
 [availability alerts](../how-to/grafana.md#availability-alerts). prefixd exports
 no restart counter, so a loop that serves metrics between crashes can keep
-`up` flapping without firing either. Alert on the supervisor's restart count
+`up` flapping without firing either. A restart loop that passes the startup
+checks seeds its renewal bound from stored leased state, so it cannot keep
+leased rules or routes past their TTL bound; repeated restarts still flap
+metrics and interrupt reconciliation. Alert on the supervisor's restart count
 as well, such as systemd's `NRestarts` or Docker's `RestartCount`.
 
 **One lease covers both kinds.** Leased FlowSpec uses `blackhole.lease_seconds`
@@ -661,12 +702,19 @@ even when `blackhole.enabled` is false. The value defaults to 60 and accepts
 5 through 3600. Any leased add moves the owner's whole deadline, and every
 leased rule and route of that owner counts toward one TTL bound. The margin is
 `max(blackhole.lease_seconds, timers.reconciliation_interval_seconds +
-blackhole.lease_seconds / 3)`. Before any successful read or leased write,
-renewal is bounded to one margin after startup; a read or write that refreshes
-the bound after a stop renews at once. A standby also reads leased intent on the
-reconciliation interval so a failover follows the same bound. Health reports
-`speaker.lease.renew_until` and `renewal_stopped: "ttl_bound"`; the full rule is
-in [ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
+blackhole.lease_seconds / 3)`. At startup, before the first renewal, an
+enforced controller seeds the bound from the POP's stored active leased rows: a
+future latest expiry uses the margin, an already-past latest expiry stops
+renewal at once, and an empty leased set stops renewal until a read or leased
+write confirms active intent. Dry-run controllers do not seed or renew. A
+failed startup read fails startup with the storage error before any renewal,
+like the other startup checks. Reads after startup keep the margin
+above, including for already-past expiries, and a read or leased write with
+active intent resumes renewal at once. A standby seeds the same way and reads
+leased intent on the reconciliation interval so a failover follows the same
+bound. Health reports `speaker.lease.renew_until` and
+`renewal_stopped: "ttl_bound"`; the full rule is in
+[ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
 
 Before changing a lease setting, an operation mode or a release, read the
 upgrade guide's [leased mitigation outage alert](../how-to/upgrading.md#leased-mitigation-outage-alert),
@@ -916,8 +964,13 @@ can never add or resurrect one, so a database outage that puts the controller
 in standby does not let leased blackholes lapse mid-attack. Renewal is
 bounded, not unbounded: one margin after the latest `expires_at` of the rows
 this owner holds, from the last successful read or leased write, it stops so
-the speaker removes them within one more lease. A standby reads leased intent
-to follow the same bound
+the speaker removes them within one more lease. At startup, before the first
+renewal, an enforced controller seeds the bound from the stored active leased
+rows: a future latest expiry uses the margin, an already-past latest expiry
+stops renewal at once, and an empty set stops renewal until a read or leased
+write confirms active intent. Reads after startup keep the margin above, so the
+bound does not reset on restart. A standby seeds the same way and reads leased
+intent to follow the same bound
 ([ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)).
 Adds, deletes and re-adds stay fenced. A reply past the deadline counts as a failed renewal.
 An in-time reply for a superseded generation records its RPC outcome but cannot

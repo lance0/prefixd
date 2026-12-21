@@ -161,6 +161,17 @@ the server stays roster-based. An expected peer missing from the report, or not
 an intended FlowSpec peer for that family, fails; one whose scope is unread is
 unobserved. Expected-peer results count toward exit codes 10 and 11.
 
+### Amendment: peer administrative state (2026-12-21)
+
+Add `admin_state?: string` to `peer` checks in schema version 1. Use the
+[health detail values](../reference/api.md#health-detail-authenticated) from
+the same speaker field, separate from the check verdict. An operator disable
+and a configuration disable both keep reason `admin_disabled`. A latch or an
+unknown administrative state still fails the session check. Do not add this
+field to scope, family, export or client-side expectation rows. No peer row
+is invented when the roster is unavailable. Expectations and exit codes do
+not change.
+
 ## Consequences and rollout
 
 1. **Read-only.** Test a fresh Established peer missing FlowSpec, a failed

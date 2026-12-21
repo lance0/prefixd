@@ -68,16 +68,20 @@ pub(super) fn append(
             row.family = family.map(str::to_owned);
             row
         };
-        if peer.is_admin_disabled() {
-            checks.push(row("peer", Unobserved, "admin_disabled", None));
-            continue;
-        }
-        let (state, reason) = if peer.is_up() {
+        let disabled = peer.is_admin_disabled();
+        let (state, reason) = if disabled {
+            (Unobserved, "admin_disabled")
+        } else if peer.is_up() {
             (Pass, "established")
         } else {
             (Fail, peer.down_state())
         };
-        checks.push(row("peer", state, reason, None));
+        let mut session = row("peer", state, reason, None);
+        session.admin_state = Some(peer.admin_state.as_str().into());
+        checks.push(session);
+        if disabled {
+            continue;
+        }
         let families = peers.families.get(&peer.name);
         let configured = families.and_then(|f| f.configured.as_ref());
         let negotiated = families.and_then(|f| f.negotiated.as_ref());

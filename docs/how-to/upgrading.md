@@ -2,6 +2,23 @@
 
 ## After 0.30.0
 
+### Identify the running build
+
+For support, include **Controller version** and **Controller build** from
+`prefixdctl status`, or the **Version** and **Build** rows in
+**Administration → Status**, plus `prefixdctl version` for the local CLI.
+Include the channel, short commit and dirty state, even when unknown. Do not
+send environment dumps, paths, tokens or credentials. The build is
+self-reported. Verify the signed release and artifact digests
+before installing or rolling back; `update check` compares versions only.
+
+Official builds set `PREFIXD_BUILD_REF` (`main`, `dev` or the exact `vX.Y.Z`
+release tag), `PREFIXD_BUILD_SHA` (full lowercase Git SHA) and
+`PREFIXD_BUILD_DIRTY` (`true` or `false`) at compile time. Source builders
+can supply those environment variables or Docker build arguments when known.
+Omit unknown values. Without them a local build reports `unknown`; setting
+them at runtime has no effect. No Compose changes are required.
+
 ### Update the API clients
 
 Upgrade the controller first, then update `prefixdctl` and the dashboard and
@@ -18,6 +35,14 @@ retryable errors. For `rate_limited`, it waits `retry_after_seconds` up to
 hook's time budget. A retried ban needs `duplicate_event` and the recorded
 outcome to confirm prior intent. If you parse retry or error logs, account for
 the new `code=` field.
+
+### Reading peer state across versions
+
+Older controllers omit `router_sessions.admin_state` from health detail
+and `admin_state` from doctor peer checks. Treat a missing field as unavailable,
+not as evidence that a peer is enabled. The [health detail reference](../reference/api.md#health-detail-authenticated)
+lists the values. The `bgp_sessions` map and `prefixd_bgp_session_up` still
+report only the BGP session state.
 
 ### Handle authentication storage failures
 
@@ -305,7 +330,11 @@ minimum at startup and no longer probes VPN support on each operation.
 If you monitor `speaker.vpn_families` or the `blackhole_lease` capability,
 treat them as backend support only. Check `speaker.lease` for the actual
 lease state. With leases configured, startup requires a successful lease
-listing. Update log filters to match `injection lease recovered` and
+listing. An enforced controller, standby included, seeds its renewal bound
+from the POP's active rows that the startup lease check already reads; if that
+read fails, startup fails with the storage error before any renewal, like the
+other startup checks. Dry-run controllers do not seed renewal and never renew.
+Update log filters to match `injection lease recovered` and
 `injection lease recovery failed`.
 
 VPN FlowSpec preview can now pass while rustbgpd is unreachable. Previously
