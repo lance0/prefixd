@@ -357,7 +357,7 @@ jobs:
       - name: Install bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Frozen install, lint, native types, tests and production build
         run: just frontend
@@ -438,7 +438,7 @@ jobs:
       - name: Install bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
+          bun-version: "1.5.0"
 
       - name: Audit frontend dependencies
         working-directory: frontend

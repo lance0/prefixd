@@ -352,6 +352,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Dashboard toolchain uses Bun 1.5.0.** `packageManager`, both CI Bun pins,
+  both `oven/bun` images (pinned to their exact registry digests),
+  `CONTRIBUTING.md` and the deployment baseline move from 1.4.5 to 1.5.0. The
+  committed `frontend/bun.lock` needs no change and dependency versions stay the
+  same. The built-in Vitest-compatible `bun test` runner is not adopted yet;
+  `bun run test` still runs Vitest.
 - **`correlation` on detector mitigations is the admission snapshot.**
   Mitigations admitted since migration 032 report the group's confidence and
   sources as they were at admission, with `corroboration_met: true`, instead of
