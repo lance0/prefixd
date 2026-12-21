@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
+use crate::api::handlers::ErrorResponse;
 use crate::auth::oidc;
 use crate::config::RateLimitConfig;
+use crate::error::ApiErrorCode;
 use crate::observability::metrics::HTTP_RATE_LIMITED;
 
 /// Preserve the limiter's answer when an outer layer rewrites the error body.
@@ -236,10 +238,10 @@ pub async fn rate_limit_middleware(
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 axum::Extension(RetryAfterSeconds(retry_after)),
-                Json(serde_json::json!({
-                    "error": "rate_limited",
-                    "retry_after_seconds": retry_after
-                })),
+                Json(
+                    ErrorResponse::new(ApiErrorCode::RateLimited, "rate_limited")
+                        .with_retry_after_seconds(retry_after),
+                ),
             )
                 .into_response()
         }

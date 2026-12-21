@@ -11,7 +11,7 @@ use crate::bgp::{
 };
 use crate::config::BlackholeConfig;
 use crate::db::RepositoryTrait;
-use crate::error::{PrefixdError, Result};
+use crate::error::{ConflictCause, PrefixdError, Result};
 use crate::fence::Turn;
 
 use super::{ActionType, LeaseKeeper, Mitigation, VerifiedSpeakerBinding, execute_withdrawal};
@@ -129,9 +129,10 @@ pub async fn refuse_untracked_route(
             .iter()
             .any(|row| row.prefix == prefix)
     {
-        return Err(PrefixdError::Conflict(format!(
-            "untracked local route for {prefix}; nothing was added"
-        )));
+        return Err(PrefixdError::conflict(
+            ConflictCause::UntrackedRoute,
+            format!("untracked local route for {prefix}; nothing was added"),
+        ));
     }
     Ok(())
 }

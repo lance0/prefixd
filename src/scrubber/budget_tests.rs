@@ -161,7 +161,7 @@ async fn arm_needs_inventory_and_a_confirmed_audit_in_the_same_epoch() {
         if lose_fence {
             end(&state, true)();
             audit.rollback().await.unwrap();
-            assert!(matches!(call.await, Err(PrefixdError::Standby)));
+            assert!(matches!(call.await, Err(PrefixdError::FenceLost)));
         } else {
             // Two seconds used, three left including the finishing reserve.
             commit::skip(2).await;
@@ -383,7 +383,7 @@ async fn withdraw_timeout_is_redacted_and_a_paired_delete_needs_committed_intent
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"error":"scrubber operation could not be confirmed"})
+        serde_json::json!({"code":"internal_error","error":"scrubber operation could not be confirmed"})
     );
     assert!(state.mitigation_lock.try_lock().is_ok());
     held.rollback().await.unwrap();

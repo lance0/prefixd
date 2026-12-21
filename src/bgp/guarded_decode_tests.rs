@@ -571,7 +571,10 @@ mod deadlines {
 
     async fn operation(speaker: &RustBgpdAnnouncer, rule: &GuardedRule, kind: u8) -> Result<()> {
         match kind {
-            0 => speaker.issue_window(&rule.owner, 30).await.map(|_| ()),
+            0 => speaker
+                .issue_window(&rule.owner, 30, crate::fence::fixture::turn())
+                .await
+                .map(|_| ()),
             1 => speaker
                 .add_guarded(rule, stamp(), 30, crate::fence::fixture::auth())
                 .await
@@ -586,7 +589,11 @@ mod deadlines {
                 )
                 .await
                 .map(|_| ()),
-            3 => speaker.delete_guarded(rule).await,
+            3 => {
+                speaker
+                    .delete_guarded(rule, crate::fence::fixture::turn())
+                    .await
+            }
             _ => unreachable!(),
         }
     }
@@ -606,7 +613,11 @@ mod deadlines {
     #[tokio::test]
     async fn issue_window_checks_arguments_before_rpc_and_reply_after() {
         let (speaker, service, server) = fixture().await;
-        let issued = speaker.issue_window("prefixd.scrub.a", 30).await.unwrap();
+        let turn = crate::fence::fixture::turn();
+        let issued = speaker
+            .issue_window("prefixd.scrub.a", 30, turn)
+            .await
+            .unwrap();
         assert_eq!((issued.stamp, issued.remaining_ms), (stamp(), 30_000));
         assert_eq!(
             service.requests.lock().unwrap().pop(),
@@ -618,7 +629,7 @@ mod deadlines {
         // Boundary arguments, with a reply lifetime inside the shortest window.
         service.replies.lock().unwrap().issue = Some(window(1, 1, 1_000));
         for (owner, seconds) in [(&*"a".repeat(64), 1), ("a", 120)] {
-            speaker.issue_window(owner, seconds).await.unwrap();
+            speaker.issue_window(owner, seconds, turn).await.unwrap();
         }
         service.replies.lock().unwrap().issue = None;
         let sent = service.guarded_mutations.load(SeqCst);
@@ -630,7 +641,7 @@ mod deadlines {
             ("prefixd/scrub", 30),
         ] {
             assert!(
-                speaker.issue_window(owner, seconds).await.is_err(),
+                speaker.issue_window(owner, seconds, turn).await.is_err(),
                 "{owner:?} {seconds}"
             );
         }
@@ -647,7 +658,10 @@ mod deadlines {
         ] {
             service.replies.lock().unwrap().issue = Some(reply);
             assert!(
-                speaker.issue_window("prefixd.scrub.a", 30).await.is_err(),
+                speaker
+                    .issue_window("prefixd.scrub.a", 30, turn)
+                    .await
+                    .is_err(),
                 "{reply:?}"
             );
         }
@@ -754,7 +768,10 @@ mod deadlines {
             );
         }
 
-        speaker.delete_guarded(&rule).await.unwrap();
+        speaker
+            .delete_guarded(&rule, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         let payload = encode_guarded(&rule).unwrap();
         assert_eq!(
             service.requests.lock().unwrap().pop(),
@@ -770,7 +787,10 @@ mod deadlines {
             service.replies.lock().unwrap().delete =
                 Some(pb::DeleteGuardedFlowSpecResponse { outcome });
             assert_eq!(
-                speaker.delete_guarded(&rule).await.is_ok(),
+                speaker
+                    .delete_guarded(&rule, crate::fence::fixture::turn())
+                    .await
+                    .is_ok(),
                 accepted,
                 "{outcome}"
             );
@@ -949,7 +969,10 @@ mod deadlines {
             .unwrap();
         assert_eq!(speaker.inventory_families(), [3, 4, 13]);
         let ipv6 = scoped_rule_family(VpnFlowSpecFamily::Ipv6);
-        speaker.delete_guarded(&ipv6).await.unwrap();
+        speaker
+            .delete_guarded(&ipv6, crate::fence::fixture::turn())
+            .await
+            .unwrap();
         assert_eq!(speaker.inventory_families(), [3, 4, 13, 14]);
         assert_eq!(service.requests.lock().unwrap().len(), 2);
         server.abort();
@@ -1089,7 +1112,7 @@ mod deadlines {
                     .map(drop)
             };
             assert!(
-                matches!(outcome, Err(PrefixdError::Standby)),
+                matches!(outcome, Err(PrefixdError::FenceLost)),
                 "{kind}: {outcome:?}"
             );
             assert_eq!(

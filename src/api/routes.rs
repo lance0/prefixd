@@ -259,6 +259,7 @@ fn common_layers(router: Router, state: &AppState) -> Router {
 fn outermost_layer(router: Router) -> Router {
     router
         .layer(axum::middleware::from_fn(handlers::withdrawal_errors))
+        .layer(axum::middleware::from_fn(super::error::error_boundary))
         .layer(axum::middleware::from_fn(super::request_id::request_id))
         .layer(axum::middleware::from_fn(
             super::connection_close::connection_close,
@@ -313,9 +314,11 @@ fn routes_with_sessions<S: tower_sessions::SessionStore + Clone>(
 
 /// Create the production router with PostgreSQL session store
 pub fn create_router(state: Arc<AppState>, auth_layer: AuthLayer<PostgresStore>) -> Router {
-    let router = routes_with_sessions(&state, auth_layer)
-        .merge(sessionless_routes())
-        .with_state(state.clone());
+    let router = super::error::with_fallbacks(
+        routes_with_sessions(&state, auth_layer)
+            .merge(sessionless_routes())
+            .with_state(state.clone()),
+    );
 
     let cors = if let Some(origin) = &state.settings.http.cors_origin {
         match origin.parse::<HeaderValue>() {
@@ -357,9 +360,11 @@ pub fn create_test_router_with_session_store<S: tower_sessions::SessionStore + C
         crate::auth::SessionCookie::new(state.settings.http.secure_cookies()),
     );
 
-    let router = routes_with_sessions(&state, auth_layer)
-        .merge(sessionless_routes())
-        .with_state(state.clone());
+    let router = super::error::with_fallbacks(
+        routes_with_sessions(&state, auth_layer)
+            .merge(sessionless_routes())
+            .with_state(state.clone()),
+    );
 
     outermost_layer(common_layers(router, &state))
 }

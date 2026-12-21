@@ -1315,7 +1315,7 @@ async fn partial_ban_reports_a_lost_fence_and_a_pending_withdrawal() {
         let warnings = partial_warnings(&logs);
         assert_eq!(warnings.len(), 1, "{case}: {}", logs.text());
         let cause = if case.starts_with("fence") {
-            "controller is in standby"
+            "controller lost the fence"
         } else {
             "mitigation changed during detector admission"
         };

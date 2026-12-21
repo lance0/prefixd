@@ -362,7 +362,8 @@ async fn a_write_that_waited_out_its_turn_stores_nothing() {
                         barrier.rollback().await.unwrap();
                     })
                     .await;
-                if !matches!(outcome, Err(PrefixdError::Standby)) || stored(&pool).await != before {
+                if !matches!(outcome, Err(PrefixdError::FenceLost)) || stored(&pool).await != before
+                {
                     broken.push(format!("{name}: {outcome:?}"));
                     continue;
                 }

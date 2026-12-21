@@ -1483,9 +1483,12 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
     for path in ["/v1/health/detail", "/v1/auth/me", "/v1/mitigations"] {
         let (status, body) = read(send(path, Some(&cookie)).await.unwrap()).await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
-        assert!(body.is_empty(), "{path} leaked {body:?}");
-        let (status, _) = read(send(path, None).await.unwrap()).await;
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "internal_error", "{path}: {json}");
+        let (status, body) = read(send(path, None).await.unwrap()).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} without a cookie");
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["code"].is_string(), "{path}: {json}");
     }
 }
 
@@ -14905,11 +14908,19 @@ mod anonymous_auth {
     #[tokio::test]
     async fn logout_reports_a_failed_session_delete() {
         use tower_sessions::session_store::Error;
-        let cases: [(StoreFailure, StatusCode); 2] = [
-            (Error::Backend, StatusCode::SERVICE_UNAVAILABLE),
-            (Error::Encode, StatusCode::INTERNAL_SERVER_ERROR),
+        let cases: [(StoreFailure, StatusCode, &str); 2] = [
+            (
+                Error::Backend,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+            ),
+            (
+                Error::Encode,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
         ];
-        for (error, status) in cases {
+        for (error, status, code) in cases {
             let repo = Arc::new(MockRepository::new());
             let operator = operator(&repo, "logout-failure").await;
             let store = FailingDelete::default();
@@ -14925,6 +14936,10 @@ mod anonymous_auth {
                 .await
                 .unwrap();
             assert!(!String::from_utf8_lossy(&body).contains("secret"));
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["code"],
+                code
+            );
             assert!(store.load(&id).await.unwrap().is_some());
             assert_eq!(
                 request(&app, "GET", "/v1/auth/me", Some(&cookie), None)
@@ -15847,7 +15862,9 @@ mod list_filter_validation {
             message.contains(&format!("invalid {field} filter")),
             "{path}: {json}"
         );
-        assert_eq!(json.as_object().unwrap().len(), 1);
+        let object = json.as_object().unwrap();
+        assert_eq!(object.len(), 2, "{path}: {json}");
+        assert_eq!(json["code"], "validation_failed", "{path}: {json}");
     }
 
     fn mitigation(id: u128, at: DateTime<Utc>, status: MitigationStatus) -> Mitigation {

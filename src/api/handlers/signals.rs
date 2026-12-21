@@ -1727,8 +1727,9 @@ pub async fn get_corroborator_activity(
     axum::extract::Query(query): axum::extract::Query<CorroboratorActivityQuery>,
 ) -> impl IntoResponse {
     if require_auth(&principal).is_err() {
-        return Err(AppError(PrefixdError::Unauthorized(
-            "authentication required".into(),
+        return Err(AppError(PrefixdError::unauthorized(
+            crate::error::UnauthorizedCause::AuthenticationRequired,
+            "authentication required",
         )));
     }
     let minutes = query.minutes.unwrap_or(60).clamp(1, 24 * 60);

@@ -315,7 +315,7 @@ async fn dropping_the_fence_connection_forces_standby_then_reacquires() {
             .announcer
             .announce(&rule, common::authority::auth())
             .await,
-        Err(PrefixdError::Standby)
+        Err(PrefixdError::FenceLost)
     ));
     assert!(matches!(
         instance
@@ -323,7 +323,7 @@ async fn dropping_the_fence_connection_forces_standby_then_reacquires() {
             .announcer
             .withdraw(&rule, common::authority::turn())
             .await,
-        Err(PrefixdError::Standby)
+        Err(PrefixdError::FenceLost)
     ));
     assert_eq!(
         instance.mutations(),

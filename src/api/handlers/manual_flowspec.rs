@@ -364,7 +364,10 @@ pub(super) async fn validate_manual_flowspec_on(
     if owner.is_some() {
         return Err(AdmissionFailure {
             check: Ownership,
-            error: PrefixdError::Conflict("FlowSpec rule already has an active owner".into()),
+            error: PrefixdError::conflict(
+                crate::error::ConflictCause::ActiveMitigation,
+                "FlowSpec rule already has an active owner",
+            ),
         });
     }
     let guardrails = Guardrails::with_timers(

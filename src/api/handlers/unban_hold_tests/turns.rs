@@ -545,7 +545,7 @@ async fn an_unban_interrupted_at_its_delete_is_completed_by_a_resend() {
     let mut feed = f.state.ws_broadcast.subscribe();
     assert!(matches!(
         spawn_unban(&f, "u1").await.unwrap(),
-        Err(AppError(PrefixdError::Standby))
+        Err(AppError(PrefixdError::FenceLost))
     ));
     assert!(stored(&f, row.mitigation_id).await.is_active());
     let [request] = &f.repo.pending_withdrawals(None).await.unwrap()[..] else {
@@ -897,7 +897,7 @@ async fn a_detector_refusal_is_not_counted_by_an_ended_turn() {
             };
             assert!(hook.lock().unwrap().is_none(), "{case}");
             assert_eq!(
-                matches!(error, PrefixdError::Standby),
+                matches!(error, PrefixdError::FenceLost),
                 lost,
                 "{case}: {error}"
             );
@@ -1008,7 +1008,7 @@ async fn a_late_check_is_not_answered_by_an_ended_turn() {
         .unwrap_err();
         let refused = matches!(error, PrefixdError::UnsupportedFlowSpecScope { .. });
         assert_eq!(refused, !lost, "{error}");
-        assert_eq!(matches!(error, PrefixdError::Standby), lost, "{error}");
+        assert_eq!(matches!(error, PrefixdError::FenceLost), lost, "{error}");
 
         // No verified target for this backend.
         let f = fixture_with(0, 600, |settings| {
@@ -1098,7 +1098,7 @@ async fn an_extension_that_outlived_its_turn_in_the_database_stores_nothing() {
         let mut feed = f.state.ws_broadcast.subscribe();
         *f.repo.before_extension_commit.lock().unwrap() = Some(Box::new(lose(&f, regained)));
         let refused = detect(&f, "discard", "b2").await.unwrap_err();
-        assert!(matches!(refused, PrefixdError::Standby), "{refused}");
+        assert!(matches!(refused, PrefixdError::FenceLost), "{refused}");
         assert_eq!(only_row(&f).await, before);
         assert_eq!(audit(&f).await.len(), audited);
         let mut told = std::iter::from_fn(|| feed.try_recv().ok());

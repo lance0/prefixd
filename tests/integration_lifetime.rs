@@ -284,7 +284,7 @@ async fn postgres_expiry_while_waiting_on_row_lock_cannot_be_revived() {
     held.commit().await.unwrap();
     let outcome = running.await.unwrap();
     assert!(
-        matches!(&outcome, Err(PrefixdError::Conflict(_))),
+        matches!(&outcome, Err(PrefixdError::Conflict { .. })),
         "unexpected extension result: {outcome:?}"
     );
     assert_eq!(
@@ -360,7 +360,7 @@ async fn postgres_safelist_and_withdrawal_committed_during_lock_wait_refuse_upda
             );
         } else {
             assert!(
-                matches!(result, Err(PrefixdError::Conflict(_))),
+                matches!(result, Err(PrefixdError::Conflict { .. })),
                 "{result:?}"
             );
         }
@@ -419,7 +419,7 @@ async fn postgres_expiry_during_audit_wait_rolls_back_the_tentative_update() {
     held.commit().await.unwrap();
     assert!(matches!(
         running.await.unwrap(),
-        Err(PrefixdError::Conflict(_))
+        Err(PrefixdError::Conflict { .. })
     ));
     let saved = ctx
         .repo

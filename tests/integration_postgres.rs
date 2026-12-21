@@ -9325,7 +9325,7 @@ mod api_tokens {
         .await
         .unwrap_err();
         assert!(
-            matches!(error, prefixd::error::PrefixdError::Conflict(_)),
+            matches!(error, prefixd::error::PrefixdError::Conflict { .. }),
             "{error}"
         );
         let mut audits = token_audits(repo).await;
@@ -12502,7 +12502,7 @@ mod admission_retirement_tests {
         assert!(
             matches!(
                 &error,
-                prefixd::error::PrefixdError::Conflict(message)
+                prefixd::error::PrefixdError::Conflict { message, .. }
                     if message == "withdrawal intent no longer matches mitigation"
             ),
             "{error}"

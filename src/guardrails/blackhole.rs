@@ -16,7 +16,7 @@ use crate::domain::{
     complete_local_withdrawal, find_mitigation_owner, refuse_untracked_route,
     request_withdrawal_at,
 };
-use crate::error::{GuardrailError, PrefixdError, Result};
+use crate::error::{ConflictCause, GuardrailError, PrefixdError, Result};
 use crate::fence::Turn;
 use crate::observability::CreationActor;
 
@@ -545,8 +545,9 @@ async fn admit_blackhole_with(
         .await?
         .is_some()
     {
-        return Err(PrefixdError::Conflict(
-            "blackhole route already has an active owner".into(),
+        return Err(PrefixdError::conflict(
+            ConflictCause::ActiveMitigation,
+            "blackhole route already has an active owner",
         ));
     }
     let mut rule = BlackholeRule::from_config(config, prefix)?;
@@ -663,7 +664,7 @@ async fn admit_blackhole_with(
                     Err(error) => match turn.refuse(error) {
                         // The row is committed. It is still active, or the
                         // controller that took over settles its retirement.
-                        PrefixdError::Standby => {
+                        PrefixdError::Standby | PrefixdError::FenceLost => {
                             return Ok(BlackholeAdmission {
                                 mitigation,
                                 unconfirmed: true,
@@ -1125,7 +1126,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(error, PrefixdError::Conflict(_)),
+                matches!(error, PrefixdError::Conflict { .. }),
                 "{case}: {error}"
             );
             assert_eq!(error.status_code(), axum::http::StatusCode::CONFLICT);
@@ -1207,7 +1208,7 @@ mod tests {
         let error = admit_enforced(&repo, &speaker, intent("203.0.113.10/32"))
             .await
             .unwrap_err();
-        assert!(matches!(error, PrefixdError::Conflict(_)), "{error}");
+        assert!(matches!(error, PrefixdError::Conflict { .. }), "{error}");
         assert!(error.to_string().contains("active owner"), "{error}");
         speaker.withdraw_fault.store(1, SeqCst);
         let request = crate::domain::request_withdrawal(

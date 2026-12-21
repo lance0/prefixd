@@ -118,7 +118,10 @@ impl RepairFailures {
         error: crate::error::PrefixdError,
     ) -> crate::error::Result<()> {
         turn.ensure()?;
-        if matches!(error, crate::error::PrefixdError::Standby) {
+        if matches!(
+            error,
+            crate::error::PrefixdError::Standby | crate::error::PrefixdError::FenceLost
+        ) {
             return Err(error);
         }
         // A lost renewal drops protection, so a failed forced row keeps the
@@ -431,7 +434,10 @@ impl ReconciliationLoop {
                                 if !self.fence.is_active()
                                     || matches!(
                                         error.downcast_ref::<crate::error::PrefixdError>(),
-                                        Some(crate::error::PrefixdError::Standby)
+                                        Some(
+                                            crate::error::PrefixdError::Standby
+                                                | crate::error::PrefixdError::FenceLost
+                                        )
                                     ) => {}
                             Err(error) => {
                                 expiry_paused = true;
@@ -778,7 +784,10 @@ impl ReconciliationLoop {
                 Ok(_) => continue,
                 Err(error) => {
                     turn.ensure()?;
-                    if matches!(error, crate::error::PrefixdError::Standby) {
+                    if matches!(
+                        error,
+                        crate::error::PrefixdError::Standby | crate::error::PrefixdError::FenceLost
+                    ) {
                         return Err(error.into());
                     }
                     if is_tick {
@@ -849,7 +858,10 @@ impl ReconciliationLoop {
                             }
                             stored
                         }
-                        Err(error @ crate::error::PrefixdError::Standby) => {
+                        Err(
+                            error @ (crate::error::PrefixdError::Standby
+                            | crate::error::PrefixdError::FenceLost),
+                        ) => {
                             return Err(error.into());
                         }
                         Err(error) => {
@@ -884,7 +896,10 @@ impl ReconciliationLoop {
             .await
             {
                 Ok(mitigation) => mitigation,
-                Err(error @ crate::error::PrefixdError::Standby) => return Err(error.into()),
+                Err(
+                    error @ (crate::error::PrefixdError::Standby
+                    | crate::error::PrefixdError::FenceLost),
+                ) => return Err(error.into()),
                 Err(error) => {
                     turn.ensure()?;
                     tracing::warn!(mitigation_id = %request.mitigation_id, operation_id = %request.operation_id, error = %error, "withdrawal completion not confirmed");
@@ -1205,8 +1220,9 @@ impl ReconciliationLoop {
             if owner_counts[&key] != 1 {
                 tracing::warn!(mitigation_id = %candidate.mitigation_id,
                     "announcement repair blocked by multiple active owners");
-                fail(crate::error::PrefixdError::Conflict(
-                    "FlowSpec rule has multiple active owners".into(),
+                fail(crate::error::PrefixdError::conflict(
+                    crate::error::ConflictCause::ActiveMitigation,
+                    "FlowSpec rule has multiple active owners",
                 ))?;
                 continue;
             }
@@ -1235,8 +1251,9 @@ impl ReconciliationLoop {
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        fail(crate::error::PrefixdError::Conflict(
-                            "observed FlowSpec match differs from the saved backend match".into(),
+                        fail(crate::error::PrefixdError::conflict(
+                            crate::error::ConflictCause::ActiveMitigation,
+                            "observed FlowSpec match differs from the saved backend match",
                         ))?;
                         continue;
                     }
@@ -1343,9 +1360,9 @@ impl ReconciliationLoop {
             }
             if source_only {
                 let Some(state) = &self.state else {
-                    fail(crate::error::PrefixdError::Conflict(
-                        "source-only repair requires current scope and source protection policy"
-                            .into(),
+                    fail(crate::error::PrefixdError::conflict(
+                        crate::error::ConflictCause::SourceScope,
+                        "source-only repair requires current scope and source protection policy",
                     ))?;
                     continue;
                 };
@@ -1455,8 +1472,9 @@ impl ReconciliationLoop {
                         mitigation.customer_id.as_deref() != Some(owner.customer_id.as_str())
                     })
                 } else {
-                    fail(crate::error::PrefixdError::Conflict(
-                        "destination prefix repair requires current customer inventory".into(),
+                    fail(crate::error::PrefixdError::conflict(
+                        crate::error::ConflictCause::OwnershipChanged,
+                        "destination prefix repair requires current customer inventory",
                     ))?;
                     continue;
                 };
@@ -1760,8 +1778,9 @@ impl ReconciliationLoop {
                 }
             };
             if owner_counts[key] != 1 {
-                fail(crate::error::PrefixdError::Conflict(
-                    "blackhole route has multiple active owners".into(),
+                fail(crate::error::PrefixdError::conflict(
+                    crate::error::ConflictCause::ActiveMitigation,
+                    "blackhole route has multiple active owners",
                 ))?;
                 continue;
             }
@@ -1771,10 +1790,13 @@ impl ReconciliationLoop {
                 .iter()
                 .any(|row| row.prefix == rule.prefix)
             {
-                fail(crate::error::PrefixdError::Conflict(format!(
-                    "unrecognized local route at desired blackhole {}",
-                    rule.prefix
-                )))?;
+                fail(crate::error::PrefixdError::conflict(
+                    crate::error::ConflictCause::UntrackedRoute,
+                    format!(
+                        "unrecognized local route at desired blackhole {}",
+                        rule.prefix
+                    ),
+                ))?;
                 continue;
             }
             // A present route is withdrawn once its victim is safelisted, for
@@ -5485,7 +5507,7 @@ mod tests {
                 // runs after that stage and only invalidates export evidence.
                 assert!(matches!(
                     result.unwrap_err().downcast_ref::<PrefixdError>(),
-                    Some(PrefixdError::Standby)
+                    Some(PrefixdError::FenceLost)
                 ));
             } else {
                 result.unwrap();

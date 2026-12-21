@@ -179,7 +179,9 @@ pub(super) async fn withdraw_one(
     let failed = |error| {
         let error = storage_error(error, "operator withdrawal");
         let status = error.status_code();
-        if status.is_server_error() && !matches!(error, PrefixdError::Standby) {
+        if status.is_server_error()
+            && !matches!(error, PrefixdError::Standby | PrefixdError::FenceLost)
+        {
             tracing::error!(mitigation_id = %id, %status, %error, "withdrawal failed");
         } else if status == StatusCode::CONFLICT {
             tracing::warn!(mitigation_id = %id, %status, %error, "withdrawal refused");
@@ -189,12 +191,12 @@ pub(super) async fn withdraw_one(
                 status,
                 "Withdrawal commit was not confirmed. Check the mitigation's pending withdrawal and audit before retrying. Do not recreate the rule.",
             ),
-            PrefixdError::Standby => WithdrawalError::refused(
+            PrefixdError::Standby | PrefixdError::FenceLost => WithdrawalError::refused(
                 status,
                 "standby",
                 "Controller lost ownership. This request saved no withdrawal.",
             ),
-            PrefixdError::Conflict(_) => WithdrawalError::refused(
+            PrefixdError::Conflict { .. } => WithdrawalError::refused(
                 status,
                 "conflict",
                 "Mitigation or ownership changed. This request saved no withdrawal.",
