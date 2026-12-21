@@ -3326,6 +3326,12 @@ are listed separately. They have no password or fixed role.
 GET /v1/operators
 ```
 
+Each local operator's `created_by` is the creating Admin's local username or
+permanent `oidc:<account_id>`. A `null` means no creator was recorded, including
+for accounts created with `prefixdctl`. A password reset does not change it.
+The dashboard and [`prefixdctl operators list`](cli.md#list-operators) show the
+same value.
+
 **Response:**
 
 ```json
@@ -3536,6 +3542,9 @@ Deleting a directory account writes an `sso_account.delete` audit row in the
 same transaction, targeting type `sso_account` and the account's permanent audit
 ID `oidc:<account_id>`, with empty details and the signed-in Admin's username as
 actor. The issuer and subject stay in the Admin-only directory account list.
+A first sign-in writes `sso_account.create`, and a sign-in that reactivates a
+deleted account writes `sso_account.restore`; see
+[account actions](#account-actions).
 
 ---
 
@@ -4137,12 +4146,9 @@ does not change this. If prefixd stops while the speaker runs, they stay
 announced until prefixd returns or an operator withdraws them. `lease` is
 present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
-failed but the lease may still be live), `expired` (the speaker refused the
-generation, no renewal succeeded for a whole lease, or renewal stopped at the
-TTL bound while this controller still held the fence and one lease has passed
-since its last live observation, so the lease is expected to have lapsed; this
-is a local estimate, not a speaker read, and another controller's renewal or an
-earlier run's longer lease can keep it live), `not_renewing`
+failed but the lease may still be live), `expired` (the generation was lost
+or one lease has passed since this controller's last live observation),
+`not_renewing`
 (dry-run, which never renews) or `standby` (this controller does not hold the
 fence and stopped renewing at its TTL bound because it cannot read leased
 intent; another controller may still keep the lease live). During a
@@ -4150,6 +4156,10 @@ PostgreSQL outage the active controller loses its fence within seconds, so it
 reports `standby` with `renewal_stopped: "ttl_bound"`, not `expired`, even
 after rustbgpd has removed the routes; detect that from `renewal_stopped`
 together with `prefixd_controller_fence_active`. `generation` is held in memory and changes after a speaker restart.
+A lapse based on elapsed time is a local estimate, not a speaker read.
+Another controller's renewal or an earlier run's longer lease can keep the
+generation live. Refreshing the TTL bound allows renewal to resume but leaves
+a lapsed lease `expired` until a renewal or leased add succeeds.
 `remaining_seconds` is a local monotonic estimate: whole seconds from the last
 live observation until one configured lease has elapsed, zero for `expired`,
 and null for `none`, `not_renewing` or `standby`. It counts down across failed
@@ -4161,8 +4171,9 @@ estimate. It proves neither route installation nor router forwarding.
 renewal intervals have passed since the last live observation, or renewal
 stopped at the TTL bound. It is sampled when health is read, so a stalled
 renewal task cannot leave the dashboard silently showing its old live state.
-This warning does not change the lease state or prove remote expiry. A
-successful renewal or leased add refreshes the observation.
+This warning does not prove remote expiry. Once one lease has passed since
+the last live observation, the state becomes `expired` and `renewal_overdue`
+reads `false`. A successful renewal or leased add refreshes the observation.
 `has_leased_intent` describes local desired leased intent, not remote routes:
 null before observation, true after a committed owned leased write or a
 successful inventory containing owned leased intent, and false after a
@@ -5000,7 +5011,15 @@ Identity management writes these rows in the same transaction as the change:
 | `operator.create` | `operator` | new operator ID | `username`, `role` | signed-in Admin username, or `prefixdctl` |
 | `operator.delete` | `operator` | deleted operator ID | `username`, `role` | signed-in Admin username |
 | `operator.password_change` | `operator` | operator ID | `username`, `self` | account username for a self-change, Admin username for a reset |
+| `sso_account.create` | `sso_account` | `oidc:<account_id>` | empty (`{}`) | same as target |
+| `sso_account.restore` | `sso_account` | `oidc:<account_id>` | empty (`{}`) | same as target |
 | `sso_account.delete` | `sso_account` | `oidc:<account_id>` | empty (`{}`) | signed-in Admin username |
+
+The first directory sign-in creates an account. A sign-in that reactivates a
+deleted account records a restore with the same ID. Sign-ins to an active
+account write neither row. If the audit write fails, the grant and account
+change both roll back. The audit row does not prove that the browser received
+a session.
 
 A directory Admin's username in the Actor column is its permanent
 `oidc:<account_id>` identity, not an IdP login name. Creating and revoking API
@@ -5192,7 +5211,8 @@ is `1` for the
 current state (`none`, `live`, `renewal_failing`, `expired`, `not_renewing`
 or `standby`) and `0` for
 the others, matching health detail's `speaker.lease.state` after each
-renewal tick and state change. Both series exist with zero values in every deployment.
+renewal tick, state change and metrics scrape, so a stalled renewal task
+cannot leave it at `live`. Both series exist with zero values in every deployment.
 
 `prefixd_leased_mitigations_active{pop}` counts active enforced FlowSpec and
 blackhole intent recorded under this controller's injection owner in the last
@@ -5766,12 +5786,14 @@ vocabulary:
 
 | Value | Meaning |
 |---|---|
-| `not_saved` | The request was refused before any durable withdrawal write. It saved no diversion withdrawal and sent no delete. This includes validation, authentication, authorization (`403`), rate limiting (`429`), unknown ID, wrong POP, standby, storage failures before the first save, and the fence or scrubber-state failures that happen before the first save. It applies to this attempt only: it does not prove that no earlier withdrawal exists. |
-| `unknown` | The initial withdrawal save's outcome is unconfirmed. Check the diversion and audit before retrying. |
+| `not_saved` | The request was refused before any durable withdrawal write. It saved no diversion withdrawal and sent no delete. This includes validation, authentication, authorization (`403`), rate limiting (`429`), unknown ID, wrong POP, standby, storage failures before the first save (`503` `storage_unavailable`; stored-data decode failures keep `500` `internal_error`), and the fence or scrubber-state failures that happen before the first save. It applies to this attempt only: it does not prove that no earlier withdrawal exists. |
+| `unknown` | The initial withdrawal save's COMMIT reply was lost (`503` `withdrawal_unknown`), or its COMMIT reply was lost while the controller also lost its fence (`503` `fence_lost`). Storage failures before COMMIT are never `unknown`. Check the diversion and audit before retrying. |
 | `pending` | Withdrawal intent was saved and completion is unconfirmed. The controller reconciles the saved withdrawal and retains the diversion until exact absence is confirmed. Refresh before retrying; never create the same diversion again. |
 
-`fence_lost` and `conflict_scrubber_state` can occur before the save
-(`not_saved`) or after it (`pending`); read `withdrawal`, not the code alone.
+`fence_lost` can occur before COMMIT (`not_saved`), when the COMMIT reply was
+lost (`unknown`), or after a committed save (`pending`).
+`conflict_scrubber_state` can occur before the save (`not_saved`) or after it
+(`pending`). Read `withdrawal`, not the code alone.
 The response also carries `code` and `error`; a `429` includes
 `retry_after_seconds`.
 
@@ -5799,10 +5821,13 @@ outstanding. Audit details add `return_match` and `export_community`.
 Arm, create and withdraw each allow five seconds for database reads and
 write preparation after acquiring the lifecycle lock. The last second is
 reserved for the arm audit, speaker results or a latch. Speaker calls and
-commits can take the request beyond five seconds. A database timeout returns
-`500` with `scrubber operation could not be confirmed`. An earlier write
-may already have committed. Check the profile, diversions and audit before
-retrying. An unconfirmed arm audit leaves the profile unarmed.
+commits can take the request beyond five seconds. A database timeout on arm or
+create returns `500` with `scrubber operation could not be confirmed`. An
+earlier write may already have committed. Check the profile, diversions and
+audit before retrying. An unconfirmed arm audit leaves the profile unarmed. On
+withdraw, a timeout before the withdrawal is saved returns `503`
+`storage_unavailable` with `"withdrawal": "not_saved"`, and a timeout after it
+is saved returns `500` with `"withdrawal": "pending"`.
 
 Withdrawal requires a JSON body `{"reason": "..."}` with non-whitespace text of
 at most 1,024 UTF-8 bytes, sent with `Content-Type: application/json`. A blank
@@ -5821,8 +5846,8 @@ them. A later request still needs a valid reason, which is not recorded.
 | `404` | Unknown profile, or unknown diversion in this POP |
 | `409` | `conflict_scrubber_state` or another specific conflict such as `conflict_wrong_pop`: scrubbers disabled, profile not ready and armed, stale readiness, revision changed, victim held by other intent, or a diversion from another POP |
 | `422` | Guardrail or quota rejection, or a malformed body, including an arbitrary `target` or `owner` |
-| `503` | `standby`, `fence_lost` when the controller lost its fence during the request, or `storage_unavailable` when the database could not complete it |
-| `500` | `mutation_outcome_unknown` on arm, create or withdraw; `internal_error` on reads |
+| `503` | `standby`, `fence_lost` when the controller lost its fence during the request, `storage_unavailable` when the database could not complete it, or `withdrawal_unknown` when a withdrawal's COMMIT reply was lost |
+| `500` | `mutation_outcome_unknown` for unconfirmed arm, create or withdraw outcomes; `internal_error` on stored-data failures, known refusals and reads |
 
 See the [workflow and payloads](../how-to/scrubber-diversion.md).
 

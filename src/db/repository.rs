@@ -210,6 +210,16 @@ WHERE m.status IN ('active', 'escalated')
 /// Window for `max_new_per_minute`: rows created at the POP, whatever their status now.
 pub(super) const NEW_MITIGATION_WINDOW: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
 
+/// Only an initial withdrawal transaction can leave recording uncertain. Its
+/// COMMIT step checks the fence before dispatch, so a driver error there is a
+/// lost COMMIT reply.
+pub(super) fn withdrawal_commit(error: PrefixdError) -> PrefixdError {
+    match error {
+        PrefixdError::Database(source) => PrefixdError::WithdrawalCommitUnknown(source),
+        other => other,
+    }
+}
+
 pub(super) fn check_new_mitigation_rate(current: u32, max: u32) -> Result<()> {
     if current >= max {
         return Err(PrefixdError::GuardrailViolation(
@@ -1783,16 +1793,24 @@ impl RepositoryTrait for Repository {
             Ok::<_, PrefixdError>(tx)
         })
         .await?;
-        self.commit_prepared(
-            "save_diversion",
-            CommitContext::Diversion {
-                diversion_id: intent.id,
-                action,
-            },
-            tx,
-            fence,
-        )
-        .await
+        let committed = self
+            .commit_prepared(
+                "save_diversion",
+                CommitContext::Diversion {
+                    diversion_id: intent.id,
+                    action,
+                },
+                tx,
+                fence,
+            )
+            .await;
+        // A withdrawal's first save is the only diversion save whose unknown
+        // outcome is reported separately from a pre-commit refusal.
+        if action == "scrubber_withdraw_requested" {
+            committed.map_err(withdrawal_commit)
+        } else {
+            committed
+        }
     }
 
     async fn insert_scrubber_audit(
@@ -2702,12 +2720,7 @@ impl RepositoryTrait for Repository {
             fence,
         )
         .await
-        .map_err(|error| match error {
-            // commit_held checks the epoch before dispatch. Only the subsequent
-            // transaction commit can return a driver error here.
-            PrefixdError::Database(source) => PrefixdError::WithdrawalCommitUnknown(source),
-            other => other,
-        })?;
+        .map_err(withdrawal_commit)?;
         Ok(stored)
     }
 
@@ -4361,28 +4374,53 @@ impl RepositoryTrait for Repository {
 
     async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>> {
         let mut tx = self.begin_startup_or_access_write().await?;
-        // Either branch holds the row lock until commit, so a concurrent
-        // account deletion sees this grant or runs entirely before it.
-        // PostgreSQL locks the row before it checks the WHERE, so a deletion
-        // that ran first has already raised the cutoff.
-        let identity_id: Option<Uuid> = sqlx::query_scalar(
+        let inserted: Option<Uuid> = sqlx::query_scalar(
             r#"
             INSERT INTO oidc_identities (issuer, subject, display_name)
             VALUES ($1, $2, $3)
-            ON CONFLICT (issuer, subject) DO UPDATE SET
-                display_name = EXCLUDED.display_name, last_login_at = NOW(), deleted_at = NULL
-            WHERE oidc_identities.sign_in_cutoff < $4
+            ON CONFLICT (issuer, subject) DO NOTHING
             RETURNING identity_id
             "#,
         )
         .bind(grant.issuer)
         .bind(grant.subject)
         .bind(grant.display_name)
-        .bind(grant.start_order)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(identity_id) = identity_id else {
-            return Ok(None);
+        let (identity_id, audit) = if let Some(id) = inserted {
+            (id, Some(AuditEntry::sso_account_activated(id, false)))
+        } else {
+            // A new statement sees a concurrent first sign-in that won the
+            // insert. Lock before reading the old state: PostgreSQL rechecks
+            // the cutoff after a wait, and only one callback can restore it.
+            let updated: Option<(Uuid, bool)> = sqlx::query_as(
+                r#"
+                WITH locked AS (
+                    SELECT identity_id, deleted_at IS NOT NULL AS restored
+                    FROM oidc_identities
+                    WHERE issuer = $1 AND subject = $2 AND sign_in_cutoff < $4
+                    FOR UPDATE
+                )
+                UPDATE oidc_identities AS account
+                SET display_name = $3, last_login_at = NOW(), deleted_at = NULL
+                FROM locked
+                WHERE account.identity_id = locked.identity_id
+                RETURNING account.identity_id, locked.restored
+                "#,
+            )
+            .bind(grant.issuer)
+            .bind(grant.subject)
+            .bind(grant.display_name)
+            .bind(grant.start_order)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((id, restored)) = updated else {
+                return Ok(None);
+            };
+            (
+                id,
+                restored.then(|| AuditEntry::sso_account_activated(id, true)),
+            )
         };
         let grant_id: Uuid = sqlx::query_scalar(
             r#"
@@ -4404,6 +4442,9 @@ impl RepositoryTrait for Repository {
             .fetch_one(&mut *tx)
             .await?;
         let row = row.try_into()?;
+        if let Some(audit) = audit {
+            Self::insert_audit_on(&mut tx, &audit).await?;
+        }
         tx.commit().await?;
         Ok(Some(row))
     }

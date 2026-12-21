@@ -175,8 +175,8 @@ and OpenAPI publishes one schema for it:
   other non-`503` `5xx` reaching the withdrawal boundary unclassified
   (`withdrawal_refusal`, `diversion_withdrawal_refusal`), and any refusal
   whose code the route's predicate does not accept (`refused`). On a
-  diversion withdrawal, an unconfirmed first save keeps its cause's code:
-  `500` `mutation_outcome_unknown` for a database failure, or `503`
+  diversion withdrawal, a storage failure before COMMIT is `not_saved`; only
+  an unconfirmed COMMIT is `unknown`, as `503` `withdrawal_unknown` or `503`
   `fence_lost` when the turn also ended
   ([src/scrubber/controller.rs](../../src/scrubber/controller.rs),
   [src/scrubber/api.rs](../../src/scrubber/api.rs)). A controller error not

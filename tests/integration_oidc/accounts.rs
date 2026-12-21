@@ -148,6 +148,24 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     let made = reply.json();
     assert_eq!(made["created_by"], actor);
     let made_id = made["operator_id"].as_str().unwrap().to_owned();
+    let reset = laptop
+        .call(
+            &app,
+            "PUT",
+            &format!("/v1/operators/{made_id}/password"),
+            json!({"new_password": "reset-password-canary-directory"}),
+        )
+        .await;
+    assert_eq!(reset.status, StatusCode::NO_CONTENT);
+    let operators = root.get(&app, "/v1/operators").await;
+    let listed = operators.json();
+    let local = listed["operators"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["operator_id"] == made_id)
+        .unwrap();
+    assert_eq!(local["created_by"], actor);
     let body = json!({"prefix": "198.51.100.0/24", "reason": "test"});
     let reply = laptop.call(&app, "POST", "/v1/safelist", body).await;
     assert!(reply.status.is_success(), "{reply:?}");
@@ -207,6 +225,14 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     assert_eq!(created["target_type"], "operator");
     assert_eq!(created["details"]["username"], "made");
     assert_eq!(created["details"]["role"], "viewer");
+    let reset = exactly("operator.password_change", &made_id);
+    assert_eq!(reset["actor_id"], actor);
+    assert_eq!(reset["details"], json!({"username": "made", "self": false}));
+    let first = exactly("sso_account.create", &actor);
+    assert_eq!(first["actor_type"], "operator");
+    assert_eq!(first["actor_id"], actor);
+    assert_eq!(first["target_type"], "sso_account");
+    assert_eq!(first["details"], json!({}));
     let deleted_target = format!("oidc:{id}");
     let deleted = exactly("sso_account.delete", &deleted_target);
     assert_eq!(deleted["actor_type"], "operator");
@@ -261,7 +287,29 @@ issuer_test!(deletion_ends_every_grant_and_the_actor_outlives_it, |env| {
     assert_eq!(prefs["muted_events"], json!([]));
     let audit = root.get(&app, "/v1/audit").await.body;
     assert!(!audit.contains("ann.renamed") && !audit.contains("\"ann\""));
-    assert!(!audit.contains("a-long-password") && !audit.contains("$argon2"));
+    let history: Value = serde_json::from_str(&audit).unwrap();
+    let restored: Vec<_> = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["action"] == "sso_account.restore")
+        .collect();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0]["actor_type"], "operator");
+    assert_eq!(restored[0]["actor_id"], actor);
+    assert_eq!(restored[0]["target_type"], "sso_account");
+    assert_eq!(restored[0]["target_id"], actor);
+    assert_eq!(restored[0]["details"], json!({}));
+    let logs = w.logs.text();
+    for text in [&audit, &operators.body, &logs] {
+        for secret in [
+            "a-long-password",
+            "reset-password-canary-directory",
+            "$argon2",
+        ] {
+            assert!(!text.contains(secret), "operator credential leaked");
+        }
+    }
     // Another issuer or subject is another account.
     w.user("bob", &["viewers"]);
     let bob = phone.sign_in(&app, &w.issuer).await;

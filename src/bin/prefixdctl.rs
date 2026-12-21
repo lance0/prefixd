@@ -2942,11 +2942,13 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                 username: String,
                 role: String,
                 created_at: chrono::DateTime<chrono::Utc>,
+                created_by: Option<String>,
                 last_login: Option<chrono::DateTime<chrono::Utc>>,
             }
 
             let operators: Vec<OperatorRow> = sqlx::query_as(
-                "SELECT operator_id AS id, username, role, created_at, last_login_at AS last_login FROM operators ORDER BY created_at"
+                "SELECT operator_id AS id, username, role, created_at, created_by, \
+                 last_login_at AS last_login FROM operators ORDER BY created_at",
             )
             .fetch_all(&pool)
             .await
@@ -2963,10 +2965,10 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                     }
 
                     println!(
-                        "{:<36}  {:<20}  {:<8}  {:<20}  LAST LOGIN",
-                        "ID", "USERNAME", "ROLE", "CREATED"
+                        "{:<36}  {:<20}  {:<8}  {:<20}  {:<19}  CREATED BY",
+                        "ID", "USERNAME", "ROLE", "CREATED", "LAST LOGIN"
                     );
-                    println!("{}", "-".repeat(110));
+                    println!("{}", "-".repeat(123));
 
                     for op in &operators {
                         let created = op.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
@@ -2975,8 +2977,13 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                             .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
                             .unwrap_or_else(|| "never".to_string());
                         println!(
-                            "{:<36}  {:<20}  {:<8}  {:<20}  {}",
-                            op.id, op.username, op.role, created, last_login
+                            "{:<36}  {:<20}  {:<8}  {:<20}  {:<19}  {}",
+                            op.id,
+                            human_text(&op.username),
+                            human_text(&op.role),
+                            created,
+                            last_login,
+                            human_text(op.created_by.as_deref().unwrap_or("Not recorded"))
                         );
                     }
                 }
@@ -4469,15 +4476,17 @@ mod tests {
 
     #[tokio::test]
     async fn transport_failures_use_exit_code_three_and_other_failures_one() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let client = Client::new(format!("http://{addr}"), None).unwrap();
-        let error = client
-            .get::<serde_json::Value>("/v1/health")
-            .await
-            .unwrap_err();
+        // Port 0 is unassignable, so no parallel test can take this target.
+        let client = Client::new("http://127.0.0.1:0".into(), None).unwrap();
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.get::<serde_json::Value>("/v1/health"),
+        )
+        .await
+        .expect("connection refusal is immediate")
+        .unwrap_err();
         assert_eq!(error.code(), 3, "{error}");
+        assert!(error.to_string().contains("request failed"), "{error}");
 
         let app = axum::Router::new()
             .route(
@@ -5183,6 +5192,27 @@ mod tests {
                 "conflict_wrong_pop",
                 1,
                 "diversion withdrawal pending",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_saved",
+                "storage_unavailable",
+                1,
+                "diversion withdrawal not saved",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unknown",
+                "withdrawal_unknown",
+                1,
+                "diversion withdrawal outcome unknown",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unknown",
+                "fence_lost",
+                1,
+                "diversion withdrawal outcome unknown",
             ),
         ] {
             let body = serde_json::json!({
