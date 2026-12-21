@@ -359,6 +359,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Dashboard toolchain uses Bun 1.5.0.** `packageManager`, both CI Bun pins,
+  both `oven/bun` images (pinned to their exact registry digests),
+  `CONTRIBUTING.md` and the deployment baseline move from 1.4.5 to 1.5.0. The
+  committed `frontend/bun.lock` needs no change and dependency versions stay the
+  same. The built-in Vitest-compatible `bun test` runner is not adopted yet;
+  `bun run test` still runs Vitest.
 - **`correlation` on detector mitigations is the admission snapshot.**
   Mitigations admitted since migration 032 report the group's confidence and
   sources as they were at admission, with `corroboration_met: true`, instead of
@@ -555,6 +561,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The login page explains why the dashboard is unavailable in `mtls`
+  mode.** When it can read the mode, it no longer offers a password or SSO
+  form. Use `credentials` for the dashboard and reserve `mtls` for direct API
+  clients. See [authentication modes](docs/reference/configuration.md#authentication).
 - **Restarting prefixd no longer resets the lease countdown.** Health starts
   `remaining_seconds` at the time rustbgpd reports for the adopted generation,
   even if the previous controller used a longer or shorter lease. A missing

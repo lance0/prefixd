@@ -267,8 +267,10 @@ Authentication is selected by deployment mode:
   `admin` scope and can be bound to a POP; an `Authorization: Bearer` request
   is authenticated by its token alone, never by a session
   ([ADR 034](../adr/034-source-bound-api-tokens.md)).
-- `mtls`: startup requires native TLS with client verification; accepted clients
-  receive the current administrative trust level, not per-certificate roles.
+- `mtls`: native TLS verifies direct API clients. Each verified client has
+  Admin privileges. The dashboard is unavailable because its server opens a
+  separate connection to prefixd without the browser's certificate. Use
+  `credentials` for dashboard access.
 - `none`: bypasses authentication and role checks for development/test use.
 
 The WebSocket feed requires a browser session unless auth is disabled; an API

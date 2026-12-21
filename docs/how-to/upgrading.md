@@ -1312,8 +1312,9 @@ What changes:
   and delete, and password set or reset need a signed-in session; tokens,
   mTLS clients and `none` mode get 403. Automation that managed operators with
   the shared token, mTLS or `none` mode moves to `prefixdctl operators` on the
-  local database or an Admin session. In `none` and `mtls` mode the
-  dashboard's **Users** tab lists accounts without offering changes, and
+  local database or an Admin session. In `none` mode the dashboard's
+  **Users** tab lists accounts without offering changes. In `mtls` mode the
+  dashboard is unavailable, so manage accounts there with `prefixdctl operators`.
   **API tokens** is shown only to an Admin session.
 - **Mitigate now is a manual mitigation.** The dashboard no longer posts
   events. Its Mitigate now action opens the manual FlowSpec rule form,

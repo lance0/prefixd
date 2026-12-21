@@ -117,7 +117,7 @@ export default function AdminPage() {
   const { mutate } = useSWRConfig()
   const { operator } = useAuth()
   const permissions = usePermissions()
-  // Tokens need an Admin session; `none` mode and mTLS still list operators but cannot change them.
+  // Tokens need an Admin session; only `none` mode still lists operators without changes.
   const [activeTab, setActiveTab] = useTabParam(permissions.canManageIdentity ? TABS_ALL : permissions.canListOperators ? TABS_WITH_USERS : TABS_BASE)
   const { data: health, error: healthError, isLoading: healthLoading, isStale: healthStale, mutate: mutateHealth } = useHealthDetail()
   const { data: stats, error: statsError, isLoading: statsLoading, mutate: mutateStats } = useStats()
