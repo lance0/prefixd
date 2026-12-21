@@ -1224,6 +1224,14 @@ A successful check returns `200`:
 }
 ```
 
+`warning` is present only when the destination is a single address that belongs
+to no inventory customer. Creation remains allowed; an unowned CIDR is refused
+at `ownership`. The same warning appears on global and VPN-scoped previews. For
+a destination rule, the `create` audit entry records `destination_owned: true`
+for an owned destination (including detector-created rules) and `false` for an
+unowned single address, where `customer_id` is null. Source-only VPN rules have
+no destination and omit `destination_owned`.
+
 `candidate.scope` preserves every source/protocol/port/fragment/packet-length
 component. Destination scope is canonical even when legacy bare-host identity
 spelling is retained. `ttl_seconds` is the requested lifetime, not a reserved
@@ -1414,9 +1422,14 @@ tightening bounds or returning to host-only operation.
 
 A CIDR must fit within one configured customer prefix, with no conflicting
 customer ownership inside it. Partial ownership and coverage assembled from
-several smaller prefixes are refused. No service is inferred from its first
-address. Any configured or database safelist overlap refuses the whole rule,
-even when the protected entry is a single host inside the destination. A failed
+several smaller prefixes are refused. A single destination address instead may
+belong to no customer: preview returns a warning naming the address, creation
+still succeeds with `customer_id: null`, and its audit entry records
+`destination_owned: false`. Owned destination rules, including detector rules,
+record `destination_owned: true`; source-only VPN rules omit it. No service is
+inferred from its first address. Any
+configured or database safelist overlap refuses the whole rule, even when the
+protected entry is a single host inside the destination. A failed
 safety lookup fails admission before any speaker add. Adding a safelist entry
 later requests durable withdrawal of the entire affected owned rule; it does
 not generate narrower replacement rules. Repair applies fresh safety checks.

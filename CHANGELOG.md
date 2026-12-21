@@ -88,6 +88,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself. Health detail and `prefixdctl status` show the pause, the Events page
   shows paused bans and can filter them, `prefixd_automation_paused` reports it,
   and a new alert fires after 30 minutes.
+- **Warn when a manual rule protects an unowned address.** Manual FlowSpec
+  previews, global and VPN-scoped, add an optional `warning` when a single
+  destination address belongs to no customer; creation still succeeds and its
+  `create` audit entry records `destination_owned: false`. Owned destination
+  rules, including detector rules, record `destination_owned: true`;
+  source-only VPN rules omit it. Unmanaged CIDRs remain refused.
+  `prefixdctl mitigations create` prints the warning before creating, and the
+  manual form requires confirmation before creating a warned rule or a global
+  rule whose ownership check is unavailable; a fresh admission check clears an
+  earlier pending confirmation.
 - **Distinguish split rules in the dashboard.** The overview and mitigation
   list show the first three destination ports and the number of remaining
   ports. Open a mitigation for the full list. The mitigation CSV export adds
