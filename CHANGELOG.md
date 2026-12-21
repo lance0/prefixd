@@ -147,10 +147,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   list and detail page now show stored intent, sent-to-speaker, speaker
   observation, export and router-enforcement evidence separately; unsupported
   observations read `Not reported` and failed observations read `Unknown`, and
-  router enforcement reads `Not confirmed by the router`. `active` and export
-  `committed` wording now says sent to the router, not confirmed by the router,
-  in the dashboard and in `prefixdctl status`, `mitigations list` and
-  `mitigations get`; `-f json` is unchanged. See
+  router enforcement reads `Not confirmed by the router`. An active row is
+  stored intent: it is stored before the announcement and stays active when
+  the announcement fails. So `Sent to speaker` reads `Not reported` unless the
+  speaker's local inventory holds a rule with the same match and action (the
+  owner is not checked). The speaker inventory is compared only with live
+  enforced rows on this controller's POP. Export `committed` reads `Committed
+  to peer (Adj-RIB-Out)`; the peer can be a route reflector. The dashboard and
+  `prefixdctl status`, `mitigations list` and `mitigations get` label live rows
+  `active intent; not confirmed by the router`, or `dry run; nothing sent`;
+  `-f json` is unchanged. See
   [export evidence](docs/reference/api.md#get-mitigation).
 - The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
   for migrating releases. It checks for lost withdrawals, detector event IDs,

@@ -4,7 +4,7 @@ import { use, useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import { useSWRConfig } from "swr"
 import { mitigationTargetHref } from "@/lib/destination"
-import { useMitigation, useMitigations, useConfigInventory, useSignalGroupDetail, useSpeakerRoutes } from "@/hooks/use-api"
+import { useMitigation, useMitigations, useConfigInventory, useSignalGroupDetail, useSpeakerRoutes, useControllerPop } from "@/hooks/use-api"
 import { useSingleWithdrawal } from "@/hooks/use-withdrawal"
 import { StatusBadge } from "@/components/dashboard/status-badge"
 import { ActionBadge } from "@/components/dashboard/action-badge"
@@ -32,7 +32,7 @@ import { usePermissions } from "@/hooks/use-permissions"
 import { formatConfidence } from "@/lib/confidence"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { ExportEvidenceCard } from "@/components/dashboard/export-evidence"
-import { EvidenceLadder, mitigationRouterNote, speakerInventoryFromQuery } from "@/components/dashboard/evidence-ladder"
+import { EvidenceLadder, LADDER_SPEAKER_REFRESH_MS, mitigationRouterNote, speakerInventoryFromQuery } from "@/components/dashboard/evidence-ladder"
 import { MitigationTimeline } from "@/components/dashboard/mitigation-timeline"
 
 function protocolName(proto: number | null): string {
@@ -98,8 +98,9 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
   const { data: mitigation, error: mitigationError, isLoading, mutate } = useMitigation(id)
   const { mutate: mutateCache } = useSWRConfig()
   const { data: inventory } = useConfigInventory()
-  const speakerRoutes = useSpeakerRoutes()
+  const speakerRoutes = useSpeakerRoutes(LADDER_SPEAKER_REFRESH_MS)
   const speakerEvidence = speakerInventoryFromQuery(speakerRoutes)
+  const controllerPop = useControllerPop()
 
   // Rules one event produced share triggering_event_id (ADR 028); list them as siblings.
   const { data: victimMitigations, error: victimMitigationsError } = useMitigations(mitigation ? { victim_ip: mitigation.victim_ip, limit: 100 } : null)
@@ -224,8 +225,8 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
           meta={
             <>
               <StatusBadge status={mitigation.status} />
-              {mitigationRouterNote(mitigation.status) && (
-                <span className="text-xs text-muted-foreground">{mitigationRouterNote(mitigation.status)}</span>
+              {mitigationRouterNote(mitigation) && (
+                <span className="text-xs text-muted-foreground">{mitigationRouterNote(mitigation)}</span>
               )}
               <WithdrawalPendingPill pending={mitigation.withdrawal_pending} now={now} />
               <OriginTag origin={mitigation.origin_mode} showUnknown />
@@ -274,7 +275,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
           <div className="space-y-6 lg:col-span-2">
             {mitigation.export_evidence && <ExportEvidenceCard evidence={mitigation.export_evidence} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} />}
-            <EvidenceLadder mitigation={mitigation} speaker={speakerEvidence} />
+            <EvidenceLadder mitigation={mitigation} speaker={speakerEvidence} controllerPop={controllerPop} />
             {mitigation.action_type === "blackhole" ? <BlackholeRouteCard mitigation={mitigation} /> : (
             <Card>
               <CardHeader className="flex flex-wrap items-center justify-between gap-2">

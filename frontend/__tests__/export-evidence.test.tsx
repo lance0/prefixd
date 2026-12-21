@@ -76,9 +76,9 @@ describe("export evidence card", () => {
     expect(within(card).getByText("Historical export evidence")).toHaveAttribute("data-tone", "neutral")
     expect(within(card).getByRole("status")).toHaveTextContent("Current export is unknown until a fresh complete read")
     expect(within(card).getAllByRole("row")).toHaveLength(4)
-    expect(within(card).getByText("Sent to router")).toHaveAttribute("data-tone", "neutral")
+    expect(within(card).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
     expect(within(card).getByText(/^20 Oct/)).toHaveAttribute("dateTime", observedAt)
-    expect(within(card).queryByText(/^Sent to router: committed to/)).not.toBeInTheDocument()
+    expect(within(card).queryByText(/^Exported to peer: committed to/)).not.toBeInTheDocument()
   })
 
   it("keeps a failed historical refresh and its warning distinct from a current denial", () => {
@@ -101,10 +101,10 @@ describe("export evidence card", () => {
   it("lists every Established peer with its disposition, reason and explain code, and peers without a session", () => {
     render(<ExportEvidenceCard evidence={mixed} />)
     const card = screen.getByTestId("export-evidence")
-    expect(within(card).getByText("Sent to router: committed to 1 of 3 Established peers (not confirmed by the router)")).toHaveAttribute("data-tone", "success")
+    expect(within(card).getByText("Exported to peer: committed to 1 of 3 Established peers")).toHaveAttribute("data-tone", "success")
     const rows = within(card).getAllByRole("row").slice(1)
     expect(rows.map((row) => row.textContent)).toEqual([
-      "192.0.2.10Sent to router——",
+      "192.0.2.10Committed to peer (Adj-RIB-Out)——",
       "192.0.2.11Withheldexport_policyexport policy \"rtbh-out\" denied this routepolicy_denied",
       "2001:db8::12Pendingnot_yet_committed—",
     ])
@@ -120,7 +120,7 @@ describe("export evidence card", () => {
     render(<ExportEvidenceCard evidence={evidence({ peers: [peer("192.0.2.10", "committed")], counts: { committed: 1, withheld: 0, pending: 0 } })} />)
     const row = screen.getAllByRole("row")[1]
     expect(row.textContent).not.toMatch(/install|enforc/i)
-    expect(screen.getByText(/^Sent to router: committed to/).textContent).not.toMatch(/install|enforc/i)
+    expect(screen.getByText(/^Exported to peer: committed to/).textContent).not.toMatch(/install|enforc/i)
     expect(Object.values(DISPOSITION_LABEL).map(({ label }) => label).join(" ")).not.toMatch(/install|enforc/i)
   })
 
@@ -143,7 +143,7 @@ describe("export evidence card", () => {
     expect(screen.getByText("Export unknown")).toHaveAttribute("data-tone", "danger")
     expect(screen.getByRole("alert")).toHaveTextContent("Export is unknown, not empty")
     expect(screen.queryByRole("table")).not.toBeInTheDocument()
-    expect(screen.queryByText(/Exported to no peer|Sent to router: committed to/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Exported to no peer|Exported to peer: committed to/)).not.toBeInTheDocument()
   })
 
   it("labels a warning kept through a failed read as the last complete read's", () => {
@@ -186,7 +186,7 @@ describe("export evidence card", () => {
   it("labels retained FlowSpec observations as historical", () => {
     render(<ExportEvidenceCard kind="flowspec" evidence={{ ...mixed, historical: true, warning: { reason: "not_selected", message: "Another rule is selected." } }} />)
     expect(screen.getByTestId("export-evidence")).toHaveTextContent("At the retained observation, no Established peer had this FlowSpec rule")
-    expect(screen.getByText("Sent to router")).toHaveAttribute("data-tone", "neutral")
+    expect(screen.getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
     expect(screen.getByRole("status")).toHaveTextContent("Current export is unknown")
   })
 

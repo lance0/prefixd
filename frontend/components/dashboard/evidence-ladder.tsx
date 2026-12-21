@@ -5,6 +5,7 @@ import type {
   Mitigation,
   SpeakerRoutesResponse,
 } from "@/lib/api"
+import { parseDestination } from "@/lib/destination"
 
 export type EvidenceState = "confirmed" | "not_reported" | "unknown" | "not_yet" | "failed"
 
@@ -29,10 +30,22 @@ export type SpeakerInventoryEvidence =
       routes: LocalFlowSpecRule[]
     }
 
-export const ROUTER_CAVEAT = "sent to the router; not confirmed by the router"
+export const ROUTER_CAVEAT = "active intent; not confirmed by the router"
+export const DRY_RUN_NOTE = "dry run; nothing sent"
 
-export function mitigationRouterNote(status: Mitigation["status"] | string): string | null {
-  return status === "active" || status === "escalated" ? ROUTER_CAVEAT : null
+/** Shared speaker inventory poll for ladder views; slower than the inventory page. */
+export const LADDER_SPEAKER_REFRESH_MS = 30_000
+
+/**
+ * Describe stored intent, never delivery: the row is stored before the
+ * announcement and stays active when the announcement fails.
+ */
+export function mitigationRouterNote(mitigation: Pick<Mitigation, "status" | "origin_mode">): string | null {
+  if (!isLive(mitigation)) return null
+
+  if (mitigation.origin_mode === "enforced") return ROUTER_CAVEAT
+
+  return mitigation.origin_mode === "dry-run" ? DRY_RUN_NOTE : null
 }
 
 export function speakerInventoryFromQuery(query: {
@@ -88,6 +101,18 @@ function sameStrings(left: string[] | null | undefined, right: string[] | null |
   return a.length === b.length && a.every((value, index) => value === b[index])
 }
 
+/** Compare prefixes as the backend does: `2001:0DB8::1/128` and `2001:db8::1/128` are one route. */
+function samePrefix(left: string | null | undefined, right: string | null | undefined): boolean {
+  return canonicalPrefix(left) === canonicalPrefix(right)
+}
+
+function canonicalPrefix(value: string | null | undefined): string {
+  if (!value) return ""
+  const parsed = parseDestination(value)
+
+  return parsed?.networkAligned ? parsed.prefix : value.trim()
+}
+
 function sameTcpFlags(
   left: Mitigation["tcp_flags"],
   right: LocalFlowSpecRule["nlri"]["tcp_flags"],
@@ -104,15 +129,20 @@ function samePacketLength(
   return left.min === right.min && left.max === right.max
 }
 
-/** Match an observed local FlowSpec rule to a mitigation without a server-side ID join. */
+/**
+ * Match an observed local FlowSpec rule to a mitigation by match and action only.
+ * The owner is not checked: the API does not expose this controller's injection
+ * owner, so a match shows a rule with the same match and action is present, not
+ * that this controller installed it.
+ */
 export function speakerRuleMatchesMitigation(rule: LocalFlowSpecRule, mitigation: Mitigation): boolean {
   if (mitigation.action_type === "blackhole") return false
 
   const nlri = rule.nlri
 
-  if ((nlri.dst_prefix ?? "") !== (mitigation.dst_prefix ?? "")) return false
+  if (!samePrefix(nlri.dst_prefix, mitigation.dst_prefix)) return false
 
-  if ((nlri.src_prefix ?? "") !== (mitigation.src_prefix ?? "")) return false
+  if (!samePrefix(nlri.src_prefix, mitigation.src_prefix)) return false
 
   if ((nlri.protocol ?? null) !== (mitigation.protocol ?? null)) return false
 
@@ -150,8 +180,66 @@ export function speakerRuleMatchesMitigation(rule: LocalFlowSpecRule, mitigation
   })
 }
 
-function isLive(mitigation: Mitigation): boolean {
+function isLive(mitigation: Pick<Mitigation, "status">): boolean {
   return mitigation.status === "active" || mitigation.status === "escalated"
+}
+
+const OWNER_NOT_CHECKED = "a rule with the same match and action is present (owner not checked)"
+
+type InventoryComparison =
+  | { kind: "skip"; state: EvidenceState; detail: string }
+  | { kind: "loading" | "unsupported" | "error" }
+  | { kind: "match" | "miss"; scope: SpeakerRoutesResponse["observation_scope"] }
+
+/**
+ * The speaker inventory is this controller's speaker. Compare it only with live
+ * FlowSpec rows admitted in enforced mode on this controller's POP.
+ */
+function compareWithInventory(
+  mitigation: Mitigation,
+  speaker: SpeakerInventoryEvidence,
+  controllerPop: string | null | undefined,
+): InventoryComparison {
+  if (mitigation.status === "pending") {
+    return { kind: "skip", state: "not_yet", detail: "Admission has not completed." }
+  }
+
+  if (!isLive(mitigation)) {
+    return { kind: "skip", state: "not_reported", detail: "This row is no longer live, so it is not compared with the current speaker inventory." }
+  }
+
+  if (mitigation.origin_mode === "dry-run") {
+    return { kind: "skip", state: "not_yet", detail: "Dry run: this rule was never sent to the speaker." }
+  }
+
+  if (mitigation.origin_mode !== "enforced") {
+    return { kind: "skip", state: "not_reported", detail: "Admission mode is unknown, so the speaker inventory is not compared." }
+  }
+
+  if (!controllerPop) {
+    return { kind: "skip", state: "not_reported", detail: "This controller's POP is unknown, so the speaker inventory is not compared." }
+  }
+
+  if (mitigation.pop !== controllerPop) {
+    return {
+      kind: "skip",
+      state: "not_reported",
+      detail: `This row belongs to POP ${mitigation.pop}; the speaker inventory shown is this controller's (POP ${controllerPop}).`,
+    }
+  }
+
+  if (speaker.state !== "ready") return { kind: speaker.state }
+
+  return {
+    kind: speaker.routes.some((rule) => speakerRuleMatchesMitigation(rule, mitigation)) ? "match" : "miss",
+    scope: speaker.observation_scope,
+  }
+}
+
+const SENT_MATCH_DETAIL: Record<SpeakerRoutesResponse["observation_scope"], string> = {
+  retained_local_flow_spec_intent: `The speaker retains this as local intent: ${OWNER_NOT_CHECKED}.`,
+  accepted_local_flow_spec_rib: `The speaker's accepted local FlowSpec RIB holds it: ${OWNER_NOT_CHECKED}.`,
+  adapter_local_flow_spec: `The adapter read it back: ${OWNER_NOT_CHECKED}.`,
 }
 
 function intentRung(mitigation: Mitigation): EvidenceRung {
@@ -170,7 +258,11 @@ function intentRung(mitigation: Mitigation): EvidenceRung {
   }
 }
 
-function sentRung(mitigation: Mitigation): EvidenceRung {
+function sentRung(
+  mitigation: Mitigation,
+  speaker: SpeakerInventoryEvidence | undefined,
+  controllerPop: string | null | undefined,
+): EvidenceRung {
   const base = { id: "sent" as const, label: "Sent to speaker (RPC accepted)", shortLabel: "Sent" }
 
   if (mitigation.announcement_outcome === "unconfirmed") {
@@ -185,17 +277,25 @@ function sentRung(mitigation: Mitigation): EvidenceRung {
     return { ...base, state: "not_yet", detail: "Dry run: this rule was never sent to the speaker." }
   }
 
+  if (mitigation.status === "pending") {
+    return { ...base, state: "not_yet", detail: "Admission has not completed." }
+  }
+
   if (!isLive(mitigation)) {
     return { ...base, state: "not_reported", detail: "No current send evidence is reported for this historical row." }
   }
 
   if (mitigation.origin_mode === "enforced") {
-    return {
-      ...base,
-      state: "confirmed",
-      stateLabel: "Sent to the router",
-      detail: `Active means ${ROUTER_CAVEAT}. The API does not persist a separate RPC acceptance field.`,
+    // A failed announcement leaves the row active, so active alone proves nothing about the RPC.
+    const comparison = speaker && mitigation.action_type !== "blackhole"
+      ? compareWithInventory(mitigation, speaker, controllerPop)
+      : null
+
+    if (comparison?.kind === "match") {
+      return { ...base, state: "confirmed", detail: SENT_MATCH_DETAIL[comparison.scope] }
     }
+
+    return { ...base, state: "not_reported", detail: "Active intent; RPC acceptance is not recorded." }
   }
 
   return {
@@ -231,22 +331,14 @@ function exportLocalRung(evidence: BlackholeExportEvidence): EvidenceRung {
   return { ...base, state: "confirmed", detail: "The speaker holds a local route for this mitigation." }
 }
 
-function observedRung(mitigation: Mitigation, speaker?: SpeakerInventoryEvidence): EvidenceRung {
+function observedRung(
+  mitigation: Mitigation,
+  speaker: SpeakerInventoryEvidence | undefined,
+  controllerPop: string | null | undefined,
+): EvidenceRung {
   const base = { id: "observed" as const, label: "Seen in speaker RIB", shortLabel: "Seen" }
 
   if (speaker) {
-    if (speaker.state === "loading") {
-      return { ...base, state: "not_yet", detail: "Local speaker inventory observation is loading." }
-    }
-
-    if (speaker.state === "unsupported") {
-      return { ...base, state: "not_reported", detail: "This speaker does not report its local FlowSpec inventory." }
-    }
-
-    if (speaker.state === "error") {
-      return { ...base, state: "unknown", detail: "Local speaker inventory read failed; route state is unknown." }
-    }
-
     if (mitigation.action_type === "blackhole") {
       if (mitigation.export_evidence) return exportLocalRung(mitigation.export_evidence)
 
@@ -257,15 +349,26 @@ function observedRung(mitigation: Mitigation, speaker?: SpeakerInventoryEvidence
       }
     }
 
-    if (speaker.routes.some((rule) => speakerRuleMatchesMitigation(rule, mitigation))) {
-      return {
-        ...base,
-        state: "confirmed",
-        detail: `Observed in ${OBSERVATION_SCOPE_LABEL[speaker.observation_scope]}; a local speaker observation does not prove export or router enforcement.`,
-      }
-    }
+    const comparison = compareWithInventory(mitigation, speaker, controllerPop)
 
-    return { ...base, state: "failed", detail: "Not present in the speaker's complete local FlowSpec inventory." }
+    switch (comparison.kind) {
+      case "skip":
+        return { ...base, state: comparison.state, detail: comparison.detail }
+      case "loading":
+        return { ...base, state: "not_yet", detail: "Local speaker inventory observation is loading." }
+      case "unsupported":
+        return { ...base, state: "not_reported", detail: "This speaker does not report its local FlowSpec inventory." }
+      case "error":
+        return { ...base, state: "unknown", detail: "Local speaker inventory read failed; route state is unknown." }
+      case "match":
+        return {
+          ...base,
+          state: "confirmed",
+          detail: `In ${OBSERVATION_SCOPE_LABEL[comparison.scope]}, ${OWNER_NOT_CHECKED}. A local speaker observation does not prove export or router enforcement.`,
+        }
+      case "miss":
+        return { ...base, state: "failed", detail: "Not present in the speaker's complete local FlowSpec inventory." }
+    }
   }
 
   if (mitigation.export_evidence) return exportLocalRung(mitigation.export_evidence)
@@ -278,7 +381,7 @@ function observedRung(mitigation: Mitigation, speaker?: SpeakerInventoryEvidence
 }
 
 function exportedRung(mitigation: Mitigation): EvidenceRung {
-  const base = { id: "exported" as const, label: "Exported to router", shortLabel: "Exported" }
+  const base = { id: "exported" as const, label: "Exported to peer", shortLabel: "Exported" }
   const evidence = mitigation.export_evidence
 
   if (!evidence) {
@@ -315,8 +418,8 @@ function exportedRung(mitigation: Mitigation): EvidenceRung {
         return {
           ...base,
           state: "confirmed",
-          stateLabel: "Sent to the router",
-          detail: `Committed to ${evidence.counts.committed} of ${evidence.peers.length} Established peer${evidence.peers.length === 1 ? "" : "s"}; ${ROUTER_CAVEAT}.`,
+          stateLabel: "Committed to peer (Adj-RIB-Out)",
+          detail: `Committed to the Adj-RIB-Out of ${evidence.counts.committed} of ${evidence.peers.length} Established peer${evidence.peers.length === 1 ? "" : "s"}. A peer can be a route reflector; this is not router receipt or enforcement.`,
         }
       }
 
@@ -345,12 +448,12 @@ function enforcedRung(): EvidenceRung {
 
 export function buildEvidenceLadder(
   mitigation: Mitigation,
-  options: { speaker?: SpeakerInventoryEvidence } = {},
+  options: { speaker?: SpeakerInventoryEvidence; controllerPop?: string | null } = {},
 ): EvidenceRung[] {
   return [
     intentRung(mitigation),
-    sentRung(mitigation),
-    observedRung(mitigation, options.speaker),
+    sentRung(mitigation, options.speaker, options.controllerPop),
+    observedRung(mitigation, options.speaker, options.controllerPop),
     exportedRung(mitigation),
     enforcedRung(),
   ]
@@ -363,13 +466,16 @@ function displayState(rung: EvidenceRung): string {
 export function EvidenceLadder({
   mitigation,
   speaker,
+  controllerPop,
   compact = false,
 }: {
   mitigation: Mitigation
   speaker?: SpeakerInventoryEvidence
+  /** This controller's POP; the speaker inventory is compared only with rows on it. */
+  controllerPop?: string | null
   compact?: boolean
 }) {
-  const rungs = buildEvidenceLadder(mitigation, { speaker })
+  const rungs = buildEvidenceLadder(mitigation, { speaker, controllerPop })
 
   if (compact) {
     return (
@@ -378,6 +484,7 @@ export function EvidenceLadder({
           <li key={rung.id} data-rung={rung.id} data-state={rung.state} title={`${rung.label}: ${displayState(rung)} — ${rung.detail}`} className="inline-flex items-center gap-1">
             <span className="text-muted-foreground">{rung.shortLabel}:</span>
             <StatusPill tone={STATE_TONE[rung.state]}>{displayState(rung)}</StatusPill>
+            <span className="sr-only">{`${rung.label}: ${rung.detail}`}</span>
           </li>
         ))}
       </ol>

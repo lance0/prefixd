@@ -1144,27 +1144,20 @@ async fn cli_withdraw_prints_json_answer_and_preserves_exit_codes() {
     assert!(!stderr.contains("raw-server-detail"), "{stderr}");
 }
 
-#[tokio::test]
-async fn cli_human_status_list_and_get_say_sent_to_router_not_confirmed() {
-    const ID: &str = "7f72a903-63d1-4a4a-a5db-0517e0a7df1d";
-    const WORDING: &str = "(sent to the router; not confirmed by the router)";
+async fn serve_fixture(app: Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (api, server)
+}
+
+fn status_fixture(mode: &str, active: serde_json::Value) -> Router {
     let health = serde_json::json!({
-        "status": "healthy", "bgp_sessions": {}, "active_mitigations": 1,
+        "status": "healthy", "bgp_sessions": {}, "active_mitigations": active,
         "database": "connected", "gobgp": { "status": "connected" }
     });
-    let settings = serde_json::json!({ "settings": { "mode": "enforced" } });
-    let mitigation = serde_json::json!({
-        "mitigation_id": ID, "status": "active", "customer_id": null,
-        "victim_ip": "203.0.113.10", "dst_prefix": "203.0.113.10/32",
-        "vector": "udp_flood", "action_type": "discard", "rate_bps": null,
-        "created_at": "2026-01-18T10:30:00Z", "expires_at": "2026-01-18T11:30:00Z",
-        "scope_hash": "scope"
-    });
-    let mitigation_detail = mitigation.clone();
-    let list = serde_json::json!({
-        "mitigations": [mitigation], "count": 1, "next_cursor": null, "has_more": false
-    });
-    let app = Router::new()
+    let settings = serde_json::json!({ "settings": { "mode": mode } });
+    Router::new()
         .route(
             "/v1/health/detail",
             get(move || async move { Json(health) }),
@@ -1173,69 +1166,154 @@ async fn cli_human_status_list_and_get_say_sent_to_router_not_confirmed() {
             "/v1/config/settings",
             get(move || async move { Json(settings) }),
         )
+}
+
+/// `prefixdctl -f json mitigations get` output for the enforced fixture row,
+/// byte-identical to the output before the human intent note existed.
+const ENFORCED_GET_JSON: &str = r#"{
+  "mitigation_id": "7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
+  "status": "active",
+  "customer_id": null,
+  "victim_ip": "203.0.113.10",
+  "dst_prefix": "203.0.113.10/32",
+  "vector": "udp_flood",
+  "action_type": "discard",
+  "rate_bps": null,
+  "protocol": null,
+  "dst_ports": [],
+  "src_prefix": null,
+  "src_ports": [],
+  "fragment": null,
+  "packet_length": null,
+  "created_at": "2026-01-18T10:30:00Z",
+  "expires_at": "2026-01-18T11:30:00Z",
+  "scope_hash": "scope"
+}"#;
+
+#[tokio::test]
+async fn cli_human_output_claims_stored_intent_never_delivery() {
+    const ENFORCED: &str = "7f72a903-63d1-4a4a-a5db-0517e0a7df1d";
+    const DRY_RUN: &str = "01936b8e-7c4d-7000-8000-000000000002";
+    const INTENT: &str = "active intent; not confirmed by the router";
+    const DRY: &str = "dry run; nothing sent";
+    let row = |id: &str, origin_mode: &str| {
+        serde_json::json!({
+            "mitigation_id": id, "status": "active", "customer_id": null,
+            "victim_ip": "203.0.113.10", "dst_prefix": "203.0.113.10/32",
+            "vector": "udp_flood", "action_type": "discard", "rate_bps": null,
+            "origin_mode": origin_mode,
+            "created_at": "2026-01-18T10:30:00Z", "expires_at": "2026-01-18T11:30:00Z",
+            "scope_hash": "scope"
+        })
+    };
+    let (enforced, dry_run) = (row(ENFORCED, "enforced"), row(DRY_RUN, "dry-run"));
+    let list = serde_json::json!({
+        "mitigations": [enforced, dry_run], "count": 2, "next_cursor": null, "has_more": false
+    });
+    let dry_list = serde_json::json!({
+        "mitigations": [dry_run], "count": 1, "next_cursor": null, "has_more": false
+    });
+    let (enforced_detail, dry_run_detail) = (enforced.clone(), dry_run.clone());
+    let app = status_fixture("enforced", serde_json::json!(1))
         .route("/v1/mitigations", get(move || async move { Json(list) }))
         .route(
-            &format!("/v1/mitigations/{ID}"),
-            get(move || async move { Json(mitigation_detail) }),
+            &format!("/v1/mitigations/{ENFORCED}"),
+            get(move || async move { Json(enforced_detail) }),
+        )
+        .route(
+            &format!("/v1/mitigations/{DRY_RUN}"),
+            get(move || async move { Json(dry_run_detail) }),
         );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (api, server) = serve_fixture(app).await;
 
-    async fn run(api: &str, args: &[&str]) -> (Option<i32>, String, String) {
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
-                .args(["--api", api, "--token", "wording-test-token"])
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        (
-            output.status.code(),
-            String::from_utf8(output.stdout).unwrap(),
-            String::from_utf8(output.stderr).unwrap(),
-        )
-    }
-
-    let (code, stdout, stderr) = run(&api, &["status"]).await;
+    let (code, stdout, stderr) = run_cli(&api, &["status"]).await;
     assert_eq!(code, Some(0), "{stderr}");
     assert!(
-        stdout.contains(&format!("Active Mitigations: 1 {WORDING}")),
+        stdout.contains(&format!("Active Mitigations: 1 ({INTENT})\n")),
         "{stdout}"
     );
 
-    let (code, stdout, stderr) = run(&api, &["mitigations", "list"]).await;
+    let (code, stdout, stderr) = run_cli(&api, &["mitigations", "list"]).await;
     assert_eq!(code, Some(0), "{stderr}");
-    assert!(stdout.contains(&format!("active {WORDING}")), "{stdout}");
+    let enforced_line = stdout.lines().find(|l| l.starts_with(ENFORCED)).unwrap();
+    let dry_run_line = stdout.lines().find(|l| l.starts_with(DRY_RUN)).unwrap();
+    assert!(enforced_line.contains("  active*     "), "{stdout}");
+    assert!(dry_run_line.contains("  active+     "), "{stdout}");
+    assert_eq!(stdout.matches(INTENT).count(), 1, "{stdout}");
+    assert_eq!(stdout.matches(DRY).count(), 1, "{stdout}");
+    assert!(
+        stdout.contains(&format!("\n* {INTENT}\n+ {DRY}\n")),
+        "{stdout}"
+    );
+    assert!(stdout.lines().all(|l| l.chars().count() <= 150), "{stdout}");
 
-    let (code, stdout, stderr) = run(&api, &["mitigations", "get", ID]).await;
+    let (code, stdout, stderr) = run_cli(&api, &["mitigations", "get", ENFORCED]).await;
     assert_eq!(code, Some(0), "{stderr}");
     assert!(
-        stdout.contains(&format!("Status:         active {WORDING}")),
+        stdout.contains(&format!("Status:         active ({INTENT})\n")),
+        "{stdout}"
+    );
+
+    let (code, stdout, stderr) = run_cli(&api, &["mitigations", "get", DRY_RUN]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains(&format!("Status:         active ({DRY})\n")),
         "{stdout}"
     );
 
     for args in [
-        vec!["--format", "json", "mitigations", "list"],
-        vec!["--format", "json", "mitigations", "get", ID],
+        &["status"][..],
+        &["mitigations", "list"],
+        &["mitigations", "get", ENFORCED],
     ] {
-        let (code, stdout, stderr) = run(&api, &args).await;
+        let (code, stdout, stderr) = run_cli(&api, args).await;
         assert_eq!(code, Some(0), "{args:?}: {stderr}");
-        assert!(!stdout.contains("not confirmed by the router"), "{stdout}");
-        let printed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-        let status = if printed.is_array() {
-            printed[0]["status"].clone()
-        } else {
-            printed["status"].clone()
-        };
-        assert_eq!(status, "active", "{stdout}");
+        assert!(!stdout.to_lowercase().contains("sent to"), "{stdout}");
     }
 
+    let (code, stdout, stderr) =
+        run_cli(&api, &["--format", "json", "mitigations", "get", ENFORCED]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(stdout, format!("{ENFORCED_GET_JSON}\n"));
+
+    let (code, stdout, stderr) = run_cli(&api, &["--format", "json", "mitigations", "list"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        !stdout.contains(INTENT) && !stdout.contains(DRY),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("origin_mode"), "{stdout}");
     server.abort();
     let _ = server.await;
+
+    // A dry-run-only list prints only the dry-run footer.
+    let app = status_fixture("enforced", serde_json::json!(1)).route(
+        "/v1/mitigations",
+        get(move || async move { Json(dry_list) }),
+    );
+    let (api, server) = serve_fixture(app).await;
+    let (code, stdout, stderr) = run_cli(&api, &["mitigations", "list"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(!stdout.contains(INTENT), "{stdout}");
+    assert!(stdout.contains(&format!("\n+ {DRY}\n")), "{stdout}");
+    server.abort();
+    let _ = server.await;
+
+    // Dry-run mode and an unavailable count print no note.
+    for (mode, active, expected) in [
+        ("dry-run", serde_json::json!(1), "Active Mitigations: 1\n"),
+        (
+            "enforced",
+            serde_json::Value::Null,
+            "Active Mitigations: unavailable\n",
+        ),
+    ] {
+        let (api, server) = serve_fixture(status_fixture(mode, active)).await;
+        let (code, stdout, stderr) = run_cli(&api, &["status"]).await;
+        assert_eq!(code, Some(0), "{stderr}");
+        assert!(stdout.contains(expected), "{mode}: {stdout}");
+        assert!(!stdout.contains(INTENT), "{mode}: {stdout}");
+        server.abort();
+        let _ = server.await;
+    }
 }

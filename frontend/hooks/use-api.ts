@@ -65,11 +65,22 @@ export function useStats() {
   )
 }
 
-export function useSpeakerRoutes() {
+/** The evidence ladder passes a slower interval; the inventory view keeps the default. */
+export function useSpeakerRoutes(refreshInterval = REFRESH_INTERVAL) {
   return useSWR("speaker-routes", api.getSpeakerRoutes, {
-    refreshInterval: REFRESH_INTERVAL,
+    refreshInterval,
     revalidateOnFocus: true,
   })
+}
+
+/**
+ * This controller's POP, from the health snapshot the top bar already polls.
+ * Unknown while loading or after a failed read.
+ */
+export function useControllerPop(): string | undefined {
+  const { data, error } = useSWR("health-detail", fetchHealthDetailSnapshot)
+
+  return error ? undefined : data?.pop
 }
 
 /** `null` fetches nothing, for a query that depends on data still loading. */

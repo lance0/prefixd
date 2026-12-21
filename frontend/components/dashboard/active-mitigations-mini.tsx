@@ -22,6 +22,7 @@ interface ActiveMitigationsMiniProps {
   hasMore?: boolean
   onRetry?: () => void
   speakerEvidence?: SpeakerInventoryEvidence
+  controllerPop?: string | null
 }
 
 export { formatTimeRemaining }
@@ -32,7 +33,7 @@ export function formatSourceCount(value?: number): string {
     : "Sources unavailable"
 }
 
-export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, hasMore, onRetry, speakerEvidence }: ActiveMitigationsMiniProps) {
+export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, hasMore, onRetry, speakerEvidence, controllerPop }: ActiveMitigationsMiniProps) {
   const { formatTime } = useTimeFormat()
   const [now, setNow] = useState<number | null>(null)
   useEffect(() => {
@@ -92,7 +93,7 @@ export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, 
                         dst {compactDestinationPorts(m.dst_ports)}
                       </span>
                     )}
-                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">{m.pop} · {m.status}{mitigationRouterNote(m.status) ? ` — ${mitigationRouterNote(m.status)}` : ""}<OriginTag origin={m.origin_mode} /><WithdrawalPendingPill pending={m.withdrawal_pending} now={now ?? Date.now()} /></div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">{m.pop} · {m.status}{mitigationRouterNote(m) ? ` — ${mitigationRouterNote(m)}` : ""}<OriginTag origin={m.origin_mode} /><WithdrawalPendingPill pending={m.withdrawal_pending} now={now ?? Date.now()} /></div>
                   </td>
                   <td className="px-4 align-top xl:py-4"><span className="mb-1 block text-xs text-muted-foreground xl:hidden">Action</span><ActionBadge actionType={m.action_type} rateBps={m.rate_bps} dscp={m.dscp} /></td>
                   <td className="col-span-2 row-start-2 px-4 align-top xl:w-1/3 xl:py-4">
@@ -100,7 +101,7 @@ export function ActiveMitigationsMini({ mitigations, limit = 8, loading, error, 
                     <p className="mt-1 line-clamp-2 text-muted-foreground text-pretty">{m.reason.trim() || "Reason unavailable"}</p>
                     <div className="mt-1 text-xs text-muted-foreground tabular-nums">{formatSourceCount(m.correlation?.source_count)} · Confidence: {formatConfidence(m.correlation?.derived_confidence)}</div>
                   </td>
-                  <td className="px-4 align-top xl:py-4"><span className="mb-1 block text-xs text-muted-foreground xl:hidden">Evidence</span><EvidenceLadder mitigation={m} speaker={speakerEvidence} compact /></td>
+                  <td className="px-4 align-top xl:py-4"><span className="mb-1 block text-xs text-muted-foreground xl:hidden">Evidence</span><EvidenceLadder mitigation={m} speaker={speakerEvidence} controllerPop={controllerPop} compact /></td>
                   <td className="col-span-2 px-4 align-top xl:py-4">
                     <span className="mb-1 block text-xs text-muted-foreground xl:hidden">Expires</span>
                     <div className="font-medium tabular-nums">{now === null ? "Calculating…" : formatTimeRemaining(m.expires_at, now)}</div>
