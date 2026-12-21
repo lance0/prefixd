@@ -1649,9 +1649,9 @@ impl IncidentOrder {
     }
 
     fn retire_target(&self) {
-        // Any change stops already registered triggers. Removal is not a
-        // resolve: a re-added target may trigger again behind the same lock.
-        self.resolved.send_replace(false);
+        // Bump the version to stop registered triggers, but keep the value: a
+        // pending resolve must still stop a trigger after the target returns.
+        self.resolved.send_modify(|_| {});
     }
 }
 
@@ -1686,8 +1686,8 @@ pub struct AlertingService {
     http_client: Option<reqwest::Client>,
     /// One semaphore per configured destination, in configuration order.
     destination_in_flight: Vec<Arc<Semaphore>>,
-    /// Per-destination incident ordering for PagerDuty and Opsgenie.
     targets: Vec<Option<Arc<OrderTarget>>>,
+    /// Per-destination incident ordering for PagerDuty and Opsgenie.
     orders: Arc<Mutex<Orders>>,
     #[cfg(test)]
     opsgenie_base: Option<String>,
@@ -1746,6 +1746,12 @@ impl AlertingService {
             #[cfg(test)]
             notified: Mutex::default(),
         })
+    }
+
+    /// Whether both services publish into one ordering map.
+    #[cfg(test)]
+    pub(crate) fn shares_orders_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.orders, &other.orders)
     }
 
     #[cfg(test)]
@@ -4361,6 +4367,40 @@ mod tests {
         drain_single_destination(&next).await;
         assert!(!hits.try_recv().expect("new trigger suppressed").resolve);
         assert!(hits.try_recv().is_err(), "removed trigger retried");
+        server.abort();
+    }
+
+    // Removing and re-adding a target while a resolve waits behind an
+    // in-flight trigger must not let a later trigger overtake that resolve.
+    #[tokio::test(start_paused = true)]
+    async fn remove_readd_keeps_pending_resolve() {
+        let (base, mut hits, release, server) =
+            mock_server(MockProvider::PagerDuty, MockMode::HoldTrigger).await;
+        let old = provider_service(MockProvider::PagerDuty, &base);
+        old.notify(lifecycle_alert(
+            AlertEventType::MitigationCreated,
+            "pending",
+        ));
+        assert!(!recv_hit(&mut hits).await.resolve);
+        old.notify(lifecycle_alert(
+            AlertEventType::MitigationWithdrawn,
+            "pending",
+        ));
+        let empty = old.reconfigured(AlertingConfig::default());
+        let next = empty.reconfigured(old.config.clone());
+        next.notify(lifecycle_alert(
+            AlertEventType::MitigationCreated,
+            "pending",
+        ));
+        release.add_permits(1);
+        let resolve = recv_hit(&mut hits).await;
+        assert!(resolve.resolve, "trigger overtook the pending resolve");
+        drain_single_destination(&old).await;
+        drain_single_destination(&next).await;
+        assert!(
+            hits.try_recv().is_err(),
+            "trigger sent after the resolve reopened the incident"
+        );
         server.abort();
     }
 

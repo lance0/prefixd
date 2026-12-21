@@ -774,10 +774,13 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
   alerts are handed to alerting in commit order. Reloading or saving alerting
   settings preserves this order even if destinations move or filters change.
   A destination matches by provider, PagerDuty events URL or Opsgenie region,
-  and inline key or environment variable name. Removing or replacing a
-  destination stops pending trigger retries; it does not redirect them or
-  close incidents at the old destination. A request already sent can still
-  arrive after a timeout. Ordering is in memory and resets on controller
-  restart. Chat and generic destinations do not order their messages.
+  and inline key or environment variable name, so rotating an inline key or
+  renaming its environment variable replaces the destination. Removing or
+  replacing a destination stops pending trigger retries; it does not redirect
+  them or close incidents at the old destination. A request already sent can
+  still arrive after a timeout. Ordering is in memory and per process: it
+  resets on controller restart and is not shared between controllers,
+  including on failover to a standby. Chat and generic destinations do not
+  order their messages.
 - **No router evidence.** An alert reports the controller's decision, not that
   a router installed or enforced the rule.
