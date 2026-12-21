@@ -907,6 +907,36 @@ async fn rollback_schema_migration_binding_and_safelist_refusals() {
         f.reset().await;
         f.blocked_urls(&f.t_url, &f.s_url, pair).await;
 
+        // A newer source, with a pause in force: refused in both modes, and
+        // neither database changes.
+        f.reset().await;
+        let newer = MIGRATIONS
+            .iter()
+            .find(|(version, _, _)| *version == 29)
+            .expect("029 migration");
+        apply_migration(&f.s, newer).await;
+        sqlx::query(
+            "INSERT INTO automation_controls (pop, paused, revision, paused_at, paused_by, reason)
+             VALUES ('test-pop', true, 1, now(), 'noc', 'bad detector')
+             ON CONFLICT (pop) DO UPDATE SET paused = true, revision = 1, paused_at = now(),
+                 paused_by = 'noc', reason = 'bad detector'",
+        )
+        .execute(&f.s)
+        .await
+        .expect("pause the newer source");
+        let before = f.snapshot_all().await;
+        for args in [&["rollback"][..], &["rollback", "--commit"]] {
+            let out = f
+                .cli(Some(&f.s_url), Some(&f.t_url), "json", args, &[])
+                .await;
+            assert_blocked_output(&out, pair);
+        }
+        assert_eq!(f.snapshot_all().await, before);
+        sqlx::raw_sql("DROP TABLE automation_controls, automation_paused_events")
+            .execute(&f.s)
+            .await
+            .expect("drop what the baseline restore does not know");
+
         f.reset().await;
         let before = f.snapshot_all().await;
         let out = f

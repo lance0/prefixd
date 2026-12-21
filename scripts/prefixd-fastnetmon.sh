@@ -297,6 +297,16 @@ while true; do
             log "INTENT_RECORDED ($HTTP_CODE, outcome=$OUTCOME): $BODY"
             exit 0
         fi
+        # A pause recorded the first attempt and acted on nothing. That is
+        # final: a resend of this attack ID stays a duplicate after resume.
+        if printf '%s' "$BODY" | jq -es --arg event_id "$EVENT_ID" '
+            length == 1 and (.[0] | type == "object")
+            and .[0].error == ("duplicate event from fastnetmon: " + $event_id)
+            and .[0].event_outcome.outcome == "paused"
+        ' >/dev/null 2>&1; then
+            log "PAUSED ($HTTP_CODE): automatic mitigations were paused at the POP; the ban is recorded and not acted on: $BODY"
+            exit 0
+        fi
     fi
     if [[ ( "$CURL_STATUS" -ne 0 || "$HTTP_CODE" == "408" || "$HTTP_CODE" == "503" ) && "$ATTEMPT" -lt "$EVENT_POST_ATTEMPTS" ]]; then
         log "${API_ACTION^} for $IP not accepted (curl=$CURL_STATUS, http=$HTTP_CODE), attempt $ATTEMPT/$EVENT_POST_ATTEMPTS; retrying in ${EVENT_POST_DELAY_SECONDS}s"

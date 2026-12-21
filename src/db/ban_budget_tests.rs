@@ -929,15 +929,15 @@ async fn ban_admission_and_extension_timeouts_are_retryable_and_keep_the_reserve
 async fn ban_with_a_full_pool_fails_within_the_budget() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let ban = fixture(ban_settings()).await;
-    // Without an event ID the first database call is the ownership read.
+    // Without an event ID the first database call still reads the pause state.
     let mut body = udp_event("unused", "203.0.113.35");
     body.as_object_mut().unwrap().remove("event_id");
     let held = ban.single.begin().await.unwrap();
     let (logs, _capture) = capture_timeouts();
     let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
     assert!(futures_util::poll!(call.as_mut()).is_pending());
-    let owner = ("pending_withdrawals", "read");
-    let (status, answer) = expire(&mut call, SPENDABLE, owner, &logs, held).await;
+    let first = ("find_ban_event_by_external_id", "prepare");
+    let (status, answer) = expire(&mut call, SPENDABLE, first, &logs, held).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     settled(&ban).await;
     assert_eq!(row_counts(&ban.pool).await, (0, 0, 0));
@@ -1459,3 +1459,6 @@ async fn ban_refusal_audits_share_one_limit_after_the_lifecycle_lock() {
     assert_eq!(row_counts(&ban.pool).await.2, before + 3);
     assert_eq!(ban.speaker.all_adds(), 0);
 }
+
+#[path = "pause_tests.rs"]
+mod pause_tests;

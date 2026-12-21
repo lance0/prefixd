@@ -226,7 +226,9 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const pathname = usePathname()
   const searchParams = useSearchParams()
   const mitigateRequested = searchParams.get("mitigate") === "true"
-  const [statusFilters, setStatusFilters] = useState<string[]>(initialSearch && validSearch(initialSearch) ? [] : ["active"])
+  // `?status=all` opens with no status filter, like a deep-link search.
+  const allStatuses = searchParams.get("status") === "all" || (initialSearch && validSearch(initialSearch))
+  const [statusFilters, setStatusFilters] = useState<string[]>(allStatuses ? [] : ["active"])
   const [searchDraft, setSearchDraft] = useState(initialSearch ?? "")
   const [searchQuery, setSearchQuery] = useState(() => validSearch(initialSearch ?? "") ? initialSearch ?? "" : "")
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined])
