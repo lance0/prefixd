@@ -3878,11 +3878,13 @@ alert reports a pause that lasts. `paused_by` and `reason` need the Operator
 role.
 
 `operations` is the active enforced controller's operational incident state for
-this POP. `status` is `ok` when the incident evaluator has completed a step in
-the current fence tenure and no open incident is recorded. It is `degraded`
+this POP. `status` is `ok` when the incident evaluator's latest step in the
+current fence tenure succeeded, no pending-withdrawal degradation is inside its
+30-second confirmation hold, and no open incident is recorded. It is `degraded`
 with an open `incident` (its UUID, POP, active causes and timestamps). It is
-`unknown` when the bounded read fails or times out, or when the evaluator has
-not yet completed a step in this tenure. It is `not_evaluated` on a standby, in
+`unknown` when the bounded read fails or times out, when the evaluator's latest
+step failed or has not run in this tenure, or during that confirmation hold. It
+is `not_evaluated` on a standby, in
 dry-run mode, or before the first reconciliation pass of the current tenure.
 `causes` contains `withdrawal_pending`, `speaker_observation` and/or
 `reconciliation_failing`. `unknown` is never reported as `ok`; an incident is
