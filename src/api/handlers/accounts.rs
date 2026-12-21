@@ -215,7 +215,14 @@ pub async fn login(
         .await
         .map_err(|e| {
             tracing::error!(target: "prefixd::api::handlers", error = %e, "login failed");
-            AppError(PrefixdError::Internal("login failed".into()))
+            // Rotation may have deleted the old session. An encode error is
+            // not an outage.
+            AppError(match e {
+                axum_login::Error::Session(tower_sessions::session::Error::Store(
+                    tower_sessions::session_store::Error::Backend(_),
+                )) => PrefixdError::StorageUnavailable,
+                _ => PrefixdError::Internal("login failed".into()),
+            })
         })?;
 
     clear_login_attempts(&user.operator.username).await;

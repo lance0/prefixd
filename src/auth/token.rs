@@ -340,12 +340,15 @@ pub async fn record_use(
 ) {
     #[cfg(test)]
     stamp_hook::pause(token_id).await;
-    if repo
+    if let Err(error) = repo
         .touch_api_token(token_id, now, now - last_used_interval())
         .await
-        .is_err()
     {
-        tracing::warn!(token = %name, "failed to record API token use");
+        tracing::warn!(
+            token = %name,
+            sqlstate = error.sqlstate().as_deref(),
+            "failed to record API token use"
+        );
     }
 }
 

@@ -213,13 +213,15 @@ impl AuthnBackend for AuthBackend {
             .is_ok()
         {
             // Advisory only. Session persistence still has to succeed.
-            if self
+            if let Err(error) = self
                 .repo
                 .update_operator_last_login(operator.operator_id)
                 .await
-                .is_err()
             {
-                tracing::warn!("failed to update last login time");
+                tracing::warn!(
+                    sqlstate = error.sqlstate().as_deref(),
+                    "failed to update last login time"
+                );
             }
             Ok(Some(operator.into()))
         } else {

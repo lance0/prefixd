@@ -801,6 +801,18 @@ impl PrefixdError {
         }
     }
 
+    /// The SQLSTATE of a database error. Log this where the driver message
+    /// could carry a credential, such as a row in a constraint detail.
+    pub fn sqlstate(&self) -> Option<String> {
+        match self {
+            Self::Database(error) => error
+                .as_database_error()
+                .and_then(|error| error.code())
+                .map(Into::into),
+            _ => None,
+        }
+    }
+
     /// Operator-facing text for API answers. Database driver text stays in the
     /// log; every database failure kind shares one message that does not claim
     /// that nothing was saved.

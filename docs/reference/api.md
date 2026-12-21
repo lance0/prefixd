@@ -36,6 +36,14 @@ browser routes still redirect on failure. A corrupt session record returns
 `500`. Outside password sign-in, a session save failure after a handler ran
 can still return `500`. Do not assume the handler made no changes.
 
+Each session write has three seconds, including pool wait. Idle session
+refreshes and the last-login and token-use timestamps are advisory. Each runs
+only if it can take a connection without queueing and still leave one free;
+otherwise it is skipped and a later request retries. A refresh that is skipped
+or fails keeps the request's original response without a renewed cookie. The
+timestamps get one second each. They can lag without preventing sign-in or
+token use and do not prove a session was saved.
+
 ### API tokens
 
 Detectors, automation and `prefixdctl` authenticate with a named API token in
@@ -3064,11 +3072,6 @@ request is rejected before operator lookup or the username login throttle.
 controller could not read the session or operator. `storage_unavailable`
 means it could not confirm session rotation or save. No new cookie is issued.
 The previous session may already have ended. Check PostgreSQL before retrying.
-
-Each session write has three seconds, including pool wait. If an idle refresh
-fails, the request keeps its original response without a renewed cookie.
-The last-login and token-use timestamps each get one second. They can lag
-without preventing sign-in or token use and do not prove a session was saved.
 
 ### Directory Sign-in
 

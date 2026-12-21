@@ -18,12 +18,14 @@ use crate::{
 };
 
 // axum-login and tower-sessions erase errors into empty 500s. Only a
-// password sign-in is waiting for the session write to complete its work.
-// Never turn an unrelated post-handler 500 into a pre-handler refusal.
+// password sign-in is waiting for the session write to complete its work, and
+// only a failed store write makes its 500 a storage outage. Never turn an
+// unrelated post-handler 500 into a pre-handler refusal.
 enum SessionStatus {
     Unchanged,
     LookupFailed,
     SigningIn(String),
+    SignInWriteFailed,
 }
 
 tokio::task_local! {
@@ -68,14 +70,16 @@ pub(crate) async fn with_session_status(request: impl Future<Output = Response>)
                     )
                     .into_response();
                 }
-                SessionStatus::SigningIn(username) => {
-                    if response.status().is_server_error() {
-                        return crate::api::handlers::AppError(PrefixdError::StorageUnavailable)
-                            .into_response();
-                    }
-                    if response.status().is_success() {
-                        tracing::info!(%username, "login successful");
-                    }
+                // The handler maps its own store errors, so an empty 500 here
+                // is the session layer's final save.
+                SessionStatus::SignInWriteFailed
+                    if response.status() == StatusCode::INTERNAL_SERVER_ERROR =>
+                {
+                    return crate::api::handlers::AppError(PrefixdError::StorageUnavailable)
+                        .into_response();
+                }
+                SessionStatus::SigningIn(username) if response.status().is_success() => {
+                    tracing::info!(%username, "login successful");
                 }
                 _ => {}
             }
@@ -119,8 +123,23 @@ impl BoundedSessionStore {
     }
 }
 
-fn write_failed(_: PrefixdError) -> session_store::Error {
-    // tower-sessions logs the error. A driver error can include the record.
+fn write_failed(error: PrefixdError) -> session_store::Error {
+    // A driver message can include the record and its ID, a credential.
+    tracing::warn!(
+        sqlstate = error.sqlstate().as_deref(),
+        "session write failed"
+    );
+    store_failed()
+}
+
+fn store_failed() -> session_store::Error {
+    let _ = STATUS.try_with(|status| {
+        let current = status.replace(SessionStatus::Unchanged);
+        status.set(match current {
+            SessionStatus::SigningIn(_) => SessionStatus::SignInWriteFailed,
+            other => other,
+        });
+    });
     session_store::Error::Backend("session write failed".into())
 }
 
@@ -163,7 +182,7 @@ impl SessionStore for BoundedSessionStore {
             )
             .await?;
         if !saved {
-            return Err(session_store::Error::Backend("session not saved".into()));
+            return Err(store_failed());
         }
         Ok(())
     }
@@ -197,5 +216,38 @@ impl SessionStore for BoundedSessionStore {
         })
         .await
         .map_err(write_failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn sign_in_500(store_write_failed: bool) -> Response {
+        with_session_status(async move {
+            signing_in("operator".into());
+            if store_write_failed {
+                let _ = store_failed();
+            }
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+        .await
+    }
+
+    /// An encode or serde failure during sign-in stays a 500; only a failed
+    /// store write is a storage outage.
+    #[tokio::test]
+    async fn sign_in_500_is_unavailable_only_after_a_failed_store_write() {
+        assert_eq!(
+            sign_in_500(false).await.status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let failed = sign_in_500(true).await;
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(failed.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "storage_unavailable");
     }
 }

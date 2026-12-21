@@ -1199,7 +1199,29 @@ impl Repository {
         Self::credential_write_on(&mut connection, deadline, write).await
     }
 
-    /// Token stamps supply a spare connection instead of queueing for one.
+    /// An advisory auth write (an idle session refresh, a last-login or
+    /// token-use stamp) takes a connection only if one stays free, like the
+    /// withdrawal sampler, and never queues for a busy pool. Otherwise it is
+    /// skipped with `Ok(None)` and a later request retries, so these writes
+    /// cannot take the slot that admission and withdrawal need.
+    async fn advisory_write<T>(
+        &self,
+        deadline: Instant,
+        write: impl AsyncFnOnce(&mut PgConnection) -> sqlx::Result<T>,
+    ) -> Result<Option<T>> {
+        let Ok(mut connection) =
+            super::withdrawal_backlog::spare_connection(&self.pool, Duration::from_millis(500))
+                .await
+        else {
+            return Ok(None);
+        };
+        let result = Self::credential_write_on(&mut connection, deadline, write).await;
+        // Return the connection before the caller drops any claim, so the
+        // next stamp never overlaps this one's release.
+        connection.return_to_pool().await;
+        result.map(Some)
+    }
+
     /// A client timeout alone would leave PostgreSQL running the statement
     /// while the pool waits to roll back the transaction.
     async fn credential_write_on<T>(
@@ -4133,14 +4155,15 @@ impl RepositoryTrait for Repository {
 
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(1);
-        Self::credential_write(&self.pool, deadline, async |conn| {
+        self.advisory_write(deadline, async |conn| {
             sqlx::query("UPDATE operators SET last_login_at = NOW() WHERE operator_id = $1")
                 .bind(id)
                 .execute(conn)
                 .await?;
             Ok(())
         })
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn update_operator_password(
@@ -4437,9 +4460,10 @@ impl RepositoryTrait for Repository {
         // deleted stays deleted, and one past its expiry is not revived. It
         // uses the database clock, as session cleanup does.
         let deadline = Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
-        Self::credential_write(&self.pool, deadline, async |conn| {
-            sqlx::query_scalar(
-                r#"
+        let left = self
+            .advisory_write(deadline, async |conn| {
+                sqlx::query_scalar(
+                    r#"
             WITH target AS (
                 SELECT LEAST(NOW() + make_interval(secs => $2), $4) AS expiry_date
             )
@@ -4451,15 +4475,16 @@ impl RepositoryTrait for Repository {
               AND s.expiry_date < target.expiry_date - make_interval(secs => $3)
             RETURNING FLOOR(EXTRACT(EPOCH FROM s.expiry_date - NOW()))::BIGINT
             "#,
-            )
-            .bind(session_id)
-            .bind(idle.as_secs_f64())
-            .bind(step.as_secs_f64())
-            .bind(cap)
-            .fetch_optional(conn)
-            .await
-        })
-        .await
+                )
+                .bind(session_id)
+                .bind(idle.as_secs_f64())
+                .bind(step.as_secs_f64())
+                .bind(cap)
+                .fetch_optional(conn)
+                .await
+            })
+            .await?;
+        Ok(left.flatten())
     }
 
     async fn create_api_token(
@@ -4598,20 +4623,11 @@ impl RepositoryTrait for Repository {
         now: DateTime<Utc>,
         stale_before: DateTime<Utc>,
     ) -> Result<()> {
-        // A stamp is advisory. Like the withdrawal sampler, it takes an idle
-        // or newly opened connection only if one stays free, and never queues
-        // for a busy pool, so it cannot take capacity that credential reads
-        // and writers need. Otherwise it is skipped and the next due request
-        // stamps.
+        // Advisory: skipped when no spare connection exists, and the next due
+        // request stamps.
         let deadline = Instant::now() + Duration::from_secs(1);
-        let Ok(mut connection) =
-            super::withdrawal_backlog::spare_connection(&self.pool, Duration::from_millis(500))
-                .await
-        else {
-            return Ok(());
-        };
         // SKIP LOCKED avoids a row wait, not a table lock or a slow UPDATE.
-        let result = Self::credential_write_on(&mut connection, deadline, async |conn| {
+        self.advisory_write(deadline, async |conn| {
             sqlx::query(
                 "UPDATE api_tokens SET last_used_at = $2
              WHERE token_id = (
@@ -4628,11 +4644,8 @@ impl RepositoryTrait for Repository {
             .await?;
             Ok(())
         })
-        .await;
-        // Return the connection before the caller drops the token's claim, so
-        // the next stamp never overlaps this one's release.
-        connection.return_to_pool().await;
-        result
+        .await?;
+        Ok(())
     }
 
     async fn get_notification_preferences(

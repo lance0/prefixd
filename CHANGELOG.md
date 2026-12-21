@@ -19,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prefixd_event_rule_quota_rejections_total` series are now exported from
   startup. Every controller adds `prefixd_build_info`; active controllers add
   quota gauges.
-- **Handle `503` during session restoration.** Keep the session cookie and
-  check PostgreSQL before asking the operator to sign in again.
-- After `503 storage_unavailable` at sign-in, [check the current session before retrying](docs/how-to/upgrading.md#handle-authentication-storage-failures).
+- **Handle `503` during sign-in and session restoration.** Keep the session
+  cookie and check PostgreSQL before asking the operator to sign in again.
+  After `503 storage_unavailable` at sign-in, check the current session before
+  retrying. See [authentication storage failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
 - **API error bodies now carry `code`.** `ErrorResponse` responses add a
   required snake_case `code` (and optional `details`) alongside the existing
   `error`, `retry_after_seconds` and `event_outcome` fields. The change is
@@ -368,6 +369,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sign-in, session and token-stamp writes can run so blocked writes release
   their connections even after the client disconnects. A timeout updating
   `last_login` or `last_used` no longer blocks a valid sign-in or token use.
+  Idle session refreshes and last-login stamps, like token-use stamps, are
+  skipped when the pool has no spare connection, so they cannot take the last
+  slot that admission and withdrawal need.
 - **A stalled controller no longer holds write locks indefinitely between
   statements.** PostgreSQL ends an idle repository write transaction after
   at most five seconds of inactivity, releasing its locks for the next

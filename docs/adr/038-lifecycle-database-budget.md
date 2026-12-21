@@ -143,7 +143,13 @@ It does not bound the whole transaction or change the migration or fence session
 Session writes run outside the lifecycle turn with three seconds per write,
 including checkout and commit. Advisory last-login and token-use stamps get
 one second each; PostgreSQL limits lock waits and active statements even
-when the caller disconnects.
+when the caller disconnects. Credential writes begin with an explicit
+`READ COMMITTED`, read the idle default with `SHOW` and set their limits with
+`set_config`. That query's snapshot is harmless there, because each later
+statement takes its own. Idle session refreshes and the two stamps are
+advisory: each takes a connection only if one stays free, never queues for a
+busy pool, and is skipped otherwise, so it cannot hold the slot that admission
+or withdrawal needs.
 
 ### Withdrawal and partial progress
 
