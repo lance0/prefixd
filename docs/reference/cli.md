@@ -278,9 +278,10 @@ replaces images, changes `.env`, starts containers or connects to PostgreSQL.
 Online verification needs direct HTTPS access to GitHub and Sigstore, and
 to GHCR for signed source images. Proxy variables such as `HTTPS_PROXY` are
 ignored. Use offline verification on a proxy-only host. Online verification
-writes only private temporary files. Each cosign run gets a temporary home, so
-cosign fetches fresh Sigstore TUF metadata on every run and never reads or
-changes `~/.sigstore`, including a custom mirror set there.
+writes only private temporary files. Each run fetches fresh Sigstore TUF
+metadata once with `cosign initialize` in a temporary home, then verifies every
+signature against that trusted root. It never reads or changes `~/.sigstore`,
+including a custom mirror set there.
 
 - The usual API credential goes only to the configured controller's
   `/v1/health/detail` request, without redirects. A 401 or 403 reports
@@ -335,11 +336,20 @@ prefixdctl -f json update verify --to v0.30.0 --from-version 0.29.1 \
 ```
 
 `--bundle-dir` must contain `prefixd-release-manifest.json` and
-`prefixd-release-manifest.sigstore.json`. The verifier only checks that
-`--trusted-root` looks like a Sigstore trusted root; cosign decides whether it
-can use it. Offline, a refusal (7) can also mean cosign could not load the
-supplied root. To check the root, run cosign directly in the bundle directory
-and read its error:
+`prefixd-release-manifest.sigstore.json`. No release or registry request is
+made, and only a loopback controller is queried. For a signed source, put its
+two files under `--bundle-dir` in a subdirectory named for the source tag
+and include that tag in the independent map. Under that subdirectory, supply
+both OCI indexes and the selected platform manifests as `blobs/sha256/<hex>`
+for image comparison. Missing source evidence leaves the image check unknown.
+
+The verifier only checks that `--trusted-root` looks like a Sigstore trusted
+root; cosign decides whether it can use it. Offline, a refusal (7) can also
+mean cosign could not load the supplied root. To check whether cosign can load
+the root, run cosign directly in the bundle directory and read its error. This
+is a diagnostic for the trusted root only. It does not check the release
+workflow claims, the tag or the upgrade path, so it does not verify the
+release:
 
 ```bash
 cosign verify-blob --trusted-root /etc/prefixd/update/trusted_root.json \
@@ -347,12 +357,7 @@ cosign verify-blob --trusted-root /etc/prefixd/update/trusted_root.json \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   --certificate-identity-regexp '^https://github.com/lance0/prefixd/' \
   prefixd-release-manifest.json
-``` No release or registry request is
-made, and only a loopback controller is queried. For a signed source, put its
-two files under `--bundle-dir` in a subdirectory named for the source tag
-and include that tag in the independent map. Under that subdirectory, supply
-both OCI indexes and the selected platform manifests as `blobs/sha256/<hex>`
-for image comparison. Missing source evidence leaves the image check unknown.
+```
 
 A verified path is not permission to replace containers. No current manifest
 qualifies an image-only Compose change, even if no migration is needed.

@@ -42,6 +42,9 @@ pub(crate) struct Args {
     /// Independent JSON object mapping release tags to full source commit IDs
     #[arg(long, requires = "bundle_dir")]
     tags: Option<PathBuf>,
+    /// Online only: the private home `cosign initialize` populated.
+    #[arg(skip)]
+    trust_home: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -211,6 +214,8 @@ struct Evidence {
     bundle: Vec<u8>,
     root: Option<Vec<u8>>,
     commit: Option<String>,
+    // Online: verify with this home's initialized trusted root.
+    home: Option<PathBuf>,
 }
 
 impl Evidence {
@@ -233,8 +238,13 @@ impl Evidence {
                 bundle,
                 root: Some(root),
                 commit,
+                home: None,
             });
         }
+        let home = args
+            .trust_home
+            .clone()
+            .ok_or(Operational("Sigstore trust was not initialized"))?;
         let http = release_http()?;
         let base = format!("https://github.com/{REPO}/releases/download/{tag}");
         let (manifest, bundle) = tokio::try_join!(
@@ -256,6 +266,7 @@ impl Evidence {
             bundle,
             root: None,
             commit,
+            home: Some(home),
         })
     }
 }
@@ -317,14 +328,18 @@ fn versions(args: &Args) -> Result<(), Failure> {
 }
 
 async fn check(
-    args: &Args,
+    args: &mut Args,
     report: &mut Report,
     controller: &crate::Client,
 ) -> Result<(), Failure> {
     versions(args)?;
+    // Lives until the last verification, including the source release.
+    let mut trust = None;
     if args.bundle_dir.is_none() {
-        signature::initialize().await?;
+        let dir = trust.insert(signature::initialize().await?);
+        args.trust_home = Some(signature::home(dir.path()));
     }
+    let args = &*args;
     let manifest = authenticate(args, &args.to, report).await?;
     report.hop = "unlisted";
     let upgrade = hop(&manifest, &args.from_version)?;
@@ -339,9 +354,13 @@ async fn check(
     Ok(())
 }
 
-pub(crate) async fn run(args: Args, format: OutputFormat, controller: &crate::Client) -> ExitCode {
+pub(crate) async fn run(
+    mut args: Args,
+    format: OutputFormat,
+    controller: &crate::Client,
+) -> ExitCode {
     let mut report = Report::new();
-    let (code, status, reason) = match check(&args, &mut report, controller).await {
+    let (code, status, reason) = match check(&mut args, &mut report, controller).await {
         Ok(()) => (
             7,
             "manual only",

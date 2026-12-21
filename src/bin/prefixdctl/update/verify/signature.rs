@@ -1,6 +1,6 @@
 use super::{
     BUNDLE, Command, CommandError, Evidence, Failure, Incomplete, MANIFEST, Operational, Path,
-    REPO, Refused, capture, fs,
+    PathBuf, REPO, Refused, capture, fs,
 };
 
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -23,8 +23,16 @@ fn cosign(home: &Path) -> Command {
     cmd
 }
 
-fn private_home(dir: &Path) -> Result<std::path::PathBuf, Failure> {
-    let home = dir.join("home");
+pub(super) fn home(dir: &Path) -> PathBuf {
+    dir.join("home")
+}
+
+fn trusted_root(home: &Path) -> PathBuf {
+    home.join(".sigstore/root/tuf-repo-cdn.sigstore.dev/targets/trusted_root.json")
+}
+
+fn private_home(dir: &Path) -> Result<PathBuf, Failure> {
+    let home = home(dir);
     fs::create_dir(&home).map_err(|_| Operational("cannot create verification directory"))?;
     Ok(home)
 }
@@ -64,7 +72,7 @@ fn claims(cmd: &mut Command, event: &str, reference: &str, commit: &str) {
     ]);
 }
 
-fn snapshot(dir: &Path, name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, Failure> {
+fn snapshot(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Failure> {
     let file = dir.join(name);
     fs::write(&file, bytes).map_err(|_| Operational("cannot stage release evidence"))?;
     Ok(file)
@@ -87,23 +95,39 @@ async fn check_version(home: &Path) -> Result<(), Failure> {
     require_version(&capture(version).await.map_err(operational)?)
 }
 
-// Once per online command, before any download, so an unreachable TUF
-// repository is incomplete verification (8), not a refusal. Each verify-blob
-// below refreshes TUF metadata again in its own private home.
-pub(super) async fn initialize() -> Result<(), Failure> {
+// Only a clean failure to load trust is incomplete verification.
+fn initialize_failure(error: CommandError) -> Failure {
+    match error {
+        CommandError::Exited(1) => TRUST_UNAVAILABLE,
+        error => operational(error),
+    }
+}
+
+// Once per online command, before any download. Every verify-blob then uses
+// this trusted root and makes no TUF request of its own, so its exit 1 is a
+// signature or claims refusal, never unreachable trust. Keep the returned
+// directory alive until the last verification.
+pub(super) async fn initialize() -> Result<tempfile::TempDir, Failure> {
     let dir = private_dir()?;
     let home = private_home(dir.path())?;
     check_version(&home).await?;
     let mut cmd = cosign(&home);
     cmd.arg("initialize");
-    capture(cmd).await.map_err(|_| TRUST_UNAVAILABLE)?;
-    Ok(())
+    capture(cmd).await.map_err(initialize_failure)?;
+    // A mirror without trusted_root.json falls back to legacy targets.
+    if !trusted_root(&home).is_file() {
+        return Err(TRUST_UNAVAILABLE);
+    }
+    Ok(dir)
 }
 
 pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Result<(), Failure> {
     // Use the same bytes for parsing and verification, even on a mutable mount.
     let dir = private_dir()?;
-    let home = private_home(dir.path())?;
+    let home = match &evidence.home {
+        Some(home) => home.clone(),
+        None => private_home(dir.path())?,
+    };
     if let Some(root) = &evidence.root {
         check_version(&home).await?;
         // Catch a misplaced TUF bootstrap root or malformed file separately.
@@ -124,20 +148,19 @@ pub(super) async fn verify(evidence: &Evidence, tag: &str, commit: &str) -> Resu
     }
     let manifest = snapshot(dir.path(), MANIFEST, &evidence.manifest)?;
     let bundle = snapshot(dir.path(), BUNDLE, &evidence.bundle)?;
-    let root = evidence
-        .root
-        .as_deref()
-        .map(|data| snapshot(dir.path(), "trusted_root.json", data))
-        .transpose()?;
+    let root = match &evidence.root {
+        Some(data) => snapshot(dir.path(), "trusted_root.json", data)?,
+        None => trusted_root(&home),
+    };
     for (event, reference) in [
         ("workflow_run", "refs/heads/main"),
         ("push", &format!("refs/tags/{tag}")),
     ] {
         let mut cmd = cosign(&home);
-        cmd.args(["verify-blob", "--bundle"]).arg(&bundle);
-        if let Some(root) = &root {
-            cmd.arg("--trusted-root").arg(root);
-        }
+        cmd.args(["verify-blob", "--bundle"])
+            .arg(&bundle)
+            .arg("--trusted-root")
+            .arg(&root);
         claims(&mut cmd, event, reference, commit);
         cmd.arg(&manifest);
         match capture(cmd).await {
@@ -165,6 +188,50 @@ mod tests {
         ] {
             assert_eq!(operational(error).outcome().0, 1);
         }
+    }
+
+    #[test]
+    fn only_a_clean_trust_failure_is_incomplete() {
+        assert_eq!(
+            initialize_failure(CommandError::Exited(1)),
+            TRUST_UNAVAILABLE
+        );
+        assert_eq!(initialize_failure(CommandError::Unavailable), REQUIRED);
+        for error in [
+            CommandError::Crashed,
+            CommandError::TimedOut,
+            CommandError::Exited(2),
+            CommandError::Output,
+        ] {
+            assert_eq!(initialize_failure(error).outcome().0, 1);
+        }
+    }
+
+    // A bogus mirror breaks any TUF lookup, so this passes only if every
+    // verify-blob uses the initialized trusted root.
+    #[tokio::test]
+    #[ignore = "requires network and independently installed cosign 3.1.6"]
+    async fn initialized_root_is_the_only_trust_source() {
+        let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/update");
+        let manifest = fs::read(release.join(MANIFEST)).unwrap();
+        let signed = super::super::policy::parse(&manifest, "v0.30.0").unwrap();
+        let trust = initialize().await.unwrap();
+        let home = home(trust.path());
+        fs::write(
+            home.join(".sigstore/root/remote.json"),
+            r#"{"mirror":"https://tuf.example.invalid"}"#,
+        )
+        .unwrap();
+        let evidence = Evidence {
+            manifest,
+            bundle: fs::read(release.join(BUNDLE)).unwrap(),
+            root: None,
+            commit: None,
+            home: Some(home),
+        };
+        verify(&evidence, "v0.30.0", &signed.release.commit)
+            .await
+            .unwrap();
     }
 
     #[test]
