@@ -35,10 +35,14 @@ export function UserMenu() {
   const [isLoggingOut, setIsLoggingOut] = useState(false)
   const [showPrefs, setShowPrefs] = useState(false)
   const preferencesTrigger = useRef<HTMLButtonElement | null>(null)
+  // One sign-out at a time, so a late failure cannot raise the error after a success.
+  const loggingOut = useRef(false)
 
   const namedOperator = !authLoading && !healthLoading && health && health.auth_mode !== "none" ? operator : null
 
   const handleLogout = async () => {
+    if (loggingOut.current) return
+    loggingOut.current = true
     setIsLoggingOut(true)
 
     try {
@@ -51,9 +55,18 @@ export function UserMenu() {
         id: LOGOUT_FAILED_TOAST,
         description: "You are still signed in. Retry before you leave this console.",
         duration: Infinity,
-        action: { label: "Retry", onClick: () => void handleLogout() },
+        action: {
+          label: "Retry",
+          onClick: (event) => {
+            // Sonner removes the toast after an action unless prevented; a fast failure reuses this id.
+            event.preventDefault()
+            void handleLogout()
+          },
+        },
+        cancel: { label: "Dismiss", onClick: () => {} },
       })
     } finally {
+      loggingOut.current = false
       setIsLoggingOut(false)
     }
   }

@@ -1,5 +1,5 @@
 import { act } from "react"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import { fireEvent, screen, waitFor } from "@testing-library/react"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
 import { RequireAuth } from "@/components/require-auth"
@@ -137,6 +137,31 @@ describe("operator menu authentication mode", () => {
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/login"))
     expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
     await waitFor(() => expect(screen.queryByText("Sign-out did not finish")).not.toBeInTheDocument())
+  })
+
+  it("keeps the error when a retry fails fast", async () => {
+    session({ mode: "credentials" })
+    controller.route("POST", "/v1/auth/logout", () => failure(502, "bad gateway"))
+    const { router } = renderApp(<TimeZoneProvider><UserMenu /></TimeZoneProvider>)
+    await openMenu()
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out" }))
+    const retry = await screen.findByRole("button", { name: "Retry" })
+
+    vi.useFakeTimers()
+
+    try {
+      fireEvent.click(retry)
+      await act(() => vi.advanceTimersByTimeAsync(0))
+      expect(controller.calls("POST", "/v1/auth/logout")).toHaveLength(2)
+      // Past sonner's 200 ms removal delay.
+      await act(() => vi.advanceTimersByTimeAsync(1000))
+    } finally {
+      vi.useRealTimers()
+    }
+
+    expect(screen.getByText("Sign-out did not finish")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Dismiss" })).toBeInTheDocument()
+    expect(router.push).not.toHaveBeenCalled()
   })
 
   it("restores focus to the named menu after closing preferences", async () => {

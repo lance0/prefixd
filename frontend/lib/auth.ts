@@ -55,7 +55,7 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
   return { id: data.operator_id, username: data.username, role: data.role }
 }
 
-/** Ends the server session. Throws unless the server confirms it, or answers 401 because the session is already gone. */
+/** Ends the server session. Throws unless the server confirms it. A 401 is treated as already signed out. */
 export async function logout(): Promise<void> {
   const res = await fetch(`${API_BASE}/v1/auth/logout`, {
     method: "POST",
