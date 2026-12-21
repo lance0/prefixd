@@ -40,7 +40,7 @@ import { downloadCsv } from "@/lib/csv"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
 import { FlowSpecRuleDialog } from "@/components/dashboard/flowspec-rule-dialog"
-import { describeMatch } from "@/components/dashboard/flowspec-preview"
+import { describeMatch, destinationPortTitle } from "@/components/dashboard/flowspec-preview"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatBps, formatRelative, formatTimeRemaining } from "@/lib/format"
@@ -325,11 +325,12 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
 
     try {
       const matching = await getAllMitigations(filters)
-      const headers = ["mitigation_id", "status", "victim_ip", "dst_prefix", "src_prefix", "vector", "action_type", "customer_id", "created_at", "expires_at", "routing_scope", "dscp"]
+      const headers = ["mitigation_id", "status", "victim_ip", "dst_prefix", "src_prefix", "vector", "action_type", "customer_id", "created_at", "expires_at", "routing_scope", "dscp", "dst_ports", "src_ports"]
 
       const rows = matching.map((m) => [
         m.mitigation_id, m.status, m.victim_ip, m.dst_prefix, m.src_prefix ?? "", m.vector, m.action_type,
         m.customer_id ?? "", m.created_at, m.expires_at, formatRoutingScope(m.vpn_scope), m.dscp?.toString() ?? "",
+        m.dst_ports.join(" "), m.src_ports?.join(" ") ?? "",
       ])
 
       downloadCsv(`mitigations-${new Date().toISOString().slice(0, 10)}.csv`, headers, rows)
@@ -1000,7 +1001,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                   const live = liveMitigationStatus(mitigation.status)
                   const remaining = Date.parse(mitigation.expires_at) - now
                   const vector = mitigation.vector.replace(/_/g, " ")
-                  const match = describeMatch(mitigation)
+                  const match = describeMatch(mitigation, "compact")
+                  const portTitle = destinationPortTitle(mitigation.dst_ports)
                   const isSelectable = live && withdrawalState(mitigation) === "none"
 
                   return (
@@ -1030,7 +1032,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                           {mitigation.victim_ip}
                         </Link>
                         <span className="mt-0.5 block break-words font-mono text-xs text-muted-foreground">{formatRoutingScope(mitigation.vpn_scope)}</span>
-                        <span className="mt-0.5 block text-xs text-muted-foreground md:hidden">
+                        <span title={portTitle} className="mt-0.5 block whitespace-normal text-xs text-muted-foreground md:hidden">
                           {vector} · {match} · created {formatRelative(mitigation.created_at, now)}
                         </span>
                       </TableCell>
@@ -1046,7 +1048,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                         <ActionBadge actionType={mitigation.action_type} rateBps={mitigation.rate_bps} dscp={mitigation.dscp} />
                       </TableCell>
                       <TableCell className="hidden text-muted-foreground md:table-cell">{vector}</TableCell>
-                      <TableCell className="hidden max-w-56 whitespace-normal break-words text-muted-foreground md:table-cell">{match}</TableCell>
+                      <TableCell title={portTitle} className="hidden max-w-56 whitespace-normal break-words text-muted-foreground md:table-cell">{match}</TableCell>
                       <TableCell className="hidden text-muted-foreground tabular-nums md:table-cell">
                         <time dateTime={mitigation.created_at} title={formatTime(mitigation.created_at, now)}>
                           {formatRelative(mitigation.created_at, now)}
