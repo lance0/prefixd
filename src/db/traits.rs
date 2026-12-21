@@ -222,7 +222,7 @@ pub trait RepositoryTrait: Send + Sync {
 
     /// Bound read-only preparation's mitigation lookup, ownership inventory,
     /// live victim/source selection, unban replay lookup, pending-withdrawal,
-    /// safelist, global active count and FlowSpec quota/rate reads by an absolute
+    /// safelist, health counts, schema version and FlowSpec quota/rate reads by an absolute
     /// deadline. The implementation must bound server work and must not hand
     /// cancelled work, open transactions or changed session settings to later pool
     /// users; it should reuse pooled connections. Other reads and all mutations are outside
@@ -520,15 +520,14 @@ pub trait RepositoryTrait: Send + Sync {
     async fn count_active_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_by_pop(&self, pop: &str) -> Result<u32>;
     async fn count_active_global(&self) -> Result<u32>;
-    /// One bounded read for health: active rows and active non-dry-run rows
-    /// for this POP.
-    async fn count_active_health(&self, _pop: &str) -> Result<ActiveMitigationCounts> {
-        let total = self.count_active_global().await?;
-        Ok(ActiveMitigationCounts {
-            total,
-            non_dry_run: total,
-        })
-    }
+    /// Health reads on one connection: the highest recorded migration (None
+    /// for an empty ledger) first, then active rows and active non-dry-run
+    /// rows for this POP. Each inner read fails on its own; the outer error
+    /// means neither ran.
+    async fn read_health(
+        &self,
+        pop: &str,
+    ) -> Result<(Result<Option<i32>>, Result<ActiveMitigationCounts>)>;
     /// Active FlowSpec rows only, for preflight; admission rechecks under its lock.
     async fn count_active_flowspec_by_customer(&self, customer_id: &str) -> Result<u32>;
     async fn count_active_flowspec_by_pop(&self, pop: &str) -> Result<u32>;

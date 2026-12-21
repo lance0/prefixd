@@ -514,6 +514,8 @@ struct HealthResponse {
     bgp_sessions: std::collections::HashMap<String, String>,
     active_mitigations: Option<u32>,
     database: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    schema: Option<SchemaHealth>,
     gobgp: ComponentHealth,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     speaker: Option<SpeakerHealth>,
@@ -532,6 +534,12 @@ struct HealthResponse {
     /// Absent from controllers that predate the pause (ADR 039).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     automation: Option<AutomationHealth>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SchemaHealth {
+    applied: Option<i32>,
+    expected: i32,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1663,6 +1671,12 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 "○"
             };
             println!("  {} Database: {}", db_indicator, health.database);
+            if let Some(schema) = &health.schema {
+                let applied = schema
+                    .applied
+                    .map_or_else(|| "unknown".into(), |v| v.to_string());
+                println!("  Schema: applied {applied}, expected {}", schema.expected);
+            }
             let peer_indicator = if health.gobgp.status == "connected" {
                 "●"
             } else {
@@ -3191,11 +3205,10 @@ mod tests {
 
     #[test]
     fn manual_preview_warning_is_optional_text() {
+        let warning = "Address 198.51.100.10 belongs to no customer in the inventory.";
         assert_eq!(
-            manual_preview_warning(
-                &serde_json::json!({"warning": "Address belongs to no customer"})
-            ),
-            Some("Address belongs to no customer")
+            manual_preview_warning(&serde_json::json!({"warning": warning})),
+            Some(warning)
         );
         assert_eq!(manual_preview_warning(&serde_json::json!({})), None);
         assert_eq!(

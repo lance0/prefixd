@@ -88,6 +88,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself. Health detail and `prefixdctl status` show the pause, the Events page
   shows paused bans and can filter them, `prefixd_automation_paused` reports it,
   and a new alert fires after 30 minutes.
+- **[Check the running schema version](docs/how-to/upgrading.md#check-the-running-schema-version).**
+  Authenticated health detail and `prefixdctl status` report the applied and
+  expected migration versions, including on standby. A mismatch or unknown
+  applied version degrades active health without changing readiness.
 - **Warn when a manual rule protects an unowned address.** Manual FlowSpec
   previews, global and VPN-scoped, add an optional `warning` when a single
   destination address belongs to no customer; creation still succeeds and its
@@ -132,6 +136,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Unowned-address warnings no longer promise creation.** The manual preview
+  warning now says only that the address belongs to no customer in the
+  inventory, and a refused preview offers no `Create anyway` confirmation.
+  Editing the form clears a pending confirmation, and a global preview that
+  stops after ownership is known says admission checks could not finish.
 - **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
   The new `reason` gives the group's value and minimum for each unmet threshold
   and says when the detector sent no confidence. HTTP codes have not changed.

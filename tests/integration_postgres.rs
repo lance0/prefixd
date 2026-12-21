@@ -10,6 +10,119 @@ use prefixd::clock::Clock;
 use prefixd::domain::MitigationStatus;
 
 #[tokio::test]
+async fn schema_health_tracks_live_migrations_on_active_and_standby() {
+    use prefixd::db::migrate::LATEST_VERSION;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    async fn get(app: &axum::Router, path: &str, status: StatusCode) -> Value {
+        let response = app
+            .clone()
+            .oneshot(Request::get(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        for private in ["postgres://", "schema-canary", "localhost", "127.0.0.1"] {
+            assert!(
+                !text.contains(private),
+                "health leaked connection information"
+            );
+        }
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    let ctx = TestContext::new().await;
+    let active = ctx.router().await;
+    let mut settings = common::test_settings();
+    settings.storage.connection_string = "postgres://schema-canary:secret@localhost/db".into();
+    let standby = prefixd::AppState::new(
+        settings,
+        common::test_inventory(),
+        common::test_playbooks(),
+        ctx.repo.clone(),
+        Arc::new(prefixd::bgp::MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap()
+    .with_fence(Arc::new(prefixd::fence::ControllerFence::new(false)))
+    .unwrap();
+    let standby = prefixd::api::create_test_router(standby);
+    let detail = "/v1/health/detail";
+    let initial = get(&active, detail, StatusCode::OK).await;
+    assert_eq!(
+        initial["schema"],
+        json!({"applied": LATEST_VERSION, "expected": LATEST_VERSION})
+    );
+    assert_eq!(initial["status"], "healthy");
+
+    // Same running processes throughout: neither the binary constant nor a
+    // startup snapshot can report a later migration or a restored ledger.
+    sqlx::query("DELETE FROM schema_migrations WHERE version = $1")
+        .bind(LATEST_VERSION)
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    for applied in [LATEST_VERSION - 1, LATEST_VERSION + 1] {
+        if applied > LATEST_VERSION {
+            sqlx::query("INSERT INTO schema_migrations(version,name) VALUES ($1,'schema-canary')")
+                .bind(applied)
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+        }
+        for (app, status, ready) in [
+            (&active, "degraded", StatusCode::OK),
+            (&standby, "standby", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let health = get(app, detail, StatusCode::OK).await;
+            assert_eq!(
+                health["schema"],
+                json!({"applied":applied,"expected":LATEST_VERSION})
+            );
+            assert_eq!(health["status"], status);
+            if status == "standby" {
+                assert_eq!(health["reasons"], json!([]));
+            } else {
+                assert_eq!(health["reasons"][0]["code"], "schema_mismatch");
+            }
+            assert!(
+                get(app, "/v1/health", StatusCode::OK)
+                    .await
+                    .get("schema")
+                    .is_none()
+            );
+            assert!(get(app, "/v1/ready", ready).await.get("schema").is_none());
+        }
+    }
+
+    sqlx::query("DELETE FROM schema_migrations")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    let empty = get(&active, detail, StatusCode::OK).await;
+    assert_eq!(
+        empty["schema"],
+        json!({"applied":null,"expected":LATEST_VERSION})
+    );
+    assert_eq!(empty["reasons"][0]["code"], "schema_unavailable");
+
+    // Force a real query failure whose diagnostic includes private material.
+    sqlx::raw_sql("ALTER TABLE schema_migrations RENAME TO hidden_ledger;
+        CREATE VIEW schema_migrations AS SELECT current_setting('prefixd.schema-canary')::integer AS version")
+        .execute(&ctx.pool).await.unwrap();
+    let failed = get(&active, detail, StatusCode::OK).await;
+    assert_eq!(failed["schema"], empty["schema"]);
+    assert_eq!(failed["status"], "degraded");
+    assert_eq!(failed["reasons"][0]["code"], "schema_unavailable");
+    assert_eq!(failed["database"], "connected");
+    assert_eq!(failed["active_mitigations"], 0);
+}
+
+#[tokio::test]
 async fn test_safelist_prefix_overlap_postgres_mock_parity() {
     use prefixd::db::{MockRepository, RepositoryTrait};
     use std::sync::Arc;

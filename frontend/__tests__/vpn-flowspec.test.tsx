@@ -106,7 +106,7 @@ describe("VPN admission boundary", () => {
   }
 
   it("requires confirmation for a direct VPN submit with an ownership warning", async () => {
-    const warning = "Address 203.0.113.10 belongs to no customer in the inventory; the rule can still be created."
+    const warning = "Address 203.0.113.10 belongs to no customer in the inventory."
     const admitted = preview()
 
     if (!(admitted instanceof Object) || Array.isArray(admitted)) throw new Error("fixture")

@@ -169,6 +169,9 @@ pub struct MockRepository {
     pub fail_active_reads: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub(crate) stall_active_count: std::sync::atomic::AtomicBool,
+    /// Highest migration the health read reports.
+    #[cfg(test)]
+    pub applied_schema: Mutex<Option<i32>>,
     /// Delay the health active-mitigation count read for a peer-time test.
     #[cfg(test)]
     pub health_count_delay: Mutex<std::time::Duration>,
@@ -499,6 +502,8 @@ impl MockRepository {
             fail_token_reads: Default::default(),
             #[cfg(test)]
             lookup_delay: Default::default(),
+            #[cfg(test)]
+            applied_schema: Mutex::new(Some(super::migrate::LATEST_VERSION)),
             #[cfg(test)]
             health_count_delay: Default::default(),
             #[cfg(test)]
@@ -2512,7 +2517,10 @@ impl RepositoryTrait for MockRepository {
             .count() as u32)
     }
 
-    async fn count_active_health(&self, pop: &str) -> Result<super::ActiveMitigationCounts> {
+    async fn read_health(
+        &self,
+        pop: &str,
+    ) -> Result<(Result<Option<i32>>, Result<super::ActiveMitigationCounts>)> {
         #[cfg(test)]
         if self
             .stall_active_count
@@ -2534,10 +2542,17 @@ impl RepositoryTrait for MockRepository {
             .iter()
             .filter(|m| m.is_active() && m.pop == pop && !m.is_dry_run_origin())
             .count();
-        Ok(super::ActiveMitigationCounts {
-            total: u32::try_from(total).unwrap_or(u32::MAX),
-            non_dry_run: u32::try_from(non_dry_run).unwrap_or(u32::MAX),
-        })
+        #[cfg(test)]
+        let applied = *self.applied_schema.lock().unwrap();
+        #[cfg(not(test))]
+        let applied = Some(super::migrate::LATEST_VERSION);
+        Ok((
+            Ok(applied),
+            Ok(super::ActiveMitigationCounts {
+                total: u32::try_from(total).unwrap_or(u32::MAX),
+                non_dry_run: u32::try_from(non_dry_run).unwrap_or(u32::MAX),
+            }),
+        ))
     }
 
     async fn count_active_global(&self) -> Result<u32> {

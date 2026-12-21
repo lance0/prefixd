@@ -171,6 +171,7 @@ prefixdctl status
 #
 # Components:
 #   ● Database: connected
+#   Schema: applied 28, expected 28
 #   ● Peer observation: connected
 #   Pending withdrawals: 1 (oldest: 1m ago)
 #   Automatic mitigations: active
@@ -194,6 +195,12 @@ queue prints `0 (oldest: none)`.
 reason if your role can read them, or `unknown` when the state could not be
 read. It is absent with a controller that predates the pause. Pause and resume
 through the [API](api.md#automation-pause).
+
+`Schema` compares the highest migration recorded in PostgreSQL with the
+version the running controller expects, not the CLI's version. If the
+controller cannot confirm the applied version, `status` prints `applied
+unknown` and JSON keeps `schema.applied: null`. Older controllers omit
+`schema`, so their output has no schema line.
 
 If the active count is unknown, `status` prints `Active Mitigations: unavailable`
 and JSON reports `active_mitigations: null`.

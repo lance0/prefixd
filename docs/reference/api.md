@@ -3603,8 +3603,20 @@ a successful count can report zero. GoBGP RPC failures report the operation
 and gRPC code, not the remote message.
 
 `mode` is the configured controller operation mode, `dry-run` or `enforced`.
-`database` is `connected`, or `error: unavailable` when the health read cannot
-reach PostgreSQL; the database error itself stays in the controller log.
+`database` is `connected` when the mitigation count succeeds, or
+`error: unavailable` if it fails or times out.
+
+`schema.applied` is the highest version recorded in `schema_migrations`.
+Each request reads it first, then the mitigation count, on one bounded
+connection under the same deadline. A failed count still reports the version,
+and a failed version read still allows the count. A version read that blocks
+until the deadline leaves the count unavailable too. An empty table, failed
+read or timeout returns `null`, never the
+binary's version. `schema.expected` is the latest migration embedded in the
+running controller. Equal numbers do not prove every earlier migration is
+present. A mismatch or unknown applied version degrades an active controller.
+A standby reports both fields but keeps `status: standby` and empty `reasons`.
+Neither public health nor readiness reports schema information.
 Lease states `renewal_failing` and `expired`, or `renewal_overdue: true`, make
 the top-level `status` `degraded` unless a successful intent read confirmed
 that no owned leased mitigation remains. A lost controller fence takes
@@ -3629,6 +3641,7 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
+  "schema": {"applied": 28, "expected": 28},
   "withdrawal_backlog": {
     "status": "observed",
     "pending": 1,
@@ -3716,12 +3729,14 @@ unchanged.
 | Status | Meaning |
 |--------|---------|
 | `healthy` | Database and supported observations succeeded; observed daemon is ready; no entry in `reasons` |
-| `degraded` | At least one entry in `reasons`: database/observation failure, daemon not ready, historical or stale export evidence, an active route committed to no Established peer, FlowSpec export read/no-local-route failure, lease failure/overdue, or active enforced non-dry-run mitigations with an enabled router session not Established |
+| `degraded` | At least one entry in `reasons`: database/observation failure, daemon not ready, historical or stale export evidence, an active route committed to no Established peer, FlowSpec export read/no-local-route failure, lease failure/overdue, active enforced non-dry-run mitigations with an enabled router session not Established, or an applied schema version that differs from the expected one or cannot be read |
 | `standby` | Another controller holds this POP's fence; this one mutates nothing (overrides the other values); `reasons` is empty |
 
 `reasons` is always present as a list of `{code, message}` entries; it is empty
 unless `status` is `degraded`, and `status` is `degraded` exactly when the list
-is non-empty. Each active degraded condition adds one entry; messages contain
+is non-empty. Each active degraded condition adds one entry, in the order of
+the table below; schema codes come last so they never hide an enforcement
+problem from a client that shows only the first. Messages contain
 operator guidance and a field or log to inspect, never speaker error text,
 credentials or URLs. Stable codes:
 
@@ -3742,6 +3757,8 @@ credentials or URLs. Stable codes:
 | `lease_expired` | The injection lease is `expired`; see `speaker.lease`. |
 | `lease_renewal_overdue` | Lease renewal is overdue; see `speaker.lease.renewal_overdue`. |
 | `router_session_down` | The controller is active and enforced, has active non-dry-run mitigations for its own POP, read peer sessions successfully, and at least one enabled router peer is not Established; see `router_sessions.down`. |
+| `schema_mismatch` | `schema.applied` is higher or lower than `schema.expected`. Check the database and controller versions before restarting. |
+| `schema_unavailable` | No migration was recorded or the bounded schema read failed or timed out. |
 
 `router_sessions` summarizes the fresh peer read already performed for
 `bgp_sessions`; health adds no second peer RPC and keeps the same three-second
