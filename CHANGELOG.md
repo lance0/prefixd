@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **Handle `503` during sign-in and session restoration.** Keep the session
-  cookie and check PostgreSQL before asking the operator to sign in again.
-  See [authentication failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
+- **Handle `503` during session restoration.** Keep the session cookie and
+  check PostgreSQL before asking the operator to sign in again.
+- After `503 storage_unavailable` at sign-in, [check the current session before retrying](docs/how-to/upgrading.md#handle-authentication-storage-failures).
 - **API error bodies now carry `code`.** `ErrorResponse` responses add a
   required snake_case `code` (and optional `details`) alongside the existing
   `error`, `retry_after_seconds` and `event_outcome` fields. The change is
@@ -336,11 +336,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Blocked session writes release their database connections.** PostgreSQL
-  limits sign-in, refresh, logout and token-use writes even after the client
-  disconnects. Password sign-in returns `503 storage_unavailable` without a
-  new cookie if it cannot confirm session rotation or save. A delayed
-  last-login timestamp does not block a valid sign-in.
+- **Password sign-in returns `503 storage_unavailable` without setting a
+  cookie if session rotation or save fails.** PostgreSQL limits how long
+  sign-in, session and token-stamp writes can run so blocked writes release
+  their connections even after the client disconnects. A timeout updating
+  `last_login` or `last_used` no longer blocks a valid sign-in or token use.
 - **A stalled controller no longer holds write locks indefinitely between
   statements.** PostgreSQL ends an idle repository write transaction after
   at most five seconds of inactivity, releasing its locks for the next
