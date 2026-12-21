@@ -171,7 +171,7 @@ prefixdctl status
 #
 # Components:
 #   ● Database: connected
-#   Schema: applied 30, expected 30
+#   Schema: applied 31, expected 31
 #   ● Peer observation: connected
 #   Pending withdrawals: 1 (oldest: 1m ago)
 #   Automatic mitigations: active

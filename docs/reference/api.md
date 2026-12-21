@@ -3711,7 +3711,7 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
-  "schema": {"applied": 30, "expected": 30},
+  "schema": {"applied": 31, "expected": 31},
   "withdrawal_backlog": {
     "status": "observed",
     "pending": 1,
@@ -3720,6 +3720,10 @@ unchanged.
   "automation": {
     "state": "active",
     "revision": 0
+  },
+  "operations": {
+    "status": "ok",
+    "incident": null
   },
   "gobgp": {
     "status": "connected"
@@ -3872,6 +3876,16 @@ or `unknown` when the read failed. A pause is a choice, not a fault: it does not
 change `status` and adds no entry to `reasons`. The `PrefixdAutomationPaused`
 alert reports a pause that lasts. `paused_by` and `reason` need the Operator
 role.
+
+`operations` is the active enforced controller's operational incident state for
+this POP. `status` is `ok` when evaluated with no open incident, `degraded` with
+an open `incident` (its UUID, POP, active causes and timestamps), `unknown` when
+the bounded read fails or times out, and `not_evaluated` on a standby, in
+dry-run mode, or before the first reconciliation pass of the current tenure.
+`causes` contains `withdrawal_pending`, `speaker_observation` and/or
+`reconciliation_failing`. `unknown` is never reported as `ok`; an incident is
+kept across restarts and failover and resolves only after positive evidence for
+every cause over the recovery hold.
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog
 query as the scheduler's withdrawal sample. `status` is `observed` when the read
@@ -4558,6 +4572,7 @@ Requires session authentication (send session cookie).
 {"type": "mitigation_withdrawn", "mitigation_id": "mit_abc123"}
 {"type": "diversion_updated", "diversion": {...}}
 {"type": "scrubber_updated", "profile": "scrubber-a", "state": {...}}
+{"type": "operations_incident", "incident": {"incident_id": "...", "pop": "pop-a", "status": "open", "causes": ["withdrawal_pending"], "opened_at": "...", "updated_at": "...", "resolved_at": null}}
 {"type": "resync_required"}
 ```
 
@@ -4573,7 +4588,9 @@ admission, withdrawal and each durable lifecycle transition, including
 `return_rule` and `return_export_observation` for a pair; a steady renewal
 sends nothing. `scrubber_updated` carries one profile's readiness and arm state,
 the same object as `GET /v1/scrubbers` `profiles`, after re-arm and each
-lifecycle pass. Neither replaces a refresh after `resync_required`.
+lifecycle pass. `operations_incident` carries the full incident snapshot after
+an incident opens, its active causes change, or it resolves; it is sent after
+the database commit. None replaces a refresh after `resync_required`.
 
 Event ingestion is not a frame type: the feed carries mitigation and scrubber
 lifecycle changes, and event lists retain their periodic API refresh.

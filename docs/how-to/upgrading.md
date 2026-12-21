@@ -73,6 +73,19 @@ or omit the field to inherit the global value. Startup, reload and
 A failed reload or update keeps the running configuration. The PUT returns
 `400` and leaves the file unchanged.
 
+### Operations incidents and migration 031
+
+Migration 031 creates the durable `operations_incidents` table used by the
+active controller to record open operational incidents and by health detail,
+the WebSocket feed and the dashboard to surface them. It creates a new table
+and indexes only; it does not alter existing tables or rewrite rows, so it
+takes no row locks on mitigations, events or withdrawal requests. It is still a
+schema-version change and therefore **one-way**: controllers sharing a
+database must upgrade together. An older binary refuses a database migrated to
+schema 31, and rolling downgrade is not supported; restore from backup is the
+way back. Existing alert filters and destinations receive no new events in
+this release.
+
 ### Withdrawal answers
 
 Operator withdrawals now report whether completion was confirmed. A `200` is
