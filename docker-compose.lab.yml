@@ -1,0 +1,55 @@
+# Optional FRR peer for the shipped Compose stack, so a FlowSpec rule can be
+# observed at a receiving BGP speaker without containerlab. Enable explicitly
+# with COMPOSE_FILE=docker-compose.yml:docker-compose.lab.yml; the default stack
+# never reads this file. See docs/how-to/frr-lab.md.
+#
+# The shipped speaker configs expect the documentation peer 192.0.2.1 (AS
+# 65001), so this overlay places FRR there and the selected speaker at
+# 192.0.2.2 on a private documentation subnet. BGP ports are not published on
+# the host. This is control-plane evidence only: FRR receiving a FlowSpec rule
+# does not prove that any traffic is filtered.
+services:
+  frr:
+    image: quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+    # FRR's zebra and bgpd drop privileges and need these capabilities to start.
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_ADMIN
+    volumes:
+      - ./lab/compose/frr.conf:/etc/frr/frr.conf:ro
+      - ./lab/compose/vtysh.conf:/etc/frr/vtysh.conf:ro
+      - ./lab/interop/configs/frr-daemons:/etc/frr/daemons:ro
+    networks:
+      lab:
+        ipv4_address: 192.0.2.1
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "4"
+    restart: unless-stopped
+
+  rustbgpd:
+    ports: !reset []
+    networks:
+      lab:
+        ipv4_address: 192.0.2.2
+
+  gobgp:
+    ports: !reset []
+    networks:
+      lab:
+        ipv4_address: 192.0.2.2
+
+networks:
+  lab:
+    # FRR's nexthop lookup needs an IPv6 link-local address on eth0 even for
+    # the IPv4 session, so the lab network is dual stack.
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: 192.0.2.0/24
+          gateway: 192.0.2.254
+        - subnet: 2001:db8:1::/64
+          gateway: 2001:db8:1::ffff

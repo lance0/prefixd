@@ -297,6 +297,55 @@ class Profiles(unittest.TestCase):
                         self.assertEqual(speaker[key], before[key])
                 self.assertEqual(services, base)
 
+    def test_lab_overlay_adds_frr_without_publishing_bgp_ports(self):
+        frr_image = (
+            "quay.io/frrouting/frr:10.7.1"
+            "@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2"
+        )
+        frr_conf = (ROOT / "lab/compose/frr.conf").read_text()
+        self.assertIn("router bgp 65001", frr_conf)
+        self.assertIn("neighbor 192.0.2.2 remote-as 65010", frr_conf)
+        rustbgpd = tomllib.loads((ROOT / "configs/rustbgpd.toml").read_text())
+        gobgp = tomllib.loads((ROOT / "configs/gobgp.conf").read_text())
+        self.assertEqual(
+            (rustbgpd["neighbors"][0]["address"], rustbgpd["neighbors"][0]["remote_asn"]),
+            ("192.0.2.1", 65001),
+        )
+        self.assertEqual(
+            (
+                gobgp["neighbors"][0]["config"]["neighbor-address"],
+                gobgp["neighbors"][0]["config"]["peer-as"],
+            ),
+            ("192.0.2.1", 65001),
+        )
+        for profile in ("rustbgpd", "gobgp"):
+            with self.subTest(profile=profile):
+                base = self.model(profile)
+                model = self.model(profile, overlay="docker-compose.lab.yml")
+                services = model["services"]
+                self.assertNotIn("frr", base["services"])
+                frr = services["frr"]
+                self.assertEqual(frr["image"], frr_image)
+                self.assertEqual(frr["networks"]["lab"]["ipv4_address"], "192.0.2.1")
+                self.assertEqual(services[profile]["networks"]["lab"]["ipv4_address"], "192.0.2.2")
+                self.assertFalse(services[profile].get("ports"))
+                self.assertEqual(
+                    {volume["target"] for volume in frr["volumes"]},
+                    {"/etc/frr/frr.conf", "/etc/frr/vtysh.conf", "/etc/frr/daemons"},
+                )
+                for volume in frr["volumes"]:
+                    self.assertEqual(volume["type"], "bind")
+                    self.assertTrue(Path(volume["source"]).is_file(), volume["source"])
+                for name, service in services.items():
+                    if name not in ("frr", profile):
+                        self.assertEqual(service, base["services"][name])
+                lab = model["networks"]["lab"]
+                self.assertTrue(lab["enable_ipv6"])
+                self.assertEqual(
+                    {entry["subnet"]: entry["gateway"] for entry in lab["ipam"]["config"]},
+                    {"192.0.2.0/24": "192.0.2.254", "2001:db8:1::/64": "2001:db8:1::ffff"},
+                )
+
     def test_every_service_has_bounded_logging(self):
         seen = set()
         for profile in ("rustbgpd", "gobgp"):
