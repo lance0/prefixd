@@ -13,17 +13,18 @@ interface RequireAuthProps {
 
 export function RequireAuth({ children }: RequireAuthProps) {
   const { isAuthenticated, isLoading, isRetrying, retryNow } = useAuth()
-  const { settled, authDisabled } = usePermissions()
+  const { settled, authDisabled, apiOnly } = usePermissions()
+  const canEnter = authDisabled || (isAuthenticated && !apiOnly)
   const router = useRouter()
-  const retrying = isRetrying && !isAuthenticated && !authDisabled
+  const retrying = isRetrying && !canEnter
   const waiting = isLoading || !settled
 
   useEffect(() => {
     // A controller outage keeps the current session and must not redirect to /login.
-    if (settled && !authDisabled && !isAuthenticated && !isRetrying) {
+    if (settled && !canEnter && !isRetrying) {
       router.push("/login")
     }
-  }, [settled, authDisabled, isAuthenticated, isRetrying, router])
+  }, [settled, canEnter, isRetrying, router])
 
   // Keep the live region mounted across loading and retrying; only its content changes.
   if (waiting || retrying) {
@@ -41,14 +42,5 @@ export function RequireAuth({ children }: RequireAuthProps) {
     )
   }
 
-  // Auth disabled (auth: none) -- allow through
-  if (authDisabled) {
-    return <>{children}</>
-  }
-
-  if (!isAuthenticated) {
-    return null
-  }
-
-  return <>{children}</>
+  return canEnter ? <>{children}</> : null
 }

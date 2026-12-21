@@ -32,7 +32,8 @@ function LoginForm() {
   const [isLoading, setIsLoading] = useState(false)
   const { login, isAuthenticated, isLoading: authLoading } = useAuth()
   const { data: health, isLoading: healthLoading } = useHealth()
-  const settled = !authLoading && !healthLoading && !!health
+  const apiOnly = health?.auth_mode === "mtls"
+  const settled = !apiOnly && !authLoading && !healthLoading && !!health
   const authDisabled = health?.auth_mode === "none"
   const router = useRouter()
   const ssoCode = useSearchParams().get("sso_error")
@@ -75,10 +76,14 @@ function LoginForm() {
             <span className="font-semibold">prefixd</span>
           </div>
           <CardTitle>
-            <h1 className="text-xl font-semibold">Sign in</h1>
+            <h1 className="text-xl font-semibold">
+              {apiOnly ? "Dashboard unavailable in mTLS mode" : "Sign in"}
+            </h1>
           </CardTitle>
           <CardDescription>
-            Use your operator account to manage mitigations.
+            {apiOnly
+              ? "mTLS is for API clients. The dashboard server cannot forward your browser’s client certificate."
+              : "Use your operator account to manage mitigations."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -88,7 +93,11 @@ function LoginForm() {
               {ssoError}
             </div>
           )}
-          {showSignedInError ? (
+          {apiOnly ? (
+            <p role="status" className="text-sm">
+              To use the dashboard, ask your administrator to set <code>http.auth.mode</code> to <code>credentials</code>.
+            </p>
+          ) : showSignedInError ? (
             <>
               <p className="text-sm text-muted-foreground">You are still signed in.</p>
               <Button asChild className="w-full">
