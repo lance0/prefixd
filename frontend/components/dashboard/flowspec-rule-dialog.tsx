@@ -27,6 +27,7 @@ import { StatusPill } from "./status-pill"
 const PROTOCOLS = ["udp", "tcp", "icmp", "icmpv6", "any"] as const
 const DEFAULT_TTL_SECONDS = "300"
 const OWNERSHIP_UNCHECKED = "Ownership could not be checked"
+const ADMISSION_UNCHECKED = "Admission checks could not finish"
 
 export interface RuleForm {
   routingScope?: string
@@ -1032,7 +1033,11 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                 </>
               ) : admissionError ? <p className="break-words text-warning">{admissionError}</p>
                 : <p className="text-muted-foreground">Optionally check current ownership, safelists, limits and adapter support before creating.</p>}
-              {ownershipUnchecked && <p className="break-words text-warning">{OWNERSHIP_UNCHECKED}</p>}
+              {ownershipUnchecked && (
+                <p className="break-words text-warning">
+                  {admission?.candidate?.customer_id ? ADMISSION_UNCHECKED : OWNERSHIP_UNCHECKED}
+                </p>
+              )}
               {knownWarning && admission?.warning !== knownWarning && (
                 <div role="alert" className="break-words rounded-md border border-warning/50 bg-warning/10 p-2 text-xs text-warning">{knownWarning}</div>
               )}

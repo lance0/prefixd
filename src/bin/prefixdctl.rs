@@ -3153,11 +3153,10 @@ mod tests {
 
     #[test]
     fn manual_preview_warning_is_optional_text() {
+        let warning = "Address 198.51.100.10 belongs to no customer in the inventory.";
         assert_eq!(
-            manual_preview_warning(
-                &serde_json::json!({"warning": "Address belongs to no customer"})
-            ),
-            Some("Address belongs to no customer")
+            manual_preview_warning(&serde_json::json!({"warning": warning})),
+            Some(warning)
         );
         assert_eq!(manual_preview_warning(&serde_json::json!({})), None);
         assert_eq!(
