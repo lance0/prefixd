@@ -336,6 +336,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A session check outage keeps you signed in.** A signed-in operator is
+  never signed out by a 5xx or an unreachable session check; 401, 403 and
+  other client errors still sign out. Retries use bounded exponential backoff
+  (1 s up to 30 s) until the check succeeds or the session is rejected. At
+  first load, the dashboard shows an accessible "Can't confirm your session
+  with the controller. Retrying automatically." state with a "Retry now"
+  button instead of redirecting to sign-in. The header's controller health
+  banner covers an outage after sign-in. OIDC deployments behave the same.
 - **Canceled authentication reads no longer tie up connections behind table
   locks.** PostgreSQL now limits session, operator, directory grant and API
   token lookups even after a client disconnects. `GET /v1/scrubbers` returns
