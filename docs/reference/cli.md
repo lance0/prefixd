@@ -318,11 +318,14 @@ including a custom mirror set there.
   Unset shell overrides for images, Compose project, files, profile, Docker
   host/context and database password. A different layout needs manual review.
   The controller must use the image entrypoint or exactly `["prefixd"]`.
-  Each running container must still run as the user its service sets.
+  Each running container must still run as the user its service sets, and
+  its mounts (volume or bind source and target) and network mode must match
+  the rendered config. A bind mount that shadows `/usr/local/bin/prefixd` is
+  drift.
 - The host check covers the rendered Compose config and the running
-  containers' images and users. It does not check mounts, network mode or
-  which database the controller uses; the report says so. Re-run the verifier
-  after the checkout, or add no override files after it.
+  containers' images, users, mounts and network mode. It does not check which
+  database the controller uses; the report says so. Re-run the verifier after
+  the checkout, or add no override files after it.
 - For signed sources the verifier checks the running controller and dashboard
   image IDs against the signed **source** index digest, the selected platform
   manifest digest or that manifest's config digest. Docker image stores differ

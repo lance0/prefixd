@@ -53,23 +53,36 @@ fn require_version(bytes: &[u8]) -> Result<(), Failure> {
     }
 }
 
+fn required_claims(event: &str, reference: &str, commit: &str) -> [(&'static str, String); 7] {
+    [
+        ("--certificate-oidc-issuer", ISSUER.to_string()),
+        ("--certificate-github-workflow-repository", REPO.to_string()),
+        ("--certificate-github-workflow-name", "Release".to_string()),
+        ("--certificate-github-workflow-sha", commit.to_string()),
+        ("--certificate-github-workflow-trigger", event.to_string()),
+        ("--certificate-github-workflow-ref", reference.to_string()),
+        (
+            "--certificate-identity",
+            format!("https://github.com/{REPO}/.github/workflows/release.yml@{reference}"),
+        ),
+    ]
+}
+
 fn claims(cmd: &mut Command, event: &str, reference: &str, commit: &str) {
-    cmd.args([
-        "--certificate-oidc-issuer",
-        ISSUER,
-        "--certificate-github-workflow-repository",
-        REPO,
-        "--certificate-github-workflow-name",
-        "Release",
-        "--certificate-github-workflow-sha",
-        commit,
-        "--certificate-github-workflow-trigger",
-        event,
-        "--certificate-github-workflow-ref",
-        reference,
-        "--certificate-identity",
-        &format!("https://github.com/{REPO}/.github/workflows/release.yml@{reference}"),
-    ]);
+    for (flag, value) in required_claims(event, reference, commit) {
+        cmd.args([flag, &value]);
+    }
+}
+
+/// Check a parsed certificate claim set against the required release claims.
+#[cfg(test)]
+fn claims_match(
+    claims: &std::collections::BTreeMap<String, String>,
+    required: &[(&'static str, String); 7],
+) -> bool {
+    required
+        .iter()
+        .all(|(flag, expected)| claims.get(*flag) == Some(expected))
 }
 
 fn snapshot(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Failure> {
@@ -238,6 +251,27 @@ mod tests {
         verify(&evidence, "v0.30.0", &signed.release.commit)
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn missing_each_required_claim_is_refused() {
+        let required = required_claims(
+            "workflow_run",
+            "refs/heads/main",
+            "0123456789abcdef0123456789abcdef01234567",
+        );
+        let complete: std::collections::BTreeMap<String, String> = required
+            .iter()
+            .map(|(flag, value)| ((*flag).to_string(), value.clone()))
+            .collect();
+        assert!(claims_match(&complete, &required));
+        for (flag, _) in &required {
+            let flag = *flag;
+            let mut missing = complete.clone();
+            assert!(missing.remove(flag).is_some());
+            assert!(!claims_match(&missing, &required), "{flag}");
+        }
+        assert!(!claims_match(&std::collections::BTreeMap::new(), &required));
     }
 
     #[test]

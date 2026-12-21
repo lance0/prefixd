@@ -8,7 +8,8 @@ const BASE: &str = "docker-compose.yml";
 const INVENTORY: &str = "docker-compose.inventory.yml";
 const LAYOUT: &str = "drift: unsupported Compose layout or override";
 const PROFILE: &str = "drift: expected exactly one rustbgpd or gobgp profile in .env";
-const RUNNING: &str = "drift: running project, profile, image or user differs from Compose";
+const RUNNING: &str =
+    "drift: running project, profile, image, user, mounts or network mode differs from Compose";
 const UNKNOWN: &str = "unknown: cannot inspect local containers";
 const OVERRIDES: &[&str] = &[
     "COMPOSE_PROJECT_NAME",
@@ -167,6 +168,156 @@ fn source_ref(image: &str, repo: &str, from: &str) -> bool {
     tag.strip_prefix(':') == Some(from) || (from == "0.29.1" && tag == ":main")
 }
 
+fn normalize_path(value: &str) -> &str {
+    if value.len() > 1 {
+        value.trim_end_matches('/')
+    } else {
+        value
+    }
+}
+
+fn shadows_controller_binary(target: &str) -> bool {
+    let target = normalize_path(target);
+    let binary = "/usr/local/bin/prefixd";
+    target == binary
+        || target == "/"
+        || binary
+            .strip_prefix(target)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some()
+}
+
+type MountSet = std::collections::BTreeSet<(String, String, String)>;
+
+fn expected_mounts(config: &Value, wanted: &Value) -> Result<MountSet, &'static str> {
+    let mut mounts = MountSet::new();
+    let volumes = &wanted["volumes"];
+    let Some(volumes) = volumes.as_array() else {
+        if volumes.is_null() {
+            return Ok(mounts);
+        }
+        return Err(UNKNOWN);
+    };
+    for volume in volumes {
+        let kind = volume["type"].as_str().ok_or(UNKNOWN)?;
+        let target = volume["target"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or(UNKNOWN)?;
+        if shadows_controller_binary(target) {
+            return Err(RUNNING);
+        }
+        let source = volume["source"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or(UNKNOWN)?;
+        match kind {
+            "volume" => {
+                let name = config["volumes"][source]["name"].as_str().ok_or(UNKNOWN)?;
+                if name.is_empty() {
+                    return Err(UNKNOWN);
+                }
+                mounts.insert((
+                    "volume".into(),
+                    name.to_string(),
+                    normalize_path(target).to_string(),
+                ));
+            }
+            "bind" => {
+                mounts.insert((
+                    "bind".into(),
+                    normalize_path(source).to_string(),
+                    normalize_path(target).to_string(),
+                ));
+            }
+            _ => return Err(UNKNOWN),
+        }
+    }
+    Ok(mounts)
+}
+
+fn observed_mounts(value: &Value) -> Result<MountSet, &'static str> {
+    let mut mounts = MountSet::new();
+    if value.is_null() {
+        return Ok(mounts);
+    }
+    let Some(entries) = value.as_array() else {
+        return Err(UNKNOWN);
+    };
+    for mount in entries {
+        let kind = mount["Type"].as_str().ok_or(UNKNOWN)?;
+        let target = mount["Destination"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or(UNKNOWN)?;
+        if shadows_controller_binary(target) {
+            return Err(RUNNING);
+        }
+        match kind {
+            "volume" => {
+                let name = mount["Name"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .ok_or(UNKNOWN)?;
+                mounts.insert((
+                    "volume".into(),
+                    name.to_string(),
+                    normalize_path(target).to_string(),
+                ));
+            }
+            "bind" => {
+                let source = mount["Source"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .ok_or(UNKNOWN)?;
+                mounts.insert((
+                    "bind".into(),
+                    normalize_path(source).to_string(),
+                    normalize_path(target).to_string(),
+                ));
+            }
+            _ => return Err(UNKNOWN),
+        }
+    }
+    Ok(mounts)
+}
+
+fn expected_network(
+    config: &Value,
+    wanted: &Value,
+    ids: &std::collections::BTreeMap<String, String>,
+) -> Result<String, &'static str> {
+    match &wanted["network_mode"] {
+        Value::String(mode) if !mode.is_empty() => {
+            if let Some(service) = mode.strip_prefix("service:") {
+                let id = ids.get(service).ok_or(UNKNOWN)?;
+                Ok(format!("container:{id}"))
+            } else {
+                Ok(mode.clone())
+            }
+        }
+        Value::Null => {
+            if let Some(networks) = wanted["networks"].as_object() {
+                if !networks.is_empty()
+                    && (networks.len() != 1 || !networks.contains_key("default"))
+                {
+                    return Err(UNKNOWN);
+                }
+            } else if !wanted["networks"].is_null() {
+                return Err(UNKNOWN);
+            }
+            let name = config["networks"]["default"]["name"]
+                .as_str()
+                .ok_or(UNKNOWN)?;
+            if name.is_empty() {
+                return Err(UNKNOWN);
+            }
+            Ok(name.to_string())
+        }
+        _ => Err(UNKNOWN),
+    }
+}
+
 fn mounted(service: &Value, source: &str, target: &str) -> bool {
     service["volumes"].as_array().is_some_and(|volumes| {
         volumes.iter().any(|v| {
@@ -284,7 +435,7 @@ async fn running(config: &Value, p: &Project<'_>) -> Result<(String, String), &'
         return Err("unknown: no running Compose project found");
     }
     let mut inspect = docker();
-    inspect.args(["inspect","--type","container","--format",r#"[{{json (index .Config.Labels "com.docker.compose.service")}},{{json .Config.Image}},{{json .Image}},{{json .State.Running}},{{json .Config.User}}]"#]);
+    inspect.args(["inspect","--type","container","--format",r#"[{{json (index .Config.Labels "com.docker.compose.service")}},{{json .Config.Image}},{{json .Image}},{{json .State.Running}},{{json .Config.User}},{{json .HostConfig.NetworkMode}},{{json .Mounts}}]"#]);
     for id in ids.lines() {
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(UNKNOWN);
@@ -303,24 +454,60 @@ fn observed(
     data: &[u8],
     expected: usize,
 ) -> Result<(String, String), &'static str> {
+    struct Running {
+        id: String,
+        network_mode: Option<String>,
+        mounts: Value,
+    }
     let mut images = std::collections::BTreeMap::new();
+    let mut running = std::collections::BTreeMap::new();
     let mut count = 0;
     for line in data.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
-        let (service, image, id, running, user): (String, String, String, bool, String) =
-            serde_json::from_slice(line).map_err(|_| UNKNOWN)?;
-        let wanted = &config["services"][&service];
-        if !running
+        let (service, image, id, is_running, user, network_mode, mounts): (
+            String,
+            String,
+            String,
+            bool,
+            String,
+            Option<String>,
+            Value,
+        ) = serde_json::from_slice(line).map_err(|_| UNKNOWN)?;
+        let Some(wanted) = config["services"].get(&service) else {
+            return Err(RUNNING);
+        };
+        if !is_running
             || !valid_digest(&id)
             || wanted["image"] != image
             || wanted["user"].as_str().is_some_and(|u| u != user)
-            || images.insert(service, id).is_some()
+            || images.insert(service.clone(), id.clone()).is_some()
         {
             return Err(RUNNING);
         }
+        running.insert(
+            service,
+            Running {
+                id,
+                network_mode,
+                mounts,
+            },
+        );
         count += 1;
     }
     if count != expected || !images.contains_key(p.profile) || !images.contains_key("postgres") {
         return Err(RUNNING);
+    }
+    for (service, observed) in &running {
+        let wanted = &config["services"][service];
+        let expected_mounts = expected_mounts(config, wanted)?;
+        let observed_mounts = observed_mounts(&observed.mounts)?;
+        if expected_mounts != observed_mounts {
+            return Err(RUNNING);
+        }
+        let network = observed.network_mode.as_deref().ok_or(UNKNOWN)?;
+        if expected_network(config, wanted, &images)? != network {
+            return Err(RUNNING);
+        }
+        debug_assert!(valid_digest(&observed.id));
     }
     Ok((
         images
@@ -400,32 +587,120 @@ mod tests {
         ));
     }
 
+    fn test_config() -> Value {
+        serde_json::json!({
+            "name": "prefixd",
+            "networks": {"default": {"name": "prefixd_default"}},
+            "volumes": {
+                "prefixd-config": {"name": "prefixd_prefixd-config"},
+                "rustbgpd-runtime": {"name": "prefixd_rustbgpd-runtime"},
+                "postgres-data": {"name": "prefixd_postgres-data"}
+            },
+            "services": {
+                "prefixd-rustbgpd": {
+                    "image": "ctrl",
+                    "user": "999:999",
+                    "volumes": [
+                        {"type": "volume", "source": "prefixd-config", "target": "/etc/prefixd"},
+                        {"type": "bind", "source": "/checkout/configs/prefixd.yaml", "target": "/etc/prefixd/prefixd.yaml"}
+                    ],
+                    "networks": {"default": {"aliases": ["prefixd"]}}
+                },
+                "rustbgpd": {
+                    "image": "speaker",
+                    "user": "999:999",
+                    "volumes": [{"type": "volume", "source": "rustbgpd-runtime", "target": "/run/rustbgpd"}]
+                },
+                "postgres": {
+                    "image": "db",
+                    "volumes": [{"type": "volume", "source": "postgres-data", "target": "/var/lib/postgresql/data"}]
+                },
+                "dashboard": {"image": "ui"}
+            }
+        })
+    }
+
+    fn digest(n: u8) -> String {
+        format!("sha256:{}", format!("{n:02x}").repeat(32))
+    }
+
+    fn inspect_mounts(config: &Value, service: &str) -> Vec<Value> {
+        config["services"][service]["volumes"]
+            .as_array()
+            .map(|volumes| {
+                volumes
+                    .iter()
+                    .map(|volume| {
+                        if volume["type"] == "volume" {
+                            serde_json::json!({
+                                "Type": "volume",
+                                "Name": config["volumes"][volume["source"].as_str().unwrap()]["name"],
+                                "Destination": volume["target"]
+                            })
+                        } else {
+                            serde_json::json!({
+                                "Type": "bind",
+                                "Source": volume["source"],
+                                "Destination": volume["target"]
+                            })
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn running_lines(
+        config: &Value,
+        profile: &str,
+        controller_user: &str,
+        mut customize: impl FnMut(&str, &mut Vec<Value>, &mut String),
+    ) -> String {
+        let ctrl = format!("prefixd-{profile}");
+        let mut lines = String::new();
+        for (index, (service, image)) in [
+            (ctrl.as_str(), "ctrl"),
+            (profile, "speaker"),
+            ("postgres", "db"),
+            ("dashboard", "ui"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut mounts = inspect_mounts(config, service);
+            let mut network = "prefixd_default".to_string();
+            customize(service, &mut mounts, &mut network);
+            let user = if *service == ctrl {
+                controller_user
+            } else {
+                config["services"][*service]["user"].as_str().unwrap_or("")
+            };
+            lines.push_str(
+                &serde_json::json!([
+                    service,
+                    image,
+                    digest(index as u8),
+                    true,
+                    user,
+                    network,
+                    mounts
+                ])
+                .to_string(),
+            );
+            lines.push('\n');
+        }
+        lines
+    }
+
     #[test]
     fn running_container_user_must_match_the_config() {
         let p = Project {
             profile: "rustbgpd",
             inventory: false,
         };
-        let config = serde_json::json!({"services": {
-            "prefixd-rustbgpd": {"image": "ctrl", "user": "999:999"},
-            "rustbgpd": {"image": "speaker", "user": "999:999"},
-            "postgres": {"image": "db"},
-            "dashboard": {"image": "ui"},
-        }});
-        let digest = |n: u8| format!("sha256:{}", format!("{n:02x}").repeat(32));
+        let config = test_config();
         let lines = |controller_user: &str| {
-            [
-                ("prefixd-rustbgpd", "ctrl", controller_user),
-                ("rustbgpd", "speaker", "999:999"),
-                ("postgres", "db", "postgres"),
-                ("dashboard", "ui", ""),
-            ]
-            .iter()
-            .enumerate()
-            .map(|(n, (svc, image, user))| {
-                serde_json::json!([svc, image, digest(n as u8), true, user]).to_string() + "\n"
-            })
-            .collect::<String>()
+            running_lines(&config, "rustbgpd", controller_user, |_, _, _| {})
         };
         let (controller, dashboard) =
             observed(&config, &p, lines("999:999").as_bytes(), 4).unwrap();
@@ -437,6 +712,99 @@ mod tests {
                 "{user}"
             );
         }
+    }
+
+    #[test]
+    fn running_mounts_network_and_binary_shadowing_are_compared() {
+        let p = Project {
+            profile: "rustbgpd",
+            inventory: false,
+        };
+        let config = test_config();
+        let baseline = || running_lines(&config, "rustbgpd", "999:999", |_, _, _| {});
+        assert!(observed(&config, &p, baseline().as_bytes(), 4).is_ok());
+
+        let wrong_volume = running_lines(&config, "rustbgpd", "999:999", |service, mounts, _| {
+            if service == "prefixd-rustbgpd" {
+                mounts[0]["Name"] = "prefixd_prefixd-data".into();
+            }
+        });
+        assert_eq!(
+            observed(&config, &p, wrong_volume.as_bytes(), 4),
+            Err(RUNNING)
+        );
+        let extra_mount = running_lines(&config, "rustbgpd", "999:999", |service, mounts, _| {
+            if service == "dashboard" {
+                mounts.push(serde_json::json!({
+                    "Type": "bind", "Source": "/tmp/extra", "Destination": "/usr/local/bin/prefixd"
+                }));
+            }
+        });
+        assert_eq!(
+            observed(&config, &p, extra_mount.as_bytes(), 4),
+            Err(RUNNING)
+        );
+        let wrong_network = running_lines(&config, "rustbgpd", "999:999", |service, _, network| {
+            if service == "dashboard" {
+                *network = "host".into();
+            }
+        });
+        assert_eq!(
+            observed(&config, &p, wrong_network.as_bytes(), 4),
+            Err(RUNNING)
+        );
+        let mut shadowed = config.clone();
+        shadowed["services"]["prefixd-rustbgpd"]["volumes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "type": "bind", "source": "/tmp/fake-prefixd", "target": "/usr/local/bin/prefixd"
+            }));
+        let shadow_lines = running_lines(&shadowed, "rustbgpd", "999:999", |_, _, _| {});
+        assert_eq!(
+            observed(&shadowed, &p, shadow_lines.as_bytes(), 4),
+            Err(RUNNING)
+        );
+        let unknown_type = running_lines(&config, "rustbgpd", "999:999", |service, mounts, _| {
+            if service == "dashboard" {
+                mounts.push(serde_json::json!({"Type": "tmpfs", "Destination": "/tmp"}));
+            }
+        });
+        assert_eq!(
+            observed(&config, &p, unknown_type.as_bytes(), 4),
+            Err(UNKNOWN)
+        );
+        let missing_network =
+            running_lines(&config, "rustbgpd", "999:999", |service, _, network| {
+                if service == "dashboard" {
+                    network.clear();
+                }
+            });
+        assert_eq!(
+            observed(&config, &p, missing_network.as_bytes(), 4),
+            Err(RUNNING)
+        );
+    }
+
+    #[test]
+    fn gobgp_service_network_mode_matches_its_container_id() {
+        let p = Project {
+            profile: "gobgp",
+            inventory: false,
+        };
+        let mut config = test_config();
+        config["services"]["prefixd-gobgp"] = config["services"]["prefixd-rustbgpd"].clone();
+        config["services"]["prefixd-gobgp"]["network_mode"] = "service:gobgp".into();
+        config["services"]["gobgp"] = config["services"]["rustbgpd"].clone();
+        let target_id = digest(1);
+        let lines = running_lines(&config, "gobgp", "999:999", |service, _, network| {
+            if service == "prefixd-gobgp" {
+                *network = format!("container:{target_id}");
+            }
+        });
+        assert!(observed(&config, &p, lines.as_bytes(), 4).is_ok());
+        let wrong = running_lines(&config, "gobgp", "999:999", |_, _, _| {});
+        assert_eq!(observed(&config, &p, wrong.as_bytes(), 4), Err(RUNNING));
     }
 
     #[tokio::test]
