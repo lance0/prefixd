@@ -372,6 +372,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Idle session refreshes and last-login stamps, like token-use stamps, are
   skipped when the pool has no spare connection, so they cannot take the last
   slot that admission and withdrawal need.
+- **Reloading alerting settings no longer lets a trigger retry reopen a
+  resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
+  triggers and stop pending trigger retries across reloads, for both
+  mitigations and operational incidents. Removing or replacing a destination
+  stops its pending trigger retries.
 - **A stalled controller no longer holds write locks indefinitely between
   statements.** PostgreSQL ends an idle repository write transaction after
   at most five seconds of inactivity, releasing its locks for the next

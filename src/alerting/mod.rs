@@ -1580,6 +1580,53 @@ fn is_ipv6_documentation(v6: std::net::Ipv6Addr) -> bool {
     segments[0] == 0x2001 && segments[1] == 0x0db8
 }
 
+/// Unlike a list position, the provider endpoint and credential binding
+/// survive a reorder or filter edit. Never log these keys or read *_env here.
+#[derive(PartialEq, Eq, Hash)]
+enum OrderTarget {
+    PagerDuty {
+        url: String,
+        key: String,
+        env: Option<String>,
+    },
+    Opsgenie {
+        region: String,
+        key: String,
+        env: Option<String>,
+    },
+}
+
+impl OrderTarget {
+    fn from_destination(dest: &DestinationConfig) -> Option<Arc<Self>> {
+        Some(Arc::new(match dest {
+            DestinationConfig::Pagerduty {
+                events_url,
+                routing_key,
+                routing_key_env,
+                ..
+            } => Self::PagerDuty {
+                url: events_url.clone(),
+                key: routing_key.clone(),
+                env: routing_key_env.clone(),
+            },
+            DestinationConfig::Opsgenie {
+                region,
+                api_key,
+                api_key_env,
+                ..
+            } => Self::Opsgenie {
+                region: region.clone(),
+                key: api_key.clone(),
+                env: api_key_env.clone(),
+            },
+            _ => return None,
+        }))
+    }
+}
+
+type OrderKey = (Arc<OrderTarget>, String);
+type Orders = HashMap<OrderKey, Arc<IncidentOrder>>;
+
 /// Ordering state for one incident at one destination.
 struct IncidentOrder {
     resolved: watch::Sender<bool>,
@@ -1597,16 +1644,14 @@ impl IncidentOrder {
         }
     }
 
-    fn is_resolved(&self) -> bool {
-        *self.resolved.borrow()
-    }
-
     fn mark_resolved(&self) {
         self.resolved.send_replace(true);
     }
 
-    fn subscribe(&self) -> watch::Receiver<bool> {
-        self.resolved.subscribe()
+    fn retire_target(&self) {
+        // Bump the version to stop registered triggers, but keep the value: a
+        // pending resolve must still stop a trigger after the target returns.
+        self.resolved.send_modify(|_| {});
     }
 }
 
@@ -1614,22 +1659,16 @@ impl IncidentOrder {
 /// the last task using it ends.
 struct OrderTask {
     service: Arc<AlertingService>,
-    index: usize,
-    key: String,
+    key: OrderKey,
     entry: Arc<IncidentOrder>,
+    stop: Option<watch::Receiver<bool>>,
 }
 
 impl Drop for OrderTask {
     fn drop(&mut self) {
         let mut orders = self.service.lock_orders();
         if self.entry.tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let map_key = (self.index, self.key.clone());
-            if orders
-                .get(&map_key)
-                .is_some_and(|entry| Arc::ptr_eq(entry, &self.entry))
-            {
-                orders.remove(&map_key);
-            }
+            orders.remove(&self.key);
         }
     }
 }
@@ -1647,8 +1686,9 @@ pub struct AlertingService {
     http_client: Option<reqwest::Client>,
     /// One semaphore per configured destination, in configuration order.
     destination_in_flight: Vec<Arc<Semaphore>>,
+    targets: Vec<Option<Arc<OrderTarget>>>,
     /// Per-destination incident ordering for PagerDuty and Opsgenie.
-    orders: Mutex<HashMap<(usize, String), Arc<IncidentOrder>>>,
+    orders: Arc<Mutex<Orders>>,
     #[cfg(test)]
     opsgenie_base: Option<String>,
     /// Every alert passed to `notify`, in call order.
@@ -1658,6 +1698,27 @@ pub struct AlertingService {
 
 impl AlertingService {
     pub fn new(config: AlertingConfig) -> Arc<Self> {
+        Self::build(config, Arc::default())
+    }
+
+    /// Publish under the config write lock. Only ordering crosses generations:
+    /// a delivery always uses the client, filters and credentials it started with.
+    pub(crate) fn reconfigured(&self, config: AlertingConfig) -> Arc<Self> {
+        let next = Self::build(config, Arc::clone(&self.orders));
+        for ((target, _), entry) in self.lock_orders().iter() {
+            if !next
+                .targets
+                .iter()
+                .flatten()
+                .any(|current| current == target)
+            {
+                entry.retire_target();
+            }
+        }
+        next
+    }
+
+    fn build(config: AlertingConfig, orders: Arc<Mutex<Orders>>) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()
@@ -1671,15 +1732,26 @@ impl AlertingService {
         }
 
         Arc::new(Self {
+            targets: config
+                .destinations
+                .iter()
+                .map(OrderTarget::from_destination)
+                .collect(),
             config,
             http_client,
             destination_in_flight,
-            orders: Mutex::new(HashMap::new()),
+            orders,
             #[cfg(test)]
             opsgenie_base: None,
             #[cfg(test)]
             notified: Mutex::default(),
         })
+    }
+
+    /// Whether both services publish into one ordering map.
+    #[cfg(test)]
+    pub(crate) fn shares_orders_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.orders, &other.orders)
     }
 
     #[cfg(test)]
@@ -1689,43 +1761,34 @@ impl AlertingService {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn lock_orders(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<(usize, String), Arc<IncidentOrder>>> {
+    fn lock_orders(&self) -> std::sync::MutexGuard<'_, Orders> {
         self.orders
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn mark_incident_resolved(&self, index: usize, key: &str) {
-        let orders = self.lock_orders();
-        if let Some(entry) = orders.get(&(index, key.to_string())) {
-            entry.mark_resolved();
+    fn order_key(&self, index: usize, alert: &Alert) -> Option<OrderKey> {
+        if alert.event_type == AlertEventType::Test {
+            return None;
         }
+        let target = self.targets[index].as_ref()?;
+        Some((Arc::clone(target), alert.incident_key()?.to_owned()))
     }
 
-    fn register_order_task(
-        self: &Arc<Self>,
-        index: usize,
-        key: String,
-        resolved: bool,
-    ) -> OrderTask {
-        let entry = {
-            let mut orders = self.lock_orders();
-            let entry = orders
-                .entry((index, key.clone()))
-                .or_insert_with(|| Arc::new(IncidentOrder::new()))
-                .clone();
-            if resolved {
-                entry.mark_resolved();
-            }
-            entry.tasks.fetch_add(1, Ordering::AcqRel);
-            entry
-        };
+    fn register_order_task(self: &Arc<Self>, key: OrderKey, resolved: bool) -> OrderTask {
+        let mut orders = self.lock_orders();
+        let entry = orders
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(IncidentOrder::new()))
+            .clone();
+        if resolved {
+            entry.mark_resolved();
+        }
+        entry.tasks.fetch_add(1, Ordering::AcqRel);
         OrderTask {
             service: Arc::clone(self),
-            index,
             key,
+            stop: (!resolved).then(|| entry.resolved.subscribe()),
             entry,
         }
     }
@@ -1742,9 +1805,12 @@ impl AlertingService {
         self.lock_notified().push(alert.clone());
         let resolve = is_resolve_alert(&alert);
         if resolve {
-            for (index, dest) in self.config.destinations.iter().enumerate() {
-                if let Some(key) = incident_order_key(dest, &alert) {
-                    self.mark_incident_resolved(index, &key);
+            let orders = self.lock_orders();
+            for index in 0..self.targets.len() {
+                if let Some(key) = self.order_key(index, &alert)
+                    && let Some(entry) = orders.get(&key)
+                {
+                    entry.mark_resolved();
                 }
             }
         }
@@ -1759,21 +1825,21 @@ impl AlertingService {
             if !self.should_send(dest, &alert.event_type) {
                 continue;
             }
-            let order_key = incident_order_key(dest, &alert);
             let Some(permit) = self.reserve_delivery(index, &alert.event_type) else {
                 continue;
             };
             let this = Arc::clone(self);
             let alert = Arc::clone(&alert);
             let span = span.clone();
-            let order = order_key.map(|key| this.register_order_task(index, key, resolve));
+            let mut order = self
+                .order_key(index, &alert)
+                .map(|key| self.register_order_task(key, resolve));
             tokio::spawn(
                 async move {
                     let _permit = permit;
-                    match &order {
+                    match &mut order {
                         Some(order) => {
-                            this.send_destination_ordered(index, &alert, order, resolve)
-                                .await;
+                            this.send_destination_ordered(index, &alert, order).await;
                         }
                         None => {
                             let _ = this.send_destination(index, &alert).await;
@@ -1816,23 +1882,11 @@ impl AlertingService {
         result.map(|_| ())
     }
 
-    async fn send_destination_ordered(
-        &self,
-        index: usize,
-        alert: &Alert,
-        order: &OrderTask,
-        resolve: bool,
-    ) {
+    async fn send_destination_ordered(&self, index: usize, alert: &Alert, order: &mut OrderTask) {
         let dest = &self.config.destinations[index];
         let dest_type = dest.destination_type();
         let _lock = order.entry.lock.lock().await;
-        if !resolve && order.entry.is_resolved() {
-            self.record_delivery(dest_type, alert, &Ok(DeliveryStatus::Stopped));
-            return;
-        }
-        let result = self
-            .send_with_retry(dest, alert, (!resolve).then_some(order.entry.as_ref()))
-            .await;
+        let result = self.send_with_retry(dest, alert, order.stop.as_mut()).await;
         self.record_delivery(dest_type, alert, &result);
     }
 
@@ -1921,26 +1975,25 @@ impl AlertingService {
         &self,
         dest: &DestinationConfig,
         alert: &Alert,
-        order: Option<&IncidentOrder>,
+        mut stop: Option<&mut watch::Receiver<bool>>,
     ) -> Result<DeliveryStatus, String> {
         let mut last_err = String::new();
         for attempt in 0..3u32 {
             if attempt > 0 {
                 let delay = Duration::from_secs(1 << attempt);
-                match order {
-                    Some(entry) => {
-                        let mut resolved = entry.subscribe();
-                        if !*resolved.borrow() {
-                            tokio::select! {
-                                _ = tokio::time::sleep(delay) => {}
-                                _ = resolved.wait_for(|resolved| *resolved) => {}
-                            }
-                        }
+                if let Some(signal) = stop.as_mut() {
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = signal.changed() => return Ok(DeliveryStatus::Stopped),
                     }
-                    None => tokio::time::sleep(delay).await,
+                } else {
+                    tokio::time::sleep(delay).await;
                 }
             }
-            if order.is_some_and(IncidentOrder::is_resolved) {
+            if stop.as_ref().is_some_and(|signal| {
+                let state = signal.borrow();
+                *state || state.has_changed()
+            }) {
                 return Ok(DeliveryStatus::Stopped);
             }
             match self.send_once(dest, alert).await {
@@ -2053,7 +2106,8 @@ impl Default for AlertingService {
             config: AlertingConfig::default(),
             http_client: reqwest::Client::builder().build().ok(),
             destination_in_flight: destination_limits(0),
-            orders: Mutex::new(HashMap::new()),
+            targets: Vec::new(),
+            orders: Arc::default(),
             #[cfg(test)]
             opsgenie_base: None,
             #[cfg(test)]
@@ -2081,22 +2135,6 @@ fn operations_details(alert: &Alert, mut put: impl FnMut(&'static str, serde_jso
     if let Some(resolved_at) = alert.resolved_at {
         put("resolved_at", resolved_at.to_rfc3339().into());
     }
-}
-
-/// PagerDuty and Opsgenie identify an incident across its trigger and resolve.
-/// Operational incidents use their incident ID, lifecycle alerts their
-/// mitigation ID.
-fn incident_order_key(dest: &DestinationConfig, alert: &Alert) -> Option<String> {
-    if alert.event_type == AlertEventType::Test {
-        return None;
-    }
-    if !matches!(
-        dest,
-        DestinationConfig::Pagerduty { .. } | DestinationConfig::Opsgenie { .. }
-    ) {
-        return None;
-    }
-    alert.incident_key().map(str::to_string)
 }
 
 #[cfg(test)]
@@ -2366,14 +2404,7 @@ mod tests {
             destinations: vec![],
             events: vec![AlertEventType::MitigationCreated],
         };
-        let svc = AlertingService {
-            config,
-            http_client: Some(reqwest::Client::new()),
-            destination_in_flight: destination_limits(0),
-            orders: Mutex::new(HashMap::new()),
-            opsgenie_base: None,
-            notified: Mutex::default(),
-        };
+        let svc = AlertingService::new(config);
         let dest = test_dest();
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationExpired));
@@ -2388,14 +2419,7 @@ mod tests {
                 AlertEventType::MitigationExpired,
             ],
         };
-        let svc = AlertingService {
-            config,
-            http_client: Some(reqwest::Client::new()),
-            destination_in_flight: destination_limits(0),
-            orders: Mutex::new(HashMap::new()),
-            opsgenie_base: None,
-            notified: Mutex::default(),
-        };
+        let svc = AlertingService::new(config);
         // Dest overrides global: only withdrawn
         let dest = DestinationConfig::Slack {
             webhook_url: "https://hooks.slack.com/test".into(),
@@ -2415,14 +2439,7 @@ mod tests {
             destinations: vec![],
             events: vec![AlertEventType::MitigationCreated],
         };
-        let svc = AlertingService {
-            config,
-            http_client: Some(reqwest::Client::new()),
-            destination_in_flight: destination_limits(0),
-            orders: Mutex::new(HashMap::new()),
-            opsgenie_base: None,
-            notified: Mutex::default(),
-        };
+        let svc = AlertingService::new(config);
         let dest = test_dest(); // events: vec![] -> inherits global
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationExpired));
@@ -2447,17 +2464,11 @@ mod tests {
         .unwrap();
         let destination_count = destinations.len();
         let per_destination = MAX_IN_FLIGHT_ALERT_DELIVERIES / destination_count;
-        let svc = Arc::new(AlertingService {
-            config: AlertingConfig {
-                destinations,
-                events: vec![],
-            },
-            http_client: None,
-            destination_in_flight: destination_limits(destination_count),
-            orders: Mutex::new(HashMap::new()),
-            opsgenie_base: None,
-            notified: Mutex::default(),
+        let mut svc = AlertingService::new(AlertingConfig {
+            destinations,
+            events: vec![],
         });
+        Arc::get_mut(&mut svc).unwrap().http_client = None;
         let failed = || {
             kinds
                 .iter()
@@ -4060,6 +4071,7 @@ mod tests {
         AlwaysSucceed,
         Trigger503,
         HoldTrigger,
+        HoldThenFail,
     }
 
     #[derive(Debug)]
@@ -4105,16 +4117,20 @@ mod tests {
             MockMode::AlwaysSucceed => state.provider.success_status(),
             MockMode::Trigger503 if !resolve => axum::http::StatusCode::SERVICE_UNAVAILABLE,
             MockMode::Trigger503 => state.provider.success_status(),
-            MockMode::HoldTrigger
+            MockMode::HoldTrigger | MockMode::HoldThenFail
                 if !resolve
                     && state
                         .hold_next_trigger
                         .swap(false, std::sync::atomic::Ordering::AcqRel) =>
             {
                 let _ = state.release.acquire().await;
-                state.provider.success_status()
+                if matches!(state.mode, MockMode::HoldThenFail) {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    state.provider.success_status()
+                }
             }
-            MockMode::HoldTrigger => state.provider.success_status(),
+            MockMode::HoldTrigger | MockMode::HoldThenFail => state.provider.success_status(),
         }
     }
 
@@ -4215,6 +4231,177 @@ mod tests {
             tokio::task::yield_now().await;
         }
         panic!("alert ordering entries remained after deliveries finished");
+    }
+
+    // Wait for every task in this generation, including any retry that has
+    // not yet reached the server. The semaphore is released after OrderTask.
+    async fn drain_single_destination(service: &AlertingService) {
+        let permits =
+            service.destination_in_flight[0].acquire_many(MAX_IN_FLIGHT_ALERT_DELIVERIES as u32);
+        let _all = tokio::time::timeout(Duration::from_secs(9), permits)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reload_orders_resolve_after_held_trigger_and_stops_retry() {
+        let incident = operations_incident(false);
+        let recovery = crate::domain::OperationsIncident {
+            resolved_at: Some(chrono::Utc::now()),
+            ..incident.clone()
+        };
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            for (trigger, resolve) in [
+                (
+                    lifecycle_alert(AlertEventType::MitigationCreated, "mit-reload"),
+                    lifecycle_alert(AlertEventType::MitigationWithdrawn, "mit-reload"),
+                ),
+                (
+                    Alert::operations_incident(&incident),
+                    Alert::operations_incident(&recovery),
+                ),
+            ] {
+                let (base, mut hits, release, server) =
+                    mock_server(provider, MockMode::HoldThenFail).await;
+                let (other, mut fast_hits, _, fast_server) =
+                    mock_server(MockProvider::PagerDuty, MockMode::AlwaysSucceed).await;
+                let mut old = provider_service(provider, &base);
+                let dest = opted_in(old.config.destinations[0].clone());
+                Arc::get_mut(&mut old).unwrap().config.destinations[0] = dest.clone();
+                let live = tokio::sync::RwLock::new(old.clone());
+                live.read().await.notify(trigger);
+                let first = recv_hit(&mut hits).await;
+                assert!(!first.resolve);
+
+                // A new target takes the old slot. It must not wait for the
+                // original target, whose request is still held at the server.
+                {
+                    let mut guard = live.write().await;
+                    let mut next = guard.reconfigured(AlertingConfig {
+                        destinations: vec![opted_in(pagerduty_destination(other)), dest],
+                        events: vec![AlertEventType::MitigationWithdrawn],
+                    });
+                    Arc::get_mut(&mut next).unwrap().opsgenie_base = old.opsgenie_base.clone();
+                    *guard = next;
+                }
+                live.read().await.notify(resolve);
+                let fast = recv_hit(&mut fast_hits).await;
+                assert!(fast.resolve);
+                assert_eq!(fast.incident, first.incident);
+                assert!(
+                    hits.try_recv().is_err(),
+                    "{provider:?}: resolve passed held trigger"
+                );
+                release.add_permits(1);
+                let second = recv_hit(&mut hits).await;
+                assert!(second.resolve, "{provider:?}: retry instead of resolve");
+                assert_eq!(second.incident, first.incident);
+                drain_single_destination(&old).await;
+                let current = live.read().await.clone();
+                wait_orders_empty(&current).await;
+                assert!(
+                    hits.try_recv().is_err(),
+                    "{provider:?}: trigger retried after resolve"
+                );
+                server.abort();
+                fast_server.abort();
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reload_replaces_destination_without_redirecting_pending_work() {
+        for pending in [false, true] {
+            let (base, mut hits, release, server) =
+                mock_server(MockProvider::PagerDuty, MockMode::HoldThenFail).await;
+            let (other, mut new_hits, _, new_server) =
+                mock_server(MockProvider::PagerDuty, MockMode::AlwaysSucceed).await;
+            let old = provider_service(MockProvider::PagerDuty, &base);
+            if pending {
+                old.notify(lifecycle_alert(AlertEventType::MitigationCreated, "prior"));
+                assert!(!recv_hit(&mut hits).await.resolve);
+            }
+            let next = old.reconfigured(AlertingConfig {
+                destinations: vec![pagerduty_destination(other)],
+                events: vec![],
+            });
+            for (event, resolve) in [
+                (AlertEventType::MitigationCreated, false),
+                (AlertEventType::MitigationExpired, true),
+            ] {
+                next.notify(lifecycle_alert(event, "current"));
+                let hit = recv_hit(&mut new_hits).await;
+                assert_eq!(hit.incident, "current");
+                assert_eq!(hit.resolve, resolve);
+                drain_single_destination(&next).await;
+            }
+            release.add_permits(1);
+            drain_single_destination(&old).await;
+            assert!(
+                hits.try_recv().is_err(),
+                "removed destination received another request"
+            );
+            assert!(
+                new_hits.try_recv().is_err(),
+                "old retry redirected to new destination"
+            );
+            server.abort();
+            new_server.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reload_readding_a_removed_target_allows_a_new_trigger() {
+        let (base, mut hits, release, server) =
+            mock_server(MockProvider::PagerDuty, MockMode::HoldThenFail).await;
+        let old = provider_service(MockProvider::PagerDuty, &base);
+        let trigger = lifecycle_alert(AlertEventType::MitigationCreated, "readded");
+        old.notify(trigger.clone());
+        assert!(!recv_hit(&mut hits).await.resolve);
+        let empty = old.reconfigured(AlertingConfig::default());
+        let next = empty.reconfigured(old.config.clone());
+        next.notify(trigger);
+        release.add_permits(1);
+        drain_single_destination(&old).await;
+        drain_single_destination(&next).await;
+        assert!(!hits.try_recv().expect("new trigger suppressed").resolve);
+        assert!(hits.try_recv().is_err(), "removed trigger retried");
+        server.abort();
+    }
+
+    // Removing and re-adding a target while a resolve waits behind an
+    // in-flight trigger must not let a later trigger overtake that resolve.
+    #[tokio::test(start_paused = true)]
+    async fn remove_readd_keeps_pending_resolve() {
+        let (base, mut hits, release, server) =
+            mock_server(MockProvider::PagerDuty, MockMode::HoldTrigger).await;
+        let old = provider_service(MockProvider::PagerDuty, &base);
+        old.notify(lifecycle_alert(
+            AlertEventType::MitigationCreated,
+            "pending",
+        ));
+        assert!(!recv_hit(&mut hits).await.resolve);
+        old.notify(lifecycle_alert(
+            AlertEventType::MitigationWithdrawn,
+            "pending",
+        ));
+        let empty = old.reconfigured(AlertingConfig::default());
+        let next = empty.reconfigured(old.config.clone());
+        next.notify(lifecycle_alert(
+            AlertEventType::MitigationCreated,
+            "pending",
+        ));
+        release.add_permits(1);
+        let resolve = recv_hit(&mut hits).await;
+        assert!(resolve.resolve, "trigger overtook the pending resolve");
+        drain_single_destination(&old).await;
+        drain_single_destination(&next).await;
+        assert!(
+            hits.try_recv().is_err(),
+            "trigger sent after the resolve reopened the incident"
+        );
+        server.abort();
     }
 
     #[tokio::test(start_paused = true)]
