@@ -149,6 +149,15 @@ fn unexported(peers: &[PeerExport]) -> ExportWarning {
     ExportWarning { reason, message }
 }
 
+/// Why a read produced an `Error` observation. Internal to the controller:
+/// excluded from API payloads so diagnosis does not parse error text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ExportReadCause {
+    #[default]
+    Failed,
+    BudgetExhausted,
+}
+
 /// Export evidence shared by blackholes and FlowSpec; the schema name is retained for compatibility.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct BlackholeExportEvidence {
@@ -169,6 +178,10 @@ pub struct BlackholeExportEvidence {
     /// On `error`, the last complete read's warning, kept so health does not flap.
     pub warning: Option<ExportWarning>,
     pub error: Option<String>,
+    /// Internal cause of an `Error` status; never serialized or documented.
+    #[serde(skip)]
+    #[schema(ignore)]
+    read_cause: ExportReadCause,
 }
 
 #[derive(Debug, Clone)]
@@ -225,7 +238,20 @@ impl BlackholeExportEvidence {
             counts: DispositionCounts::default(),
             warning: None,
             error: None,
+            read_cause: ExportReadCause::Failed,
         }
+    }
+
+    /// Mark an error observation as cut off by the pass budget rather than a
+    /// failed RPC. Internal: the public error field keeps its existing text.
+    pub(crate) fn set_read_cause(&mut self, cause: ExportReadCause) {
+        self.read_cause = cause;
+    }
+
+    /// Whether an `Error` observation was the pass budget cutting the read off.
+    pub(crate) fn budget_exhausted(&self) -> bool {
+        self.status == ExportObservation::Error
+            && self.read_cause == ExportReadCause::BudgetExhausted
     }
 
     /// One read's evidence. `sessions` is the pass's peer read, if it succeeded.
@@ -412,9 +438,11 @@ impl ExportEvidenceStore {
                 {
                     // A failed refresh cannot turn evidence from a previous owner into current data.
                     let error = evidence.error;
+                    let read_cause = evidence.read_cause;
                     evidence = previous.evidence.clone();
                     evidence.status = ExportObservation::Error;
                     evidence.error = error;
+                    evidence.read_cause = read_cause;
                     route_epoch = previous.epoch;
                 }
                 (
@@ -442,6 +470,22 @@ impl ExportEvidenceStore {
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
             .inventory_error = Some(error);
+    }
+
+    /// Borrow one route for projection without cloning peer details or errors.
+    pub(crate) fn with_route(
+        &self,
+        id: Uuid,
+        epoch: Option<u64>,
+        visit: impl FnOnce(Option<&BlackholeExportEvidence>, bool, bool),
+    ) {
+        let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
+        let stored = snapshot.routes.get(&id);
+        visit(
+            stored.map(|s| &s.evidence),
+            stored.is_some_and(|s| Some(s.epoch) != epoch),
+            snapshot.inventory_error.is_some(),
+        );
     }
 
     pub fn get(&self, mitigation_id: Uuid, epoch: Option<u64>) -> Option<BlackholeExportEvidence> {

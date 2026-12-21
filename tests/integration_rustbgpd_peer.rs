@@ -531,6 +531,68 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
     pair.remove().await;
 }
 
+/// The released daemon's effective scope resolves peer-group inheritance and
+/// the empty-list default; negotiation comes from its Established session.
+#[tokio::test]
+#[ignore = "requires isolated pinned Docker speakers; run scripts/test-rustbgpd.sh"]
+async fn released_doctor_peers_report_effective_scope_and_negotiation() {
+    use std::time::Duration;
+
+    let pair = peer_receipt::Pair::start_doctor_families().await;
+    let speaker = pair.rust.connect().await;
+    let inherited_address = pair.rust.peer_address.clone();
+    let observed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let observed = speaker.doctor_peers().await.unwrap();
+            if observed.sessions.len() == 2
+                && observed
+                    .sessions
+                    .iter()
+                    .any(|peer| peer.address == inherited_address && peer.state.is_established())
+            {
+                break observed;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("inherited peer Established and default peer present");
+    let inherited = observed
+        .sessions
+        .iter()
+        .find(|peer| peer.address == inherited_address)
+        .unwrap();
+    let go = pair.go.connect().await.doctor_peers().await.unwrap();
+    assert_eq!(go.sessions.len(), 1);
+    assert!(go.families.is_empty());
+    let families = &observed.families[&inherited.name];
+    assert_eq!(
+        families.configured,
+        Some(vec![
+            "ipv4_flowspec".to_string(),
+            "ipv6_flowspec".to_string(),
+            "l3vpn_ipv4_flowspec".to_string(),
+            "l3vpn_ipv6_flowspec".to_string(),
+        ])
+    );
+    assert_eq!(
+        families.negotiated,
+        Some(vec![
+            "ipv4_flowspec".to_string(),
+            "ipv6_flowspec".to_string()
+        ])
+    );
+    let default_peer = observed
+        .sessions
+        .iter()
+        .find(|peer| peer.address == rustbgpd::DEFAULT_FAMILY_PEER)
+        .unwrap();
+    let families = &observed.families[&default_peer.name];
+    assert_eq!(families.configured, Some(vec![]));
+    assert_eq!(families.negotiated, None);
+    pair.remove().await;
+}
+
 /// HTTP admission through prefixd, released speaker, and negotiated peer RIB.
 /// These are local intent and wire receipts; there is no router enforcement oracle.
 #[tokio::test]
