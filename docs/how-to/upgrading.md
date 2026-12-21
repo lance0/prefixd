@@ -2,6 +2,23 @@
 
 ## After 0.30.0
 
+### Identify the running build
+
+For support, include **Controller version** and **Controller build** from
+`prefixdctl status`, or the **Version** and **Build** rows in
+**Administration → Status**, plus `prefixdctl version` for the local CLI.
+Include the channel, short commit and dirty state, even when unknown. Do not
+send environment dumps, paths, tokens or credentials. The build is
+self-reported. Verify the signed release and artifact digests
+before installing or rolling back; `update check` compares versions only.
+
+Official builds set `PREFIXD_BUILD_REF` (`main`, `dev` or the exact `vX.Y.Z`
+release tag), `PREFIXD_BUILD_SHA` (full lowercase Git SHA) and
+`PREFIXD_BUILD_DIRTY` (`true` or `false`) at compile time. Source builders
+can supply those environment variables or Docker build arguments when known.
+Omit unknown values. Without them a local build reports `unknown`; setting
+them at runtime has no effect. No Compose changes are required.
+
 ### Update the API clients
 
 Upgrade the controller first, then update `prefixdctl` and the dashboard and
