@@ -37,24 +37,27 @@ pub(crate) async fn postgres() -> (ContainerAsync<Postgres>, PgPool) {
     let host = container.get_host().await.unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
-    let pool = init_postgres_pool(&url).await.unwrap();
-    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS prefixd_sync_probe (id bigserial PRIMARY KEY)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    (container, pool)
+    (container, init_postgres_pool(&url).await.unwrap())
 }
 
 /// Applies a synchronous-standby setting and proves the COMMIT path with a
-/// probe write commit on the main pool. A nonempty `expected` must make the
+/// probe write commit on the main pool. A nonempty `expected` must make a
 /// probe block in `SyncRep` (the checkpointer has processed the reload and set
-/// the shared flag); the probe is then terminated. An empty `expected` must let
-/// the probe commit return within the same bound after clearing the flag.
+/// the shared flag); a probe that commits before the flag is set is resent
+/// until one waits, and the waiting probe is then terminated. An empty
+/// `expected` must let one probe commit return within the same bound after
+/// clearing the flag.
 pub(crate) async fn configure_synchronous_standby(
     pool: &PgPool,
     sql: &'static str,
     expected: &str,
 ) {
+    if !expected.is_empty() {
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS prefixd_sync_probe (id bigserial PRIMARY KEY)")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
     sqlx::raw_sql(sql).execute(pool).await.unwrap();
     let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
         .fetch_one(pool)
@@ -73,14 +76,17 @@ pub(crate) async fn configure_synchronous_standby(
         )
         .await
         .unwrap();
-    let task_pool = probe_pool.clone();
-    let mut probe = tokio::spawn(async move {
-        let mut transaction = task_pool.begin().await?;
-        sqlx::query("INSERT INTO prefixd_sync_probe DEFAULT VALUES")
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await
-    });
+    let send_probe = || {
+        let task_pool = probe_pool.clone();
+        tokio::spawn(async move {
+            let mut transaction = task_pool.begin().await?;
+            sqlx::query("INSERT INTO prefixd_sync_probe DEFAULT VALUES")
+                .execute(&mut *transaction)
+                .await?;
+            transaction.commit().await
+        })
+    };
+    let mut probe = send_probe();
 
     if expected.is_empty() {
         let outcome = tokio::time::timeout(Duration::from_secs(5), &mut probe).await;
@@ -107,6 +113,14 @@ pub(crate) async fn configure_synchronous_standby(
 
     let waiting = async {
         loop {
+            if probe.is_finished() {
+                // Committed before the checkpointer set the shared flag.
+                (&mut probe)
+                    .await
+                    .expect("probe task did not panic")
+                    .expect("probe commit returns before the standby flag is set");
+                probe = send_probe();
+            }
             let waiter: Option<i32> = sqlx::query_scalar(
                 "SELECT pid FROM pg_stat_activity
                  WHERE wait_event = 'SyncRep' AND application_name = $1
