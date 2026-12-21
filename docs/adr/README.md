@@ -34,11 +34,11 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [024](024-loco-staged-migration.md) | Migrate to loco-rs in stages | Withdrawn 2026-11-14 by [026](026-facelift-framework-scope.md) | 2026-09-28 |
 | [025](025-pluggable-speaker-backends.md) | Pluggable speakers with rustbgpd preferred and GoBGP supported | Accepted | 2026-10-17 |
 | [026](026-facelift-framework-scope.md) | Defer framework migration during the facelift | Accepted; amended 2026-11-14 to cancel the Loco migration | 2026-10-17 |
-| [027](027-blackhole-mitigations.md) | Remotely triggered blackhole host routes as a second mitigation kind | Accepted; amended by [034](034-source-bound-api-tokens.md) | 2026-10-19 |
+| [027](027-blackhole-mitigations.md) | Remotely triggered blackhole host routes as a second mitigation kind | Accepted; amended by [034](034-source-bound-api-tokens.md); controller fence superseded by [042](042-controller-fence.md) | 2026-10-19 |
 | [028](028-amplification-matches.md) | Amplification-aware FlowSpec matches | Accepted; amended 2026-11-12 for manual TCP flags | 2026-10-19 |
 | [029](029-upstream-blackholing.md) | Provider-scoped upstream blackholing | Accepted (design only) | 2026-10-24 |
 | [030](030-scrubber-diversion.md) | Guarded diversion to an external scrubber | Accepted; return-leg amendment accepted 2026-11-12 and implemented | 2026-11-02 |
-| [031](031-source-prefix-matches.md) | Manual source-prefix FlowSpec matches | Proposed | 2026-10-22 |
+| [031](031-source-prefix-matches.md) | Manual source-prefix FlowSpec matches | Accepted; implemented in v0.23.0 | 2026-10-22 |
 | [032](032-vpn-flowspec-scope.md) | Scoped VPN FlowSpec origination | Accepted (implementation in progress) | 2026-11-08 |
 | [033](033-detector-prefix-mitigations.md) | Guarded detector-driven prefix mitigations | Accepted; router qualification pending; amended by [034](034-source-bound-api-tokens.md); source-port amendment accepted 2026-12-10 | 2026-11-13 |
 | [034](034-source-bound-api-tokens.md) | Source-bound scoped API tokens | Accepted (design only) | 2026-11-15 |
@@ -47,7 +47,8 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [037](037-sqlx-09-session-store-upgrade.md) | Upgrade to sqlx 0.9 and the matching session stack | Accepted | 2026-12-11 |
 | [038](038-lifecycle-database-budget.md) | Share one database budget across a lifecycle turn | Accepted (partially implemented) | 2026-12-20 |
 | [039](039-pause-automated-mitigations.md) | Pause automated mitigations per POP | Accepted (first PR built) | 2026-12-20 |
-| [040](040-api-error-codes.md) | Machine-readable API error codes | Accepted (first slice built) | 2026-12-20 |
+| [040](040-api-error-codes.md) | Machine-readable API error codes | Accepted; implemented | 2026-12-20 |
 | [041](041-doctor.md) | Check FlowSpec bring-up with `prefixdctl doctor` | Accepted | 2026-12-21 |
+| [042](042-controller-fence.md) | PostgreSQL controller fence | Accepted; supersedes the controller fence section of [027](027-blackhole-mitigations.md) | 2026-12-21 |
 
 ADRs are numbered sequentially as written. Retroactive ADRs (009-013) were documented on 2026-02-18 but dated to when the decision was originally made.

@@ -1,4 +1,4 @@
-//! Controller fence (ADR 027): at most one active controller per owner.
+//! Controller fence (ADR 042): at most one active controller per owner.
 //!
 //! The lifecycle mutex is in-process, so a PostgreSQL session advisory lock held
 //! on one dedicated connection decides which process may mutate the speaker.
