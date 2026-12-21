@@ -336,6 +336,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A stalled controller no longer holds write locks indefinitely between
+  statements.** PostgreSQL ends an idle repository write transaction after
+  at most five seconds of inactivity, releasing its locks for the next
+  controller. Running statements and commits keep their existing limits.
 - **A session check outage keeps you signed in.** A signed-in operator is
   never signed out by a 5xx or an unreachable session check; 401, 403 and
   other client errors still sign out. Retries use bounded exponential backoff
