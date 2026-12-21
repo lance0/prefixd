@@ -78,7 +78,7 @@ fn shared_link_local_addresses_have_distinct_health_and_export_identities() {
     ])
     .unwrap();
     let sessions = prometheus::GaugeVec::new(
-        prometheus::Opts::new("test_v080_peer_up", "Peer session"),
+        prometheus::Opts::new("test_peer_up", "Peer session"),
         &["peer"],
     )
     .unwrap();

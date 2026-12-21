@@ -427,9 +427,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **rustbgpd replies must confirm the result.** Blackhole adds without an
   outcome remain unconfirmed. A missing page version or inconsistent row
   count fails the entire blackhole inventory read.
+- **A FlowSpec export inventory failure applies only to the controller tenure
+  that recorded it.** After the controller loses and regains the fence, an
+  earlier tenure's failure no longer counts in health
+  `speaker.flowspec_exports.errors` or raises the `flowspec_export_error`
+  degraded reason; `flowspec_export_historical` still fires while that
+  tenure's evidence remains. `/v1/mitigations/{id}` shows the stored
+  `export_evidence.status` with `historical: true` instead of `error`. On a
+  standby, `prefixd_flowspec_export_read_errors` no longer stays at 1 or more
+  because of an inventory failure; a stored route whose own read failed still
+  counts.
 
 ### Fixed
 
+- **Doctor keeps a current-tenure export inventory failure as a failed check.**
+  After a fence regain it no longer reports the failure as historical while
+  retaining routes from the earlier tenure; an earlier tenure's failure stays
+  historical.
+- **`prefixdctl` human output escapes invisible format characters.** Besides
+  control characters, table and text output now escapes line and paragraph
+  separators, bidirectional controls, zero-width characters other than the
+  joiners U+200C and U+200D, the byte order mark and tag characters as
+  `\u{...}`, so a server-supplied value such as a peer name cannot reorder or
+  hide terminal text. Doctor escapes every text field of its table, including
+  peer names. Combining marks and other visible Unicode, including the joiners
+  that Persian, Indic and emoji text need, print unchanged. OIDC display names drop the same set, which now also covers the
+  soft hyphen, invisible operators, deprecated format controls and tag
+  characters.
+- **Bounded reads cut by the client statement limit log `database request
+  failed` with `sqlstate="57014"`.** The API status, code and public message are
+  unchanged. The error's message no longer includes the driver text, so no
+  log line that prints it does.
 - **Sign-in failures show readable messages instead of raw JSON.** `401` and
   the `400 validation_failed` the controller returns for a malformed username or
   an empty or over-long password show "Invalid username or password"; a `401`

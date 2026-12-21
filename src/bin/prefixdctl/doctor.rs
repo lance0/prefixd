@@ -134,32 +134,45 @@ fn label(state: DoctorState) -> &'static str {
 }
 
 fn table(report: &DoctorReport) {
-    println!(
+    print!("{}", table_text(report));
+}
+
+fn table_text(report: &DoctorReport) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    writeln!(
+        out,
         "POP: {}  Backend: {}  Mode: {}  Checked at: {}",
         human_text(&report.pop),
         human_text(&report.backend),
         human_text(&report.mode),
         report.checked_at.to_rfc3339()
-    );
-    println!(
+    )
+    .unwrap();
+    writeln!(
+        out,
         "Leased FlowSpec: {}  Result: {}",
         report.leased_flowspec,
         label(report.result)
-    );
-    println!("STATE CHECK SUBJECT REASON");
+    )
+    .unwrap();
+    writeln!(out, "STATE CHECK SUBJECT REASON").unwrap();
     for row in &report.checks {
-        print!("{} {}", label(row.state), row.check);
-        for s in [&row.peer, &row.family, &row.version].into_iter().flatten() {
-            print!(" {s}");
+        write!(out, "{} {}", label(row.state), human_text(&row.check)).unwrap();
+        if let Some(peer) = &row.peer {
+            write!(out, " {}", human_text(peer)).unwrap();
+        }
+        for s in [&row.family, &row.version].into_iter().flatten() {
+            write!(out, " {}", human_text(s)).unwrap();
         }
         if let Some(id) = row.mitigation_id {
-            print!(" {id}");
+            write!(out, " {id}").unwrap();
         }
         if let Some(minimum) = &row.minimum {
-            print!(" minimum={minimum}");
+            write!(out, " minimum={}", human_text(minimum)).unwrap();
         }
         if let Some(count) = row.count {
-            print!(" count={count}");
+            write!(out, " count={count}").unwrap();
         }
         if row.peer.is_none()
             && row.family.is_none()
@@ -168,10 +181,11 @@ fn table(report: &DoctorReport) {
             && row.minimum.is_none()
             && row.count.is_none()
         {
-            print!(" -");
+            write!(out, " -").unwrap();
         }
-        println!(" {}", row.reason);
+        writeln!(out, " {}", human_text(&row.reason)).unwrap();
     }
+    out
 }
 
 pub(super) async fn cmd_doctor(
@@ -204,5 +218,42 @@ pub(super) async fn cmd_doctor(
             ExitCategory::DoctorUnobserved,
             "doctor: one or more checks unobserved",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_escapes_controls_and_format_characters_in_every_text_field() {
+        let peer = "interface:a\u{202e}b\u{200b}\u{1b}[31m";
+        let mut check = DoctorCheck::new("peer\u{2066}", Pass, "establ\u{feff}ished\n", None);
+        check.peer = Some(peer.into());
+        check.family = Some("ipv4\u{200b}".into());
+        check.version = Some("0.88.0\u{202e}".into());
+        check.minimum = Some("0.88.0\u{1b}".into());
+        let report = DoctorReport {
+            schema_version: 1,
+            pop: "pop-a".into(),
+            backend: "rustbgpd".into(),
+            mode: "enforced".into(),
+            checked_at: chrono::Utc::now(),
+            leased_flowspec: true,
+            result: Pass,
+            checks: vec![check],
+        };
+        let text = table_text(&report);
+        assert!(
+            text.contains(
+                "pass peer\\u{2066} interface:a\\u{202e}b\\u{200b}\\u{1b}[31m \
+                 ipv4\\u{200b} 0.88.0\\u{202e} minimum=0.88.0\\u{1b} \
+                 establ\\u{feff}ished\\n\n"
+            ),
+            "{text}"
+        );
+        for raw in ['\u{1b}', '\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}'] {
+            assert!(!text.contains(raw), "{raw:?} in {text:?}");
+        }
     }
 }
