@@ -222,6 +222,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching dashboard and `prefixdctl`. See
   [update lease state monitors](docs/how-to/upgrading.md#update-lease-state-monitors).
 
+### Security
+
+- **parse5** — Updated 8.0.1 → 8.1.1, which fixes a denial of service through
+  incorrect low-surrogate pairing (GHSA-wp8c-jm64-5g84, high). parse5 is used
+  only by jsdom for dashboard tests; the dashboard image is not affected.
+  `bun audit` reports no vulnerabilities.
+
 ### Added
 
 - **See API tokens that are about to expire.** Administration → API tokens
