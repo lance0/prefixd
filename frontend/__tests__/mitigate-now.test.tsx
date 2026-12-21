@@ -103,7 +103,7 @@ describe("mitigate now", { timeout: 10_000 }, () => {
   })
 
   it("requires confirmation for a mitigate-now submit with an ownership warning", async () => {
-    const warning = "Address 203.0.113.10 belongs to no customer in the inventory; the rule can still be created."
+    const warning = "Address 203.0.113.10 belongs to no customer in the inventory."
     controller.route("POST", "/v1/mitigations/preview", () => json({
       outcome: "admissible", checked_at: now, mode: "enforced", speaker_state: "unobserved",
       candidate: {
