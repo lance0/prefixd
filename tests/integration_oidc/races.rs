@@ -97,6 +97,56 @@ pub async fn pause(
     gate
 }
 
+/// Hold the first sign-in after its account insert, before it locks the
+/// account, and return the transaction that holds it. A sequence picks the
+/// first one, since a sign-in that waits cannot record that it was picked.
+async fn pause_first_sign_in_after_its_insert(
+    pool: &PgPool,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    sqlx::raw_sql(
+        "CREATE SEQUENCE paused_sign_ins;
+         CREATE FUNCTION pause_sign_in() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF nextval('paused_sign_ins') = 1 THEN
+                 PERFORM pg_advisory_xact_lock_shared(36);
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER pause_sign_in AFTER INSERT ON oidc_identities
+             FOR EACH STATEMENT EXECUTE FUNCTION pause_sign_in();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(36)")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    gate
+}
+
+/// Wait until one session waits for another transaction's row lock.
+async fn waiting_on_a_row(pool: &PgPool) {
+    let wait = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'transactionid'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting == 1 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("no session waited on a row");
+}
+
 async fn accounts(pool: &PgPool) -> (i64, i64, i64) {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM oidc_identities), \
@@ -104,6 +154,15 @@ async fn accounts(pool: &PgPool) -> (i64, i64, i64) {
                 (SELECT count(*) FROM oidc_grants)",
     )
     .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn account_actions(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE target_type = 'sso_account' ORDER BY action",
+    )
+    .fetch_all(pool)
     .await
     .unwrap()
 }
@@ -157,6 +216,10 @@ async fn sign_ins_that_wait_for_a_deletion_are_ordered_by_their_start() {
         "an earlier sign-in used a deleted account"
     );
     assert_eq!(accounts(&ctx.pool).await, (1, 1, 0), "nothing was written");
+    assert_eq!(
+        account_actions(&ctx.pool).await,
+        ["sso_account.create", "sso_account.delete"]
+    );
 
     // One that starts after the deletion reactivates the account. The earlier
     // one is still refused.
@@ -165,6 +228,14 @@ async fn sign_ins_that_wait_for_a_deletion_are_ordered_by_their_start() {
     assert_eq!(new.identity_id, old.identity_id);
     assert!(finish(ctx.repo.as_ref(), before).await.is_none());
     assert_eq!(accounts(&ctx.pool).await, (1, 0, 1));
+    assert_eq!(
+        account_actions(&ctx.pool).await,
+        [
+            "sso_account.create",
+            "sso_account.delete",
+            "sso_account.restore"
+        ]
+    );
     for (grant, live) in [(old.grant_id, false), (new.grant_id, true)] {
         let found = ctx
             .repo
@@ -271,9 +342,7 @@ async fn nothing_lowers_the_cutoff() {
     assert!(finish(ctx.repo.as_ref(), first + 1).await.is_some());
 }
 
-#[tokio::test]
-async fn two_first_sign_ins_share_one_account() {
-    let ctx = TestContext::new().await;
+async fn concurrent_sign_ins(ctx: &TestContext) -> uuid::Uuid {
     let gate = pause(&ctx.pool, "INSERT", "oidc_grants").await;
     let mut tasks = Vec::new();
     for waiting in 1..=2 {
@@ -289,6 +358,97 @@ async fn two_first_sign_ins_share_one_account() {
     assert_eq!(grants[0].identity_id, grants[1].identity_id);
     assert_ne!(grants[0].grant_id, grants[1].grant_id);
     assert_eq!(accounts(&ctx.pool).await, (1, 0, 2));
+    grants[0].identity_id
+}
+
+#[tokio::test]
+async fn two_first_sign_ins_share_one_account() {
+    let ctx = TestContext::new().await;
+    concurrent_sign_ins(&ctx).await;
+    assert_eq!(account_actions(&ctx.pool).await, ["sso_account.create"]);
+}
+
+#[tokio::test]
+async fn concurrent_sign_ins_restore_once() {
+    let ctx = TestContext::new().await;
+    let id = sign_in(ctx.repo.as_ref()).await.identity_id;
+    assert!(ctx.repo.delete_sso_account(id, "admin").await.unwrap());
+    assert_eq!(concurrent_sign_ins(&ctx).await, id);
+    assert_eq!(
+        account_actions(&ctx.pool).await,
+        [
+            "sso_account.create",
+            "sso_account.delete",
+            "sso_account.restore"
+        ]
+    );
+}
+
+/// The deletion changes the account after the sign-in's insert and before its
+/// update. Only the update's row lock sees the new cutoff.
+#[tokio::test]
+async fn a_deletion_between_a_sign_ins_insert_and_update_refuses_it() {
+    let ctx = TestContext::new().await;
+    let old = sign_in(ctx.repo.as_ref()).await;
+    let before = start(&ctx.pool).await;
+    let insert_gate = pause_first_sign_in_after_its_insert(&ctx.pool).await;
+    let repo = ctx.repo.clone();
+    let signing_in = tokio::spawn(async move { finish(repo.as_ref(), before).await });
+    blocked(&ctx.pool, 1).await;
+    // The deletion has raised the cutoff and holds the account's row.
+    let delete_gate = pause(&ctx.pool, "DELETE", "oidc_grants").await;
+    let repo = ctx.repo.clone();
+    let deleting =
+        tokio::spawn(async move { repo.delete_sso_account(old.identity_id, "admin").await });
+    blocked(&ctx.pool, 2).await;
+    insert_gate.rollback().await.unwrap();
+    waiting_on_a_row(&ctx.pool).await;
+    delete_gate.rollback().await.unwrap();
+
+    assert!(deleting.await.unwrap().unwrap());
+    assert!(
+        signing_in.await.unwrap().is_none(),
+        "a sign-in that started before the deletion restored the account"
+    );
+    assert_eq!(accounts(&ctx.pool).await, (1, 1, 0));
+    assert_eq!(
+        account_actions(&ctx.pool).await,
+        ["sso_account.create", "sso_account.delete"]
+    );
+}
+
+/// Another sign-in restores the account after this one's insert and before its
+/// update. Only the update's row lock sees that the account is restored.
+#[tokio::test]
+async fn a_restore_between_a_sign_ins_insert_and_update_is_recorded_once() {
+    let ctx = TestContext::new().await;
+    let id = sign_in(ctx.repo.as_ref()).await.identity_id;
+    assert!(ctx.repo.delete_sso_account(id, "admin").await.unwrap());
+    let insert_gate = pause_first_sign_in_after_its_insert(&ctx.pool).await;
+    let repo = ctx.repo.clone();
+    let later = tokio::spawn(async move { sign_in(repo.as_ref()).await });
+    blocked(&ctx.pool, 1).await;
+    // The first sign-in has restored the account and holds its row.
+    let grant_gate = pause(&ctx.pool, "INSERT", "oidc_grants").await;
+    let repo = ctx.repo.clone();
+    let first = tokio::spawn(async move { sign_in(repo.as_ref()).await });
+    blocked(&ctx.pool, 2).await;
+    insert_gate.rollback().await.unwrap();
+    waiting_on_a_row(&ctx.pool).await;
+    grant_gate.rollback().await.unwrap();
+
+    assert_eq!(first.await.unwrap().identity_id, id);
+    assert_eq!(later.await.unwrap().identity_id, id);
+    assert_eq!(accounts(&ctx.pool).await, (1, 0, 2));
+    assert_eq!(
+        account_actions(&ctx.pool).await,
+        [
+            "sso_account.create",
+            "sso_account.delete",
+            "sso_account.restore"
+        ],
+        "both sign-ins recorded a restore"
+    );
 }
 
 #[tokio::test]

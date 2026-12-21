@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- [Update account reports](docs/how-to/upgrading.md#update-account-reports)
+  for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer
   logs `export read failed; export unknown` or `last complete export
   observation has no committed Established peer` for each rule. A pass with
@@ -187,9 +189,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket now name the path, the failed check and the mode or UID instead of a
   fixed phrase. See
   [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
+- **Check monitors keyed only on lease renewal overdue.** One lease after the
+  last live observation, health now reports `speaker.lease.state: expired`
+  with `renewal_overdue: false` and the `lease_expired` reason instead of
+  `lease_renewal_overdue`, and doctor reports `expired`. Match both reasons, or
+  alert on `prefixd_injection_lease_renewal_overdue`, which still fires. See
+  [controller health and lease warnings](docs/how-to/upgrading.md#controller-health-and-lease-warnings).
 
 ### Added
 
+- **See who created a local account.** Admin → Users and `prefixdctl operators
+  list` show the recorded creator or **Not recorded**. The audit log now
+  records when directory sign-in creates an account or restores one after
+  deletion. [Reset passwords when removing access](docs/how-to/oidc.md#remove-access)
+  even if the audit log shows no password change.
 - **Tell main and release builds apart.** `prefixdctl status`, the dashboard
   and authenticated health detail show the controller's build channel, short
   commit and dirty state when known. `prefixdctl version` describes the local
@@ -489,6 +502,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A held lease reads `expired` one lease after its last live observation.**
+  Failed renewals already read `expired` after a lease; a stalled renewal task
+  and a TTL refresh after a stop at the bound now do too, and the lease stays
+  `expired` until a successful renewal or leased add restores `live`.
+  Before, a stalled task kept `state: live` with `renewal_overdue: true`, the
+  `lease_renewal_overdue` health reason, doctor `renewal_overdue` and the
+  dashboard's "Lease renewal overdue", and a refreshed bound returned an
+  expired lease to `live`. Now health reports `state: expired`,
+  `remaining_seconds: 0` and `renewal_overdue: false` with the `lease_expired`
+  reason, doctor fails with `expired` (a renewal stopped at the bound still
+  reports `renewal_stopped`), and the dashboard shows "Injection lease
+  expired". `prefixd_injection_lease_state` is now refreshed on every metrics
+  scrape, so it agrees with health while the renewal task is stalled.
+  `prefixd_injection_lease_renewal_overdue` is unchanged and stays `1`.
+  Expiry is still a local estimate from elapsed time, not a speaker read. This
+  changes the reported state, not the renewal schedule or the TTL bound.
 - **A standby start accepts an owned leased rule or route committed during the
   startup read race.** When the speaker holds rules or routes under this
   controller's injection owner that the first ledger read cannot explain,
@@ -529,8 +558,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads, so failed restarts cannot reset the bound to a fresh margin. An
   already-past latest expiry or an empty stored set stops renewal at once until
   a read or leased write confirms active intent. Runtime reads keep the margin,
-  and health estimates a stopped lease's lapse from the last confirmed-live
-  observation plus one lease, and a startup stop logs `injection lease renewal
+  and health estimates a lease's lapse from the last confirmed-live
+  observation plus one lease, whether or not renewal stopped (see the
+  `expired` entry above), and a startup stop logs `injection lease renewal
   stopped at startup`. If that read fails, startup fails with the storage
   error before any renewal, like the other startup checks; this is not a new
   startup refusal.
