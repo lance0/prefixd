@@ -153,10 +153,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   observations read `Not reported` and failed observations read `Unknown`, and
   router enforcement reads `Not confirmed by the router`. An active row is
   stored intent: it is stored before the announcement and stays active when
-  the announcement fails. So `Sent to speaker` reads `Not reported` unless the
-  speaker's local inventory holds a rule with the same match and action (the
-  owner is not checked). The speaker inventory is compared only with live
-  enforced rows on this controller's POP. Export `committed` reads `Committed
+  the announcement fails. So `Sent to speaker` reads `Not reported` for live
+  enforced rows. `Seen in speaker RIB` reports a rule with the same match and
+  action in the speaker's local inventory (the owner is not checked); it is
+  compared only with live enforced rows on this controller's POP, and reads
+  `Not yet` until a speaker read sent after the row's current version arrives. Export `committed` reads `Committed
   to peer (Adj-RIB-Out)`; the peer can be a route reflector. The dashboard and
   `prefixdctl status`, `mitigations list` and `mitigations get` label live rows
   `active intent; not confirmed by the router`, or `dry run; nothing sent`;

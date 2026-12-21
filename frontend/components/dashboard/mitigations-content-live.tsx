@@ -10,7 +10,7 @@ import { StatusBadge } from "@/components/dashboard/status-badge"
 import { OriginTag } from "@/components/dashboard/status-pill"
 import { DivertedIndicator, DiversionsUnknownNotice } from "@/components/dashboard/diverted-indicator"
 import { WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
-import { EvidenceLadder, LADDER_SPEAKER_REFRESH_MS, speakerInventoryFromQuery } from "@/components/dashboard/evidence-ladder"
+import { EvidenceLadder, useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { ActionBadge } from "@/components/dashboard/action-badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -20,7 +20,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip"
-import { useConfigInventory, useControllerPop, useMitigations, usePops, useSpeakerRoutes, useWithdrawalCache } from "@/hooks/use-api"
+import { useConfigInventory, useMitigations, usePops, useWithdrawalCache } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useSingleWithdrawal, WITHDRAWAL_PENDING_NOTE } from "@/hooks/use-withdrawal"
 import {
@@ -275,9 +275,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   }
 
   const { data: mitigationsResp, error, isLoading, mutate } = useMitigations(listParams)
-  const speakerRoutes = useSpeakerRoutes(LADDER_SPEAKER_REFRESH_MS)
-  const speakerEvidence = speakerInventoryFromQuery(speakerRoutes)
-  const controllerPop = useControllerPop()
+  const { speaker: speakerEvidence, controllerPop } = useLadderSpeakerEvidence(mitigationsResp?.mitigations)
 
   const { data: inventory, error: inventoryError } = useConfigInventory()
   const { data: popInventory, error: popsError } = usePops()

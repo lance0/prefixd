@@ -65,22 +65,33 @@ export function useStats() {
   )
 }
 
+/** `requestedAt` is the client's monotonic clock when the read was sent. */
+export type SpeakerRoutesSnapshot = api.SpeakerRoutesResponse & { requestedAt: number }
+
+export async function fetchSpeakerRoutesSnapshot(): Promise<SpeakerRoutesSnapshot> {
+  const requestedAt = performance.now()
+
+  return { ...await api.getSpeakerRoutes(), requestedAt }
+}
+
 /** The evidence ladder passes a slower interval; the inventory view keeps the default. */
 export function useSpeakerRoutes(refreshInterval = REFRESH_INTERVAL) {
-  return useSWR("speaker-routes", api.getSpeakerRoutes, {
+  return useSWR("speaker-routes", fetchSpeakerRoutesSnapshot, {
     refreshInterval,
     revalidateOnFocus: true,
   })
 }
 
 /**
- * This controller's POP, from the health snapshot the top bar already polls.
- * Unknown while loading or after a failed read.
+ * This controller's POP, from the health snapshot the top bar already polls:
+ * `undefined` while loading, `null` after a failed read or without a POP.
  */
-export function useControllerPop(): string | undefined {
+export function useControllerPop(): string | null | undefined {
   const { data, error } = useSWR("health-detail", fetchHealthDetailSnapshot)
 
-  return error ? undefined : data?.pop
+  if (error) return null
+
+  return data ? data.pop || null : undefined
 }
 
 /** `null` fetches nothing, for a query that depends on data still loading. */

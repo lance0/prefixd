@@ -1,4 +1,6 @@
+import { useEffect, useState } from "react"
 import { StatusPill, type StatusTone } from "./status-pill"
+import { useControllerPop, useSpeakerRoutes } from "@/hooks/use-api"
 import type {
   BlackholeExportEvidence,
   LocalFlowSpecRule,
@@ -28,6 +30,8 @@ export type SpeakerInventoryEvidence =
       state: "ready"
       observation_scope: SpeakerRoutesResponse["observation_scope"]
       routes: LocalFlowSpecRule[]
+      /** Whether this read was sent after the client first saw the row's current version. */
+      covers?: (mitigation: Mitigation) => boolean
     }
 
 export const ROUTER_CAVEAT = "active intent; not confirmed by the router"
@@ -62,6 +66,57 @@ export function speakerInventoryFromQuery(query: {
     state: "ready",
     observation_scope: query.data.observation_scope,
     routes: query.data.routes,
+  }
+}
+
+export interface LadderSpeakerEvidence {
+  speaker: SpeakerInventoryEvidence
+  /** `undefined` while loading, `null` when unknown. */
+  controllerPop: string | null | undefined
+}
+
+function rowVersion(mitigation: Mitigation): string {
+  return `${mitigation.mitigation_id}@${mitigation.updated_at}`
+}
+
+/**
+ * Shared speaker inventory for ladder views. A read covers a row only when it
+ * was sent after this view first saw the row's current version, and a new row
+ * version triggers a fresh read, so a read that predates a row never reads as
+ * Failed or Confirmed for it. Both times use the same monotonic client clock.
+ */
+export function useLadderSpeakerEvidence(rows: Mitigation[] | undefined): LadderSpeakerEvidence {
+  const query = useSpeakerRoutes(LADDER_SPEAKER_REFRESH_MS)
+  const controllerPop = useControllerPop()
+  const [seenAt, setSeenAt] = useState<ReadonlyMap<string, number>>(() => new Map())
+  const versions = rows?.map(rowVersion).join("\n") ?? ""
+  const { mutate } = query
+
+  useEffect(() => {
+    const current = versions ? versions.split("\n") : []
+
+    if (current.every((version) => seenAt.has(version))) return
+    const now = performance.now()
+
+    setSeenAt((previous) => new Map(current.map((version) => [version, previous.get(version) ?? now])))
+    void mutate()
+  }, [versions, seenAt, mutate])
+
+  const speaker = speakerInventoryFromQuery(query)
+  const requestedAt = query.data?.requestedAt
+
+  if (speaker.state !== "ready" || requestedAt === undefined) return { speaker, controllerPop }
+
+  return {
+    speaker: {
+      ...speaker,
+      covers: (mitigation) => {
+        const seen = seenAt.get(rowVersion(mitigation))
+
+        return seen !== undefined && requestedAt > seen
+      },
+    },
+    controllerPop,
   }
 }
 
@@ -188,7 +243,7 @@ const OWNER_NOT_CHECKED = "a rule with the same match and action is present (own
 
 type InventoryComparison =
   | { kind: "skip"; state: EvidenceState; detail: string }
-  | { kind: "loading" | "unsupported" | "error" }
+  | { kind: "loading" | "unsupported" | "error" | "stale" }
   | { kind: "match" | "miss"; scope: SpeakerRoutesResponse["observation_scope"] }
 
 /**
@@ -216,6 +271,10 @@ function compareWithInventory(
     return { kind: "skip", state: "not_reported", detail: "Admission mode is unknown, so the speaker inventory is not compared." }
   }
 
+  if (controllerPop === undefined) {
+    return { kind: "skip", state: "not_yet", detail: "This controller's POP is loading." }
+  }
+
   if (!controllerPop) {
     return { kind: "skip", state: "not_reported", detail: "This controller's POP is unknown, so the speaker inventory is not compared." }
   }
@@ -230,16 +289,12 @@ function compareWithInventory(
 
   if (speaker.state !== "ready") return { kind: speaker.state }
 
+  if (speaker.covers && !speaker.covers(mitigation)) return { kind: "stale" }
+
   return {
     kind: speaker.routes.some((rule) => speakerRuleMatchesMitigation(rule, mitigation)) ? "match" : "miss",
     scope: speaker.observation_scope,
   }
-}
-
-const SENT_MATCH_DETAIL: Record<SpeakerRoutesResponse["observation_scope"], string> = {
-  retained_local_flow_spec_intent: `The speaker retains this as local intent: ${OWNER_NOT_CHECKED}.`,
-  accepted_local_flow_spec_rib: `The speaker's accepted local FlowSpec RIB holds it: ${OWNER_NOT_CHECKED}.`,
-  adapter_local_flow_spec: `The adapter read it back: ${OWNER_NOT_CHECKED}.`,
 }
 
 function intentRung(mitigation: Mitigation): EvidenceRung {
@@ -258,11 +313,7 @@ function intentRung(mitigation: Mitigation): EvidenceRung {
   }
 }
 
-function sentRung(
-  mitigation: Mitigation,
-  speaker: SpeakerInventoryEvidence | undefined,
-  controllerPop: string | null | undefined,
-): EvidenceRung {
+function sentRung(mitigation: Mitigation): EvidenceRung {
   const base = { id: "sent" as const, label: "Sent to speaker (RPC accepted)", shortLabel: "Sent" }
 
   if (mitigation.announcement_outcome === "unconfirmed") {
@@ -286,15 +337,8 @@ function sentRung(
   }
 
   if (mitigation.origin_mode === "enforced") {
-    // A failed announcement leaves the row active, so active alone proves nothing about the RPC.
-    const comparison = speaker && mitigation.action_type !== "blackhole"
-      ? compareWithInventory(mitigation, speaker, controllerPop)
-      : null
-
-    if (comparison?.kind === "match") {
-      return { ...base, state: "confirmed", detail: SENT_MATCH_DETAIL[comparison.scope] }
-    }
-
+    // A failed announcement leaves the row active, and an inventory match does not
+    // check the owner, so nothing here shows that this row's RPC was accepted.
     return { ...base, state: "not_reported", detail: "Active intent; RPC acceptance is not recorded." }
   }
 
@@ -356,6 +400,8 @@ function observedRung(
         return { ...base, state: comparison.state, detail: comparison.detail }
       case "loading":
         return { ...base, state: "not_yet", detail: "Local speaker inventory observation is loading." }
+      case "stale":
+        return { ...base, state: "not_yet", detail: "The last speaker read predates this row's current version." }
       case "unsupported":
         return { ...base, state: "not_reported", detail: "This speaker does not report its local FlowSpec inventory." }
       case "error":
@@ -452,7 +498,7 @@ export function buildEvidenceLadder(
 ): EvidenceRung[] {
   return [
     intentRung(mitigation),
-    sentRung(mitigation, options.speaker, options.controllerPop),
+    sentRung(mitigation),
     observedRung(mitigation, options.speaker, options.controllerPop),
     exportedRung(mitigation),
     enforcedRung(),

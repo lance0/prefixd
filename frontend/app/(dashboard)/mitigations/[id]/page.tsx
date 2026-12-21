@@ -4,7 +4,7 @@ import { use, useEffect, useRef, useState } from "react"
 import Link from "next/link"
 import { useSWRConfig } from "swr"
 import { mitigationTargetHref } from "@/lib/destination"
-import { useMitigation, useMitigations, useConfigInventory, useSignalGroupDetail, useSpeakerRoutes, useControllerPop } from "@/hooks/use-api"
+import { useMitigation, useMitigations, useConfigInventory, useSignalGroupDetail } from "@/hooks/use-api"
 import { useSingleWithdrawal } from "@/hooks/use-withdrawal"
 import { StatusBadge } from "@/components/dashboard/status-badge"
 import { ActionBadge } from "@/components/dashboard/action-badge"
@@ -32,7 +32,7 @@ import { usePermissions } from "@/hooks/use-permissions"
 import { formatConfidence } from "@/lib/confidence"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { ExportEvidenceCard } from "@/components/dashboard/export-evidence"
-import { EvidenceLadder, LADDER_SPEAKER_REFRESH_MS, mitigationRouterNote, speakerInventoryFromQuery } from "@/components/dashboard/evidence-ladder"
+import { EvidenceLadder, mitigationRouterNote, useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { MitigationTimeline } from "@/components/dashboard/mitigation-timeline"
 
 function protocolName(proto: number | null): string {
@@ -98,9 +98,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
   const { data: mitigation, error: mitigationError, isLoading, mutate } = useMitigation(id)
   const { mutate: mutateCache } = useSWRConfig()
   const { data: inventory } = useConfigInventory()
-  const speakerRoutes = useSpeakerRoutes(LADDER_SPEAKER_REFRESH_MS)
-  const speakerEvidence = speakerInventoryFromQuery(speakerRoutes)
-  const controllerPop = useControllerPop()
+  const { speaker: speakerEvidence, controllerPop } = useLadderSpeakerEvidence(mitigation ? [mitigation] : undefined)
 
   // Rules one event produced share triggering_event_id (ADR 028); list them as siblings.
   const { data: victimMitigations, error: victimMitigationsError } = useMitigations(mitigation ? { victim_ip: mitigation.victim_ip, limit: 100 } : null)

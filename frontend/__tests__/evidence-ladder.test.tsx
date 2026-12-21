@@ -79,7 +79,7 @@ describe("evidence ladder model", () => {
     const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "accepted_local_flow_spec_rib", routes: [{ ...localRule, owner: "another-injector" }] }
     const ladder = renderLadder(base, ready)
     expect(ladder("observed")).toHaveTextContent("a rule with the same match and action is present (owner not checked)")
-    expect(ladder("sent")).toHaveTextContent("a rule with the same match and action is present (owner not checked)")
+    expect(ladder("sent")).toHaveAttribute("data-state", "not_reported")
   })
 
   it("describes stored intent, never delivery, and names dry runs", () => {
@@ -194,13 +194,30 @@ describe("evidence ladder rungs", () => {
   })
 
   it.each([
-    ["retained_local_flow_spec_intent", "retains this as local intent"],
-    ["accepted_local_flow_spec_rib", "accepted local FlowSpec RIB holds it"],
-    ["adapter_local_flow_spec", "adapter read it back"],
-  ] as const)("upgrades the sent rung on a %s match with scope wording", (scope, detail) => {
-    const rung = renderLadder(base, { state: "ready", observation_scope: scope, routes: [localRule] })("sent")
-    expect(rung).toHaveAttribute("data-state", "confirmed")
-    expect(rung).toHaveTextContent(detail)
+    "retained_local_flow_spec_intent",
+    "accepted_local_flow_spec_rib",
+    "adapter_local_flow_spec",
+  ] as const)("keeps the sent rung Not reported when the %s inventory matches, since a match does not check the owner", (scope) => {
+    const ladder = renderLadder(base, { state: "ready", observation_scope: scope, routes: [localRule] })
+    expect(ladder("observed")).toHaveAttribute("data-state", "confirmed")
+    expect(ladder("sent")).toHaveAttribute("data-state", "not_reported")
+    expect(ladder("sent")).toHaveTextContent("Active intent; RPC acceptance is not recorded.")
+    expect(within(ladder("sent")).queryByText("Confirmed")).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ["a match", [localRule]],
+    ["a miss", []],
+  ])("a read that does not cover the row's current version reads Not yet on %s", (_, routes) => {
+    const stale: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes, covers: () => false }
+    const rung = renderLadder(base, stale)("observed")
+    expect(rung).toHaveAttribute("data-state", "not_yet")
+    expect(within(rung).getByText("Not yet")).toHaveAttribute("data-tone", "neutral")
+    expect(rung).toHaveTextContent("The last speaker read predates this row's current version.")
+    cleanup()
+
+    const fresh = renderLadder(base, { ...stale, covers: () => true })("observed")
+    expect(fresh).toHaveAttribute("data-state", routes.length ? "confirmed" : "failed")
   })
 
   describe("speaker inventory applies only to live enforced rows on this controller's POP", () => {
@@ -222,6 +239,13 @@ describe("evidence ladder rungs", () => {
       cleanup()
 
       expect(renderLadder({ ...base, pop: "fra1" }, empty)("observed")).toHaveAttribute("data-state", "not_reported")
+    })
+
+    it("a loading controller POP reads Not yet", () => {
+      render(<EvidenceLadder mitigation={base} speaker={ready} controllerPop={undefined} />)
+      const rung = document.querySelector<HTMLElement>('[data-rung="observed"]')!
+      expect(rung).toHaveAttribute("data-state", "not_yet")
+      expect(rung).toHaveTextContent("This controller's POP is loading.")
     })
 
     it("an unknown controller POP is not reported", () => {
