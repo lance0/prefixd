@@ -213,6 +213,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **The dashboard shows why the policy engine chose an action.** Hover over
+  or focus **View mitigation details** in the list for the reason. The
+  **Decision** card shows the selected playbook, step, rule, fallback and
+  correlation evidence at admission. It distinguishes an unreadable record
+  from an older mitigation with only current signal group data.
 - **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
   and `prefixdctl mitigations get` show the original playbook, rule, port
   group, fallback and correlation evidence, even after withdrawal. List rows

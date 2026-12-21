@@ -414,6 +414,35 @@ export interface CorrelationContext {
   explanation?: string | null
 }
 
+type AdmissionCorrelation = { status: "disabled" } | {
+  status: "recorded"
+  signal_group_id: string
+  min_sources: number
+  confidence_threshold: number
+  gate_playbook: string | null
+  derived_confidence: number
+  source_count: number
+  contributing_sources: string[]
+  explanation: string
+}
+
+type PolicyDecision = { status: "unreadable" } | {
+  status: "recorded"
+  version: "v1"
+  reason: string
+  selection: {
+    playbook: string
+    step_index: number
+    rule_index: number | null
+    chunk_index: number
+    original_vector: string
+    effective_vector: string
+    fallback_reason: "no_matching_playbook" | "no_reflector_ports" | null
+  }
+  /** Detail only. The list and WebSocket carry the selection and reason. */
+  correlation?: AdmissionCorrelation
+}
+
 export type AnnouncementOutcome = "unconfirmed"
 
 /** Next hop and communities frozen into a blackhole at admission: saved intent, not router state. */
@@ -540,6 +569,8 @@ export interface Mitigation {
   } | null
   /** Mode that admitted this row; null (or absent from older controllers) is unknown, not enforced. */
   origin_mode?: "dry-run" | "enforced" | null
+  /** Original detector decision. Manual and older rows have no record. */
+  policy_decision?: PolicyDecision | null
   /** Correlation context (present when mitigation was created via corroboration) */
   correlation?: CorrelationContext | null
   /** Present only for a blackhole, which drops all traffic to the victim. */
