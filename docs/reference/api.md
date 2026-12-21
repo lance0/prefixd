@@ -3703,7 +3703,7 @@ cookie. The response is
 
 | Status | HTTP | Meaning |
 |--------|------|---------|
-| `standby` | 503 | Another controller holds this POP's fence ([ADR 027](../adr/027-blackhole-mitigations.md)) |
+| `standby` | 503 | Another controller holds this POP's fence ([ADR 042](../adr/042-controller-fence.md)) |
 | `draining` | 503 | A shutdown signal arrived; the controller still holds the fence until it exits |
 | `ready` | 200 | This controller holds the fence and accepts mutations |
 
@@ -4189,12 +4189,9 @@ does not change this. If prefixd stops while the speaker runs, they stay
 announced until prefixd returns or an operator withdraws them. `lease` is
 present with `blackhole.leased` or `bgp.rustbgpd.leased_flowspec`: `state` is
 `none` (no generation held yet), `live`, `renewal_failing` (the last renewal
-failed but the lease may still be live), `expired` (the speaker refused the
-generation, no renewal succeeded for a whole lease, or renewal stopped at the
-TTL bound while this controller still held the fence and one lease has passed
-since its last live observation, so the lease is expected to have lapsed; this
-is a local estimate, not a speaker read, and another controller's renewal or an
-earlier run's longer lease can keep it live), `not_renewing`
+failed but the lease may still be live), `expired` (the generation was lost
+or one lease has passed since this controller's last live observation),
+`not_renewing`
 (dry-run, which never renews) or `standby` (this controller does not hold the
 fence and stopped renewing at its TTL bound because it cannot read leased
 intent; another controller may still keep the lease live). During a
@@ -4202,6 +4199,10 @@ PostgreSQL outage the active controller loses its fence within seconds, so it
 reports `standby` with `renewal_stopped: "ttl_bound"`, not `expired`, even
 after rustbgpd has removed the routes; detect that from `renewal_stopped`
 together with `prefixd_controller_fence_active`. `generation` is held in memory and changes after a speaker restart.
+A lapse based on elapsed time is a local estimate, not a speaker read.
+Another controller's renewal or an earlier run's longer lease can keep the
+generation live. Refreshing the TTL bound allows renewal to resume but leaves
+a lapsed lease `expired` until a renewal or leased add succeeds.
 `remaining_seconds` is a local monotonic estimate: whole seconds from the last
 live observation until one configured lease has elapsed, zero for `expired`,
 and null for `none`, `not_renewing` or `standby`. It counts down across failed
@@ -4213,8 +4214,9 @@ estimate. It proves neither route installation nor router forwarding.
 renewal intervals have passed since the last live observation, or renewal
 stopped at the TTL bound. It is sampled when health is read, so a stalled
 renewal task cannot leave the dashboard silently showing its old live state.
-This warning does not change the lease state or prove remote expiry. A
-successful renewal or leased add refreshes the observation.
+This warning does not prove remote expiry. Once one lease has passed since
+the last live observation, the state becomes `expired` and `renewal_overdue`
+reads `false`. A successful renewal or leased add refreshes the observation.
 `has_leased_intent` describes local desired leased intent, not remote routes:
 null before observation, true after a committed owned leased write or a
 successful inventory containing owned leased intent, and false after a
@@ -5247,7 +5249,8 @@ is `1` for the
 current state (`none`, `live`, `renewal_failing`, `expired`, `not_renewing`
 or `standby`) and `0` for
 the others, matching health detail's `speaker.lease.state` after each
-renewal tick and state change. Both series exist with zero values in every deployment.
+renewal tick, state change and metrics scrape, so a stalled renewal task
+cannot leave it at `live`. Both series exist with zero values in every deployment.
 
 `prefixd_leased_mitigations_active{pop}` counts active enforced FlowSpec and
 blackhole intent recorded under this controller's injection owner in the last
@@ -5380,7 +5383,8 @@ Standard `ErrorResponse` bodies follow this flat format:
 ```
 
 `code` is a required stable snake_case value from the [error codes](#error-codes)
-table and the OpenAPI `ApiErrorCode` enum. `error` is the human-readable,
+table and the OpenAPI `ApiErrorCode` enum; the contract is recorded in
+[ADR 040](../adr/040-api-error-codes.md). `error` is the human-readable,
 allowlisted message; clients branch on `code`, not on `error` text. `details` is
 optional bounded context. The API strips control characters from
 `details.reason` and limits it to 200 characters. `details.field` is reserved
@@ -5609,7 +5613,7 @@ resend is safe only where the controller deduplicates it:
 ### Standby controller
 
 A controller that does not hold its POP's fence
-([ADR 027](../adr/027-blackhole-mitigations.md)) is in standby. Every `POST`,
+([ADR 042](../adr/042-controller-fence.md)) is in standby. Every `POST`,
 `PUT` and `DELETE` on the authenticated API routes, including event and signal
 ingestion, mitigation creation, withdrawal and acknowledgement, safelist,
 configuration and operator changes, returns `503` before authentication or

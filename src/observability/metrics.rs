@@ -316,6 +316,9 @@ pub static INJECTION_LEASE_RENEWAL_OVERDUE: Lazy<Gauge> = Lazy::new(|| {
 });
 
 pub fn update_lease_metrics(lease: Option<&crate::domain::LeaseKeeper>) {
+    if let Some(lease) = lease {
+        lease.publish_state();
+    }
     INJECTION_LEASE_RENEWAL_OVERDUE.set(f64::from(u8::from(
         lease.is_some_and(|lease| lease.renewal_overdue()),
     )));

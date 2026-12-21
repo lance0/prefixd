@@ -280,6 +280,17 @@ If you parse [shutdown logs](../reference/configuration.md#shutdown), treat a
 missing `active_mitigations` field as unknown. The controller omits the count
 when the database read fails or the drain is too short to take a sample.
 
+If you alert on export logs, match the one `export observation summary`
+warning per reconciliation pass instead of `export read failed; export
+unknown` or `last complete export observation has no committed Established
+peer`, which the controller no longer logs for each rule. The summary carries
+counts by kind and reason, not a rule's `prefix` or `error`. In
+`GET /v1/mitigations/{id}`, read the prefix from the top-level `dst_prefix`
+and the read error from `export_evidence.error`. Health detail
+`speaker.*_exports` counts read errors and `prefixdctl doctor` reports
+reasons, but neither returns the error text. See
+[export evidence](../reference/speaker-backends.md#export-evidence).
+
 For multi-POP monitoring, assign one `fence_domain` scrape label per deployment,
 POP and speaker target, shared by its active and standby controllers. See
 [availability alerts](grafana.md#availability-alerts) before replacing the rules.
@@ -1841,7 +1852,12 @@ The response adds the controller's `mode` and nullable
 `has_leased_intent` (local desired intent, not remote route inventory). The countdown is an
 approximate local monotonic estimate, not an installation or forwarding
 guarantee. `renewal_overdue` detects an old live observation even when the
-renewal task stalls; it does not declare the remote lease expired. Failed
+renewal task stalls; it does not declare the remote lease expired. Once one
+lease has passed since the last live observation, `state` becomes `expired`,
+`renewal_overdue` reads `false` and the health reason changes from
+`lease_renewal_overdue` to `lease_expired`, whether or not renewal stopped; a
+monitor keyed only on `renewal_overdue` must also match `expired`, or alert on
+`prefixd_injection_lease_renewal_overdue`, which stays `1`. Failed
 renewal attempts do not reset the countdown; `last_renewal_at` is the time of
 the last attempt, successful or otherwise. The dashboard shows one warning for
 standby, dry-run, or lease failure/expiry/overdue renewal, in that order. Failed and stale health reads show their own
@@ -1852,7 +1868,7 @@ show these warnings; no configuration or database migration is required.
 
 Each controller derives a stable owner, `prefixd.<pop>.<hash>`, from its POP and
 registered speaker target, and holds a PostgreSQL session advisory lock keyed on
-it ([ADR 027](../adr/027-blackhole-mitigations.md)). The lock lives on one
+it ([ADR 042](../adr/042-controller-fence.md)). The lock lives on one
 dedicated connection outside the pool, named `prefixd-controller-fence` in
 `pg_stat_activity`. The controller tries it after target registration and before
 connecting to the speaker.
@@ -1863,7 +1879,9 @@ connecting to the speaker.
   `GET /v1/health` stays `ok`, `GET /v1/ready` returns `503`,
   `GET /v1/health/detail` reports `"status": "standby"` and
   `prefixd_controller_fence_active` is `0`. It retries the lock every 5
-  seconds.
+  seconds. A held injection lease still renews unfenced within its stored TTL
+  bound, and reports `standby` if it stops at that bound; see
+  [ADR 042](../adr/042-controller-fence.md).
 - **Routing.** Load balancers and detector routing must use `GET /v1/ready`,
   which returns `200` only on the controller holding the fence and not
   draining. `GET /v1/health` stays liveness and is `200` on a standby or

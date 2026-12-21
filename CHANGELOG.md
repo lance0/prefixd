@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Export warnings are one summary line per pass.** Reconciliation no longer
+  logs `export read failed; export unknown` or `last complete export
+  observation has no committed Established peer` for each rule. A pass with
+  any export warning or read error logs one `export observation summary`
+  instead, with counts by kind and reason; a clean pass logs nothing. A rule's
+  `prefix` and `error` text no longer appear in logs: in
+  `GET /v1/mitigations/{id}`, read the top-level `dst_prefix` and
+  `export_evidence.error`. Health detail
+  `speaker.blackhole_exports` and `speaker.flowspec_exports` count read errors
+  and `prefixdctl doctor` reports reasons, but neither returns the error text.
+  Update log alerts that match the old messages. See
+  [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
+  [summary fields](docs/reference/speaker-backends.md#export-evidence).
 - **Reinstall the FastNetMon script after upgrading the controller.**
   The new script needs error codes to retry HTTP failures and recognize
   recorded bans. [Update the API clients](docs/how-to/upgrading.md#update-the-api-clients).
@@ -90,9 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Upgrade controllers together for migration 032](docs/how-to/upgrading.md#policy-decisions-and-migration-032).**
   Back up PostgreSQL and stop all controllers sharing it first. Downgrading
   requires a restore. Older rows have no recorded policy decision or
-  correlation explanation. Check correlation overrides on amplification and
-  UDP flood playbooks: an amplification fallback is now gated by the UDP flood
-  playbook's override.
+  correlation explanation.
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
   safelist add or delete now answers `500` if its audit write fails, and the
@@ -178,6 +189,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   socket now name the path, the failed check and the mode or UID instead of a
   fixed phrase. See
   [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
+- **Check monitors keyed only on lease renewal overdue.** One lease after the
+  last live observation, health now reports `speaker.lease.state: expired`
+  with `renewal_overdue: false` and the `lease_expired` reason instead of
+  `lease_renewal_overdue`, and doctor reports `expired`. Match both reasons, or
+  alert on `prefixd_injection_lease_renewal_overdue`, which still fires. See
+  [controller health and lease warnings](docs/how-to/upgrading.md#controller-health-and-lease-warnings).
 
 ### Added
 
@@ -299,11 +316,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Correlation now gates a mitigation with the playbook that chose its
-  action.** An amplification event that falls back to UDP flood uses the UDP
-  flood playbook's correlation override, not the amplification playbook's or
-  the global thresholds. The recorded decision names that playbook in
-  `gate_playbook`, or `null` for the global thresholds.
 - **`correlation` on detector mitigations is the admission snapshot.**
   Mitigations admitted since migration 032 report the group's confidence and
   sources as they were at admission, with `corroboration_met: true`, instead of
@@ -312,6 +324,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer rebuilds `explanation` for older correlated rows, so it is `null`
   there. A recorded explanation names at most eight sources, one entry each.
 
+- **Reconciliation reads rustbgpd export evidence in batches.** FlowSpec and
+  blackhole walks share the same 10-second budget, and each walk is sized to
+  one 1,000-row page from the configured peer count, so a large peer roster
+  still refreshes evidence every pass. Log parsers should use the
+  [export summary fields](docs/reference/speaker-backends.md#export-evidence)
+  instead of per-rule `prefix`, `kind`, `reason` and `error` fields. A failed
+  walk's `export_evidence.error` now names `BatchListPathExportDispositions`
+  or `BatchListFlowSpecExportDispositions` and applies to every key of that
+  walk, up to 1,000.
 - **The dashboard, CLI and FastNetMon script use API error codes.** The
   dashboard shows readable errors instead of raw responses. The CLI keeps its
   exit codes. The CLI and dashboard report a withdrawal as not saved only for
@@ -491,6 +512,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A held lease reads `expired` one lease after its last live observation.**
+  Failed renewals already read `expired` after a lease; a stalled renewal task
+  and a TTL refresh after a stop at the bound now do too, and the lease stays
+  `expired` until a successful renewal or leased add restores `live`.
+  Before, a stalled task kept `state: live` with `renewal_overdue: true`, the
+  `lease_renewal_overdue` health reason, doctor `renewal_overdue` and the
+  dashboard's "Lease renewal overdue", and a refreshed bound returned an
+  expired lease to `live`. Now health reports `state: expired`,
+  `remaining_seconds: 0` and `renewal_overdue: false` with the `lease_expired`
+  reason, doctor fails with `expired` (a renewal stopped at the bound still
+  reports `renewal_stopped`), and the dashboard shows "Injection lease
+  expired". `prefixd_injection_lease_state` is now refreshed on every metrics
+  scrape, so it agrees with health while the renewal task is stalled.
+  `prefixd_injection_lease_renewal_overdue` is unchanged and stays `1`.
+  Expiry is still a local estimate from elapsed time, not a speaker read. This
+  changes the reported state, not the renewal schedule or the TTL bound.
+- **A standby start accepts an owned leased rule or route committed during the
+  startup read race.** When the speaker holds rules or routes under this
+  controller's injection owner that the first ledger read cannot explain,
+  startup now re-reads the POP's active rows and then its pending withdrawals
+  once, and refuses only on what remains. The fresh ledger must pass the same
+  lease-setting checks as the first read, and a terminal leftover still
+  explains a route. A failed re-read refuses startup instead of explaining the
+  rule. See
+  [leased FlowSpec](docs/reference/configuration.md#leased-flowspec) and
+  [leased blackholes](docs/reference/configuration.md#leased-blackholes).
+- **One export warning per pass with export warnings or read errors.** The
+  summary replaces a warning for each rule, and two batch reads replace one
+  read per rule for 1,050 rules and one peer. This resolves the 0.29.0 known
+  limitation about per-rule export reads and logs with no peer Established.
+  Mitigation detail and health still show which rules have no committed
+  export.
+- **`prefixdctl status` explains degraded health and escapes reason text.**
+  Human output already prints each stable health reason; it now also prints
+  the bounded export reason from the existing speaker summary for
+  unexported FlowSpec rules and blackholes, such as `no_established_peer`, at
+  most 32 lines per list followed by `and N more`, and runs all reason and
+  export text through terminal-safe escaping. An unreadable export summary
+  is skipped rather than failing status. JSON status
+  keeps its established shape, and exit codes are unchanged. In dry-run mode
+  simulated mitigations are excluded from export evidence, so one fresh
+  dry-run mitigation shows `Status: healthy` with no reason lines unless
+  another condition degrades health. See
+  [`prefixdctl status`](docs/reference/cli.md#status).
 - **A refused Unix rustbgpd socket names the failed check, path and owner or
   mode.** Startup errors and the `retrying rustbgpd RPC` log now say whether a
   directory or socket has the wrong mode or owner, is a symlink or not a socket,
@@ -503,8 +568,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads, so failed restarts cannot reset the bound to a fresh margin. An
   already-past latest expiry or an empty stored set stops renewal at once until
   a read or leased write confirms active intent. Runtime reads keep the margin,
-  and health estimates a stopped lease's lapse from the last confirmed-live
-  observation plus one lease, and a startup stop logs `injection lease renewal
+  and health estimates a lease's lapse from the last confirmed-live
+  observation plus one lease, whether or not renewal stopped (see the
+  `expired` entry above), and a startup stop logs `injection lease renewal
   stopped at startup`. If that read fails, startup fails with the storage
   error before any renewal, like the other startup checks; this is not a new
   startup refusal.

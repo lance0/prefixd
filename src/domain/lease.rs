@@ -29,10 +29,9 @@ pub enum LeaseState {
     Live,
     /// The last renewal failed, but the lease may still be live.
     RenewalFailing,
-    /// The daemon refused the generation, renewals failed for a whole lease,
-    /// or renewal stopped at the TTL bound and a lease has passed since this
-    /// controller's last live observation. The last is a local estimate:
-    /// another controller, or an earlier run's longer lease, can keep it live.
+    /// The generation was lost, or a full lease has passed since this
+    /// controller's last live observation. The latter is a local estimate:
+    /// another controller or an earlier run's longer lease can keep it live.
     Expired,
     /// Dry-run: renewal is a speaker mutation, so the lease is never renewed
     /// and leased routes lapse within one lease.
@@ -206,6 +205,9 @@ pub struct LeaseKeeper {
     fence: Option<std::sync::Arc<crate::fence::ControllerFence>>,
     /// False in dry-run, which sends no speaker mutation.
     renewing: bool,
+    /// The registered `prefixd_injection_lease_state` gauge; a clone shares
+    /// the metric. Tests may swap in an unregistered one.
+    state_gauge: prometheus::GaugeVec,
 }
 
 impl LeaseKeeper {
@@ -233,6 +235,7 @@ impl LeaseKeeper {
             renew_requested: tokio::sync::Notify::new(),
             fence: None,
             renewing: true,
+            state_gauge: crate::observability::metrics::INJECTION_LEASE_STATE.clone(),
         };
         keeper.publish(LeaseState::None);
         keeper
@@ -244,6 +247,15 @@ impl LeaseKeeper {
     pub fn with_reconcile_interval(mut self, interval_seconds: u32) -> Self {
         let lease = Duration::from_secs(u64::from(self.lease_seconds));
         self.margin = lease.max(Duration::from_secs(u64::from(interval_seconds)) + lease / 3);
+        self
+    }
+
+    /// Publish to `gauge` instead of the registered state gauge, so a test can
+    /// read its own keeper's state while other tests publish in parallel.
+    #[cfg(test)]
+    fn with_state_gauge(mut self, gauge: prometheus::GaugeVec) -> Self {
+        self.state_gauge = gauge;
+        self.publish(self.state());
         self
     }
 
@@ -431,18 +443,6 @@ impl LeaseKeeper {
         }
         self.cutoff(held)
             .is_none_or(|cutoff| Instant::now() + self.renew_interval() > cutoff)
-    }
-
-    /// One lease after this controller's last confirmed-live observation has
-    /// passed since it stopped renewing, so the lease is expected to have
-    /// lapsed. A local estimate, not a speaker read: a standby with a later
-    /// bound can still renew it, and an adopted generation's remote remaining
-    /// time is unknown.
-    fn lapsed_at_bound(&self, held: &Held) -> bool {
-        self.stopped_at_bound(held)
-            && held
-                .live_at
-                .is_none_or(|at| at.elapsed() >= self.lease_duration())
     }
 
     fn cutoff(&self, held: &Held) -> Option<Instant> {
@@ -677,32 +677,35 @@ impl LeaseKeeper {
             {
                 LeaseState::Standby
             }
-            LeaseState::RenewalFailing
+            // A refreshed TTL bound permits a retry, but only a successful
+            // renewal or leased add confirms the generation is live again.
+            LeaseState::Live | LeaseState::RenewalFailing
                 if held
                     .live_at
                     .is_none_or(|live_at| live_at.elapsed() >= lease) =>
             {
                 LeaseState::Expired
             }
-            // Renewal stopped at the TTL bound and a lease has passed since the
-            // last live observation: the lease is expected to have lapsed.
-            LeaseState::Live | LeaseState::RenewalFailing if self.lapsed_at_bound(held) => {
-                LeaseState::Expired
-            }
             state => state,
         }
     }
 
+    /// Publish the derived state at scrape time, so a stalled renewal task
+    /// cannot leave the gauge behind health detail.
+    pub(crate) fn publish_state(&self) {
+        self.publish(self.state());
+    }
+
     fn publish(&self, current: LeaseState) {
         for state in LeaseState::ALL {
-            crate::observability::metrics::INJECTION_LEASE_STATE
+            self.state_gauge
                 .with_label_values(&[state.as_str()])
                 .set(f64::from(u8::from(state == current)));
         }
     }
 
-    /// The lease-state gauge is published where state changes and on every
-    /// renewal tick, not here.
+    /// The lease-state gauge is published at state changes, renewal ticks and
+    /// metrics scrapes, not here.
     pub fn health(&self) -> LeaseHealth {
         let held = self.held.lock().unwrap();
         let state = self.state_with_held(&held);
@@ -923,6 +926,52 @@ mod tests {
         assert!(keeper.renewal_overdue());
         update_lease_metrics(None);
         assert_eq!(INJECTION_LEASE_RENEWAL_OVERDUE.get(), 0.0);
+    }
+
+    /// A stalled renewal task publishes nothing, so the scrape derives the
+    /// state gauge the same way health does.
+    #[tokio::test(start_paused = true)]
+    async fn scrape_publishes_expired_state_for_a_stalled_renewal_task() {
+        use crate::observability::metrics::{
+            INJECTION_LEASE_RENEWAL_OVERDUE, METRICS_TEST_LOCK, update_lease_metrics,
+        };
+        let _metrics = METRICS_TEST_LOCK.lock().await;
+        // Other keepers publish to the registered gauge without the lock.
+        let gauge = prometheus::GaugeVec::new(
+            prometheus::Opts::new("test_lease_state", "test"),
+            &["state"],
+        )
+        .unwrap();
+        let one_hot = |current: LeaseState| {
+            for state in LeaseState::ALL {
+                let value = gauge.with_label_values(&[state.as_str()]).get();
+                assert_eq!(value, f64::from(u8::from(state == current)), "{state:?}");
+            }
+        };
+        let keeper = LeaseKeeper::new(OWNER.into(), 60).with_state_gauge(gauge.clone());
+        keeper.observe_add(LeaseGeneration {
+            incarnation: 1,
+            sequence: 1,
+        });
+        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(3)));
+        update_lease_metrics(Some(&keeper));
+        one_hot(LeaseState::Live);
+        assert_eq!(INJECTION_LEASE_RENEWAL_OVERDUE.get(), 0.0);
+
+        // No renewal tick runs and renewal is not stopped at the bound.
+        tokio::time::advance(keeper.lease_duration()).await;
+        let health = keeper.health();
+        assert_eq!(health.state, LeaseState::Expired);
+        assert_eq!(health.renewal_stopped, None);
+        assert!(!health.renewal_overdue);
+        update_lease_metrics(Some(&keeper));
+        // A parallel keeper publishing `live` globally cannot reach this gauge.
+        LeaseKeeper::new(OWNER.into(), 60).observe_add(LeaseGeneration {
+            incarnation: 2,
+            sequence: 1,
+        });
+        one_hot(LeaseState::Expired);
+        assert_eq!(INJECTION_LEASE_RENEWAL_OVERDUE.get(), 1.0, "independent");
     }
 
     #[derive(Default)]
@@ -1934,6 +1983,65 @@ mod tests {
         keeper.renew_once(&speaker).await;
         assert_eq!(speaker.renewals.load(SeqCst), 1);
         assert_eq!(keeper.health().renewal_stopped, Some("ttl_bound"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refreshed_bound_keeps_lapsed_lease_expired_until_speaker_confirmation() {
+        for write in [false, true] {
+            let speaker = FaultyBlackholes::default();
+            let keeper = LeaseKeeper::new(OWNER.into(), 60);
+            let generation = speaker
+                .announce_leased_blackhole(&route(), 60, crate::fence::fixture::auth())
+                .await
+                .unwrap()
+                .0;
+            keeper.observe_add(generation);
+            keeper.seed_from_active_rows(&[]);
+            keeper.renew_once(&speaker).await;
+            assert_eq!(keeper.health().renewal_stopped, Some(TTL_BOUND));
+            assert_eq!(speaker.renewals.load(SeqCst), 0);
+            tokio::time::advance(keeper.lease_duration()).await;
+            assert_eq!(keeper.health().state, LeaseState::Expired);
+
+            let row = leased_rule(600);
+            if write {
+                keeper.observe_leased_write(&row);
+            } else {
+                keeper.observe_intent_expiry(Some(row.expires_at));
+            }
+            let assert_lapsed = || {
+                let health = keeper.health();
+                assert_eq!(health.renewal_stopped, None);
+                assert_eq!(health.generation, Some(generation));
+                assert_eq!(health.state, LeaseState::Expired, "write={write}");
+                assert_eq!(health.remaining_seconds, Some(0));
+                assert!(keeper.renewal_overdue(), "the scrape alarm stays on");
+            };
+            assert_lapsed();
+            speaker.block_renewals.store(true, SeqCst);
+            let renewal = keeper.renew_once(&speaker);
+            tokio::pin!(renewal);
+            tokio::select! {
+                _ = &mut renewal => panic!("renewal did not wait for the speaker"),
+                _ = speaker.renewal_entered.notified() => {}
+            }
+            assert_lapsed();
+            if write {
+                // A missed deadline is not proof of either loss or recovery.
+                tokio::time::advance(keeper.renew_interval()).await;
+                renewal.await;
+                assert_eq!(keeper.health().last_renewal_result, Some("error"));
+                assert_lapsed();
+                keeper.observe_add(generation);
+            } else {
+                speaker.release_renewal.notify_one();
+                renewal.await;
+                assert_eq!(keeper.health().last_renewal_result, Some("success"));
+            }
+            assert_eq!(keeper.health().state, LeaseState::Live);
+            assert_eq!(keeper.health().remaining_seconds, Some(60));
+            assert!(!keeper.renewal_overdue());
+        }
     }
 
     /// A new successful read refreshes the bound, so recovery resumes normal

@@ -179,7 +179,7 @@ async fn main() -> anyhow::Result<()> {
     if config.settings.mode == prefixd::config::OperationMode::Enforced {
         prefixd::domain::check_enforced_startup(repo.as_ref(), &config.settings.pop).await?;
     }
-    // Fence before any speaker connection: without the lock, run in standby (ADR 027).
+    // Fence before any speaker connection: without the lock, run in standby (ADR 042).
     let owner = binding.owner();
     let fence_key = fence::fence_lock_key(&owner);
     let held = fence::try_acquire(&fence_options, fence_key).await?;

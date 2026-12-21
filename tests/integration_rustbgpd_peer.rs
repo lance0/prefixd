@@ -500,6 +500,59 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
             None
         );
     }
+    // Batch reads cover found IPv4/IPv6 and policy-withheld keys, an absent key,
+    // and an explicit duplicate key fanned out without a duplicate RPC key.
+    assert_eq!(speaker.export_batch_size(), 1000);
+    assert_eq!(prefixd::bgp::MAX_EXPORT_KEYS, 1000);
+    let absent_before: ipnet::IpNet = "198.51.100.77/32".parse().unwrap();
+    let keys = [
+        cases[0].0.prefix(),
+        absent_before,
+        cases[1].0.prefix(),
+        cases[0].0.prefix(),
+        cases[2].0.prefix(),
+    ];
+    let reads = speaker.blackhole_export_batch(&keys).await.unwrap();
+    assert_eq!(reads.len(), keys.len());
+    for (index, (_, disposition, reason, explain_code, _)) in cases.iter().enumerate() {
+        let position = [0, 2, 4][index];
+        let peers = reads[position]
+            .as_ref()
+            .expect("batch key read")
+            .as_ref()
+            .expect("local route present");
+        assert_eq!(peers.len(), 2, "{peers:?}");
+        let down = peers
+            .iter()
+            .find(|peer| peer.peer_address == rustbgpd::UNREACHABLE_PEER)
+            .unwrap();
+        assert_eq!(down.disposition, ExportDisposition::NotEstablished);
+        assert_eq!(down.reason, "not_established");
+        let peer = peers
+            .iter()
+            .find(|peer| peer.peer_address == go_address)
+            .unwrap();
+        assert_eq!(peer.disposition, *disposition);
+        assert_eq!(peer.reason, *reason);
+        assert_eq!(peer.explain_code, *explain_code);
+        assert_eq!(peer.advertised_path_id, 0);
+        if index == 0 {
+            assert_eq!(
+                reads[3]
+                    .as_ref()
+                    .expect("duplicate key read")
+                    .as_ref()
+                    .expect("duplicate local route present"),
+                peers,
+                "duplicate blackhole key must fan out the same read"
+            );
+        }
+    }
+    assert!(
+        matches!(&reads[1], Ok(None)),
+        "absent batch key: {:?}",
+        reads[1]
+    );
     let flow = rules().remove(0);
     speaker.announce(&flow, authority::auth()).await.unwrap();
     let exports = speaker.flowspec_exports(&flow.nlri).await.unwrap().unwrap();
@@ -528,6 +581,246 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
             .unwrap(),
         None
     );
+    let gone = speaker
+        .blackhole_export_batch(&[
+            cases[0].0.prefix(),
+            cases[1].0.prefix(),
+            cases[2].0.prefix(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!(gone.len(), cases.len());
+    for read in gone {
+        assert!(matches!(&read, Ok(None)), "withdrawn batch key: {read:?}");
+    }
+    pair.remove().await;
+}
+
+/// Released rustbgpd batch FlowSpec export evidence across mixed global and
+/// VPN scopes, IPv4 and IPv6, absent keys and canonical duplicate keys.
+/// Committed is the peer's Adj-RIB-Out only; no router enforcement claim.
+#[tokio::test]
+#[ignore = "requires isolated pinned Docker speakers; run scripts/test-rustbgpd.sh"]
+async fn released_flowspec_export_batch_reads_mixed_scopes_found_absent_and_duplicates() {
+    use prefixd::{
+        bgp::{ExportDisposition, ExportObserver},
+        domain::{VpnFlowSpecFamily, VpnFlowSpecIdentity},
+    };
+    use std::time::Duration;
+
+    let pair = peer_receipt::Pair::start_vpn().await;
+    let speaker = pair.rust.connect().await;
+    let global_peer = pair.global_only.as_ref().unwrap();
+    for peer in [&pair.go, global_peer] {
+        contract::wait_peer_state(&peer.connect().await, &peer.peer_address, true)
+            .await
+            .unwrap();
+    }
+    let go_address = pair.rust.peer_address.clone();
+    let global_address = global_peer
+        .container
+        .get_bridge_ip_address()
+        .await
+        .unwrap()
+        .to_string();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let sessions = speaker.session_status().await.unwrap();
+            if sessions.len() == 2
+                && [&go_address, &global_address].iter().all(|address| {
+                    sessions
+                        .iter()
+                        .any(|peer| &peer.address == *address && peer.state.is_established())
+                })
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("one VPN-negotiating and one global-only peer Established");
+
+    let v4_scope = VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv4, "64500:40").unwrap();
+    let v6_scope = VpnFlowSpecIdentity::new(VpnFlowSpecFamily::Ipv6, "64500:41").unwrap();
+    speaker.register_scope(Some(&v4_scope)).unwrap();
+    speaker.register_scope(Some(&v6_scope)).unwrap();
+    let global_v4 = FlowSpecRule::new(
+        FlowSpecNlri {
+            dst_prefix: "192.0.2.240/32".into(),
+            protocol: Some(6),
+            dst_ports: vec![80, 443],
+            ..Default::default()
+        },
+        FlowSpecAction::discard(),
+    );
+    let global_v6 = FlowSpecRule::new(
+        FlowSpecNlri {
+            dst_prefix: "2001:db8::240/128".into(),
+            protocol: Some(17),
+            dst_ports: vec![5353],
+            ..Default::default()
+        },
+        FlowSpecAction::discard(),
+    );
+    let vpn_v4 = FlowSpecRule::new(
+        FlowSpecNlri {
+            scope: Some(v4_scope.clone()),
+            dst_prefix: "203.0.113.10/32".into(),
+            protocol: Some(17),
+            dst_ports: vec![443],
+            ..Default::default()
+        },
+        FlowSpecAction::discard(),
+    )
+    .with_route_targets(vec!["64500:777".into()]);
+    let vpn_v6 = FlowSpecRule::new(
+        FlowSpecNlri {
+            scope: Some(v6_scope.clone()),
+            dst_prefix: "2001:db8:100::10/128".into(),
+            protocol: Some(17),
+            dst_ports: vec![443],
+            ..Default::default()
+        },
+        FlowSpecAction::police(8_000_000),
+    )
+    .with_route_targets(vec!["64500:778".into()]);
+    for rule in [&global_v4, &global_v6, &vpn_v4, &vpn_v6] {
+        speaker.announce(rule, authority::auth()).await.unwrap();
+    }
+    let absent_global = FlowSpecNlri {
+        dst_prefix: "192.0.2.250/32".into(),
+        protocol: Some(6),
+        dst_ports: vec![80],
+        ..Default::default()
+    };
+    let absent_vpn = FlowSpecNlri {
+        scope: Some(v4_scope),
+        dst_prefix: "203.0.113.99/32".into(),
+        protocol: Some(17),
+        dst_ports: vec![443],
+        ..Default::default()
+    };
+    let mut duplicate_global_v4 = global_v4.nlri.clone();
+    duplicate_global_v4.dst_ports.reverse();
+    assert_ne!(duplicate_global_v4.dst_ports, global_v4.nlri.dst_ports);
+    assert_eq!(
+        duplicate_global_v4.compute_hash(),
+        global_v4.nlri.compute_hash()
+    );
+    let keys = [
+        &global_v4.nlri,
+        &absent_global,
+        &vpn_v4.nlri,
+        &global_v6.nlri,
+        &duplicate_global_v4,
+        &vpn_v6.nlri,
+        &absent_vpn,
+    ];
+    assert_eq!(speaker.export_batch_size(), 1000);
+    let reads = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reads = speaker.flowspec_export_batch(&keys).await.unwrap();
+            assert_eq!(reads.len(), keys.len());
+            let settled = [0usize, 2, 3, 5].into_iter().all(|position| {
+                let Some(peers) = reads[position].as_ref().ok().and_then(|read| read.as_ref())
+                else {
+                    return false;
+                };
+                if peers.len() != 2 {
+                    return false;
+                }
+                let Some(go) = peers.iter().find(|peer| peer.peer_address == go_address) else {
+                    return false;
+                };
+                if go.disposition != ExportDisposition::Committed {
+                    return false;
+                }
+                let Some(global) = peers
+                    .iter()
+                    .find(|peer| peer.peer_address == global_address)
+                else {
+                    return false;
+                };
+                match position {
+                    0 | 3 => global.disposition == ExportDisposition::Committed,
+                    _ => {
+                        global.disposition == ExportDisposition::Withheld
+                            && global.reason == "family_not_negotiated"
+                    }
+                }
+            });
+            if settled {
+                break reads;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("settled mixed-scope FlowSpec export batch");
+
+    for (position, global_expected, global_reason) in [
+        (0usize, ExportDisposition::Committed, ""),
+        (2, ExportDisposition::Withheld, "family_not_negotiated"),
+        (3, ExportDisposition::Committed, ""),
+        (5, ExportDisposition::Withheld, "family_not_negotiated"),
+    ] {
+        let peers = reads[position]
+            .as_ref()
+            .expect("batch key read")
+            .as_ref()
+            .expect("local rule present");
+        assert_eq!(peers.len(), 2, "{peers:?}");
+        let go = peers
+            .iter()
+            .find(|peer| peer.peer_address == go_address)
+            .unwrap();
+        assert_eq!(go.disposition, ExportDisposition::Committed);
+        assert_eq!(go.reason, "");
+        assert_eq!(go.explain_code, "");
+        assert_eq!(go.advertised_path_id, 0);
+        let global = peers
+            .iter()
+            .find(|peer| peer.peer_address == global_address)
+            .unwrap();
+        assert_eq!(global.disposition, global_expected);
+        assert_eq!(global.reason, global_reason);
+        assert_eq!(global.advertised_path_id, 0);
+        if global_expected == ExportDisposition::Committed {
+            assert_eq!(global.explain_code, "");
+        }
+    }
+    for position in [1usize, 6] {
+        assert!(
+            matches!(&reads[position], Ok(None)),
+            "absent batch key {position}: {:?}",
+            reads[position]
+        );
+    }
+    assert_eq!(
+        reads[4]
+            .as_ref()
+            .expect("duplicate key read")
+            .as_ref()
+            .expect("duplicate local rule present"),
+        reads[0]
+            .as_ref()
+            .expect("key read")
+            .as_ref()
+            .expect("local rule present"),
+        "canonically duplicate FlowSpec key must fan out the same read"
+    );
+    for rule in [&global_v4, &global_v6, &vpn_v4, &vpn_v6] {
+        speaker.withdraw(rule, authority::turn()).await.unwrap();
+    }
+    let gone = speaker
+        .flowspec_export_batch(&[&global_v4.nlri, &vpn_v4.nlri])
+        .await
+        .unwrap();
+    assert_eq!(gone.len(), 2);
+    for read in gone {
+        assert!(matches!(&read, Ok(None)), "withdrawn batch key: {read:?}");
+    }
     pair.remove().await;
 }
 

@@ -113,6 +113,16 @@ pub struct MockRepository {
     /// Runs after the next read of a POP's owners, before it returns.
     #[cfg(test)]
     pub on_owner_read: MockHook,
+    /// The next POP active-mitigation read pauses before reading its snapshot.
+    #[cfg(test)]
+    pub before_active_read: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// The next POP active-mitigation read pauses after reading its snapshot,
+    /// before returning it.
+    #[cfg(test)]
+    pub after_active_read: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// Completed POP active-mitigation reads, for controlled tests.
+    #[cfg(test)]
+    pub active_pop_reads: std::sync::atomic::AtomicUsize,
     /// An unban plan commits, but its acknowledgement is lost.
     #[cfg(test)]
     pub lose_unban_ack: std::sync::atomic::AtomicBool,
@@ -556,6 +566,12 @@ impl MockRepository {
             on_ban_lookup: Default::default(),
             #[cfg(test)]
             on_owner_read: Default::default(),
+            #[cfg(test)]
+            before_active_read: Default::default(),
+            #[cfg(test)]
+            after_active_read: Default::default(),
+            #[cfg(test)]
+            active_pop_reads: Default::default(),
             #[cfg(test)]
             lose_unban_ack: Default::default(),
             #[cfg(test)]
@@ -1754,9 +1770,16 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn active_mitigations_for_pop(&self, pop: &str) -> Result<Vec<Mitigation>> {
+        #[cfg(test)]
+        pause_once(&self.before_active_read).await;
         let owners = self.active_mitigation_inventory(Some(pop)).await;
         #[cfg(test)]
-        run_once(&self.on_owner_read);
+        {
+            self.active_pop_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            pause_once(&self.after_active_read).await;
+            run_once(&self.on_owner_read);
+        }
         owners
     }
 
