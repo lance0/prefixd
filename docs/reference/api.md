@@ -3878,18 +3878,29 @@ alert reports a pause that lasts. `paused_by` and `reason` need the Operator
 role.
 
 `operations` is the active enforced controller's operational incident state for
-this POP. `status` is `ok` when the incident evaluator's latest step in the
-current fence tenure succeeded, no pending-withdrawal degradation is inside its
-30-second confirmation hold, and no open incident is recorded. It is `degraded`
-with an open `incident` (its UUID, POP, active causes and timestamps). It is
-`unknown` when the bounded read fails or times out, when the evaluator's latest
-step failed or has not run in this tenure, or during that confirmation hold. It
-is `not_evaluated` on a standby, in
-dry-run mode, or before the first reconciliation pass of the current tenure.
+this POP.
+
+- `ok`: within the last 15 seconds, the incident evaluator finished a step in
+  the current fence tenure that read every supported input, and none confirmed
+  a degradation. No incident is open. A speaker without peer observation is a
+  supported state, not a missing input. For the inputs themselves, see
+  `withdrawal_backlog`, `router_sessions` and `reasons`.
+- `degraded`: an incident is open. `incident` carries its UUID, POP, active
+  causes and timestamps.
+- `unknown`, with a `reason`:
+  - `read_failed`: the bounded incident read failed or timed out.
+  - `not_confirmed`: no clean evaluator step within 15 seconds. The step has
+    not run yet in this tenure, failed or stalled; an input it needs was not
+    read (a failed or stale withdrawal sample, a speaker observation failure,
+    or a stale or failing reconciliation stream); or a pending-withdrawal
+    degradation is inside its 30-second confirmation hold. Evidence the
+    evaluator cannot read neither opens nor clears an incident.
+- `not_evaluated`: a standby, dry-run mode, or before the first reconciliation
+  pass of the current tenure.
+
 `causes` contains `withdrawal_pending`, `speaker_observation` and/or
-`reconciliation_failing`. `unknown` is never reported as `ok`; an incident is
-kept across restarts and failover and resolves only after positive evidence for
-every cause over the recovery hold.
+`reconciliation_failing`. An incident is kept across restarts and failover. It
+resolves only after positive evidence for every cause over the recovery hold.
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog
 query as the scheduler's withdrawal sample. `status` is `observed` when the read

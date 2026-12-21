@@ -175,6 +175,9 @@ pub struct MockRepository {
     /// Every operations-incident read waits forever.
     #[cfg(test)]
     pub stall_operations_reads: std::sync::atomic::AtomicBool,
+    /// The next operations-incident read pauses before it answers.
+    #[cfg(test)]
+    pub during_operations_read: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// Every operations-incident write fails before COMMIT.
     #[cfg(test)]
     pub fail_operations_writes: std::sync::atomic::AtomicBool,
@@ -513,6 +516,8 @@ impl MockRepository {
             fail_operations_reads: Default::default(),
             #[cfg(test)]
             stall_operations_reads: Default::default(),
+            #[cfg(test)]
+            during_operations_read: Default::default(),
             #[cfg(test)]
             fail_operations_writes: Default::default(),
             #[cfg(test)]
@@ -1830,6 +1835,7 @@ impl RepositoryTrait for MockRepository {
         &self,
         pop: &str,
         causes: &[String],
+        expected: Option<(Uuid, &[String])>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<crate::domain::OperationsIncidentTransition> {
@@ -1856,6 +1862,14 @@ impl RepositoryTrait for MockRepository {
             .iter_mut()
             .find(|row| row.pop == pop && row.is_open())
         {
+            if !crate::domain::operations_episode_matches(row, expected) {
+                return Ok(crate::domain::OperationsIncidentTransition {
+                    incident: row.clone(),
+                    opened: false,
+                    updated: false,
+                    stale: true,
+                });
+            }
             let updated = row.causes != causes;
             if updated {
                 row.causes = causes;
@@ -1865,6 +1879,7 @@ impl RepositoryTrait for MockRepository {
                 incident: row.clone(),
                 opened: false,
                 updated,
+                stale: false,
             });
         }
         let row = crate::domain::OperationsIncident {
@@ -1880,6 +1895,7 @@ impl RepositoryTrait for MockRepository {
             incident: row,
             opened: true,
             updated: false,
+            stale: false,
         })
     }
 
@@ -1887,6 +1903,7 @@ impl RepositoryTrait for MockRepository {
         &self,
         pop: &str,
         incident_id: Uuid,
+        causes: &[String],
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<crate::domain::OperationsIncident>> {
@@ -1904,10 +1921,11 @@ impl RepositoryTrait for MockRepository {
             fence.ensure_epoch(epoch)?;
         }
         let mut incidents = self.operations_incidents.lock().unwrap();
-        let Some(row) = incidents
-            .iter_mut()
-            .find(|row| row.pop == pop && row.is_open() && row.incident_id == incident_id)
-        else {
+        let Some(row) = incidents.iter_mut().find(|row| {
+            row.pop == pop
+                && row.is_open()
+                && crate::domain::operations_episode_matches(row, Some((incident_id, causes)))
+        }) else {
             return Ok(None);
         };
         let now = Utc::now();
@@ -1934,6 +1952,8 @@ impl RepositoryTrait for MockRepository {
         {
             std::future::pending::<()>().await;
         }
+        #[cfg(test)]
+        pause_once(&self.during_operations_read).await;
         Ok(self
             .operations_incidents
             .lock()

@@ -140,7 +140,7 @@ struct AuditRow {
     details_json: String,
 }
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 struct OperationsIncidentRow {
     incident_id: Uuid,
     pop: String,
@@ -569,7 +569,7 @@ impl Repository {
     /// deadline. It stops when `stop` turns true. COMMIT is sent only if
     /// `stop` is still false and the fence epoch still holds. COMMIT itself has
     /// no deadline and is never canceled here.
-    async fn incident_write<T>(
+    pub(super) async fn incident_write<T>(
         &self,
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -2385,13 +2385,14 @@ impl RepositoryTrait for Repository {
         &self,
         pop: &str,
         causes: &[String],
+        expected: Option<(Uuid, &[String])>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<OperationsIncidentTransition> {
         let raw: Vec<&str> = causes.iter().map(String::as_str).collect();
         let causes = crate::domain::normalize_operations_causes(&raw)
             .ok_or_else(|| PrefixdError::Config("invalid operations incident cause".into()))?;
-        let (row, opened, updated) = self
+        let (row, opened, updated, stale) = self
             .incident_write(fence, stop, async |tx| {
                 Self::lock_operations_pop(tx, pop).await?;
                 let existing = sqlx::query_as::<_, OperationsIncidentRow>(
@@ -2402,6 +2403,17 @@ impl RepositoryTrait for Repository {
                 .fetch_optional(&mut *tx)
                 .await?;
                 Ok(match existing {
+                    // A late COMMIT from a previous owner, or one of our own
+                    // with an unknown outcome: never overwrite causes the
+                    // caller has not adopted.
+                    Some(row)
+                        if !crate::domain::operations_episode_matches(
+                            &row.clone().into(),
+                            expected,
+                        ) =>
+                    {
+                        (row, false, false, true)
+                    }
                     Some(row) if row.causes != causes => {
                         let row = sqlx::query_as::<_, OperationsIncidentRow>(
                             "UPDATE operations_incidents SET causes = $2, updated_at = now()
@@ -2411,9 +2423,9 @@ impl RepositoryTrait for Repository {
                         .bind(&causes)
                         .fetch_one(&mut *tx)
                         .await?;
-                        (row, false, true)
+                        (row, false, true, false)
                     }
-                    Some(row) => (row, false, false),
+                    Some(row) => (row, false, false, false),
                     None => {
                         let row = sqlx::query_as::<_, OperationsIncidentRow>(
                             "INSERT INTO operations_incidents (pop, causes)
@@ -2424,7 +2436,7 @@ impl RepositoryTrait for Repository {
                         .bind(&causes)
                         .fetch_one(&mut *tx)
                         .await?;
-                        (row, true, false)
+                        (row, true, false, false)
                     }
                 })
             })
@@ -2433,6 +2445,7 @@ impl RepositoryTrait for Repository {
             incident: row.into(),
             opened,
             updated,
+            stale,
         })
     }
 
@@ -2440,19 +2453,24 @@ impl RepositoryTrait for Repository {
         &self,
         pop: &str,
         incident_id: Uuid,
+        causes: &[String],
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<OperationsIncident>> {
         let row = self
             .incident_write(fence, stop, async |tx| {
                 Self::lock_operations_pop(tx, pop).await?;
+                // Only the episode, with exactly the causes, the caller has
+                // recovery evidence for.
                 Ok(sqlx::query_as::<_, OperationsIncidentRow>(
                     "UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
                      WHERE pop = $1 AND resolved_at IS NULL AND incident_id = $2
+                       AND causes @> $3::text[] AND causes <@ $3::text[]
                      RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
                 )
                 .bind(pop)
                 .bind(incident_id)
+                .bind(causes)
                 .fetch_optional(&mut *tx)
                 .await?)
             })

@@ -32,6 +32,23 @@ pub struct OperationsIncidentTransition {
     pub incident: OperationsIncident,
     pub opened: bool,
     pub updated: bool,
+    /// The open episode, or its causes, differ from what the caller expected.
+    /// Nothing was written; the caller adopts `incident` before changing it.
+    pub stale: bool,
+}
+
+/// Whether an open row still matches what a writer last knew of it.
+pub fn operations_episode_matches(
+    row: &OperationsIncident,
+    expected: Option<(uuid::Uuid, &[String])>,
+) -> bool {
+    expected.is_some_and(|(id, causes)| {
+        let mut known = causes.to_vec();
+        known.sort();
+        let mut stored = row.causes.clone();
+        stored.sort();
+        row.incident_id == id && known == stored
+    })
 }
 
 /// Validate and sort cause codes before persistence.

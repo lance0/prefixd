@@ -81,9 +81,10 @@ pub(crate) struct Snapshot {
     /// lower it, so a late older reply cannot replace a newer state.
     automation_revision: i64,
     pub peers: Option<prometheus::GaugeVec>,
-    /// The incident evaluator's last step in this epoch succeeded with no
-    /// degradation inside its confirmation hold.
-    pub incidents_evaluated: bool,
+    /// When the incident evaluator last finished a clean step in this epoch:
+    /// it evaluated, succeeded, and no degradation was inside its
+    /// confirmation hold. `None` after any other step.
+    pub incidents_evaluated_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -109,7 +110,7 @@ pub(crate) fn seed_incident_evaluation(state: &AppState, evaluated: bool) {
     let turn = state.fence.begin_turn().unwrap();
     publish(state, &turn, |snapshot, now| {
         snapshot.reconciliation = Some(Stream::next(None, true, now));
-        snapshot.incidents_evaluated = evaluated;
+        snapshot.incidents_evaluated_at = evaluated.then(Instant::now);
     });
 }
 
@@ -260,6 +261,9 @@ pub(crate) enum ConditionSignal {
 
 pub(crate) struct IncidentSignals {
     pub first_pass: bool,
+    /// Every supported input was read. A failed, stale or unconfirmed read
+    /// makes evidence incomplete; an unsupported speaker capability does not.
+    pub complete: bool,
     pub withdrawal: ConditionSignal,
     pub speaker: ConditionSignal,
     pub reconciliation: ConditionSignal,
@@ -283,21 +287,29 @@ pub(crate) struct IncidentEvaluator {
     staged: Vec<String>,
     recorded_causes: Vec<String>,
     incident_id: Option<Uuid>,
-    initialized: bool,
     last_cleanup: Option<Instant>,
+    /// `None` until the first read, and again after any failed write: an
+    /// unknown COMMIT outcome means the durable row must be read again.
     last_reread: Option<Instant>,
 }
 
 impl IncidentEvaluator {
-    /// Merge the durable open row. Its causes join `active` without recovery
-    /// evidence, so clearing one needs a fresh hold in this epoch.
+    /// Match memory to the durable row. Its causes join `active` without
+    /// recovery evidence, so clearing one needs a fresh hold in this epoch.
+    /// Without a row, nothing is recorded: active causes are written again.
     pub(crate) fn adopt(&mut self, open: Option<OperationsIncident>) {
-        if let Some(open) = open {
-            for cause in &open.causes {
-                self.active.entry(cause.clone()).or_insert(None);
+        match open {
+            Some(open) => {
+                for cause in &open.causes {
+                    self.active.entry(cause.clone()).or_insert(None);
+                }
+                self.recorded_causes = open.causes;
+                self.incident_id = Some(open.incident_id);
             }
-            self.recorded_causes = open.causes;
-            self.incident_id = Some(open.incident_id);
+            None => {
+                self.recorded_causes.clear();
+                self.incident_id = None;
+            }
         }
     }
 
@@ -404,9 +416,11 @@ impl IncidentEvaluator {
         self.active.clear();
     }
 
-    /// A write that did not commit clears nothing. Its recovered causes stay
-    /// active and need a fresh recovery hold.
-    fn note_failed(&mut self) {
+    /// A write that did not commit, or whose outcome is unknown, clears
+    /// nothing. Its recovered causes stay active and need a fresh recovery
+    /// hold, and the next step reads the durable row again.
+    fn note_unconfirmed(&mut self) {
+        self.last_reread = None;
         for cause in self.staged.drain(..) {
             if let Some(healthy_since) = self.active.get_mut(&cause) {
                 *healthy_since = None;
@@ -439,30 +453,25 @@ impl IncidentEvaluator {
         state: &AppState,
         turn: &Turn,
         stop: &watch::Receiver<bool>,
-    ) -> crate::error::Result<()> {
+    ) -> crate::error::Result<bool> {
         if state.is_dry_run() || state.is_shutting_down() {
-            return Ok(());
+            return Ok(false);
         }
         let (_, epoch) = turn.held();
         let snapshot = state.observations.current(Some(epoch));
         let signals = signals_for(state, &snapshot);
         if !signals.first_pass {
-            return Ok(());
+            return Ok(false);
         }
         let now = Instant::now();
-        if !self.initialized {
-            self.adopt(Self::read_open(state, stop).await?);
-            self.initialized = true;
-            self.last_reread = Some(now);
-        } else if self.incident_id.is_none()
-            && self
-                .last_reread
-                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+        // Memory can go stale: a previous owner's late COMMIT can open, rewrite
+        // or resolve the row, and so can an ambiguous COMMIT of our own.
+        if self
+            .last_reread
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
         {
-            // A previous owner's COMMIT can land after `initialize`. Adopt
-            // that row so this controller can resolve it.
-            self.last_reread = Some(now);
             self.adopt(Self::read_open(state, stop).await?);
+            self.last_reread = Some(now);
         }
         let recovery_hold = Duration::from_secs(
             (2 * u64::from(state.settings.timers.reconciliation_interval_seconds)).max(60),
@@ -471,29 +480,56 @@ impl IncidentEvaluator {
         let pop = &state.settings.pop;
         let written = match action {
             IncidentAction::None => Ok(()),
-            IncidentAction::Upsert(causes) => state
-                .repo
-                .record_operations_degraded(pop, &causes, Some(turn.held()), Some(stop))
-                .await
-                .map(|transition| {
-                    if transition.opened || transition.updated {
-                        broadcast_incident(state, &transition.incident, "open");
-                    }
-                    self.note_upsert(transition, causes);
-                }),
+            IncidentAction::Upsert(causes) => {
+                let expected = self
+                    .incident_id
+                    .map(|id| (id, self.recorded_causes.as_slice()));
+                state
+                    .repo
+                    .record_operations_degraded(
+                        pop,
+                        &causes,
+                        expected,
+                        Some(turn.held()),
+                        Some(stop),
+                    )
+                    .await
+                    .map(|transition| {
+                        if transition.stale {
+                            // Someone else changed the open episode. Adopt it;
+                            // its causes need recovery evidence before removal.
+                            self.note_unconfirmed();
+                            self.adopt(Some(transition.incident));
+                            self.last_reread = Some(now);
+                            return;
+                        }
+                        if transition.opened || transition.updated {
+                            broadcast_incident(state, &transition.incident, "open");
+                        }
+                        self.note_upsert(transition, causes);
+                    })
+            }
             IncidentAction::Resolve(incident_id) => state
                 .repo
-                .resolve_operations_incident(pop, incident_id, Some(turn.held()), Some(stop))
+                .resolve_operations_incident(
+                    pop,
+                    incident_id,
+                    &self.recorded_causes,
+                    Some(turn.held()),
+                    Some(stop),
+                )
                 .await
-                .map(|resolved| {
-                    if let Some(incident) = resolved {
+                .map(|resolved| match resolved {
+                    Some(incident) => {
                         broadcast_incident(state, &incident, "resolved");
+                        self.note_resolved();
                     }
-                    self.note_resolved();
+                    // The row is gone or changed: read it again before acting.
+                    None => self.note_unconfirmed(),
                 }),
         };
         if let Err(error) = written {
-            self.note_failed();
+            self.note_unconfirmed();
             return Err(error);
         }
         if self
@@ -516,7 +552,7 @@ impl IncidentEvaluator {
                 tracing::warn!(%error, "operations incident retention cleanup failed");
             }
         }
-        Ok(())
+        Ok(signals.complete)
     }
 }
 
@@ -540,6 +576,10 @@ fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
     let first_pass = snapshot.reconciliation.is_some();
     let freshness = freshness(state);
     let now_unix = state.clock.now().timestamp();
+    let withdrawal_read = snapshot.sample_success == Some(true)
+        && snapshot.backlog.is_some_and(|backlog| {
+            now_unix.saturating_sub(backlog.timestamp) <= 60 && backlog.oldest_seconds.is_some()
+        });
     let withdrawal = if snapshot.sample_success == Some(true) {
         match snapshot.backlog {
             Some(backlog) if now_unix.saturating_sub(backlog.timestamp) <= 60 => {
@@ -579,12 +619,22 @@ fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
         }
         _ => ConditionSignal::Unknown,
     };
+    // A confirmed degradation is read evidence too; it opens an incident.
+    let speaker_read = speaker != ConditionSignal::Unknown
+        || matches!(snapshot.speaker, Some(SpeakerSample::Unsupported(_)));
     IncidentSignals {
         first_pass,
+        complete: withdrawal_read && speaker_read && reconciliation != ConditionSignal::Unknown,
         withdrawal,
         speaker,
         reconciliation,
     }
+}
+
+/// Health may say `ok` only after a step that evaluated, succeeded, and left
+/// no degradation inside its confirmation hold.
+fn step_was_clean(result: &crate::error::Result<bool>, holding: bool) -> bool {
+    matches!(result, Ok(true)) && !holding
 }
 
 /// The active controller evaluates incidents every 5 seconds from the same
@@ -646,27 +696,24 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
                 }
                 break;
             }
-            let healthy = match result {
-                Ok(()) => !evaluator.holding(),
-                Err(error) => {
-                    let busy = matches!(error, PrefixdError::Database(sqlx::Error::PoolTimedOut));
-                    if !busy
-                        || last_busy_warning
-                            .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
-                    {
-                        if busy {
-                            last_busy_warning = Some(Instant::now());
-                        }
-                        tracing::warn!(%error, "operations incident evaluation failed");
+            let clean = step_was_clean(&result, evaluator.holding());
+            if let Err(error) = result {
+                let busy = matches!(error, PrefixdError::Database(sqlx::Error::PoolTimedOut));
+                if !busy
+                    || last_busy_warning
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+                {
+                    if busy {
+                        last_busy_warning = Some(Instant::now());
                     }
-                    if matches!(error, PrefixdError::Standby) {
-                        break;
-                    }
-                    false
+                    tracing::warn!(%error, "operations incident evaluation failed");
                 }
-            };
+                if matches!(error, PrefixdError::Standby) {
+                    break;
+                }
+            }
             publish(&state, &turn, |snapshot, _| {
-                snapshot.incidents_evaluated = healthy
+                snapshot.incidents_evaluated_at = clean.then(Instant::now);
             });
         }
     }
@@ -722,6 +769,7 @@ mod incident_evaluator_tests {
     ) -> IncidentSignals {
         IncidentSignals {
             first_pass: true,
+            complete: true,
             withdrawal,
             speaker,
             reconciliation,
@@ -740,6 +788,7 @@ mod incident_evaluator_tests {
             },
             opened: true,
             updated: false,
+            stale: false,
         }
     }
 
@@ -1053,10 +1102,13 @@ mod incident_evaluator_tests {
         let turn = state.fence.begin_turn().unwrap();
         set_snapshot(&state, &turn, degraded(&state));
         let (_tx, stop) = watch::channel(false);
-        IncidentEvaluator::default()
-            .step(&state, &turn, &stop)
-            .await
-            .unwrap();
+        assert!(
+            IncidentEvaluator::default()
+                .step(&state, &turn, &stop)
+                .await
+                .unwrap(),
+            "an enforced step after the first pass evaluates"
+        );
         assert!(
             repo.open_operations_incident("test")
                 .await
@@ -1067,10 +1119,13 @@ mod incident_evaluator_tests {
         let (state, repo) = incident_state(crate::config::OperationMode::DryRun);
         let turn = state.fence.begin_turn().unwrap();
         set_snapshot(&state, &turn, degraded(&state));
-        IncidentEvaluator::default()
-            .step(&state, &turn, &stop)
-            .await
-            .unwrap();
+        assert!(
+            !IncidentEvaluator::default()
+                .step(&state, &turn, &stop)
+                .await
+                .unwrap(),
+            "a dry-run step evaluates nothing"
+        );
         assert!(
             repo.open_operations_incident("test")
                 .await
@@ -1104,10 +1159,13 @@ mod incident_evaluator_tests {
                 ..degraded(&state)
             },
         );
-        IncidentEvaluator::default()
-            .step(&state, &turn, &stop)
-            .await
-            .unwrap();
+        assert!(
+            !IncidentEvaluator::default()
+                .step(&state, &turn, &stop)
+                .await
+                .unwrap(),
+            "a step before the first pass evaluates nothing"
+        );
         assert!(
             repo.open_operations_incident("test")
                 .await
@@ -1121,7 +1179,13 @@ mod incident_evaluator_tests {
         let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
         let turn = state.fence.begin_turn().unwrap();
         let open = repo
-            .record_operations_degraded("test", &[CAUSE_SPEAKER_OBSERVATION.into()], None, None)
+            .record_operations_degraded(
+                "test",
+                &[CAUSE_SPEAKER_OBSERVATION.into()],
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap()
             .incident;
@@ -1161,7 +1225,13 @@ mod incident_evaluator_tests {
         evaluator.step(&state, &turn, &stop).await.unwrap();
         // The previous owner's COMMIT lands after this controller initialized.
         let late = repo
-            .record_operations_degraded("test", &[CAUSE_SPEAKER_OBSERVATION.into()], None, None)
+            .record_operations_degraded(
+                "test",
+                &[CAUSE_SPEAKER_OBSERVATION.into()],
+                None,
+                None,
+                None,
+            )
             .await
             .unwrap()
             .incident;
@@ -1178,5 +1248,205 @@ mod incident_evaluator_tests {
             "incident {} stayed open",
             late.incident_id
         );
+    }
+
+    fn speaker_degraded(state: &AppState) -> Snapshot {
+        Snapshot {
+            speaker: Some(SpeakerSample::Observed(Stream {
+                failure_start: Instant::now() - Duration::from_secs(120),
+                ..stream(5)
+            })),
+            ..healthy_snapshot(state)
+        }
+    }
+
+    /// An ambiguous COMMIT of our own resolve, or a previous owner's late
+    /// COMMIT, closes the row while the speaker is still failing.
+    #[tokio::test(start_paused = true)]
+    async fn row_closed_outside_the_evaluator_reopens_while_the_cause_persists() {
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+        set_snapshot(&state, &turn, speaker_degraded(&state));
+        evaluator.step(&state, &turn, &stop).await.unwrap();
+        let first = repo
+            .open_operations_incident("test")
+            .await
+            .unwrap()
+            .unwrap();
+        repo.resolve_operations_incident("test", first.incident_id, &first.causes, None, None)
+            .await
+            .unwrap();
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            set_snapshot(&state, &turn, speaker_degraded(&state));
+            evaluator.step(&state, &turn, &stop).await.unwrap();
+        }
+        let reopened = repo.open_operations_incident("test").await.unwrap();
+        assert!(
+            reopened.is_some_and(|row| row.causes == [CAUSE_SPEAKER_OBSERVATION]),
+            "the speaker is still failing but no incident is open"
+        );
+    }
+
+    /// A previous owner's late COMMIT rewrites the causes of the adopted row.
+    #[tokio::test(start_paused = true)]
+    async fn rewritten_causes_on_the_open_row_are_corrected() {
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+        set_snapshot(&state, &turn, speaker_degraded(&state));
+        evaluator.step(&state, &turn, &stop).await.unwrap();
+        // The previous owner knew this episode and commits its own causes.
+        let ours = repo
+            .open_operations_incident("test")
+            .await
+            .unwrap()
+            .unwrap();
+        let rewritten = repo
+            .record_operations_degraded(
+                "test",
+                &[CAUSE_RECONCILIATION_FAILING.into()],
+                Some((ours.incident_id, ours.causes.as_slice())),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(rewritten.updated);
+        for _ in 0..30 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            set_snapshot(&state, &turn, speaker_degraded(&state));
+            evaluator.step(&state, &turn, &stop).await.unwrap();
+        }
+        let row = repo
+            .open_operations_incident("test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.causes, [CAUSE_SPEAKER_OBSERVATION]);
+    }
+
+    #[test]
+    fn health_ok_waits_for_an_evaluated_step_outside_the_withdrawal_hold() {
+        let mut evaluator = IncidentEvaluator::default();
+        let t0 = Instant::now();
+        let hold = Duration::from_secs(60);
+        let degraded = signals(
+            ConditionSignal::Degraded,
+            ConditionSignal::Unknown,
+            ConditionSignal::Unknown,
+        );
+        assert!(!evaluator.holding());
+        assert_eq!(evaluator.decide(&degraded, t0, hold), IncidentAction::None);
+        assert!(evaluator.holding());
+        assert!(!step_was_clean(&Ok(true), evaluator.holding()));
+        assert_eq!(
+            evaluator.decide(&degraded, t0 + Duration::from_secs(30), hold),
+            IncidentAction::Upsert(vec![CAUSE_WITHDRAWAL_PENDING.into()])
+        );
+        assert!(!evaluator.holding());
+        assert!(step_was_clean(&Ok(true), evaluator.holding()));
+        assert!(!step_was_clean(&Ok(false), false), "nothing was evaluated");
+        assert!(!step_was_clean(&Err(PrefixdError::Standby), false));
+    }
+
+    /// A previous owner's late COMMIT adds a cause to our open row. Our next
+    /// write must adopt it, not overwrite it with no recovery evidence.
+    #[tokio::test(start_paused = true)]
+    async fn late_cause_on_our_row_is_adopted_before_any_write() {
+        let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+        set_snapshot(&state, &turn, speaker_degraded(&state));
+        evaluator.step(&state, &turn, &stop).await.unwrap();
+        let ours = repo
+            .open_operations_incident("test")
+            .await
+            .unwrap()
+            .unwrap();
+        repo.record_operations_degraded(
+            "test",
+            &[
+                CAUSE_SPEAKER_OBSERVATION.into(),
+                CAUSE_WITHDRAWAL_PENDING.into(),
+            ],
+            Some((ours.incident_id, ours.causes.as_slice())),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // Reconciliation now fails too: a new cause to write.
+        let both = |state: &AppState| Snapshot {
+            reconciliation: Some(Stream {
+                failure_start: Instant::now() - Duration::from_secs(120),
+                ..stream(3)
+            }),
+            ..speaker_degraded(state)
+        };
+        for _ in 0..2 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+            set_snapshot(&state, &turn, both(&state));
+            evaluator.step(&state, &turn, &stop).await.unwrap();
+        }
+        let row = repo
+            .open_operations_incident("test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.incident_id, ours.incident_id);
+        assert_eq!(
+            row.causes,
+            [
+                CAUSE_RECONCILIATION_FAILING,
+                CAUSE_SPEAKER_OBSERVATION,
+                CAUSE_WITHDRAWAL_PENDING
+            ]
+        );
+    }
+
+    /// Evidence the evaluator could not read never lets health say `ok`; a
+    /// speaker without peer observation is a known state and does.
+    #[tokio::test]
+    async fn step_reports_ok_only_when_every_supported_input_was_read() {
+        let (state, _) = incident_state(crate::config::OperationMode::Enforced);
+        let turn = state.fence.begin_turn().unwrap();
+        let (_tx, stop) = watch::channel(false);
+        let mut evaluator = IncidentEvaluator::default();
+        let mut step = async |snapshot: Snapshot| {
+            set_snapshot(&state, &turn, snapshot);
+            evaluator.step(&state, &turn, &stop).await.unwrap()
+        };
+        assert!(step(healthy_snapshot(&state)).await);
+        let unsupported = Snapshot {
+            speaker: Some(SpeakerSample::Unsupported(0)),
+            ..healthy_snapshot(&state)
+        };
+        assert!(step(unsupported).await, "an unsupported speaker is known");
+        let failed_sample = Snapshot {
+            sample_success: Some(false),
+            ..healthy_snapshot(&state)
+        };
+        assert!(
+            !step(failed_sample).await,
+            "a failed sample is not evidence"
+        );
+        let one_failure = Snapshot {
+            speaker: Some(SpeakerSample::Observed(stream(1))),
+            ..healthy_snapshot(&state)
+        };
+        assert!(!step(one_failure).await, "a speaker read failed");
+        let mut stale_backlog = healthy_snapshot(&state);
+        stale_backlog.backlog.as_mut().unwrap().timestamp -= 61;
+        assert!(!step(stale_backlog).await, "a stale sample is not evidence");
+        let reconciliation_failed = Snapshot {
+            reconciliation: Some(stream(1)),
+            ..healthy_snapshot(&state)
+        };
+        assert!(!step(reconciliation_failed).await);
     }
 }

@@ -23,6 +23,7 @@ async fn operations_incident_is_unique_per_pop_and_updates_causes() {
             &causes(&[CAUSE_WITHDRAWAL_PENDING, CAUSE_SPEAKER_OBSERVATION]),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -38,6 +39,7 @@ async fn operations_incident_is_unique_per_pop_and_updates_causes() {
         .record_operations_degraded(
             "pop-a",
             &causes(&[CAUSE_WITHDRAWAL_PENDING, CAUSE_SPEAKER_OBSERVATION]),
+            Some((first.incident.incident_id, first.incident.causes.as_slice())),
             None,
             None,
         )
@@ -49,6 +51,7 @@ async fn operations_incident_is_unique_per_pop_and_updates_causes() {
         .record_operations_degraded(
             "pop-a",
             &causes(&[CAUSE_RECONCILIATION_FAILING]),
+            Some((first.incident.incident_id, first.incident.causes.as_slice())),
             None,
             None,
         )
@@ -58,13 +61,19 @@ async fn operations_incident_is_unique_per_pop_and_updates_causes() {
     assert_eq!(joined.incident.incident_id, first.incident.incident_id);
     assert_eq!(joined.incident.causes, [CAUSE_RECONCILIATION_FAILING]);
     let other = repo
-        .record_operations_degraded("pop-b", &causes(&[CAUSE_SPEAKER_OBSERVATION]), None, None)
+        .record_operations_degraded(
+            "pop-b",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION]),
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap();
     assert!(other.opened);
     assert_ne!(other.incident.incident_id, first.incident.incident_id);
     assert!(
-        repo.record_operations_degraded("pop-a", &causes(&["bogus"]), None, None)
+        repo.record_operations_degraded("pop-a", &causes(&["bogus"]), None, None, None)
             .await
             .is_err()
     );
@@ -82,19 +91,25 @@ async fn operations_incident_resolve_guards_id_and_reopens() {
     let (_container, pool) = postgres().await;
     let repo = Repository::new(pool);
     let first = repo
-        .record_operations_degraded("pop-a", &causes(&[CAUSE_SPEAKER_OBSERVATION]), None, None)
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION]),
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap()
         .incident;
     let resolved = repo
-        .resolve_operations_incident("pop-a", first.incident_id, None, None)
+        .resolve_operations_incident("pop-a", first.incident_id, &first.causes, None, None)
         .await
         .unwrap()
         .expect("first incident resolves");
     assert_eq!(resolved.incident_id, first.incident_id);
     assert!(resolved.resolved_at.is_some());
     assert!(
-        repo.resolve_operations_incident("pop-a", first.incident_id, None, None)
+        repo.resolve_operations_incident("pop-a", first.incident_id, &first.causes, None, None)
             .await
             .unwrap()
             .is_none(),
@@ -106,13 +121,14 @@ async fn operations_incident_resolve_guards_id_and_reopens() {
             &causes(&[CAUSE_RECONCILIATION_FAILING]),
             None,
             None,
+            None,
         )
         .await
         .unwrap()
         .incident;
     assert_ne!(second.incident_id, first.incident_id);
     assert!(
-        repo.resolve_operations_incident("pop-a", first.incident_id, None, None)
+        repo.resolve_operations_incident("pop-a", first.incident_id, &first.causes, None, None)
             .await
             .unwrap()
             .is_none(),
@@ -125,7 +141,7 @@ async fn operations_incident_resolve_guards_id_and_reopens() {
         .unwrap();
     assert_eq!(still_open.incident_id, second.incident_id);
     assert!(
-        repo.resolve_operations_incident("pop-a", second.incident_id, None, None)
+        repo.resolve_operations_incident("pop-a", second.incident_id, &second.causes, None, None)
             .await
             .unwrap()
             .is_some()
@@ -145,6 +161,7 @@ async fn operations_incident_writes_respect_fence_and_retention() {
         repo.record_operations_degraded(
             "pop-a",
             &causes(&[CAUSE_SPEAKER_OBSERVATION]),
+            None,
             Some(stale),
             None,
         )
@@ -155,6 +172,7 @@ async fn operations_incident_writes_respect_fence_and_retention() {
         .record_operations_degraded(
             "pop-a",
             &causes(&[CAUSE_SPEAKER_OBSERVATION]),
+            None,
             Some((&fence, fence.epoch().unwrap())),
             None,
         )
@@ -162,8 +180,14 @@ async fn operations_incident_writes_respect_fence_and_retention() {
         .unwrap()
         .incident;
     assert!(matches!(
-        repo.resolve_operations_incident("pop-a", incident.incident_id, Some(stale), None)
-            .await,
+        repo.resolve_operations_incident(
+            "pop-a",
+            incident.incident_id,
+            &incident.causes,
+            Some(stale),
+            None
+        )
+        .await,
         Err(PrefixdError::Standby)
     ));
     assert!(
@@ -173,15 +197,27 @@ async fn operations_incident_writes_respect_fence_and_retention() {
             .is_some()
     );
     let current = (&fence, fence.epoch().unwrap());
-    repo.resolve_operations_incident("pop-a", incident.incident_id, Some(current), None)
-        .await
-        .unwrap();
+    repo.resolve_operations_incident(
+        "pop-a",
+        incident.incident_id,
+        &incident.causes,
+        Some(current),
+        None,
+    )
+    .await
+    .unwrap();
     let old = repo
-        .record_operations_degraded("pop-old", &causes(&[CAUSE_SPEAKER_OBSERVATION]), None, None)
+        .record_operations_degraded(
+            "pop-old",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION]),
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap()
         .incident;
-    repo.resolve_operations_incident("pop-old", old.incident_id, None, None)
+    repo.resolve_operations_incident("pop-old", old.incident_id, &old.causes, None, None)
         .await
         .unwrap();
     sqlx::query("UPDATE operations_incidents SET opened_at = now() - interval '32 days', updated_at = now() - interval '31 days', resolved_at = now() - interval '31 days' WHERE incident_id = $1")
@@ -190,11 +226,17 @@ async fn operations_incident_writes_respect_fence_and_retention() {
         .await
         .unwrap();
     let fresh = repo
-        .record_operations_degraded("pop-old", &causes(&[CAUSE_WITHDRAWAL_PENDING]), None, None)
+        .record_operations_degraded(
+            "pop-old",
+            &causes(&[CAUSE_WITHDRAWAL_PENDING]),
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap()
         .incident;
-    repo.resolve_operations_incident("pop-old", fresh.incident_id, None, None)
+    repo.resolve_operations_incident("pop-old", fresh.incident_id, &fresh.causes, None, None)
         .await
         .unwrap();
     // Another POP's old resolved row belongs to that POP's controller.
@@ -204,13 +246,20 @@ async fn operations_incident_writes_respect_fence_and_retention() {
             &causes(&[CAUSE_WITHDRAWAL_PENDING]),
             None,
             None,
+            None,
         )
         .await
         .unwrap()
         .incident;
-    repo.resolve_operations_incident("pop-other", foreign.incident_id, None, None)
-        .await
-        .unwrap();
+    repo.resolve_operations_incident(
+        "pop-other",
+        foreign.incident_id,
+        &foreign.causes,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     sqlx::query("UPDATE operations_incidents SET opened_at = now() - interval '32 days', updated_at = now() - interval '31 days', resolved_at = now() - interval '31 days' WHERE incident_id = $1")
         .bind(foreign.incident_id)
         .execute(&pool)
@@ -285,8 +334,8 @@ async fn operations_incident_concurrent_open_yields_one_row() {
         .unwrap();
     let writers = async {
         tokio::join!(
-            a.record_operations_degraded("pop-a", &speaker, None, None),
-            b.record_operations_degraded("pop-a", &withdrawal, None, None),
+            a.record_operations_degraded("pop-a", &speaker, None, None, None),
+            b.record_operations_degraded("pop-a", &withdrawal, None, None, None),
         )
     };
     let release = async {
@@ -318,7 +367,13 @@ async fn operations_incident_write_never_takes_the_last_pool_slot() {
     let lifecycle = small.acquire().await.unwrap();
     // It fails on its first poll: it never queues for a connection.
     let attempt = repo
-        .record_operations_degraded("pop-a", &causes(&[CAUSE_SPEAKER_OBSERVATION]), None, None)
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION]),
+            None,
+            None,
+            None,
+        )
         .now_or_never()
         .expect("the write must not wait for the pool");
     assert!(
@@ -341,7 +396,13 @@ async fn operations_incident_stop_abandons_preparation_and_commits_nothing() {
     let (_container, pool) = postgres().await;
     let repo = Repository::new(pool.clone());
     let incident = repo
-        .record_operations_degraded("pop-a", &causes(&[CAUSE_SPEAKER_OBSERVATION]), None, None)
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION]),
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap()
         .incident;
@@ -352,8 +413,13 @@ async fn operations_incident_stop_abandons_preparation_and_commits_nothing() {
         .await
         .unwrap();
     // The resolve waits on the POP lock, then shutdown begins.
-    let resolve =
-        repo.resolve_operations_incident("pop-a", incident.incident_id, None, Some(&stop));
+    let resolve = repo.resolve_operations_incident(
+        "pop-a",
+        incident.incident_id,
+        &incident.causes,
+        None,
+        Some(&stop),
+    );
     let drain = async {
         blocked_by(&pool, holder_pid, 1).await;
         stop_tx.send_replace(true);
@@ -366,8 +432,14 @@ async fn operations_incident_stop_abandons_preparation_and_commits_nothing() {
     holder.rollback().await.unwrap();
     // Once stopped, no write is sent at all.
     assert!(matches!(
-        repo.resolve_operations_incident("pop-a", incident.incident_id, None, Some(&stop))
-            .await,
+        repo.resolve_operations_incident(
+            "pop-a",
+            incident.incident_id,
+            &incident.causes,
+            None,
+            Some(&stop)
+        )
+        .await,
         Err(PrefixdError::ShuttingDown)
     ));
     let open = repo
@@ -376,4 +448,113 @@ async fn operations_incident_stop_abandons_preparation_and_commits_nothing() {
         .unwrap()
         .unwrap();
     assert_eq!(open.incident_id, incident.incident_id);
+}
+
+#[tokio::test]
+async fn operations_incident_stop_after_preparation_sends_no_commit() {
+    let (_container, pool) = postgres().await;
+    let repo = Repository::new(pool.clone());
+    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    // Shutdown begins as preparation's last step, after the write is ready.
+    let written = repo
+        .incident_write(None, Some(&stop), async |tx| {
+            sqlx::query(
+                "INSERT INTO operations_incidents (pop, causes)
+                 VALUES ('pop-a', ARRAY['speaker_observation'])",
+            )
+            .execute(&mut *tx)
+            .await?;
+            stop_tx.send_replace(true);
+            Ok(())
+        })
+        .await;
+    assert!(
+        matches!(written, Err(PrefixdError::ShuttingDown)),
+        "{written:?}"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM operations_incidents")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "a stopped write must not commit");
+}
+
+#[tokio::test]
+async fn operations_incident_writes_refuse_an_episode_the_caller_has_not_adopted() {
+    let (_container, pool) = postgres().await;
+    let repo = Repository::new(pool.clone());
+    let ours = repo
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .incident;
+    // A previous owner's late COMMIT adds a cause to the same episode.
+    let late = repo
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING]),
+            Some((ours.incident_id, ours.causes.as_slice())),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(late.updated && !late.stale);
+    // Our write still expects the old causes: it must not drop the new one.
+    let refused = repo
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_SPEAKER_OBSERVATION, CAUSE_RECONCILIATION_FAILING]),
+            Some((ours.incident_id, ours.causes.as_slice())),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(refused.stale && !refused.updated && !refused.opened);
+    assert_eq!(refused.incident.causes, late.incident.causes);
+    // A writer that knows no episode cannot change one either.
+    let unknown = repo
+        .record_operations_degraded(
+            "pop-a",
+            &causes(&[CAUSE_RECONCILIATION_FAILING]),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(unknown.stale);
+    // Resolving needs recovery evidence for exactly the stored causes.
+    assert!(
+        repo.resolve_operations_incident("pop-a", ours.incident_id, &ours.causes, None, None)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let open = repo
+        .open_operations_incident("pop-a")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(open.causes, late.incident.causes);
+    assert!(
+        repo.resolve_operations_incident(
+            "pop-a",
+            open.incident_id,
+            &causes(&[CAUSE_WITHDRAWAL_PENDING, CAUSE_SPEAKER_OBSERVATION]),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .is_some(),
+        "cause order does not matter"
+    );
 }

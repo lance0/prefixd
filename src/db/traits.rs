@@ -604,22 +604,27 @@ pub trait RepositoryTrait: Send + Sync {
         pop: &str,
     ) -> Result<Option<WithdrawalRequest>>;
     /// Open the POP's incident, or update its active causes in place. The
-    /// unique partial index guarantees one open row per POP. The fence epoch
+    /// unique partial index guarantees one open row per POP. An open row that
+    /// does not match `expected` (its ID and causes) is returned as `stale`
+    /// and left unchanged. The fence epoch
     /// and `stop` are checked immediately before COMMIT; `stop` also abandons
     /// preparation.
     async fn record_operations_degraded(
         &self,
         pop: &str,
         causes: &[String],
+        expected: Option<(Uuid, &[String])>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<OperationsIncidentTransition>;
     /// Resolve the POP's open incident `incident_id`, returning it only when
-    /// this call closed it. Never closes a different episode.
+    /// this call closed it. Never closes a different episode, or one whose
+    /// causes differ from `causes`.
     async fn resolve_operations_incident(
         &self,
         pop: &str,
         incident_id: Uuid,
+        causes: &[String],
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<OperationsIncident>>;

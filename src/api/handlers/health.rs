@@ -73,8 +73,15 @@ pub struct HealthResponse {
 
 #[derive(Serialize, ToSchema)]
 pub struct OperationsHealth {
-    /// `ok`, `degraded`, `unknown` or `not_evaluated`.
+    /// `ok` (within 15 s, an evaluator step read every supported input, none
+    /// confirmed degradation, and no incident is open), `degraded`, `unknown`
+    /// or `not_evaluated`.
     status: &'static str,
+    /// Why the state is `unknown`: `read_failed` (the incident read failed or
+    /// timed out) or `not_confirmed` (no clean evaluator step within 15 s,
+    /// including a step with an unread input or a pending confirmation hold).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
     /// The open incident, when one exists and the read succeeded.
     incident: Option<crate::domain::OperationsIncident>,
 }
@@ -83,19 +90,22 @@ impl OperationsHealth {
     fn not_evaluated() -> Self {
         Self {
             status: "not_evaluated",
+            reason: None,
             incident: None,
         }
     }
-    fn unknown() -> Self {
+    fn unknown(reason: &'static str) -> Self {
         Self {
             status: "unknown",
+            reason: Some(reason),
             incident: None,
         }
     }
 }
 
 async fn observe_operations(state: &AppState, deadline: tokio::time::Instant) -> OperationsHealth {
-    if !state.fence.is_active() || state.is_dry_run() {
+    // `health_detail` already read `is_active`; `epoch` refuses a standby.
+    if state.is_dry_run() {
         return OperationsHealth::not_evaluated();
     }
     let Ok(epoch) = state.fence.epoch() else {
@@ -109,23 +119,40 @@ async fn observe_operations(state: &AppState, deadline: tokio::time::Instant) ->
         Ok(repo) => repo,
         Err(error) => {
             tracing::warn!(%error, "operations incident health check failed");
-            return OperationsHealth::unknown();
+            return OperationsHealth::unknown("read_failed");
         }
     };
-    match repo.open_operations_incident(&state.settings.pop).await {
+    let read = repo.open_operations_incident(&state.settings.pop).await;
+    // The read and the snapshot must belong to one tenure. A loss, or a loss
+    // and regain, during the read leaves no state of this tenure to report.
+    match state.fence.epoch() {
+        Err(_) => return OperationsHealth::not_evaluated(),
+        Ok(current) if current != epoch => return OperationsHealth::unknown("not_confirmed"),
+        Ok(_) => {}
+    }
+    match read {
         Ok(Some(incident)) => OperationsHealth {
             status: "degraded",
+            reason: None,
             incident: Some(incident),
         },
-        // `ok` needs a clean evaluator step in this epoch, not just no row.
-        Ok(None) if snapshot.incidents_evaluated => OperationsHealth {
-            status: "ok",
-            incident: None,
-        },
-        Ok(None) => OperationsHealth::unknown(),
+        // `ok` needs a recent clean evaluator step in this epoch, not just no
+        // row. Three missed 5-second ticks mean the evaluator may be wedged.
+        Ok(None)
+            if snapshot
+                .incidents_evaluated_at
+                .is_some_and(|at| at.elapsed() <= std::time::Duration::from_secs(15)) =>
+        {
+            OperationsHealth {
+                status: "ok",
+                reason: None,
+                incident: None,
+            }
+        }
+        Ok(None) => OperationsHealth::unknown("not_confirmed"),
         Err(error) => {
             tracing::warn!(%error, "operations incident health check failed");
-            OperationsHealth::unknown()
+            OperationsHealth::unknown("read_failed")
         }
     }
 }
@@ -779,7 +806,7 @@ pub async fn health_detail(
         router_sessions: peers.router_sessions,
         operations: operations.unwrap_or_else(|_| {
             tracing::warn!("operations incident health check timed out");
-            OperationsHealth::unknown()
+            OperationsHealth::unknown("read_failed")
         }),
         reasons,
     }))

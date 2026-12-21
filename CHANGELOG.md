@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
-- **Database schema 31 is one-way.** Migration 031 adds the
+- **Database schema 31 is one-way.** Back up PostgreSQL and stop all
+  controllers sharing it first. Migration 031 adds the
   `operations_incidents` table. Upgrade controllers sharing a database
   together; older binaries refuse schema 31 and downgrade requires a restore.
   Existing alert destinations receive no new events in this release.

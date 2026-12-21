@@ -37,7 +37,12 @@ Two incident causes never clear on their own:
 - Any open incident under a POP name you renamed. No controller evaluates the
   old POP again.
 
-To close one, stop all controllers sharing the database, then resolve the row:
+Do this only for those two causes. The controller resolves every other
+incident after recovery. Closing an incident whose cause is still live hides
+it until the controller reopens it.
+
+To close one, stop all controllers sharing the database, then resolve the row.
+For a renamed POP, `<pop>` is the old POP name.
 
 ```sql
 UPDATE operations_incidents SET resolved_at = now(), updated_at = now()

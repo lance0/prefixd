@@ -5968,15 +5968,26 @@ mod tests {
             assert_eq!(operations(&state).await["status"], "not_evaluated");
             // A first pass alone is not enough: no evaluator step completed.
             seed_incident_evaluation(&state, false);
-            assert_eq!(operations(&state).await["status"], "unknown");
+            let pending = operations(&state).await;
+            assert_eq!(pending["status"], "unknown");
+            assert_eq!(pending["reason"], "not_confirmed");
             seed_incident_evaluation(&state, true);
             let ok = operations(&state).await;
             assert_eq!(ok["status"], "ok", "{ok}");
             assert!(ok["incident"].is_null());
+            assert!(ok.get("reason").is_none(), "{ok}");
+            // A wedged evaluator stops confirming `ok` after three missed ticks.
+            tokio::time::advance(std::time::Duration::from_secs(15)).await;
+            assert_eq!(operations(&state).await["status"], "ok");
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            let stale = operations(&state).await;
+            assert_eq!(stale["status"], "unknown", "{stale}");
+            assert_eq!(stale["reason"], "not_confirmed");
+            seed_incident_evaluation(&state, true);
 
             let pop = state.settings.pop.clone();
             let open = repo
-                .record_operations_degraded(&pop, &["speaker_observation".into()], None, None)
+                .record_operations_degraded(&pop, &["speaker_observation".into()], None, None, None)
                 .await
                 .unwrap()
                 .incident;
@@ -5988,10 +5999,14 @@ mod tests {
             );
 
             repo.fail_operations_reads.store(true, Ordering::SeqCst);
-            assert_eq!(operations(&state).await["status"], "unknown");
+            let failed = operations(&state).await;
+            assert_eq!(failed["status"], "unknown");
+            assert_eq!(failed["reason"], "read_failed");
             repo.fail_operations_reads.store(false, Ordering::SeqCst);
             repo.stall_operations_reads.store(true, Ordering::SeqCst);
-            assert_eq!(operations(&state).await["status"], "unknown");
+            let timed_out = operations(&state).await;
+            assert_eq!(timed_out["status"], "unknown");
+            assert_eq!(timed_out["reason"], "read_failed");
             repo.stall_operations_reads.store(false, Ordering::SeqCst);
 
             state.fence.set(false);
@@ -5999,6 +6014,39 @@ mod tests {
 
             seed_incident_evaluation(&dry, true);
             assert_eq!(operations(&dry).await["status"], "not_evaluated");
+        }
+
+        #[tokio::test]
+        async fn health_operations_never_reports_a_previous_tenure() {
+            use crate::bgp::MockAnnouncer;
+            use crate::db::MockPause;
+            use crate::scheduler::operations::seed_incident_evaluation;
+            for regain in [false, true] {
+                let repo = Arc::new(MockRepository::new());
+                let state = state(
+                    OperationMode::Enforced,
+                    repo.clone(),
+                    Arc::new(MockAnnouncer::new()),
+                    AuthMode::None,
+                );
+                seed_incident_evaluation(&state, true);
+                let pause = Arc::new(MockPause::default());
+                *repo.during_operations_read.lock().unwrap() = Some(pause.clone());
+                let app = crate::api::create_test_router(state.clone());
+                let request = get(&app, "/v1/health/detail");
+                let interleave = async {
+                    pause.entered.notified().await;
+                    // The fence changes while the incident read is in flight.
+                    state.fence.set(false);
+                    if regain {
+                        state.fence.set(true);
+                    }
+                    pause.release.notify_one();
+                };
+                let ((_, health), ()) = tokio::join!(request, interleave);
+                let expected = if regain { "unknown" } else { "not_evaluated" };
+                assert_eq!(health["operations"]["status"], expected, "{health}");
+            }
         }
 
         #[tokio::test]
