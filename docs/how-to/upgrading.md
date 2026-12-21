@@ -261,10 +261,19 @@ such a group can still admit an event for the playbook it names, even if that
 playbook's thresholds were never met. [Stop every controller that shares the
 database](#policy-decisions-and-migration-032) before starting the new release:
 an earlier controller left running keeps writing such passes. For a clean
-boundary, pause the detectors and wait
-[`correlation.window_seconds`](../reference/configuration.md#correlation)
-(300 by default) before you start the new release. A group that passed with no
-playbook recorded stays without one and admits no event that selects a playbook.
+boundary, pause the detectors, stop every earlier controller and run this query
+until it returns `0`, before you start the new release and resume ingestion:
+
+```sql
+SELECT count(*) FROM signal_groups WHERE status = 'open' AND window_expires_at > clock_timestamp();
+```
+
+Do not wait a fixed time instead. A group keeps the deadline it was created
+with, so an earlier `correlation.window_seconds` or another POP's longer window
+can leave it open past the current setting. If you start while the count is above
+zero, you accept that those groups can admit an event on an earlier pass. A group
+that passed with no playbook recorded stays without one and admits no event that
+selects a playbook.
 
 An event that waits at the selected playbook's gate does not extend a rule
 another playbook created, so that rule can expire during the attack. Before you

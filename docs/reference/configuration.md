@@ -1686,7 +1686,7 @@ write specific playbooks above general ones.
 
 A set field needs a value: `source:` with nothing after it is refused, not
 treated as unset. `min_pps` and `min_bps` can be at most 9007199254740991, the
-largest integer the dashboard handles exactly; a larger floor is refused.
+largest safe integer in JavaScript; a larger floor is refused.
 
 Startup, reload, `--check` and `PUT` warn about a `customer_id` or `service_id`
 that `inventory.yaml` does not contain, or a service that belongs to another

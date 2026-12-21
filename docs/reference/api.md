@@ -4735,7 +4735,7 @@ Content-Type: application/json
 - `match.source`, `match.customer_id` and `match.service_id` must not be empty,
   and no `match` field may be `null`; omit a field to leave it unset
 - `match.min_pps` and `match.min_bps` must be at most 9007199254740991, the
-  largest integer a JavaScript client handles exactly
+  largest safe integer in JavaScript
 - No playbook may be covered by an earlier one
   ([match criteria](configuration.md#playbooks-that-can-never-be-selected))
 
