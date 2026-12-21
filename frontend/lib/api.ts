@@ -771,8 +771,12 @@ export interface HealthResponse {
     backend: string
     scrubbers_unavailable?: boolean
     lease?: {
-      state: "none" | "live" | "renewal_failing" | "expired" | "not_renewing" | "standby"
-      /** Local monotonic estimate, not proof of installation or forwarding. */
+      state: "none" | "live" | "renewal_failing" | "estimate_lapsed" | "expired" | "not_renewing" | "standby" | "unknown"
+      /**
+       * Local monotonic estimate, not proof of installation or forwarding.
+       * Positive while live or renewal-failing, zero only after confirmed
+       * expiry, and null when absent, waiting for confirmation or unknown.
+       */
       remaining_seconds: number | null
       renewal_overdue?: boolean
       /** Local desired intent; false only after a successful empty observation. */

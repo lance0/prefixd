@@ -1374,8 +1374,10 @@ routes the network holds can still apply.
 
 - **Startup.** prefixd asks the speaker for its lease with
   `ListInjectionLeases`. A speaker without the RPC refuses startup. A live
-  lease is adopted, and every active leased blackhole is re-added under its
-  recorded owner, with the safelist recheck. Startup also refuses when the
+  lease is adopted, and its reported remaining milliseconds seed the health
+  countdown from the adoption request start, rounded up; they do not set the
+  renewal interval or TTL bound. Every active leased blackhole is re-added
+  under its recorded owner, with the safelist recheck. Startup also refuses when the
   speaker holds live routes under this owner that the database neither
   desires nor is withdrawing: another controller with the same POP is using
   this speaker. A route that exactly matches a terminal, enforced row of the
@@ -1434,16 +1436,31 @@ routes the network holds can still apply.
   the other startup checks. A standby seeds the same way, and reads after
   startup keep the margin above. New adds and withdrawals wait for the fence.
   Health reports `renewal_stopped: "ttl_bound"` and `renew_until`; a stop at
-  the bound is not a renewal failure. See
+  the bound is not a renewal failure. It reports `estimate_lapsed` while
+  speaker confirmation is pending, `expired` only after a complete owner read
+  confirms the held generation is dead, and `unknown` when that read fails or
+  is unsupported. See
   [leased TTLs](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
 - **Standby.** A standby controller reads active intent on the reconciliation
   interval, without mutating anything, so its unfenced renewal follows the
   same bound and a live lease stays live through a failover. A standby that
   cannot read stops renewing at its own bound and reports the lease state as
-  `standby`, not `expired`.
+  `standby`, not `expired` or `estimate_lapsed`; a stopped standby performs no
+  owner confirmation reads. A renewing standby may confirm a lapse.
 - **Visibility.** Health detail reports `speaker.lease` (owner, state,
-  generation, the last renewal, `renew_until` and `renewal_stopped`), and
-  [metrics](api.md#metrics) count renewals and report the lease state.
+  generation, the last renewal, `renew_until` and `renewal_stopped`) and
+  distinguishes `live` and `renewal_failing` with a positive countdown rounded
+  up from the monotonic request start, `estimate_lapsed` and `unknown` with a
+  null remainder, and confirmed `expired` with zero. A bounded single-flight
+  owner read confirms a lapse off the request path at the earlier of a full
+  lease since confirmed live proof or the sampled deadline; it never refreshes
+  local proof, `renew_until`, attempt history or `renewal_overdue`, never
+  writes, and does not change the renewal schedule or TTL bound. Health adds
+  `lease_estimate_lapsed` and `lease_unknown` degraded reasons, and
+  [metrics](api.md#metrics) export the same one-hot states. The independent
+  `prefixd_injection_lease_renewal_overdue` gauge still reports local renewal
+  risk regardless of confirmation success. See
+  [injection lease](speaker-backends.md#injection-lease).
 
 ### Amplification
 

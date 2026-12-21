@@ -256,16 +256,16 @@ describe("controller health banner", () => {
     expect(controller.requests.map(request => request.path)).toEqual(["/v1/health/detail"])
   })
 
-  it.each(["renewal_failing", "expired", "live"] as const)("suppresses historical %s lease warnings only for known empty intent", async state => {
-    lease(state, 0)
+  it.each(["renewal_failing", "expired", "live", "estimate_lapsed", "unknown"] as const)("suppresses historical %s lease warnings only for known empty intent", async state => {
+    lease(state, state === "estimate_lapsed" || state === "unknown" ? null : 0)
     served!.speaker!.lease!.has_leased_intent = false
-    served!.speaker!.lease!.renewal_overdue = true
+    served!.speaker!.lease!.renewal_overdue = state === "renewal_failing" || state === "live"
     const view = await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
     served!.speaker!.lease!.has_leased_intent = true
     await act(() => view.mutate()("health-detail"))
     await settle()
-    expect(screen.getByRole("status")).toHaveTextContent(/Lease renewal|Injection lease expired/)
+    expect(screen.getByRole("status")).toHaveTextContent(/Lease renewal|Injection lease (expired|estimate elapsed|state is unknown)/)
   })
 
   it("does not hide a failed health read behind cached empty intent", async () => {
@@ -288,6 +288,35 @@ describe("controller health banner", () => {
     await show()
     expect(screen.getByRole("status")).toHaveTextContent(message)
     expect(screen.getAllByLabelText("Controller warning")).toHaveLength(1)
+  })
+
+  it.each([
+    ["estimate_lapsed", "Injection lease estimate elapsed. Waiting for the speaker to confirm the lease; leased mitigations may lapse."],
+    ["unknown", "Injection lease state is unknown. Leased mitigations may not be active. Refresh health before acting."],
+  ] as const)("warns on %s with a null remainder instead of showing a countdown or green", async (state, message) => {
+    lease(state, null)
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(message)
+    expect(screen.getByRole("status")).not.toHaveTextContent(/s left|Time remaining/)
+    expect(screen.getAllByLabelText("Controller warning")).toHaveLength(1)
+  })
+
+  it.each([null, true] as const)("never treats an unknown lease state as healthy when intent is %s", async intent => {
+    lease("unknown", null)
+    served!.speaker!.lease!.has_leased_intent = intent
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Injection lease state is unknown. Leased mitigations may not be active. Refresh health before acting.")
+  })
+
+  it.each([
+    ["lease_estimate_lapsed", "Injection lease estimate elapsed; waiting for the speaker to confirm it."],
+    ["lease_unknown", "Injection lease state is unknown."],
+  ] as const)("shows plain text for %s degraded reason", async (code, text) => {
+    served!.status = "degraded"
+    served!.reasons = [{ code, message: "see speaker.lease" }]
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(text)
+    expect(screen.getByRole("status")).not.toHaveTextContent("see speaker.lease")
   })
 
   it.each(["dry-run", "enforced"] as const)("prioritizes standby over %s and a failed lease", async mode => {

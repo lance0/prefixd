@@ -960,8 +960,9 @@ At startup `ListInjectionLeases(owner)` recovers a live generation and its
 remaining milliseconds. A failed read, multiple rows, another owner's row
 or a missing generation stops startup, even for a row with zero time left.
 An empty listing or a valid row with zero time left gives prefixd no lease
-to adopt. The sampled time sets the initial health countdown, not the
-renewal interval or TTL bound. Every leased add
+to adopt. The sampled time sets the initial health countdown from the
+adoption request start, rounded up for display; it does not set the renewal
+interval or TTL bound. Every leased add
 returns the owner's live generation, which prefixd holds in memory. A
 dedicated task sends `RenewLease(owner, generation, lease_seconds)` about
 every `lease_seconds / 3`, each with that interval as its deadline. It takes
@@ -986,6 +987,47 @@ controller never renews, because `RenewLease` is a speaker mutation; health
 reports the lease as `not_renewing`, and routes left by an enforced run lapse
 within one lease.
 
+The same owner read also confirms a lapse off the request path. A bounded,
+single-flight read runs beside the renewal and restart loops at the earlier of
+a full lease since confirmed live proof or the sampled remote deadline, and
+retries unresolved observations at a bounded cadence. It runs only for an
+active controller or a renewing standby; a standby stopped at its TTL bound
+remains `standby` and performs no owner reads. It never blocks renewal,
+restart detection, health, doctor or scrape, and rechecks a positive sample
+while stopped or overdue. A matching positive row yields its remaining
+milliseconds and a positive countdown measured from the monotonic request start,
+conservatively allowing for wire rounding, with display seconds rounded up.
+That updates remote evidence only: it returns the state to `live` while
+renewal is healthy, or `renewal_failing` when renewal failed, but unlike a
+successful renewal or leased add it does not refresh local live proof or
+`renew_until`, append attempt history, clear overdue, or change renewal
+eligibility. A later check is due at the earlier of local proof age and the
+new sampled deadline, so a positive sample consumed in transit reports
+`unknown` with null remainder until another read resolves it, never expiry. A
+renewal can shorten a deadline and replaces the sample; a
+leased add guarantees at least its requested duration, not an exact deadline.
+A rounded zero is never proof.
+
+The state contract distinguishes current positive evidence (`live` with a
+positive countdown, or `renewal_failing` when the last renewal failed and
+positive time remains), an elapsed estimate awaiting confirmation
+(`estimate_lapsed` with null remainder), a complete read confirming the old
+held generation is dead (`expired` with zero), and failed, timed-out,
+malformed, stale, unsupported or consumed evidence (`unknown` with null
+remainder). For an already held pair,
+matching zero, complete absence or a different pair confirms only the old
+generation is dead; a health probe never adopts a replacement. At initial
+recovery absence means `none`. On restart or definitive renewal refusal prefixd
+keeps immediate invalidation and the fenced full re-add, retaining the lost
+pair separately for confirmation before displaying `expired`; it does not wait
+for a read to repair. A diagnostic read alone triggers no writes, clears no
+retry ownership and does not bypass the TTL bound. Snapshot owner, speaker
+binding, pair, fence tenure and observation revision before awaiting, discard
+results overtaken by a same-generation add or renewal, restart, role change or
+a newer sample, and invalidate stale evidence on handoff. Dry-run
+`not_renewing`, stopped `standby`, disabled and GoBGP behavior are unchanged;
+a standby may renew only within its own bound and never re-adds.
+
 Alongside renewal, the same task runs an independent read-only `CheckLiveness`
 probe every two seconds while a generation is held, with a two-second deadline.
 A different nonzero process incarnation invalidates only the generation held
@@ -1002,7 +1044,10 @@ fenced. Unleased recovery still uses inventory polling.
 lease expired or rustbgpd restarted. prefixd drops the generation and wakes
 reconciliation at once for a full leased re-add of every active, enforced,
 unexpired leased blackhole, with the safelist recheck and treating present
-routes as missing. A leased add that returns a different generation, and a
+routes as missing. It retains the lost pair separately for confirmation and
+reports `estimate_lapsed`, never `expired`, until a complete owner read
+confirms the old generation is dead (`expired`) or fails (`unknown`). A leased
+add that returns a different generation, and a
 read showing one of this owner's rows with `lease_remaining_ms` 0, trigger
 the same re-add. Startup always runs one: each add joins a live lease, which
 is how a restarted prefixd adopts the routes it left. A re-add that does not

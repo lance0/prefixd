@@ -201,8 +201,11 @@ fn lease(health: Option<LeaseHealth>, active: bool, now: DateTime<Utc>) -> Docto
     let (status, reason) = match h.state {
         _ if !active => (Unobserved, "standby"),
         LeaseState::NotRenewing | LeaseState::Standby => (Unobserved, h.state.as_str()),
+        // A speaker-confirmed expiry names `expired` even when a local stop,
+        // overdue renewal or missing generation also holds.
+        LeaseState::Expired => (Fail, "expired"),
         _ if h.renewal_stopped.is_some() => (Fail, "renewal_stopped"),
-        _ if h.renewal_overdue => (Fail, "renewal_overdue"),
+        _ if h.renewal_overdue || h.overdue_at_lapse => (Fail, "renewal_overdue"),
         _ if h.has_leased_intent == Some(true) && h.generation.is_none() => {
             (Fail, "missing_generation")
         }
@@ -212,8 +215,14 @@ fn lease(health: Option<LeaseHealth>, active: bool, now: DateTime<Utc>) -> Docto
         {
             (Pass, "live")
         }
-        LeaseState::Live | LeaseState::Expired => (Fail, "expired"),
+        // A zero or missing local countdown is not confirmation of expiry.
+        LeaseState::Live | LeaseState::EstimateLapsed => (Unobserved, "estimate_lapsed"),
         LeaseState::RenewalFailing => (Fail, "renewal_failing"),
+        LeaseState::Unknown => match h.confirmation_error {
+            Some(reason @ ("timeout" | "stale" | "consumed")) => (Fail, reason),
+            Some("unsupported") => (Unobserved, "unsupported"),
+            _ => (Fail, "read_failed"),
+        },
     };
     DoctorCheck::new("lease", status, reason, Some(now))
 }

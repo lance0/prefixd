@@ -210,10 +210,26 @@ Each metrics scrape computes whether renewal is overdue using the keeper's
 monotonic clock, so a stalled renewal task cannot hide behind a retained
 `live` state. The signal becomes true after two renewal intervals without a
 successful add, renewal or live-lease adoption, or when renewal is stopped or
-no generation is held. A renewing standby does not trigger it. With the default
+no generation is held. A renewing standby does not trigger it. It stays
+independent of speaker confirmation reads and of the `estimate_lapsed`,
+`unknown` and confirmed `expired` lease states, so a failed or unsupported
+confirmation still leaves local renewal risk visible. With the default
 60-second lease, two intervals are 40 seconds; the 15-second hold and scrape
 and evaluation delays mean notification is not guaranteed before expiry.
 Shorter leases need correspondingly faster monitoring to warn before expiry.
+
+The `prefixd_injection_lease_state{state}` gauge is one-hot over `none`, `live`,
+`renewal_failing`, `estimate_lapsed`, `expired`, `unknown`, `not_renewing`
+and `standby`, built from one snapshot per scrape matching health detail.
+`expired` now means a complete owner read from the speaker confirmed the held
+generation is no longer live. An elapsed local estimate is `estimate_lapsed`
+until confirmed, and a failed, malformed, stale or unsupported read is
+`unknown`; both have no remaining countdown. Update monitors keyed only on
+`state="expired"` to also match `estimate_lapsed` and `unknown` (and the
+health reasons `lease_estimate_lapsed` and `lease_unknown`), or use the
+independent `prefixd_injection_lease_renewal_overdue` gauge. The shipped
+`PrefixdLeasedMitigationsAtRisk` alert needs no change. Confirmation reads
+change no routing, renewal schedule or TTL bound.
 
 The shipped scrape and evaluation intervals are 15 seconds. A failed scrape
 can trigger after two failed samples; a single failed sample that recovers
