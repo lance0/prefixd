@@ -635,23 +635,36 @@ impl Repository {
         &self,
     ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>> {
         let mut tx = self.pool.begin().await?;
-        Self::limit_idle(&mut tx, 5000).await?;
+        let idle = Self::idle_limit(&mut tx, 5000).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL idle_in_transaction_session_timeout = '{idle}ms'"
+        )))
+        .execute(&mut *tx)
+        .await?;
         Ok(tx)
     }
 
-    /// Release locks if the client disappears between commands. PostgreSQL
-    /// reports the setting in milliseconds; zero means no server limit.
-    async fn limit_idle(connection: &mut PgConnection, milliseconds: i32) -> Result<()> {
-        sqlx::query(
-            r#"SELECT pg_catalog.set_config(
-                'idle_in_transaction_session_timeout',
-                LEAST($1::int, NULLIF(setting::int, 0))::text, true
-            ) FROM pg_catalog.pg_settings WHERE name = 'idle_in_transaction_session_timeout'"#,
-        )
-        .bind(milliseconds)
-        .fetch_one(connection)
-        .await?;
-        Ok(())
+    /// The idle limit in milliseconds that releases locks if the client stops
+    /// between commands: `milliseconds`, at least 250, and never above a
+    /// stricter nonzero server value. Only `SHOW` and `SET LOCAL` may run
+    /// before the caller's lock: unlike a `SELECT`, they take no snapshot, so a
+    /// REPEATABLE READ session default still snapshots after the lock wait.
+    async fn idle_limit(connection: &mut PgConnection, milliseconds: i32) -> Result<i32> {
+        let shown: String = sqlx::raw_sql("SHOW idle_in_transaction_session_timeout")
+            .fetch_one(&mut *connection)
+            .await?
+            .try_get(0)?;
+        let server = shown_milliseconds(&shown).ok_or_else(|| {
+            PrefixdError::Internal(format!(
+                "unexpected idle_in_transaction_session_timeout {shown}"
+            ))
+        })?;
+        let limit = milliseconds.max(250);
+        Ok(match server {
+            0 => limit,
+            // Lossless: the minimum is at most `limit`.
+            server => server.min(i64::from(limit)) as i32,
+        })
     }
 
     /// A write transaction with lock and statement limits in milliseconds. A
@@ -1026,13 +1039,15 @@ impl Repository {
             None => i32::MAX,
         };
         let statement = statement.min(budget);
-        Self::limit_idle(connection, statement).await?;
-        sqlx::query(
-            "SELECT pg_catalog.set_config('lock_timeout', $1::int::text, true),
-                    pg_catalog.set_config('statement_timeout', $2::int::text, true)",
-        )
-        .bind(lock.min(budget))
-        .bind(statement)
+        let idle = Self::idle_limit(connection, statement).await?;
+        // Every value is an integer computed here. SET LOCAL takes no
+        // snapshot, and the simple protocol caches no statement per value.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "SET LOCAL idle_in_transaction_session_timeout = '{idle}ms';
+             SET LOCAL lock_timeout = '{}ms';
+             SET LOCAL statement_timeout = '{statement}ms'",
+            lock.min(budget)
+        )))
         .execute(connection)
         .await?;
         Ok(())
@@ -5222,6 +5237,24 @@ struct OperatorRow {
     last_login_at: Option<DateTime<Utc>>,
 }
 
+/// Milliseconds from `SHOW` of a millisecond setting. PostgreSQL prints the
+/// largest unit that divides the value exactly, such as `0`, `750ms` or `5s`.
+fn shown_milliseconds(shown: &str) -> Option<i64> {
+    let digits = shown
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(shown.len());
+    let (value, unit) = shown.split_at(digits);
+    let scale = match unit {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    value.parse::<i64>().ok()?.checked_mul(scale)
+}
+
 fn session_ended() -> PrefixdError {
     PrefixdError::unauthorized(
         UnauthorizedCause::SessionEnded,
@@ -5598,7 +5631,7 @@ mod unban_plan_under_lock {
         event.event_id = Uuid::new_v4();
         let write = new.begin_unban_plan(&event, POP, &[], &[], &[], Utc::now(), None);
         tokio::pin!(write);
-        let blocked = async {
+        let blocked = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
                     "SELECT EXISTS (
@@ -5617,9 +5650,9 @@ mod unban_plan_under_lock {
                 }
                 tokio::task::yield_now().await;
             }
-        };
+        });
         tokio::select! {
-            _ = blocked => {}
+            waited = blocked => waited.expect("the second writer waits on the idle backend"),
             _ = &mut write => panic!("the second writer never waited for the replay lock"),
         }
         write

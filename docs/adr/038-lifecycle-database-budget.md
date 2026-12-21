@@ -130,8 +130,13 @@ ADR 036.
 Limit each idle gap in a repository write transaction so a stalled owner
 cannot keep locks indefinitely. Set `idle_in_transaction_session_timeout`
 locally before taking locks, capped by the statement allowance, the remaining
-phase budget and any stricter server setting. Use five seconds for startup
-and access writes without a phase budget. This clock runs only while
+phase budget and any stricter server setting. Keep it at least 250
+milliseconds, unless the server setting is stricter, so a transaction near its
+phase deadline is not ended between two quick commands. Use five seconds for
+startup and access writes without a phase budget. Read the server value with
+`SHOW` and apply limits with `SET LOCAL`: neither takes a snapshot, so a
+transaction under a REPEATABLE READ session default still takes its snapshot
+after its first lock. This clock runs only while
 PostgreSQL waits for the next command, never during a statement or `COMMIT`.
 It does not bound the whole transaction or change the migration or fence sessions.
 
