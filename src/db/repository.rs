@@ -615,7 +615,11 @@ impl Repository {
                                 source_count = $3,
                                 status = $4,
                                 -- Sticky (ADR 022): a stale write never clears it.
-                                corroboration_met = corroboration_met OR $5,
+                                -- The pass belongs to the group's playbook, so a
+                                -- write naming another one never sets it.
+                                corroboration_met = corroboration_met OR (
+                                    $5 AND COALESCE(playbook_name, $7) IS NOT DISTINCT FROM $7
+                                ),
                                 -- Dimensions only join a group. A stale write
                                 -- never drops one, or a later signal could miss
                                 -- its group; POPs also gate a pause (ADR 039).
@@ -697,7 +701,12 @@ impl Repository {
                                         END AS base
                                     ) AS interfaces
                                 ),
-                                playbook_name = COALESCE($7, playbook_name)
+                                -- The first name stays, and an unnamed group
+                                -- that passed never gains one.
+                                playbook_name = CASE
+                                    WHEN corroboration_met THEN playbook_name
+                                    ELSE COALESCE(playbook_name, $7)
+                                END
                             WHERE group_id = $1 AND status = 'open'
                             "#,
                         )

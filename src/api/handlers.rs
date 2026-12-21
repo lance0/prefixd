@@ -343,7 +343,7 @@ impl CorrelationContext {
 #[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PolicyDecisionResponse {
-    Recorded(RecordedPolicyDecision),
+    Recorded(Box<RecordedPolicyDecision>),
     /// Stored by a newer controller or damaged. Lifecycle never depends on it.
     Unreadable,
 }
@@ -375,12 +375,12 @@ impl PolicyDecisionResponse {
                 selection.effective_vector, selection.playbook
             ),
         };
-        Self::Recorded(RecordedPolicyDecision {
+        Self::Recorded(Box::new(RecordedPolicyDecision {
             version: record.version,
             selection: selection.clone(),
             reason,
             correlation: None,
-        })
+        }))
     }
 }
 
@@ -2670,14 +2670,20 @@ async fn admit_ban(
     // If correlation.enabled, find/create a signal group and add the event.
     let correlation_config = state.correlation_config.read().await.clone();
 
-    // Find the matching playbook's correlation override
-    let vector = event.attack_vector();
+    // The gate belongs to the playbook policy selected, after any fallback, so
+    // the thresholds and the action always come from the same entry.
     let event_ports = event.top_dst_ports();
-    let has_ports = !event_ports.is_empty();
-    let event_scope = crate::domain::parse_flowspec_destination(&event.victim_ip)
-        .map(|destination| EventScope::for_destination(&destination))
-        .unwrap_or_default();
-    let matching_playbook = playbooks.find_playbook(vector, has_ports, event_scope);
+    let selected_name = decision
+        .as_ref()
+        .ok()
+        .and_then(|decision| decision.intents.first())
+        .map(|selected| selected.selection.playbook.as_str());
+    let matching_playbook = selected_name.and_then(|name| {
+        playbooks
+            .playbooks
+            .iter()
+            .find(|playbook| playbook.name == name)
+    });
     let playbook_override = matching_playbook.and_then(|p| p.correlation.as_ref());
 
     let mut admission_correlation = AdmissionCorrelation::Disabled;
@@ -2738,9 +2744,12 @@ async fn admit_ban(
             dims_changed = before != group.primary_dimensions;
         }
         // Backfill playbook_name on existing groups created before PR B (or
-        // before any primary event resolved a playbook). COALESCE in
-        // update_signal_group keeps an existing non-NULL value stable.
-        let playbook_changed = group.playbook_name.is_none() && matching_playbook.is_some();
+        // before any primary event resolved a playbook). A group that already
+        // passed stays unnamed: naming it would hand this playbook that pass.
+        // update_signal_group applies the same rule to the stored row.
+        let playbook_changed = group.playbook_name.is_none()
+            && !group.corroboration_met
+            && matching_playbook.is_some();
         if playbook_changed {
             group.playbook_name = matching_playbook.map(|p| p.name.clone());
         }
@@ -2839,22 +2848,26 @@ async fn admit_ban(
             .collect();
         let source_count = CorrelationEngine::count_distinct_sources(&source_names);
 
-        // ADR 022: once corroboration is met, it stays met for the group.
-        // Decay can lower derived_confidence below the threshold later.
+        // ADR 022: once corroboration is met, it stays met for the group and
+        // its playbook; decay can lower derived_confidence below the threshold
+        // later. Another playbook must pass its own gate on every event, and
+        // its pass is never stored on the group.
+        let owns_group_pass = group.playbook_name.as_deref() == selected_name;
         let corroboration_met = CorrelationEngine::check_corroboration(
             source_count,
             derived_confidence,
             &correlation_config,
             playbook_override,
-        ) || group.corroboration_met;
+        ) || (owns_group_pass && group.corroboration_met);
 
         // Update group in DB
         let mut updated_group = group.clone();
         updated_group.derived_confidence = derived_confidence;
         updated_group.source_count = source_count;
-        updated_group.corroboration_met = corroboration_met;
+        updated_group.corroboration_met =
+            group.corroboration_met || (owns_group_pass && corroboration_met);
         turn.ensure().map_err(AppError)?;
-        if corroboration_met && !group.corroboration_met {
+        if updated_group.corroboration_met && !group.corroboration_met {
             // A pause that committed since the first read keeps the group open.
             let gate = crate::domain::AutomationGate {
                 pop: &state.settings.pop,
@@ -2963,6 +2976,8 @@ async fn admit_ban(
             }
         }
 
+        // This event passed, whether or not its pass is the group's.
+        updated_group.corroboration_met = true;
         let explanation = CorrelationEngine::compute_explanation(
             &updated_group,
             contributions,
@@ -9159,7 +9174,7 @@ playbooks:
                 "unconfigured",
                 Some(&[123]),
                 Box::new(no_playbook),
-                "no udp_amplification playbook",
+                "no matching udp_amplification playbook",
             ),
         ];
         for (name, ports, tweak, why) in cases {
@@ -9279,11 +9294,11 @@ playbooks:
         }
     }
 
-    /// The record names the gate that admitted the event: the playbook of the
-    /// original vector, not the fallback that chose the action, or null when
-    /// the global thresholds applied.
+    /// The record names the gate that admitted the event: the playbook that
+    /// chose the action, after any fallback, or null when the global thresholds
+    /// applied.
     #[tokio::test]
-    async fn recorded_gate_is_the_original_vector_playbook() {
+    async fn recorded_gate_is_the_selected_playbook() {
         // Enforced admissions move process-global announcement series.
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
             .lock()
@@ -9301,7 +9316,7 @@ playbooks:
         type Tweak = Box<dyn FnOnce(&mut Playbooks)>;
         type Gate = (u32, f32, Option<&'static str>);
         let only = |o: PlaybookCorrelationOverride| -> Tweak {
-            Box::new(move |books: &mut Playbooks| books.playbooks[1].correlation = Some(o))
+            Box::new(move |books: &mut Playbooks| books.playbooks[0].correlation = Some(o))
         };
         let cases: [(&str, Tweak, Gate); 7] = [
             (
@@ -9323,7 +9338,7 @@ playbooks:
                     min_sources: Some(1),
                     ..Default::default()
                 }),
-                (1, 0.5, Some("udp_amplification")),
+                (1, 0.5, Some("udp_flood_police")),
             ),
             (
                 "threshold-only",
@@ -9331,34 +9346,34 @@ playbooks:
                     confidence_threshold: Some(0.6),
                     ..Default::default()
                 }),
-                (1, 0.6, Some("udp_amplification")),
+                (1, 0.6, Some("udp_flood_police")),
             ),
             (
                 "no-reflector-ports",
                 Box::new({
                     let (lenient, strict) = (lenient.clone(), strict.clone());
                     move |books: &mut Playbooks| {
-                        books.playbooks[0].correlation = Some(strict);
-                        books.playbooks[1].correlation = Some(lenient);
+                        books.playbooks[0].correlation = Some(lenient);
+                        books.playbooks[1].correlation = Some(strict);
                     }
                 }),
-                (1, 0.6, Some("udp_amplification")),
+                (1, 0.6, Some("udp_flood_police")),
             ),
             (
                 "no-amplification-playbook",
                 Box::new({
-                    let strict = strict.clone();
+                    let lenient = lenient.clone();
                     move |books: &mut Playbooks| {
-                        books.playbooks[0].correlation = Some(strict);
+                        books.playbooks[0].correlation = Some(lenient);
                         books.playbooks.retain(|p| p.name != "udp_amplification");
                     }
                 }),
-                (1, 0.5, None),
+                (1, 0.6, Some("udp_flood_police")),
             ),
             (
-                "amplification-without-override",
+                "udp-flood-without-override",
                 Box::new(move |books: &mut Playbooks| {
-                    books.playbooks[0].correlation = Some(strict);
+                    books.playbooks[1].correlation = Some(strict);
                 }),
                 (1, 0.5, None),
             ),
@@ -9425,11 +9440,207 @@ playbooks:
             !saved.iter().any(|m| m.action_type == ActionType::Discard),
             "one source admitted the three-source amplification gate: {saved:?}"
         );
-        // As on main, every event waits for the amplification playbook's gate.
-        assert!(saved.is_empty(), "{saved:?}");
-        for response in &responses {
-            assert_eq!(response.status, "awaiting_corroboration", "{response:?}");
+        // Each fallback passes the UDP flood gate it is policed under. The
+        // second left its pass on the group the amplification event joins.
+        assert_eq!(saved.len(), 1, "{saved:?}");
+        assert_eq!(saved[0].action_type, ActionType::Police);
+        let statuses: Vec<_> = responses.iter().map(|r| r.status.as_str()).collect();
+        assert_eq!(statuses, ["accepted", "extended", "awaiting_corroboration"]);
+        let group = open_group(&f, "udp_amplification").await;
+        assert!(group.corroboration_met);
+        assert_eq!(group.playbook_name.as_deref(), Some("udp_flood_police"));
+    }
+
+    async fn open_group(f: &Fixture, vector: &str) -> crate::correlation::SignalGroup {
+        f.repo
+            .find_open_group(VICTIM, vector)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    const SIZED: &str = "
+playbooks:
+  - name: large
+    match: {vector: udp_flood, min_bps: 1000}
+    correlation: {min_sources: LARGE}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 120}]
+  - name: small
+    match: {vector: udp_flood, min_bps: 1}
+    correlation: {min_sources: SMALL}
+    steps: [{action: police, rate_bps: 2000000, ttl_seconds: 120}]
+";
+
+    fn sized(large: u32, small: u32) -> Fixture {
+        fixture(OperationMode::Enforced, |settings, books| {
+            correlated(9)(settings, books);
+            *books = Playbooks::from_yaml(
+                &SIZED
+                    .replace("LARGE", &large.to_string())
+                    .replace("SMALL", &small.to_string()),
+            )
+            .unwrap();
+        })
+    }
+
+    fn sized_event(id: &str, source: &str, bps: Option<i64>) -> AttackEventInput {
+        let mut input = event(id, "udp_flood", None);
+        input.source = source.into();
+        input.bps = bps;
+        input
+    }
+
+    /// A pass belongs to the playbook that earned it, in both directions: a
+    /// group passed under `small` does not admit `large`, and `small` passing
+    /// on a group named after `large` leaves that group without a pass.
+    #[tokio::test]
+    async fn a_group_pass_never_admits_another_playbook() {
+        // Enforced admissions move process-global announcement series.
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        // The safelist refuses the admission, so the group stays open.
+        let f = sized(2, 1);
+        f.repo
+            .insert_safelist(&format!("{VICTIM}/32"), "test", None)
+            .await
+            .unwrap();
+        ban(&f, sized_event("s1", "a", Some(5))).await.unwrap_err();
+        let group = open_group(&f, "udp_flood").await;
+        assert!(group.corroboration_met);
+        assert_eq!(group.playbook_name.as_deref(), Some("small"));
+        let refused = ban(&f, sized_event("l1", "a", Some(5000))).await.unwrap();
+        assert_eq!(refused.status, "awaiting_corroboration");
+        // `small` keeps its own pass, even once the evidence is too weak.
+        let threshold = async |value| {
+            f.state
+                .correlation_config
+                .write()
+                .await
+                .confidence_threshold = value;
+        };
+        threshold(0.95).await;
+        ban(&f, sized_event("s2", "a", Some(5))).await.unwrap_err();
+        // Control: a second source passes `large` on its own thresholds.
+        threshold(0.5).await;
+        ban(&f, sized_event("l2", "b", Some(5000)))
+            .await
+            .unwrap_err();
+
+        let f = sized(2, 1);
+        f.repo
+            .insert_safelist(&format!("{VICTIM}/32"), "test", None)
+            .await
+            .unwrap();
+        for (id, bps, waits) in [("l1", 5000, true), ("s1", 5, false), ("l2", 5000, true)] {
+            let result = ban(&f, sized_event(id, "a", Some(bps))).await;
+            match result {
+                Ok(response) => {
+                    assert!(waits, "{id}");
+                    assert_eq!(response.status, "awaiting_corroboration", "{id}");
+                }
+                Err(error) => assert!(!waits, "{id}: {error}"),
+            }
+            let group = open_group(&f, "udp_flood").await;
+            assert_eq!(group.playbook_name.as_deref(), Some("large"));
+            assert!(!group.corroboration_met, "{id}");
         }
+    }
+
+    /// An event that no playbook selects can pass the global gate. The pass
+    /// stays with the unnamed group and never reaches a playbook.
+    #[tokio::test]
+    async fn a_pass_without_a_playbook_never_admits_one() {
+        // Enforced admissions move process-global announcement series.
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let f = sized(2, 2);
+        f.state.correlation_config.write().await.min_sources = 1;
+        let response = ban(&f, sized_event("none", "a", None)).await.unwrap();
+        assert_eq!(response.status, "accepted_no_playbook");
+        assert!(open_group(&f, "udp_flood").await.corroboration_met);
+        let response = ban(&f, sized_event("s1", "a", Some(5))).await.unwrap();
+        assert_eq!(response.status, "awaiting_corroboration");
+        assert_eq!(open_group(&f, "udp_flood").await.playbook_name, None);
+        // Control: a second source passes the playbook's own gate.
+        let response = ban(&f, sized_event("s2", "b", Some(5))).await.unwrap();
+        assert_eq!(response.status, "accepted");
+        let saved = rows(&f).await;
+        assert_eq!(recorded_gate(&saved[0]), (2, 0.5, Some("small".into())));
+    }
+
+    /// The same rule identity extends its owner whichever playbook selects it,
+    /// and the outcome names both; another identity becomes a sibling. The
+    /// owner's recorded decision does not change.
+    #[tokio::test]
+    async fn another_playbook_extends_the_owner_or_adds_a_sibling() {
+        // Enforced admissions move process-global announcement series.
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let f = fixture(OperationMode::Enforced, |_, books| {
+            *books =
+                Playbooks::from_yaml(&SIZED.replace("LARGE", "1").replace("SMALL", "1")).unwrap();
+        });
+        let created = ban(&f, sized_event("s1", "a", Some(5))).await.unwrap();
+        let owner = created.mitigation_ids[0];
+        let extended = ban(&f, sized_event("l1", "a", Some(5000))).await.unwrap();
+        assert_eq!(extended.status, "extended");
+        assert_eq!(extended.mitigation_ids, [owner]);
+        let why = "extended an owner admitted by playbook small; this event selected large";
+        assert_eq!(extended.rules[0].reason.as_deref(), Some(why));
+        let stored = f
+            .repo
+            .find_ban_event_by_external_id("a", "l1")
+            .await
+            .unwrap()
+            .unwrap();
+        let reason = stored.outcome.outcome_reason.unwrap();
+        assert!(reason.contains(why), "{reason}");
+        let row = get(&f, owner).await;
+        assert_eq!(row.action_params.rate_bps, Some(2_000_000));
+        let selection = &row.policy_record().unwrap().selection;
+        assert_eq!(selection.playbook, "small");
+        let floor = selection.matched.as_ref().unwrap().bps.unwrap();
+        assert_eq!((floor.minimum, floor.actual), (1, 5));
+
+        let mut ported = sized_event("l2", "a", Some(5000));
+        ported.top_dst_ports = Some(vec![53]);
+        let sibling = ban(&f, ported).await.unwrap();
+        assert_eq!(outcomes(&sibling), [RuleOutcome::Created]);
+        assert_ne!(sibling.mitigation_ids[0], owner);
+        let row = get(&f, sibling.mitigation_ids[0]).await;
+        assert_eq!(row.policy_record().unwrap().selection.playbook, "large");
+    }
+
+    /// An unban withdraws what the ban created even when no playbook would
+    /// match the ban any more.
+    #[tokio::test]
+    async fn an_unban_ignores_the_current_playbooks() {
+        // Enforced admissions move process-global announcement series.
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let f = fixture(OperationMode::Enforced, |_, books| {
+            *books =
+                Playbooks::from_yaml(&SIZED.replace("LARGE", "1").replace("SMALL", "1")).unwrap();
+        });
+        let banned = ban(&f, sized_event("u1", "a", Some(5000))).await.unwrap();
+        *f.state.playbooks.write().await = Playbooks::from_yaml(
+            "playbooks:\n  - name: elsewhere\n    match: {vector: udp_flood, source: other, min_bps: 9}\n    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 60}]\n",
+        )
+        .unwrap();
+        // The unban also carries no size.
+        let mut unban = sized_event("u2", "a", None);
+        unban.action = "unban".into();
+        let grant = crate::api::auth::SourceGrant::for_test("a");
+        let (_, crate::api::error::Json(response)) = handle_unban(f.state.clone(), &grant, unban)
+            .await
+            .map_err(|AppError(error)| error)
+            .unwrap();
+        assert_eq!(response.status, "withdrawn");
+        assert_eq!(response.mitigation_ids, banned.mitigation_ids);
     }
 
     /// A large signal group stores a bounded record: one explanation entry

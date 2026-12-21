@@ -521,18 +521,32 @@ Blackholes need the rustbgpd backend and a nonempty safelist; see the
 `playbooks.yaml`, one playbook per vector the script sends (`udp_flood`,
 `udp_amplification`, `syn_flood`, `ack_flood`, `icmp_flood` and `unknown`).
 `udp_amplification` without its own playbook falls back to the `udp_flood`
-playbook. The first playbook that matches a vector wins, so put blackhole
-playbooks before FlowSpec ones for the same vector, or replace them:
+playbook. The first playbook that matches wins, so either replace the vector's
+FlowSpec playbook or put a narrower blackhole playbook above it. This one
+blackholes FastNetMon bans of at least 10 Gbit/s and polices the rest:
 
 ```yaml
 playbooks:
   - name: fastnetmon_rtbh_udp
     match:
       vector: udp_flood
+      source: fastnetmon
+      min_bps: 10000000000
     steps:
       - action: blackhole
         ttl_seconds: 1900   # at or above FastNetMon's ban_time
+  - name: udp_flood_police
+    match:
+      vector: udp_flood
+    steps:
+      - action: police
+        rate_bps: 5000000
+        ttl_seconds: 1900
 ```
+
+Without `min_bps`, every FastNetMon UDP ban becomes a blackhole. A ban that
+carries no traffic counters, such as a manual `fastnetmon_api_client` ban, never
+reaches a floor. See [match criteria](../../reference/configuration.md#match-criteria).
 
 A blackhole step takes no `rate_bps` and matches only the victim's `/32` or
 `/128`. The allowlist is authorization: only a token bound to `fastnetmon`

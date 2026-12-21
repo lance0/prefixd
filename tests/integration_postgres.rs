@@ -2677,6 +2677,59 @@ async fn expired_signal_group_resolves_without_overwriting_evidence_or_successor
     }
 }
 
+/// A group keeps its first playbook, and only a write naming that playbook
+/// sets the pass, whatever a stale or concurrent writer read. A group that
+/// passed without a playbook never gains one.
+#[tokio::test]
+async fn a_group_pass_belongs_to_the_first_playbook_named() {
+    use prefixd::correlation::CorrelationEngine;
+    use prefixd::db::{MockRepository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    for repo in [
+        ctx.repo.as_ref(),
+        &MockRepository::new() as &dyn RepositoryTrait,
+    ] {
+        for (index, (writes, expected)) in [
+            (vec![(Some("x"), true)], (Some("x"), true)),
+            (
+                vec![(Some("x"), false), (Some("y"), true)],
+                (Some("x"), false),
+            ),
+            (vec![(Some("x"), false), (None, true)], (Some("x"), false)),
+            (
+                vec![(Some("x"), true), (Some("y"), false)],
+                (Some("x"), true),
+            ),
+            (vec![(None, true), (Some("x"), true)], (None, true)),
+            (vec![(None, false), (Some("x"), true)], (Some("x"), true)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let victim = format!("203.0.113.{}", 40 + index);
+            let group = CorrelationEngine::create_group(&victim, "udp_flood", 300);
+            repo.insert_signal_group(&group, None).await.unwrap();
+            for (name, met) in &writes {
+                let mut write = group.clone();
+                write.playbook_name = name.map(String::from);
+                write.corroboration_met = *met;
+                repo.update_signal_group(&write, None).await.unwrap();
+            }
+            let stored = repo
+                .get_signal_group(group.group_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (stored.playbook_name.as_deref(), stored.corroboration_met),
+                expected,
+                "{writes:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_signal_group_update_and_get() {
     use prefixd::correlation::engine::{CorrelationEngine, SignalGroupStatus};

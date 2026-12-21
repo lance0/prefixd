@@ -445,6 +445,7 @@ async fn prefix_rules_refusal_after_storage_is_a_guardrail_refusal_and_audited()
             vector: prefixd::domain::AttackVector::UdpFlood,
             require_top_ports: true,
             scope: EventScope::Prefix,
+            ..PlaybookMatch::new(prefixd::domain::AttackVector::UdpFlood)
         },
         correlation: None,
         unban_hold_seconds: None,

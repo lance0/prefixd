@@ -78,6 +78,7 @@ fn prefix_state(
             vector: AttackVector::UdpFlood,
             require_top_ports: true,
             scope: prefixd::config::EventScope::Prefix,
+            ..prefixd::config::PlaybookMatch::new(AttackVector::UdpFlood)
         },
         correlation: None,
         steps: vec![prefixd::config::PlaybookStep {

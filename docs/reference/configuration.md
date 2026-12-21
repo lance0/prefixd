@@ -997,7 +997,7 @@ than one detector.
 
 #### Per-Playbook Correlation Overrides
 
-Playbooks can override global `min_sources` and `confidence_threshold` for specific attack vectors. Add a `correlation` section to any playbook in `playbooks.yaml`:
+Playbooks can override global `min_sources` and `confidence_threshold`. The playbook that supplies the action supplies the overrides, including after a `udp_amplification` event falls back to a `udp_flood` playbook. Add a `correlation` section to any playbook in `playbooks.yaml`:
 
 ```yaml
 playbooks:
@@ -1667,10 +1667,99 @@ match:
   vector: udp_flood        # Attack vector
   scope: host              # host (default) or prefix (ADR 033)
   require_top_ports: false # Optional: match only events that carry top ports
+  source: fastnetmon       # Optional: exact detector source
+  customer_id: cust_example # Optional: exact inventory customer
+  service_id: svc_dns      # Optional: exact inventory service
+  min_pps: 500000          # Optional: at least this many packets per second
+  min_bps: 5000000000      # Optional: at least this many bits per second
 ```
 
-Playbooks match on `vector`, `scope` and `require_top_ports` only. Unknown keys
-at any level of `playbooks.yaml`, including `match.source` and `match.protocol`,
+Every field you set must match. **The first matching playbook in file order
+wins.** There is no priority, and a narrower playbook gets no preference, so
+write specific playbooks above general ones.
+
+| Field | Matches |
+|-------|---------|
+| `source` | The event's source as its [credential](api.md#authentication) grants it: the source an ingest token is bound to, the webhook adapter's name, or the source an Admin claims. Case-sensitive. A source named elsewhere in the body has no effect |
+| `customer_id`, `service_id` | The `inventory.yaml` entry for the destination. Customer or service labels a detector sends never match. A destination outside the inventory never matches, nor does an address without a service match `service_id`. A prefix event has a customer but no service, so `scope: prefix` refuses `service_id` |
+| `min_pps`, `min_bps` | The event's own `pps` or `bps`, floor included. An event without the value never matches, not even a floor of `0` |
+
+A set field needs a value: `source:` with nothing after it is refused, not
+treated as unset.
+
+If the selected playbook's action is refused by a guardrail, the event is
+refused. prefixd does not try the next playbook. The only fallback is from
+`udp_amplification` to [`udp_flood`](#multi-rule-steps-udp-amplification), and
+the `udp_flood` playbooks apply their own matchers to the event.
+
+With correlation enabled, the selected playbook's
+[overrides](#per-playbook-correlation-overrides) gate the event. If a signal
+group passed under one playbook, an event that selects another playbook must
+pass that playbook's own gate.
+
+An event for a rule that already exists extends it, even if the event selects a
+different playbook. The action, rate and [recorded decision](api.md#get-mitigation)
+stay as admitted, and the event's outcome names both playbooks. A different
+match, such as other ports, creates another mitigation. Detector unbans and
+operator withdrawals never consult playbooks.
+
+This example gives large FastNetMon attacks on one customer a higher
+police rate, blackholes only very large ones and polices everything else:
+
+```yaml
+playbooks:
+  - name: fnm_very_large_udp
+    match:
+      vector: udp_flood
+      source: fastnetmon
+      customer_id: cust_example
+      min_bps: 40000000000
+    steps:
+      - action: blackhole       # needs blackhole.enabled
+        ttl_seconds: 1900
+
+  - name: fnm_large_udp
+    match:
+      vector: udp_flood
+      source: fastnetmon
+      customer_id: cust_example
+      min_bps: 5000000000
+    steps:
+      - action: police
+        rate_bps: 200000000
+        ttl_seconds: 600
+
+  - name: udp_flood_default
+    match:
+      vector: udp_flood
+    steps:
+      - action: police
+        rate_bps: 5000000
+        ttl_seconds: 120
+```
+
+#### Playbooks that can never be selected
+
+A playbook is refused when an earlier one matches every event it would match:
+
+```text
+playbook[1] ("fnm_large_udp") can never be selected: playbook[0] ("udp_flood_default") comes first and matches every event it matches; remove one, move "fnm_large_udp" first or narrow "udp_flood_default"
+```
+
+The earlier playbook covers the later one when both have the same `vector` and
+`scope` and the later one repeats each constraint of the earlier one: the same
+exact values, and floors at least as high. Playbooks that only overlap are
+accepted without a warning.
+
+Startup, reload, `prefixd --check`, `PUT /v1/config/playbooks` and the save to
+disk run the same validation and refuse the same files.
+
+Startup, reload, `--check` and `PUT` also warn about a `discard` or `blackhole`
+playbook that sets no constraint besides `vector` and `scope`, because it
+answers an attack of any size. The shipped `icmp_flood_discard` is one. Add
+`min_pps` or `min_bps` if small ICMP floods should pass.
+
+Unknown keys at any level of `playbooks.yaml`, such as `match.protocol`,
 are refused. At startup the error names the file and the key. A refused reload
 keeps the running configuration and returns `422` naming `playbooks.yaml` and
 the key.
@@ -1907,7 +1996,7 @@ refuse such a playbook, both for the vector and for the step without
 `action`.
 
 If a `from_event` rule has no library ports, or no `udp_amplification`
-playbook exists, the whole event is handled exactly as `udp_flood`, including
+playbook matches, the whole event is handled exactly as `udp_flood`, including
 dropping the other rules of the step. The shipped `configs/playbooks.yaml`
 carries this playbook, and a static-list `memcached_reflection` variant, as
 commented examples: the source-port rule discards and the fragment rule
@@ -2198,9 +2287,10 @@ startup also runs at that point:
 
 Each error is printed to stderr on its own line with the full path of the file
 it came from, and the exit code is 1. A clean run prints a one-line summary and
-exits 0. The playbook warnings startup logs, for unreachable `scope: prefix`
-playbooks and for steps after the first that are not executed, are printed to
-stderr too and do not change the exit code. Errors use startup's redacted
+exits 0. The playbook warnings startup logs are printed to stderr too: for
+unreachable `scope: prefix` playbooks, steps after the first that are not
+executed, and `discard` or `blackhole` playbooks without any constraint. They
+do not change the exit code. Errors use startup's redacted
 text, so a secret is never echoed. A
 command-line usage error, such as `--check` combined with
 `--adopt-legacy-speaker`, exits 2.

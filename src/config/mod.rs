@@ -487,6 +487,7 @@ impl AppConfig {
                     .prefix_scope_warnings(&settings.guardrails)
                     .into_iter()
                     .chain(playbooks.unexecuted_steps_warnings())
+                    .chain(playbooks.catch_all_warnings())
                     .chain(playbooks.unban_hold_warnings(settings))
                     .map(|warning| format!("{}: {warning}", path.display())),
             );
@@ -1272,11 +1273,18 @@ mod tests {
     }
 
     /// The check prints the playbook warnings startup logs, under the
-    /// playbooks file; a one-step playbook set prints none.
+    /// playbooks file. The shipped set has one: its ICMP discard has no floor.
     #[test]
     fn check_reports_unexecuted_playbook_steps() {
         let directory = fixture();
-        assert!(AppConfig::check(directory.path()).warnings.is_empty());
+        let shipped = AppConfig::check(directory.path()).warnings;
+        assert_eq!(shipped.len(), 1, "{shipped:?}");
+        assert!(
+            shipped[0].contains(
+                "discard playbook \"icmp_flood_discard\" matches icmp_flood events of any size"
+            ),
+            "{shipped:?}"
+        );
         std::fs::write(
             directory.path().join("playbooks.yaml"),
             "playbooks:\n  - name: two_steps\n    match: {vector: udp_flood}\n    steps:\n      \
@@ -1454,13 +1462,13 @@ mod tests {
         let path = directory.path().join("playbooks.yaml");
         let playbooks = std::fs::read_to_string(&path).unwrap().replacen(
             "    match:\n",
-            "    match:\n      source: fastnetmon\n",
+            "    match:\n      detector: fastnetmon\n",
             1,
         );
         std::fs::write(&path, playbooks).unwrap();
         let error = format!("{:#}", AppConfig::load(directory.path()).unwrap_err());
         assert!(error.contains("playbooks.yaml"), "{error}");
-        assert!(error.contains("unknown field `source`"), "{error}");
+        assert!(error.contains("unknown field `detector`"), "{error}");
     }
 
     fn alerting(url: &str) -> String {

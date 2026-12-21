@@ -70,6 +70,35 @@ describe("playbook YAML editor", () => {
   })
 })
 
+// Neither editor shows these fields as inputs yet; dropping one would widen the playbook.
+describe("match fields the form does not edit", () => {
+  const match = {
+    vector: "udp_flood", require_top_ports: false, scope: "host",
+    source: "fastnetmon", customer_id: "cust_example", service_id: "svc_dns", min_pps: 500000, min_bps: 40000000000,
+  } as const
+
+  const matched = [{ ...fromApi[0], match }, fromApi[1]] satisfies ConfigPlaybook[]
+
+  it("survive a form edit of the same playbook", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    fireEvent.click(screen.getByRole("checkbox"))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    expect(onSave.mock.calls[0][0][0].match).toEqual({ ...match, require_top_ports: true })
+  })
+
+  it("survive a YAML edit", async () => {
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(<PlaybookYamlEditor playbooks={matched} onSave={onSave} saving={false} />)
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: yamlText().replace("ttl_seconds: 1800", "ttl_seconds: 900") } })
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+    await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
+    expect(onSave.mock.calls[0][0][0].match).toEqual(match)
+  })
+})
+
 describe("unexecuted steps", () => {
   it("marks only steps after the first as not executed in the card view", () => {
     render(<PlaybookEditor playbooks={fromApi} onSave={vi.fn()} saving={false} />)

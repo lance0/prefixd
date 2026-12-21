@@ -146,6 +146,22 @@ authorized for this group, it stays authorized for the lifetime of the
 group" — decay only shapes future authorizations on *other* groups,
 never revokes one already granted.
 
+*Amendment, 2026-12-21.* Playbooks can now match on source, inventory and
+attack size, so events in one group can select different playbooks. The pass
+therefore belongs to the playbook the group names, not to the whole group:
+
+- The gate uses the playbook that policy selected, after the `udp_flood`
+  fallback, so thresholds and action always come from the same entry.
+- The sticky pass applies only while the selected playbook equals
+  `playbook_name`. Any other playbook computes its gate fresh on every event,
+  and passing it does not mark the group.
+- A group keeps the first playbook it names. A group that passed with no
+  playbook stays unnamed, so no playbook inherits that pass. The database
+  write enforces both rules, because controllers of several POPs can share a
+  group.
+
+No column was added.
+
 ### Observability
 
 - **Metric:** `prefixd_signal_group_decay_refreshes_total` counter,

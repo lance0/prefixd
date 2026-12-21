@@ -3511,3 +3511,202 @@ async fn every_unban_route_defers_inside_the_hold() {
         }
     }
 }
+
+const MATCHERS: &str = r#"
+playbooks:
+  - name: sized
+    match: {vector: udp_flood, source: SOURCE, customer_id: bound, min_pps: 1000, min_bps: 1000}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 120}]
+  - name: prefix-sized
+    match: {vector: udp_flood, scope: prefix, source: SOURCE, customer_id: bound, min_pps: 1000}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 120}]
+"#;
+
+fn sized_routes(
+    victim: &str,
+    size: Option<i64>,
+    id: &str,
+) -> Vec<(&'static str, Value, &'static str)> {
+    let mut plain = event("fastnetmon", victim, id);
+    // A detector's own labels are evidence, never identity.
+    plain["raw_details"] =
+        json!({"source": "radware", "customer_id": "bound", "service_id": "svc"});
+    let mut batched = plain.clone();
+    batched["event_id"] = format!("{id}-batch").into();
+    let mut native = fastnetmon(victim, &format!("{id}-fnm"), "host");
+    native["customer_id"] = "bound".into();
+    let mut alert = alertmanager(victim, &format!("{id}-am"));
+    alert["alerts"][0]["labels"]["customer_id"] = "bound".into();
+    let mut hook = json!({"id": format!("{id}-hook"), "ip": victim, "vector": "udp_flood",
+        "score": 0.9, "customer_id": "bound"});
+    let details = native["attack_details"].as_object_mut().unwrap();
+    details.remove("total_incoming_pps");
+    details.remove("total_incoming_traffic_bits");
+    if let Some(size) = size {
+        for body in [&mut plain, &mut batched, &mut hook] {
+            body["pps"] = size.into();
+            body["bps"] = size.into();
+        }
+        native["attack_details"]["total_incoming_pps"] = size.into();
+        native["attack_details"]["total_incoming_traffic_bits"] = size.into();
+        alert["alerts"][0]["annotations"] =
+            json!({"pps": size.to_string(), "bps": size.to_string()});
+    }
+    vec![
+        ("/v1/events", plain, "fastnetmon"),
+        (
+            "/v1/events/batch",
+            json!({"events": [batched]}),
+            "fastnetmon",
+        ),
+        ("/v1/signals/fastnetmon", native, "fastnetmon"),
+        ("/v1/signals/alertmanager", alert, "alertmanager"),
+        ("/v1/signals/webhook/radware", hook, "radware"),
+    ]
+}
+
+/// Every ban route feeds the matchers the token's source, the inventory's
+/// customer and the event's own size. Each seeded mismatch leaves the event
+/// without a playbook, and a customer label from the detector changes nothing.
+#[tokio::test]
+async fn every_ban_route_selects_by_bound_source_inventory_and_size() {
+    for victim in ["203.0.113.10", "2001:db8::10"] {
+        for route in 0..5 {
+            let (path, _, source) = sized_routes(victim, None, "x").swap_remove(route);
+            for (case, wanted_source, customer, size, selected) in [
+                ("match", source, "bound", Some(1000), true),
+                ("below", source, "bound", Some(999), false),
+                ("missing", source, "bound", None, false),
+                ("source", "heavy", "bound", Some(1000), false),
+                ("customer", source, "someone-else", Some(1000), false),
+            ] {
+                let f = fixture(AuthMode::Credentials).await;
+                {
+                    let mut config = f.state.correlation_config.write().await;
+                    let fields = &mut config.webhook_adapters[0].fields;
+                    fields.pps = Some("$.pps".into());
+                    fields.bps = Some("$.bps".into());
+                }
+                *f.state.playbooks.write().await =
+                    Playbooks::from_yaml(&MATCHERS.replace("SOURCE", wanted_source)).unwrap();
+                // The labels in the bodies still say "bound".
+                *f.state.inventory.write().await = Inventory::new(vec![Customer {
+                    customer_id: customer.into(),
+                    name: "Matchers".into(),
+                    prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
+                    policy_profile: PolicyProfile::Normal,
+                    services: vec![],
+                }]);
+                let token = f
+                    .repo
+                    .mint_token_for_test("bound", TokenScope::Ingest, Some(source));
+                let (_, body, _) = sized_routes(victim, size, case).swap_remove(route);
+                let (status, answer) = send(
+                    &f.app,
+                    path,
+                    Some(("authorization", &bearer(&token))),
+                    &body,
+                )
+                .await;
+                assert!(status.is_success(), "{path} {case}: {status} {answer}");
+                let (events, mitigations, _) = written(&f.repo).await;
+                assert_eq!(events, 1, "{victim} {path} {case}: {answer}");
+                assert_eq!(
+                    mitigations,
+                    usize::from(selected),
+                    "{victim} {path} {case}: {answer}"
+                );
+                if selected {
+                    let list = prefixd::db::MitigationListParams {
+                        limit: 1,
+                        ..Default::default()
+                    };
+                    let rows = f.repo.list_mitigations(None, None, None, None, &list).await;
+                    let row = rows.unwrap().remove(0);
+                    let matched = row
+                        .policy_record()
+                        .unwrap()
+                        .selection
+                        .matched
+                        .clone()
+                        .unwrap();
+                    assert_eq!(matched.source.as_deref(), Some(source));
+                    assert_eq!(matched.customer_id.as_deref(), Some("bound"));
+                    assert_eq!(matched.pps.unwrap().actual, 1000);
+                    assert_eq!(matched.bps.unwrap().minimum, 1000);
+                }
+            }
+        }
+    }
+}
+
+/// The source a token is bound to is the one matched. Claiming the source a
+/// playbook wants is refused before policy, and naming it anywhere else in the
+/// body has no effect.
+#[tokio::test]
+async fn a_sender_cannot_claim_the_source_a_playbook_matches() {
+    let f = fixture(AuthMode::Credentials).await;
+    *f.state.playbooks.write().await =
+        Playbooks::from_yaml(&MATCHERS.replace("SOURCE", "fastnetmon")).unwrap();
+    let token = bearer(
+        &f.repo
+            .mint_token_for_test("heavy", TokenScope::Ingest, Some("heavy")),
+    );
+    let mut body = event("fastnetmon", "203.0.113.10", "spoof");
+    body["pps"] = 5000.into();
+    body["bps"] = 5000.into();
+    let (status, answer) = send(&f.app, "/v1/events", Some(("authorization", &token)), &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    assert_eq!(written(&f.repo).await.0, 0);
+    body["source"] = "heavy".into();
+    body["raw_details"] = json!({"source": "fastnetmon", "detector": "fastnetmon"});
+    let (status, answer) = send(&f.app, "/v1/events", Some(("authorization", &token)), &body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "accepted_no_playbook", "{answer}");
+    assert_eq!(written(&f.repo).await.1, 0);
+}
+
+/// Prefix events use the same matchers, and an Operator's manual mitigation
+/// uses none.
+#[tokio::test]
+async fn prefix_events_use_the_matchers_and_manual_mitigations_do_not() {
+    for (wanted, size, selected) in [
+        ("fastnetmon", Some(1000), true),
+        ("fastnetmon", None, false),
+        ("heavy", Some(1000), false),
+    ] {
+        let mut settings = settings(AuthMode::Credentials, "test-pop", 1);
+        settings.guardrails.allow_detector_prefix = true;
+        settings.guardrails.detector_prefix_sources = vec!["fastnetmon".into()];
+        settings.guardrails.dst_prefix_minlen = 24;
+        let f = fixture_with(settings, Arc::new(MockRepository::new())).await;
+        *f.state.playbooks.write().await =
+            Playbooks::from_yaml(&MATCHERS.replace("SOURCE", wanted)).unwrap();
+        let token = bearer(&f.repo.mint_token_for_test(
+            "t",
+            TokenScope::Ingest,
+            Some("fastnetmon"),
+        ));
+        let mut body = event("fastnetmon", "203.0.113.0/24", "carpet");
+        body["pps"] = size.into();
+        let (status, answer) =
+            send(&f.app, "/v1/events", Some(("authorization", &token)), &body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(answer["mitigation_id"].is_string(), selected, "{answer}");
+
+        let operator = login(&f.app, &f.repo, "ops", OperatorRole::Operator).await;
+        for victim in ["203.0.113.77", "2001:db8::77"] {
+            let (status, manual) = send(
+                &f.app,
+                "/v1/mitigations",
+                Some(("cookie", &operator)),
+                &json!({"operator_id": "ops", "reason": "manual", "victim_ip": victim,
+                    "protocol": "udp", "dst_ports": [53], "action": "police",
+                    "rate_bps": 1000000, "ttl_seconds": 120}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{manual}");
+            assert!(manual.get("policy_decision").is_none(), "{manual}");
+        }
+    }
+}

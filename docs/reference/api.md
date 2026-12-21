@@ -1914,7 +1914,12 @@ not change it. The top-level `reason` can change on withdrawal.
       "chunk_index": 0,
       "original_vector": "udp_amplification",
       "effective_vector": "udp_flood",
-      "fallback_reason": "no_reflector_ports"
+      "fallback_reason": "no_reflector_ports",
+      "matched": {
+        "source": "fastnetmon",
+        "customer_id": "cust_example",
+        "bps": {"minimum": 5000000000, "actual": 7200000000}
+      }
     },
     "reason": "udp_amplification fell back to udp_flood: no reflector source ports",
     "correlation": {"status": "disabled"}
@@ -1927,19 +1932,23 @@ position in `rules`, or `null` for a single action. `chunk_index` identifies
 the port group before ranking, not the order of admission. For prefix
 reflector rules it counts fixed library groups, including skipped groups.
 `fallback_reason` is `null`, `no_matching_playbook` or `no_reflector_ports`.
+`matched` lists the playbook's `source`, `customer_id`, `service_id`, `min_pps`
+and `min_bps` [matchers](configuration.md#match-criteria) with the event's
+measured `pps` and `bps`. It holds only the matchers the playbook sets and is
+absent when it sets none.
 
 With correlation enabled, `policy_decision.correlation` has `status: "recorded"`,
 `min_sources`, `confidence_threshold`, `gate_playbook`, `signal_group_id`,
 `derived_confidence`, `source_count`, `contributing_sources` and
 `explanation`. These are the thresholds and evidence at admission, not a fresh
-evaluation. The gate uses the correlation override of the playbook that
-matches the event's original vector, which can differ from `selection.playbook`
-after a fallback. `gate_playbook` names that playbook when its override sets
+evaluation. The gate uses the correlation override of `selection.playbook`,
+after any fallback. `gate_playbook` names that playbook when its override sets
 `min_sources` or `confidence_threshold`. It is `null` when neither threshold
 is overridden and both come from the global settings.
 `contributing_sources` and the explanation name at most eight sources, first
 seen first; `source_count` counts them all. A group can remain corroborated
-after confidence falls below the threshold.
+after confidence falls below the threshold, but only for the playbook it
+passed under.
 
 The separate top-level `correlation` object includes these fields when
 available. Older mitigations have no recorded explanation:
@@ -4620,6 +4629,14 @@ Content-Type: application/json
 - `ttl_seconds` must be 1-86400
 - `require_confidence_at_least` must be 0.0-1.0
 - First step must not have escalation requirements
+- `match.source`, `match.customer_id` and `match.service_id` must not be empty,
+  and no `match` field may be `null`; omit a field to leave it unset
+- No playbook may be covered by an earlier one
+  ([match criteria](configuration.md#playbooks-that-can-never-be-selected))
+
+Startup, reload and `prefixd --check` apply the same rules. `GET` omits unset
+matchers. A client that edits playbooks must send back every field it received,
+because a dropped matcher widens the playbook.
 
 A playbook may carry more than one step. These rules accept that shape, but the
 controller executes only the first step. After a successful update it logs the

@@ -297,6 +297,7 @@ pub fn test_playbooks() -> Playbooks {
                     vector: AttackVector::UdpFlood,
                     require_top_ports: false,
                     scope: Default::default(),
+                    ..PlaybookMatch::new(AttackVector::UdpFlood)
                 },
                 correlation: None,
                 unban_hold_seconds: None,
@@ -315,6 +316,7 @@ pub fn test_playbooks() -> Playbooks {
                     vector: AttackVector::SynFlood,
                     require_top_ports: false,
                     scope: Default::default(),
+                    ..PlaybookMatch::new(AttackVector::SynFlood)
                 },
                 correlation: None,
                 unban_hold_seconds: None,

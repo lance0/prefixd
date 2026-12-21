@@ -82,7 +82,9 @@ playbooks:
 
 ### Current Policy Execution
 
-- The first matching playbook supplies its initial action and TTL.
+- The first matching playbook in file order supplies its initial action and TTL.
+- Playbooks can match on detector source, inventory customer and service, and
+  minimum attack size (`min_pps`, `min_bps`).
 - Optional multi-signal correlation applies source-count and confidence gates.
 - A distinct event for the same canonical rule extends its existing owner.
 - Automatic escalation is not implemented.

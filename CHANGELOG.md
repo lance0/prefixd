@@ -130,6 +130,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Accept the new ban status `paused`.** Scripts that read the status of a ban
   or the outcome of an event must treat it as received and not acted on, and must
   not resend it.
+- **[Run `prefixd --check` on `playbooks.yaml`](docs/how-to/upgrading.md#check-playbook-order-and-matchers).**
+  Startup now refuses a playbook that an earlier one makes unreachable and
+  applies every check the playbook editor applies. A `udp_amplification` event
+  that falls back to `udp_flood` uses the `udp_flood` playbook's correlation
+  thresholds. Remove the new `match` fields before a downgrade.
 - **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
   Startup, reload and `PUT /v1/config/playbooks` reject `min_sources: 0` and
   non-finite or out-of-range `confidence_threshold` values. Use a finite score
@@ -224,6 +229,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Choose playbooks by detector, customer and attack size.** `match` accepts
+  `source`, `customer_id`, `service_id`, `min_pps` and `min_bps`. Every field
+  set must match, and the [first match in file order](docs/reference/configuration.md#match-criteria)
+  wins. Customer and service come from the inventory, never from detector
+  labels. An event without a measurement never reaches a floor. The recorded
+  decision and `prefixdctl mitigations get` show the matched values. Startup,
+  reload, `--check` and `PUT` warn about a `discard` or `blackhole` playbook
+  that answers any size of attack.
 - **The dashboard shows why the policy engine chose an action.** Hover over
   or focus **View mitigation details** in the list for the reason. The
   **Decision** card shows the selected playbook, step, rule, fallback and
@@ -352,6 +365,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A corroborated signal group admits only the playbook it passed under.** An
+  event that selects another playbook must pass that playbook's own
+  [thresholds](docs/reference/configuration.md#match-criteria).
 - **Dashboard toolchain uses Bun 1.5.0.** `packageManager`, both CI Bun pins,
   both `oven/bun` images (pinned to their exact registry digests),
   `CONTRIBUTING.md` and the deployment baseline move from 1.4.5 to 1.5.0. The
