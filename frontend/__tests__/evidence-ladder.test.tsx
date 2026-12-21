@@ -1,6 +1,6 @@
 import { cleanup, render, screen, within } from "@testing-library/react"
 import { afterEach, describe, expect, it } from "vitest"
-import { EvidenceLadder, mitigationRouterNote, speakerInventoryFromQuery, speakerRuleMatchesMitigation, type SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
+import { EvidenceLadder, mitigationRouterNote, routeTargetKey, speakerInventoryFromQuery, speakerRuleMatchesMitigation, type SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
 import type { BlackholeExportEvidence, LocalFlowSpecRule, Mitigation, SpeakerRoutesResponse } from "@/lib/api"
 
 const base: Mitigation = {
@@ -96,6 +96,22 @@ describe("evidence ladder model", () => {
     }
   })
 
+  it("compares route targets by their wire identity, as the backend does", () => {
+    expect(routeTargetKey("65536:9")).toBe(routeTargetKey("1.0:9"))
+    expect(routeTargetKey("65000:9")).not.toBe(routeTargetKey("0.65000:9"))
+    expect(routeTargetKey("192.0.2.1:9")).not.toBe(routeTargetKey("1.0:9"))
+
+    for (const invalid of ["", "65000", "192.0.2.1:65536", "65536:65536", "65536.0:9", "1.2.3:9"]) {
+      expect(routeTargetKey(invalid)).toBe(`raw:${invalid}`)
+    }
+
+    const scoped = { ...base, vpn_scope: { name: "blue", identity: { family: "ipv4" as const, rd: "65000:1" }, route_targets: ["65536:9"] } }
+    const rule = { ...localRule, nlri: { ...localRule.nlri, scope: { family: "ipv4" as const, rd: "65000:1" } }, route_targets: ["1.0:9"] }
+    expect(speakerRuleMatchesMitigation(rule, scoped)).toBe(true)
+    expect(speakerRuleMatchesMitigation({ ...rule, route_targets: ["1.0:10"] }, scoped)).toBe(false)
+    expect(speakerRuleMatchesMitigation({ ...rule, route_targets: ["0.65536:9"] }, scoped)).toBe(false)
+  })
+
   it("compares prefixes in canonical form, as the backend does", () => {
     const v6 = { ...base, victim_ip: "2001:db8::1", dst_prefix: "2001:db8::1/128" }
     const rule = { ...localRule, nlri: { ...localRule.nlri, dst_prefix: "2001:0DB8:0:0:0:0:0:1/128" } }
@@ -109,6 +125,28 @@ describe("evidence ladder model", () => {
     const sourceRule = { ...localRule, nlri: { ...localRule.nlri, dst_prefix: "", src_prefix: "198.51.100.0/24" } }
     expect(speakerRuleMatchesMitigation(sourceRule, sourceOnly)).toBe(true)
     expect(speakerRuleMatchesMitigation({ ...sourceRule, nlri: { ...sourceRule.nlri, dst_prefix: "203.0.113.10/32" } }, sourceOnly)).toBe(false)
+  })
+
+  it("shows retained observations as Unknown after the row's refresh failed", () => {
+    const committed = evidence({ peers: [{ peer_address: "192.0.2.1", disposition: "committed", reason: "", explain_code: "", detail: "", advertised_path_id: 0 }], counts: { committed: 1, withheld: 0, pending: 0 } })
+    const blackhole = { ...base, action_type: "blackhole" as const, export_evidence: committed }
+    const ready: SpeakerInventoryEvidence = { state: "ready", observation_scope: "retained_local_flow_spec_intent", routes: [localRule] }
+
+    for (const [mitigation, rungs] of [[blackhole, ["observed", "exported"]], [base, ["observed"]]] as const) {
+      render(<EvidenceLadder mitigation={mitigation} speaker={ready} controllerPop="iad1" refreshFailed />)
+
+      for (const id of rungs) {
+        const rung = document.querySelector<HTMLElement>(`[data-rung="${id}"]`)!
+        expect(rung).toHaveAttribute("data-state", "unknown")
+        expect(rung).toHaveTextContent("The last refresh failed; this retained observation is not current.")
+        expect(within(rung).queryByText(/Confirmed|Committed/)).not.toBeInTheDocument()
+      }
+
+      cleanup()
+    }
+
+    render(<EvidenceLadder mitigation={{ ...base, origin_mode: "dry-run" }} speaker={ready} controllerPop="iad1" refreshFailed />)
+    expect(document.querySelector('[data-rung="observed"]')).toHaveAttribute("data-state", "not_yet")
   })
 
   it.each([

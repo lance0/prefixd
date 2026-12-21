@@ -1048,7 +1048,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                           <DivertedIndicator host={mitigation.victim_ip} scope={mitigation.vpn_scope?.identity ?? null} pop={mitigation.pop} />
                         </span>
                         <div className="mt-1">
-                          <EvidenceLadder mitigation={mitigation} speaker={speakerEvidence} controllerPop={controllerPop} compact />
+                          <EvidenceLadder mitigation={mitigation} speaker={speakerEvidence} controllerPop={controllerPop} refreshFailed={Boolean(error)} compact />
                         </div>
                       </TableCell>
                       <TableCell className="order-3 p-0 md:px-3 md:py-2">

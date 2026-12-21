@@ -1,11 +1,11 @@
 import { Suspense } from "react"
-import { act, fireEvent, render, screen, within } from "@testing-library/react"
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { DISPOSITION_LABEL, ExportEvidenceCard } from "@/components/dashboard/export-evidence"
 import { TimeZoneProvider, TIME_ZONE_STORAGE_KEY, useTimeZone } from "@/components/time-zone-provider"
 import type { BlackholeExportEvidence, Mitigation, PeerExport } from "@/lib/api"
-import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -249,4 +249,48 @@ describe("mitigation detail", () => {
       expect(screen.queryByTestId("blackhole-card")).not.toBeInTheDocument()
     }
   })
+
+  it("shows the retained ladder observations as Unknown after a detail refresh fails", async () => {
+    const createdAt = new Date(Date.now() - 60_000).toISOString()
+
+    const blackhole: Mitigation = {
+      mitigation_id: "00000000-0000-4000-8000-000000000078", scope_hash: "scope-blackhole", status: "active",
+      customer_id: null, service_id: null, pop: "test-pop", victim_ip: "203.0.113.10", vector: "unknown",
+      action_type: "blackhole", rate_bps: null, dst_prefix: "203.0.113.10/32", protocol: null, dst_ports: [],
+      created_at: createdAt, updated_at: createdAt, expires_at: new Date(Date.now() + 600_000).toISOString(),
+      withdrawn_at: null, triggering_event_id: "event-1", last_event_id: "event-1", reason: "manual blackhole",
+      acknowledged_at: null, acknowledged_by: null, origin_mode: "enforced",
+      blackhole: { next_hop: "192.0.2.66", communities: ["65535:666"], large_communities: [] },
+      export_evidence: evidence({ peers: [peer("192.0.2.10", "committed")], counts: { committed: 1, withheld: 0, pending: 0 } }),
+    }
+
+    controller.route("GET", "/v1/config/inventory", () => json({ customers: [], total_customers: 0, total_services: 0, total_assets: 0, loaded_at: createdAt }))
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [blackhole], count: 1, next_cursor: null, has_more: false }))
+    controller.route("GET", `/v1/mitigations/${blackhole.mitigation_id}`, () => json(blackhole))
+    signIn(controller, "credentials", operatorResponse("operator"))
+    let view: ReturnType<typeof renderApp> | undefined
+    await act(async () => {
+      view = renderApp(
+        <Suspense fallback={<p>Loading...</p>}>
+          <MitigationDetailPage params={Promise.resolve({ id: blackhole.mitigation_id })} />
+        </Suspense>,
+        { url: `/mitigations/${blackhole.mitigation_id}` },
+      )
+    })
+    const ladder = await screen.findByTestId("evidence-ladder")
+    const rung = (id: string) => ladder.querySelector<HTMLElement>(`[data-rung="${id}"]`)!
+    expect(rung("exported")).toHaveAttribute("data-state", "confirmed")
+    expect(rung("observed")).toHaveAttribute("data-state", "confirmed")
+
+    controller.route("GET", `/v1/mitigations/${blackhole.mitigation_id}`, () => failure(500))
+    await act(async () => { await view?.mutate()(["mitigation", blackhole.mitigation_id]).catch(() => {}) })
+
+    await waitFor(() => expect(rung("exported")).toHaveAttribute("data-state", "unknown"))
+    expect(rung("observed")).toHaveAttribute("data-state", "unknown")
+
+    for (const id of ["observed", "exported"]) {
+      expect(within(rung(id)).queryByText(/Confirmed|Committed/)).not.toBeInTheDocument()
+    }
+  })
+
 })

@@ -149,6 +149,55 @@ function sameNumbers(left: number[] | null | undefined, right: number[] | null |
   return a.length === b.length && a.every((value, index) => value === b[index])
 }
 
+function u16(value: string): number | null {
+  return /^\d+$/.test(value) && Number(value) <= 0xffff ? Number(value) : null
+}
+
+function u32(value: string): number | null {
+  return /^\d+$/.test(value) && Number(value) <= 0xffffffff ? Number(value) : null
+}
+
+/**
+ * The wire identity of a route target, ported from `route_target_bytes` in
+ * src/domain/vpn_scope.rs: `65536:9` and `1.0:9` are one target, while
+ * `65000:9` (two-octet AS) and `0.65000:9` (four-octet AS) are not.
+ * Unparsable text keeps its own identity, so it matches only itself.
+ */
+export function routeTargetKey(value: string): string {
+  const colon = value.indexOf(":")
+  const admin = value.slice(0, colon)
+  const assigned = colon < 0 ? null : u32(value.slice(colon + 1))
+  const raw = `raw:${value}`
+
+  if (assigned === null) return raw
+  const octets = admin.split(".")
+
+  if (octets.length === 4 && octets.every((octet) => /^(0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255)) {
+    return assigned <= 0xffff ? `ip:${octets.join(".")}:${assigned}` : raw
+  }
+
+  const dot = admin.indexOf(".")
+  let asn: number | null
+
+  if (dot >= 0) {
+    const high = u16(admin.slice(0, dot))
+    const low = u16(admin.slice(dot + 1))
+    asn = high === null || low === null ? null : high * 0x10000 + low
+  } else {
+    asn = u32(admin)
+  }
+
+  if (asn === null) return raw
+
+  if (dot < 0 && asn <= 0xffff) return `as2:${asn}:${assigned}`
+
+  return assigned <= 0xffff ? `as4:${asn}:${assigned}` : raw
+}
+
+function sameRouteTargets(left: string[] | null | undefined, right: string[] | null | undefined): boolean {
+  return sameStrings(left?.map(routeTargetKey), right?.map(routeTargetKey))
+}
+
 function sameStrings(left: string[] | null | undefined, right: string[] | null | undefined): boolean {
   const a = [...(left ?? [])].sort()
   const b = [...(right ?? [])].sort()
@@ -221,7 +270,7 @@ export function speakerRuleMatchesMitigation(rule: LocalFlowSpecRule, mitigation
   if (mitigationScope && ruleScope) {
     if (mitigationScope.identity.family !== ruleScope.family || mitigationScope.identity.rd !== ruleScope.rd) return false
 
-    if (!sameStrings(mitigationScope.route_targets, rule.route_targets)) return false
+    if (!sameRouteTargets(mitigationScope.route_targets, rule.route_targets)) return false
   }
 
   return rule.actions.some((action) => {
@@ -492,15 +541,22 @@ function enforcedRung(): EvidenceRung {
   }
 }
 
+/** After a failed refresh, a retained observation proves nothing about the current state. */
+function retainedAfterFailedRefresh(rung: EvidenceRung, refreshFailed: boolean | undefined): EvidenceRung {
+  if (!refreshFailed || (rung.state !== "confirmed" && rung.state !== "failed")) return rung
+
+  return { ...rung, state: "unknown", stateLabel: undefined, detail: "The last refresh failed; this retained observation is not current." }
+}
+
 export function buildEvidenceLadder(
   mitigation: Mitigation,
-  options: { speaker?: SpeakerInventoryEvidence; controllerPop?: string | null } = {},
+  options: { speaker?: SpeakerInventoryEvidence; controllerPop?: string | null; refreshFailed?: boolean } = {},
 ): EvidenceRung[] {
   return [
     intentRung(mitigation),
     sentRung(mitigation),
-    observedRung(mitigation, options.speaker, options.controllerPop),
-    exportedRung(mitigation),
+    retainedAfterFailedRefresh(observedRung(mitigation, options.speaker, options.controllerPop), options.refreshFailed),
+    retainedAfterFailedRefresh(exportedRung(mitigation), options.refreshFailed),
     enforcedRung(),
   ]
 }
@@ -513,15 +569,18 @@ export function EvidenceLadder({
   mitigation,
   speaker,
   controllerPop,
+  refreshFailed,
   compact = false,
 }: {
   mitigation: Mitigation
   speaker?: SpeakerInventoryEvidence
   /** This controller's POP; the speaker inventory is compared only with rows on it. */
   controllerPop?: string | null
+  /** The row's own refresh failed, so the shown row and its observations are retained. */
+  refreshFailed?: boolean
   compact?: boolean
 }) {
-  const rungs = buildEvidenceLadder(mitigation, { speaker, controllerPop })
+  const rungs = buildEvidenceLadder(mitigation, { speaker, controllerPop, refreshFailed })
 
   if (compact) {
     return (
