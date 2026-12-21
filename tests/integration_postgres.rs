@@ -11069,7 +11069,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
     );
     assert!(newer_event.outcome.outcome_mitigation_ids.is_empty());
     assert_eq!(
-        newer_event.outcome.port_coverage.as_ref().unwrap().failed,
+        newer_event.outcome.port_coverage.as_ref().unwrap().unknown,
         [53]
     );
     // A retry replaces the failed outcome, never the original detector payload.
@@ -11232,7 +11232,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
     assert_eq!(ctx.repo.count_active_global().await.unwrap(), 1);
     assert_eq!(
         body["event_outcome"]["port_coverage"],
-        serde_json::json!({"omitted": [], "refused": [], "failed": []})
+        serde_json::json!({"omitted": [], "refused": [], "unknown": []})
     );
     let completed_event_payload: serde_json::Value = sqlx::query_scalar(payload)
         .bind(newer_event.event_id)
@@ -12566,11 +12566,11 @@ mod destination_chunks {
     async fn port_coverage_full_and_policy_cap() {
         let f = Fixture::new(4).await;
         f.event("covered", "ban", &[53, 123]).await;
-        f.assert_coverage("covered", json!({"omitted":[],"refused":[],"failed":[]}))
+        f.assert_coverage("covered", json!({"omitted":[],"refused":[],"unknown":[]}))
             .await;
         f.event("cap", "ban", &[1, 2, 3, 4, 5, 6, 7, 8, 10, 10, 9])
             .await;
-        f.assert_coverage("cap", json!({"omitted":[10,9],"refused":[],"failed":[]}))
+        f.assert_coverage("cap", json!({"omitted":[10,9],"refused":[],"unknown":[]}))
             .await;
     }
 
@@ -12582,12 +12582,12 @@ mod destination_chunks {
     }
 
     #[tokio::test]
-    async fn port_coverage_storage_error_is_failed_not_refused() {
+    async fn port_coverage_storage_error_is_unknown_not_refused() {
         let f = Fixture::new(2).await;
         sqlx::raw_sql(
             "CREATE FUNCTION fail_chunk() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
-               IF NEW.match_json::jsonb->'dst_ports' = '[6]'::jsonb THEN
+               IF NEW.match_json::jsonb->'dst_ports' = '[6,7,8]'::jsonb THEN
                  RAISE EXCEPTION 'injected chunk failure';
                END IF;
                RETURN NEW;
@@ -12598,16 +12598,21 @@ mod destination_chunks {
         .execute(&f.db.pool)
         .await
         .unwrap();
-        let answer = f.event("storage", "ban", &[1, 2, 3, 4, 5, 6]).await;
+        let answer = f
+            .event("storage", "ban", &[8, 1, 6, 8, 2, 7, 3, 4, 5])
+            .await;
         assert!(
             answer["warning"]
                 .as_str()
                 .unwrap()
-                .contains("unconfirmed [6]"),
+                .contains("unconfirmed [6, 7, 8]"),
             "{answer}"
         );
-        f.assert_coverage("storage", json!({"omitted":[],"refused":[],"failed":[6]}))
-            .await;
+        f.assert_coverage(
+            "storage",
+            json!({"omitted":[],"refused":[],"unknown":[8,6,7]}),
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -12635,7 +12640,7 @@ mod destination_chunks {
         assert_eq!(f.speaker.announced_count().await, 1);
         f.assert_coverage(
             "full",
-            json!({"omitted":[11,10],"refused":[1,2,3,4,5,6,7,8],"failed":[]}),
+            json!({"omitted":[11,10],"refused":[1,2,3,4,5,6,7,8],"unknown":[]}),
         )
         .await;
     }
@@ -12718,7 +12723,7 @@ mod destination_chunks {
         assert_eq!(f.speaker.announced_count().await, 1);
         f.assert_coverage(
             "partial",
-            json!({"omitted":[9],"refused":[1,3,5,7,8],"failed":[]}),
+            json!({"omitted":[9],"refused":[5,1,8,3,7],"unknown":[]}),
         )
         .await;
     }

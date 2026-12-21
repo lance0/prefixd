@@ -1927,6 +1927,7 @@ fn storage_error(error: PrefixdError, context: &'static str) -> PrefixdError {
 fn destination_coverage(
     rules: &[EventRuleOutcome],
     errors: &[PrefixdError],
+    reported: &[u16],
     omitted: Vec<u16>,
     admitted: bool,
 ) -> (Option<Box<PortCoverage>>, Option<String>) {
@@ -1952,7 +1953,7 @@ fn destination_coverage(
             RuleOutcome::Rejected => {
                 let error = refusals.next().expect("one error per rejected rule");
                 if error.status_code().is_server_error() {
-                    gaps.failed.extend_from_slice(ports);
+                    gaps.unknown.extend_from_slice(ports);
                     // Preserve the detector warning and stored reason text.
                     "unconfirmed"
                 } else {
@@ -1966,6 +1967,20 @@ fn destination_coverage(
                 text.push_str(", ");
             }
             write!(text, "{status} {ports:?}").expect("writing to a String cannot fail");
+        }
+    }
+    // Chunks contain distinct ports, at most eight across both lists. Move
+    // each first report into place without changing the canonical warning.
+    for group in [&mut gaps.refused, &mut gaps.unknown] {
+        let mut remaining = group.as_mut_slice();
+        for port in reported {
+            if remaining.len() < 2 {
+                break;
+            }
+            if let Some(index) = remaining.iter().position(|p| p == port) {
+                remaining.swap(0, index);
+                remaining = &mut remaining[1..];
+            }
         }
     }
     (Some(gaps), notice)
@@ -2979,6 +2994,7 @@ async fn admit_ban(
     let (port_coverage, coverage_notice) = destination_coverage(
         &rules,
         &errors,
+        &event_ports,
         decision.omitted_dst_ports,
         !mitigation_ids.is_empty(),
     );

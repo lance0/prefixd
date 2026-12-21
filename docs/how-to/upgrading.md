@@ -12,7 +12,9 @@ backfill old events. Reads and writes can wait while the lock is held.
 The migration is one-way. Older controllers refuse the newer schema. To go
 back, follow the [database downgrade procedure](#database-schema-version-and-downgrade).
 Older events have no [recorded port coverage](../reference/api.md#destination-ports-and-splitting).
-A missing marker does not mean every port was covered.
+A missing marker does not mean every port was covered. For ports listed
+under `unknown`, check active mitigations: the rule may exist despite a
+server error during admission.
 
 ### Check configuration symlinks
 

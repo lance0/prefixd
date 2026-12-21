@@ -144,11 +144,11 @@ async fn refused_event_is_distinguishable_from_a_mitigated_one_and_audited() {
     assert_eq!(mitigated_row["outcome_reason"], Value::Null);
     assert_eq!(
         mitigated_row["port_coverage"],
-        json!({"omitted":[],"refused":[],"failed":[]})
+        json!({"omitted":[],"refused":[],"unknown":[]})
     );
     assert_eq!(
         refused_row["port_coverage"],
-        json!({"omitted":[],"refused":[53],"failed":[]})
+        json!({"omitted":[],"refused":[53],"unknown":[]})
     );
     assert_eq!(refused_row["outcome"], "safelisted");
     assert_eq!(refused_row["outcome_reason"], refused["error"]);

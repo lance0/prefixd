@@ -75,7 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **See gaps in destination port coverage.** `GET /v1/events`, IP history
   and the duplicate ban's `409` `event_outcome` now include `port_coverage`.
   The dashboard flags partial admissions and admission errors. Event details
-  list `omitted`, `refused` and `failed` ports.
+  list `omitted`, `refused` and `unknown` ports in detector order.
 - **[Check the running schema version](docs/how-to/upgrading.md#check-the-running-schema-version).**
   Authenticated health detail and `prefixdctl status` report the applied and
   expected migration versions, including on standby. A mismatch or unknown

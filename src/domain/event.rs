@@ -288,10 +288,11 @@ impl From<Option<String>> for EventOutcome {
 pub struct PortCoverage {
     /// Distinct eligible destinations beyond the policy cap, in detector order.
     pub omitted: Vec<u16>,
-    /// Ports in refused chunks, in admission order.
+    /// Distinct ports in refused chunks, in detector order.
     pub refused: Vec<u16>,
-    /// Ports with an admission server error. A write may still have committed.
-    pub failed: Vec<u16>,
+    /// Distinct ports with an unknown admission result after a server error,
+    /// in detector order. The rule may exist.
+    pub unknown: Vec<u16>,
 }
 
 /// The persisted outcome of an event. Final outcomes are write-once; a failed
