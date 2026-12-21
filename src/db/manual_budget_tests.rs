@@ -4,7 +4,9 @@
 use super::*;
 use crate::bgp::{FaultyBlackholes, FlowSpecReader, FlowSpecWriter};
 use crate::config::{AuthMode, BgpMode, Inventory, OperationMode, Playbooks, Settings};
-use crate::db::turn_tests::lock_waiter;
+use crate::db::turn_tests::{
+    configure_synchronous_standby, lock_waiter, wait_backend_gone, wait_sync_rep,
+};
 use crate::observability::metrics::{GUARDRAIL_REJECTIONS, METRICS_TEST_LOCK};
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -401,79 +403,6 @@ async fn manual_creation_count_and_rate_reads_charge_the_lifecycle_budget() {
     }
     blocker.rollback().await.unwrap();
     original_pool_settings(&single).await;
-}
-
-pub(super) async fn wait_backend_gone(pool: &PgPool, backend: i32) {
-    let gone = async {
-        loop {
-            let alive: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
-                    .bind(backend)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if !alive {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), gone)
-        .await
-        .expect("terminated backend exits");
-}
-
-pub(super) async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
-    let waiting = async {
-        loop {
-            let waiter: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity
-                 WHERE wait_event = 'SyncRep' AND query LIKE 'COMMIT%'
-                   AND application_name = $1 AND pid <> pg_backend_pid()
-                 LIMIT 1",
-            )
-            .bind(application)
-            .fetch_optional(pool)
-            .await
-            .unwrap();
-            if let Some(pid) = waiter {
-                return pid;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .expect("COMMIT waits for the synchronous standby")
-}
-
-pub(super) async fn configure_synchronous_standby(
-    pool: &PgPool,
-    sql: &'static str,
-    expected: &str,
-) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
-    let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(reloaded, "configuration reload requested");
-    let applied = async {
-        loop {
-            let current: String =
-                sqlx::query_scalar("SELECT current_setting('synchronous_standby_names')")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if current == expected {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), applied)
-        .await
-        .unwrap_or_else(|_| panic!("synchronous_standby_names did not become {expected:?}"));
 }
 
 async fn row_for(pool: &PgPool, host: &str) -> Option<(Uuid, String)> {
@@ -1248,13 +1177,13 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
     // A lost reply after the COMMIT landed leaves the row durable and logs unknown.
     {
         let (_container, pool) = postgres().await;
+        let single = lifecycle_pool(&pool, MANUAL_APP).await;
         configure_synchronous_standby(
             &pool,
             "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
             "prefixd_missing_standby",
         )
         .await;
-        let single = lifecycle_pool(&pool, MANUAL_APP).await;
         let speaker = Arc::new(FaultyBlackholes::default());
         let state = manual_state(&single, speaker.clone(), manual_settings());
         let app = crate::api::create_test_router(state.clone());

@@ -4,6 +4,7 @@ use crate::bgp::{BlackholeSpeaker, FaultyBlackholes, FlowSpecWriter};
 use crate::config::{
     AuthMode, BgpMode, BlackholeConfig, Inventory, OperationMode, Playbooks, Settings,
 };
+use crate::db::turn_tests::{configure_synchronous_standby, wait_backend_gone, wait_sync_rep};
 use crate::domain::{
     ActionParams, ActionType, AttackVector, BlackholeRule, MatchCriteria, Mitigation,
     MitigationIntent, WithdrawalRequest,
@@ -249,76 +250,6 @@ async fn row_status(pool: &PgPool, id: Uuid) -> String {
         .fetch_one(pool)
         .await
         .unwrap()
-}
-
-async fn configure_synchronous_standby(pool: &PgPool, sql: &'static str, expected: &str) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
-    assert!(
-        sqlx::query_scalar::<_, bool>("SELECT pg_reload_conf()")
-            .fetch_one(pool)
-            .await
-            .unwrap()
-    );
-    let applied = async {
-        loop {
-            let current: String =
-                sqlx::query_scalar("SELECT current_setting('synchronous_standby_names')")
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if current == expected {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), applied)
-        .await
-        .unwrap();
-}
-
-async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
-    let waiting = async {
-        loop {
-            let waiter: Option<i32> = sqlx::query_scalar(
-                "SELECT pid FROM pg_stat_activity
-                 WHERE wait_event = 'SyncRep' AND query LIKE 'COMMIT%'
-                   AND application_name = $1 AND pid <> pg_backend_pid()
-                 LIMIT 1",
-            )
-            .bind(application)
-            .fetch_optional(pool)
-            .await
-            .unwrap();
-            if let Some(pid) = waiter {
-                return pid;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), waiting)
-        .await
-        .expect("COMMIT waits for the synchronous standby")
-}
-
-async fn wait_backend_gone(pool: &PgPool, backend: i32) {
-    let gone = async {
-        loop {
-            let alive: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
-                    .bind(backend)
-                    .fetch_one(pool)
-                    .await
-                    .unwrap();
-            if !alive {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(5), gone)
-        .await
-        .expect("terminated backend exits");
 }
 
 fn error_lines(logs: &crate::test_support::CapturedLogs) -> Vec<String> {
@@ -1365,42 +1296,25 @@ async fn safelist_batch_lost_commit_reply_keeps_durable_intent_and_logs_two_erro
     let app = router(&state);
     let row = blackhole("203.0.113.10", false);
     live(&Repository::new(pool.clone()), &speaker, &row).await;
+    // The safelist upsert commits before the withdrawal batch; keep that first
+    // transaction from waiting on the standby so only the batch commit does.
     sqlx::raw_sql(
-        "CREATE FUNCTION hold_safelist_batch_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-           BEGIN PERFORM pg_advisory_xact_lock(742, 80); RETURN NEW; END $$;
-         CREATE TRIGGER hold_safelist_batch_commit BEFORE INSERT ON withdrawal_requests
-           FOR EACH ROW EXECUTE FUNCTION hold_safelist_batch_commit();",
+        "CREATE FUNCTION keep_safelist_insert_async() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM set_config('synchronous_commit', 'off', true); RETURN NEW; END $$;
+         CREATE TRIGGER keep_safelist_insert_async BEFORE INSERT OR UPDATE ON safelist
+           FOR EACH ROW EXECUTE FUNCTION keep_safelist_insert_async();",
     )
     .execute(&pool)
     .await
     .unwrap();
-    let mut blocker = pool.begin().await.unwrap();
-    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-        .fetch_one(&mut *blocker)
-        .await
-        .unwrap();
-    sqlx::query("SELECT pg_advisory_xact_lock(742, 80)")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-    let (logs, _capture) = capture_timeouts();
-    let mut call = std::pin::pin!(add_safelist(&app, "203.0.113.0/24"));
-    tokio::select! {
-        result = &mut call => panic!("batch insert never blocked: {result:?}"),
-        _ = wait_on_lock(
-            &pool,
-            blocker_pid,
-            SAFELIST_APP,
-            "%INSERT INTO withdrawal_requests%",
-        ) => {}
-    }
     configure_synchronous_standby(
         &pool,
         "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
         "prefixd_missing_standby",
     )
     .await;
-    blocker.commit().await.unwrap();
+    let (logs, _capture) = capture_timeouts();
+    let mut call = std::pin::pin!(add_safelist(&app, "203.0.113.0/24"));
     let pid = tokio::select! {
         result = &mut call => panic!("batch COMMIT never waited: {result:?}"),
         pid = wait_sync_rep(&pool, SAFELIST_APP) => pid,

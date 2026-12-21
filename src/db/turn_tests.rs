@@ -21,6 +21,8 @@ use uuid::Uuid;
 const POP: &str = "turn-pop";
 const ADMISSION_LOCK: &str = "SELECT pg_advisory_xact_lock(1886545528, 1903522164)";
 
+const SYNC_PROBE_APP: &str = "prefixd-sync-rep-probe";
+
 /// A migrated database. Dropping the container removes it.
 pub(crate) async fn postgres() -> (ContainerAsync<Postgres>, PgPool) {
     let container = Postgres::default()
@@ -36,6 +38,176 @@ pub(crate) async fn postgres() -> (ContainerAsync<Postgres>, PgPool) {
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:postgres@{host}:{port}/postgres");
     (container, init_postgres_pool(&url).await.unwrap())
+}
+
+/// Applies a synchronous-standby setting and proves the COMMIT path with a
+/// probe write commit on the main pool. A nonempty `expected` must make a
+/// probe block in `SyncRep` (the checkpointer has processed the reload and set
+/// the shared flag); a probe that commits before the flag is set is resent
+/// until one waits, and the waiting probe is then terminated. An empty
+/// `expected` must let one probe commit return within the same bound after
+/// clearing the flag.
+pub(crate) async fn configure_synchronous_standby(
+    pool: &PgPool,
+    sql: &'static str,
+    expected: &str,
+) {
+    if !expected.is_empty() {
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS prefixd_sync_probe (id bigserial PRIMARY KEY)")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    let reloaded: bool = sqlx::query_scalar("SELECT pg_reload_conf()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(reloaded, "configuration reload requested");
+
+    let probe_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect_with(
+            pool.connect_options()
+                .as_ref()
+                .clone()
+                .application_name(SYNC_PROBE_APP),
+        )
+        .await
+        .unwrap();
+    let send_probe = || {
+        let task_pool = probe_pool.clone();
+        tokio::spawn(async move {
+            let mut transaction = task_pool.begin().await?;
+            sqlx::query("INSERT INTO prefixd_sync_probe DEFAULT VALUES")
+                .execute(&mut *transaction)
+                .await?;
+            transaction.commit().await
+        })
+    };
+    let mut probe = send_probe();
+
+    if expected.is_empty() {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), &mut probe).await;
+        match outcome {
+            Ok(Ok(result)) => {
+                probe_pool.close().await;
+                result.expect("probe commit returns after resetting synchronous_standby_names");
+            }
+            Ok(Err(error)) => {
+                probe_pool.close().await;
+                panic!("probe task panicked after resetting synchronous_standby_names: {error}");
+            }
+            Err(_) => {
+                probe.abort();
+                let _ = probe.await;
+                probe_pool.close().await;
+                panic!(
+                    "probe commit did not return within 5 s after resetting synchronous_standby_names"
+                );
+            }
+        }
+        return;
+    }
+
+    let waiting = async {
+        loop {
+            if probe.is_finished() {
+                // Committed before the checkpointer set the shared flag.
+                (&mut probe)
+                    .await
+                    .expect("probe task did not panic")
+                    .expect("probe commit returns before the standby flag is set");
+                probe = send_probe();
+            }
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE wait_event = 'SyncRep' AND application_name = $1
+                   AND pid <> pg_backend_pid()
+                 LIMIT 1",
+            )
+            .bind(SYNC_PROBE_APP)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(pid) = waiter {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    let pid = match tokio::time::timeout(Duration::from_secs(5), waiting).await {
+        Ok(pid) => pid,
+        Err(_) => {
+            probe.abort();
+            let _ = probe.await;
+            probe_pool.close().await;
+            panic!("probe commit did not wait for SyncRep within 5 s for {expected:?}");
+        }
+    };
+    let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+        .bind(pid)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(terminated, "probe backend terminated");
+    wait_backend_gone(pool, pid).await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), &mut probe)
+        .await
+        .expect("terminated probe task returns")
+        .expect("probe task did not panic");
+    assert!(
+        outcome.is_err(),
+        "terminated probe commit returned {outcome:?}"
+    );
+    probe_pool.close().await;
+}
+
+/// Waits until a terminated backend leaves `pg_stat_activity`.
+pub(crate) async fn wait_backend_gone(pool: &PgPool, backend: i32) {
+    let gone = async {
+        loop {
+            let alive: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                    .bind(backend)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+            if !alive {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), gone)
+        .await
+        .expect("terminated backend exits");
+}
+
+/// Returns the backend running a COMMIT that waits for the synchronous standby.
+pub(crate) async fn wait_sync_rep(pool: &PgPool, application: &str) -> i32 {
+    let waiting = async {
+        loop {
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE wait_event = 'SyncRep' AND query LIKE 'COMMIT%'
+                   AND application_name = $1 AND pid <> pg_backend_pid()
+                 LIMIT 1",
+            )
+            .bind(application)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(pid) = waiter {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("COMMIT waits for the synchronous standby")
 }
 
 /// Returns the backend running a statement like `query` once it waits for a lock.
