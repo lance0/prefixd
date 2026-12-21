@@ -42,7 +42,7 @@ export function CacheTab() {
     )
   }
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return <div className="rounded-md border bg-card"><LoadingRows label="Loading corroborator cache" /></div>
   }
 

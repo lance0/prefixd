@@ -96,7 +96,7 @@ function CorrelationSettingsEditor() {
     }
   }, [formState, mutate])
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return (
       <Card>
         <CardHeader>
@@ -663,7 +663,7 @@ function PlaybookOverrides() {
           </Link>
         </div>
       </CardHeader>
-      {isLoading ? (
+      {isLoading && !error ? (
         <LoadingRows label="Loading playbooks" rows={2} />
       ) : error ? (
         <ErrorState

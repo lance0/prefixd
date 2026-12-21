@@ -90,17 +90,42 @@ export function operationsToastRaised(
   return incident.causes.some(cause => !previous.includes(cause))
 }
 
+const RECONNECT_STEP_MS = 3000
+const RECONNECT_CAP_MS = 30_000
+
+/** Three seconds more per failed attempt, plus up to three of jitter, 30 seconds at most. */
+function reconnectDelay(attempt: number): number {
+  return Math.min(RECONNECT_STEP_MS * attempt, RECONNECT_CAP_MS - RECONNECT_STEP_MS) + Math.random() * RECONNECT_STEP_MS
+}
+
+/** Resources the live feed reports on. */
+function isLiveKey(key: Arguments): boolean {
+  const k = swrResource(key)
+
+  return k !== null && (
+    k.startsWith("mitigations") ||
+    k.startsWith("events") ||
+    k.startsWith("scrubber-") ||
+    k === "stats" ||
+    k === "dashboard" ||
+    k === "health-detail" ||
+    k.startsWith("signal-groups")
+  )
+}
+
 const WebSocketContext = createContext<WebSocketContextValue | null>(null)
 
 export function WebSocketProvider({ children }: { children: React.ReactNode }) {
-  const reconnectInterval = 3000
-  const maxReconnectAttempts = 10
   const connectionTimeout = 10000
 
   const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected")
   const [lastMessage, setLastMessage] = useState<WsMessage | null>(null)
   const wsRef = useRef<WebSocket | null>(null)
   const reconnectAttemptsRef = useRef(0)
+  /** Set by an explicit disconnect or unmount; only `connect` clears it. */
+  const stoppedRef = useRef(false)
+  /** The feed failed or was closed since it was last open, so frames may have been missed. */
+  const gapRef = useRef(false)
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const connectionTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const { mutate } = useSWRConfig()
@@ -119,7 +144,9 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
   const operationsCausesRef = useRef(new Map<string, string[]>())
   useEffect(() => { notifPrefsRef.current = notifPrefs }, [notifPrefs])
 
-  const connect = useCallback(() => {
+  const openSocket = useCallback(() => {
+    if (stoppedRef.current) return
+
     if (wsRef.current && wsRef.current.readyState <= WebSocket.OPEN) {
       return
     }
@@ -131,18 +158,24 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
     setConnectionState(reconnectAttemptsRef.current === 0 ? "connecting" : "polling")
 
+    // Browsers report a refused upgrade (401 included) exactly like an outage, so every failure
+    // retries. An ended session stops here by unmounting: the next poll gets the coded 401 and
+    // RequireAuth drops this provider.
     const scheduleReconnect = () => {
-      if (reconnectAttemptsRef.current < maxReconnectAttempts) {
-        reconnectAttemptsRef.current++
-        const delay = reconnectInterval * Math.min(reconnectAttemptsRef.current, 5)
-        const jitter = Math.random() * reconnectInterval
-        reconnectTimeoutRef.current = setTimeout(connect, delay + jitter)
-      }
+      gapRef.current = true
+      reconnectAttemptsRef.current++
+      reconnectTimeoutRef.current = setTimeout(() => {
+        reconnectTimeoutRef.current = null
+
+        // The visibility handler reconnects when the tab is shown.
+        if (!document.hidden) openSocket()
+      }, reconnectDelay(reconnectAttemptsRef.current))
     }
 
     try {
       const ws = new WebSocket(`${getWsBase()}/v1/ws/feed`)
       wsRef.current = ws
+      let openedAt: number | null = null
 
       const usePolling = () => {
         if (wsRef.current !== ws) return
@@ -160,6 +193,9 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
         ws.onerror = null
         ws.close()
         setConnectionState("polling")
+
+        // A feed that opens and drops at once keeps backing off.
+        if (openedAt !== null && performance.now() - openedAt >= RECONNECT_CAP_MS) reconnectAttemptsRef.current = 0
         scheduleReconnect()
       }
 
@@ -175,7 +211,14 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
         }
 
         setConnectionState("connected")
-        reconnectAttemptsRef.current = 0
+        openedAt = performance.now()
+
+        // Panels that hold an error may wait 30 seconds for their next read, so refresh once now.
+        // Missed frames are gone: this updates the data and raises no toasts.
+        if (gapRef.current) {
+          gapRef.current = false
+          void mutate(isLiveKey)
+        }
       }
 
       ws.onmessage = (event) => {
@@ -190,19 +233,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
           // Handle resync_required by invalidating SWR caches
           if (message.type === "resync_required") {
-            mutate((key) => {
-              const k = swrResource(key)
-
-              return k !== null && (
-                k.startsWith("mitigations") ||
-                k.startsWith("events") ||
-                k.startsWith("scrubber-") ||
-                k === "stats" ||
-                k === "dashboard" ||
-                k === "health-detail" ||
-                k.startsWith("signal-groups")
-              )
-            })
+            mutate(isLiveKey)
 
             if (showToast) toast.info("Refreshing live data after missed updates")
           }
@@ -273,9 +304,17 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
       setConnectionState("polling")
       scheduleReconnect()
     }
-  }, [maxReconnectAttempts, mutate])
+  }, [mutate])
+
+  const connect = useCallback(() => {
+    stoppedRef.current = false
+    openSocket()
+  }, [openSocket])
 
   const disconnect = useCallback(() => {
+    stoppedRef.current = true
+    gapRef.current = true
+
     if (reconnectTimeoutRef.current) {
       clearTimeout(reconnectTimeoutRef.current)
       reconnectTimeoutRef.current = null
@@ -286,12 +325,12 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
       connectionTimeoutRef.current = null
     }
 
-    reconnectAttemptsRef.current = maxReconnectAttempts // Prevent auto-reconnect
+    reconnectAttemptsRef.current = 0
     const ws = wsRef.current
     wsRef.current = null
     ws?.close()
     setConnectionState("polling")
-  }, [maxReconnectAttempts])
+  }, [])
 
   // Auto-connect on mount
   useEffect(() => {
@@ -306,14 +345,14 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
     const handleVisibility = () => {
       if (!document.hidden && wsRef.current?.readyState !== WebSocket.OPEN) {
         reconnectAttemptsRef.current = 0
-        connect()
+        openSocket()
       }
     }
 
     document.addEventListener("visibilitychange", handleVisibility)
 
     return () => document.removeEventListener("visibilitychange", handleVisibility)
-  }, [connect])
+  }, [openSocket])
 
   const value = useMemo(
     () => ({

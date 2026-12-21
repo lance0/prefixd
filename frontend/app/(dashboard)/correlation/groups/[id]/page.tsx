@@ -36,7 +36,7 @@ export default function SignalGroupDetailPage({
   const { data: group, isLoading, error, mutate } = useSignalGroupDetail(id)
   const { data: correlationConfig } = useCorrelationConfig()
 
-  if (isLoading) {
+  if (isLoading && !error) {
     return (
       <div className="space-y-6">
         <PageHeader back={back} title="Signal group" />
