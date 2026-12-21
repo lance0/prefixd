@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `prefixdctl update verify` checks a release online or offline with cosign
   3.1.6 and reports the signed path, image digests and local Compose evidence.
   It prints manual steps without replacing containers.
+- **Distinguish split rules in the dashboard.** The overview and mitigation
+  list show the first three destination ports and the number of remaining
+  ports. Open a mitigation for the full list. The mitigation CSV export adds
+  `dst_ports` and `src_ports` columns at the end.
 - **Report router session gaps in health.** `/v1/health/detail` adds
   `router_sessions` from the existing fresh bounded peer read and a stable
   `reasons` list for every degraded condition. Active enforced non-dry-run
@@ -211,6 +215,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **[VPN FlowSpec checks](docs/how-to/vpn-flowspec.md#check-the-rule-on-the-speaker-and-router).**
+  Check the VPN family on the speaker, verify receipt and filtering on the
+  router, and stop a bad rule. The IOS XR notes distinguish global validation
+  from VPN import. We have not tested IOS XR.
 - **Juniper guide.** A [step-by-step guide](docs/how-to/juniper.md) takes a
   Juniper MX router from first check to one blocked test address and back out
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)

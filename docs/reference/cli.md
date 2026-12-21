@@ -431,7 +431,9 @@ prefixdctl -f json mitigations list
 `withdrawn`. Legacy `pending`, `escalated` and `rejected` are still accepted and
 match stored rows, but this version produces none of them. `rejected` is no
 longer produced since 0.20.0; rows stored by 0.19 and earlier remain.
-`--status withdrawing` selects rows with a durable withdrawal request that has
+
+`--status withdrawing` requires a controller newer than 0.30.0.
+It selects rows with a durable withdrawal request that has
 not completed, whatever their stored status. It is a union with stored statuses:
 `--status withdrawing` alone selects only rows with a pending request, and
 `--status active,withdrawing` selects active rows or rows with a pending request.
