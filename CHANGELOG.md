@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before starting renewal. If that read fails, startup stops with a clear error
   instead of renewing without a stored TTL bound. Check PostgreSQL connectivity
   and schema compatibility if startup fails this way.
+- **Upgrade `prefixdctl` with the controller.** `prefixdctl speaker
+  list-routes` now requires `read_at` from `GET /v1/speaker/routes`, so a
+  newer CLI fails against an older controller.
 - **Expect new alert rules to fire.** The shipped
   [alert rules](grafana/prometheus-alerts.yml) add `PrefixdAlertDeliveryFailed`,
   `PrefixdAlertDeliveryDropped`, `PrefixdBGPDown`, `PrefixdQuotaNearLimit` and
@@ -26,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   quota gauges.
 - **Handle `503` during sign-in and session restoration.** Keep the session
   cookie and check PostgreSQL before asking the operator to sign in again.
-  See [authentication failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
+  After `503 storage_unavailable` at sign-in, check the current session before
+  retrying. See [authentication storage failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
 - **API error bodies now carry `code`.** `ErrorResponse` responses add a
   required snake_case `code` (and optional `details`) alongside the existing
   `error`, `retry_after_seconds` and `event_outcome` fields. The change is
@@ -160,6 +164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GET /v1/speaker/routes` and `prefixdctl --format json speaker list-routes`
+  now include `read_at`, the controller time when the speaker read began.
 - **Monitor delivery, BGP sessions and quota headroom.** `prefixd_build_info`
   reports the running package version on active and standby scrapes. Active
   controllers publish `prefixd_quota_usage` and `prefixd_quota_limit` for
@@ -409,6 +415,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot reset the bound to a fresh margin. An observed expiry already past
   stops renewal at once. If the startup read fails, startup refuses instead of
   renewing without a stored bound.
+- **Password sign-in returns `503 storage_unavailable` without setting a
+  cookie if session rotation or save fails.** PostgreSQL limits how long
+  sign-in, session and token-stamp writes can run so blocked writes release
+  their connections even after the client disconnects. A timeout updating
+  `last_login` or `last_used` no longer blocks a valid sign-in or token use.
+  Idle session refreshes and last-login stamps, like token-use stamps, are
+  skipped when the pool has no spare connection, so they cannot take the last
+  slot that admission and withdrawal need.
+- **An in-flight mitigation no longer flashes Failed in the evidence ladder.**
+  If the speaker read began in the first eight seconds after the row was
+  created, a miss stays Not yet until a new read. A later read that still
+  misses the rule shows Failed, and TTL extensions do not restart the wait.
+  Browser clock skew and page refresh ticks no longer change the verdict.
 - **Reloading alerting settings no longer lets a trigger retry reopen a
   resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
   triggers and stop pending trigger retries across reloads, for both

@@ -15,7 +15,7 @@ const row: Mitigation = {
   acknowledged_at: null, acknowledged_by: null, origin_mode: "enforced",
 }
 
-const empty: SpeakerRoutesResponse = { backend: "rustbgpd", observation_scope: "retained_local_flow_spec_intent", routes: [] }
+const empty: SpeakerRoutesResponse = { backend: "rustbgpd", read_at: "2026-10-18T11:59:30Z", observation_scope: "retained_local_flow_spec_intent", routes: [] }
 
 afterEach(cleanup)
 
@@ -50,7 +50,13 @@ describe("ladder speaker evidence freshness", () => {
     controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "none" }))
     controller.route("GET", "/v1/speaker/routes", () => (++reads === 1 ? first.promise : second.promise))
 
-    const { wrapper } = appWrapper({ withoutAuth: true })
+    let discarded = false
+
+    const { wrapper } = appWrapper({
+      withoutAuth: true,
+      onDiscarded: (key) => { if (key === "speaker-routes") discarded = true },
+    })
+
     const noRows: Mitigation[] = []
     const { result, rerender } = renderHook(({ rows }) => useLadderSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
     const observed = () => buildEvidenceLadder(row, result.current).find((rung) => rung.id === "observed")!
@@ -65,7 +71,7 @@ describe("ladder speaker evidence freshness", () => {
       first.resolve(json(empty))
       await first.promise
     })
-    await act(() => new Promise((resolve) => setTimeout(resolve, 20)))
+    await waitFor(() => expect(discarded).toBe(true))
     expect(observed().state).toBe("not_yet")
 
     second.resolve(json(empty))
@@ -87,7 +93,7 @@ describe("ladder speaker evidence freshness", () => {
     await waitFor(() => expect(result.current.speaker.state).toBe("ready"))
     rerender({ rows: [pending] })
     await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(2))
-    await waitFor(() => expect(result.current.speaker.state === "ready" && result.current.speaker.covers?.(pending)).toBe(true))
+    await waitFor(() => expect(result.current.speaker.state === "ready" && result.current.speaker.covers(pending)).toBe(true))
 
     rerender({ rows: [row] })
     await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(3))
