@@ -489,6 +489,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A standby start accepts an owned leased rule or route committed during the
+  startup read race.** When the speaker holds rules or routes under this
+  controller's injection owner that the first ledger read cannot explain,
+  startup now re-reads the POP's active rows and then its pending withdrawals
+  once, and refuses only on what remains. The fresh ledger must pass the same
+  lease-setting checks as the first read, and a terminal leftover still
+  explains a route. A failed re-read refuses startup instead of explaining the
+  rule. See
+  [leased FlowSpec](docs/reference/configuration.md#leased-flowspec) and
+  [leased blackholes](docs/reference/configuration.md#leased-blackholes).
 - **One export warning per pass with export warnings or read errors.** The
   summary replaces a warning for each rule, and two batch reads replace one
   read per rule for 1,050 rules and one peer. This resolves the 0.29.0 known

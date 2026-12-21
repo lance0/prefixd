@@ -1037,6 +1037,49 @@ async fn live_rustbgpd_restart_recovers_with_the_same_client_and_desired_state()
     task.await.unwrap();
 }
 
+const MTLS_ACCEPTED_LOG: &str = "accepted gRPC mTLS client certificate";
+const MTLS_ACCEPTANCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MTLS_ACCEPTANCE_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Wait until the daemon has logged `required` distinct accepted mTLS client
+/// lines. The timeout message includes only the matching acceptance lines that
+/// arrived, never the rest of the daemon log.
+async fn wait_for_accepted_mtls_clients(
+    fixture: &fixture::Speaker,
+    required: usize,
+) -> (Vec<String>, std::collections::BTreeSet<String>) {
+    let deadline = tokio::time::Instant::now() + MTLS_ACCEPTANCE_TIMEOUT;
+    loop {
+        let logs = fixture.logs().await;
+        let accepted: Vec<_> = logs
+            .lines()
+            .filter(|line| line.contains(MTLS_ACCEPTED_LOG))
+            .map(str::to_owned)
+            .collect();
+        let clients: std::collections::BTreeSet<_> = accepted
+            .iter()
+            .map(|line| {
+                line.split_once(" client=")
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| panic!("accepted connection without a client: {line}"))
+            })
+            .collect();
+        if clients.len() >= required {
+            return (accepted, clients);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "timed out after {}s waiting for {required} distinct mTLS client acceptance log lines; \
+                 got {} distinct client(s) {clients:?}; arrived lines: {accepted:#?}",
+                MTLS_ACCEPTANCE_TIMEOUT.as_secs(),
+                clients.len()
+            );
+        }
+        tokio::time::sleep(MTLS_ACCEPTANCE_POLL).await;
+    }
+}
+
 /// One handshake to the fixture's mTLS listener from a valid client that
 /// offers only TLS 1.2.
 async fn tls12_only_handshake(config: &prefixd::config::RustBgpdConfig) -> std::io::Result<()> {
@@ -1159,27 +1202,15 @@ async fn secure_controller_lifecycle(transport: &str) {
             }
         }
         // The daemon serves TLS 1.3 only and logs the group each accepted
-        // client negotiated.
-        let logs = fixture.logs().await;
-        let accepted: Vec<_> = logs
-            .lines()
-            .filter(|line| line.contains("accepted gRPC mTLS client certificate"))
-            .collect();
+        // client negotiated. Wait for both the readiness connection and this
+        // test's controller to be logged.
+        let (accepted, clients) = wait_for_accepted_mtls_clients(&fixture, 2).await;
         eprintln!("accepted prefixd TLS clients: {accepted:#?}");
-        let clients: std::collections::BTreeSet<_> = accepted
-            .iter()
-            .map(|line| {
-                line.split_once(" client=")
-                    .and_then(|(_, rest)| rest.split_whitespace().next())
-                    .unwrap_or_else(|| panic!("accepted connection without a client: {line}"))
-            })
-            .collect();
-        // At least the readiness connection and this test's controller.
-        assert!(clients.len() >= 2, "{clients:?}\n{logs}");
+        assert!(clients.len() >= 2, "{clients:?}\n{accepted:#?}");
         for line in &accepted {
             assert!(
                 line.contains("key_exchange_group=\"X25519MLKEM768\""),
-                "{line}\n{logs}"
+                "{line}"
             );
         }
         let tls12 = tls12_only_handshake(&fixture.config).await;
