@@ -135,6 +135,107 @@ fn bearer(token: &str) -> String {
     format!("Bearer {token}")
 }
 
+#[tokio::test]
+async fn doctor_refuses_stale_auth_hash_without_flushing_the_session() {
+    use tower_sessions::{SessionStore, session::Id};
+    let repo = Arc::new(MockRepository::new());
+    let store = MemoryStore::default();
+    let app = prefixd::api::create_test_router_with_session_store(
+        state(AuthMode::Credentials, "test-pop", repo.clone()),
+        store.clone(),
+    );
+    let cookie = login(&app, &repo, "changed-password", OperatorRole::Viewer).await;
+    let id: Id = cookie.strip_prefix("id=").unwrap().parse().unwrap();
+    let mut record = store.load(&id).await.unwrap().unwrap();
+    record.data.get_mut("axum-login.data").unwrap()["auth_hash"] = json!([0]);
+    store.save(&record).await.unwrap();
+    let headers = [("cookie", cookie.as_str())];
+    let (status, response, _) = send(&app, "GET", "/v1/doctor", &headers, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!response.contains_key("set-cookie"));
+    assert_eq!(store.load(&id).await.unwrap().unwrap().data, record.data);
+    // A normal route still sees and invalidates that same stale session.
+    assert_eq!(
+        send(&app, "GET", "/v1/health/detail", &headers, None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(store.load(&id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn doctor_authentication_is_local_and_does_not_stamp_tokens() {
+    let path = "/v1/doctor";
+    for mode in [AuthMode::None, AuthMode::Mtls] {
+        let f = fixture(mode);
+        let (status, _, body) = send(&f.app, "GET", path, &[], None).await;
+        assert_eq!(status, StatusCode::OK);
+        let report: prefixd::doctor::DoctorReport = serde_json::from_str(&body).unwrap();
+        assert_eq!(report.pop, "test-pop");
+    }
+    let f = fixture(AuthMode::Credentials);
+    let viewer = login(&f.app, &f.repo, "doctor-viewer", OperatorRole::Viewer).await;
+    let operator = bearer(
+        &f.repo
+            .mint_token_for_test("doctor", TokenScope::Operator, None),
+    );
+    let ingest = bearer(&f.repo.mint_token_for_test(
+        "detector",
+        TokenScope::Ingest,
+        Some("fastnetmon"),
+    ));
+    let (_, other) = prefixd::auth::token::create(
+        f.repo.as_ref(),
+        prefixd::auth::token::NewToken {
+            name: "doctor-other".into(),
+            scope: TokenScope::Admin,
+            source: None,
+            pop: Some("another-pop".into()),
+            expires_at: None,
+        },
+        "admin",
+        &prefixd::domain::AccessWriter::LocalCli,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap();
+    let other = bearer(&other);
+    for (headers, expected) in [
+        (vec![], StatusCode::UNAUTHORIZED),
+        (vec![("cookie", viewer.as_str())], StatusCode::OK),
+        (vec![("authorization", operator.as_str())], StatusCode::OK),
+        (
+            vec![
+                ("authorization", ingest.as_str()),
+                ("cookie", viewer.as_str()),
+            ],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            vec![("authorization", other.as_str())],
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (status, response, body) = send(&f.app, "GET", path, &headers, None).await;
+        assert_eq!(status, expected);
+        assert!(response.get("set-cookie").is_none());
+        assert_eq!(body.contains("schema_version"), status == StatusCode::OK);
+        assert!(!body.contains(operator.trim_start_matches("Bearer ")));
+    }
+    tokio::task::yield_now().await;
+    assert!(
+        f.repo
+            .list_api_tokens(None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|t| t.last_used_at.is_none())
+    );
+    let spec = prefixd::api::ApiDoc::openapi();
+    assert!(spec.paths.paths[path].get.is_some());
+}
+
 /// The routes an ingest token reaches (ADR 034 §3).
 const INGEST_ROUTES: [(&str, &str); 6] = [
     ("post", "/v1/events"),

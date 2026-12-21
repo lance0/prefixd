@@ -527,6 +527,17 @@ impl ExportObserver for MockAnnouncer {
 }
 #[async_trait]
 impl PeerObserver for MockAnnouncer {
+    async fn doctor_peers(&self) -> Result<super::DoctorPeers> {
+        let mut sessions = self.session_status().await?;
+        for peer in &mut sessions {
+            peer.name.clone_from(&peer.address);
+        }
+        Ok(super::DoctorPeers {
+            sessions,
+            ..Default::default()
+        })
+    }
+
     async fn session_status(&self) -> Result<Vec<PeerStatus>> {
         #[cfg(test)]
         if let Some((clock, advance)) = self.peer_clock_advance.lock().unwrap().take() {

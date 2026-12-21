@@ -2168,14 +2168,18 @@ impl ReconciliationLoop {
                     ExportTarget::FlowSpec(nlri) => observer.flowspec_exports(nlri).await,
                 }
             };
-            let read = tokio::time::timeout_at(deadline, read)
-                .await
-                .unwrap_or_else(|_| {
+            let (read, budget_exhausted) = match tokio::time::timeout_at(deadline, read).await {
+                Ok(result) => (result, false),
+                Err(_) => {
                     cut_off.get_or_insert(index);
-                    Err(crate::error::PrefixdError::Internal(
-                        "export observation budget for this pass exhausted".into(),
-                    ))
-                });
+                    (
+                        Err(crate::error::PrefixdError::Internal(
+                            "export observation budget for this pass exhausted".into(),
+                        )),
+                        true,
+                    )
+                }
+            };
             let prefix = target.prefix();
             let (store, routes, kind) = match target {
                 ExportTarget::Blackhole(_) => {
@@ -2201,6 +2205,12 @@ impl ReconciliationLoop {
                         evidence.warning = previous.warning;
                     }
                 }
+                // A retained row can have a different failure on this pass.
+                evidence.set_read_cause(if budget_exhausted {
+                    crate::domain::ExportReadCause::BudgetExhausted
+                } else {
+                    crate::domain::ExportReadCause::Failed
+                });
             }
             if let Some(warning) = &evidence.warning {
                 tracing::warn!(%prefix, kind, reason = warning.reason,
@@ -5214,6 +5224,55 @@ mod tests {
             Some(&candidates[0].1)
         );
         assert_eq!(speaker.completed.lock().unwrap().len(), 5);
+    }
+
+    /// A rule the pass budget cuts off carries its cause structurally, so
+    /// doctor reports it unobserved instead of parsing error text as a failure.
+    #[tokio::test(start_paused = true)]
+    async fn doctor_budget_cutoff_export_row_has_a_structured_cause() {
+        use crate::domain::{ExportObservation, FlowSpecNlri};
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let speaker = Arc::new(SlowExportSpeaker {
+            enabled: std::sync::atomic::AtomicBool::new(true),
+            read_time: Duration::from_secs(6),
+            completed: std::sync::Mutex::new(vec![]),
+        });
+        let reconciler = blackhole_reconciler(
+            Arc::new(MockRepository::new()),
+            speaker.clone(),
+            live_config(),
+            false,
+        );
+        let candidates: Vec<_> = [1u128, 2]
+            .into_iter()
+            .map(|n| {
+                (
+                    uuid::Uuid::from_u128(n),
+                    FlowSpecNlri {
+                        dst_prefix: format!("192.0.2.{n}/32"),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        let started = tokio::time::Instant::now();
+        reconciler
+            .observe_exports(None, Some(candidates.clone()), None, Some(0))
+            .await;
+        assert!(started.elapsed() >= EXPORT_OBSERVATION_BUDGET);
+        assert!(started.elapsed() <= EXPORT_OBSERVATION_BUDGET + Duration::from_millis(1));
+        let store = &reconciler.state.as_ref().unwrap().flowspec_export_evidence;
+        let observed = store.get(candidates[0].0, Some(0)).unwrap();
+        assert_eq!(observed.status, ExportObservation::Observed);
+        assert!(!observed.budget_exhausted());
+        let cut_off = store.get(candidates[1].0, Some(0)).unwrap();
+        assert_eq!(cut_off.status, ExportObservation::Error);
+        assert!(cut_off.budget_exhausted());
+        assert!(cut_off.error.is_some());
+        assert_eq!(
+            *speaker.completed.lock().unwrap(),
+            vec![candidates[0].1.dst_prefix.parse().unwrap()]
+        );
     }
 
     /// With K reads per budget, the head moves K places per pass, so every

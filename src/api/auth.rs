@@ -190,7 +190,8 @@ impl AuthPrincipal {
                     // again right before the write, which may run after a loss.
                     // One stamp per token at a time: a burst's other requests
                     // skip it, and the next due request stamps.
-                    if state.fence.is_active()
+                    if !crate::auth::inspecting()
+                        && state.fence.is_active()
                         && crate::auth::token::use_due(&token, now)
                         && let Some(claim) = crate::auth::token::claim_stamp(token.token_id)
                     {

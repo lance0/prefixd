@@ -13,6 +13,7 @@ pub mod clock;
 pub mod config;
 pub mod correlation;
 pub mod db;
+pub mod doctor;
 pub mod domain;
 pub mod error;
 pub mod fence;

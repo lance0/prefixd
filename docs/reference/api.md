@@ -3085,6 +3085,12 @@ Content-Type: application/json
 Sets a session cookie for subsequent requests. Every sign-in gets a new session
 ID, including when it replaces an existing session.
 
+**Response (400 Bad Request):** `validation_failed` with the message
+`invalid username or password` when the username is not 1 to 64 letters,
+digits, `_` or `-`, or is reserved, or when the password is empty or longer
+than 256 bytes. The request is rejected before operator lookup and the username
+login throttle, so the same input always fails.
+
 **Response (401 Unauthorized):** Invalid credentials. A refusal logs
 `password sign-in failed` at most once every 60 seconds, with the transport peer
 and a `suppressed` count. It never logs the attempted username or password, and
@@ -3737,6 +3743,67 @@ Resume does not act on the listed events. An attack that is still running under
 one of those event IDs **does not come back by itself**. That includes an
 Alertmanager alert that keeps its `fingerprint` and `startsAt`. Create a manual
 mitigation, or have the detector start a new episode with a new ID.
+
+### FlowSpec bring-up (authenticated)
+
+`GET /v1/doctor` requires Viewer access to this POP, like health detail. It
+takes no target or POP parameter. Missing credentials return `401` when
+required. Ingest tokens and wrong-POP credentials return `403`. Authentication
+that exhausts the five-second request budget returns `503` without a report.
+Doctor does not update a token's `last_used_at` or refresh, save or delete
+sessions. A stale session is refused without changing its cookie or record.
+
+A completed report returns `200`, even on standby or when a check fails.
+`schema_version` is `1`. The report includes `pop`, `backend`, `mode`,
+`checked_at` (RFC 3339), `leased_flowspec`, `result` and `checks`. Each check
+has `check`, `state`, `reason` (a code) and `observed_at` (RFC 3339 or null).
+Depending on the check it can include `peer`, `family`, `mitigation_id`,
+`version`, `minimum` or `count`. Versions are numeric `major.minor.patch`
+strings. A failed read has no count. `result` is `fail` if any check fails,
+otherwise `unobserved` if any evidence is missing, otherwise `pass`.
+
+- `controller`, `database`, `fence` and `lease` describe local readiness,
+  storage, continuous ownership and estimated lease health. A blackhole lease
+  alone does not cover FlowSpec. Standby fails `fence` and cannot attest to
+  current exports.
+- `speaker`, `version`, `roster` and `peer` distinguish daemon health from
+  session state. `scope` identifies enabled peers configured for each
+  FlowSpec family. `family` checks negotiation only for those peers.
+  `vpn_coverage` checks for a negotiated path per configured VPN family.
+- `inventory` counts retained local rustbgpd rules or accepted local GoBGP
+  paths. Neither proves export. GoBGP version, scope, negotiation, lease and
+  export are unobserved.
+- `export` uses reconciliation evidence for active, unexpired FlowSpec rules
+  in this POP, excluding dry-run origins. `committed` means post-policy
+  Adj-RIB-Out, not receipt or enforcement. A withheld rule fails with a
+  reason such as `export_policy` or `family_not_negotiated`. Missing rules,
+  pending export, changed sessions, historical evidence and observations
+  older than two reconciliation intervals cannot pass. A reconciliation
+  budget cutoff is `unobserved` (`export_budget_exhausted`).
+
+Reads run concurrently, without a routing write or lease renewal. Each has
+three seconds (two for daemon health). Its own timeout fails the read;
+a shorter remaining request budget gives `unobserved` (`deadline_exceeded`).
+Dependent facts stay unobserved. These observations are not atomic.
+
+`peer` uses canonical IP spelling and keeps the zone of a scoped address.
+An interface-only peer is `interface:NAME`. Interpret `reason` with `state`:
+a failed probe can leave a dependent check unobserved with the same reason.
+
+| Check | Reason codes |
+|---|---|
+| Reads and dependent checks | `unsupported`, `binding_mismatch`, `read_failed`, `timeout`, `deadline_exceeded` |
+| `controller`, `database`, `fence` | `ready`, `draining`, `binding_mismatch`, `readable`, `active`, `standby`, `fence_lost` |
+| `lease` | `disabled`, `standby`, `not_renewing`, `no_generation`, `missing_generation`, `live`, `expired`, `renewal_failing`, `renewal_overdue`, `renewal_stopped` |
+| `speaker`, `version` | `healthy`, `unhealthy`, `list_peer_complete`, `supported`, `too_old`, `unparsable` |
+| `roster` | `complete`, `empty`, `no_enabled_peers` |
+| `peer` | `established`, `admin_disabled`, `idle`, `connect`, `active`, `opensent`, `openconfirm`, `max_prefix_latched`, `session_crash_latched`, `pfx_ct`, `admin_state_unknown` |
+| `scope`, `family`, `vpn_coverage` | `scope_unread`, `intended`, `not_configured`, `not_established`, `negotiation_unavailable`, `negotiated`, `family_not_negotiated`, `no_intended_peer`, `coverage_unknown`, `no_negotiated_path` |
+| `inventory` | `retained_intent`, `accepted_local_rib`, `readable` |
+| `export` evidence | `committed`, `pending`, `not_established`, `no_local_route`, `no_eligible_rule`, `no_intended_peer`, `invalid_rule`, `scope_unread`, `missing_session`, `not_observed`, `export_budget_exhausted`, `stale`, `historical`, `standby`, `fence_lost` |
+| `export` disposition reasons | `no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed`, `other` |
+
+See [the CLI](cli.md#doctor) and [ADR 041](../adr/041-doctor.md).
 
 ### Health Detail (Authenticated)
 
@@ -5313,6 +5380,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `login_disabled` | 403 | Password login is disabled in auth mode `none` |
 | `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
 | `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
+| `upstream_unreachable` | 502 | Sent only by the dashboard proxy when it cannot reach the controller; the controller never emits it |
 | `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
 | `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
 | `storage_unavailable` | 503 | Database could not complete the request; fixed message |
