@@ -411,9 +411,12 @@ key back to `true` to recover. To turn the lease off:
 3. Set `leased_flowspec: false` and restart prefixd.
 
 - **Startup.** Refused if the controller cannot list the owner's leases
-  or when the speaker holds live FlowSpec
-  rules under this owner that the database neither desires nor is
-  withdrawing. rustbgpd caps one injection owner at 16,384 keys, unicast and
+  or when the speaker holds live FlowSpec rules under this owner that the
+  database neither desires nor is withdrawing. When the first ledger read
+  cannot explain an owned rule, startup re-reads the active rows and then the
+  pending withdrawals once before refusing, so a rule committed by another
+  controller during the read race is accepted; a failed re-read refuses
+  startup. rustbgpd caps one injection owner at 16,384 keys, unicast and
   FlowSpec together (rustbgpd ADR-0141 §7), so startup also refuses when
   `quotas.max_active_per_pop` (for leased FlowSpec) plus
   `blackhole.max_active_per_pop` (for leased blackholes) exceeds 16,384, and
@@ -1371,9 +1374,13 @@ routes the network holds can still apply.
 - **Startup.** prefixd asks the speaker for its lease with
   `ListInjectionLeases`. A speaker without the RPC refuses startup. A live
   lease is adopted, and every active leased blackhole is re-added under its
-  recorded owner, with the safelist recheck. Startup also refuses when the speaker holds live routes under this owner that the
-  database neither desires nor is withdrawing: another controller with the
-  same POP is using this speaker.
+  recorded owner, with the safelist recheck. Startup also refuses when the
+  speaker holds live routes under this owner that the database neither
+  desires nor is withdrawing: another controller with the same POP is using
+  this speaker. When the first ledger read cannot explain an owned route,
+  startup re-reads the active rows and then the pending withdrawals once
+  before refusing, so a route committed during the read race is accepted; a
+  failed re-read refuses startup.
 - **No fallback.** A failed leased add leaves the blackhole unconfirmed and is
   retried only as a leased add. If another owner, or no owner, holds the
   victim's route, the request gets `409`, the new row is withdrawn locally

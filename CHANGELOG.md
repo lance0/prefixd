@@ -445,6 +445,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A standby start accepts an owned leased rule or route committed during the
+  startup read race.** When the speaker holds rules or routes under this
+  controller's injection owner that the first ledger read cannot explain,
+  startup now re-reads the POP's active rows and then its pending withdrawals
+  once, and refuses only on what remains. A failed re-read refuses startup
+  instead of explaining the rule. See
+  [leased FlowSpec](docs/reference/configuration.md#leased-flowspec) and
+  [leased blackholes](docs/reference/configuration.md#leased-blackholes).
 - **A controller restart loop no longer keeps leased rules past their TTL.**
   Before its first renewal, an enforced controller seeds the renewal bound from
   the POP's stored active leased rows that the startup lease check already

@@ -989,6 +989,14 @@ the blackhole stage detects later in the same pass, such as an expired row,
 forces the blackhole re-add at once; that re-add adopts the new generation
 and requests another pass immediately, which re-adds the FlowSpec rules.
 
+At startup, the ledger check compares the speaker's rules and routes under
+this controller's injection owner with the POP's active rows and pending
+withdrawals. If the first read finds an owned rule or route the ledger cannot
+explain, startup re-reads the active rows, then the pending withdrawals, once
+and refuses only for what that fresh ledger still cannot explain. A failed
+re-read refuses startup, and a rule committed by another controller between
+the first read and the speaker list is accepted.
+
 Lease recovery, adds and renewals are part of the minimum controller
 contract. `scripts/test-rustbgpd.sh` runs the leased lifecycle for blackholes
 and FlowSpec (add and renew, a prefixd restart within the lease, expiry after
