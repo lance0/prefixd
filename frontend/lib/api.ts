@@ -410,7 +410,7 @@ export interface CorrelationContext {
   corroboration_met: boolean
   /** Populated on detail endpoint only (null/absent on list endpoint) */
   contributing_sources?: string[] | null
-  /** Human-readable explanation (populated on detail endpoint only) */
+  /** Recorded at admission; detail endpoint only. Legacy rows without a recorded decision omit it. */
   explanation?: string | null
 }
 
