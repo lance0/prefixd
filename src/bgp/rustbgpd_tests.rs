@@ -908,7 +908,7 @@ fn socket_refusal_names_directory_mode() {
             999,
             socket_facts(true, false, false, 999, 0o755)
         )),
-        "socket directory /var/lib/rustbgpd has mode 0755; prefixd requires 0700 and owner uid 999"
+        "socket directory /var/lib/rustbgpd has mode 0755; prefixd requires 0700 or stricter and owner uid 999"
     );
 }
 
@@ -922,7 +922,7 @@ fn socket_refusal_names_directory_owner() {
             999,
             socket_facts(true, false, false, 0, 0o700)
         )),
-        "socket directory /var/lib/rustbgpd is owned by uid 0; prefixd requires 0700 and owner uid 999"
+        "socket directory /var/lib/rustbgpd is owned by uid 0; prefixd requires 0700 or stricter and owner uid 999"
     );
 }
 
@@ -936,7 +936,7 @@ fn socket_refusal_names_directory_symlink_and_not_directory() {
             999,
             socket_facts(false, false, true, 999, 0o700)
         )),
-        "socket directory /var/lib/rustbgpd is a symbolic link, not a directory; prefixd requires 0700 and owner uid 999"
+        "socket directory /var/lib/rustbgpd is a symbolic link, not a directory; prefixd requires 0700 or stricter and owner uid 999"
     );
     assert_eq!(
         refusal_message(check_socket_directory(
@@ -944,7 +944,7 @@ fn socket_refusal_names_directory_symlink_and_not_directory() {
             999,
             socket_facts(false, false, false, 999, 0o700)
         )),
-        "socket directory /var/lib/rustbgpd is not a directory; prefixd requires 0700 and owner uid 999"
+        "socket directory /var/lib/rustbgpd is not a directory; prefixd requires 0700 or stricter and owner uid 999"
     );
 }
 
@@ -1002,7 +1002,7 @@ fn socket_refusal_names_socket_not_socket_and_symlink() {
             999,
             socket_facts(false, false, false, 999, 0o600)
         )),
-        "socket /var/lib/rustbgpd/grpc.sock is not a Unix socket; prefixd requires a socket with mode 0600 owned by uid 999"
+        "socket /var/lib/rustbgpd/grpc.sock is not a Unix socket; prefixd requires a socket with mode 0600 or stricter owned by uid 999"
     );
     assert_eq!(
         refusal_message(check_socket_file(
@@ -1010,7 +1010,7 @@ fn socket_refusal_names_socket_not_socket_and_symlink() {
             999,
             socket_facts(false, false, true, 999, 0o600)
         )),
-        "socket /var/lib/rustbgpd/grpc.sock is a symbolic link, not a socket; prefixd requires a socket with mode 0600 owned by uid 999"
+        "socket /var/lib/rustbgpd/grpc.sock is a symbolic link, not a socket; prefixd requires a socket with mode 0600 or stricter owned by uid 999"
     );
 }
 
@@ -1024,7 +1024,7 @@ fn socket_refusal_names_socket_owner_and_mode() {
             999,
             socket_facts(false, true, false, 0, 0o600)
         )),
-        "socket /var/lib/rustbgpd/grpc.sock is owned by uid 0; prefixd requires a socket with mode 0600 owned by uid 999"
+        "socket /var/lib/rustbgpd/grpc.sock is owned by uid 0; prefixd requires a socket with mode 0600 or stricter owned by uid 999"
     );
     assert_eq!(
         refusal_message(check_socket_file(
@@ -1032,7 +1032,7 @@ fn socket_refusal_names_socket_owner_and_mode() {
             999,
             socket_facts(false, true, false, 999, 0o660)
         )),
-        "socket /var/lib/rustbgpd/grpc.sock has mode 0660; prefixd requires 0600 and owner uid 999"
+        "socket /var/lib/rustbgpd/grpc.sock has mode 0660; prefixd requires 0600 or stricter and owner uid 999"
     );
 }
 
@@ -1050,7 +1050,7 @@ fn socket_refusal_names_peer_uid_and_noncanonical_parent() {
             std::path::Path::new("/mnt/rustbgpd"),
             999
         )),
-        "socket directory /var/lib/rustbgpd resolves to /mnt/rustbgpd; prefixd requires a real directory path with mode 0700 and owner uid 999"
+        "socket directory /var/lib/rustbgpd resolves to /mnt/rustbgpd; prefixd requires a real directory path with mode 0700 or stricter and owner uid 999"
     );
 }
 
@@ -1064,7 +1064,7 @@ async fn socket_refusal_names_missing_parent() {
     assert_eq!(
         error.to_string(),
         format!(
-            "socket path / has no parent directory; prefixd requires mode 0700 and owner uid {uid}"
+            "socket path / has no parent directory; prefixd requires mode 0700 or stricter and owner uid {uid}"
         )
     );
 }
@@ -1086,7 +1086,7 @@ async fn owner_socket_rejects_permissive_directory_socket_and_symlinks() {
     assert_eq!(
         connect_owner_socket(&path).await.unwrap_err().to_string(),
         format!(
-            "socket {} has mode 0660; prefixd requires 0600 and owner uid {uid}",
+            "socket {} has mode 0660; prefixd requires 0600 or stricter and owner uid {uid}",
             path.display()
         )
     );
@@ -1095,7 +1095,7 @@ async fn owner_socket_rejects_permissive_directory_socket_and_symlinks() {
     assert_eq!(
         connect_owner_socket(&path).await.unwrap_err().to_string(),
         format!(
-            "socket directory {} has mode 0750; prefixd requires 0700 and owner uid {uid}",
+            "socket directory {} has mode 0750; prefixd requires 0700 or stricter and owner uid {uid}",
             directory.path().display()
         )
     );
@@ -1105,7 +1105,7 @@ async fn owner_socket_rejects_permissive_directory_socket_and_symlinks() {
     assert_eq!(
         connect_owner_socket(&link).await.unwrap_err().to_string(),
         format!(
-            "socket {} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 owned by uid {uid}",
+            "socket {} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 or stricter owned by uid {uid}",
             link.display()
         )
     );
@@ -1118,7 +1118,7 @@ async fn owner_socket_rejects_permissive_directory_socket_and_symlinks() {
             .unwrap_err()
             .to_string(),
         format!(
-            "socket {} is not a Unix socket; prefixd requires a socket with mode 0600 owned by uid {uid}",
+            "socket {} is not a Unix socket; prefixd requires a socket with mode 0600 or stricter owned by uid {uid}",
             regular.display()
         )
     );
@@ -1160,7 +1160,7 @@ async fn owner_socket_rejects_ancestors_that_allow_untrusted_directory_replaceme
             .unwrap_err()
             .to_string(),
         format!(
-            "socket directory {} is a symbolic link, not a directory; prefixd requires 0700 and owner uid {uid}",
+            "socket directory {} is a symbolic link, not a directory; prefixd requires 0700 or stricter and owner uid {uid}",
             alias.display()
         )
     );
@@ -2163,7 +2163,7 @@ async fn startup_error_names_refused_unresolved_and_unusable_endpoints() {
             connect_error(&socket).await,
             format!(
                 "rustbgpd connection to unix:{} failed: socket {} has mode 0660; \
-                 prefixd requires 0600 and owner uid {uid}",
+                 prefixd requires 0600 or stricter and owner uid {uid}",
                 path.display(),
                 path.display()
             )
@@ -2174,7 +2174,7 @@ async fn startup_error_names_refused_unresolved_and_unusable_endpoints() {
             connect_error(&socket).await,
             format!(
                 "rustbgpd connection to unix:{} failed: socket directory {} has mode 0755; \
-                 prefixd requires 0700 and owner uid {uid}",
+                 prefixd requires 0700 or stricter and owner uid {uid}",
                 path.display(),
                 directory.path().display()
             )
@@ -2197,7 +2197,7 @@ async fn socket_refusal_detail_reaches_startup_error_and_retry_log() {
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     let io_error = connect_owner_socket(&path).await.unwrap_err();
     let detail = format!(
-        "socket directory {} has mode 0755; prefixd requires 0700 and owner uid {uid}",
+        "socket directory {} has mode 0755; prefixd requires 0700 or stricter and owner uid {uid}",
         directory.path().display()
     );
     assert_eq!(io_error.to_string(), detail);
@@ -2258,7 +2258,7 @@ fn os_errors_do_not_pass_for_prefixd_refusals() {
             }
         )),
         Some(
-            "socket directory /var/lib/rustbgpd has mode 0755; prefixd requires 0700 and owner uid 999"
+            "socket directory /var/lib/rustbgpd has mode 0755; prefixd requires 0700 or stricter and owner uid 999"
                 .into()
         )
     );

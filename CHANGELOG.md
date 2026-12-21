@@ -159,6 +159,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   containers. See
   [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
   and [Log size](docs/how-to/deployment.md#log-size).
+- **Update matches on the old Unix socket refusal phrase.** The `cause` log
+  field and the `RPC failed: Unavailable: …` error for a refused rustbgpd Unix
+  socket now name the path, the failed check and the mode or UID instead of a
+  fixed phrase. See
+  [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
 
 ### Added
 

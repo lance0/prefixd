@@ -848,28 +848,28 @@ fn read_tls_file(path: &str) -> anyhow::Result<Vec<u8>> {
 #[derive(Debug, thiserror::Error)]
 enum SocketRefusal {
     #[error(
-        "socket path {path} has no parent directory; prefixd requires mode 0700 and owner uid {expected_uid}"
+        "socket path {path} has no parent directory; prefixd requires mode 0700 or stricter and owner uid {expected_uid}"
     )]
     NoParent {
         path: std::path::PathBuf,
         expected_uid: u32,
     },
     #[error(
-        "socket directory {path} is a symbolic link, not a directory; prefixd requires 0700 and owner uid {expected_uid}"
+        "socket directory {path} is a symbolic link, not a directory; prefixd requires 0700 or stricter and owner uid {expected_uid}"
     )]
     DirectorySymlink {
         path: std::path::PathBuf,
         expected_uid: u32,
     },
     #[error(
-        "socket directory {path} is not a directory; prefixd requires 0700 and owner uid {expected_uid}"
+        "socket directory {path} is not a directory; prefixd requires 0700 or stricter and owner uid {expected_uid}"
     )]
     DirectoryNotDirectory {
         path: std::path::PathBuf,
         expected_uid: u32,
     },
     #[error(
-        "socket directory {path} is owned by uid {actual}; prefixd requires 0700 and owner uid {expected_uid}"
+        "socket directory {path} is owned by uid {actual}; prefixd requires 0700 or stricter and owner uid {expected_uid}"
     )]
     DirectoryOwner {
         path: std::path::PathBuf,
@@ -877,7 +877,7 @@ enum SocketRefusal {
         expected_uid: u32,
     },
     #[error(
-        "socket directory {path} has mode {actual:04o}; prefixd requires 0700 and owner uid {expected_uid}"
+        "socket directory {path} has mode {actual:04o}; prefixd requires 0700 or stricter and owner uid {expected_uid}"
     )]
     DirectoryMode {
         path: std::path::PathBuf,
@@ -914,21 +914,21 @@ enum SocketRefusal {
         actual: u32,
     },
     #[error(
-        "socket {path} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 owned by uid {expected_uid}"
+        "socket {path} is a symbolic link, not a socket; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}"
     )]
     SocketSymlink {
         path: std::path::PathBuf,
         expected_uid: u32,
     },
     #[error(
-        "socket {path} is not a Unix socket; prefixd requires a socket with mode 0600 owned by uid {expected_uid}"
+        "socket {path} is not a Unix socket; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}"
     )]
     SocketNotSocket {
         path: std::path::PathBuf,
         expected_uid: u32,
     },
     #[error(
-        "socket {path} is owned by uid {actual}; prefixd requires a socket with mode 0600 owned by uid {expected_uid}"
+        "socket {path} is owned by uid {actual}; prefixd requires a socket with mode 0600 or stricter owned by uid {expected_uid}"
     )]
     SocketOwner {
         path: std::path::PathBuf,
@@ -936,7 +936,7 @@ enum SocketRefusal {
         expected_uid: u32,
     },
     #[error(
-        "socket {path} has mode {actual:04o}; prefixd requires 0600 and owner uid {expected_uid}"
+        "socket {path} has mode {actual:04o}; prefixd requires 0600 or stricter and owner uid {expected_uid}"
     )]
     SocketMode {
         path: std::path::PathBuf,
@@ -944,7 +944,7 @@ enum SocketRefusal {
         expected_uid: u32,
     },
     #[error(
-        "socket directory {path} resolves to {canonical}; prefixd requires a real directory path with mode 0700 and owner uid {expected_uid}"
+        "socket directory {path} resolves to {canonical}; prefixd requires a real directory path with mode 0700 or stricter and owner uid {expected_uid}"
     )]
     ParentNotCanonical {
         path: std::path::PathBuf,
