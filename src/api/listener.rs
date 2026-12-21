@@ -241,9 +241,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// How long a test waits for a close that should already have happened.
-    const NEVER: Duration = Duration::from_secs(600);
-
     /// Serves `/`, `/slow/{seconds}` and a WebSocket echo at `/ws` through
     /// [`bounded_server`].
     async fn listen() -> SocketAddr {
@@ -273,13 +270,13 @@ pub(crate) mod tests {
     }
 
     /// Reads until the listener closes the connection and returns how long
-    /// that took. The listener sends nothing first.
+    /// that took. The listener sends nothing first. Waiting for the close
+    /// itself, rather than a paused-time timeout, keeps auto-advance from
+    /// firing the guard before the server has installed its idle timer.
     pub(crate) async fn closed_after(stream: &mut (impl AsyncRead + Unpin)) -> Duration {
         let start = Instant::now();
         let mut buffer = [0; 64];
-        let read = tokio::time::timeout(NEVER, stream.read(&mut buffer))
-            .await
-            .expect("the listener kept the connection open");
+        let read = stream.read(&mut buffer).await;
         // A close without TLS close_notify is an error for a TLS client.
         assert!(!matches!(read, Ok(n) if n > 0), "{read:?}");
         start.elapsed()
@@ -381,9 +378,9 @@ pub(crate) mod tests {
         frame.extend(b"hi".iter().zip(mask).map(|(byte, key)| byte ^ key));
         socket.write_all(&frame).await.unwrap();
         let mut echo = [0; 4];
-        tokio::time::timeout(NEVER, socket.read_exact(&mut echo))
+        socket
+            .read_exact(&mut echo)
             .await
-            .expect("no echo")
             .expect("the WebSocket closed");
         assert_eq!(echo, [0x81, 2, b'h', b'i']);
     }
