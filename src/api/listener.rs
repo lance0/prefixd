@@ -5,6 +5,9 @@ use std::{net::SocketAddr, time::Duration};
 
 use axum_server::Server;
 use tokio::net::TcpListener;
+use tokio::time::Instant;
+
+use crate::AppState;
 
 /// A new connection must send its first complete request head within this time.
 /// It starts after the TLS handshake, which has its own 10 seconds, or at
@@ -23,6 +26,63 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(120);
 /// After the shutdown drain, how long open connections get to finish before
 /// the listener closes them. See `docs/reference/configuration.md#shutdown`.
 pub const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+
+const COUNT_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn shutdown_count(state: &AppState, deadline: Instant, phase: &str) -> Option<u32> {
+    // A client timeout alone can leave the pool waiting on the blocked COUNT.
+    let count = async {
+        let repo = state.repo.clone().for_bounded_reads(deadline)?;
+        repo.count_active_global().await
+    };
+    match tokio::time::timeout_at(deadline, count).await {
+        Ok(Ok(count)) => Some(count),
+        Ok(Err(_)) | Err(_) => {
+            tracing::warn!(phase, "shutdown active mitigation count unavailable");
+            None
+        }
+    }
+}
+
+/// Signal draining before any database work. Leave the fence held until exit.
+/// Both diagnostic reads fit inside the drain, even if the database is down.
+pub async fn drain_and_close(state: &AppState, handle: &axum_server::Handle<SocketAddr>) {
+    state.trigger_shutdown();
+    let seconds = state.settings.shutdown.drain_timeout_seconds;
+    let drain = Duration::from_secs(u64::from(seconds));
+    let start = Instant::now();
+    let end = start + drain;
+    let active = if drain.is_zero() {
+        None
+    } else {
+        shutdown_count(state, start + COUNT_TIMEOUT.min(drain), "start").await
+    };
+    tracing::info!(
+        drain_timeout_seconds = seconds,
+        active_mitigations = active,
+        "shutdown signal received, beginning graceful shutdown"
+    );
+
+    if seconds > 0 {
+        tracing::info!(seconds, "waiting for drain period");
+    }
+    // Do not repeat the sample when the two windows would overlap.
+    let final_active = if drain >= 2 * COUNT_TIMEOUT {
+        tokio::time::sleep_until(end - COUNT_TIMEOUT).await;
+        shutdown_count(state, end, "end").await
+    } else {
+        None
+    };
+    if Instant::now() < end {
+        tokio::time::sleep_until(end).await;
+    }
+    tracing::info!(
+        active_mitigations = final_active,
+        open_connection_timeout_seconds = GRACEFUL_SHUTDOWN_TIMEOUT.as_secs(),
+        "drain complete, closing the listener"
+    );
+    handle.graceful_shutdown(Some(GRACEFUL_SHUTDOWN_TIMEOUT));
+}
 
 /// The listener's server, with both limits set. Startup and the tests use it.
 pub fn bounded_server(listener: TcpListener) -> Server<SocketAddr> {
@@ -44,10 +104,142 @@ pub(crate) mod tests {
     use tokio::{
         io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
         net::TcpStream,
-        time::Instant,
     };
 
     use super::*;
+    use std::sync::Arc;
+
+    fn capture_shutdown() -> (
+        crate::test_support::CapturedLogs,
+        tracing::subscriber::DefaultGuard,
+    ) {
+        let logs = crate::test_support::CapturedLogs::default();
+        let guard = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
+        (logs, guard)
+    }
+
+    fn shutdown_state(repo: Arc<dyn crate::db::RepositoryTrait>, seconds: u32) -> Arc<AppState> {
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.shutdown.drain_timeout_seconds = seconds;
+        AppState::new(
+            settings,
+            crate::config::Inventory::new(vec![]),
+            crate::config::Playbooks { playbooks: vec![] },
+            repo,
+            Arc::new(crate::bgp::MockAnnouncer::new()),
+            ".".into(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_counts_leave_the_full_connection_grace_inside_the_stop_budget() {
+        use std::sync::atomic::Ordering;
+
+        let repo = Arc::new(crate::db::MockRepository::new());
+        repo.stall_active_count.store(true, Ordering::SeqCst);
+        let state = shutdown_state(repo, 30);
+        let (logs, _capture) = capture_shutdown();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let request_started = started.clone();
+        let router = Router::new().route(
+            "/",
+            get(move || async move {
+                request_started.notify_one();
+                std::future::pending::<()>().await
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = axum_server::Handle::new();
+        let server = tokio::spawn(
+            bounded_server(listener)
+                .handle(handle.clone())
+                .serve(router.into_make_service()),
+        );
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        socket
+            .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+            .await
+            .unwrap();
+        started.notified().await;
+
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_secs(65), async {
+            drain_and_close(&state, &handle).await;
+            assert_eq!(start.elapsed().as_secs(), 30);
+            server.await.unwrap().unwrap();
+        })
+        .await
+        .expect("shutdown exceeded the Compose grace period");
+        assert_eq!(start.elapsed().as_secs(), 60);
+        let logs = logs.text();
+        assert_eq!(
+            logs.matches("shutdown active mitigation count unavailable")
+                .count(),
+            2,
+            "{logs}"
+        );
+        assert!(!logs.contains("active_mitigations="), "{logs}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn short_drains_never_wait_for_a_second_count() {
+        let (logs, _capture) = capture_shutdown();
+        for (seconds, samples) in [(0, 0), (1, 1), (3, 1), (4, 2)] {
+            let state = shutdown_state(Arc::new(crate::db::MockRepository::new()), seconds);
+            let start = Instant::now();
+            drain_and_close(&state, &axum_server::Handle::new()).await;
+            assert_eq!(start.elapsed().as_secs(), u64::from(seconds));
+            assert_eq!(logs.text().matches("active_mitigations=0").count(), samples);
+            logs.clear();
+        }
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[tokio::test]
+    async fn blocked_shutdown_count_releases_the_only_pool_connection() {
+        use crate::db::turn_tests::{postgres, while_waiting};
+
+        let (_container, observer) = postgres().await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(observer.connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        let state = shutdown_state(Arc::new(crate::db::Repository::new(pool.clone())), 30);
+        let mut lock = observer.begin().await.unwrap();
+        sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let count = while_waiting(
+            &observer,
+            "SELECT COUNT(*)%FROM mitigations%",
+            shutdown_count(&state, Instant::now() + COUNT_TIMEOUT, "start"),
+            async {},
+        )
+        .await;
+        assert_eq!(count, None);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            sqlx::query("SELECT 1").execute(&pool),
+        )
+        .await
+        .expect("blocked count still holds the connection")
+        .unwrap();
+        lock.rollback().await.unwrap();
+        assert_eq!(
+            shutdown_count(&state, Instant::now() + COUNT_TIMEOUT, "end").await,
+            Some(0)
+        );
+    }
 
     /// How long a test waits for a close that should already have happened.
     const NEVER: Duration = Duration::from_secs(600);

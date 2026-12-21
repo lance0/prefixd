@@ -37,7 +37,7 @@ where
 
 pub use auth::require_auth;
 pub use https::HttpsAcceptor;
-pub use listener::{GRACEFUL_SHUTDOWN_TIMEOUT, bounded_server};
+pub use listener::{GRACEFUL_SHUTDOWN_TIMEOUT, bounded_server, drain_and_close};
 pub use openapi::ApiDoc;
 pub use ratelimit::RateLimiter;
 pub use routes::*;
