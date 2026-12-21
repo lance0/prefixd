@@ -2994,13 +2994,17 @@ async fn admit_ban(
             .into_iter()
             .min_by_key(ban_failure_rank)
             .unwrap_or_else(|| PrefixdError::Internal("policy produced no rules".into()));
-        // The turn ended, or a pause committed, before a later rule. Both would
-        // say that nothing was committed, and the retired row already uses up
-        // the event ID.
+        // The turn ended, the pause state changed, or the selected row changed
+        // before a later rule. Each would say that nothing was committed, or ask
+        // for a resend, but the retired row already uses up the event ID.
         let error = match (error, &trace.retired) {
-            (PrefixdError::Standby | PrefixdError::AutomationPaused, Some(message)) => {
-                PrefixdError::RetiredAtAdmission(message.clone())
-            }
+            (
+                PrefixdError::Standby
+                | PrefixdError::AutomationPaused
+                | PrefixdError::AutomationChanged
+                | PrefixdError::BanAdmissionChanged,
+                Some(message),
+            ) => PrefixdError::RetiredAtAdmission(message.clone()),
             (error, _) => error,
         };
         if matches!(error, PrefixdError::GuardrailViolation(_)) {
@@ -7068,6 +7072,59 @@ mod tests {
             assert_eq!(
                 rows[0].action_params.injection_owner,
                 "prefixd.test1.0123456789abcdef"
+            );
+        }
+
+        /// A pause and resume that land after a rule was retired still answer
+        /// with the retirement: the retired row uses up the event ID, so 503
+        /// would ask for a resend that is only a duplicate.
+        #[tokio::test]
+        async fn automation_change_after_a_retired_rule_answers_the_retirement() {
+            use crate::bgp::FlowSpecReader;
+            use std::sync::atomic::Ordering::SeqCst;
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let mut ban = flowspec_ban("203.0.113.11");
+            // Two rules: five ports, then one.
+            ban["top_dst_ports"] = json!([53, 123, 161, 389, 1900, 11211]);
+            // Unowned rules at both keys, from a ledger this one does not share.
+            let elsewhere = Arc::new(MockRepository::new());
+            let app = crate::api::create_test_router(
+                flowspec_state(elsewhere, speaker.clone(), None).await,
+            );
+            let (status, body) = send(&app, "/v1/events", None, ban.clone()).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(speaker.inner.list_active().await.unwrap().len(), 2);
+
+            let repo = Arc::new(MockRepository::new());
+            let lease = Arc::new(crate::domain::LeaseKeeper::new(
+                "prefixd.test1.0123456789abcdef".into(),
+                60,
+            ));
+            let state = flowspec_state(repo.clone(), speaker.clone(), Some(lease)).await;
+            let pop = state.settings.pop.clone();
+            let app = crate::api::create_test_router(state);
+            ban["event_id"] = uuid::Uuid::new_v4().to_string().into();
+            speaker.block_flowspec_adds.store(true, SeqCst);
+            let interleave = async {
+                // The first rule is committed and its add is at the speaker.
+                speaker.flowspec_add_entered.notified().await;
+                repo.set_automation(&pop, true, "fixture-admin", Some("bad data"), None)
+                    .await
+                    .unwrap();
+                repo.set_automation(&pop, false, "fixture-admin", None, None)
+                    .await
+                    .unwrap();
+                speaker.release_flowspec_add.notify_one();
+            };
+            let ((status, body), ()) =
+                tokio::join!(send(&app, "/v1/events", None, ban), interleave);
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert!(body.to_string().contains("key_unowned"), "{body}");
+            assert_eq!(
+                speaker.leased_flowspec_adds.load(SeqCst),
+                1,
+                "the second rule stopped at the changed pause state"
             );
         }
 
