@@ -2029,9 +2029,10 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
         )
         .unwrap();
         let started = tokio::time::Instant::now();
+        let app = create_test_router(state);
         let response = tokio::time::timeout(
             prefixd::bgp::GUARDED_RPC_DEADLINE + std::time::Duration::from_secs(1),
-            create_test_router(state).oneshot(
+            app.clone().oneshot(
                 Request::builder()
                     .uri("/v1/health/detail")
                     .body(Body::empty())
@@ -2166,6 +2167,60 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
         if (3..=5).contains(&mode) {
             assert_eq!(json["bgp_sessions"]["router"], "established");
         }
+
+        let peer_response = tokio::time::timeout(
+            prefixd::bgp::GUARDED_RPC_DEADLINE + std::time::Duration::from_secs(1),
+            app.oneshot(
+                Request::builder()
+                    .uri("/v1/health/peers")
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .expect("peer projection must finish within the speaker deadline")
+        .unwrap();
+        assert_eq!(peer_response.status(), StatusCode::OK);
+        let peer_body = axum::body::to_bytes(peer_response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let peer_json: serde_json::Value = serde_json::from_slice(&peer_body).unwrap();
+        assert!(
+            peer_json["observed_at"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .is_ok()
+        );
+        match mode {
+            0 => {
+                assert_eq!(peer_json["status"], "unsupported");
+                assert!(peer_json.get("peers").is_none());
+            }
+            1 | 6 => {
+                assert_eq!(peer_json["status"], "error");
+                assert!(peer_json.get("peers").is_none());
+            }
+            2 => {
+                assert_eq!(peer_json["status"], "no_peers");
+                assert_eq!(peer_json["peers"], serde_json::json!([]));
+            }
+            3..=5 => {
+                assert_eq!(peer_json["status"], "observed");
+                let peers = peer_json["peers"].as_array().unwrap();
+                assert_eq!(peers.len(), 1);
+                assert_eq!(peers[0]["peer"], "router");
+                assert_eq!(peers[0]["address"], "192.0.2.1");
+                assert_eq!(peers[0]["state"], "established");
+                assert_eq!(peers[0]["admin_state"], "enabled");
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !peer_json
+                .to_string()
+                .contains("private upstream diagnostic")
+        );
     }
 }
 

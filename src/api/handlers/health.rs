@@ -198,6 +198,35 @@ pub struct RouterDownPeer {
     description: Option<String>,
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct PeerSessionEntry {
+    /// Peer identity as the speaker reports it, usually the address.
+    peer: String,
+    /// Peer address; differs from `peer` for interface-only peers.
+    address: String,
+    /// Raw BGP FSM state. Session health is not mitigation enforcement evidence.
+    state: String,
+    /// Administrative or latch state reported by the speaker.
+    #[schema(value_type = crate::bgp::PeerAdminState)]
+    admin_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    /// Age of the current session in seconds, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_age_seconds: Option<f64>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct PeerSessionsResponse {
+    /// `observed`, `no_peers`, `unsupported` or `error`.
+    status: &'static str,
+    /// Controller time when the peer read started.
+    observed_at: chrono::DateTime<chrono::Utc>,
+    /// Per-peer rows for `observed` and `no_peers`; absent for `unsupported` or `error`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peers: Option<Vec<PeerSessionEntry>>,
+}
+
 impl RouterSessionsHealth {
     fn unavailable(status: &'static str) -> Self {
         Self {
@@ -850,6 +879,74 @@ pub async fn health_detail(
         router_sessions: peers.router_sessions,
         operations,
         reasons,
+    }))
+}
+
+/// Authenticated narrow projection of per-peer BGP session state for operators.
+///
+/// Session health is not mitigation enforcement evidence. `unsupported` means
+/// the speaker has no peer observer; `error` means the bounded peer read failed
+/// or timed out. Neither is reported as a successful empty list.
+#[utoipa::path(
+    get,
+    path = "/v1/health/peers",
+    tag = "health",
+    responses(
+        (status = 200, description = "Per-peer BGP session state", body = PeerSessionsResponse),
+        (status = 401, description = "Authentication required", body = ErrorResponse),
+        (status = 403, description = "Insufficient role", body = ErrorResponse),
+        (status = 503, description = "Health request deadline or credential store unavailable", body = ErrorResponse)
+    )
+)]
+pub async fn health_peers(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+) -> Result<impl IntoResponse, StatusCode> {
+    require_auth(&principal)?;
+    let PeerObservation {
+        gobgp,
+        fresh,
+        observed_at,
+        ..
+    } = observe_peers(&state).await;
+    let status = match (gobgp.status.as_str(), fresh.as_ref()) {
+        ("unsupported", _) => "unsupported",
+        ("connected", Some(peers)) if peers.is_empty() => "no_peers",
+        ("connected", Some(_)) => "observed",
+        _ => "error",
+    };
+    let peers = if matches!(status, "observed" | "no_peers") {
+        let mut rows: Vec<_> = fresh
+            .unwrap_or_default()
+            .into_iter()
+            .map(|peer| PeerSessionEntry {
+                peer: peer.name,
+                address: peer.address,
+                state: peer.state.to_string(),
+                admin_state: peer.admin_state.as_str(),
+                description: peer
+                    .description
+                    .as_deref()
+                    .filter(|description| !description.is_empty())
+                    .map(|description| description.chars().take(64).collect()),
+                session_age_seconds: peer
+                    .session_age_seconds
+                    .filter(|age| age.is_finite() && *age >= 0.0),
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            left.peer
+                .cmp(&right.peer)
+                .then_with(|| left.address.cmp(&right.address))
+        });
+        Some(rows)
+    } else {
+        None
+    };
+    Ok(Json(PeerSessionsResponse {
+        status,
+        observed_at,
+        peers,
     }))
 }
 

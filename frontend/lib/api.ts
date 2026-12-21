@@ -746,6 +746,29 @@ export interface ControllerBuildIdentity {
   dirty: boolean | null
 }
 
+export interface PeerSessionEntry {
+  /** Peer identity as the speaker reports it, usually the address. */
+  peer: string
+  /** Peer address; differs from peer for interface-only peers. */
+  address: string
+  /** Raw BGP FSM state. Session health is not mitigation enforcement evidence. */
+  state: string
+  /** Administrative or latch state reported by the speaker. */
+  admin_state: string
+  description?: string
+  /** Age of the current session in seconds, when reported. */
+  session_age_seconds?: number
+}
+
+export interface PeerSessionsResponse {
+  /** observed, no_peers, unsupported or error. */
+  status: "observed" | "no_peers" | "unsupported" | "error"
+  /** Controller time when the peer read started. */
+  observed_at: string
+  /** Per-peer rows for observed and no_peers; absent for unsupported or error. */
+  peers?: PeerSessionEntry[]
+}
+
 export interface HealthResponse {
   status: string
   mode?: "dry-run" | "enforced"
@@ -1072,6 +1095,10 @@ function parseControllerBuild(value: JsonValue | undefined): ControllerBuildIden
     commit: isText(commit) && /^[0-9a-f]{12}$/.test(commit) ? commit : null,
     dirty: dirty === true || dirty === false ? dirty : null,
   }
+}
+
+export async function getPeerSessions(): Promise<PeerSessionsResponse> {
+  return fetchApi<PeerSessionsResponse>("/v1/health/peers")
 }
 
 export async function getHealthDetail(): Promise<HealthResponse> {

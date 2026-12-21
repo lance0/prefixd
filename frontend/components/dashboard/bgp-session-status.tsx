@@ -1,10 +1,13 @@
 "use client"
 
-import { useHealthDetail } from "@/hooks/use-api"
+import { useId, useState } from "react"
+import { ChevronDown } from "lucide-react"
+import { useHealthDetail, useHealthPeers } from "@/hooks/use-api"
 import { cn } from "@/lib/utils"
 import { Skeleton } from "@/components/ui/skeleton"
 import { StatusPill, healthTone } from "@/components/dashboard/status-pill"
 import { heldPeerState, peerAdminState, peerAdminValue, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
+import { PeerStateRow, peerProjectionRows } from "@/components/dashboard/peer-session-list"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { compactControllerBuild } from "@/lib/controller-build"
 
@@ -30,8 +33,11 @@ export function formatControllerUptime(seconds: number): string {
 }
 
 export function BgpSessionStatus() {
+  const peersId = useId()
+  const [peersOpen, setPeersOpen] = useState(false)
   const { formatTime } = useTimeFormat()
   const { data: health, error, isStale: stale, receiptAge: age } = useHealthDetail()
+  const peersQuery = useHealthPeers(peersOpen && Boolean(health) && !error && !stale)
   const daemon = error ? undefined : health?.speaker?.daemon
   const daemonAvailable = daemon?.status === "observed" && !stale
 
@@ -39,6 +45,9 @@ export function BgpSessionStatus() {
   const controllerBuild = observed ? compactControllerBuild(observed.build) : null
   const router = observed?.router_sessions
   const peerSessions = observed?.bgp_sessions ?? {}
+  const peerProjection = peersQuery.data
+  const peerRows = peerProjection ? peerProjectionRows(peerProjection) : []
+  const peerCount = router?.configured ?? Object.keys(peerSessions).length
   const routerConfigured = router?.configured ?? 0
   const routerDisabled = router?.disabled ?? 0
   const routerEnabled = Math.max(0, routerConfigured - routerDisabled)
@@ -60,17 +69,18 @@ export function BgpSessionStatus() {
   }
 
   const hasHeldDownPeer = adminNotices.some(notice => notice.admin.heldDown)
+  const unsupported = health?.speaker?.capabilities.peer_observer === false || health?.gobgp.status === "unsupported"
 
   const status = error ? "error"
     : stale ? "stale"
     : !health ? "loading"
     : router
-      ? router.status === "unknown" ? "unknown"
+      ? router.status === "unknown" ? (unsupported ? "unsupported" : "unknown")
       : router.status === "error" ? "error"
       : router.status === "no_peers" ? "no peers"
       : routerEnabled === 0 ? "disabled"
       : routerEnabled === routerEstablished && routerDown.length === 0 && !hasHeldDownPeer ? "up" : "down"
-      : health.speaker?.capabilities.peer_observer === false || health.gobgp.status === "unsupported" ? "unsupported"
+      : unsupported ? "unsupported"
       : health.gobgp.status !== "connected" ? "error"
       : Object.keys(peerSessions).length === 0 ? "no peers"
       : health.bgp_session_up ? "up" : "down"
@@ -99,6 +109,16 @@ export function BgpSessionStatus() {
           <span className="text-muted-foreground">
             Sessions <span className="text-foreground tabular-nums">{status === "unsupported" || status === "unknown" || status === "error" || status === "stale" ? "unavailable" : router ? `${routerEstablished}/${routerEnabled} established${routerDisabled > 0 ? ` (${routerDisabled} disabled)` : ""}` : `${established}/${peers.length} established`}</span>
           </span>
+          <button
+            type="button"
+            aria-expanded={peersOpen}
+            aria-controls={peersId}
+            onClick={() => setPeersOpen(open => !open)}
+            className="inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <ChevronDown className={cn("size-3.5 motion-safe:transition-transform", peersOpen && "rotate-180")} aria-hidden="true" />
+            {peersOpen ? "Hide peers" : "Show peers"}{peerCount > 0 ? ` (${peerCount})` : ""}
+          </button>
           {router?.status === "observed" && routerEnabled > 0 && routerEstablished === 0 && (
             <span role="status" className="text-destructive">No router session established</span>
           )}
@@ -143,6 +163,36 @@ export function BgpSessionStatus() {
           {!stale && age !== null && <span className="text-muted-foreground">Received {Math.floor(age / 1000)}s ago</span>}
           <span className="text-muted-foreground">Database <span className={cn(health.database === "connected" ? "text-foreground" : "text-destructive")}>{health.database === "connected" ? "connected" : "unavailable"}</span></span>
           <span className="text-muted-foreground sm:ml-auto">Controller <span className="font-mono text-foreground">v{health.version}</span>{controllerBuild && <> · <span className="font-mono text-foreground">{controllerBuild}</span></>} · up <span className="tabular-nums">{formatControllerUptime(health.uptime_seconds)}</span></span>
+          {peersOpen && (
+            <div id={peersId} className="w-full border-t pt-2">
+              {peersQuery.error ? (
+                <p role="alert" className="text-xs text-destructive">Peer list unavailable. Retrying automatically.</p>
+              ) : !peerProjection ? (
+                <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground"><Skeleton className="h-3 w-24" />Loading peers…</div>
+              ) : peersQuery.isStale ? (
+                <p role="status" className="text-xs text-destructive">Peer observation is stale. Retrying automatically.</p>
+              ) : peerProjection.status === "unsupported" ? (
+                <p className="text-xs text-muted-foreground">BGP peer observation is unsupported by this speaker</p>
+              ) : peerProjection.status === "error" ? (
+                <p role="alert" className="text-xs text-destructive">BGP peer observation failed</p>
+              ) : peerProjection.status === "no_peers" ? (
+                <p className="text-xs text-muted-foreground">No BGP peers configured</p>
+              ) : peerRows.length > 0 ? (
+                <>
+                  <div tabIndex={0} aria-label="BGP peer sessions" className="max-h-64 overflow-y-auto rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                    <dl className="space-y-2">
+                      {peerRows.map(({ key, ...row }) => (
+                        <PeerStateRow key={key} {...row} />
+                      ))}
+                    </dl>
+                  </div>
+                  <p className="mt-2 text-xs text-muted-foreground">Peer sessions show BGP state only; they are not evidence that mitigations are installed or enforced.</p>
+                </>
+              ) : (
+                <p className="text-xs text-muted-foreground">No BGP peers configured</p>
+              )}
+            </div>
+          )}
         </>
       )}
     </section>

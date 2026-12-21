@@ -1,10 +1,10 @@
 import type { ReactElement } from "react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, screen, waitFor } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { BgpSessionStatus } from "@/components/dashboard/bgp-session-status"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import { healthReceiptAge } from "@/hooks/use-api"
-import type { HealthResponse } from "@/lib/api"
+import type { HealthResponse, PeerSessionsResponse } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -518,5 +518,99 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     else await failNextPoll(view)
     expect(screen.queryByText("established")).not.toBeInTheDocument()
     expect(screen.queryByText("router")).not.toBeInTheDocument()
+  })
+
+  it("lets an authenticated viewer expand per-peer state in the Overview strip", async () => {
+    const snapshot = health("connected", { "192.0.2.1": "established", "192.0.2.2": "idle" })
+    snapshot.speaker = { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } }
+    snapshot.router_sessions = {
+      status: "observed", configured: 2, disabled: 0, established: 1,
+      down: [{ peer: "192.0.2.2", state: "active", description: "edge two" }],
+      admin_state: { "192.0.2.1": "enabled", "192.0.2.2": "enabled" },
+    }
+    served = snapshot
+    controller.route("GET", "/v1/health/peers", () => json({
+      status: "observed", observed_at: new Date().toISOString(), peers: [
+        { peer: "192.0.2.1", address: "192.0.2.1", state: "established", admin_state: "enabled", description: "edge one", session_age_seconds: 90 },
+        { peer: "192.0.2.2", address: "192.0.2.2", state: "active", admin_state: "enabled", description: "edge two" },
+      ],
+    }))
+    await show(<BgpSessionStatus />)
+    const toggle = screen.getByRole("button", { name: "Show peers (2)" })
+    expect(toggle).toHaveAttribute("aria-expanded", "false")
+    expect(toggle).toHaveClass("focus-visible:ring-ring")
+    expect(screen.queryByLabelText("BGP peer sessions")).not.toBeInTheDocument()
+    expect(controller.calls("GET", "/v1/health/peers")).toHaveLength(0)
+
+    fireEvent.click(toggle)
+    const list = await screen.findByLabelText("BGP peer sessions")
+    expect(list).toHaveAttribute("tabindex", "0")
+    expect(within(list).getByText("edge one")).toBeInTheDocument()
+    expect(within(list).getByText("edge two")).toBeInTheDocument()
+    expect(within(list).getByText("established")).toBeInTheDocument()
+    expect(within(list).getByText("active")).toBeInTheDocument()
+    expect(screen.getByLabelText("Speaker and controller health")).toHaveTextContent("not evidence that mitigations are installed or enforced")
+    expect(screen.getByRole("button", { name: "Hide peers (2)" })).toHaveAttribute("aria-expanded", "true")
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide peers (2)" }))
+    expect(screen.queryByLabelText("BGP peer sessions")).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ["unsupported", "unsupported", "BGP peer observation is unsupported by this speaker", false],
+    ["error", "error", "BGP peer observation failed", true],
+    ["connected", "no_peers", "No BGP peers configured", false],
+  ] as const)("keeps %s observation distinct when the Overview peer list expands", async (gobgp, projectionStatus, message, alert) => {
+    served = health(gobgp, {})
+
+    const projection: PeerSessionsResponse = {
+      status: projectionStatus,
+      observed_at: new Date().toISOString(),
+    }
+
+    if (projectionStatus === "no_peers") projection.peers = []
+
+    controller.route("GET", "/v1/health/peers", () => json(projection))
+    await show(<BgpSessionStatus />)
+    fireEvent.click(screen.getByRole("button", { name: "Show peers" }))
+    const panel = await screen.findByText(message)
+    expect(panel).toBeInTheDocument()
+
+    if (alert) expect(panel).toHaveAttribute("role", "alert")
+    else expect(panel).not.toHaveAttribute("role", "alert")
+
+    const strip = screen.getByLabelText("Speaker and controller health")
+    expect(strip).toHaveTextContent(message)
+
+    if (gobgp === "unsupported") expect(strip).not.toHaveTextContent("No BGP peers configured")
+
+    if (gobgp === "error") {
+      expect(strip).not.toHaveTextContent("BGP peer observation is unsupported by this speaker")
+      expect(strip).not.toHaveTextContent("No BGP peers configured")
+    }
+
+    if (gobgp === "connected") expect(strip).not.toHaveTextContent("BGP peer observation failed")
+  })
+
+  it("never shows established peer state from stale data", async () => {
+    const snapshot = health("connected", { "192.0.2.1": "established" })
+    snapshot.speaker = { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true } }
+    snapshot.router_sessions = { status: "observed", configured: 1, disabled: 0, established: 1, down: [], admin_state: { "192.0.2.1": "enabled" } }
+    served = snapshot
+    controller.route("GET", "/v1/health/peers", () => json({
+      status: "observed", observed_at: new Date().toISOString(),
+      peers: [{ peer: "192.0.2.1", address: "192.0.2.1", state: "established", admin_state: "enabled" }],
+    }))
+    const view = await show(<BgpSessionStatus />)
+    fireEvent.click(screen.getByRole("button", { name: "Show peers (1)" }))
+    const list = await screen.findByLabelText("BGP peer sessions")
+    expect(within(list).getByText("established")).toBeInTheDocument()
+
+    ageSnapshot(view, <BgpSessionStatus />)
+
+    expect(screen.getByText("stale")).toBeInTheDocument()
+    expect(screen.queryByText("established")).not.toBeInTheDocument()
+    expect(screen.queryByLabelText("BGP peer sessions")).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /peers/ })).not.toBeInTheDocument()
   })
 })

@@ -32,6 +32,36 @@ export function healthReceiptAge(receivedAt: number | undefined, now: number): n
   return Number.isFinite(age) && age >= 0 ? age : null
 }
 
+export type PeerSessionsSnapshot = api.PeerSessionsResponse & { receivedAt: number }
+
+export async function fetchPeerSessionsSnapshot(): Promise<PeerSessionsSnapshot> {
+  return { ...await api.getPeerSessions(), receivedAt: performance.now() }
+}
+
+/** Fetches the narrow peer list only while the Overview disclosure is open. */
+export function useHealthPeers(enabled: boolean) {
+  const [now, setNow] = useState(() => performance.now())
+  useEffect(() => {
+    if (!enabled) return
+    const timer = setInterval(() => setNow(performance.now()), REFRESH_INTERVAL)
+
+    return () => clearInterval(timer)
+  }, [enabled])
+
+  const query = useSWR(
+    enabled ? "health-peers" : null,
+    fetchPeerSessionsSnapshot,
+    {
+      refreshInterval: REFRESH_INTERVAL,
+      revalidateOnFocus: true,
+    }
+  )
+
+  const receiptAge = healthReceiptAge(query.data?.receivedAt, Math.max(now, performance.now()))
+
+  return { ...query, receiptAge, isStale: Boolean(query.data) && (receiptAge === null || receiptAge > 15000) }
+}
+
 export function useHealthDetail() {
   const [now, setNow] = useState(() => performance.now())
   useEffect(() => {
