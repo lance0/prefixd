@@ -168,7 +168,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
     }
   }
 
-  if (isLoading) {
+  if (isLoading && !mitigationError) {
     return (
       <div className="space-y-6">
         <PageHeader back={{ href: "/mitigations", label: "Mitigations" }} title="Mitigation" />
@@ -415,7 +415,7 @@ export default function MitigationDetailPage({ params }: { params: Promise<{ id:
                     </Field>
                   </FieldList>}
 
-                  {isSignalGroupLoading ? (
+                  {isSignalGroupLoading && !signalGroupError ? (
                     <div className="space-y-2">
                       <p className="text-xs text-muted-foreground">Contributing sources</p>
                       <Skeleton className="h-4 w-full" />

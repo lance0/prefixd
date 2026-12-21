@@ -66,7 +66,7 @@ export function SsoAccountsPanel() {
             The account could not be deleted. Check its state below, then try again.
           </div>
         )}
-        {isLoading ? (
+        {isLoading && !error ? (
           <LoadingRows label="Loading directory accounts" rows={3} />
         ) : error ? (
           <ErrorState title="Unable to load directory accounts" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void mutate() }} />

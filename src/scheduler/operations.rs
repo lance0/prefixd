@@ -65,6 +65,12 @@ pub(crate) struct QuotaSample {
     pub usage: crate::db::QuotaUsage,
 }
 
+#[derive(Clone)]
+pub(crate) struct TokenExpirySample {
+    pub timestamp: i64,
+    pub counts: prometheus::GaugeVec,
+}
+
 impl From<&crate::domain::AutomationControl> for AutomationSample {
     fn from(control: &crate::domain::AutomationControl) -> Self {
         Self {
@@ -90,6 +96,8 @@ pub(crate) struct Snapshot {
     /// successful sample stays here for its retained values and timestamp.
     pub quota_read_ok: Option<bool>,
     pub quota: Option<QuotaSample>,
+    pub token_expiry_ok: Option<bool>,
+    pub token_expiry: Option<TokenExpirySample>,
     pub peers: Option<prometheus::GaugeVec>,
     /// When the incident evaluator last finished a clean step in this epoch:
     /// it evaluated, succeeded, and no degradation was inside its
@@ -861,7 +869,38 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
     }
 }
 
-/// One non-overlapping read every 15 seconds, including immediately on acquisition.
+async fn observe_token_expiry(state: &AppState, turn: &Turn) {
+    let mut ticks = tokio::time::interval(Duration::from_secs(60));
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        ticks.tick().await;
+        let now = state.clock.now();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let read = async {
+            let repo = state.repo.clone().for_bounded_reads(deadline)?;
+            repo.api_token_expiry_counts(&state.settings.pop, now).await
+        };
+        let counts = match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(counts)) => Some(crate::observability::metrics::token_expiry_metrics(counts)),
+            Ok(Err(_)) | Err(_) => {
+                tracing::warn!("API token expiry sample failed or timed out");
+                None
+            }
+        };
+        publish(state, turn, |snapshot, _| {
+            snapshot.token_expiry_ok = Some(counts.is_some());
+            if let Some(counts) = counts {
+                snapshot.token_expiry = Some(TokenExpirySample {
+                    timestamp: now.timestamp(),
+                    counts,
+                });
+            }
+        });
+    }
+}
+
+/// Start both observation intervals immediately on acquisition, without overlap
+/// between successive reads of the same kind.
 /// Fence changes cancel in-flight work, including a coalesced loss and regain.
 pub async fn run_withdrawal_observer(state: Arc<AppState>) {
     let mut shutdown = state.subscribe_shutdown();
@@ -878,13 +917,18 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
         let mut ticks = tokio::time::interval(Duration::from_secs(15));
         ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut last_warning = None;
+        // Keep the minute timer independent of the 15-second reads. Neither
+        // stream can delay the other, and both are dropped on tenure loss.
+        let credentials = state.settings.http.auth.mode == crate::config::AuthMode::Credentials;
+        let expiry = observe_token_expiry(&state, &turn);
         let lost = turn.lost();
-        tokio::pin!(lost);
+        tokio::pin!(lost, expiry);
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.recv() => return,
                 _ = &mut lost => break,
+                _ = &mut expiry, if credentials => break,
                 _ = async {
                     ticks.tick().await;
                     tokio::join!(
