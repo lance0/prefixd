@@ -1,0 +1,54 @@
+{
+  "schema": "prefixd.release-manifest/v1",
+  "release": {
+    "repository": "lance0/prefixd",
+    "version": "0.30.0",
+    "tag": "v0.30.0",
+    "commit": "4c9faffd280bb9bd5f45cedaa32a7d75e5a45a40",
+    "channel": "stable"
+  },
+  "signing": {
+    "kind": "sigstore-keyless",
+    "issuer": "https://token.actions.githubusercontent.com",
+    "repository": "lance0/prefixd",
+    "workflow": ".github/workflows/release.yml"
+  },
+  "images": {
+    "controller": {
+      "repository": "ghcr.io/lance0/prefixd",
+      "index_digest": "sha256:6bd9cf41ba89910905b4c9284b006c497b821628ad6519585878a6c0d563343d"
+    },
+    "dashboard": {
+      "repository": "ghcr.io/lance0/prefixd-dashboard",
+      "index_digest": "sha256:a47f1a2d044d5763bc1fd7fba72834b0d378f043c53ff5ef9300d63f4409d56f"
+    }
+  },
+  "platforms": [
+    "linux/amd64",
+    "linux/arm64"
+  ],
+  "artifacts": {
+    "prefixd-linux-amd64.tar.gz": "sha256:6bc12562145f6c15d0e4402252adac7b770239d507deb7a5e0b2608ea0365d14",
+    "prefixd-linux-arm64.tar.gz": "sha256:83eea75f64ed0fd7816cb4c7324c40a2b546730295acd4b4dcf3b2d5d7769521",
+    "prefixd-sbom.cdx.json": "sha256:dcd7f7906bd94ad250c31c675238c27af13d223e1e4c0e9263482e352d59155d"
+  },
+  "speaker": {
+    "rustbgpd": {
+      "minimum_version": "0.88.0",
+      "qualified_versions": [
+        "0.88.0"
+      ]
+    }
+  },
+  "upgrades": [
+    {
+      "from": "0.29.1",
+      "guide": "https://github.com/lance0/prefixd/blob/v0.30.0/docs/how-to/upgrading.md#v0291--0300",
+      "migration": {
+        "kind": "one_way",
+        "schema_before": 27,
+        "schema_after": 28
+      }
+    }
+  ]
+}
