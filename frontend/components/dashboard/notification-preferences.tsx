@@ -23,7 +23,7 @@ const EVENT_TYPES = [
   { value: "mitigation.created", label: "Mitigation created or extended", critical: true },
   { value: "mitigation.withdrawn", label: "Mitigation withdrawn", critical: false },
   { value: "mitigation.expired", label: "Mitigation expired", critical: false },
-  { value: "operations.degraded", label: "Operations incident degraded", critical: true },
+  { value: "operations.degraded", label: "Operations incident opened or changed", critical: true },
   { value: "operations.recovered", label: "Operations incident resolved", critical: false },
   { value: "config.reloaded", label: "Connection resync (missed updates)", critical: false },
 ] as const
@@ -129,7 +129,8 @@ export function NotificationPreferencesPanel() {
         <CardHeader>
           <CardTitle>Quiet hours (UTC)</CardTitle>
           <p className="text-xs text-muted-foreground">
-            During quiet hours, only critical events (created or extended) show toasts.
+            During quiet hours, only critical events show toasts: a mitigation created or
+            extended, and an operations incident opened or changed. A muted event never shows.
             These hours stay in UTC regardless of your display timezone.
           </p>
         </CardHeader>

@@ -96,7 +96,25 @@ describe("controller health banner", () => {
       },
     }
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Operations incident open since 2026-12-21T02:00:00Z: pending withdrawals, reconciliation failing.")
+    expect(screen.getByRole("status")).toHaveTextContent(/^Operations incident open since 21 Dec( 2026)? 02:00:00 UTC \(.+ ago\): pending withdrawals, reconciliation failing\.$/)
+  })
+
+  it("keeps an enforcement warning ahead of an open operations incident", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "flowspec_export_unexported", message: "unexported" }]
+    served!.operations = {
+      status: "degraded",
+      incident: {
+        incident_id: "incident-1",
+        pop: "test",
+        causes: ["reconciliation_failing"],
+        opened_at: "2026-12-21T02:00:00Z",
+        updated_at: "2026-12-21T02:01:00Z",
+        resolved_at: null,
+      },
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
   })
 
   it("shows a down router with active rules using its description", async () => {

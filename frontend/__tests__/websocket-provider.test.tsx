@@ -63,6 +63,7 @@ const cacheKeys: Key[] = [
   ["signal-groups", { status: "open" }],
   "scrubber-profiles",
   "scrubber-diversions",
+  "health-detail",
   "notification-preferences",
   "settings",
 ]
@@ -345,7 +346,7 @@ describe("WebSocketProvider server frames", () => {
     act(() => socket.receive({ type: "resync_required" }))
     await settle()
 
-    expect(invalidatedKeys(preferenceReads)).toEqual(cacheKeys.slice(0, 9))
+    expect(invalidatedKeys(preferenceReads)).toEqual(cacheKeys.slice(0, 10))
     const toast = await screen.findByText("Refreshing live data after missed updates")
     expect(toast.closest("[data-sonner-toast]")).toHaveAttribute("data-type", "info")
   })

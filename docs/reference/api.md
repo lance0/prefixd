@@ -3878,9 +3878,11 @@ alert reports a pause that lasts. `paused_by` and `reason` need the Operator
 role.
 
 `operations` is the active enforced controller's operational incident state for
-this POP. `status` is `ok` when evaluated with no open incident, `degraded` with
-an open `incident` (its UUID, POP, active causes and timestamps), `unknown` when
-the bounded read fails or times out, and `not_evaluated` on a standby, in
+this POP. `status` is `ok` when the incident evaluator has completed a step in
+the current fence tenure and no open incident is recorded. It is `degraded`
+with an open `incident` (its UUID, POP, active causes and timestamps). It is
+`unknown` when the bounded read fails or times out, or when the evaluator has
+not yet completed a step in this tenure. It is `not_evaluated` on a standby, in
 dry-run mode, or before the first reconciliation pass of the current tenure.
 `causes` contains `withdrawal_pending`, `speaker_observation` and/or
 `reconciliation_failing`. `unknown` is never reported as `ok`; an incident is
@@ -5265,14 +5267,14 @@ Content-Type: application/json
 }
 ```
 
-Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events (`mitigation.created`) produce toasts. Set both to `null` to disable quiet hours.
+Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events produce toasts: `mitigation.created` and `operations.degraded`. `operations.recovered` obeys quiet hours. A muted event never produces a toast, critical or not. Set both to `null` to disable quiet hours.
 
 **Response:** `200 OK` with no body on success.
 
 **Validation:**
 - `quiet_hours_start` and `quiet_hours_end` must both be present or both be `null` (no half-configured state)
 - `quiet_hours_start`/`quiet_hours_end` must be 0-23 if present
-- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `config.reloaded`, `guardrail.rejected`). `mitigation.escalated` was removed and is refused, alone or mixed, with `400` and `{"errors": ["..."]}` guidance to remove it from `muted_events` while keeping the other mutes and settings. `guardrail.rejected` never fires and the dashboard does not offer it; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
+- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `operations.degraded`, `operations.recovered`, `config.reloaded`, `guardrail.rejected`). `mitigation.escalated` was removed and is refused, alone or mixed, with `400` and `{"errors": ["..."]}` guidance to remove it from `muted_events` while keeping the other mutes and settings. `guardrail.rejected` never fires and the dashboard does not offer it; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
 
 ---
 
