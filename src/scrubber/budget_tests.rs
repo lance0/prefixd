@@ -3,6 +3,7 @@
 use super::*;
 use crate::db::{
     Repository,
+    repository::ACTIVE_FLOWSPEC_QUOTA_READS,
     turn_tests::{lock_waiter, postgres, while_waiting},
 };
 use sqlx::{PgPool, Postgres, Transaction};
@@ -57,6 +58,33 @@ async fn expired<T: std::fmt::Debug>(
     );
     assert!(state.mitigation_lock.try_lock().is_ok());
 }
+
+/// Holds the client clock still, so only `tokio::time::advance` spends a
+/// turn's budget. Without it, host load spends the finishing reserve that a
+/// test claims is left. A parked blocking task stops Tokio from auto-advancing
+/// the paused clock to the next deadline while PostgreSQL answers. Server
+/// limits still run in real time.
+struct Frozen {
+    _release: std::sync::mpsc::Sender<()>,
+}
+
+impl Frozen {
+    fn new() -> Self {
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || parked.recv());
+        tokio::time::pause();
+        Self { _release: release }
+    }
+}
+
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        tokio::time::resume();
+    }
+}
+
+/// Past a phase that leaves the one-second reserve, across Tokio's timer tick.
+const TO_RESERVE: Duration = Duration::from_millis(4005);
 
 async fn arm(state: &AppState) -> Result<()> {
     state.scrubber.arm(state, "a", "fixture-v1", "admin").await
@@ -195,15 +223,17 @@ async fn create_shares_preflight_and_admission_time_and_rolls_back_before_commit
     // Queue the next table lock behind the current SELECT so we can stop at
     // each successive quota read without delays or relying on pool ordering.
     const LOCK: &str = "LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE";
+    // The exact shared quota SQL, so a drifted statement fails the wait.
+    let [customer, pop, global] = ACTIVE_FLOWSPEC_QUOTA_READS;
     for stop in 0..=3 {
         ready(&state).await;
         let mut held = block(&pool, LOCK).await;
         let mut call = std::pin::pin!(create());
         for index in 0..=stop {
             let pattern = match index {
-                0 => "%FROM mitigations WHERE action_type != 'blackhole' AND customer_id%",
-                1 => "%FROM mitigations WHERE action_type != 'blackhole' AND pop%",
-                2 => "%FROM mitigations WHERE action_type != 'blackhole' AND status%",
+                0 => customer,
+                1 => pop,
+                2 => global,
                 _ => AUDIT_INSERT,
             };
             waiting(&pool, call.as_mut(), pattern).await;
@@ -238,37 +268,58 @@ async fn create_shares_preflight_and_admission_time_and_rolls_back_before_commit
 async fn post_admission_inventory_and_safelist_failure_never_authorize_an_add() {
     let (_container, pool) = postgres().await;
     commit::hold_commits(&pool, "INSERT", "pending").await;
-    for (host, table, pattern) in [
-        (20, INVENTORY, LIST),
-        (21, SAFELIST, "SELECT prefix, added_at%FROM safelist"),
+    // The last case spends the latch's reserve too, as host load can.
+    for (host, table, pattern, overrun) in [
+        (20, INVENTORY, LIST, Duration::ZERO),
+        (
+            21,
+            SAFELIST,
+            "SELECT prefix, added_at%FROM safelist",
+            Duration::ZERO,
+        ),
+        (22, INVENTORY, LIST, Duration::from_secs(1)),
     ] {
         let (state, fake) = setup(&pool).await;
         let request = confirmed(&state, "a", host).await;
         let held = commit::hold(&pool).await;
+        let frozen = Frozen::new();
         let mut call = std::pin::pin!(state.scrubber.create(&state, &request, "admin"));
         waiting(&pool, call.as_mut(), "COMMIT%").await;
         // The post-commit reads cannot start until we poll the caller again.
         held.rollback().await.unwrap();
         let blocker = block(&pool, table).await;
         waiting(&pool, call.as_mut(), pattern).await;
-        commit::skip(4).await;
-        // Poll with the blocker held to deliver the read timeout. Either
-        // cleanup or the latch write can still be pending at this point.
-        assert!(poll!(&mut call).is_pending());
+        tokio::time::advance(TO_RESERVE + overrun).await;
+        // The read is past its deadline whether or not it returns now. Release
+        // the lock first so the latch never waits behind it.
         blocker.rollback().await.unwrap();
         assert!(matches!(
             call.await,
             Err(PrefixdError::DatabaseBudgetExceeded)
         ));
+        drop(frozen);
         assert_eq!(fake.writes.load(SeqCst), 0);
         assert_eq!(fake.reads.load(SeqCst), 0);
         assert!(!state.scrubber.profiles().await["a"].armed);
-        let rows = state.repo.list_diversions(POP).await.unwrap();
-        assert!(
-            rows.iter()
-                .any(|row| row.victim() == format!("203.0.113.{host}")
-                    && row.status == DiversionStatus::Withdrawing)
-        );
+        let victim = format!("203.0.113.{host}");
+        let status = async || {
+            let rows = state.repo.list_diversions(POP).await.unwrap();
+            rows.into_iter()
+                .find(|row| row.victim() == victim)
+                .unwrap()
+                .status
+        };
+        if overrun.is_zero() {
+            assert_eq!(status().await, DiversionStatus::Withdrawing);
+        } else {
+            // A latch save that missed its reserve leaves the admitted row
+            // pending, with the profile latched in memory. The next pass
+            // withdraws it and adds nothing.
+            assert_eq!(status().await, DiversionStatus::Pending);
+            pass(&state).await.unwrap();
+            assert_eq!(status().await, DiversionStatus::Withdrawing);
+        }
+        assert!(fake.added.lock().unwrap().is_empty());
     }
 }
 
@@ -288,15 +339,17 @@ async fn a_window_save_cannot_spend_the_latch_reserve() {
     .await
     .unwrap();
     let blocker = commit::hold(&pool).await;
+    let frozen = Frozen::new();
     let mut call = std::pin::pin!(state.scrubber.create(&state, &request, "admin"));
     waiting(&pool, call.as_mut(), "UPDATE scrubber_diversions%").await;
-    commit::skip(4).await;
-    assert!(poll!(&mut call).is_pending());
+    tokio::time::advance(TO_RESERVE).await;
+    // The window save is past its deadline whether or not its UPDATE returns.
     blocker.rollback().await.unwrap();
     assert!(matches!(
         call.await,
         Err(PrefixdError::DatabaseBudgetExceeded)
     ));
+    drop(frozen);
     assert!(fake.added.lock().unwrap().is_empty());
     let rows = state.repo.list_diversions(POP).await.unwrap();
     assert_eq!(rows[0].status, DiversionStatus::Withdrawing);
@@ -333,17 +386,19 @@ async fn a_slow_withdrawal_commit_leaves_the_terminal_save_its_reserve() {
     // The retry commits the original intent again before the final delete.
     commit::hold_commits(&pool, "UPDATE", "withdrawing").await;
     let barrier = commit::hold(&pool).await;
+    let frozen = Frozen::new();
     let mut call = std::pin::pin!(withdraw());
     waiting(&pool, call.as_mut(), "COMMIT%").await;
-    commit::skip(6).await;
+    tokio::time::advance(Duration::from_secs(6)).await;
     barrier.rollback().await.unwrap();
     // With the caller still unpolled, the next audit can only be Withdrawn.
     let audit = block(&pool, AUDIT).await;
     waiting(&pool, call.as_mut(), AUDIT_INSERT).await;
-    commit::skip(4).await;
+    tokio::time::advance(Duration::from_secs(4)).await;
     assert!(poll!(&mut call).is_pending());
     audit.rollback().await.unwrap();
     assert_eq!(call.await.unwrap().status, DiversionStatus::Withdrawn);
+    drop(frozen);
     let saved = state.repo.get_diversion(row.id).await.unwrap().unwrap();
     assert_eq!(saved.status, DiversionStatus::Withdrawn);
 }
@@ -383,7 +438,7 @@ async fn withdraw_timeout_is_redacted_and_a_paired_delete_needs_committed_intent
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-        serde_json::json!({"code":"internal_error","error":"scrubber operation could not be confirmed"})
+        serde_json::json!({"code":"mutation_outcome_unknown","error":"scrubber operation could not be confirmed"})
     );
     assert!(state.mitigation_lock.try_lock().is_ok());
     held.rollback().await.unwrap();

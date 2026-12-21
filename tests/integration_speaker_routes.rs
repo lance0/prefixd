@@ -8,6 +8,7 @@ use prefixd::{
     AppState,
     api::create_test_router,
     bgp::{FlowSpecAnnouncer, FlowSpecReader, FlowSpecWriter, PeerObserver, PeerStatus},
+    clock::{Clock, ManualClock},
     config::{AuthMode, OperationMode},
     db::{MockRepository, RepositoryTrait},
     domain::{
@@ -28,6 +29,7 @@ struct InventorySpeaker {
     // Empty, populated, failed, unsupported or never answering.
     mode: AtomicUsize,
     reads: AtomicUsize,
+    clock: Arc<ManualClock>,
 }
 
 impl InventorySpeaker {
@@ -36,6 +38,7 @@ impl InventorySpeaker {
             backend,
             mode: AtomicUsize::new(mode),
             reads: AtomicUsize::new(0),
+            clock: Arc::new(ManualClock::new(chrono::Utc::now())),
         })
     }
 }
@@ -77,6 +80,7 @@ impl PeerObserver for InventorySpeaker {
 impl FlowSpecReader for InventorySpeaker {
     async fn list_active(&self) -> Result<Vec<FlowSpecRule>> {
         self.reads.fetch_add(1, SeqCst);
+        self.clock.advance(chrono::Duration::seconds(1));
         match self.mode.load(SeqCst) {
             0 => Ok(vec![]),
             1 => Ok(rules()),
@@ -221,11 +225,20 @@ async fn route_inventory_distinguishes_unsupported_failed_empty_and_populated() 
             }
             2 | 3 => {
                 assert!(json.get("routes").is_none());
+                assert_eq!(
+                    json["code"],
+                    if mode == 3 {
+                        "speaker_observation_unsupported"
+                    } else {
+                        "speaker_observation_failed"
+                    }
+                );
                 assert!(json["error"].as_str().unwrap().contains(if mode == 3 {
                     "unsupported"
                 } else {
                     "failed"
                 }));
+                assert!(!json.to_string().contains("upstream-secret-diagnostic"));
             }
             _ => unreachable!(),
         }
@@ -256,6 +269,7 @@ async fn a_speaker_that_never_answers_fails_the_read_within_the_interactive_dead
     assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
     let json = body(response).await;
     assert!(json.get("routes").is_none(), "{json}");
+    assert_eq!(json["code"], "speaker_observation_failed");
     let error = json["error"].as_str().unwrap();
     assert!(error.contains("failed"), "{error}");
     assert!(error.contains("did not answer within 3 s"), "{error}");
@@ -270,7 +284,9 @@ async fn local_inventory_scope_is_explicit_and_reads_work_unbound_in_standby_and
     ] {
         for mode in [OperationMode::DryRun, OperationMode::Enforced] {
             let speaker = InventorySpeaker::new(backend, 1);
-            let mut state = state(speaker);
+            let clock = speaker.clock.clone();
+            let mut state = state(speaker).with_clock(clock.clone()).unwrap();
+            let started = clock.now();
             Arc::get_mut(&mut state).unwrap().settings.mode = mode;
             let state = state
                 .with_fence(Arc::new(prefixd::fence::ControllerFence::new(false)))
@@ -287,6 +303,13 @@ async fn local_inventory_scope_is_explicit_and_reads_work_unbound_in_standby_and
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let json = body(response).await;
+            let read_at = json["read_at"]
+                .as_str()
+                .expect("required read_at")
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap();
+            assert_eq!(read_at, started);
+            assert!(read_at < clock.now(), "the read took one simulated second");
             assert_eq!(json["backend"], backend);
             assert_eq!(json["observation_scope"], scope);
             assert_eq!(json["routes"], serde_json::to_value(rules()).unwrap());
@@ -383,6 +406,15 @@ fn openapi_documents_read_scope_and_failure_outcomes() {
             .as_str()
             .unwrap()
             .contains("Authenticated")
+    );
+    let inventory = &spec["components"]["schemas"]["SpeakerRoutesResponse"];
+    assert_eq!(inventory["properties"]["read_at"]["format"], "date-time");
+    assert!(
+        inventory["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|field| field == "read_at")
     );
     let properties = &spec["components"]["schemas"]["FlowSpecNlri"]["properties"];
     for field in [

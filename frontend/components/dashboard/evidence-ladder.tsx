@@ -31,14 +31,25 @@ export type SpeakerInventoryEvidence =
   | { state: "error" }
   | {
       state: "ready"
+      read_at: string
       observation_scope: SpeakerRoutesResponse["observation_scope"]
       routes: LocalFlowSpecRule[]
       /** Whether this read was sent after the client first saw the row's current version. */
-      covers?: (mitigation: Mitigation) => boolean
+      covers: (mitigation: Mitigation) => boolean
     }
 
 export const ROUTER_CAVEAT = "active intent; not confirmed by the router"
 export const DRY_RUN_NOTE = "dry run; nothing sent"
+
+/**
+ * How long after `created_at` a speaker read may still miss a new rule.
+ * Admission stamps `created_at`, then commits within the five-second turn
+ * database budget (ADR 038), then makes one announcement attempt bounded by
+ * `GUARDED_RPC_DEADLINE` in `src/bgp/announcer.rs` (3 s). The API exposes
+ * neither. COMMIT itself is not time-bounded, so a slower commit can still
+ * show Failed until the next read.
+ */
+const ANNOUNCEMENT_IN_FLIGHT_MS = 8_000
 
 /** Shared speaker inventory poll for ladder views; slower than the inventory page. */
 export const LADDER_SPEAKER_REFRESH_MS = 30_000
@@ -55,10 +66,13 @@ export function mitigationRouterNote(mitigation: Pick<Mitigation, "status" | "or
   return mitigation.origin_mode === "dry-run" ? DRY_RUN_NOTE : null
 }
 
-export function speakerInventoryFromQuery(query: {
-  data?: SpeakerRoutesResponse
-  error?: Error | null
-}): SpeakerInventoryEvidence {
+export function speakerInventoryFromQuery(
+  query: {
+    data?: SpeakerRoutesResponse
+    error?: Error | null
+  },
+  covers: (mitigation: Mitigation) => boolean,
+): SpeakerInventoryEvidence {
   if (query.error) {
     return query.error.message.startsWith("API error 501:") ? { state: "unsupported" } : { state: "error" }
   }
@@ -67,8 +81,10 @@ export function speakerInventoryFromQuery(query: {
 
   return {
     state: "ready",
+    read_at: query.data.read_at,
     observation_scope: query.data.observation_scope,
     routes: query.data.routes,
+    covers,
   }
 }
 
@@ -105,22 +121,15 @@ export function useLadderSpeakerEvidence(rows: Mitigation[] | undefined): Ladder
     void mutate()
   }, [versions, seenAt, mutate])
 
-  const speaker = speakerInventoryFromQuery(query)
   const requestedAt = query.data?.requestedAt
 
-  if (speaker.state !== "ready" || requestedAt === undefined) return { speaker, controllerPop }
+  const speaker = speakerInventoryFromQuery(query, (mitigation) => {
+    const seen = seenAt.get(rowVersion(mitigation))
 
-  return {
-    speaker: {
-      ...speaker,
-      covers: (mitigation) => {
-        const seen = seenAt.get(rowVersion(mitigation))
+    return requestedAt !== undefined && seen !== undefined && requestedAt > seen
+  })
 
-        return seen !== undefined && requestedAt > seen
-      },
-    },
-    controllerPop,
-  }
+  return { speaker, controllerPop }
 }
 
 const STATE_LABEL: Record<EvidenceState, string> = {
@@ -296,7 +305,8 @@ const OWNER_NOT_CHECKED = "a rule with the same match and action is present (own
 type InventoryComparison =
   | { kind: "skip"; state: EvidenceState; detail: string }
   | { kind: "loading" | "unsupported" | "error" | "stale" }
-  | { kind: "match" | "miss"; scope: SpeakerRoutesResponse["observation_scope"] }
+  | { kind: "match"; scope: SpeakerRoutesResponse["observation_scope"] }
+  | { kind: "miss"; readAt: string }
 
 /**
  * The speaker inventory is this controller's speaker. Compare it only with live
@@ -341,12 +351,11 @@ function compareWithInventory(
 
   if (speaker.state !== "ready") return { kind: speaker.state }
 
-  if (speaker.covers && !speaker.covers(mitigation)) return { kind: "stale" }
+  if (!speaker.covers(mitigation)) return { kind: "stale" }
 
-  return {
-    kind: speaker.routes.some((rule) => speakerRuleMatchesMitigation(rule, mitigation)) ? "match" : "miss",
-    scope: speaker.observation_scope,
-  }
+  return speaker.routes.some((rule) => speakerRuleMatchesMitigation(rule, mitigation))
+    ? { kind: "match", scope: speaker.observation_scope }
+    : { kind: "miss", readAt: speaker.read_at }
 }
 
 function intentRung(mitigation: Mitigation): EvidenceRung {
@@ -468,8 +477,18 @@ function observedRung(
           state: "confirmed",
           detail: `In ${OBSERVATION_SCOPE_LABEL[comparison.scope]}, ${OWNER_NOT_CHECKED}. A local speaker observation does not prove export or router enforcement.`,
         }
-      case "miss":
+      case "miss": {
+        // Both stamps come from the controller. A render tick is not a new read.
+        // Every in-flight announcement creates its row, and a TTL extension
+        // moves `updated_at` without announcing, so time from `created_at`.
+        const elapsed = Date.parse(comparison.readAt) - Date.parse(mitigation.created_at)
+
+        if (elapsed >= 0 && elapsed < ANNOUNCEMENT_IN_FLIGHT_MS) {
+          return { ...base, state: "not_yet", detail: "The announcement may have been in flight at the last speaker read. Waiting for the next read." }
+        }
+
         return { ...base, state: "failed", detail: "Not present in the speaker's complete local FlowSpec inventory." }
+      }
     }
   }
 

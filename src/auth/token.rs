@@ -269,15 +269,21 @@ pub fn use_due(token: &ApiToken, now: DateTime<Utc>) -> bool {
 }
 
 /// Tokens whose use stamp is in flight in this process.
-static STAMPING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Uuid>>> =
+type StampSet = std::collections::HashSet<Uuid>;
+static STAMPING: std::sync::LazyLock<std::sync::Mutex<StampSet>> =
     std::sync::LazyLock::new(Default::default);
+
+fn stamps(set: &std::sync::Mutex<StampSet>) -> std::sync::MutexGuard<'_, StampSet> {
+    set.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// The right to stamp one token. Dropping it lets the next due request stamp.
 pub struct StampClaim(Uuid);
 
 impl Drop for StampClaim {
     fn drop(&mut self) {
-        STAMPING.lock().unwrap().remove(&self.0);
+        stamps(&STAMPING).remove(&self.0);
     }
 }
 
@@ -286,7 +292,7 @@ impl Drop for StampClaim {
 /// request, so stamps cannot fill the pool that credential reads need.
 pub fn claim_stamp(token_id: Uuid) -> Option<StampClaim> {
     // Release the lock before building a claim: dropping one locks again.
-    let claimed = STAMPING.lock().unwrap().insert(token_id);
+    let claimed = stamps(&STAMPING).insert(token_id);
     claimed.then(|| StampClaim(token_id))
 }
 
@@ -338,7 +344,11 @@ pub async fn record_use(
         .touch_api_token(token_id, now, now - last_used_interval())
         .await
     {
-        tracing::warn!(token = %name, error = %error, "failed to record API token use");
+        tracing::warn!(
+            token = %name,
+            sqlstate = error.sqlstate().as_deref(),
+            "failed to record API token use"
+        );
     }
 }
 
@@ -347,6 +357,19 @@ mod tests {
     use super::*;
     use crate::db::MockRepository;
     use std::sync::atomic::Ordering::SeqCst;
+
+    #[test]
+    fn stamp_claims_survive_poison_without_losing_inflight_tokens() {
+        let id = Uuid::new_v4();
+        let set = std::sync::Mutex::new(StampSet::from([id]));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = stamps(&set);
+            panic!("poison the isolated stamp set");
+        });
+        assert!(!stamps(&set).insert(id));
+        assert!(stamps(&set).remove(&id));
+        assert!(stamps(&set).insert(id));
+    }
 
     fn request(name: &str, scope: TokenScope, source: Option<&str>) -> NewToken {
         NewToken {

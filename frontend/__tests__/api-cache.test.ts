@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { serverErrors } from "@/lib/api"
 
 beforeEach(() => {
   vi.resetModules()
@@ -34,6 +35,13 @@ describe("GET request cache", () => {
     fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ status: "fresh" })))
     await expect(getHealth()).resolves.toEqual({ status: "fresh" })
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it("reads validation errors from details.errors and keeps the error message fallback", () => {
+    expect(serverErrors('API error 400: {"code":"validation_failed","error":"invalid config","details":{"errors":["field a","field b"]}}'))
+      .toEqual(["field a", "field b"])
+    expect(serverErrors('API error 400: {"code":"not_found","error":"missing"}')).toEqual(["missing"])
+    expect(serverErrors("API error 400: plain text")).toEqual(["API error 400: plain text"])
   })
 
   it.each([401, 403, 500, 503, "offline"] as const)("returns handled %s failures to every caller and permits retry", async (failure) => {

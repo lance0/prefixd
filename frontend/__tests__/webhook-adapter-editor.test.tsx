@@ -44,7 +44,7 @@ describe("webhook adapter editor", () => {
   })
 
   it("keeps the editor open with the controller's 400 reasons", async () => {
-    controller.route("PUT", "/v1/config/correlation", () => json({ errors: [refusal] }, 400))
+    controller.route("PUT", "/v1/config/correlation", () => json({ code: "validation_failed", error: "invalid correlation config", details: { errors: [refusal] } }, 400))
     const dialog = await draft()
     fireEvent.change(dialog.getByRole("textbox", { name: "Secret env var" }), { target: { value: "PREFIXD_WEBHOOK_RADWARE_SECRET" } })
     fireEvent.click(dialog.getByRole("button", { name: "Save" }))

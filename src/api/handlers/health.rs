@@ -1,4 +1,5 @@
-use axum::{Json, extract::State, http::StatusCode, response::IntoResponse};
+use crate::api::error::Json;
+use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use serde::Serialize;
 use std::sync::Arc;
 use utoipa::ToSchema;
@@ -6,6 +7,9 @@ use utoipa::ToSchema;
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::require_auth;
+use crate::error::ApiErrorCode;
+
+use super::ErrorResponse;
 
 #[derive(Serialize, ToSchema)]
 pub struct PublicHealthResponse {
@@ -515,6 +519,9 @@ pub enum ReadinessStatus {
 #[derive(Serialize, ToSchema)]
 pub struct ReadinessResponse {
     status: ReadinessStatus,
+    /// Present on a 503: why this controller is not ready.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<ApiErrorCode>,
 }
 
 /// Public readiness: route detectors and load balancers only to the controller
@@ -536,12 +543,15 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     } else {
         ReadinessStatus::Ready
     };
-    let code = if status == ReadinessStatus::Ready {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
+    let (http_status, code) = match status {
+        ReadinessStatus::Ready => (StatusCode::OK, None),
+        ReadinessStatus::Standby => (StatusCode::SERVICE_UNAVAILABLE, Some(ApiErrorCode::Standby)),
+        ReadinessStatus::Draining => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(ApiErrorCode::ShuttingDown),
+        ),
     };
-    (code, Json(ReadinessResponse { status }))
+    (http_status, Json(ReadinessResponse { status, code }))
 }
 
 /// Authenticated health detail: full operational status
@@ -551,7 +561,7 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     tag = "health",
     responses(
         (status = 200, description = "Detailed health status", body = HealthResponse),
-        (status = 503, description = "Health request deadline or credential store unavailable")
+        (status = 503, description = "Health request deadline or credential store unavailable", body = ErrorResponse)
     )
 )]
 pub async fn health_detail(

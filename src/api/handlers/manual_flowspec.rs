@@ -1,7 +1,7 @@
 //! Side-effect-free manual FlowSpec preparation shared by creation and preview.
 
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -19,7 +19,7 @@ use crate::domain::{
     ActionParams, ActionType, AttackVector, FlowSpecAction, FlowSpecNlri, MatchCriteria,
     Mitigation, MitigationIntent, MitigationRoute, OperatorRole, find_mitigation_owner,
 };
-use crate::error::PrefixdError;
+use crate::error::{ApiErrorCode, PrefixdError};
 use crate::guardrails::Guardrails;
 
 use super::{
@@ -83,6 +83,9 @@ pub struct FlowSpecAdmissionPreview {
     /// Present after input and inventory preparation, even if admission is refused.
     pub candidate: Option<FlowSpecAdmissionCandidate>,
     pub failed_check: Option<FlowSpecAdmissionCheck>,
+    /// Stable code for a refused or unavailable outcome; absent when admissible.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<ApiErrorCode>,
     /// Safe refusal detail or a bounded unavailable message; never database diagnostics.
     pub reason: Option<String>,
     /// Present when a single destination address belongs to no inventory customer.
@@ -99,6 +102,24 @@ pub(super) struct AdmissionFailure {
 impl AdmissionFailure {
     fn at(check: FlowSpecAdmissionCheck) -> impl FnOnce(PrefixdError) -> Self {
         move |error| Self { check, error }
+    }
+
+    /// A client refusal keeps its typed cause and status. Any other failure is
+    /// the preview's unavailable outcome, never a safe or empty inventory.
+    fn preview_outcome(&self) -> (StatusCode, FlowSpecAdmissionOutcome, ApiErrorCode) {
+        if self.error.status_code().is_client_error() {
+            (
+                self.error.status_code(),
+                FlowSpecAdmissionOutcome::Refused,
+                self.error.code(),
+            )
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                FlowSpecAdmissionOutcome::Unavailable,
+                ApiErrorCode::LookupUnavailable,
+            )
+        }
     }
 }
 
@@ -521,30 +542,37 @@ pub async fn preview_manual_flowspec(
             error: PrefixdError::Internal("admission preview timed out".into()),
         })
     });
-    let (status, outcome, failed_check, reason) = match result {
+    let (status, outcome, failed_check, reason, code) = match result {
         Ok(()) => (
             StatusCode::OK,
             FlowSpecAdmissionOutcome::Admissible,
             None,
             None,
+            None,
         ),
-        Err(failure) if failure.error.status_code().is_client_error() => (
-            failure.error.status_code(),
-            FlowSpecAdmissionOutcome::Refused,
-            Some(failure.check),
-            Some(failure.error.public_message()),
-        ),
+        Err(failure) if failure.error.status_code().is_client_error() => {
+            let (status, outcome, code) = failure.preview_outcome();
+            (
+                status,
+                outcome,
+                Some(failure.check),
+                Some(failure.error.public_message()),
+                Some(code),
+            )
+        }
         Err(failure) => {
             super::log_database_error(&failure.error, "manual FlowSpec preview");
+            let (status, outcome, code) = failure.preview_outcome();
             (
-                StatusCode::SERVICE_UNAVAILABLE,
-                FlowSpecAdmissionOutcome::Unavailable,
+                status,
+                outcome,
                 Some(failure.check),
                 Some(if matches!(failure.check, FlowSpecAdmissionCheck::Timeout) {
                     "Admission check timed out after five seconds. No intent was saved; retry the check."
                 } else {
                     "Admission safety checks are unavailable. No intent was saved; retry the check."
                 }.into()),
+                Some(code),
             )
         }
     };
@@ -557,6 +585,7 @@ pub async fn preview_manual_flowspec(
             speaker_state: "unobserved".into(),
             candidate,
             failed_check,
+            code,
             reason,
             warning,
         }),
@@ -849,6 +878,123 @@ mod tests {
         json!({"victim_ip": target, "protocol": "udp", "dst_ports": [443], "action": "discard", "ttl_seconds": 300, "reason": "operator preview"})
     }
 
+    #[test]
+    fn preview_codes_follow_typed_causes_including_unavailable() {
+        use crate::error::{ConflictCause, GuardrailError};
+
+        for (error, status, outcome, code) in [
+            (
+                PrefixdError::InvalidRequest("invalid input".into()),
+                StatusCode::BAD_REQUEST,
+                "refused",
+                "validation_failed",
+            ),
+            (
+                PrefixdError::conflict(ConflictCause::ActiveMitigation, "active owner"),
+                StatusCode::CONFLICT,
+                "refused",
+                "conflict_active_mitigation",
+            ),
+            (
+                PrefixdError::PendingWithdrawal {
+                    route: "FlowSpec rule",
+                },
+                StatusCode::CONFLICT,
+                "refused",
+                "conflict_pending_withdrawal",
+            ),
+            (
+                PrefixdError::GuardrailViolation(GuardrailError::PrefixLengthViolation {
+                    len: 22,
+                    min: 32,
+                    max: 32,
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                "prefix_length_violation",
+            ),
+            (
+                PrefixdError::GuardrailViolation(GuardrailError::Safelisted {
+                    ip: "203.0.113.10".into(),
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                "safelisted",
+            ),
+            (
+                PrefixdError::GuardrailViolation(GuardrailError::TtlOutOfBounds {
+                    ttl: 1,
+                    min: 60,
+                    max: 3600,
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                "ttl_out_of_bounds",
+            ),
+            (
+                PrefixdError::GuardrailViolation(GuardrailError::LifetimeCapExceeded {
+                    max_seconds: 60,
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                "lifetime_cap_exceeded",
+            ),
+            (
+                PrefixdError::GuardrailViolation(GuardrailError::QuotaExceeded {
+                    quota_type: "customer".into(),
+                    current: 1,
+                    max: 1,
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                "quota_exceeded",
+            ),
+            (
+                PrefixdError::GuardrailViolation(GuardrailError::NewMitigationRateExceeded {
+                    current: 1,
+                    max: 0,
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                "new_mitigation_rate_exceeded",
+            ),
+            (
+                PrefixdError::Database(sqlx::Error::Protocol("sensitive driver text".into())),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "lookup_unavailable",
+            ),
+            (
+                PrefixdError::Internal("admission preview timed out".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "lookup_unavailable",
+            ),
+            (
+                PrefixdError::StorageUnavailable,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "lookup_unavailable",
+            ),
+        ] {
+            let failure = AdmissionFailure {
+                check: FlowSpecAdmissionCheck::Guardrails,
+                error,
+            };
+            let (actual_status, actual_outcome, actual_code) = failure.preview_outcome();
+            assert_eq!(actual_status, status, "{actual_code:?}");
+            assert_eq!(
+                serde_json::to_value(actual_outcome).unwrap(),
+                json!(outcome)
+            );
+            assert_eq!(serde_json::to_value(actual_code).unwrap(), json!(code));
+            assert!(
+                actual_code.allows_status(actual_status),
+                "{actual_status} -> {actual_code:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn destination_port_repeats_count_once_in_preview_and_creation() {
         let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
@@ -925,6 +1071,7 @@ mod tests {
         .expect("preview must time out while inventory preparation is blocked");
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(result["outcome"], "unavailable");
+        assert_eq!(result["code"], "lookup_unavailable");
         assert_eq!(result["failed_check"], "timeout");
         assert!(result["candidate"].is_null());
         assert!(result["reason"].as_str().unwrap().contains("timed out"));
@@ -990,6 +1137,7 @@ mod tests {
             let (status, preview) = fixture.post("/v1/mitigations/preview", body).await;
             assert_eq!(status, StatusCode::OK, "{preview}");
             assert_eq!(preview["outcome"], "admissible");
+            assert!(preview.get("code").is_none(), "{preview}");
             assert_eq!(preview["speaker_state"], "unobserved");
             assert_eq!(preview["mode"], "dry-run");
             fixture.assert_no_mutations().await;
@@ -1099,14 +1247,49 @@ mod tests {
 
     #[tokio::test]
     async fn preview_refusals_preserve_candidates_and_never_mutate() {
-        for (kind, expected_status, check) in [
-            ("prefix", StatusCode::UNPROCESSABLE_ENTITY, "guardrails"),
-            ("safelist", StatusCode::UNPROCESSABLE_ENTITY, "guardrails"),
-            ("ttl", StatusCode::UNPROCESSABLE_ENTITY, "guardrails"),
-            ("quota", StatusCode::UNPROCESSABLE_ENTITY, "guardrails"),
-            ("rate", StatusCode::UNPROCESSABLE_ENTITY, "creation_rate"),
-            ("capability", StatusCode::BAD_REQUEST, "capability"),
-            ("cap", StatusCode::UNPROCESSABLE_ENTITY, "lifetime"),
+        for (kind, expected_status, check, expected_code) in [
+            (
+                "prefix",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "guardrails",
+                "prefix_length_violation",
+            ),
+            (
+                "safelist",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "guardrails",
+                "safelisted",
+            ),
+            (
+                "ttl",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "guardrails",
+                "ttl_out_of_bounds",
+            ),
+            (
+                "quota",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "guardrails",
+                "quota_exceeded",
+            ),
+            (
+                "rate",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "creation_rate",
+                "new_mitigation_rate_exceeded",
+            ),
+            (
+                "capability",
+                StatusCode::BAD_REQUEST,
+                "capability",
+                "validation_failed",
+            ),
+            (
+                "cap",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "lifetime",
+                "ttl_out_of_bounds",
+            ),
         ] {
             let mut settings = Fixture::settings();
             let mut body = request("203.0.112.0/22");
@@ -1133,6 +1316,7 @@ mod tests {
             let (status, preview) = fixture.post("/v1/mitigations/preview", &body).await;
             assert_eq!(status, expected_status, "{kind}: {preview}");
             assert_eq!(preview["outcome"], "refused");
+            assert_eq!(preview["code"], expected_code, "{kind}: {preview}");
             assert_eq!(preview["failed_check"], check);
             assert_eq!(
                 preview["candidate"]["scope"]["dst_prefix"],
@@ -1159,6 +1343,7 @@ mod tests {
                 .await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{preview}");
             assert_eq!(preview["outcome"], "unavailable");
+            assert_eq!(preview["code"], "lookup_unavailable", "{preview}");
             assert_eq!(
                 preview["candidate"]["scope"]["dst_prefix"],
                 "203.0.112.0/22"
@@ -1304,6 +1489,7 @@ mod tests {
         fixture.repo.update_mitigation(&mitigation).await.unwrap();
         let (status, preview) = fixture.post("/v1/mitigations/preview", &body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{preview}");
+        assert_eq!(preview["code"], "conflict_pending_withdrawal", "{preview}");
         assert_eq!(preview["failed_check"], "ownership");
         assert!(
             preview["reason"]
@@ -1348,13 +1534,16 @@ mod tests {
                 .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{target}: {preview}");
             assert_eq!(preview["outcome"], "refused");
+            assert_eq!(preview["code"], "validation_failed", "{target}: {preview}");
             fixture.assert_no_mutations().await;
         }
         let fixture = Fixture::new(Fixture::settings(), FlowSpecMatchSupport::ALL);
         let mut blackhole = request("203.0.113.10");
         blackhole["action"] = json!("blackhole");
-        let (status, _) = fixture.post("/v1/mitigations/preview", &blackhole).await;
+        let (status, preview) = fixture.post("/v1/mitigations/preview", &blackhole).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(preview["outcome"], "refused");
+        assert_eq!(preview["code"], "validation_failed", "{preview}");
         fixture.assert_no_mutations().await;
     }
 

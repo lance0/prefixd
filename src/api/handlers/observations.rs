@@ -1,5 +1,5 @@
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::IntoResponse,
@@ -15,7 +15,7 @@ use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::api::auth::{require_auth, require_role};
 use crate::db::ListParams;
-use crate::error::PrefixdError;
+use crate::error::{ApiErrorCode, PrefixdError};
 
 use super::{
     AppError, ErrorResponse, LimitQuery, MitigationResponse, clamp_limit, decode_list_cursor,
@@ -407,6 +407,14 @@ pub struct IncidentReportQuery {
     ip: Option<String>,
 }
 
+fn incident_report_internal(error: PrefixdError) -> axum::response::Response {
+    super::log_server_error(&error, "incident report");
+    crate::api::error::error_response(
+        ApiErrorCode::InternalError,
+        "internal error: incident report could not be generated",
+    )
+}
+
 /// Generate a markdown incident report for a given IP or mitigation
 #[utoipa::path(
     get,
@@ -418,9 +426,11 @@ pub struct IncidentReportQuery {
     ),
     responses(
         (status = 200, description = "Markdown incident report", content_type = "text/markdown"),
-        (status = 400, description = "Bad request — must provide exactly one of mitigation_id or ip"),
-        (status = 401, description = "Not authenticated"),
-        (status = 404, description = "Mitigation not found")
+        (status = 400, description = "Invalid report target", body = super::ErrorResponse),
+        (status = 401, description = "Not authenticated", body = super::ErrorResponse),
+        (status = 403, description = "Not authorized", body = super::ErrorResponse),
+        (status = 404, description = "Mitigation not found", body = super::ErrorResponse),
+        (status = 500, description = "Report unavailable", body = super::ErrorResponse)
     )
 )]
 pub async fn generate_incident_report(
@@ -429,7 +439,7 @@ pub async fn generate_incident_report(
     Query(query): Query<IncidentReportQuery>,
 ) -> impl IntoResponse {
     if let Err(status) = require_auth(&principal) {
-        return (status, HeaderMap::new(), String::new()).into_response();
+        return AppError(super::auth_status_error(status)).into_response();
     }
 
     // Require exactly one of mitigation_id or ip
@@ -437,12 +447,17 @@ pub async fn generate_incident_report(
         (Some(mid), None) => {
             let mitigation = match state.repo.get_mitigation(mid).await {
                 Ok(Some(m)) => m,
-                Ok(None) => return StatusCode::NOT_FOUND.into_response(),
-                Err(error) => return super::internal_error(error).into_response(),
+                Ok(None) => {
+                    return AppError(PrefixdError::MitigationNotFound(mid)).into_response();
+                }
+                Err(error) => return incident_report_internal(error),
             };
             // Source-only VPN rules have no destination target to report on.
             if mitigation.match_criteria.dst_prefix.is_empty() {
-                return StatusCode::BAD_REQUEST.into_response();
+                return AppError(PrefixdError::InvalidRequest(
+                    "source-only mitigation has no destination for an incident report".into(),
+                ))
+                .into_response();
             }
             (
                 mitigation.victim_ip,
@@ -453,15 +468,27 @@ pub async fn generate_incident_report(
             // History lookups match every spelling; report the canonical one.
             match validate_ip(ip_str) {
                 Ok(address) => (address.to_canonical().to_string(), None),
-                Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+                Err(_) => {
+                    return AppError(PrefixdError::InvalidRequest(
+                        "ip must be a bare host IP address; use mitigation_id for a CIDR".into(),
+                    ))
+                    .into_response();
+                }
             }
         }
-        _ => return StatusCode::BAD_REQUEST.into_response(),
+        _ => {
+            return AppError(PrefixdError::InvalidRequest(
+                "provide exactly one of mitigation_id or ip".into(),
+            ))
+            .into_response();
+        }
     };
 
     let is_cidr = ip.contains('/');
     if (is_cidr && ip.parse::<ipnet::IpNet>().is_err()) || (!is_cidr && validate_ip(&ip).is_err()) {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        return incident_report_internal(PrefixdError::Internal(
+            "stored incident report destination could not be parsed".into(),
+        ));
     }
 
     // CIDRs select exact stored targets. Detector events remain host-only; do not
@@ -469,7 +496,7 @@ pub async fn generate_incident_report(
     let (events, mitigations) = if is_cidr {
         match state.repo.list_mitigations_by_ip(&ip, 100).await {
             Ok(mitigations) => (Vec::new(), mitigations),
-            Err(error) => return super::internal_error(error).into_response(),
+            Err(error) => return incident_report_internal(error),
         }
     } else {
         match tokio::try_join!(
@@ -477,7 +504,7 @@ pub async fn generate_incident_report(
             state.repo.list_mitigations_by_ip(&ip, 100),
         ) {
             Ok(data) => data,
-            Err(error) => return super::internal_error(error).into_response(),
+            Err(error) => return incident_report_internal(error),
         }
     };
 
@@ -500,7 +527,7 @@ pub async fn generate_incident_report(
     };
     let all_audit = match state.repo.list_audit(&audit_params).await {
         Ok(entries) => entries,
-        Err(error) => return super::internal_error(error).into_response(),
+        Err(error) => return incident_report_internal(error),
     };
 
     // Build set of relevant IDs (mitigation IDs + event IDs) for filtering audit

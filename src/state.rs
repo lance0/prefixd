@@ -571,7 +571,8 @@ mod tests {
 
     #[tokio::test]
     async fn alerting_put_keeps_alerting_order_map() {
-        use axum::extract::{Json, State};
+        use crate::api::error::Json;
+        use axum::extract::State;
         let (_dir, state) = reload_state();
         let before = running_alerting(&state).await;
         let admin = AuthPrincipal(Some(Principal::Operator(
