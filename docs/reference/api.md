@@ -3324,6 +3324,12 @@ are listed separately. They have no password or fixed role.
 GET /v1/operators
 ```
 
+Each local operator's `created_by` is the creating Admin's local username or
+permanent `oidc:<account_id>`. A `null` means no creator was recorded, including
+for accounts created with `prefixdctl`. A password reset does not change it.
+The dashboard and [`prefixdctl operators list`](cli.md#list-operators) show the
+same value.
+
 **Response:**
 
 ```json
@@ -4998,7 +5004,15 @@ Identity management writes these rows in the same transaction as the change:
 | `operator.create` | `operator` | new operator ID | `username`, `role` | signed-in Admin username, or `prefixdctl` |
 | `operator.delete` | `operator` | deleted operator ID | `username`, `role` | signed-in Admin username |
 | `operator.password_change` | `operator` | operator ID | `username`, `self` | account username for a self-change, Admin username for a reset |
+| `sso_account.create` | `sso_account` | `oidc:<account_id>` | empty (`{}`) | same as target |
+| `sso_account.restore` | `sso_account` | `oidc:<account_id>` | empty (`{}`) | same as target |
 | `sso_account.delete` | `sso_account` | `oidc:<account_id>` | empty (`{}`) | signed-in Admin username |
+
+The first directory sign-in creates an account. A sign-in that reactivates a
+deleted account records a restore with the same ID. Sign-ins to an active
+account write neither row. If the audit write fails, the grant and account
+change both roll back. The audit row does not prove that the browser received
+a session.
 
 A directory Admin's username in the Actor column is its permanent
 `oidc:<account_id>` identity, not an IdP login name. Creating and revoking API

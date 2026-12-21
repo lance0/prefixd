@@ -108,6 +108,15 @@ async fn accounts(pool: &PgPool) -> (i64, i64, i64) {
     .unwrap()
 }
 
+async fn account_actions(pool: &PgPool) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT action FROM audit_log WHERE target_type = 'sso_account' ORDER BY action",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn deletion_waits_for_a_sign_in_and_removes_its_grant() {
     let ctx = TestContext::new().await;
@@ -157,6 +166,10 @@ async fn sign_ins_that_wait_for_a_deletion_are_ordered_by_their_start() {
         "an earlier sign-in used a deleted account"
     );
     assert_eq!(accounts(&ctx.pool).await, (1, 1, 0), "nothing was written");
+    assert_eq!(
+        account_actions(&ctx.pool).await,
+        ["sso_account.create", "sso_account.delete"]
+    );
 
     // One that starts after the deletion reactivates the account. The earlier
     // one is still refused.
@@ -165,6 +178,14 @@ async fn sign_ins_that_wait_for_a_deletion_are_ordered_by_their_start() {
     assert_eq!(new.identity_id, old.identity_id);
     assert!(finish(ctx.repo.as_ref(), before).await.is_none());
     assert_eq!(accounts(&ctx.pool).await, (1, 0, 1));
+    assert_eq!(
+        account_actions(&ctx.pool).await,
+        [
+            "sso_account.create",
+            "sso_account.delete",
+            "sso_account.restore"
+        ]
+    );
     for (grant, live) in [(old.grant_id, false), (new.grant_id, true)] {
         let found = ctx
             .repo
@@ -271,9 +292,7 @@ async fn nothing_lowers_the_cutoff() {
     assert!(finish(ctx.repo.as_ref(), first + 1).await.is_some());
 }
 
-#[tokio::test]
-async fn two_first_sign_ins_share_one_account() {
-    let ctx = TestContext::new().await;
+async fn concurrent_sign_ins(ctx: &TestContext) -> uuid::Uuid {
     let gate = pause(&ctx.pool, "INSERT", "oidc_grants").await;
     let mut tasks = Vec::new();
     for waiting in 1..=2 {
@@ -289,6 +308,30 @@ async fn two_first_sign_ins_share_one_account() {
     assert_eq!(grants[0].identity_id, grants[1].identity_id);
     assert_ne!(grants[0].grant_id, grants[1].grant_id);
     assert_eq!(accounts(&ctx.pool).await, (1, 0, 2));
+    grants[0].identity_id
+}
+
+#[tokio::test]
+async fn two_first_sign_ins_share_one_account() {
+    let ctx = TestContext::new().await;
+    concurrent_sign_ins(&ctx).await;
+    assert_eq!(account_actions(&ctx.pool).await, ["sso_account.create"]);
+}
+
+#[tokio::test]
+async fn concurrent_sign_ins_restore_once() {
+    let ctx = TestContext::new().await;
+    let id = sign_in(ctx.repo.as_ref()).await.identity_id;
+    assert!(ctx.repo.delete_sso_account(id, "admin").await.unwrap());
+    assert_eq!(concurrent_sign_ins(&ctx).await, id);
+    assert_eq!(
+        account_actions(&ctx.pool).await,
+        [
+            "sso_account.create",
+            "sso_account.delete",
+            "sso_account.restore"
+        ]
+    );
 }
 
 #[tokio::test]

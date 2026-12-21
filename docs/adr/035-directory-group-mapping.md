@@ -867,6 +867,21 @@ below is a practical minimum, not a guarantee.
    following the upgrade guide's lease guidance. Leases are limited while a
    controller is stopped, and unleased rules can outlive their TTL.
 
+### 2026-12-21 amendment: audit directory account creation and restoration
+
+Section 7 now distinguishes first sign-in from restoration. Insert the identity
+with `ON CONFLICT DO NOTHING RETURNING identity_id`. On conflict, use a separate
+statement so `READ COMMITTED` sees a concurrent first sign-in that just committed.
+Lock the identity with `FOR UPDATE`, apply the same start-order cutoff and read
+`deleted_at` under that lock before clearing it. Keep the identity locked through
+grant creation, audit and commit, in the order in section 12.
+
+Write `sso_account.create` for an insert and `sso_account.restore` for a deleted
+account that becomes active. Both use the permanent `oidc:<account_id>` as actor
+and target, with empty details. A sign-in to an active account writes neither.
+A failed audit insert rolls back the identity change and grant. These rows record
+the account transition, not the later save of a browser session.
+
 ## Alternatives
 
 - **A role or session version on the account.** Rejected because one sign-in

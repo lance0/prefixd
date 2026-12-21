@@ -146,6 +146,51 @@ issuer_test!(
     }
 );
 
+issuer_test!(account_audit_failure_cannot_grant_access, |env| {
+    let w = World::new(&env).await;
+    let app = w.app().await;
+    w.user("audit-subject", &["admins"]);
+    let mut browser = Browser::default();
+    let reject = "ALTER TABLE audit_log ADD CONSTRAINT reject_activation \
+                  CHECK (action NOT IN ('sso_account.create', 'sso_account.restore')) NOT VALID";
+    let allow = "ALTER TABLE audit_log DROP CONSTRAINT reject_activation";
+    w.execute(reject).await;
+    let reply = browser.attempt(&app, &w.issuer).await;
+    assert_eq!(reply.sso_error(), "internal_error");
+    assert!(browser.me(&app).await.is_none());
+    assert_eq!(w.count("oidc_identities").await, 0);
+    assert_eq!(w.count("oidc_grants").await, 0);
+
+    w.execute(allow).await;
+    let me = browser.sign_in(&app, &w.issuer).await;
+    let id = me["operator_id"].as_str().unwrap().parse().unwrap();
+    w.execute(reject).await;
+    // No account transition, so a normal sign-in needs no activation row.
+    assert_eq!(
+        browser.sign_in(&app, &w.issuer).await["operator_id"],
+        me["operator_id"]
+    );
+    assert!(w.ctx.repo.delete_sso_account(id, "admin").await.unwrap());
+    let state = || async {
+        sqlx::query_scalar::<_, String>("SELECT row_to_json(i)::text FROM oidc_identities i")
+            .fetch_one(&w.ctx.pool)
+            .await
+            .unwrap()
+    };
+    let deleted = state().await;
+    let mut retry = Browser::default();
+    let reply = retry.attempt(&app, &w.issuer).await;
+    assert_eq!(reply.sso_error(), "internal_error");
+    assert!(retry.me(&app).await.is_none());
+    assert_eq!(state().await, deleted);
+    assert_eq!(w.count("oidc_grants").await, 0);
+    w.execute(allow).await;
+    assert_eq!(
+        retry.sign_in(&app, &w.issuer).await["operator_id"],
+        me["operator_id"]
+    );
+});
+
 issuer_test!(a_rate_limited_sign_in_returns_to_the_login_page, |env| {
     let w = World::new(&env).await;
     let state = w.state(w.config());
