@@ -496,6 +496,7 @@ mod tests {
     /// A WebSocket has no body to read, so it outlives the limit.
     #[tokio::test(start_paused = true)]
     async fn a_websocket_outlives_the_limit() {
+        use crate::api::listener::tests::{hold_auto_advance, within_a_wall_clock_minute};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let f = fixture(AuthMode::None);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -503,30 +504,49 @@ mod tests {
         let server = crate::api::bounded_server(listener);
         tokio::spawn(server.serve(f.app.clone().into_make_service()));
         let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-        socket
-            .write_all(
-                b"GET /v1/ws/feed HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n\
-                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
-                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-            )
-            .await
-            .unwrap();
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.push(socket.read_u8().await.unwrap());
-        }
+        let head = within_a_wall_clock_minute(
+            hold_auto_advance(async {
+                socket
+                    .write_all(
+                        b"GET /v1/ws/feed HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n\
+                          Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                head
+            }),
+            "no WebSocket feed upgrade response",
+        )
+        .await;
         assert!(head.starts_with(b"HTTP/1.1 101"));
-        while f.state.ws_broadcast.receiver_count() == 0 {
-            tokio::task::yield_now().await;
-        }
+        within_a_wall_clock_minute(
+            async {
+                while f.state.ws_broadcast.receiver_count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            },
+            "the WebSocket feed never subscribed",
+        )
+        .await;
         tokio::time::sleep(LIMIT * 3).await;
         let message = crate::ws::WsMessage::MitigationExpired {
             mitigation_id: "seed-mitigation".into(),
         };
         f.state.ws_broadcast.send(message).unwrap();
-        let mut frame = Vec::new();
-        while !String::from_utf8_lossy(&frame).contains("seed-mitigation") {
-            frame.push(socket.read_u8().await.expect("the feed closed"));
-        }
+        within_a_wall_clock_minute(
+            async {
+                let mut frame = Vec::new();
+                while !String::from_utf8_lossy(&frame).contains("seed-mitigation") {
+                    frame.push(socket.read_u8().await.expect("the feed closed"));
+                }
+            },
+            "no WebSocket feed message",
+        )
+        .await;
     }
 }

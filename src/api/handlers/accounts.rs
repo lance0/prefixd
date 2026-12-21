@@ -13,7 +13,7 @@ use tokio::sync::Mutex;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::AppError;
+use super::{AppError, ErrorResponse};
 use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::auth::Repeatable;
@@ -137,6 +137,7 @@ impl From<crate::auth::SessionUser> for LoginResponse {
     request_body = LoginRequest,
     responses(
         (status = 200, description = "Login successful", body = LoginResponse),
+        (status = 400, description = "`validation_failed`: the username is malformed or reserved, or the password is empty or longer than 256 bytes. Retrying the same input fails the same way.", body = ErrorResponse),
         (status = 401, description = "Invalid credentials"),
         (status = 403, description = "Login is disabled when authentication mode is none"),
         (status = 500, description = "The operator record is corrupt, such as an unknown role"),

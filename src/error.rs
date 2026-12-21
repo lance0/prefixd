@@ -75,6 +75,9 @@ pub enum ApiErrorCode {
     NotFound,
     SpeakerObservationUnsupported,
     SpeakerObservationFailed,
+    /// Sent only by the dashboard proxy when the controller did not answer;
+    /// the controller never emits it.
+    UpstreamUnreachable,
     InternalError,
     MutationOutcomeUnknown,
     StorageUnavailable,
@@ -171,6 +174,7 @@ impl ApiErrorCode {
         Self::NotFound,
         Self::SpeakerObservationUnsupported,
         Self::SpeakerObservationFailed,
+        Self::UpstreamUnreachable,
         Self::InternalError,
         Self::MutationOutcomeUnknown,
         Self::StorageUnavailable,
@@ -307,7 +311,7 @@ impl ApiErrorCode {
             | Self::SourceNotBound
             | Self::LoginDisabled => StatusCode::FORBIDDEN,
             Self::SpeakerObservationUnsupported => StatusCode::NOT_IMPLEMENTED,
-            Self::SpeakerObservationFailed => StatusCode::BAD_GATEWAY,
+            Self::SpeakerObservationFailed | Self::UpstreamUnreachable => StatusCode::BAD_GATEWAY,
             Self::InternalError | Self::MutationOutcomeUnknown => StatusCode::INTERNAL_SERVER_ERROR,
             Self::StorageUnavailable
             | Self::Unavailable
@@ -663,6 +667,10 @@ pub enum PrefixdError {
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 
+    /// PostgreSQL canceled a read at the statement limit this client imposed.
+    #[error("database error: {0}")]
+    ReadStatementLimit(#[source] sqlx::Error),
+
     #[error("migration error: {0}")]
     Migration(#[from] sqlx::migrate::MigrateError),
 
@@ -825,6 +833,7 @@ impl PrefixdError {
     pub fn public_message(&self) -> String {
         match self {
             Self::Database(_)
+            | Self::ReadStatementLimit(_)
             | Self::WithdrawalCommitUnknown(_)
             | Self::DatabaseBudgetExceeded
             | Self::StorageUnavailable => {
@@ -872,6 +881,7 @@ impl PrefixdError {
             Self::NoPlaybookFound(_) => ApiErrorCode::NoPlaybookFound,
             Self::Internal(_)
             | Self::Database(_)
+            | Self::ReadStatementLimit(_)
             | Self::DatabaseBudgetExceeded
             | Self::Json(_)
             | Self::Config(_) => ApiErrorCode::InternalError,
@@ -1006,6 +1016,9 @@ mod tests {
                 ),
                 ApiErrorCode::SpeakerObservationFailed => {
                     ("speaker_observation_failed", StatusCode::BAD_GATEWAY)
+                }
+                ApiErrorCode::UpstreamUnreachable => {
+                    ("upstream_unreachable", StatusCode::BAD_GATEWAY)
                 }
                 ApiErrorCode::InternalError => {
                     ("internal_error", StatusCode::INTERNAL_SERVER_ERROR)

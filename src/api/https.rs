@@ -83,6 +83,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::api::listener::tests::{hold_auto_advance, within_a_wall_clock_minute};
     use crate::fixture_tls;
     use crate::test_support::{CapturedLogs, capture as capture_with};
 
@@ -395,7 +396,7 @@ mod tests {
     /// handshake that starts 5 seconds after accept moves the close by 5 seconds.
     #[tokio::test(start_paused = true)]
     async fn a_client_that_sends_nothing_after_the_handshake_is_closed_with_and_without_mtls() {
-        let (_capture, _guard) = capture_logs();
+        let (capture, _guard) = capture_logs();
         let handshake_delay = Duration::from_secs(5);
         for mtls in [false, true] {
             let listener = listen(mtls).await;
@@ -414,10 +415,24 @@ mod tests {
             assert_eq!(listener.handle.connection_count(), 1);
             let accepted = tokio::time::Instant::now();
             tokio::time::sleep(handshake_delay).await;
-            let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect("127.0.0.1".try_into().unwrap(), socket)
-                .await
-                .unwrap();
+            // The client finishes once its last flight is written, which can
+            // be before the server reads it. Hold the clock until the server
+            // logs the handshake, or its handshake timeout would fire first.
+            let completed = events(&capture, "TLS handshake complete").len();
+            let mut tls = within_a_wall_clock_minute(
+                hold_auto_advance(async {
+                    let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                        .connect("127.0.0.1".try_into().unwrap(), socket)
+                        .await
+                        .unwrap();
+                    while events(&capture, "TLS handshake complete").len() == completed {
+                        tokio::task::yield_now().await;
+                    }
+                    tls
+                }),
+                "the server never completed the TLS handshake",
+            )
+            .await;
             let closed = crate::api::listener::tests::closed_after(&mut tls).await;
             assert_eq!(
                 closed.as_secs(),
