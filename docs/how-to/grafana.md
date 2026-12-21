@@ -437,7 +437,7 @@ The `prefixd-automation` group reports a forgotten
 
 | Alert | Fires when | Why it matters |
 | --- | --- | --- |
-| `PrefixdAutomationPaused` | `prefixd_automation_paused{pop}` is `1` for 30 minutes. The newest sample per POP in the past 10 minutes counts; an older controller's `1` cannot outvote a newer `0` | Detector bans are recorded and not acted on, and a pause never ends by itself |
+| `PrefixdAutomationPaused` | `prefixd_automation_paused{pop}` is `1` for 30 minutes. The newest sample per POP in the past 10 minutes counts; an older controller's `1` cannot outvote a newer `0`. When two series share the newest time, any `1` keeps the alert | Detector bans are recorded and not acted on, and a pause never ends by itself |
 
 A pause also stops new dry-run simulations, so the alert fires in dry-run mode
 too. A restart, a failover or a few failed reads do not

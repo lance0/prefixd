@@ -369,8 +369,11 @@ groups:
   # the past 10 minutes keeps the hold through failed reads, a restart or a
   # failover. Its timestamp comes from a one-second subquery because
   # timestamp(last_over_time(...)) reports the evaluation time, not the sample
-  # time. A resume's newer 0 ends the hold even when its only sample arrived
-  # and went stale between evaluations; older 1s cannot outvote it.
+  # time. The subquery steps miss a sample newer than the last whole second,
+  # so timestamp() of the current sample takes part too. A resume's newer 0
+  # ends the hold even when its only sample arrived and went stale between
+  # evaluations; older 1s cannot outvote it. Every series that shares the
+  # newest timestamp counts, so a tie with a 1 keeps the alert.
   - name: prefixd-automation
     rules:
       - alert: PrefixdAutomationPaused
@@ -378,9 +381,16 @@ groups:
           (
             max by (job, fence_domain, pop) (
               last_over_time(prefixd_automation_paused[10m])
-              and topk by (job, fence_domain, pop) (
-                1,
-                last_over_time(timestamp(prefixd_automation_paused)[10m:1s])
+              and (
+                (
+                  timestamp(prefixd_automation_paused)
+                  or last_over_time(timestamp(prefixd_automation_paused)[10m:1s])
+                )
+                == on (job, fence_domain, pop) group_left
+                max by (job, fence_domain, pop) (
+                  timestamp(prefixd_automation_paused)
+                  or last_over_time(timestamp(prefixd_automation_paused)[10m:1s])
+                )
               )
             )
           ) == 1

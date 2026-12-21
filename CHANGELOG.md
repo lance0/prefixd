@@ -234,7 +234,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`PrefixdAutomationPaused` bases the hold on the newest observation per POP.** An older controller's last `1` no longer outvotes a newer resume `0` after a failover with stale samples.
 - **Signal groups keep customer, service and interface dimensions that join after the read.** A stale save now unions them with the stored values instead of dropping them, as POPs already did.
 - **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
   in the database and answer with a database error that a retry could not fix.
