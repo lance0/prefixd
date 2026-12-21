@@ -509,6 +509,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   loses the COMMIT reply of a withdrawal it saved now stops the turn and
   latches every profile, as for any other lost COMMIT. See
   [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
+- **The dashboard treats an unrecognized withdrawal refusal as unknown.**
+  If a `not_saved` response has an unknown error code or the wrong HTTP
+  status for that code, the withdrawal dialog asks you to check the outcome
+  before retrying. This applies to mitigations and scrubber diversions.
 - **A held lease reads `expired` one lease after its last live observation.**
   Failed renewals already read `expired` after a lease; a stalled renewal task
   and a TTL refresh after a stop at the bound now do too, and the lease stays

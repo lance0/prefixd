@@ -42,6 +42,24 @@ describe("ApiError contract fields", () => {
     expect(error(409, { code: "conflict_scrubber_state", error: "scrubber intent changed", withdrawal: "pending" }).withdrawal).toBe("pending")
   })
 
+  it.each([
+    ["future_refusal", 409, "unknown"],
+    ["constructor", 409, "unknown"],
+    ["conflict_scrubber_state", 503, "unknown"],
+    ["conflict_scrubber_state", 409, "not_saved"],
+    ["storage_unavailable", 503, "not_saved"],
+    ["validation_failed", 422, "not_saved"],
+    ["validation_failed", 500, "unknown"],
+    ["internal_error", 501, "not_saved"],
+    ["internal_error", 503, "unknown"],
+  ] as const)("reads a not_saved marker with %s at %i as %s", (code, status, expected) => {
+    const parsed = error(status, { code, error: "request rejected", withdrawal: "not_saved" })
+
+    expect(parsed.withdrawal).toBe(expected)
+    expect(parsed.code).toBe(code)
+    expect(parsed.error).toBe("request rejected")
+  })
+
   it("shows the readable error field without trusting structured fields when code is missing or invalid", () => {
     const cases: JsonValue[] = [
       { error: "quota exceeded", details: { errors: ["submitted value"], reason: "submitted value" }, withdrawal: "not_saved", event_outcome: { outcome: "mitigated" }, retry_after_seconds: 12, echo: "submitted value" },
