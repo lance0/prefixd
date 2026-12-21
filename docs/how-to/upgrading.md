@@ -26,6 +26,42 @@ A missing marker does not mean every port was covered. For ports listed
 under `unknown`, check active mitigations: the rule may exist despite a
 server error during admission.
 
+### Operations incidents and migration 031
+
+Back up PostgreSQL and stop all controllers sharing the database before
+upgrading them together. Migration 031 creates the `operations_incidents` table
+and its indexes. It alters no existing table and rewrites no rows. The active
+controller records open operations incidents there. Health detail, the
+WebSocket feed and the dashboard show them. Alert filters and destinations get
+no new events in this release.
+
+The migration is one-way. Older controllers refuse schema 31. Any downgrade
+needs a restore from the backup; follow the
+[database downgrade procedure](#database-schema-version-and-downgrade).
+
+Two incident causes never clear on their own:
+
+- `speaker_observation` after a backend change to a speaker without peer
+  observation. The new speaker gives no positive evidence, so the cause stays
+  open.
+- Any open incident under a POP name you renamed. No controller evaluates the
+  old POP again.
+
+Do this only for those two causes. The controller resolves every other
+incident after recovery. Closing an incident whose cause is still live hides
+it until the controller reopens it.
+
+To close one, stop all controllers sharing the database, then resolve the row.
+For a renamed POP, `<pop>` is the old POP name.
+
+```sql
+UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
+WHERE pop = '<pop>' AND resolved_at IS NULL;
+```
+
+Start the controllers again. A cause that is still present opens a new
+incident after the first reconciliation pass.
+
 ### Check configuration symlinks
 
 Startup, reload and `prefixd --check` now refuse dangling configuration

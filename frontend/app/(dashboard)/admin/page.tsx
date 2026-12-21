@@ -5,7 +5,7 @@ import Link from "next/link"
 import { useSWRConfig } from "swr"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
-import { StatusPill, healthTone } from "@/components/dashboard/status-pill"
+import { StatusPill, healthTone, operationsCauseText } from "@/components/dashboard/status-pill"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import {
@@ -54,7 +54,7 @@ import { SsoAccountsPanel } from "@/components/dashboard/sso-accounts"
 import { UpdateCheck } from "@/components/dashboard/update-check"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Tag } from "@/components/dashboard/status-pill"
-import { MISSING } from "@/lib/format"
+import { MISSING, formatRelative } from "@/lib/format"
 import { useTimeFormat } from "@/components/time-zone-provider"
 
 function formatUptime(seconds: number): string {
@@ -383,6 +383,37 @@ export default function AdminPage() {
                         ))}
                       </ul>
                     )}
+                  </CardContent>
+                </Card>
+              ) : null}
+
+              {healthLoading ? (
+                <LoadingCard title="Operations incident" />
+              ) : healthError ? (
+                <ErrorCard title="Operations incident" error="Unable to reach the controller" onRetry={() => { void mutateHealth() }} />
+              ) : healthStale ? (
+                <ErrorCard title="Operations incident" error="Health observation is stale" onRetry={() => { void mutateHealth() }} />
+              ) : health ? (
+                <Card>
+                  <CardHeader>
+                    <CardTitle>Operations incident</CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <dl className="space-y-2">
+                      <Row label="Status">
+                        <StatusPill tone={healthTone(health.operations?.status ?? "unavailable")}>
+                          {health.operations?.status ?? "unavailable"}
+                        </StatusPill>
+                      </Row>
+                      {health.operations?.incident && (
+                        <>
+                          <Row label="Incident"><span className="font-mono break-all">{health.operations.incident.incident_id}</span></Row>
+                          <Row label="Causes"><span>{operationsCauseText(health.operations.incident.causes)}</span></Row>
+                          <Row label="Opened"><span className="tabular-nums"><time dateTime={health.operations.incident.opened_at}>{formatTime(health.operations.incident.opened_at)}</time> ({formatRelative(health.operations.incident.opened_at)})</span></Row>
+                          <Row label="Updated"><span className="tabular-nums"><time dateTime={health.operations.incident.updated_at}>{formatTime(health.operations.incident.updated_at)}</time> ({formatRelative(health.operations.incident.updated_at)})</span></Row>
+                        </>
+                      )}
+                    </dl>
                   </CardContent>
                 </Card>
               ) : null}

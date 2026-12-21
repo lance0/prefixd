@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, expect, it } from "vitest"
-import { shouldShowToast } from "@/components/websocket-provider"
+import { operationsToastRaised, shouldShowOperationsToast, shouldShowToast } from "@/components/websocket-provider"
 import type { NotificationPreferences } from "@/lib/api"
 
 describe("shouldShowToast", () => {
@@ -109,6 +109,23 @@ describe("shouldShowToast", () => {
     expect(shouldShowToast("SomeUnknownType", prefs)).toBe(true)
   })
 
+  it("operations degraded bypasses quiet hours but stays muteable; recovered obeys quiet hours", () => {
+    const now = new Date().getUTCHours()
+
+    const quiet: NotificationPreferences = {
+      muted_events: [],
+      quiet_hours_start: now,
+      quiet_hours_end: (now + 2) % 24,
+    }
+
+    expect(shouldShowOperationsToast("open", quiet)).toBe(true)
+    expect(shouldShowOperationsToast("resolved", quiet)).toBe(false)
+    const muted: NotificationPreferences = { ...quiet, muted_events: ["operations.degraded"] }
+    expect(shouldShowOperationsToast("open", muted)).toBe(false)
+    const recoveredMuted: NotificationPreferences = { ...quiet, muted_events: ["operations.recovered"] }
+    expect(shouldShowOperationsToast("resolved", recoveredMuted)).toBe(false)
+  })
+
   it("muting takes precedence over quiet hours critical exception", () => {
     const now = new Date().getUTCHours()
 
@@ -120,5 +137,23 @@ describe("shouldShowToast", () => {
 
     // Created is critical (would survive quiet hours) but is explicitly muted
     expect(shouldShowToast("mitigation_created", prefs)).toBe(false)
+  })
+})
+
+describe("operationsToastRaised", () => {
+  const open = (causes: string[]) => ({ status: "open" as const, causes })
+
+  it("raises an open and a newly added cause", () => {
+    expect(operationsToastRaised(undefined, open(["withdrawal_pending"]))).toBe(true)
+    expect(operationsToastRaised(["withdrawal_pending"], open(["reconciliation_failing", "withdrawal_pending"]))).toBe(true)
+  })
+
+  it("keeps a cleared cause within an open incident silent", () => {
+    expect(operationsToastRaised(["reconciliation_failing", "withdrawal_pending"], open(["withdrawal_pending"]))).toBe(false)
+    expect(operationsToastRaised(["withdrawal_pending"], open(["withdrawal_pending"]))).toBe(false)
+  })
+
+  it("raises a resolve", () => {
+    expect(operationsToastRaised(["withdrawal_pending"], { status: "resolved", causes: ["withdrawal_pending"] })).toBe(true)
   })
 })

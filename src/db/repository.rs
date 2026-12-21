@@ -18,8 +18,9 @@ use crate::correlation::engine::{
 use crate::domain::{
     AccessWriter, ActingSession, ActionType, ApiToken, AttackEvent, AutomationControl,
     AutomationGate, ClaimedOidcLogin, Mitigation, MitigationRow, MitigationStatus, NewOidcGrant,
-    NewOidcLogin, OidcGrant, OidcLoginSecrets, Operator, OperatorRole, PausedEvent, Sha256Hash,
-    SsoAccount, WithdrawalBatchOutcome, WithdrawalConflict, WithdrawalRequest,
+    NewOidcLogin, OidcGrant, OidcLoginSecrets, OperationsIncident, OperationsIncidentTransition,
+    Operator, OperatorRole, PausedEvent, Sha256Hash, SsoAccount, WithdrawalBatchOutcome,
+    WithdrawalConflict, WithdrawalRequest,
 };
 use crate::error::{GuardrailError, PrefixdError, Result};
 use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PARSE_ERRORS};
@@ -137,6 +138,29 @@ struct AuditRow {
     target_type: Option<String>,
     target_id: Option<String>,
     details_json: String,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct OperationsIncidentRow {
+    incident_id: Uuid,
+    pop: String,
+    causes: Vec<String>,
+    opened_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    resolved_at: Option<DateTime<Utc>>,
+}
+
+impl From<OperationsIncidentRow> for OperationsIncident {
+    fn from(row: OperationsIncidentRow) -> Self {
+        Self {
+            incident_id: row.incident_id,
+            pop: row.pop,
+            causes: row.causes,
+            opened_at: row.opened_at,
+            updated_at: row.updated_at,
+            resolved_at: row.resolved_at,
+        }
+    }
 }
 
 impl AuditEntry {
@@ -547,9 +571,68 @@ impl Repository {
         .await
     }
 
+    /// Prepare an operations-incident write and COMMIT it. Preparation takes
+    /// a spare pool slot or fails at once, and runs under a short client
+    /// deadline. It stops when `stop` turns true. COMMIT is sent only if
+    /// `stop` is still false and the fence epoch still holds. COMMIT itself has
+    /// no deadline and is never canceled here.
+    pub(super) async fn incident_write<T>(
+        &self,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+        prepare: impl AsyncFnOnce(&mut PgConnection) -> Result<T>,
+    ) -> Result<T> {
+        use sqlx::Connection;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut connection = Self::incident_prepare(
+            deadline,
+            stop,
+            super::withdrawal_backlog::spare_connection(&self.pool, Duration::from_millis(500)),
+        )
+        .await?;
+        // A dropped BEGIN still rolls back before the pool reuses the
+        // connection: sqlx counts the transaction before BEGIN's reply.
+        let mut tx = Self::incident_prepare(
+            deadline,
+            stop,
+            connection.begin_with("BEGIN ISOLATION LEVEL READ COMMITTED"),
+        )
+        .await?;
+        let value = Self::incident_prepare(deadline, stop, async {
+            self.limit_transaction(&mut tx, 1000, 2000).await?;
+            prepare(&mut tx).await
+        })
+        .await?;
+        if stop.is_some_and(|stop| *stop.borrow()) {
+            return Err(PrefixdError::ShuttingDown);
+        }
+        Self::commit_held(tx, fence).await?;
+        Ok(value)
+    }
+
+    async fn incident_prepare<T, E: Into<PrefixdError>>(
+        deadline: Instant,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+        step: impl std::future::Future<Output = std::result::Result<T, E>>,
+    ) -> Result<T> {
+        let stopped = async {
+            match stop {
+                Some(stop) if stop.clone().wait_for(|stop| *stop).await.is_ok() => {}
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = stopped => Err(PrefixdError::ShuttingDown),
+            result = tokio::time::timeout_at(deadline, step) => {
+                result.map_err(|_| sqlx::Error::PoolTimedOut)?.map_err(Into::into)
+            }
+        }
+    }
+
     /// A write transaction with lock and statement limits in milliseconds. A
     /// caller may drop this future at any point: sqlx counts the transaction
-    /// before it waits for BEGIN's reply, so even a cancelled BEGIN is rolled
+    /// before it waits for BEGIN's reply, so even a canceled BEGIN is rolled
     /// back before the pool hands out its connection again.
     async fn write_transaction(
         &self,
@@ -578,6 +661,15 @@ impl Repository {
             fence.ensure_epoch(epoch)?;
         }
         Ok(tx.commit().await?)
+    }
+
+    /// Serializes incident writes for one POP, including the absent-row case.
+    async fn lock_operations_pop(connection: &mut PgConnection, pop: &str) -> Result<()> {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("prefixd:operations:{pop}"))
+            .execute(connection)
+            .await?;
+        Ok(())
     }
 
     async fn lock_unban_replay(
@@ -2416,6 +2508,163 @@ impl RepositoryTrait for Repository {
         .fetch_optional(&mut *connection)
         .await?)
         }).await
+    }
+
+    async fn record_operations_degraded(
+        &self,
+        pop: &str,
+        causes: &[String],
+        expected: Option<(Uuid, &[String])>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<OperationsIncidentTransition> {
+        let raw: Vec<&str> = causes.iter().map(String::as_str).collect();
+        let causes = crate::domain::normalize_operations_causes(&raw)
+            .ok_or_else(|| PrefixdError::Config("invalid operations incident cause".into()))?;
+        let (row, opened, updated, stale) = self
+            .incident_write(fence, stop, async |tx| {
+                Self::lock_operations_pop(tx, pop).await?;
+                let existing = sqlx::query_as::<_, OperationsIncidentRow>(
+                    "SELECT incident_id, pop, causes, opened_at, updated_at, resolved_at
+                     FROM operations_incidents WHERE pop = $1 AND resolved_at IS NULL FOR UPDATE",
+                )
+                .bind(pop)
+                .fetch_optional(&mut *tx)
+                .await?;
+                Ok(match existing {
+                    // A late COMMIT from a previous owner, or one of our own
+                    // with an unknown outcome: never overwrite causes the
+                    // caller has not adopted.
+                    Some(row)
+                        if !crate::domain::operations_episode_matches(
+                            &row.clone().into(),
+                            expected,
+                        ) =>
+                    {
+                        (row, false, false, true)
+                    }
+                    Some(row) if row.causes != causes => {
+                        let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                            "UPDATE operations_incidents SET causes = $2, updated_at = now()
+                             WHERE incident_id = $1 RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
+                        )
+                        .bind(row.incident_id)
+                        .bind(&causes)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                        (row, false, true, false)
+                    }
+                    Some(row) => (row, false, false, false),
+                    // The episode the caller expected already closed, for
+                    // example by a previous owner's late resolve. Only a
+                    // caller that knows of no episode may open one.
+                    None => match expected {
+                        Some((closed, _)) => {
+                            let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                                "SELECT incident_id, pop, causes, opened_at, updated_at, resolved_at
+                                 FROM operations_incidents WHERE incident_id = $1 AND pop = $2",
+                            )
+                            .bind(closed)
+                            .bind(pop)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                            .ok_or_else(|| {
+                                PrefixdError::Conflict("operations incident episode not found".into())
+                            })?;
+                            (row, false, false, true)
+                        }
+                        None => {
+                            let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                                "INSERT INTO operations_incidents (pop, causes)
+                                 VALUES ($1, $2)
+                                 RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
+                            )
+                            .bind(pop)
+                            .bind(&causes)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                            (row, true, false, false)
+                        }
+                    },
+                })
+            })
+            .await?;
+        Ok(OperationsIncidentTransition {
+            incident: row.into(),
+            opened,
+            updated,
+            stale,
+        })
+    }
+
+    async fn resolve_operations_incident(
+        &self,
+        pop: &str,
+        incident_id: Uuid,
+        causes: &[String],
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<Option<OperationsIncident>> {
+        let row = self
+            .incident_write(fence, stop, async |tx| {
+                Self::lock_operations_pop(tx, pop).await?;
+                // Only the episode, with exactly the causes, the caller has
+                // recovery evidence for.
+                Ok(sqlx::query_as::<_, OperationsIncidentRow>(
+                    "UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
+                     WHERE pop = $1 AND resolved_at IS NULL AND incident_id = $2
+                       AND causes @> $3::text[] AND causes <@ $3::text[]
+                     RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
+                )
+                .bind(pop)
+                .bind(incident_id)
+                .bind(causes)
+                .fetch_optional(&mut *tx)
+                .await?)
+            })
+            .await?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn open_operations_incident(&self, pop: &str) -> Result<Option<OperationsIncident>> {
+        self.read_phase("open_operations_incident", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            let row = sqlx::query_as::<_, OperationsIncidentRow>(
+                "SELECT incident_id, pop, causes, opened_at, updated_at, resolved_at
+                 FROM operations_incidents WHERE pop = $1 AND resolved_at IS NULL",
+            )
+            .bind(pop)
+            .fetch_optional(&mut *connection)
+            .await?;
+            Ok(row.map(Into::into))
+        })
+        .await
+    }
+
+    async fn delete_resolved_operations_incidents(
+        &self,
+        pop: &str,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+        stop: Option<&tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<u64> {
+        self.incident_write(fence, stop, async |tx| {
+            Ok(sqlx::query(
+                "DELETE FROM operations_incidents WHERE incident_id IN (
+                    SELECT incident_id FROM operations_incidents
+                    WHERE pop = $1 AND resolved_at IS NOT NULL AND resolved_at < $2
+                    ORDER BY resolved_at, incident_id LIMIT $3
+                 )",
+            )
+            .bind(pop)
+            .bind(cutoff)
+            .bind(limit.max(0))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected())
+        })
+        .await
     }
 
     async fn withdrawal_backlog(

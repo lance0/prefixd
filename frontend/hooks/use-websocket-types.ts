@@ -8,6 +8,7 @@ export type WsMessageType =
   | "mitigation_withdrawn"
   | "diversion_updated"
   | "scrubber_updated"
+  | "operations_incident"
   | "resync_required"
 
 export interface WsMessage {
@@ -30,6 +31,16 @@ export interface WsMessage {
   diversion?: ScrubberDiversion
   profile?: string
   state?: ScrubberState
+  // operations_incident
+  incident?: {
+    incident_id: string
+    pop: string
+    status: "open" | "resolved"
+    causes: string[]
+    opened_at: string
+    updated_at: string
+    resolved_at: string | null
+  }
 }
 
 export type ConnectionState = "connecting" | "connected" | "polling" | "disconnected" | "error"

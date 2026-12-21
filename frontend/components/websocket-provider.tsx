@@ -6,6 +6,7 @@ import { toast } from "sonner"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
 import { getNotificationPreferences, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
+import { operationsCauseText } from "@/components/dashboard/status-pill"
 
 function getWsBase(): string {
   if (typeof window === "undefined") return "ws://127.0.0.1"
@@ -22,7 +23,7 @@ interface WebSocketContextValue {
   isConnected: boolean
 }
 
-const CRITICAL_EVENTS = new Set(["mitigation.created"])
+const CRITICAL_EVENTS = new Set(["mitigation.created", "operations.degraded"])
 
 const WS_TO_ALERT_EVENT = new Map([
   ["mitigation_created", "mitigation.created"],
@@ -40,11 +41,8 @@ function swrResource(key: Arguments): string | null {
   return first && !(first instanceof Object) ? String(first) : null
 }
 
-export function shouldShowToast(wsType: string, prefs: NotificationPreferences | undefined): boolean {
+function shouldShowAlertEvent(alertEvent: string, prefs: NotificationPreferences | undefined): boolean {
   if (!prefs) return true
-  const alertEvent = WS_TO_ALERT_EVENT.get(wsType)
-
-  if (!alertEvent) return true
 
   if (prefs.muted_events.includes(alertEvent)) return false
 
@@ -58,6 +56,38 @@ export function shouldShowToast(wsType: string, prefs: NotificationPreferences |
   }
 
   return true
+}
+
+export function shouldShowToast(wsType: string, prefs: NotificationPreferences | undefined): boolean {
+  const alertEvent = WS_TO_ALERT_EVENT.get(wsType)
+
+  if (!alertEvent) return true
+
+  return shouldShowAlertEvent(alertEvent, prefs)
+}
+
+export function shouldShowOperationsToast(
+  status: "open" | "resolved",
+  prefs: NotificationPreferences | undefined
+): boolean {
+  return shouldShowAlertEvent(
+    status === "resolved" ? "operations.recovered" : "operations.degraded",
+    prefs
+  )
+}
+
+/**
+ * An open or a newly added cause raises the degraded toast, and a resolve the
+ * recovered toast. A cause clearing within an open incident only refreshes the
+ * view. Without a previous frame for this incident, an open frame counts as new.
+ */
+export function operationsToastRaised(
+  previous: string[] | undefined,
+  incident: { status: "open" | "resolved"; causes: string[] }
+): boolean {
+  if (incident.status === "resolved" || !previous) return true
+
+  return incident.causes.some(cause => !previous.includes(cause))
 }
 
 const WebSocketContext = createContext<WebSocketContextValue | null>(null)
@@ -86,6 +116,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
   )
 
   const notifPrefsRef = useRef(notifPrefs)
+  const operationsCausesRef = useRef(new Map<string, string[]>())
   useEffect(() => { notifPrefsRef.current = notifPrefs }, [notifPrefs])
 
   const connect = useCallback(() => {
@@ -168,6 +199,7 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
                 k.startsWith("scrubber-") ||
                 k === "stats" ||
                 k === "dashboard" ||
+                k === "health-detail" ||
                 k.startsWith("signal-groups")
               )
             })
@@ -211,6 +243,23 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
           if (message.type === "diversion_updated" || message.type === "scrubber_updated") {
             mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
+          }
+
+          if (message.type === "operations_incident" && message.incident) {
+            const incident = message.incident
+            mutate("health-detail")
+            const raise = operationsToastRaised(operationsCausesRef.current.get(incident.incident_id), incident)
+
+            if (incident.status === "resolved") operationsCausesRef.current.delete(incident.incident_id)
+            else operationsCausesRef.current.set(incident.incident_id, incident.causes)
+
+            if (raise && shouldShowOperationsToast(incident.status, prefs)) {
+              if (incident.status === "resolved") {
+                toast.success("Operations incident resolved", { description: `POP ${incident.pop}` })
+              } else {
+                toast.warning("Operations incident opened or changed", { description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
+              }
+            }
           }
         } catch (e) {
           console.error("Failed to parse WebSocket message:", e)

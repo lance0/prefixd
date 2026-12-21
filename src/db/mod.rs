@@ -6,6 +6,8 @@ pub use withdrawal_backlog::WithdrawalBacklog;
 mod budget_tests;
 pub mod migrate;
 pub mod mock;
+#[cfg(all(test, feature = "test-utils"))]
+mod operations_incident_tests;
 pub mod repository;
 pub mod traits;
 #[cfg(all(test, feature = "test-utils"))]
