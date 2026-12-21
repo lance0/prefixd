@@ -5856,6 +5856,10 @@ vocabulary:
 lost (`unknown`), or after a committed save (`pending`).
 `conflict_scrubber_state` can occur before the save (`not_saved`) or after it
 (`pending`). Read `withdrawal`, not the code alone.
+Trust `not_saved` only for a code and status in the
+[mitigation refusal set](../../frontend/lib/withdrawal-not-saved.json)
+or `conflict_scrubber_state` at `409`. `validation_failed` covers any `4xx`;
+`internal_error` confirms a refusal only at `500`. Treat other pairs as unknown.
 The response also carries `code` and `error`; a `429` includes
 `retry_after_seconds`.
 
