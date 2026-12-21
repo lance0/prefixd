@@ -737,9 +737,10 @@ fn validate_event_destination(value: &str) -> Result<ipnet::IpNet, PrefixdError>
 pub struct DetectorEventRequest(AttackEventInput);
 
 impl<'de> serde::Deserialize<'de> for DetectorEventRequest {
-    /// Decodes straight from the body, so a duplicate field is refused and an
-    /// error keeps its path for `decode_failure`; a scope key is refused as
-    /// soon as it is read.
+    /// Decodes straight from the body, so an error keeps its path for
+    /// `decode_failure`; a scope key is refused as soon as it is read. Callers
+    /// decode with `decode_unique`, which first refuses a duplicate member at
+    /// any depth.
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::{DeserializeSeed, Error, IntoDeserializer, MapAccess, Visitor};
 
@@ -968,9 +969,10 @@ pub struct WithdrawRequest {
 pub async fn ingest_event(
     State(state): State<Arc<AppState>>,
     crate::api::auth::IngestPrincipal(principal): crate::api::auth::IngestPrincipal,
-    Json(input): Json<DetectorEventRequest>,
+    crate::api::error::UniqueJson(DetectorEventRequest(input)): crate::api::error::UniqueJson<
+        DetectorEventRequest,
+    >,
 ) -> impl IntoResponse {
-    let input = input.0;
     crate::api::auth::require_ingest(&principal).map_err(AppError)?;
     validate_string_len(&input.source, "source", MAX_STRING_LEN).map_err(AppError)?;
     let grant = crate::api::auth::authorize_ingest(&principal, &input.source).map_err(AppError)?;
@@ -4483,7 +4485,7 @@ const MAX_BATCH_EVENTS: usize = 100;
 pub struct BatchEventRequest {
     #[schema(value_type = Vec<AttackEventInput>)]
     /// Deserialized per item from its own bytes, so one invalid event does not
-    /// discard the batch and a duplicate field is refused.
+    /// discard the batch and a duplicate member at any depth refuses only its item.
     events: Vec<Box<serde_json::value::RawValue>>,
 }
 
@@ -4576,11 +4578,7 @@ pub async fn ingest_events_batch(
     let items: Vec<_> = req
         .events
         .into_iter()
-        .map(|event| {
-            let mut deserializer = serde_json::Deserializer::from_str(event.get());
-            serde_path_to_error::deserialize::<_, DetectorEventRequest>(&mut deserializer)
-                .map_err(|error| crate::api::error::decode_failure(&error))
-        })
+        .map(|event| crate::api::error::decode_unique::<DetectorEventRequest>(event.get()))
         .collect();
     let mut grants = Vec::with_capacity(items.len());
     for item in &items {

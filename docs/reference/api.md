@@ -5195,8 +5195,12 @@ control-stripped, 200-character-bounded framework message for JSON, query, path
 and body rejections; `details.field` is reserved for a later slice. A request
 body that does not decode names the JSON path and decode category, such as
 `ttl_seconds: invalid type or value`, never the submitted value, and a syntax
-error keeps only its position. Detector bodies refuse a duplicate member with
-`duplicate field` instead of reading the last one. `retry_after_seconds`
+error keeps only its position. Detector events, single or per
+batch item, corroborator signals and the Alertmanager, FastNetMon and generic
+webhook payloads refuse a repeated object key at any depth with
+`duplicate field`, instead of reading the last one. That includes
+`raw_details`, unknown members and vendor fields no mapping reads; in a batch
+only the item with the duplicate is rejected. `retry_after_seconds`
 is present for rate limiting and `event_outcome` for a duplicate ban.
 `retry_after_seconds` and `Allow` headers are preserved on boundary rewrites.
 Withdrawal errors also carry `withdrawal`; always read that field before

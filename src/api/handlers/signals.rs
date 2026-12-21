@@ -1587,7 +1587,7 @@ pub struct CorroboratorResponse {
 pub async fn ingest_corroborator(
     State(state): State<Arc<AppState>>,
     IngestPrincipal(principal): IngestPrincipal,
-    Json(input): Json<CorroboratorInput>,
+    crate::api::error::UniqueJson(input): crate::api::error::UniqueJson<CorroboratorInput>,
 ) -> impl IntoResponse {
     require_ingest(&principal).map_err(AppError)?;
     if input.source.len() > super::MAX_STRING_LEN {

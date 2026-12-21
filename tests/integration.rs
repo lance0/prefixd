@@ -6814,6 +6814,166 @@ async fn test_event_duplicate_action_is_refused() {
     );
 }
 
+/// Append an object member whose value is raw JSON, such as a free-form
+/// object holding a duplicate key.
+fn with_raw_member(object: &str, key: &str, raw: &str) -> String {
+    let body = object.trim_end().strip_suffix('}').unwrap();
+    format!(r#"{body},"{key}":{raw}}}"#)
+}
+
+/// Two events with a duplicate member the typed decode would not see: one
+/// inside `raw_details`, one in an unknown top-level member.
+fn events_with_untyped_duplicates() -> (String, String) {
+    let nested = with_raw_member(
+        &make_event_json("fastnetmon", "203.0.113.10", 0.9),
+        "raw_details",
+        r#"{"action":"ban","action":"unban"}"#,
+    );
+    let unknown = with_duplicate(
+        &with_duplicate(
+            &make_event_json("fastnetmon", "203.0.113.10", 0.9),
+            "note",
+            "first",
+        ),
+        "note",
+        "second",
+    );
+    (nested, unknown)
+}
+
+/// A duplicate anywhere in a detector event is refused, including inside
+/// `raw_details` and in a member the typed decode ignores.
+#[tokio::test]
+async fn test_event_duplicate_member_at_any_depth_is_refused() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let (nested, unknown) = events_with_untyped_duplicates();
+    for (event, reason) in [
+        (&nested, "raw_details: duplicate field `action`"),
+        (&unknown, "duplicate field `note`"),
+    ] {
+        let (status, json) = post_event(&app, event).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert_eq!(json["code"], "invalid_body", "{json}");
+        assert!(
+            json["details"]["reason"]
+                .as_str()
+                .is_some_and(|text| text.ends_with(reason)),
+            "{json}"
+        );
+        assert!(!json.to_string().contains("unban"), "{json}");
+        assert!(!json.to_string().contains("second"), "{json}");
+    }
+}
+
+/// In a batch, a duplicate member refuses only its own item; the neighbors
+/// are still processed.
+#[tokio::test]
+async fn test_batch_event_duplicate_member_refuses_only_its_item() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let (nested, unknown) = events_with_untyped_duplicates();
+    let first = make_event_json("fastnetmon", "203.0.113.11", 0.9);
+    let last = make_event_json("fastnetmon", "203.0.113.12", 0.9);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/events/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"events":[{first},{nested},{unknown},{last}]}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["accepted"], 2, "{json}");
+    assert_eq!(json["rejected"], 2, "{json}");
+    for index in [0, 3] {
+        assert!(json["results"][index]["code"].is_null(), "{json}");
+        assert!(
+            json["results"][index]["mitigation_id"].is_string(),
+            "{json}"
+        );
+    }
+    assert_eq!(json["results"][1]["code"], "invalid_body", "{json}");
+    assert_eq!(
+        json["results"][1]["error"], "raw_details: duplicate field `action`",
+        "{json}"
+    );
+    assert_eq!(json["results"][2]["code"], "invalid_body", "{json}");
+    assert_eq!(
+        json["results"][2]["error"], "duplicate field `note`",
+        "{json}"
+    );
+}
+
+/// A generic webhook body with a duplicate member is refused before mapping,
+/// so a second `action` cannot turn a ban into an unban.
+#[tokio::test]
+async fn test_webhook_duplicate_action_is_refused() {
+    let mut adapter = basic_webhook_adapter("radware");
+    adapter.fields.action = Some("$.action".into());
+    let app = setup_app_with_webhooks(vec![adapter]).await;
+    let ban =
+        r#"{"id":"dup-1","ip":"203.0.113.10","vector":"udp_flood","score":0.9,"action":"ban"}"#;
+    let (status, json) = post_webhook(&app, "radware", ban, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json["results"][0]["mitigation_id"].is_string(), "{json}");
+
+    let body = with_duplicate(ban, "action", "unban");
+    let (status, json) = post_webhook(&app, "radware", &body, &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.ends_with("duplicate field `action`")),
+        "{json}"
+    );
+}
+
+/// The corroborator body refuses a duplicate inside `raw_details` too.
+#[tokio::test]
+async fn test_corroborator_duplicate_member_is_refused() {
+    let app = setup_app_with_corroborating_source(
+        "router-cpu",
+        vec![prefixd::correlation::MatchDimension::Pop],
+        0.5,
+    )
+    .await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/signals/corroborator")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"source":"router-cpu","pop":"test-pop","raw_details":{"a":1,"a":2}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "invalid_body", "{json}");
+    assert!(
+        json["details"]["reason"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("raw_details: duplicate field `a`")),
+        "{json}"
+    );
+}
+
 /// VAL-ADAPT-008: The same fingerprint and startsAt firing deduplicates.
 #[tokio::test]
 async fn test_alertmanager_fingerprint_dedup() {

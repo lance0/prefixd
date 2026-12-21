@@ -30,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   routes, wrong methods, oversized bodies, body timeouts and rate limiting now
   return the same JSON shape instead of an empty or plain-text body.
   See [Error Responses](docs/reference/api.md#error-responses).
+- **Send detector bodies without duplicate JSON keys.** An event, batch item,
+  corroborator signal or Alertmanager, FastNetMon or generic webhook payload
+  that repeats a key in any object, even inside `raw_details` or an unmapped
+  vendor field, is now refused instead of keeping the last value. Single events
+  and corroborator signals return `422 invalid_body`, a batch rejects only that
+  item with `invalid_body`, and the signal adapters return `400`. Check
+  integrations that build JSON by concatenation or merge vendor data into
+  `raw_details`.
 - **Read configuration validation messages from `details.errors`.** Validation
   failures on configuration writes no longer carry a top-level `errors` list;
   the same list moved to `details.errors`.
@@ -243,8 +251,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Decode errors no longer include submitted values.** FastNetMon,
   Alertmanager and every JSON request body name the field, path and decode
-  category instead; detector bodies refuse a duplicate member such as a second
-  `action` or `status`.
+  category instead.
+- **Detector bodies refuse a duplicate key at any depth.** `/v1/events`, each
+  `/v1/events/batch` item, corroborator signals and the Alertmanager, FastNetMon
+  and generic webhook payloads refuse a repeated object key instead of reading
+  the last value, such as a second `action` or `status`. This covers
+  `raw_details`, unknown members and vendor payload fields that no mapping
+  reads. A duplicate in one batch item refuses only that item.
 - **Route-specific failures use the same error codes.** Failed batch,
   signal and bulk items include a `code` without changing aggregate statuses.
   Refused or unavailable previews, scrubber and report errors and unavailable

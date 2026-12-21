@@ -97,6 +97,16 @@ pub(crate) fn unique_json(body: &[u8]) -> Result<serde_json::Value, String> {
     Ok(value)
 }
 
+/// Decode a typed body from its JSON text once `unique_json` finds no
+/// duplicate member at any depth, including inside free-form values such as
+/// `raw_details` and in unknown members the typed decode ignores. A duplicate
+/// is therefore reported before any typed-field error.
+pub(crate) fn decode_unique<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, String> {
+    unique_json(json.as_bytes())?;
+    let mut deserializer = serde_json::Deserializer::from_str(json);
+    serde_path_to_error::deserialize(&mut deserializer).map_err(|error| decode_failure(&error))
+}
+
 /// Decode a typed body from a value `unique_json` produced, naming the field
 /// and path of a failure without its value.
 pub(crate) fn decode_value<T: serde::de::DeserializeOwned>(
@@ -196,6 +206,34 @@ impl<T: serde::Serialize> IntoResponse for Json<T> {
     }
 }
 
+/// A JSON request body decoded with `decode_unique`, for detector bodies.
+/// Media type and syntax rejections are `Json`'s; a duplicate member or a
+/// decode error is the same 422 a `Json` data error returns.
+pub struct UniqueJson<T>(pub T);
+
+impl<T, S> axum::extract::FromRequest<S> for UniqueJson<T>
+where
+    T: serde::de::DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Response> {
+        let Json(raw) = Json::<Box<serde_json::value::RawValue>>::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        decode_unique(raw.get()).map(Self).map_err(|reason| {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("{DATA_ERROR_PREFIX}{reason}"),
+            )
+                .into_response()
+        })
+    }
+}
+
+const DATA_ERROR_PREFIX: &str = "Failed to deserialize the JSON body into the target type: ";
+
 /// A rejected JSON request body. Its response keeps axum's status and leading
 /// text, which the boundary maps to a code, but a decode error names only the
 /// field, path and category (`decode_failure`) and a syntax error only its
@@ -231,7 +269,7 @@ impl std::fmt::Display for JsonBodyRejection {
         match &self.0 {
             JsonRejection::JsonDataError(_) => write!(
                 formatter,
-                "Failed to deserialize the JSON body into the target type: {}",
+                "{DATA_ERROR_PREFIX}{}",
                 self.decode_failure().unwrap_or_default()
             ),
             JsonRejection::JsonSyntaxError(_) => {

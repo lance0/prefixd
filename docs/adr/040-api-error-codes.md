@@ -44,8 +44,12 @@ the client's own JSON, query, path or body input in `details.reason`, stripped
 of control characters and bounded to 200 characters. Request-body decode
 errors on every route name the field, path and decode category, never the
 submitted value: handlers decode JSON bodies through one shared extractor,
-and a syntax error keeps only its position. Detector ingest refuses a duplicate
-member rather than reading the last one. `details.field` is
+and a syntax error keeps only its position. Detector ingest refuses a repeated
+object key at any depth rather than reading the last one, including inside
+`raw_details`, unknown members and vendor fields no mapping reads: detector
+events, single or per batch item, corroborator signals and the Alertmanager,
+FastNetMon and generic webhook payloads. A duplicate in one batch item refuses
+only that item. `details.field` is
 reserved for a later slice. Existing optional fields stay at the top level
 where consumers rely on them: `retry_after_seconds`, `event_outcome` and
 `withdrawal`. Multi-error validation lists move under `details.errors` when
