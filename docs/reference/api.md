@@ -5738,9 +5738,9 @@ audit retain the selected action target. A live/pending diversion
 excludes every other mitigation affecting its victim. Dry-run creates a
 simulation without any speaker mutation. `active` establishes exact local
 read-back; per-peer export and router forwarding remain distinct evidence.
- `export_observation` keeps `observed_at` while rechecks find the same peers. A
- failed or timed-out read sets `error` and keeps the earlier peers as historical
- evidence; an empty `peers` with no `error` is a successful empty observation.
+`export_observation` keeps `observed_at` while rechecks find the same peers. A
+failed or timed-out read sets `error` and keeps the earlier peers as historical
+evidence; an empty `peers` with no `error` is a successful empty observation.
 
 Every error response from `POST /v1/diversions/{id}/withdraw` carries
 `withdrawal` using the [mitigation withdrawal](#withdraw-mitigation)
@@ -5748,7 +5748,7 @@ vocabulary:
 
 | Value | Meaning |
 |---|---|
-| `not_saved` | The request was refused before any durable withdrawal write. It saved no diversion withdrawal and sent no delete. This includes validation, authentication, unknown ID, wrong POP, standby, and the fence or scrubber-state failures that happen before the first save. |
+| `not_saved` | The request was refused before any durable withdrawal write. It saved no diversion withdrawal and sent no delete. This includes validation, authentication, authorization (`403`), rate limiting (`429`), unknown ID, wrong POP, standby, storage failures before the first save, and the fence or scrubber-state failures that happen before the first save. It applies to this attempt only: it does not prove that no earlier withdrawal exists. |
 | `unknown` | The initial withdrawal save's outcome is unconfirmed. Check the diversion and audit before retrying. |
 | `pending` | Withdrawal intent was saved and completion is unconfirmed. The controller reconciles the saved withdrawal and retains the diversion until exact absence is confirmed. Refresh before retrying; never create the same diversion again. |
 

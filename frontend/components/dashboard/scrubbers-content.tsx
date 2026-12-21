@@ -24,6 +24,7 @@ import { parseDestination } from "@/lib/destination"
 import { formatTimeRemaining } from "@/lib/format"
 
 const WITHDRAW_PENDING_MESSAGE = "The withdrawal is saved and pending. Completion is not confirmed; refresh before retrying."
+const WITHDRAW_UNCONFIRMED_MESSAGE = "The controller could not confirm whether the withdrawal was saved; refresh before retrying."
 
 const DESCRIPTION = "Manual traffic diversion through a configured scrubber. Withdrawal returns traffic to ordinary routing and may expose the victim to the attack again."
 
@@ -150,6 +151,8 @@ export function ScrubbersContent() {
       else if (error instanceof ApiError) {
         if (error.withdrawal === "pending") setWithdrawError(WITHDRAW_PENDING_MESSAGE)
         else if (error.withdrawal === "not_saved") setWithdrawError(apiErrorMessage(error))
+        // A coded answer came from the controller; a gateway failure or bare body did not.
+        else if (error.code && error.code !== "upstream_unreachable" && error.status !== 502 && error.status !== 504) setWithdrawError(WITHDRAW_UNCONFIRMED_MESSAGE)
         else setWithdrawError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
       } else if (requestOutcomeUnknown(error)) setWithdrawError(REQUEST_OUTCOME_UNKNOWN_MESSAGE)
       else setWithdrawError(apiErrorMessage(error))

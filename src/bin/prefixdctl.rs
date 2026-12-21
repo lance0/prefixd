@@ -1683,22 +1683,6 @@ async fn cmd_diversions(client: &Client, command: DiversionCommands) -> Result<(
     Ok(())
 }
 
-fn unreadable_diversion_withdrawal_answer(
-    status: Option<reqwest::StatusCode>,
-    error: CliError,
-) -> CliError {
-    if status.is_none() && error.category != ExitCategory::Connection {
-        return error;
-    }
-    let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
-    CliError::new(
-        error.category,
-        format!(
-            "diversion withdrawal outcome unknown{status}: {error}. Check the diversions and audit before retrying; do not recreate the rule."
-        ),
-    )
-}
-
 async fn cmd_withdraw_diversion(
     client: &Client,
     id: &str,
@@ -1708,34 +1692,37 @@ async fn cmd_withdraw_diversion(
     let resp = client
         .post_response(&path, &serde_json::json!({ "reason": reason }))
         .await
-        .map_err(|error| unreadable_diversion_withdrawal_answer(None, error))?;
+        .map_err(|error| unreadable_withdrawal_answer(DIVERSION_WITHDRAWAL, None, error))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
         let failure = HttpFailure::new(status, &body);
         let detail = body["error"].as_str().map(human_text);
+        let lead = detail
+            .as_deref()
+            .map(|detail| format!(" {detail}"))
+            .unwrap_or_default();
+        // Like the dashboard, a marker without a recognized code is unknown.
         let message = match body["withdrawal"].as_str() {
-            Some("not_saved") => Some(format!(
-                "diversion withdrawal not saved: {} This attempt saved nothing and sent no delete.",
-                detail.as_deref().unwrap_or_default()
+            Some("not_saved") if failure.code.is_some() => Some(format!(
+                "diversion withdrawal not saved:{lead} This attempt saved nothing and sent no delete."
             )),
             Some("pending") => Some(format!(
-                "diversion withdrawal pending: {} Saved; completion is unconfirmed. Check the diversions and audit before retrying; do not recreate the rule.",
-                detail.as_deref().unwrap_or_default()
-            )),
-            Some("unknown") => Some(format!(
-                "diversion withdrawal outcome unknown: {} Check the diversions and audit before retrying; do not recreate the rule.",
-                detail.as_deref().unwrap_or_default()
+                "diversion withdrawal pending:{lead} Saved; completion is unconfirmed. Check the diversions and audit before retrying; do not recreate the rule."
             )),
             None if failure.auth_refusal() => detail,
-            _ => Some(format!(
-                "diversion withdrawal outcome unknown: {} The controller did not say whether the withdrawal was saved. Check the diversions and audit before retrying; do not recreate the rule.",
-                detail.as_deref().unwrap_or_default()
+            Some(_) => Some(format!(
+                "diversion withdrawal outcome unknown:{lead} Check the diversions and audit before retrying; do not recreate the rule."
+            )),
+            None => Some(format!(
+                "diversion withdrawal outcome unknown:{lead} The controller did not say whether the withdrawal was saved. Check the diversions and audit before retrying; do not recreate the rule."
             )),
         };
         return Err(format_http_error(failure, message, client.credential()));
     }
-    response_json::<serde_json::Value>(resp).await
+    response_json::<serde_json::Value>(resp)
+        .await
+        .map_err(|error| unreadable_withdrawal_answer(DIVERSION_WITHDRAWAL, Some(status), error))
 }
 
 /// How long `status` waits for the operation mode, response body included.
@@ -2277,15 +2264,36 @@ fn same_mitigation_id(returned: &str, requested: &str) -> bool {
     }
 }
 
-fn unreadable_withdrawal_answer(status: Option<reqwest::StatusCode>, error: CliError) -> CliError {
+/// What a withdrawal command names and where it sends the operator to check.
+struct WithdrawalSubject {
+    name: &'static str,
+    check: &'static str,
+}
+
+const MITIGATION_WITHDRAWAL: WithdrawalSubject = WithdrawalSubject {
+    name: "withdrawal",
+    check: "pending withdrawals",
+};
+
+const DIVERSION_WITHDRAWAL: WithdrawalSubject = WithdrawalSubject {
+    name: "diversion withdrawal",
+    check: "the diversions",
+};
+
+fn unreadable_withdrawal_answer(
+    subject: WithdrawalSubject,
+    status: Option<reqwest::StatusCode>,
+    error: CliError,
+) -> CliError {
     if status.is_none() && error.category != ExitCategory::Connection {
         return error;
     }
     let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
+    let WithdrawalSubject { name, check } = subject;
     CliError::new(
         error.category,
         format!(
-            "withdrawal outcome unknown{status}: {error}. Check pending withdrawals and audit before retrying; do not recreate the rule."
+            "{name} outcome unknown{status}: {error}. Check {check} and audit before retrying; do not recreate the rule."
         ),
     )
 }
@@ -2301,7 +2309,7 @@ async fn cmd_withdraw_mitigation(
     let resp = client
         .post_response(&path, &body)
         .await
-        .map_err(|error| unreadable_withdrawal_answer(None, error))?;
+        .map_err(|error| unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, None, error))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
@@ -2320,9 +2328,9 @@ async fn cmd_withdraw_mitigation(
         };
         return Err(format_http_error(failure, message, client.credential()));
     }
-    let answer: serde_json::Value = response_json(resp)
-        .await
-        .map_err(|error| unreadable_withdrawal_answer(Some(status), error))?;
+    let answer: serde_json::Value = response_json(resp).await.map_err(|error| {
+        unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, Some(status), error)
+    })?;
     if answer["mitigation_id"]
         .as_str()
         .is_some_and(|returned| same_mitigation_id(returned, id))
@@ -4738,6 +4746,56 @@ mod tests {
         let message = cli_error(result, 1);
         assert!(
             message.contains("diversion withdrawal outcome unknown"),
+            "{message}"
+        );
+
+        // A `not_saved` marker without a recognized code is not trusted.
+        for code in [serde_json::json!("no_such_code"), serde_json::Value::Null] {
+            let body = serde_json::json!({
+                "withdrawal": "not_saved",
+                "code": code,
+                "error": "operator detail",
+            });
+            let (result, _) = run_diversion_withdraw(StatusCode::CONFLICT, body).await;
+            let message = cli_error(result, 1);
+            assert!(
+                message.contains("diversion withdrawal outcome unknown"),
+                "{message}"
+            );
+        }
+
+        // A missing `error` leaves no double space.
+        let body = serde_json::json!({"withdrawal":"not_saved","code":"invalid_reason"});
+        let (result, _) = run_diversion_withdraw(StatusCode::BAD_REQUEST, body).await;
+        let message = cli_error(result, 6);
+        assert!(
+            message.contains("diversion withdrawal not saved: This attempt"),
+            "{message}"
+        );
+        assert!(!message.contains("  "), "{message}");
+    }
+
+    /// A `2xx` whose body cannot be read may still have saved the withdrawal.
+    #[tokio::test]
+    async fn diversion_withdrawal_cli_reports_an_unreadable_accepted_answer_as_unknown() {
+        let (base, server) = body_response_server(202, "Accepted", b"not json", 8, false).await;
+        let client = Client::new(base, None).unwrap();
+        let result = cmd_diversions(
+            &client,
+            DiversionCommands::Withdraw {
+                id: uuid::Uuid::parse_str(WITHDRAW_ID).unwrap(),
+                reason: "attack ended".into(),
+            },
+        )
+        .await;
+        server.abort();
+        let message = result.unwrap_err().to_string();
+        assert!(
+            message.contains("diversion withdrawal outcome unknown (202 Accepted)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Check the diversions and audit"),
             "{message}"
         );
     }

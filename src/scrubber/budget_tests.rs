@@ -439,8 +439,8 @@ async fn withdraw_timeout_is_redacted_and_a_paired_delete_needs_committed_intent
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({
-            "code": "mutation_outcome_unknown",
-            "error": "scrubber operation could not be confirmed",
+            "code": "internal_error",
+            "error": "This request saved no diversion withdrawal and sent no delete. Check the diversion before retrying.",
             "withdrawal": "not_saved",
         })
     );

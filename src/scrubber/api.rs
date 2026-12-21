@@ -125,9 +125,8 @@ where
                     JsonRejection::MissingJsonContentType(_) => ApiErrorCode::UnsupportedMediaType,
                     _ => crate::api::error::status_fallback(status).0,
                 };
-                Err(DiversionWithdrawalError::new(
+                Err(DiversionWithdrawalError::refused(
                     status,
-                    WithdrawalOutcome::NotSaved,
                     code,
                     "Invalid diversion withdrawal request. No diversion withdrawal saved.",
                 ))
@@ -159,7 +158,7 @@ fn mutation<T: Serialize>(result: Result<T>, status: StatusCode) -> Response {
 }
 
 fn withdrawal<T: Serialize>(
-    result: std::result::Result<T, super::controller::DiversionWithdrawalError>,
+    result: std::result::Result<T, super::controller::DiversionWithdrawalFailure>,
 ) -> Response {
     match result {
         Ok(value) => (StatusCode::ACCEPTED, Json(value)).into_response(),
@@ -169,12 +168,26 @@ fn withdrawal<T: Serialize>(
             if status.is_server_error() {
                 crate::api::handlers::log_server_error(&error, "scrubber operation");
             }
+            let code = error.code();
+            if failure.withdrawal == WithdrawalOutcome::NotSaved {
+                // Nothing was written, so the code keeps its typed cause and
+                // the text does not call the outcome unconfirmed.
+                let text = match code {
+                    _ if !status.is_server_error() => error.to_string(),
+                    ApiErrorCode::Standby | ApiErrorCode::FenceLost => {
+                        "Controller lost ownership. This request saved no diversion withdrawal."
+                            .into()
+                    }
+                    _ => "This request saved no diversion withdrawal and sent no delete. Check the diversion before retrying.".into(),
+                };
+                return DiversionWithdrawalError::refused(status, code, text).into_response();
+            }
             let text = if status.is_server_error() {
                 "scrubber operation could not be confirmed".into()
             } else {
                 error.to_string()
             };
-            let cause = match error.code() {
+            let cause = match code {
                 ApiErrorCode::InternalError => ApiErrorCode::MutationOutcomeUnknown,
                 cause => cause,
             };
@@ -406,7 +419,7 @@ pub async fn get(
     (status=415,body=DiversionWithdrawalError,description="No `Content-Type: application/json` header, such as a bare POST with no body; withdrawal not saved"),
     (status=422,body=DiversionWithdrawalError,description="Request body does not match the schema, such as a missing `reason`; withdrawal not saved"),
     (status=429,body=DiversionWithdrawalError,description="Rate limited; withdrawal not saved"),
-    (status=500,body=DiversionWithdrawalError,description="Durable withdrawal outcome unconfirmed; withdrawal says whether intent was saved"),
+    (status=500,body=DiversionWithdrawalError,description="Storage failure or unconfirmed durable outcome; withdrawal says whether intent was saved"),
     (status=503,body=DiversionWithdrawalError,description="Controller standby or fence lost; withdrawal says whether intent was saved"),
 ))]
 pub async fn withdraw(

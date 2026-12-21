@@ -266,6 +266,8 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
   })
 })
 
+const WITHDRAW_UNCONFIRMED = "The controller could not confirm whether the withdrawal was saved; refresh before retrying."
+
 describe("diversion withdrawal", () => {
   it("opens a confirmation that sends nothing until confirmed, and Cancel sends nothing", async () => {
     await render()
@@ -355,9 +357,11 @@ describe("diversion withdrawal", () => {
     ["a fence loss after the intent was saved", () => json({ code: "fence_lost", error: "scrubber operation could not be confirmed", withdrawal: "pending" }, 503), "The withdrawal is saved and pending"],
     ["a state conflict after deletes were sent", () => json({ code: "conflict_scrubber_state", error: "scrubber intent changed", withdrawal: "pending" }, 409), "The withdrawal is saved and pending"],
     ["a pending marker with a refusal code", () => json({ code: "conflict_wrong_pop", error: "withdrawal not accepted", withdrawal: "pending" }, 409), "The withdrawal is saved and pending"],
-    ["a 500 unknown outcome", () => json({ code: "mutation_outcome_unknown", error: "withdrawal not accepted", withdrawal: "unknown" }, 500), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
-    ["a 409 unknown marker", () => json({ code: "conflict_scrubber_state", error: "scrubber intent changed", withdrawal: "unknown" }, 409), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
-    ["a response without a marker", () => json({ code: "conflict_wrong_pop", error: "withdrawal not accepted" }, 409), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
+    ["a 500 unknown outcome", () => json({ code: "mutation_outcome_unknown", error: "withdrawal not accepted", withdrawal: "unknown" }, 500), WITHDRAW_UNCONFIRMED],
+    ["a 409 unknown marker", () => json({ code: "conflict_scrubber_state", error: "scrubber intent changed", withdrawal: "unknown" }, 409), WITHDRAW_UNCONFIRMED],
+    ["a response without a marker", () => json({ code: "conflict_wrong_pop", error: "withdrawal not accepted" }, 409), WITHDRAW_UNCONFIRMED],
+    ["a not_saved marker without a code", () => json({ error: "withdrawal not accepted", withdrawal: "not_saved" }, 409), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
+    ["an unreachable controller", () => json({ code: "upstream_unreachable", error: "Failed to connect to backend" }, 502), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
     ["a bare 502", () => new Response("bad gateway", { status: 502 }), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
     ["a bare 504", () => new Response("gateway timeout", { status: 504 }), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
   ])("shows a failed withdrawal (%s) and keeps the diversion row", async (_label, answer, shown) => {

@@ -45,6 +45,17 @@ fn marker(status: StatusCode, body: &Value, expected_status: StatusCode, code: &
     assert_eq!(body["code"], code, "{body}");
     assert_eq!(body["withdrawal"], marker, "{body}");
     assert!(body["error"].is_string(), "{body}");
+    if marker == "not_saved" {
+        // A refusal keeps its typed cause and never calls itself unconfirmed.
+        assert_ne!(body["code"], "mutation_outcome_unknown", "{body}");
+        assert!(
+            !body["error"]
+                .as_str()
+                .unwrap()
+                .contains("could not be confirmed"),
+            "{body}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -139,6 +150,80 @@ async fn diversion_withdrawal_refusals_before_save_are_not_saved() {
     assert_eq!(
         repo.get_diversion(row.id).await.unwrap().unwrap().status,
         DiversionStatus::Active
+    );
+
+    // A budget refusal before the first save's commit keeps `internal_error`.
+    let (state, repo, _fake) = fixture(OperationMode::Enforced).await;
+    let row = active(&state).await;
+    *repo.before_diversion_commit.lock().unwrap() = Some((
+        "scrubber_withdraw_requested",
+        Box::new(|| Err(PrefixdError::DatabaseBudgetExceeded)),
+    ));
+    let (status, body) = withdraw(&router(&state), row.id, "investigated").await;
+    marker(
+        status,
+        &body,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal_error",
+        "not_saved",
+    );
+    assert_eq!(
+        repo.get_diversion(row.id).await.unwrap().unwrap().status,
+        DiversionStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn diversion_withdrawal_first_save_with_fence_loss_keeps_the_save_outcome() {
+    // A refused first save plus fence loss saved nothing.
+    let (state, repo, _fake) = fixture(OperationMode::Enforced).await;
+    let row = active(&state).await;
+    let fence = state.fence.clone();
+    *repo.before_diversion_commit.lock().unwrap() = Some((
+        "scrubber_withdraw_requested",
+        Box::new(move || {
+            fence.set(false);
+            fence.set(true);
+            Err(PrefixdError::conflict(
+                ConflictCause::ScrubberState,
+                "scrubber intent changed",
+            ))
+        }),
+    ));
+    let (status, body) = withdraw(&router(&state), row.id, "investigated").await;
+    marker(
+        status,
+        &body,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "fence_lost",
+        "not_saved",
+    );
+    assert_eq!(
+        repo.get_diversion(row.id).await.unwrap().unwrap().status,
+        DiversionStatus::Active
+    );
+
+    // A lost COMMIT reply plus fence loss may have saved the intent.
+    let (state, repo, _fake) = fixture(OperationMode::Enforced).await;
+    let row = active(&state).await;
+    let fence = state.fence.clone();
+    *repo.after_diversion_commit.lock().unwrap() = Some((
+        "scrubber_withdraw_requested",
+        Box::new(move || {
+            fence.set(false);
+            fence.set(true);
+            Err(PrefixdError::Database(sqlx::Error::Protocol(
+                "commit reply lost".into(),
+            )))
+        }),
+    ));
+    let (status, body) = withdraw(&router(&state), row.id, "investigated").await;
+    marker(
+        status,
+        &body,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "fence_lost",
+        "unknown",
     );
 }
 

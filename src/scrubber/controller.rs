@@ -251,18 +251,18 @@ pub struct ScrubberController {
 
 /// A diversion withdrawal failure with the outcome the controller knows.
 #[derive(Debug)]
-pub(crate) struct DiversionWithdrawalError {
+pub(crate) struct DiversionWithdrawalFailure {
     pub(crate) withdrawal: WithdrawalOutcome,
     pub(crate) error: PrefixdError,
 }
 
-impl From<PrefixdError> for DiversionWithdrawalError {
+impl From<PrefixdError> for DiversionWithdrawalFailure {
     fn from(error: PrefixdError) -> Self {
         Self::unknown(error)
     }
 }
 
-impl DiversionWithdrawalError {
+impl DiversionWithdrawalFailure {
     fn not_saved(error: PrefixdError) -> Self {
         Self {
             withdrawal: WithdrawalOutcome::NotSaved,
@@ -1068,9 +1068,9 @@ impl ScrubberController {
         id: Uuid,
         actor: &str,
         reason: String,
-    ) -> std::result::Result<Diversion, DiversionWithdrawalError> {
+    ) -> std::result::Result<Diversion, DiversionWithdrawalFailure> {
         if reason.trim().is_empty() || reason.len() > 1024 {
-            return Err(DiversionWithdrawalError::not_saved(
+            return Err(DiversionWithdrawalFailure::not_saved(
                 PrefixdError::InvalidReason(
                     "reason must contain text and be at most 1024 UTF-8 bytes",
                 ),
@@ -1080,29 +1080,28 @@ impl ScrubberController {
         let turn = state
             .fence
             .begin_turn()
-            .map_err(DiversionWithdrawalError::not_saved)?;
+            .map_err(DiversionWithdrawalFailure::not_saved)?;
         Self::ensure_request(state, &mut runtime, &turn)
-            .map_err(DiversionWithdrawalError::not_saved)?;
+            .map_err(DiversionWithdrawalFailure::not_saved)?;
         let _guard = state.mitigation_lock.lock().await;
         Self::ensure_request(state, &mut runtime, &turn)
-            .map_err(DiversionWithdrawalError::not_saved)?;
-        let db = ScrubberDb::interactive(state).map_err(DiversionWithdrawalError::not_saved)?;
+            .map_err(DiversionWithdrawalFailure::not_saved)?;
+        let db = ScrubberDb::interactive(state).map_err(DiversionWithdrawalFailure::not_saved)?;
         let found = db.repo.get_diversion(id).await;
         // Another controller may have finished this row since the turn ended.
         Self::ensure_request(state, &mut runtime, &turn)
-            .map_err(DiversionWithdrawalError::not_saved)?;
+            .map_err(DiversionWithdrawalFailure::not_saved)?;
         let mut row = found
-            .map_err(DiversionWithdrawalError::not_saved)?
+            .map_err(DiversionWithdrawalFailure::not_saved)?
             .ok_or_else(|| {
-                DiversionWithdrawalError::not_saved(PrefixdError::NotFound(
+                DiversionWithdrawalFailure::not_saved(PrefixdError::NotFound(
                     "unknown diversion".into(),
                 ))
             })?;
         if row.pop != state.settings.pop {
-            return Err(DiversionWithdrawalError::not_saved(PrefixdError::conflict(
-                ConflictCause::WrongPop,
-                "diversion belongs to another POP",
-            )));
+            return Err(DiversionWithdrawalFailure::not_saved(
+                PrefixdError::conflict(ConflictCause::WrongPop, "diversion belongs to another POP"),
+            ));
         }
         if row.status.outstanding() {
             row.status = DiversionStatus::Withdrawing;
@@ -1119,23 +1118,23 @@ impl ScrubberController {
                         Err(PrefixdError::Database(_)) => WithdrawalOutcome::Unknown,
                         Err(_) => WithdrawalOutcome::NotSaved,
                     };
-                    return Err(DiversionWithdrawalError { withdrawal, error });
+                    return Err(DiversionWithdrawalFailure { withdrawal, error });
                 }
                 (Ok(()), None) => {}
                 (Err(error @ PrefixdError::Database(_)), None) => {
                     Self::latch_all(&mut runtime, "durable diversion outcome unknown");
-                    return Err(DiversionWithdrawalError::unknown(error));
+                    return Err(DiversionWithdrawalFailure::unknown(error));
                 }
                 (Err(error), None) => {
-                    return Err(DiversionWithdrawalError::not_saved(error));
+                    return Err(DiversionWithdrawalFailure::not_saved(error));
                 }
             }
             if let Err(error) = self.drive(&db, &mut runtime, &turn, &mut row).await {
                 Self::ensure_epoch(&mut runtime, &turn)
-                    .map_err(DiversionWithdrawalError::pending)?;
+                    .map_err(DiversionWithdrawalFailure::pending)?;
                 if matches!(error, PrefixdError::Database(_)) {
                     Self::latch_all(&mut runtime, "durable diversion outcome unknown");
-                    return Err(DiversionWithdrawalError::pending(error));
+                    return Err(DiversionWithdrawalFailure::pending(error));
                 }
                 let before = lifecycle(&row);
                 Self::failed(&mut runtime, &mut row, "withdrawal could not be confirmed");
@@ -1145,25 +1144,25 @@ impl ScrubberController {
                     let (saved, ensured) =
                         Self::save_and_check(&db, &mut runtime, &turn, &row, action).await;
                     if let Some(error) = ensured {
-                        return Err(DiversionWithdrawalError::pending(error));
+                        return Err(DiversionWithdrawalFailure::pending(error));
                     }
                     match saved {
                         Ok(()) => {}
                         Err(error @ PrefixdError::Database(_)) => {
                             Self::latch_all(&mut runtime, "durable diversion outcome unknown");
-                            return Err(DiversionWithdrawalError::pending(error));
+                            return Err(DiversionWithdrawalFailure::pending(error));
                         }
                         Err(error) => {
                             Self::latch_all(&mut runtime, "durable withdrawal unavailable");
-                            return Err(DiversionWithdrawalError::pending(error));
+                            return Err(DiversionWithdrawalFailure::pending(error));
                         }
                     }
                 }
                 if matches!(error, PrefixdError::DatabaseBudgetExceeded) {
-                    return Err(DiversionWithdrawalError::pending(error));
+                    return Err(DiversionWithdrawalFailure::pending(error));
                 }
             }
-            Self::ensure_epoch(&mut runtime, &turn).map_err(DiversionWithdrawalError::pending)?;
+            Self::ensure_epoch(&mut runtime, &turn).map_err(DiversionWithdrawalFailure::pending)?;
         }
         let _ = state
             .ws_broadcast
