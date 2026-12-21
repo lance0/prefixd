@@ -2113,9 +2113,8 @@ async fn startup_error_names_missing_http2() {
 /// through tonic's plaintext connector, `TlsDial` and the Unix connector.
 #[tokio::test]
 async fn startup_error_names_refused_unresolved_and_unusable_endpoints() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
+    // Port 0 is unassignable, so no parallel test can take this target.
+    let address: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let refused = format!(
         "rustbgpd connection to {address} failed: connection refused: nothing listens there"
     );
