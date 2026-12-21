@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::api::auth::{AuthPrincipal, require_role};
 use crate::domain::{AutomationControl, Mitigation, OperatorRole, PausedEvent};
-use crate::error::PrefixdError;
+use crate::error::{ApiErrorCode, PrefixdError};
 use crate::fence::Turn;
 
 use super::{AppError, MAX_USERNAME_LEN, valid_withdrawal_reason, validate_string_len};
@@ -42,6 +42,9 @@ pub enum AutomationState {
 #[derive(Debug, Serialize, ToSchema)]
 pub struct AutomationStatus {
     pub state: AutomationState,
+    /// Present on `GET /v1/automation`'s 503 when the state could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<ApiErrorCode>,
     /// Changes on every pause and every resume; absent when unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
@@ -59,6 +62,7 @@ impl AutomationStatus {
     pub(super) fn unknown() -> Self {
         Self {
             state: AutomationState::Unknown,
+            code: None,
             revision: None,
             paused_at: None,
             paused_by: None,
@@ -74,6 +78,7 @@ impl AutomationStatus {
             } else {
                 AutomationState::Active
             },
+            code: None,
             revision: Some(control.revision),
             paused_at: control.paused_at,
             paused_by: control.paused_by.filter(|_| detail),
@@ -193,7 +198,7 @@ pub(super) async fn observe(
         (status = 200, description = "Current state", body = AutomationStatus),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Viewer role required"),
-        (status = 503, description = "The state could not be read; the body says `unknown`", body = AutomationStatus)
+        (status = 503, description = "The state could not be read; the body says `unknown` with code `automation_state_unavailable`", body = AutomationStatus)
     )
 )]
 pub async fn get_automation(
@@ -201,18 +206,19 @@ pub async fn get_automation(
     principal: AuthPrincipal,
 ) -> Result<Response, StatusCode> {
     require_role(&principal, OperatorRole::Viewer)?;
-    let status = observe(
+    let mut status = observe(
         &state,
         &principal,
         tokio::time::Instant::now() + READ_TIMEOUT,
     )
     .await;
-    let code = if status.state == AutomationState::Unknown {
+    let status_code = if status.state == AutomationState::Unknown {
+        status.code = Some(ApiErrorCode::AutomationStateUnavailable);
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::OK
     };
-    Ok((code, Json(status)).into_response())
+    Ok((status_code, Json(status)).into_response())
 }
 
 /// Pause automatic mitigations

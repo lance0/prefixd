@@ -161,6 +161,15 @@ macro_rules! active_quota_usage_sql {
     };
 }
 
+/// The FlowSpec quota reads in guardrail order (customer, POP, global), as
+/// `pg_stat_activity` shows them. Lock-wait tests stop at each one by its text.
+#[cfg(all(test, feature = "test-utils"))]
+pub(crate) const ACTIVE_FLOWSPEC_QUOTA_READS: [&str; 3] = [
+    active_flowspec_customer_count_sql!(),
+    active_flowspec_pop_count_sql!(),
+    active_flowspec_global_count_sql!(),
+];
+
 /// The `ApiTokenRow` columns, spliced with `concat!` so each query stays static.
 macro_rules! api_token_columns {
     () => {

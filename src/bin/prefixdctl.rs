@@ -2191,7 +2191,9 @@ async fn cmd_withdraw_mitigation(
         let detail = body["error"].as_str().map(human_text);
         let message = match body["withdrawal"].as_str() {
             Some("not_saved")
-                if body["code"].is_string() && body["code"] != "withdrawal_unknown" =>
+                if body["code"].is_string()
+                    && body["code"] != "withdrawal_unknown"
+                    && body["code"] != "mutation_outcome_unknown" =>
             {
                 Some(format!(
                     "withdrawal not saved: {} This attempt saved nothing and sent no delete.",
@@ -4657,6 +4659,13 @@ mod tests {
         use reqwest::StatusCode;
         for (status, outcome, code, exit, label) in [
             (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "not_saved",
+                "mutation_outcome_unknown",
+                1,
+                "withdrawal outcome unknown",
+            ),
+            (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unknown",
                 "withdrawal_unknown",
@@ -4666,14 +4675,28 @@ mod tests {
             (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "not_saved",
-                "withdrawal_not_saved",
+                "storage_unavailable",
+                1,
+                "withdrawal not saved",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "not_saved",
+                "standby",
+                1,
+                "withdrawal not saved",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "not_saved",
+                "conflict_wrong_pop",
                 1,
                 "withdrawal not saved",
             ),
             (
                 StatusCode::BAD_REQUEST,
                 "not_saved",
-                "not_active",
+                "mitigation_not_active",
                 6,
                 "withdrawal not saved",
             ),

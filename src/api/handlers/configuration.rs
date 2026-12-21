@@ -1,5 +1,5 @@
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -14,6 +14,19 @@ use crate::api::auth::AuthPrincipal;
 use crate::api::auth::{require_auth, require_role};
 use crate::error::ApiErrorCode;
 use crate::state::ReloadError;
+
+/// A validation refusal: every per-error message and key path stays under
+/// `details.errors`, with one `validation_failed` code and a fixed message.
+pub(super) fn validation_failed(errors: Vec<String>) -> Response {
+    (
+        ApiErrorCode::ValidationFailed.status(),
+        Json(
+            ErrorResponse::new(ApiErrorCode::ValidationFailed, "validation failed")
+                .with_details(serde_json::json!({ "errors": errors })),
+        ),
+    )
+        .into_response()
+}
 
 #[derive(Serialize, ToSchema)]
 pub struct ReloadResponse {
@@ -257,7 +270,7 @@ pub struct UpdatePlaybooksRequest {
 pub async fn update_playbooks(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    body: Result<Json<UpdatePlaybooksRequest>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<UpdatePlaybooksRequest>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
     use crate::api::auth::require_role;
     use crate::config::Playbooks;
@@ -269,13 +282,12 @@ pub async fn update_playbooks(
     let Json(body) = match body {
         Ok(payload) => payload,
         Err(rejection) => {
-            tracing::warn!(target: "prefixd::api::handlers", error = %rejection, "invalid playbook update payload");
-            // The editors show this verbatim, for example an unknown rule key.
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "errors": [rejection.body_text()] })),
-            )
-                .into_response());
+            tracing::warn!(target: "prefixd::api::handlers", "invalid playbook update payload");
+            return Ok(validation_failed(vec![
+                rejection
+                    .decode_failure()
+                    .unwrap_or_else(|| "invalid playbook request body".into()),
+            ]));
         }
     };
 
@@ -288,11 +300,7 @@ pub async fn update_playbooks(
     let mut errors = new_playbooks.validate();
     errors.extend(new_playbooks.check_settings(&state.settings, state.announcer.capabilities()));
     if !errors.is_empty() {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "errors": errors })),
-        )
-            .into_response());
+        return Ok(validation_failed(errors));
     }
 
     // Serialize concurrent updates and keep in-memory state consistent with disk updates.
@@ -392,7 +400,7 @@ pub enum AlertingUpdate {
 pub async fn update_alerting_config(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    body: Result<Json<AlertingUpdate>, axum::extract::rejection::JsonRejection>,
+    body: Result<Json<AlertingUpdate>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
     use crate::api::auth::require_role;
     use crate::domain::OperatorRole;
@@ -411,11 +419,7 @@ pub async fn update_alerting_config(
             if errors.is_empty() {
                 return Err(invalid_payload());
             }
-            return Ok((
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "errors": errors })),
-            )
-                .into_response());
+            return Ok(validation_failed(errors));
         }
         Err(_) => return Err(invalid_payload()),
     };
@@ -425,21 +429,13 @@ pub async fn update_alerting_config(
     let current_config = alerting_guard.config().clone();
     let merge_errors = new_config.merge_secrets(&current_config);
     if !merge_errors.is_empty() {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "errors": merge_errors })),
-        )
-            .into_response());
+        return Ok(validation_failed(merge_errors));
     }
 
     // Validate after secret merge
     let errors = new_config.validate();
     if !errors.is_empty() {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "errors": errors })),
-        )
-            .into_response());
+        return Ok(validation_failed(errors));
     }
 
     // Atomic save to alerting.yaml
@@ -569,10 +565,7 @@ pub async fn get_correlation_config(
 pub async fn update_correlation_config(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
-    body: Result<
-        Json<crate::correlation::CorrelationConfig>,
-        axum::extract::rejection::JsonRejection,
-    >,
+    body: Result<Json<crate::correlation::CorrelationConfig>, crate::api::error::JsonBodyRejection>,
 ) -> Result<impl IntoResponse, StatusCode> {
     use crate::domain::OperatorRole;
     use crate::observability::{ActorType, AuditEntry};
@@ -590,11 +583,7 @@ pub async fn update_correlation_config(
     // Validate config
     let errors = new_config.validate(&state.settings.ingest_authorization());
     if !errors.is_empty() {
-        return Ok((
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "errors": errors })),
-        )
-            .into_response());
+        return Ok(validation_failed(errors));
     }
 
     // Hold the write guard across save and publish, as reload does, so a

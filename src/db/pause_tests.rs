@@ -680,7 +680,13 @@ async fn unreadable_control_row_fails_closed_everywhere() {
 
     let (status, state) = get(&ban.app, "/v1/automation").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(state, json!({ "state": "unknown" }));
+    assert_eq!(
+        state,
+        json!({
+            "state": "unknown",
+            "code": "automation_state_unavailable"
+        })
+    );
     let (status, _) = get(&ban.app, "/v1/automation/review").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let (status, health) = get(&ban.app, "/v1/health/detail").await;

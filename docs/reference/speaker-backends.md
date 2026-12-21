@@ -615,6 +615,72 @@ the shipped rustbgpd config, let the speaker remove leased intent after renewal
 stops; enabling them does not convert existing unleased rules. Monitor
 controller availability and restore reconciliation after failure.
 
+## Controller stop and failure behavior
+
+What prefixd leaves at the speaker when it stops depends on the rule kind, the
+speaker and the lease setting, not only on the desired rows in PostgreSQL. This
+table is the single comparison. It describes speaker and controller state, not
+router enforcement: a removed local route does not prove that a router dropped
+the mitigation, and a retained one does not prove that traffic is filtered.
+Lease expiry removes local speaker intent only; a received rule with the same
+key and routers acting as Graceful Restart helpers can keep it for their own
+timers.
+
+| Rule kind | Speaker and setting | Controller stop | Controller crash loop | PostgreSQL outage | Speaker restart |
+| --- | --- | --- | --- | --- | --- |
+| FlowSpec | rustbgpd, shipped config (`bgp.rustbgpd.leased_flowspec: true`) | Leased. rustbgpd withdraws the rules within one lease after the last renewal, plus its RIB queue lag. When prefixd returns, reconciliation expires overdue mitigations and re-adds still-desired rules. | A start that passes the startup checks adopts the owner's live lease and renews it at once, before reconciliation and without the fence; until a database read refreshes the bound, that renewal is bounded to one margin after that start. An active start that reaches reconciliation also re-adds active leased rules. A start refused before renewal does not extend the lease, and a gap longer than one lease lets rustbgpd withdraw the rules. A restart loop that fails after the startup checks, for example on a port in use, TLS or the scrubber check, can therefore keep leased rules past their TTLs. | Renewal is unfenced and continues until the TTL bound: one margin after the latest leased `expires_at` from the last successful read or leased write. Renewal then stops, and rustbgpd withdraws the rules within one more lease, plus its RIB queue lag. | rustbgpd loses its local routes and lease generations. A running controller detects the changed incarnation or a refused renewal and wakes a full leased re-add at once; a stopped controller re-adds at its next startup. |
+| FlowSpec | rustbgpd, `leased_flowspec: false` or the key omitted (code default) | Unleased. Rules stay announced until prefixd returns or an operator withdraws them; TTL expiry waits for the controller. When prefixd returns, reconciliation expires overdue mitigations. | Unleased; rules stay announced. A start that reaches reconciliation expires overdue rows, but nothing withdraws active rules while the controller is down. | Rules stay announced. Expiry, repair and new mutations wait for the database and a fence turn. | rustbgpd loses its local routes. A running controller repairs missing rules on its next reconciliation pass; a stopped controller leaves them absent until it returns. |
+| FlowSpec | GoBGP profile (no lease) | Unleased. Rules stay announced until prefixd returns or an operator withdraws them; TTL expiry waits for the controller. When prefixd returns, reconciliation expires overdue mitigations. | Unleased; rules stay announced. A start that reaches reconciliation expires overdue rows, but nothing withdraws active rules while the controller is down. | Rules stay announced. Expiry, repair and new mutations wait for the database and a fence turn. | GoBGP loses its local rules. A running controller re-announces them from persisted intent on its next reconciliation pass; a stopped controller leaves them absent until it returns. |
+| Blackhole | rustbgpd, `blackhole.enabled: true` and `blackhole.leased: true` | Leased. rustbgpd withdraws the routes within one lease after the last renewal, plus its RIB queue lag. When prefixd returns, reconciliation expires overdue mitigations and re-adds still-desired routes. | As leased FlowSpec: a start that passes the startup checks renews the shared lease at once, before reconciliation and without the fence, and an active start that reaches reconciliation also re-adds the routes. A start refused before renewal does not extend the lease, and a gap longer than one lease removes the routes. A restart loop that fails after the startup checks can therefore keep leased routes past their TTLs. | Uses the same owner lease and TTL bound as leased FlowSpec, and the bound counts both kinds together; renewal stops at the bound and rustbgpd withdraws the routes within one more lease, plus its RIB queue lag. | rustbgpd loses its local routes and lease generations. A running controller detects the changed incarnation or a refused renewal and wakes a full leased re-add for both kinds at once; a stopped controller re-adds at its next startup. |
+| Blackhole | rustbgpd, `blackhole.enabled: true` and `blackhole.leased: false` (default) | Unleased. Routes stay announced until prefixd returns or an operator withdraws them; TTL expiry waits for the controller. When prefixd returns, reconciliation expires overdue mitigations. | Unleased; routes stay announced. A start that reaches reconciliation expires overdue rows, but nothing withdraws active routes while the controller is down. | Routes stay announced. Expiry, repair and new mutations wait for the database and a fence turn. | rustbgpd loses its local routes. A running controller repairs them on its next reconciliation pass; a stopped controller leaves them absent until it returns. |
+
+**The default is split.** `blackhole.leased` defaults to `false`, and the
+shipped `configs/prefixd.yaml` does not set it. Enabling blackholes on that
+install therefore puts unleased RTBH routes beside
+[leased FlowSpec](configuration.md#leased-flowspec), with the different stop
+behavior in the table. Set `blackhole.leased: true` when enabling blackholes
+against rustbgpd so both rule kinds share one owner and lease and lapse
+together. Existing unleased routes are not converted; they stay unleased until
+withdrawn or expired. The change is hard to undo: while leased blackholes are
+active or awaiting withdrawal, startup refuses `blackhole.enabled: false` or
+`blackhole.leased: false`, and it refuses quotas whose leased FlowSpec and
+blackhole keys together exceed rustbgpd's per-owner key cap; see
+[leased blackholes](configuration.md#leased-blackholes). GoBGP provides neither blackholes nor a lease, and
+startup refuses `blackhole.enabled` without the speaker capability.
+
+**Alert on restart loops.** A start that fails before serving `/metrics`
+leaves the scrape down, so `PrefixdDown` and, while leased mitigations are
+active, `PrefixdLeasedMitigationsAtRisk` fire; see the
+[availability alerts](../how-to/grafana.md#availability-alerts). prefixd exports
+no restart counter, so a loop that serves metrics between crashes can keep
+`up` flapping without firing either. Alert on the supervisor's restart count
+as well, such as systemd's `NRestarts` or Docker's `RestartCount`.
+
+**One lease covers both kinds.** Leased FlowSpec uses `blackhole.lease_seconds`
+even when `blackhole.enabled` is false. The value defaults to 60 and accepts
+5 through 3600. Any leased add moves the owner's whole deadline, and every
+leased rule and route of that owner counts toward one TTL bound. The margin is
+`max(blackhole.lease_seconds, timers.reconciliation_interval_seconds +
+blackhole.lease_seconds / 3)`. Before any successful read or leased write,
+renewal is bounded to one margin after startup; a read or write that refreshes
+the bound after a stop renews at once. A standby also reads leased intent on the
+reconciliation interval so a failover follows the same bound. Health reports
+`speaker.lease.renew_until` and `renewal_stopped: "ttl_bound"`; the full rule is
+in [ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
+
+Before changing a lease setting, an operation mode or a release, read the
+upgrade guide's [leased mitigation outage alert](../how-to/upgrading.md#leased-mitigation-outage-alert),
+[lease re-adds and repairs](../how-to/upgrading.md#lease-re-adds-and-repairs),
+[mitigation origin mode](../how-to/upgrading.md#mitigation-origin-mode) (a
+dry-run controller never renews, and downgrading below that release drops its
+origin-mode protection), [v0.26.0 → 0.27.0](../how-to/upgrading.md#v0260--0270)
+which shipped the FlowSpec lease, and
+[downgrading to 0.26.0](../how-to/upgrading.md#downgrading-to-0260). For a
+restart or a downgrade with leased rules active, see
+[controller restart](../how-to/upgrading.md#controller-restart),
+[database schema version and downgrade](../how-to/upgrading.md#database-schema-version-and-downgrade),
+and [rollback 0.30.0 to 0.29.1](../how-to/upgrading.md#rollback-0300-to-0291).
+
 ## Withdrawal recovery
 
 Detector unban, operator single/bulk withdrawal and TTL expiry persist immutable

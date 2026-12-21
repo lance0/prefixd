@@ -567,7 +567,7 @@ describe("playbook editors with rules and blackhole steps", () => {
 
   it.each(["form", "YAML"])("%s: shows the controller's validation errors verbatim", async (view) => {
     const refusal = "playbook[0] (\"amp_reflection\") step[0]: rule[1]: fragment matching not allowed (guardrails.allow_fragment_match=false)"
-    controller.route("PUT", "/v1/config/playbooks", () => json({ errors: [refusal] }, 400))
+    controller.route("PUT", "/v1/config/playbooks", () => json({ code: "validation_failed", error: "invalid playbook config", details: { errors: [refusal] } }, 400))
 
     if (view === "form") {
       renderApp(<PlaybookEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })

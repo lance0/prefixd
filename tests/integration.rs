@@ -895,7 +895,7 @@ async fn test_foreign_pop_cannot_delete_local_rule_or_receive_local_repair() {
                 .unwrap();
             let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(response["failed"], 1);
-            assert_eq!(response["results"][0]["code"], "wrong_pop");
+            assert_eq!(response["results"][0]["code"], "conflict_wrong_pop");
             assert_eq!(response["results"][0]["status"], "not_saved");
         }
         assert_eq!(speaker.announced_count().await, 1);
@@ -2442,6 +2442,8 @@ async fn test_bulk_withdraw_mitigations() {
     assert_eq!(json["withdrawn"], 2);
     assert_eq!(json["failed"], 1);
     assert_eq!(json["results"].as_array().unwrap().len(), 3);
+    assert_eq!(json["results"][2]["status"], "not_saved");
+    assert_eq!(json["results"][2]["code"], "not_found");
 }
 
 // Auth tests with bearer token
@@ -2735,7 +2737,7 @@ async fn test_update_playbooks_rejects_invalid_correlation_override() {
     let (status, refused) = correlation_config_request(&app, "PUT", path, &body.to_string()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert!(
-        refused["errors"][0]
+        refused["details"]["errors"][0]
             .as_str()
             .unwrap()
             .contains("correlation.min_sources"),
@@ -2765,7 +2767,7 @@ async fn test_update_playbooks_checks_and_keeps_the_unban_hold() {
     let (status, refused) = put(241).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert!(
-        refused["errors"][0]
+        refused["details"]["errors"][0]
             .as_str()
             .unwrap()
             .contains("unban_hold_seconds 241"),
@@ -2790,20 +2792,23 @@ async fn test_update_playbooks_invalid_json_returns_400() {
                 .method("PUT")
                 .uri("/v1/config/playbooks")
                 .header("content-type", "application/json")
-                .body(Body::from(r#"{"playbooks":"not-an-array"}"#))
+                .body(Body::from(
+                    r#"{"playbooks":"https://canary.invalid/private-token"}"#,
+                ))
                 .unwrap(),
         )
         .await
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    // The dashboard editors show the decoder's reason verbatim.
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(!body.to_string().contains("private-token"));
+    assert!(!body.to_string().contains("https://"));
     assert!(
-        body["errors"][0]
+        validation_errors(&body)[0]
             .as_str()
             .is_some_and(|error| error.contains("invalid type")),
         "{body}"
@@ -2908,7 +2913,7 @@ async fn test_update_playbooks_unknown_key_returns_400_and_keeps_file() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{key}");
         let json = json.unwrap();
         assert!(
-            json["errors"][0]
+            json["details"]["errors"][0]
                 .as_str()
                 .is_some_and(|error| error.contains(&format!("unknown field `{key}`"))),
             "{key}: {json}"
@@ -3099,7 +3104,7 @@ async fn update_alerting_refuses_removed_escalated_event_with_guidance() {
         let (status, response) =
             correlation_config_request(&app, "PUT", uri, &body.to_string()).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-        let errors = response["errors"].as_array().unwrap();
+        let errors = validation_errors(&response);
         assert_eq!(errors.len(), 1, "{response}");
         let error = errors[0].as_str().unwrap();
         assert!(error.starts_with(expected_path), "{error}");
@@ -3155,12 +3160,13 @@ async fn update_alerting_refuses_operations_events_and_keeps_the_opt_in() {
             let (status, response) =
                 correlation_config_request(&app, "PUT", uri, &body.to_string()).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
-            let errors = response["errors"].as_array().unwrap();
+            let errors = validation_errors(&response);
             assert_eq!(errors.len(), 1, "{response}");
             let error = errors[0].as_str().unwrap();
             assert!(error.starts_with(expected_path), "{error}");
             assert!(error.contains("set `operations: true`"), "{error}");
-            assert!(!error.contains(CANARY), "{error}");
+            assert!(!response.to_string().contains(CANARY), "{response}");
+            assert!(!response.to_string().contains("https://"), "{response}");
             assert!(!path.exists(), "rejected PUT wrote alerting.yaml");
         }
     }
@@ -3330,11 +3336,12 @@ async fn alert_destination_url_rejections_preserve_running_and_saved_config() {
             let body = axum::body::to_bytes(response.into_body(), 4096)
                 .await
                 .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                serde_json::json!({
-                    "errors": [format!("destination[{index}] ({kind}): {field} host IP is not allowed")]
-                })
+                validation_errors(&body),
+                &[format!(
+                    "destination[{index}] ({kind}): {field} host IP is not allowed"
+                )]
             );
             let current = state.alerting.read().await.clone();
             assert!(Arc::ptr_eq(&current, &current_service));
@@ -3437,7 +3444,8 @@ async fn alerting_editor_keeps_env_backed_secrets_out_of_saved_config() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(body, serde_json::json!({ "errors": [error] }));
+        assert_eq!(validation_errors(&body), &[error]);
+        assert!(!body.to_string().contains(&path_value));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         let (_, running) = send("GET", None).await;
         assert_eq!(running, current);
@@ -4060,6 +4068,8 @@ async fn test_bulk_acknowledge_mitigations() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["acknowledged"], 2);
     assert_eq!(json["failed"], 1);
+    assert_eq!(json["results"][2]["code"], "acknowledgment_rejected");
+    assert!(json["results"][0].get("code").is_none());
 
     // Verify acknowledged filter: acknowledged=true
     let response = app
@@ -4197,7 +4207,7 @@ async fn test_batch_event_ingestion_partial_success() {
             {
                 "timestamp": "2026-01-16T14:00:01Z",
                 "source": "fastnetmon",
-                "victim_ip": "not_an_ip",
+                "victim_ip": "https://canary.invalid/private-token",
                 "vector": "syn_flood"
             },
             {
@@ -4232,6 +4242,10 @@ async fn test_batch_event_ingestion_partial_success() {
     let results = json["results"].as_array().unwrap();
     assert_eq!(results[1]["status"], "rejected");
     assert!(results[1]["error"].as_str().unwrap().contains("IP"));
+    assert!(!json.to_string().contains("private-token"));
+    assert_eq!(results[1]["code"], "validation_failed");
+    assert!(results[0].get("code").is_none());
+    assert!(results[2].get("code").is_none());
 }
 
 #[tokio::test]
@@ -4275,6 +4289,7 @@ async fn test_batch_event_ingestion_rejects_one_scope_selector_item_only() {
     assert_eq!(json["rejected"], 1, "{json}");
     let results = json["results"].as_array().unwrap();
     assert_eq!(results[0]["status"], "rejected");
+    assert_eq!(results[0]["code"], "invalid_body");
     assert!(
         results[0]["error"]
             .as_str()
@@ -4659,7 +4674,7 @@ async fn notification_preferences_strip_removed_mute_and_refuse_it_on_put() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let errors = body["errors"].as_array().unwrap();
+        let errors = validation_errors(&body);
         assert_eq!(errors.len(), 1, "{body}");
         assert!(
             errors[0]
@@ -6692,6 +6707,273 @@ async fn test_alertmanager_resolved_alerts_trigger_withdraw() {
     );
 }
 
+/// Insert a second member after the last one of a JSON object, so a decoder
+/// that keeps the last duplicate would read `value`.
+fn with_duplicate(object: &str, key: &str, value: &str) -> String {
+    let body = object.trim_end().strip_suffix('}').unwrap();
+    format!(r#"{body},"{key}":"{value}"}}"#)
+}
+
+/// A duplicate member is refused, never resolved by its last value: a second
+/// `status` must not turn a firing alert into a withdrawal.
+#[tokio::test]
+async fn test_alertmanager_duplicate_status_is_refused() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let firing = make_alert("firing", "203.0.113.10", "udp_flood", "critical", "dup_fp");
+    let (status, json) = post_alertmanager(&app, &make_alertmanager_payload(&[firing])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json["results"][0]["mitigation_id"].is_string(), "{json}");
+
+    let alert = make_alert("firing", "203.0.113.10", "udp_flood", "critical", "dup_fp");
+    let alert = with_duplicate(&alert.to_string(), "status", "resolved");
+    let payload =
+        make_alertmanager_payload(&[serde_json::json!("ALERT")]).replace(r#""ALERT""#, &alert);
+    let (status, json) = post_alertmanager(&app, &payload).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.ends_with("alerts[0]: duplicate field `status`")),
+        "{json}"
+    );
+
+    // The mitigation is still active: a real resolve withdraws it now.
+    let resolved = make_alert(
+        "resolved",
+        "203.0.113.10",
+        "udp_flood",
+        "critical",
+        "dup_fp",
+    );
+    let (status, json) = post_alertmanager(&app, &make_alertmanager_payload(&[resolved])).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json["results"][0]["status"]
+            .as_str()
+            .is_some_and(|status| status.starts_with("withdrawn")),
+        "{json}"
+    );
+}
+
+/// A second `action` must not turn a ban into an unban.
+#[tokio::test]
+async fn test_fastnetmon_duplicate_action_is_refused() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let ban = make_fastnetmon_payload("ban", "203.0.113.10", Some("dup-uuid"));
+    let (status, json) = post_fastnetmon(&app, &ban).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{json}");
+
+    let (status, json) = post_fastnetmon(&app, &with_duplicate(&ban, "action", "unban")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.ends_with("duplicate field `action`")),
+        "{json}"
+    );
+}
+
+/// The detector event decode refuses a duplicate field instead of keeping the
+/// last one, on the single and the batch route.
+#[tokio::test]
+async fn test_event_duplicate_action_is_refused() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let event = make_event_json("fastnetmon", "203.0.113.10", 0.9);
+    let event = with_duplicate(&with_duplicate(&event, "action", "ban"), "action", "unban");
+    let (status, json) = post_event(&app, &event).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert_eq!(json["code"], "invalid_body", "{json}");
+    assert!(
+        json["details"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.ends_with("duplicate field `action`")),
+        "{json}"
+    );
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/events/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"events":[{event}]}}"#)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["rejected"], 1, "{json}");
+    assert_eq!(json["results"][0]["code"], "invalid_body", "{json}");
+    assert_eq!(
+        json["results"][0]["error"], "duplicate field `action`",
+        "{json}"
+    );
+}
+
+/// Append an object member whose value is raw JSON, such as a free-form
+/// object holding a duplicate key.
+fn with_raw_member(object: &str, key: &str, raw: &str) -> String {
+    let body = object.trim_end().strip_suffix('}').unwrap();
+    format!(r#"{body},"{key}":{raw}}}"#)
+}
+
+/// Two events with a duplicate member the typed decode would not see: one
+/// inside `raw_details`, one in an unknown top-level member.
+fn events_with_untyped_duplicates() -> (String, String) {
+    let nested = with_raw_member(
+        &make_event_json("fastnetmon", "203.0.113.10", 0.9),
+        "raw_details",
+        r#"{"action":"ban","action":"unban"}"#,
+    );
+    let unknown = with_duplicate(
+        &with_duplicate(
+            &make_event_json("fastnetmon", "203.0.113.10", 0.9),
+            "note",
+            "first",
+        ),
+        "note",
+        "second",
+    );
+    (nested, unknown)
+}
+
+/// A duplicate anywhere in a detector event is refused, including inside
+/// `raw_details` and in a member the typed decode ignores.
+#[tokio::test]
+async fn test_event_duplicate_member_at_any_depth_is_refused() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let (nested, unknown) = events_with_untyped_duplicates();
+    for (event, reason) in [
+        (&nested, "raw_details: duplicate field `action`"),
+        (&unknown, "duplicate field `note`"),
+    ] {
+        let (status, json) = post_event(&app, event).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert_eq!(json["code"], "invalid_body", "{json}");
+        assert!(
+            json["details"]["reason"]
+                .as_str()
+                .is_some_and(|text| text.ends_with(reason)),
+            "{json}"
+        );
+        assert!(!json.to_string().contains("unban"), "{json}");
+        assert!(!json.to_string().contains("second"), "{json}");
+    }
+}
+
+/// In a batch, a duplicate member refuses only its own item; the neighbors
+/// are still processed.
+#[tokio::test]
+async fn test_batch_event_duplicate_member_refuses_only_its_item() {
+    let app = setup_app_correlation(true, 1, 0.5).await;
+    let (nested, unknown) = events_with_untyped_duplicates();
+    let first = make_event_json("fastnetmon", "203.0.113.11", 0.9);
+    let last = make_event_json("fastnetmon", "203.0.113.12", 0.9);
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/events/batch")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"events":[{first},{nested},{unknown},{last}]}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MULTI_STATUS);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["accepted"], 2, "{json}");
+    assert_eq!(json["rejected"], 2, "{json}");
+    for index in [0, 3] {
+        assert!(json["results"][index]["code"].is_null(), "{json}");
+        assert!(
+            json["results"][index]["mitigation_id"].is_string(),
+            "{json}"
+        );
+    }
+    assert_eq!(json["results"][1]["code"], "invalid_body", "{json}");
+    assert_eq!(
+        json["results"][1]["error"], "raw_details: duplicate field `action`",
+        "{json}"
+    );
+    assert_eq!(json["results"][2]["code"], "invalid_body", "{json}");
+    assert_eq!(
+        json["results"][2]["error"], "duplicate field `note`",
+        "{json}"
+    );
+}
+
+/// A generic webhook body with a duplicate member is refused before mapping,
+/// so a second `action` cannot turn a ban into an unban.
+#[tokio::test]
+async fn test_webhook_duplicate_action_is_refused() {
+    let mut adapter = basic_webhook_adapter("radware");
+    adapter.fields.action = Some("$.action".into());
+    let app = setup_app_with_webhooks(vec![adapter]).await;
+    let ban =
+        r#"{"id":"dup-1","ip":"203.0.113.10","vector":"udp_flood","score":0.9,"action":"ban"}"#;
+    let (status, json) = post_webhook(&app, "radware", ban, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(json["results"][0]["mitigation_id"].is_string(), "{json}");
+
+    let body = with_duplicate(ban, "action", "unban");
+    let (status, json) = post_webhook(&app, "radware", &body, &[]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert!(
+        json["error"]
+            .as_str()
+            .is_some_and(|error| error.ends_with("duplicate field `action`")),
+        "{json}"
+    );
+}
+
+/// The corroborator body refuses a duplicate inside `raw_details` too.
+#[tokio::test]
+async fn test_corroborator_duplicate_member_is_refused() {
+    let app = setup_app_with_corroborating_source(
+        "router-cpu",
+        vec![prefixd::correlation::MatchDimension::Pop],
+        0.5,
+    )
+    .await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/signals/corroborator")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"source":"router-cpu","pop":"test-pop","raw_details":{"a":1,"a":2}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "invalid_body", "{json}");
+    assert!(
+        json["details"]["reason"]
+            .as_str()
+            .is_some_and(|text| text.ends_with("raw_details: duplicate field `a`")),
+        "{json}"
+    );
+}
+
 /// VAL-ADAPT-008: The same fingerprint and startsAt firing deduplicates.
 #[tokio::test]
 async fn test_alertmanager_fingerprint_dedup() {
@@ -8316,8 +8598,15 @@ async fn test_update_correlation_config_validation_error() {
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    let errors = json["errors"].as_array().unwrap();
+    let errors = validation_errors(&json);
     assert!(errors.len() >= 3, "should have multiple validation errors");
+}
+
+fn validation_errors(body: &serde_json::Value) -> &[serde_json::Value] {
+    assert_eq!(body["code"], "validation_failed", "{body}");
+    assert!(body["error"].is_string());
+    assert!(body.get("errors").is_none());
+    body["details"]["errors"].as_array().unwrap()
 }
 
 async fn correlation_config_request(
@@ -8378,7 +8667,7 @@ async fn test_correlation_non_finite_json_edit_preserves_config() {
             "accepted overflow payload: {payload}"
         );
         assert!(
-            rejection["errors"]
+            rejection["details"]["errors"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -10401,6 +10690,7 @@ async fn test_batch_rejects_corroborating_ban_per_item() {
     assert_eq!(json["rejected"], 2, "{json}");
     let results = json["results"].as_array().unwrap();
     assert_eq!(results[0]["status"], "rejected");
+    assert_eq!(results[0]["code"], "validation_failed");
     assert_eq!(results[0]["error"], corroborating_rejection("router-cpu"));
     assert!(results[1]["mitigation_id"].is_string(), "{json}");
     // A corroborating source posts no events, unbans included (ADR 021).
@@ -13655,22 +13945,23 @@ async fn test_withdraw_single_mitigation() {
     let mitigation_id = mitigations[0]["mitigation_id"].as_str().unwrap();
 
     // Withdraw it
-    let withdraw_body = serde_json::json!({
-        "operator_id": "test_operator",
-        "reason": "manual withdraw"
-    });
-    let response = app
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/mitigations/{}/withdraw", mitigation_id))
+    let withdraw = || {
+        app.clone().oneshot(
+            Request::post(format!("/v1/mitigations/{mitigation_id}/withdraw"))
                 .header("content-type", "application/json")
-                .body(Body::from(withdraw_body.to_string()))
+                .body(Body::from(
+                    r#"{"operator_id":"test_operator","reason":"manual withdraw"}"#,
+                ))
                 .unwrap(),
         )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    };
+    assert_eq!(withdraw().await.unwrap().status(), StatusCode::OK);
+    let retry = withdraw().await.unwrap();
+    assert_eq!(retry.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(retry.into_body(), 4096).await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["withdrawal"], "not_saved");
+    assert_eq!(body["code"], "mitigation_not_active");
 }
 
 #[tokio::test]
@@ -13693,6 +13984,12 @@ async fn test_withdraw_nonexistent_mitigation() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "not_found");
+    assert_eq!(body["withdrawal"], "not_saved");
 }
 
 // ─── Event ingestion edge cases ────────────────────────────────────────
@@ -15651,6 +15948,37 @@ mod anonymous_auth {
                     .status();
                 assert_eq!(status, StatusCode::UNAUTHORIZED, "anonymous {path}");
             }
+            if role == OperatorRole::Admin {
+                for (path, input, status, code) in [
+                    (
+                        "/v1/scrubbers/scrubber-a/arm",
+                        serde_json::json!({"revision":"test"}),
+                        StatusCode::CONFLICT,
+                        "conflict_scrubber_state",
+                    ),
+                    (
+                        withdraw.as_str(),
+                        serde_json::json!({"reason":" "}),
+                        StatusCode::BAD_REQUEST,
+                        "invalid_reason",
+                    ),
+                    (
+                        withdraw.as_str(),
+                        serde_json::json!({"reason":"retire"}),
+                        StatusCode::NOT_FOUND,
+                        "not_found",
+                    ),
+                ] {
+                    let answer = request(&app, "POST", path, Some(&cookie), Some(input)).await;
+                    assert_eq!(answer.status(), status, "{path}");
+                    let bytes = axum::body::to_bytes(answer.into_body(), 4096)
+                        .await
+                        .unwrap();
+                    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                    assert_eq!(body["code"], code, "{body}");
+                    assert!(body["error"].is_string());
+                }
+            }
             // Scrubbers are disabled in this fixture, so even Admin persists nothing;
             // the 403s above, not this check, prove the role boundary.
             assert!(repo.list_diversions("test1").await.unwrap().is_empty());
@@ -16874,7 +17202,14 @@ mod reason_and_bulk_validation {
             assert!(response.status().is_client_error());
             let error = body(response).await;
             assert_eq!(error["withdrawal"], "not_saved");
-            assert_eq!(error["code"], "invalid_request");
+            assert_eq!(
+                error["code"],
+                if path.contains("private-token") {
+                    "validation_failed"
+                } else {
+                    "invalid_body"
+                }
+            );
             assert!(error["error"].is_string());
             assert!(!error.to_string().contains("private-token"));
         }
@@ -17644,7 +17979,7 @@ mod query_router_validator_boundaries {
             if let Some(field) = error_field {
                 assert_eq!(status, StatusCode::BAD_REQUEST, "name={name:?}, ttl={ttl}");
                 assert!(
-                    response["errors"]
+                    response["details"]["errors"]
                         .as_array()
                         .unwrap()
                         .iter()
@@ -17723,7 +18058,7 @@ mod query_router_validator_boundaries {
             if let Some(fragment) = error_fragment {
                 assert_eq!(status, StatusCode::BAD_REQUEST, "names={names:?}");
                 assert!(
-                    response["errors"]
+                    response["details"]["errors"]
                         .as_array()
                         .unwrap()
                         .iter()
@@ -17853,7 +18188,7 @@ mod query_router_validator_boundaries {
                         );
                         let error_unit = format!("{field} exceeds {maximum} bytes");
                         assert!(
-                            response["errors"]
+                            response["details"]["errors"]
                                 .as_array()
                                 .unwrap()
                                 .iter()

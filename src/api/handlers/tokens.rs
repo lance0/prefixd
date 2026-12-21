@@ -1,8 +1,8 @@
 //! API token management (ADR 034 §9). Every route needs an Admin session: no
 //! token, admin tokens included, can mint, list or revoke tokens.
 
+use crate::api::error::Json;
 use axum::{
-    Json,
     extract::{Path, State},
     http::StatusCode,
     response::IntoResponse,
