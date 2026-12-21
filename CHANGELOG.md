@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Export warnings are one summary line per pass.** Reconciliation no longer
+  logs `export read failed; export unknown` or `last complete export
+  observation has no committed Established peer` for each rule. A pass with
+  any export warning or read error logs one `export observation summary`
+  instead, with counts by kind and reason; a clean pass logs nothing. A rule's
+  `prefix` and `error` text no longer appear in logs: in
+  `GET /v1/mitigations/{id}`, read the top-level `dst_prefix` and
+  `export_evidence.error`. Health detail
+  `speaker.blackhole_exports` and `speaker.flowspec_exports` count read errors
+  and `prefixdctl doctor` reports reasons, but neither returns the error text.
+  Update log alerts that match the old messages. See
+  [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
+  [summary fields](docs/reference/speaker-backends.md#export-evidence).
 - **Reinstall the FastNetMon script after upgrading the controller.**
   The new script needs error codes to retry HTTP failures and recognize
   recorded bans. [Update the API clients](docs/how-to/upgrading.md#update-the-api-clients).
@@ -286,6 +299,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Reconciliation reads rustbgpd export evidence in batches.** FlowSpec and
+  blackhole walks share the same 10-second budget, and each walk is sized to
+  one 1,000-row page from the configured peer count, so a large peer roster
+  still refreshes evidence every pass. Log parsers should use the
+  [export summary fields](docs/reference/speaker-backends.md#export-evidence)
+  instead of per-rule `prefix`, `kind`, `reason` and `error` fields. A failed
+  walk's `export_evidence.error` now names `BatchListPathExportDispositions`
+  or `BatchListFlowSpecExportDispositions` and applies to every key of that
+  walk, up to 1,000.
 - **The dashboard, CLI and FastNetMon script use API error codes.** The
   dashboard shows readable errors instead of raw responses. The CLI keeps its
   exit codes. The CLI and dashboard report a withdrawal as not saved only for
@@ -465,6 +487,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **One export warning per pass with export warnings or read errors.** The
+  summary replaces a warning for each rule, and two batch reads replace one
+  read per rule for 1,050 rules and one peer. This resolves the 0.29.0 known
+  limitation about per-rule export reads and logs with no peer Established.
+  Mitigation detail and health still show which rules have no committed
+  export.
 - **`prefixdctl status` explains degraded health and escapes reason text.**
   Human output already prints each stable health reason; it now also prints
   the bounded export reason from the existing speaker summary for
