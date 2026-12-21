@@ -135,6 +135,7 @@ function PeerStateRow({ peer, name, fsm, fallbackState, admin }: {
   )
 }
 
+const USER_HEADINGS = ["Username", "Role", "Created", "Created by", "Last login"] as const
 const TABS_ALL = ["status", "safelist", "users", "tokens"] as const
 const TABS_WITH_USERS = ["status", "safelist", "users"] as const
 const TABS_BASE = ["status", "safelist"] as const
@@ -747,78 +748,86 @@ export default function AdminPage() {
                   <ErrorState title="Unable to load operators" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void mutateOperators() }} />
                 ) : operators && operators.length > 0 ? (
                   <div className="overflow-x-auto">
-                    <table className="w-full text-sm">
+                    <table className="w-full text-sm" aria-label="Operator accounts">
                       <thead>
                         <tr className="border-b border-border">
-                          <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Username</th>
-                          <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Role</th>
-                          <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Created</th>
-                          <th className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">Last login</th>
-                          <th className="w-20"></th>
+                          {USER_HEADINGS.map((heading) => (
+                            <th key={heading} scope="col" className="h-9 px-2 text-left text-xs font-medium text-muted-foreground">{heading}</th>
+                          ))}
+                          <th scope="col" className="w-20"><span className="sr-only">Actions</span></th>
                         </tr>
                       </thead>
                       <tbody>
                         {operators.map((op) => (
                           <tr key={op.operator_id} className="border-b border-border/50 hover:bg-secondary/50">
-                            <td className="py-2 px-2 text-foreground">
+                            <th scope="row" className="py-2 px-2 text-left font-normal text-foreground">
                               {op.username}
                               {operator?.id === op.operator_id && (
                                 <span className="ml-2 text-xs text-muted-foreground">(you)</span>
                               )}
-                            </td>
+                            </th>
                             <td className="py-2 px-2">
                               <Tag>{op.role}</Tag>
                             </td>
                             <td className="py-2 px-2 text-muted-foreground text-xs tabular-nums">
                               <time dateTime={op.created_at}>{formatTime(op.created_at)}</time>
                             </td>
+                            <td className="break-all py-2 px-2 text-xs">
+                              {op.created_by === null ? (
+                                <span className="text-muted-foreground">Not recorded</span>
+                              ) : (
+                                <bdi className="font-mono">{op.created_by}</bdi>
+                              )}
+                            </td>
                             <td className="py-2 px-2 text-muted-foreground text-xs tabular-nums">
                               {op.last_login_at ? <time dateTime={op.last_login_at}>{formatTime(op.last_login_at)}</time> : MISSING}
                             </td>
-                            <td className="py-2 px-2 flex gap-1">
-                              {permissions.canManageIdentity && <>
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="size-8 p-0 text-muted-foreground hover:text-foreground"
-                                onClick={() => setPasswordTarget(op)}
-                                aria-label={`Change password for ${op.username}`}
-                              >
-                                <Key className="size-4" />
-                              </Button>
-                              {operator?.id !== op.operator_id && (
-                                <AlertDialog>
-                                  <AlertDialogTrigger asChild>
-                                    <Button
-                                      variant="ghost"
-                                      size="sm"
-                                      className="size-8 p-0 text-muted-foreground hover:text-destructive"
-                                      aria-label={`Delete ${op.username}`}
-                                    >
-                                      <Trash2 className="size-4" />
-                                    </Button>
-                                  </AlertDialogTrigger>
-                                  <AlertDialogContent>
-                                    <AlertDialogHeader>
-                                      <AlertDialogTitle>Delete operator?</AlertDialogTitle>
-                                      <AlertDialogDescription className="text-pretty">
-                                        This will permanently delete the operator <span className="font-medium">{op.username}</span>.
-                                        This action cannot be undone.
-                                      </AlertDialogDescription>
-                                    </AlertDialogHeader>
-                                    <AlertDialogFooter>
-                                      <AlertDialogCancel>Cancel</AlertDialogCancel>
-                                      <AlertDialogAction
-                                        onClick={() => handleDeleteUser(op)}
-                                        className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-                                      >
-                                        Delete
-                                      </AlertDialogAction>
-                                    </AlertDialogFooter>
-                                  </AlertDialogContent>
-                                </AlertDialog>
-                              )}
-                              </>}
+                            <td className="py-2 px-2">
+                              <div className="flex gap-1">
+                                {permissions.canManageIdentity && <>
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="size-8 p-0 text-muted-foreground hover:text-foreground"
+                                    onClick={() => setPasswordTarget(op)}
+                                    aria-label={`Change password for ${op.username}`}
+                                  >
+                                    <Key className="size-4" />
+                                  </Button>
+                                  {operator?.id !== op.operator_id && (
+                                    <AlertDialog>
+                                      <AlertDialogTrigger asChild>
+                                        <Button
+                                          variant="ghost"
+                                          size="sm"
+                                          className="size-8 p-0 text-muted-foreground hover:text-destructive"
+                                          aria-label={`Delete ${op.username}`}
+                                        >
+                                          <Trash2 className="size-4" />
+                                        </Button>
+                                      </AlertDialogTrigger>
+                                      <AlertDialogContent>
+                                        <AlertDialogHeader>
+                                          <AlertDialogTitle>Delete operator?</AlertDialogTitle>
+                                          <AlertDialogDescription className="text-pretty">
+                                            This will permanently delete the operator <span className="font-medium">{op.username}</span>.
+                                            This action cannot be undone.
+                                          </AlertDialogDescription>
+                                        </AlertDialogHeader>
+                                        <AlertDialogFooter>
+                                          <AlertDialogCancel>Cancel</AlertDialogCancel>
+                                          <AlertDialogAction
+                                            onClick={() => handleDeleteUser(op)}
+                                            className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                                          >
+                                            Delete
+                                          </AlertDialogAction>
+                                        </AlertDialogFooter>
+                                      </AlertDialogContent>
+                                    </AlertDialog>
+                                  )}
+                                </>}
+                              </div>
                             </td>
                           </tr>
                         ))}

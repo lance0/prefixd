@@ -36,6 +36,14 @@ hook's time budget. A retried ban needs `duplicate_event` and the recorded
 outcome to confirm prior intent. If you parse retry or error logs, account for
 the new `code=` field.
 
+### Update account reports
+
+If you parse `prefixdctl operators list`, allow for a final **Created by**
+column or use `--format json` and accept a nullable `created_by` field.
+Include `sso_account.create` and `sso_account.restore` in
+[account audit reports](../reference/api.md#account-actions). Earlier directory
+sign-ins are not backfilled.
+
 ### Reading peer state across versions
 
 Older controllers omit `router_sessions.admin_state` from health detail

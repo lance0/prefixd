@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- [Update account reports](docs/how-to/upgrading.md#update-account-reports)
+  for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer
   logs `export read failed; export unknown` or `last complete export
   observation has no committed Established peer` for each rule. A pass with
@@ -194,6 +196,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See who created a local account.** Admin → Users and `prefixdctl operators
+  list` show the recorded creator or **Not recorded**. The audit log now
+  records when directory sign-in creates an account or restores one after
+  deletion. [Reset passwords when removing access](docs/how-to/oidc.md#remove-access)
+  even if the audit log shows no password change.
 - **Tell main and release builds apart.** `prefixdctl status`, the dashboard
   and authenticated health detail show the controller's build channel, short
   commit and dirty state when known. `prefixdctl version` describes the local
