@@ -66,9 +66,10 @@ as `NO_MITIGATION` when no mitigation ID comes back.
 Before upgrading, run `prefixd --check --config <dir>`. In `playbooks.yaml`,
 set each `correlation.min_sources` to at least 1 and each
 `correlation.confidence_threshold` to a finite number from 0.0 through 1.0,
-or omit the field to inherit the global value. Startup and reload now reject
-invalid overrides and name the playbook. A failed reload keeps the running
-configuration.
+or omit the field to inherit the global value. Startup, reload and
+`PUT /v1/config/playbooks` reject invalid overrides and name the playbook.
+A failed reload or update keeps the running configuration. The PUT returns
+`400` and leaves the file unchanged.
 
 ### Withdrawal answers
 
