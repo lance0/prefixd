@@ -972,6 +972,16 @@ function documentedStatus(code: string, status: number): boolean {
   return apiErrorCodes[code] === status
 }
 
+/**
+ * A documented 4xx answer that repeating the same read cannot change: a missing resource, role
+ * or session, or invalid input. A 4xx without the controller's code may come from a proxy, and a
+ * timeout or a rate limit passes, so those are not permanent.
+ */
+export function isPermanentFailure(error: Error): boolean {
+  return error instanceof ApiError && error.code !== null && documentedStatus(error.code, error.status) &&
+    error.status < 500 && error.status !== 408 && error.status !== 429
+}
+
 function refusalMatches(code: string, status: number) {
   return code === "validation_failed" ? status >= 400 && status < 500 : knownRefusal(code) && refusalStatus[code] === status
 }

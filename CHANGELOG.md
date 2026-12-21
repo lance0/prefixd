@@ -554,6 +554,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The dashboard recovers by itself after a long controller outage.** Panels
+  stopped refreshing after about 30 seconds of errors, until you returned to
+  the tab or retried, while the page said it was retrying. Failed reads now
+  retry until they succeed, at most 30 seconds apart. Documented refusals such
+  as `403 forbidden` and `404 not_found` are no longer retried. See
+  [realtime and polling](docs/how-to/deployment.md#realtime-and-polling).
 - **The login page explains why the dashboard is unavailable in `mtls`
   mode.** When it can read the mode, it no longer offers a password or SSO
   form. Use `credentials` for the dashboard and reserve `mtls` for direct API

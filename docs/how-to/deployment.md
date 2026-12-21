@@ -306,6 +306,10 @@ groups (including loaded paginated groups) refresh every 5 seconds. POPs,
 time series and signal sources refresh every 30 seconds; configuration and
 operator pages refresh on focus or explicit actions. Hidden or offline tabs
 pause periodic refresh, and failed API requests retain their page's error state.
+A failed read retries for as long as its page is open, after 5 to 10 seconds at
+first and at most 30 seconds later, so a page recovers without a reload when the
+controller returns. A documented refusal, such as `403 forbidden` or
+`404 not_found`, is not retried until you return to the tab, retry or reload.
 A fresh status reflects only the dashboard's API responses; it does not prove
 router enforcement. Live event toasts are unavailable without the feed, and
 polling does not replay missed notifications.
