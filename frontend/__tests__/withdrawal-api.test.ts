@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { bulkWithdrawMitigations, withdrawMitigation, type JsonValue } from "@/lib/api"
+import withdrawalNotSaved from "@/lib/withdrawal-not-saved.json"
 import { json, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -179,4 +180,90 @@ describe("bulkWithdrawMitigations outcomes", () => {
     controller.route("POST", "/v1/mitigations/withdraw", () => new Response("gateway", { status: 502 }))
     await expect(bulkWithdrawMitigations([first, second], "resolved")).resolves.toMatchObject({ outcome: "unknown" })
   })
+})
+
+describe("withdrawal refusal classification", () => {
+  function bulkItem(code: string) {
+    controller.route("POST", "/v1/mitigations/withdraw", () => json({
+      withdrawn: 0,
+      pending: 0,
+      failed: 1,
+      unknown: 0,
+      results: [{ mitigation_id: first, status: "not_saved", error: "not saved", code }],
+    }))
+  }
+
+  it.each(["mutation_outcome_unknown", "withdrawal_unknown", "no_such_code"])(
+    "reads a bulk not_saved item with %s as unknown",
+    async (code) => {
+      bulkItem(code)
+      await expect(bulkWithdrawMitigations([first], "resolved")).resolves.toEqual({
+        outcome: "response",
+        response: { withdrawn: 0, pending: 0, failed: 0, unknown: 1, results: [{ mitigation_id: first, status: "unknown" }] },
+      })
+    },
+  )
+
+  it.each([
+    ["internal_error", 503],
+    ["storage_unavailable", 500],
+    ["quota_exceeded", 422],
+  ])("reads a single not_saved %s at %i as unknown", async (code, status) => {
+    singleRoute({ error: "not saved", withdrawal: "not_saved", code }, status)
+    await expect(withdrawMitigation(first, "resolved")).resolves.toMatchObject({ outcome: "unknown" })
+  })
+
+  it.each([
+    ["conflict_active_mitigation", 409],
+    ["conflict_withdrawal_state", 409],
+    ["conflict_speaker_target", 409],
+    ["internal_error", 500],
+    ["storage_unavailable", 503],
+    ["lookup_unavailable", 503],
+    ["fence_lost", 503],
+    ["invalid_body", 422],
+    ["validation_failed", 400],
+    ["not_found", 404],
+  ])("reads a single not_saved %s at %i as a refusal", async (code, status) => {
+    singleRoute({ error: "not saved", withdrawal: "not_saved", code }, status)
+    await expect(withdrawMitigation(first, "resolved")).resolves.toEqual({ outcome: "not_saved", error: "not saved", code })
+  })
+})
+
+describe("withdrawal refusals follow the controller's not-saved set", () => {
+  const confirmed = Object.entries(withdrawalNotSaved)
+
+  it.each(confirmed)("reads not_saved %s at %i as a refusal on single and bulk", async (code, status) => {
+    singleRoute({ error: "not saved", withdrawal: "not_saved", code }, status)
+    await expect(withdrawMitigation(first, "resolved")).resolves.toEqual({ outcome: "not_saved", error: "not saved", code })
+
+    controller.route("POST", "/v1/mitigations/withdraw", () => json({
+      withdrawn: 0, pending: 0, failed: 1, unknown: 0,
+      results: [{ mitigation_id: first, status: "not_saved", error: "not saved", code }],
+    }))
+    await expect(bulkWithdrawMitigations([first], "resolved")).resolves.toMatchObject({
+      response: { failed: 1, unknown: 0 },
+    })
+  })
+
+  it.each(confirmed.filter(([code]) => code !== "validation_failed"))(
+    "reads not_saved %s at any other status as unknown",
+    async (code, status) => {
+      for (const other of [400, 409, 422, 500, 502, 503]) {
+        if (other === status) continue
+        singleRoute({ error: "not saved", withdrawal: "not_saved", code }, other)
+        await expect(withdrawMitigation(first, "resolved")).resolves.toMatchObject({ outcome: "unknown" })
+      }
+    },
+  )
+
+  it.each(["conflict_pending_withdrawal", "conflict_lifetime_state", "retired_at_admission", "config_invalid", "withdrawal_incomplete"])(
+    "reads not_saved %s, outside the set, as unknown",
+    async (code) => {
+      for (const status of [409, 422, 503]) {
+        singleRoute({ error: "not saved", withdrawal: "not_saved", code }, status)
+        await expect(withdrawMitigation(first, "resolved")).resolves.toMatchObject({ outcome: "unknown" })
+      }
+    },
+  )
 })

@@ -1,5 +1,7 @@
 import { parseDestination } from "./destination"
 import { recordApiResponse } from "./freshness"
+import apiErrorCodeFile from "./api-error-codes.json"
+import withdrawalNotSavedFile from "./withdrawal-not-saved.json"
 
 // Use relative URL to proxy through Next.js API route
 // This allows the dashboard to work on any host without hardcoded URLs
@@ -898,6 +900,19 @@ export function isAuthenticationFailure(error: Error): boolean {
   return error instanceof ApiError && authFailure(error.status, error.code)
 }
 
+/** Each code's documented HTTP status; a Rust test pins this file to the controller's registry. */
+const apiErrorCodes: Readonly<Record<string, number>> = apiErrorCodeFile
+
+/** The controller's confirmed withdrawal refusals; a Rust test pins this file to its list. */
+const withdrawalNotSaved: Readonly<Record<string, number>> = withdrawalNotSavedFile
+
+/** Whether a response with `status` may carry `code`, per the controller's registry. */
+function documentedStatus(code: string, status: number): boolean {
+  if (code === "validation_failed") return status >= 400 && status < 500
+
+  return Object.hasOwn(apiErrorCodes, code) && apiErrorCodes[code] === status
+}
+
 function refusalMatches(code: string, status: number) {
   return code === "validation_failed" ? status >= 400 && status < 500 : knownRefusal(code) && refusalStatus[code] === status
 }
@@ -1150,18 +1165,16 @@ function parsePendingFields(
   }
 }
 
+/**
+ * Only the controller's confirmed set proves an attempt saved nothing; any other code is an
+ * unknown outcome. A bulk item has no HTTP status of its own, so its code's status applies.
+ */
 function withdrawalRefused(code: string, status?: number): boolean {
-  if (code === "internal_error") return status === undefined || status === 500
+  if (!Object.hasOwn(withdrawalNotSaved, code)) return false
 
-  if (code === "storage_unavailable" || code === "unavailable" || code === "lookup_unavailable") {
-    return status === undefined || status === 503
-  }
+  if (status === undefined) return true
 
-  if (knownRefusal(code) && refusalStatus[code] === 422 && code !== "invalid_body") return false
-
-  if (status !== undefined) return refusalMatches(code, status)
-
-  return knownRefusal(code) || code === "validation_failed"
+  return code === "validation_failed" ? status >= 400 && status < 500 : status === withdrawalNotSaved[code]
 }
 
 function parseWithdrawalErrorBody(
@@ -1469,14 +1482,16 @@ export function parseFlowSpecAdmissionPreview(value: JsonValue, status: number):
   const outcome = value.outcome
 
   if (!((outcome === "admissible" && status === 200) ||
-    (outcome === "refused" && [400, 409, 422].includes(status)) || (outcome === "unavailable" && status === 503))) return null
+    (outcome === "refused" && status >= 400 && status < 500) || (outcome === "unavailable" && status === 503))) return null
 
   if (outcome === "admissible" && value.code !== undefined) return null
 
   if (outcome === "unavailable" && value.code !== "lookup_unavailable") return null
 
-  if (outcome === "refused" && (!isText(value.code) || !refusalMatches(value.code, status)
-    || value.code === "invalid_body" || value.code === "config_invalid")) return null
+  // Any coded client refusal carries the preview's check and reason; a malformed request or
+  // broken config has no preview to show.
+  if (outcome === "refused" && (!isText(value.code) || !documentedStatus(value.code, status)
+    || value.code === "invalid_body" || value.code === "malformed_json" || value.code === "config_invalid")) return null
 
   const failedCheck = value.failed_check
 

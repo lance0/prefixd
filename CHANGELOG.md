@@ -265,9 +265,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **The dashboard, CLI and FastNetMon script use API error codes.** The
   dashboard shows readable errors instead of raw responses. The CLI keeps its
-  exit codes but no longer treats an unrecognized code as proof that a
-  withdrawal was not saved. FastNetMon retries `rate_limited` with a bounded
-  wait and stops on HTTP errors without a recognized retry code.
+  exit codes. The CLI and dashboard report a withdrawal as not saved only for
+  the controller's confirmed refusal codes, now including
+  `conflict_active_mitigation`; any other code is an unknown outcome. The
+  controller sends `withdrawal: "unknown"` for a refusal code outside that
+  set. A refused admission preview keeps its check and reason for any coded
+  client refusal. A failed diversion withdrawal with no clear answer shows an
+  unknown outcome. FastNetMon retries `rate_limited` with a wait capped at 15
+  seconds by default and stops on HTTP errors without a recognized retry code.
 - **Lifecycle database timeout logs distinguish client deadlines from pool
   timeouts.** When the lifecycle deadline expires during connection checkout,
   the log now reports `cause=client_deadline`. A timeout from the pool still

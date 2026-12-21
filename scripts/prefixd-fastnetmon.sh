@@ -43,7 +43,7 @@ EVENT_CONNECT_TIMEOUT_SECONDS="${EVENT_CONNECT_TIMEOUT_SECONDS:-5}"
 EVENT_MAX_TIME_SECONDS="${EVENT_MAX_TIME_SECONDS:-15}"
 # Cap on a rate_limited response's retry_after_seconds, so a server value
 # cannot hold FastNetMon's notify call open without bound.
-EVENT_RETRY_AFTER_MAX_SECONDS="${EVENT_RETRY_AFTER_MAX_SECONDS:-60}"
+EVENT_RETRY_AFTER_MAX_SECONDS="${EVENT_RETRY_AFTER_MAX_SECONDS:-15}"
 
 # Args
 IP="${1:-}"

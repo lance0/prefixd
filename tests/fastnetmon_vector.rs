@@ -916,6 +916,18 @@ fn rate_limited_waits_bounded_retry_after_seconds() {
     );
     assert!(run.ok, "{}", run.log);
     assert_eq!(run.sleeps, vec!["0"], "{}", run.log);
+
+    // Without a configured bound the wait stops at 15 seconds.
+    let outcomes = vec![
+        http_response(
+            429,
+            r#"{"code":"rate_limited","error":"rate_limited","retry_after_seconds":999}"#,
+        ),
+        created("accepted"),
+    ];
+    let run = run_typed("ban", "198.51.100.7", "", &outcomes, &[]);
+    assert!(run.ok, "{}", run.log);
+    assert_eq!(run.sleeps, vec!["15"], "{}", run.log);
 }
 
 #[test]

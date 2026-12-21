@@ -988,37 +988,11 @@ impl HttpFailure {
         )
     }
 
+    /// The server's own list decides; an unknown or mismatched code is an
+    /// unknown outcome.
     fn confirms_refusal(&self) -> bool {
-        use ApiErrorCode::*;
-        match self.code {
-            Some(InternalError) => self.status == StatusCode::INTERNAL_SERVER_ERROR,
-            Some(
-                Standby | FenceLost | ShuttingDown | Unavailable | LookupUnavailable
-                | StorageUnavailable,
-            ) => true,
-            Some(
-                InvalidReason
-                | MitigationNotActive
-                | ValidationFailed
-                | InvalidBody
-                | MalformedJson
-                | RequestBodyTimeout
-                | PayloadTooLarge
-                | UnsupportedMediaType
-                | RateLimited
-                | NotFound
-                | RouteNotFound
-                | MethodNotAllowed
-                | Conflict
-                | ConflictPendingWithdrawal
-                | ConflictWrongPop
-                | ConflictOwnershipChanged
-                | ConflictSpeakerTarget
-                | ConflictWithdrawalState,
-            ) => true,
-            Some(_) => self.auth_refusal(),
-            None => false,
-        }
+        self.code
+            .is_some_and(|code| code.confirms_withdrawal_refusal(self.status))
     }
 }
 
@@ -1980,22 +1954,16 @@ async fn cmd_manual_mitigation(
             (Some(ApiErrorCode::LookupUnavailable), Some("unavailable")) => {
                 Some(preview_refusal(&body))
             }
+            // A coded client refusal carries the preview's check and reason.
+            // A malformed request or broken config has no preview to show.
             (Some(code), Some("refused"))
-                if matches!(
-                    code,
-                    ApiErrorCode::ValidationFailed
-                        | ApiErrorCode::ConflictActiveMitigation
-                        | ApiErrorCode::ConflictPendingWithdrawal
-                        | ApiErrorCode::ConflictWrongPop
-                        | ApiErrorCode::ConflictSpeakerTarget
-                        | ApiErrorCode::ConflictOwnershipChanged
-                        | ApiErrorCode::ConflictPairOverlap
-                        | ApiErrorCode::ConflictSourceScope
-                ) || (code.status() == StatusCode::UNPROCESSABLE_ENTITY
+                if code.status().is_client_error()
                     && !matches!(
                         code,
-                        ApiErrorCode::InvalidBody | ApiErrorCode::ConfigInvalid
-                    )) =>
+                        ApiErrorCode::InvalidBody
+                            | ApiErrorCode::MalformedJson
+                            | ApiErrorCode::ConfigInvalid
+                    ) =>
             {
                 Some(preview_refusal(&body))
             }
@@ -4636,6 +4604,36 @@ mod tests {
                 6,
                 false,
             ),
+            (
+                StatusCode::CONFLICT,
+                "refused",
+                Some("conflict_lifetime_state"),
+                1,
+                true,
+            ),
+            (StatusCode::NOT_FOUND, "refused", Some("not_found"), 5, true),
+            (
+                StatusCode::BAD_REQUEST,
+                "refused",
+                Some("malformed_json"),
+                6,
+                false,
+            ),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "refused",
+                Some("config_invalid"),
+                6,
+                false,
+            ),
+            // A code whose status does not match the response is no code.
+            (
+                StatusCode::CONFLICT,
+                "refused",
+                Some("quota_exceeded"),
+                1,
+                false,
+            ),
             (StatusCode::OK, "admissible", Some("standby"), 1, false),
         ] {
             let mut body = serde_json::json!({"outcome":outcome,"failed_check":"timeout","reason":"check timed out"});
@@ -4681,6 +4679,41 @@ mod tests {
                 "{code:?}"
             );
         }
+    }
+
+    /// Walks the server's `not_saved` set end to end, then every other code at
+    /// every status a withdrawal can answer with.
+    #[tokio::test]
+    async fn withdrawal_refusals_match_the_server_not_saved_set() {
+        use reqwest::StatusCode;
+        for &code in ApiErrorCode::WITHDRAWAL_NOT_SAVED {
+            let status = code.status();
+            let body =
+                serde_json::json!({"withdrawal":"not_saved","code":code,"error":"server detail"});
+            let (result, _) = run_mitigation_withdraw(status, body).await;
+            let message = cli_error(result, http_error_category(status).code());
+            assert!(
+                message.contains("withdrawal not saved") && !message.contains("outcome unknown"),
+                "{code:?}: {message}"
+            );
+        }
+        let statuses = [400, 401, 403, 404, 409, 422, 429, 500, 502, 503, 504];
+        for &code in ApiErrorCode::ALL {
+            for status in statuses.map(|status| StatusCode::from_u16(status).unwrap()) {
+                let body = serde_json::json!({"withdrawal":"not_saved","code":code});
+                let failure = HttpFailure::new(status, &body);
+                let listed = ApiErrorCode::WITHDRAWAL_NOT_SAVED.contains(&code)
+                    && code.allows_status(status)
+                    && (code != ApiErrorCode::InternalError
+                        || status == StatusCode::INTERNAL_SERVER_ERROR);
+                assert_eq!(failure.confirms_refusal(), listed, "{code:?} at {status}");
+            }
+        }
+        let failure = HttpFailure::new(
+            StatusCode::CONFLICT,
+            &serde_json::json!({"withdrawal":"not_saved","code":"conflict_from_a_newer_server"}),
+        );
+        assert!(!failure.confirms_refusal());
     }
 
     #[tokio::test]

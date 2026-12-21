@@ -240,6 +240,63 @@ impl ApiErrorCode {
         Self::NoPlaybookFound,
     ];
 
+    /// The only codes an operator withdrawal sends with `withdrawal:
+    /// "not_saved"`. Each comes from a check that runs before the withdrawal
+    /// write, or from that write failing before its commit. The server labels
+    /// any other code `unknown`, and clients read any other code as an
+    /// unknown outcome. `frontend/lib/withdrawal-not-saved.json` mirrors this
+    /// list for the dashboard.
+    pub const WITHDRAWAL_NOT_SAVED: &'static [Self] = &[
+        Self::ValidationFailed,
+        Self::InvalidReason,
+        Self::MitigationNotActive,
+        Self::MalformedJson,
+        Self::AuthenticationRequired,
+        Self::InvalidCredentials,
+        Self::InvalidToken,
+        Self::TokenRevoked,
+        Self::TokenExpired,
+        Self::AmbiguousAuthorization,
+        Self::WebhookSignatureInvalid,
+        Self::SessionEnded,
+        Self::Forbidden,
+        Self::SessionRequired,
+        Self::IngestTokenForbidden,
+        Self::TokenPopMismatch,
+        Self::SourceNotBound,
+        Self::LoginDisabled,
+        Self::NotFound,
+        Self::RouteNotFound,
+        Self::MethodNotAllowed,
+        Self::RequestBodyTimeout,
+        Self::Conflict,
+        Self::ConflictActiveMitigation,
+        Self::ConflictWrongPop,
+        Self::ConflictSpeakerTarget,
+        Self::ConflictWithdrawalState,
+        Self::PayloadTooLarge,
+        Self::UnsupportedMediaType,
+        Self::InvalidBody,
+        Self::RateLimited,
+        Self::InternalError,
+        Self::StorageUnavailable,
+        Self::Unavailable,
+        Self::LookupUnavailable,
+        Self::Standby,
+        Self::FenceLost,
+        Self::ShuttingDown,
+    ];
+
+    /// Whether `withdrawal: "not_saved"` with this code and `status` is a
+    /// confirmed refusal. `internal_error` counts only at `500`: the
+    /// withdrawal boundary reports any other `5xx` as `unknown`.
+    pub fn confirms_withdrawal_refusal(self, status: axum::http::StatusCode) -> bool {
+        Self::WITHDRAWAL_NOT_SAVED.contains(&self)
+            && self.allows_status(status)
+            && (self != Self::InternalError
+                || status == axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
     /// Whether a response with `status` may carry this code: only the code's
     /// own status, except for the two fallback codes, which cover a class.
     pub fn allows_status(self, status: axum::http::StatusCode) -> bool {
@@ -936,6 +993,30 @@ fn guardrail_code(error: &GuardrailError) -> ApiErrorCode {
 mod tests {
     use super::{ApiErrorCode, ConflictCause, ForbiddenCause, PrefixdError, UnauthorizedCause};
     use axum::http::StatusCode;
+
+    /// The dashboard reads each code's status from this checked-in file.
+    #[test]
+    fn dashboard_code_registry_matches_the_server() {
+        let server: std::collections::BTreeMap<String, u16> = ApiErrorCode::ALL
+            .iter()
+            .map(|code| {
+                let name = serde_json::to_value(code).unwrap();
+                (name.as_str().unwrap().to_owned(), code.status().as_u16())
+            })
+            .collect();
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/frontend/lib/api-error-codes.json"
+        );
+        let dashboard: std::collections::BTreeMap<String, u16> =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap_or_default())
+                .unwrap_or_default();
+        assert!(
+            dashboard == server,
+            "regenerate {path}:\n{}",
+            serde_json::to_string_pretty(&server).unwrap()
+        );
+    }
 
     #[test]
     fn every_api_error_code_has_a_stable_name_and_status() {

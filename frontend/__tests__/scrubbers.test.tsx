@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { ScrubbersContent } from "@/components/dashboard/scrubbers-content"
 import { Sidebar } from "@/components/dashboard/sidebar"
 import { Dialog } from "@/components/ui/dialog"
-import { createDiversion, previewDiversion, type DiversionPreview, type PeerExport, type DiversionRequest, type ScrubberDiversion, type ScrubberProfiles } from "@/lib/api"
+import { createDiversion, REQUEST_OUTCOME_UNKNOWN_MESSAGE, previewDiversion, type DiversionPreview, type PeerExport, type DiversionRequest, type ScrubberDiversion, type ScrubberProfiles } from "@/lib/api"
 import type { OperatorRole } from "@/lib/auth"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
@@ -347,17 +347,19 @@ describe("diversion withdrawal", () => {
     await settle()
   })
 
-  it.each([409, 500])("shows a failed withdrawal (%i) and keeps the diversion row", async status => {
+  it.each([
+    ["a 409 refusal", () => json({ code: "conflict_scrubber_state", error: "withdrawal not accepted" }, 409), "withdrawal not accepted"],
+    ["a 500 unknown outcome", () => json({ code: "mutation_outcome_unknown", error: "withdrawal not accepted" }, 500), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
+    ["a bare 502", () => new Response("bad gateway", { status: 502 }), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
+    ["a bare 504", () => new Response("gateway timeout", { status: 504 }), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
+  ])("shows a failed withdrawal (%s) and keeps the diversion row", async (_label, answer, shown) => {
     await render()
-    controller.route("POST", "/v1/diversions/operation-1/withdraw", () => json({
-      code: status === 409 ? "conflict_scrubber_state" : "mutation_outcome_unknown",
-      error: "withdrawal not accepted",
-    }, status))
+    controller.route("POST", "/v1/diversions/operation-1/withdraw", answer)
     const dialog = await openWithdraw()
 
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "Attack subsided" } })
     fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("withdrawal not accepted")
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(shown)
     expect(screen.getByText("203.0.113.20/32 → 192.0.2.99 · a@v1")).toBeInTheDocument()
     expect(screen.queryByText("Withdrawal requested. Victim exclusion remains until local absence is confirmed.")).not.toBeInTheDocument()
   })

@@ -8,11 +8,13 @@ Upgrade the controller first, then update `prefixdctl` and the dashboard and
 [reinstall the bundled script](detectors/fastnetmon.md#installation) on each
 FastNetMon host. Keep `curl` and `jq` installed. Older controllers and proxies
 that strip the JSON `code` field can prevent HTTP retries and leave withdrawal
-outcomes unknown. The CLI's numeric exit codes have not changed.
+outcomes unknown. The CLI's numeric exit codes have not changed. A dashboard
+running against an older controller does not redirect to sign-in when the
+session expires, so upgrade the controller first.
 
 The script resends the same event ID on transport failures and recognized
 retryable errors. For `rate_limited`, it waits `retry_after_seconds` up to
-`EVENT_RETRY_AFTER_MAX_SECONDS` (default 60). Set that cap to fit the notify
+`EVENT_RETRY_AFTER_MAX_SECONDS` (default 15). Set that cap to fit the notify
 hook's time budget. A retried ban needs `duplicate_event` and the recorded
 outcome to confirm prior intent. If you parse retry or error logs, account for
 the new `code=` field.

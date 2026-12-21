@@ -316,7 +316,7 @@ EVENT_POST_ATTEMPTS="3"
 EVENT_POST_DELAY_SECONDS="1"
 
 # Upper bound in seconds for a rate_limited retry_after_seconds (optional)
-EVENT_RETRY_AFTER_MAX_SECONDS="60"
+EVENT_RETRY_AFTER_MAX_SECONDS="15"
 
 # Per-attempt bounds in seconds, at least 1 (optional)
 EVENT_CONNECT_TIMEOUT_SECONDS="5"
@@ -358,7 +358,7 @@ database, a standby or draining controller, and a mitigation that changed
 during admission.
 A `rate_limited` response waits `retry_after_seconds` when that field is a
 whole nonnegative number, clamped to `EVENT_RETRY_AFTER_MAX_SECONDS` (default
-60) so a server value cannot hold the notify call open without bound. A
+15) so a server value cannot hold the notify call open for minutes. A
 missing or invalid `retry_after_seconds` falls back to
 `EVENT_POST_DELAY_SECONDS`, as do the other retried codes. By default, the
 script gives up on an attempt after 15 seconds, so it normally never sees a

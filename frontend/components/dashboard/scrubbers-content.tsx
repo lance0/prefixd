@@ -19,7 +19,7 @@ import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-d
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useDiversions } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { apiErrorMessage, armScrubber, createDiversion, getScrubbers, previewDiversion, withdrawDiversion, type DiversionExportObservation, type DiversionMatch, type DiversionPreview, type DiversionRequest, type DiversionRule, type ScrubberDiversion, type ScrubberProfiles, type ScrubberReturnLeg, type ScrubberState } from "@/lib/api"
+import { apiErrorMessage, armScrubber, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, createDiversion, getScrubbers, previewDiversion, withdrawDiversion, type DiversionExportObservation, type DiversionMatch, type DiversionPreview, type DiversionRequest, type DiversionRule, type ScrubberDiversion, type ScrubberProfiles, type ScrubberReturnLeg, type ScrubberState } from "@/lib/api"
 import { parseDestination } from "@/lib/destination"
 import { formatTimeRemaining } from "@/lib/format"
 
@@ -144,7 +144,8 @@ export function ScrubbersContent() {
 
       return true
     } catch (error) {
-      setWithdrawError(error instanceof Error ? apiErrorMessage(error) : "The withdrawal could not be confirmed.")
+      if (!(error instanceof Error)) setWithdrawError("The withdrawal could not be confirmed.")
+      else setWithdrawError(requestOutcomeUnknown(error) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : apiErrorMessage(error))
 
       return false
     } finally {

@@ -79,6 +79,18 @@ describe("admission response boundary", () => {
     expect(parseFlowSpecAdmissionPreview({ ...result, code: "validation_failed" }, 200)).toBeNull()
   })
 
+  it("keeps the reason of any coded client refusal at its documented status, and never admits it", () => {
+    const refused = { ...result, outcome: "refused", candidate: null, failed_check: "lifetime", reason: "lifetime state changed" }
+
+    for (const [code, status] of [["conflict_lifetime_state", 409], ["conflict_scrubber_state", 409], ["not_found", 404], ["validation_failed", 404]] as const) {
+      expect(parseFlowSpecAdmissionPreview({ ...refused, code }, status)).toMatchObject({ outcome: "refused", code, reason: "lifetime state changed" })
+    }
+
+    for (const [code, status] of [["malformed_json", 400], ["config_invalid", 422], ["conflict_lifetime_state", 422], ["no_such_code", 409], ["internal_error", 500]] as const) {
+      expect(parseFlowSpecAdmissionPreview({ ...refused, code }, status)).toBeNull()
+    }
+  })
+
   it.each([
     { checked_at: "not-a-date" }, { checked_at: null }, { mode: "unknown" }, { speaker_state: "installed" },
     { candidate: null }, { candidate: { ...result.candidate, scope: {} } },
