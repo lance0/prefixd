@@ -50,6 +50,47 @@ async function row(actor: string) {
   return within(cell.closest("tr")!)
 }
 
+describe("local operator creators", () => {
+  it("keeps the recorded directory ID even when the directory supplies a name", async () => {
+    controller.route("GET", "/v1/operators", () => json({
+      operators: [{ ...operatorResponse("viewer", "ops"), created_at: time, created_by: `oidc:${ANN}`, last_login_at: null }], count: 1,
+    }))
+    await renderUsers()
+    const table = within(await screen.findByRole("table", { name: "Operator accounts" }))
+    expect(table.getByRole("columnheader", { name: "Created by" })).toHaveAttribute("scope", "col")
+    const row = table.getByRole("rowheader", { name: "ops" }).closest("tr")!
+    expect(within(row).getByRole("cell", { name: `oidc:${ANN}` })).toBeInTheDocument()
+    expect(within(row).queryByText("ann")).not.toBeInTheDocument()
+  })
+
+  it("distinguishes missing and local creators without SSO and keeps row actions accessible", async () => {
+    accounts = []
+
+    const operators = [
+      { ...operatorResponse("admin"), created_at: time, created_by: null, last_login_at: null },
+      { ...operatorResponse("operator", "ops"), created_at: time, created_by: "alice", last_login_at: null },
+    ]
+
+    controller.route("GET", "/v1/operators", () => json({ operators, count: operators.length }))
+    await renderUsers("credentials", "admin", "alice-id", false)
+    const table = within(await screen.findByRole("table", { name: "Operator accounts" }))
+    const own = within(table.getByRole("rowheader", { name: /alice/ }).closest("tr")!)
+    expect(own.getByRole("cell", { name: "Not recorded" })).toBeInTheDocument()
+    expect(own.queryByRole("button", { name: "Delete alice" })).not.toBeInTheDocument()
+    const ops = within(table.getByRole("rowheader", { name: "ops" }).closest("tr")!)
+    expect(ops.getByRole("cell", { name: "alice" })).toBeInTheDocument()
+    const button = ops.getByRole("button", { name: "Delete ops" })
+    button.focus()
+    expect(button).toHaveFocus()
+    fireEvent.click(button)
+    const dialog = await screen.findByRole("alertdialog", { name: "Delete operator?" })
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus()
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    await waitFor(() => expect(button).toHaveFocus())
+    expect(controller.calls("DELETE", "/v1/operators/ops-id")).toHaveLength(0)
+  })
+})
+
 describe("directory accounts", () => {
   it("lists every audit ID with its issuer, subject, name and state, deleted accounts included", async () => {
     await renderUsers()

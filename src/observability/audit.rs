@@ -340,6 +340,24 @@ impl AuditEntry {
         )
     }
 
+    /// The sign-in itself creates or restores the account. Keep identity
+    /// claims out of the audit log, including the user-chosen display name.
+    pub(crate) fn sso_account_activated(identity_id: Uuid, restored: bool) -> Self {
+        let actor = crate::domain::directory_actor(identity_id);
+        Self::new(
+            ActorType::Operator,
+            Some(actor.clone()),
+            if restored {
+                "sso_account.restore"
+            } else {
+                "sso_account.create"
+            },
+            Some("sso_account"),
+            Some(actor),
+            serde_json::json!({}),
+        )
+    }
+
     /// Entry for a directory account deleted by an Admin session. The target
     /// is the account's permanent audit ID, `oidc:<account_id>`. Details are
     /// empty: issuer and subject stay in the Admin-only directory account list.

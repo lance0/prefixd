@@ -798,12 +798,15 @@ hash.
 
 ```bash
 prefixdctl operators list
-
-# Example output:
-# USERNAME    ROLE      CREATED
-# admin       admin     2026-01-15T08:00:00Z
-# jsmith      operator  2026-01-16T14:30:00Z
+prefixdctl --format json operators list
 ```
+
+The table lists ID, username, role, creation time, last login and **Created by**
+for each local account. The creator is the local Admin's username or the
+directory Admin's permanent `oidc:<account_id>`. **Not recorded** means no
+creator was stored, including for accounts created with the CLI. JSON returns
+an array with `id`, `username`, `role`, `created_at`, `created_by` and
+`last_login`. A missing creator is `null`, not the name of a person or tool.
 
 ---
 

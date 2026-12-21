@@ -783,9 +783,9 @@ pub trait RepositoryTrait: Send + Sync {
         browser_hash: &Sha256Hash,
         config_hash: &Sha256Hash,
     ) -> Result<Option<ClaimedOidcLogin>>;
-    /// Create or reactivate the account and add one grant, in one transaction
-    /// that holds the account's row lock. `None`, with nothing written, when the
-    /// account was deleted after this sign-in started.
+    /// Under the account lock, add one grant and audit first creation or
+    /// restoration in the same transaction. No audit for an active account.
+    /// `None`, with nothing written, when deletion superseded the sign-in.
     async fn create_oidc_grant(&self, grant: &NewOidcGrant<'_>) -> Result<Option<OidcGrant>>;
     /// The grant when both IDs and the configuration match and it has not
     /// expired by the database clock.

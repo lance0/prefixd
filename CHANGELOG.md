@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- [Update account reports](docs/how-to/upgrading.md#update-account-reports)
+  for the new operator list column and directory audit actions.
 - **Export warnings are one summary line per pass.** Reconciliation no longer
   logs `export read failed; export unknown` or `last complete export
   observation has no committed Established peer` for each rule. A pass with
@@ -205,6 +207,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that extends a mitigation under another playbook names both playbooks. A
   decision this controller cannot read has `status: "unreadable"` and never
   blocks expiry, withdrawal or reconciliation.
+- **See who created a local account.** Admin → Users and `prefixdctl operators
+  list` show the recorded creator or **Not recorded**. The audit log now
+  records when directory sign-in creates an account or restores one after
+  deletion. [Reset passwords when removing access](docs/how-to/oidc.md#remove-access)
+  even if the audit log shows no password change.
 - **Tell main and release builds apart.** `prefixdctl status`, the dashboard
   and authenticated health detail show the controller's build channel, short
   commit and dirty state when known. `prefixdctl version` describes the local
@@ -512,6 +519,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Diversion withdrawal storage failures report `not_saved`, not `unknown`.**
+  A pool checkout or statement failure before COMMIT, including a database
+  timeout, now returns `503 storage_unavailable` with
+  `"withdrawal": "not_saved"` instead of a `500`. Only a lost initial COMMIT
+  reply is `unknown` (`503 withdrawal_unknown`), including when the controller
+  also lost its fence (`503 fence_lost`). A scheduled pass or a create that
+  loses the COMMIT reply of a withdrawal it saved now stops the turn and
+  latches every profile, as for any other lost COMMIT. See
+  [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
 - **A held lease reads `expired` one lease after its last live observation.**
   Failed renewals already read `expired` after a lease; a stalled renewal task
   and a TTL refresh after a stop at the bound now do too, and the lease stays

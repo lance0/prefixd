@@ -1828,3 +1828,58 @@ mod commit {
         assert_eq!(fake.writes.load(SeqCst), 0);
     }
 }
+
+/// A lost COMMIT reply of the withdrawal saved for a row that lost its
+/// authorization may have stored that row. The turn stops: no later save,
+/// speaker call or broadcast, in a pass or in the create that admitted it.
+#[tokio::test]
+async fn a_lost_withdrawal_commit_stops_the_turn() {
+    let lost: fn() -> Box<dyn FnOnce() -> Result<()> + Send> =
+        || Box::new(|| Err(PrefixdError::Database(sqlx::Error::Protocol("lost".into()))));
+
+    let setup = fixture(OperationMode::Enforced).await;
+    let (state, repo, fake) = &setup;
+    ready(state).await;
+    two_rows(&setup, "scrubber_withdraw_requested").await;
+    *repo.after_diversion_commit.lock().unwrap() = Some(("scrubber_withdraw_requested", lost()));
+    let writes = fake.writes.load(SeqCst);
+    let written = audits(repo).await + 1;
+    let mut feed = state.ws_broadcast.subscribe();
+    let outcome = pass(state).await;
+    assert!(
+        matches!(outcome, Err(PrefixdError::WithdrawalCommitUnknown(_))),
+        "pass: {outcome:?}"
+    );
+    assert_eq!(audits(repo).await, written, "pass: a later save ran");
+    assert_eq!(fake.writes.load(SeqCst), writes, "pass: speaker called");
+    assert_eq!(told(&mut feed), 0, "pass");
+    let reason = latched(state).await;
+    assert_eq!(reason.as_deref(), Some("fixture"), "pass");
+
+    // The victim is safelisted once the admission is stored. The create keeps
+    // its unknown-outcome answer rather than a withdrawal's.
+    let (state, repo, fake) = fixture(OperationMode::Enforced).await;
+    ready(&state).await;
+    let request = confirmed(&state, "a", 20).await;
+    let listed = repo.clone();
+    *repo.after_admission.lock().unwrap() = Some(Box::new(move || {
+        let entry = listed.insert_safelist("203.0.113.20/32", "op", None);
+        entry.now_or_never().unwrap().unwrap();
+    }));
+    *repo.after_diversion_commit.lock().unwrap() = Some(("scrubber_withdraw_requested", lost()));
+    let mut feed = state.ws_broadcast.subscribe();
+    let outcome = state.scrubber.create(&state, &request, "admin").await;
+    assert!(
+        matches!(outcome, Err(PrefixdError::Database(_))),
+        "create: {outcome:?}"
+    );
+    assert_eq!(audits(&repo).await, 2, "create: a later save ran");
+    assert_eq!(fake.writes.load(SeqCst), 0, "create: speaker called");
+    assert_eq!(told(&mut feed), 0, "create");
+    let reason = latched(&state).await;
+    assert_eq!(
+        reason.as_deref(),
+        Some("durable diversion outcome unknown"),
+        "create"
+    );
+}
