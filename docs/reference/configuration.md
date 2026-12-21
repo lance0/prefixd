@@ -1378,11 +1378,13 @@ routes the network holds can still apply.
   recorded owner, with the safelist recheck. Startup also refuses when the
   speaker holds live routes under this owner that the database neither
   desires nor is withdrawing: another controller with the same POP is using
-  this speaker. When the first ledger read cannot explain an owned route,
-  startup re-reads the active rows and then the pending withdrawals once
-  before refusing, so a route committed by another controller is accepted if
-  it is committed by the time of the re-read. The fresh ledger must pass the
-  same lease-setting checks, and a failed re-read refuses startup.
+  this speaker. A route that exactly matches a terminal, enforced row of the
+  POP is a leftover for reconciliation's orphan cleanup, not a collision.
+  When the first ledger read cannot explain an owned route, startup re-reads
+  the active rows and then the pending withdrawals once before refusing, so a
+  route committed by another controller is accepted if it is committed by the
+  time of the re-read. The fresh ledger must pass the same lease-setting
+  checks, and a failed re-read refuses startup.
 - **No fallback.** A failed leased add leaves the blackhole unconfirmed and is
   retried only as a leased add. If another owner, or no owner, holds the
   victim's route, the request gets `409`, the new row is withdrawn locally

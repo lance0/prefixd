@@ -297,7 +297,7 @@ pub async fn check_lease_startup_snapshot(
     // hold the fresh ledger to the same lease settings and terminal-leftover
     // rule; only what it still cannot explain is an owner collision. A failed
     // re-read refuses startup.
-    let (active, fresh_ledger) = read_ledger(repo, pop, true).await?;
+    let (active, fresh_ledger) = read_ledger(repo, pop, require_readable).await?;
     check_ledger_lease_settings(&fresh_ledger, config, leased_flowspec, pop)?;
     flowspec_unexplained.retain(|(identity, _)| {
         !fresh_ledger
@@ -2762,6 +2762,57 @@ mod tests {
         .unwrap();
         between.release.notify_one();
         task.await.unwrap().unwrap();
+        assert_eq!(repo.lifecycle_read_counts().1, 2);
+    }
+
+    /// An unreadable pending withdrawal first seen in the re-read refuses
+    /// startup. The row and its withdrawal commit after the first pass read
+    /// the pending withdrawals and before the re-read, so only the re-read's
+    /// readability check can see it.
+    #[tokio::test]
+    async fn startup_recheck_refuses_an_unreadable_withdrawal_first_seen_in_the_reread() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let settings = leased_flowspec_settings();
+        announce_unexplained(StartupRuleKind::Flowspec, &speaker, "203.0.113.20/32").await;
+        let reread = Arc::new(crate::db::MockPause::default());
+        {
+            let next = repo.clone();
+            let reread = reread.clone();
+            after_owner_read(
+                &repo,
+                0,
+                Box::new(move || *next.before_active_read.lock().unwrap() = Some(reread)),
+            );
+        }
+        let task = {
+            let repo = repo.clone();
+            let speaker = speaker.clone();
+            tokio::spawn(async move {
+                check_lease_startup(&settings, speaker.as_ref(), repo.as_ref(), OWNER).await
+            })
+        };
+        reread.entered.notified().await;
+        assert_eq!(repo.lifecycle_read_counts().1, 1, "first pass read pending");
+        let row = leased_flowspec_row("203.0.113.20/32");
+        repo.insert_mitigation(&row).await.unwrap();
+        let mut request = crate::domain::WithdrawalRequest::new(
+            &row,
+            false,
+            "operator",
+            "alice",
+            "attack over".into(),
+            true,
+        )
+        .unwrap();
+        request.rule_json = "{not json".into();
+        repo.begin_withdrawal(&request, None).await.unwrap();
+        reread.release.notify_one();
+        let error = task.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("unreadable"), "{error}");
         assert_eq!(repo.lifecycle_read_counts().1, 2);
     }
 
