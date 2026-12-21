@@ -477,9 +477,12 @@ The message reads `Operations degraded at pop-a: pending withdrawals, speaker
 session state unreadable`, or `Operations recovered at pop-a`. Every alert for
 one incident carries the same `incident_id`. PagerDuty uses it as the
 deduplication key and Opsgenie as the alert alias, so `operations.degraded`
-opens one provider incident, a cause change updates it, and
-`operations.recovered` resolves it. Mitigation incidents keep their mitigation
-ID, so the two never collide. The generic webhook adds `incident_id`, `causes`,
+opens one provider incident and `operations.recovered` resolves it. A cause
+change is added to the same provider incident: PagerDuty deduplicates it into
+the open alert and Opsgenie increments the alert's count, and both keep the
+original summary. Read the current causes on the dashboard or in the latest
+chat or webhook alert. Mitigation incidents keep their mitigation ID, so the
+two never collide. The generic webhook adds `incident_id`, `causes`,
 `causes_text`, `opened_at` and, on recovery, `resolved_at` to the usual JSON:
 
 ```json
@@ -767,10 +770,12 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
 - **Trigger and resolve ordering is best effort.** For PagerDuty and Opsgenie,
   a withdrawal, expiry or `operations.recovered` stops pending retries of that
   mitigation's or incident's trigger at the same destination, and the resolve
-  waits for a trigger request already in flight before it is sent. A trigger request that timed out may still arrive
-  at the provider after the resolve. The ordering state is in memory: a
-  controller restart or configuration reload starts fresh, so a trigger retry
-  from before the reload is not stopped by a later resolve. Chat and generic
-  destinations do not order their messages.
+  waits for a trigger request already in flight before it is sent. Operational
+  alerts reach the destinations in the order their incident changes
+  committed. A trigger request that timed out may still arrive at the provider
+  after the resolve. The ordering state is in memory: a controller restart or
+  configuration reload starts fresh, so a trigger retry from before the reload
+  is not stopped by a later resolve. Chat and generic destinations do not
+  order their messages.
 - **No router evidence.** An alert reports the controller's decision, not that
   a router installed or enforced the rule.
