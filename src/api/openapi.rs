@@ -6,13 +6,13 @@ use super::handlers::{
     AuditListResponse, BatchEventRequest, BatchEventResponse, BatchEventResult,
     BlackholeRouteResponse, BulkAcknowledgeRequest, BulkAcknowledgeResponse, BulkAcknowledgeResult,
     BulkWithdrawRequest, BulkWithdrawResponse, BulkWithdrawResult, ChangePasswordRequest,
-    CorrelationContext, CreateMitigationRequest, CreateOperatorRequest, ErrorResponse,
-    EventResponse, EventsListResponse, FastNetMonAttackDetails, FastNetMonPayload, HealthResponse,
-    IpHistoryResponse, LoginRequest, LoginResponse, MitigationResponse, MitigationsListResponse,
-    OperationsHealth, OperatorInfo, OperatorListResponse, PendingWithdrawalAnswer,
-    PublicHealthResponse, ReloadResponse, SignalGroupDetailResponse, SignalGroupsListResponse,
-    TimeseriesResponse, WebhookEventResult, WebhookResponse, WithdrawalBacklogHealth,
-    WithdrawalError, WithdrawalPendingResponse,
+    CorrelationContext, CreateMitigationRequest, CreateOperatorRequest, DiversionWithdrawalError,
+    ErrorResponse, EventResponse, EventsListResponse, FastNetMonAttackDetails, FastNetMonPayload,
+    HealthResponse, IpHistoryResponse, LoginRequest, LoginResponse, MitigationResponse,
+    MitigationsListResponse, OperationsHealth, OperatorInfo, OperatorListResponse,
+    PendingWithdrawalAnswer, PublicHealthResponse, ReloadResponse, SignalGroupDetailResponse,
+    SignalGroupsListResponse, TimeseriesResponse, WebhookEventResult, WebhookResponse,
+    WithdrawalBacklogHealth, WithdrawalError, WithdrawalPendingResponse,
 };
 use crate::correlation::config::{CorrelationConfig, SourceConfig};
 use crate::correlation::engine::{
@@ -130,6 +130,8 @@ use crate::error::ApiErrorCode;
             WithdrawalPendingResponse,
             PendingWithdrawalAnswer,
             WithdrawalError,
+            DiversionWithdrawalError,
+            crate::error::WithdrawalOutcome,
             BlackholeRouteResponse,
             MitigationsListResponse,
             PublicHealthResponse,
@@ -737,6 +739,41 @@ mod tests {
                 .unwrap()
                 .contains("withdrawing")
         );
+    }
+
+    #[test]
+    fn diversion_withdrawal_errors_are_documented() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let error = &doc["components"]["schemas"]["DiversionWithdrawalError"];
+        let required = error["required"].as_array().unwrap();
+        for field in ["withdrawal", "code", "error"] {
+            assert!(
+                required.contains(&serde_json::json!(field)),
+                "{field}: {error}"
+            );
+        }
+        let name = error["properties"]["withdrawal"]["$ref"]
+            .as_str()
+            .unwrap_or_else(|| panic!("withdrawal schema: {}", error["properties"]["withdrawal"]))
+            .rsplit('/')
+            .next()
+            .unwrap();
+        assert_eq!(
+            doc["components"]["schemas"][name]["enum"],
+            serde_json::json!(["not_saved", "unknown", "pending"]),
+            "{name}"
+        );
+        let responses = &doc["paths"]["/v1/diversions/{id}/withdraw"]["post"]["responses"];
+        for status in [
+            "400", "401", "403", "404", "408", "409", "413", "415", "422", "429", "500", "503",
+        ] {
+            assert_eq!(
+                responses[status]["content"]["application/json"]["schema"]["$ref"],
+                "#/components/schemas/DiversionWithdrawalError",
+                "{status}: {}",
+                responses[status]
+            );
+        }
     }
 
     #[test]
