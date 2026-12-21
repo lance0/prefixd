@@ -151,8 +151,8 @@ controller restarts.
 ### Availability alerts
 
 [`grafana/prometheus-alerts.yml`](../../grafana/prometheus-alerts.yml) ships
-availability, [operational](#operational-alerts), [export](#export-alerts),
-[paused automation](#paused-automation-alert) and
+availability, [operational](#operational-alerts), [delivery](#delivery-alerts),
+[export](#export-alerts), [paused automation](#paused-automation-alert) and
 [replacement-conflict](#replacement-conflict-alert) rules, loaded by the Compose
 Prometheus through `rule_files` in
 `grafana/prometheus.yml`. They expect the scrape job to be named `prefixd`.
@@ -273,6 +273,9 @@ never zero.
 | Alert | Fires when | Why it matters |
 | --- | --- | --- |
 | `PrefixdTargetMissing` | An expected `prefixd_expected_controller{job,fence_domain}` series has no matching `up{job="prefixd"}` series for 2 minutes | A target removed from discovery is not a failed scrape and sends no `up=0`; its controller and TTL cleanup may have stopped |
+| `PrefixdBGPDown` | An active enforced controller has `prefixd_bgp_session_up{job="prefixd"} == 0`, supported fresh observation (`time() - last_completed <= F`), and zero consecutive observation failures for 1 minute | A speaker BGP session is down. This does not require active mitigations and does not prove router forwarding failed; check the speaker session and routing configuration |
+| `PrefixdQuotaNearLimit` | An active enforced controller has `prefixd_quota_usage / prefixd_quota_limit >= 0.75` for a nonzero limit, with `prefixd_quota_read_ok == 1` and a successful sample timestamp within 60 seconds, for 2 minutes | Active quota usage is close to a configured FlowSpec or blackhole limit; new rules may soon be refused |
+| `PrefixdQuotaRefused` | `increase(prefixd_event_rule_quota_rejections_total[5m]) > 0` on an active enforced controller | An event rule was refused because an active quota was full; inspect the event audit and quota |
 | `PrefixdWithdrawalsOverdue` | `prefixd_withdrawal_oldest_age_seconds >= 120`, last successful withdrawal sample at most 60 seconds old, after at least one completed reconciliation pass in the current active tenure, for 30 seconds | Pending withdrawals past the threshold may leave routes installed until retried; the oldest age is withheld until a successful sample begun after the first completed pass, and the 30-second hold lets the first pass after an upgrade or failover drain pre-existing overdue requests without paging. Later passes do not reset that gate, and freshness uses the last success time rather than `sample_success == 1`, so alternating failed samples cannot suppress the alert while the last success is under 60 seconds old; a missing first pass still fires `PrefixdReconciliationMissing` |
 | `PrefixdWithdrawalSampleStale` | The last successful withdrawal database sample is older than 60 seconds | Last-good backlog counts may be retained but are stale after a failed sample, database outage, saturated pool or stalled aggregate task; once this fires, overdue no longer pages from retained data |
 | `PrefixdWithdrawalSampleMissing` | An active enforced controller has `prefixd_operational_active_seconds > 60` and no successful withdrawal sample since this active epoch started | The withdrawal backlog has no usable evidence; a retained older success is reported by the stale rule instead |
@@ -355,6 +358,39 @@ Timestamps are wall-clock epoch seconds. The Withdrawal Backlog and Withdrawal
 Ages panels show retained counts and oldest pending age only while fresh, plus
 sample success and the growing age since last success.
 
+Quota samples publish `prefixd_quota_usage` and `prefixd_quota_limit` with
+`quota_type` (`pop`, `global`, `blackhole_pop`, `blackhole_global`) and `pop`
+(configured POP, empty for global quotas), plus `prefixd_quota_read_ok` and
+`prefixd_quota_last_success_timestamp_seconds`. They come from one bounded
+read-only database transaction every 15 seconds, concurrently with the
+withdrawal and automation samples and without taking the lifecycle lock.
+Usage shares admission's predicates, including return-leg pair weighting for
+scrubber diversions and separate blackhole budgets. The usage and limit series
+are absent before the first successful read and on standby; a failed read sets
+`prefixd_quota_read_ok` to `0` and retains the last-good usage and timestamp.
+The limit is the configured value at scrape time. A limit of `0` refuses every admission for that quota;
+`PrefixdQuotaNearLimit` ignores zero limits by design, because there is no
+headroom to warn about, and requires a fresh successful read, while
+`PrefixdQuotaRefused` uses the existing refusal counter, whose bounded quota,
+match-kind and action combinations are exported at zero from startup.
+`PrefixdBGPDown` requires a supported, fresh, error-free observation on an
+active enforced controller, but no active mitigations: a down session matters
+even when no rule is currently installed.
+
+Session samples carry `backend` and `peer`. A successful complete observation
+removes deleted peers. The dashboard uses an instant query to avoid showing
+their historical state. Failed, stalled or unsupported reads retain the last
+complete samples, so peer values can be stale; a retained `UP` is not proof of
+a fresh observation. The BGP Sessions panel shows a peer sample only after a
+supported observation completed successfully within `F` (fresh completion and
+zero failure streak) on the active controller. The Speaker Observation panels
+and speaker observation alerts show supported state, completion age, failure
+streak and failure span; the streak and span stay visible between slow
+failures. The dashboard also shows
+`prefixd_speaker_capability{backend,capability}`. Backend support is separate
+from health: lease support does not mean a lease is configured or live.
+See [speaker series](../reference/api.md#speaker-series).
+
 Speaker observation publishes `prefixd_speaker_observation_supported`,
 `prefixd_speaker_observation_last_completed_timestamp_seconds`,
 `prefixd_speaker_observation_consecutive_failures` and
@@ -415,6 +451,21 @@ slow failures, reset only by a successful completion in the same tenure; their
 last completed age grows past `F` so staleness stays visible. Ages use seconds
 and counts use unitless short values.
 
+### Delivery alerts
+
+The `prefixd-alerting` group reports failed and dropped webhook deliveries:
+
+| Alert | Fires when | Why it matters |
+| --- | --- | --- |
+| `PrefixdAlertDeliveryFailed` | `increase(prefixd_alerts_sent_total{job="prefixd",status="error"}[5m]) > 0` | A destination failed an alert delivery in the last 5 minutes; check its configuration, network and provider response. Other destinations and mitigation handling are not delayed |
+| `PrefixdAlertDeliveryDropped` | `increase(prefixd_alerts_dropped_total{job="prefixd"}[5m]) > 0` | A destination's queue was full in the last 5 minutes; check delivery latency and the destination. Other destinations and mitigation handling are not delayed |
+
+The `status="error"` series is seeded at zero per destination type so the first
+failure fires. These rules do not require an active controller, so a failure
+recorded just before the controller lost the fence still alerts. A standby
+refuses `POST /v1/config/alerting/test` with `503` and sends no test delivery;
+normal standby sends nothing and has no increase.
+
 ### Export alerts
 
 The `prefixd-blackhole-export` group in the same file has one rule, for
@@ -474,41 +525,10 @@ adds do not increment the counter.
 
 More example Prometheus alerting rules:
 
-Session samples carry `backend` and `peer`. A successful complete observation
-removes deleted peers. The dashboard uses an instant query to avoid showing
-their historical state. Failed, stalled or unsupported reads retain the last
-complete samples, so peer values can be stale; a retained `UP` is not proof of
-a fresh observation. The BGP Sessions panel shows a peer sample only after a
-supported observation completed successfully within `F` (fresh completion and
-zero failure streak) on the active controller. The Speaker Observation panels
-and speaker observation alerts show supported state, completion age, failure
-streak and failure span; the streak and span stay visible between slow
-failures. The dashboard also shows
-`prefixd_speaker_capability{backend,capability}`. Backend support is separate
-from health: lease support does not mean a lease is configured or live.
-See [speaker series](../reference/api.md#speaker-series).
-
 ```yaml
 groups:
   - name: prefixd
     rules:
-      - alert: PrefixdBGPDown
-        expr: |
-          (prefixd_bgp_session_up == 0)
-          and on (job, instance, fence_domain) prefixd:operational_active
-          and on (job, instance, fence_domain) (prefixd_speaker_observation_supported == 1)
-          and on (job, instance, fence_domain) (prefixd_speaker_observation_consecutive_failures == 0)
-          and on (job, instance, fence_domain) (
-            time() - prefixd_speaker_observation_last_completed_timestamp_seconds
-            <= on (job, instance, fence_domain) prefixd_observation_freshness_seconds
-          )
-        for: 1m
-        labels:
-          severity: critical
-        annotations:
-          summary: "BGP session down"
-          description: "prefixd BGP session has been down for 1 minute"
-
       - alert: PrefixdHighMitigations
         expr: sum by (job, fence_domain) (prefixd_mitigations_active) > 100
         for: 5m
