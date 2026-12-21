@@ -1,4 +1,4 @@
-import { DEFAULT_REQUEST_TIMEOUT_MS } from "./api"
+import { DEFAULT_REQUEST_TIMEOUT_MS, isRecord, isText, type JsonValue } from "./api"
 
 // Use relative URL to proxy through Next.js API route
 const API_BASE = "/api/prefixd"
@@ -32,22 +32,55 @@ export interface AuthState {
   isAuthenticated: boolean
 }
 
+/** The ADR 040 error code, when the body is JSON with a string `code`. */
+async function readErrorCode(res: Response): Promise<string | undefined> {
+  try {
+    // SAFETY: Response.json yields only JSON values; isRecord and isText check the field.
+    const body = await res.json() as JsonValue
+
+    if (!isRecord(body) || !isText(body.code)) return undefined
+
+    return body.code
+  } catch {
+    return undefined
+  }
+}
+
 export async function login(credentials: LoginRequest): Promise<Operator> {
-  const res = await fetch(`${API_BASE}/v1/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include", // Send cookies
-    body: JSON.stringify(credentials),
-    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
-  })
+  let res: Response
+
+  try {
+    res = await fetch(`${API_BASE}/v1/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include", // Send cookies
+      body: JSON.stringify(credentials),
+      signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+    })
+  } catch (cause) {
+    throw new Error("Can't reach the controller. Check your connection and try again.", { cause })
+  }
 
   if (!res.ok) {
     if (res.status === 401) {
       throw new Error("Invalid username or password")
     }
 
-    const error = await res.text()
-    throw new Error(`Login failed: ${error}`)
+    const code = await readErrorCode(res)
+
+    if (code === "rate_limited") {
+      throw new Error("Too many sign-in attempts. Wait a moment, then try again.")
+    }
+
+    if (code === "lookup_unavailable") {
+      throw new Error("Can't reach the sign-in store. Check the controller status and try again.")
+    }
+
+    if (code === "storage_unavailable") {
+      throw new Error("Signed-in session could not be saved. Check the controller status and try again.")
+    }
+
+    throw new Error(`Sign-in failed (HTTP ${res.status}). Try again.`)
   }
 
   const data: OperatorResponse = await res.json()

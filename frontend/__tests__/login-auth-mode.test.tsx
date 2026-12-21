@@ -123,6 +123,59 @@ describe("login authentication mode", () => {
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/"))
   })
 
+  it.each([
+    {
+      label: "invalid credentials",
+      respond: () => json({ error: "seed-server-detail", code: "invalid_credentials" }, 401),
+      expected: "Invalid username or password",
+    },
+    {
+      label: "rate limiting",
+      respond: () => json({ error: "seed-server-detail", code: "rate_limited", retry_after_seconds: 7 }, 429),
+      expected: "Too many sign-in attempts. Wait a moment, then try again.",
+    },
+    {
+      label: "an unavailable sign-in store",
+      respond: () => json({ error: "seed-server-detail", code: "lookup_unavailable" }, 503),
+      expected: "Can't reach the sign-in store. Check the controller status and try again.",
+    },
+    {
+      label: "an unavailable session store",
+      respond: () => json({ error: "seed-server-detail", code: "storage_unavailable" }, 503),
+      expected: "Signed-in session could not be saved. Check the controller status and try again.",
+    },
+    {
+      label: "an unknown error code",
+      respond: () => json({ error: "seed-server-detail", code: "unexpected_code" }, 500),
+      expected: "Sign-in failed (HTTP 500). Try again.",
+    },
+    {
+      label: "a non-JSON error body",
+      respond: () => new Response("seed-server-detail", { status: 503 }),
+      expected: "Sign-in failed (HTTP 503). Try again.",
+    },
+  ])("shows a readable error for $label", async ({ respond, expected }) => {
+    session({ mode: "credentials" })
+    controller.route("POST", "/v1/auth/login", respond)
+    renderApp(<LoginPage />)
+    fireEvent.change(await screen.findByRole("textbox", { name: "Username" }), { target: { value: "alice" } })
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong-password" } })
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected)
+    expect(document.body.textContent).not.toContain("seed-server-detail")
+  })
+
+  it("shows a readable error when the controller cannot be reached", async () => {
+    session({ mode: "credentials" })
+    controller.route("POST", "/v1/auth/login", () => Promise.reject(new TypeError("seed-network-detail")))
+    renderApp(<LoginPage />)
+    fireEvent.change(await screen.findByRole("textbox", { name: "Username" }), { target: { value: "alice" } })
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong-password" } })
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("Can't reach the controller. Check your connection and try again.")
+    expect(document.body.textContent).not.toContain("seed-network-detail")
+  })
+
   it("keeps the form hidden until a known mode resolves, even with a retained operator", async () => {
     session({ health: "failed", authenticated: true })
     const { router } = renderApp(<LoginPage />)

@@ -363,6 +363,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Sign-in failures show readable messages instead of raw JSON.** `401` keeps
+  "Invalid username or password". Rate limiting, an unavailable sign-in store
+  or session store, and an unreachable controller have fixed messages; any
+  other failure shows the HTTP status and asks the operator to try again.
+  Server error text is never displayed.
 - **Reloading alerting settings no longer lets a trigger retry reopen a
   resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
   triggers and stop pending trigger retries across reloads, for both
