@@ -3265,14 +3265,25 @@ impl RepositoryTrait for MockRepository {
                 existing.status = SignalGroupStatus::Resolved;
             } else if existing.status == SignalGroupStatus::Open {
                 let met = existing.corroboration_met;
-                let mut pops = std::mem::take(&mut existing.primary_dimensions.pops);
+                let stored = &existing.primary_dimensions;
+                let union = |stored: &[String], incoming: &[String]| {
+                    let mut values: Vec<String> =
+                        stored.iter().chain(incoming.iter()).cloned().collect();
+                    values.sort();
+                    values.dedup();
+                    values
+                };
+                let mut primary_dimensions = group.primary_dimensions.clone();
+                primary_dimensions.customer_ids =
+                    union(&stored.customer_ids, &group.primary_dimensions.customer_ids);
+                primary_dimensions.pops = union(&stored.pops, &group.primary_dimensions.pops);
+                primary_dimensions.service_ids =
+                    union(&stored.service_ids, &group.primary_dimensions.service_ids);
+                primary_dimensions.interfaces =
+                    union(&stored.interfaces, &group.primary_dimensions.interfaces);
                 *existing = group.clone();
                 existing.corroboration_met |= met;
-                // Like PostgreSQL: POPs only join a group.
-                pops.extend(group.primary_dimensions.pops.iter().cloned());
-                pops.sort();
-                pops.dedup();
-                existing.primary_dimensions.pops = pops;
+                existing.primary_dimensions = primary_dimensions;
             }
         }
         Ok(())
@@ -3764,6 +3775,48 @@ mod unban_plan_tests {
             .unwrap()
             .unwrap();
         assert!(stored.corroboration_met);
+    }
+
+    /// As in PostgreSQL, a stale write never drops dimensions that joined.
+    #[tokio::test]
+    async fn signal_group_dimensions_only_join_like_postgres() {
+        let repo = MockRepository::new();
+        let mut group =
+            crate::correlation::CorrelationEngine::create_group("203.0.113.1", "v", 300);
+        group.primary_dimensions.customer_ids = vec!["customer".into()];
+        group.primary_dimensions.pops = vec!["pop-a".into()];
+        group.primary_dimensions.service_ids = vec!["service".into()];
+        group.primary_dimensions.interfaces = vec!["eth0".into()];
+        repo.insert_signal_group(&group, None).await.unwrap();
+        let stale = group.clone();
+        let mut joined = group.clone();
+        joined
+            .primary_dimensions
+            .customer_ids
+            .push("late-customer".into());
+        joined.primary_dimensions.pops.push("pop-b".into());
+        joined
+            .primary_dimensions
+            .service_ids
+            .push("late-service".into());
+        joined.primary_dimensions.interfaces.push("eth1".into());
+        repo.update_signal_group(&joined, None).await.unwrap();
+        repo.update_signal_group(&stale, None).await.unwrap();
+        let stored = repo
+            .get_signal_group(group.group_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.primary_dimensions.customer_ids,
+            ["customer", "late-customer"]
+        );
+        assert_eq!(stored.primary_dimensions.pops, ["pop-a", "pop-b"]);
+        assert_eq!(
+            stored.primary_dimensions.service_ids,
+            ["late-service", "service"]
+        );
+        assert_eq!(stored.primary_dimensions.interfaces, ["eth0", "eth1"]);
     }
 
     #[tokio::test]
