@@ -111,6 +111,10 @@ async fn fetch(client: &Client) -> Result<DoctorReport, CliError> {
                     .peer
                     .as_deref()
                     .is_some_and(|p| prefixd::doctor::peer_identity(p).is_none())
+                || row
+                    .admin_state
+                    .as_deref()
+                    .is_some_and(|state| row.check != "peer" || !code(state))
         })
     {
         return Err(invalid());
@@ -143,16 +147,19 @@ fn table(report: &DoctorReport) {
     for row in &report.checks {
         print!("{} {}", label(row.state), row.check);
         for s in [&row.peer, &row.family, &row.version].into_iter().flatten() {
-            print!(" {s}");
+            print!(" {}", human_text(s));
         }
         if let Some(id) = row.mitigation_id {
             print!(" {id}");
         }
         if let Some(minimum) = &row.minimum {
-            print!(" minimum={minimum}");
+            print!(" minimum={}", human_text(minimum));
         }
         if let Some(count) = row.count {
             print!(" count={count}");
+        }
+        if let Some(admin_state) = &row.admin_state {
+            print!(" admin_state={}", human_text(admin_state));
         }
         if row.peer.is_none()
             && row.family.is_none()
@@ -160,10 +167,11 @@ fn table(report: &DoctorReport) {
             && row.version.is_none()
             && row.minimum.is_none()
             && row.count.is_none()
+            && row.admin_state.is_none()
         {
             print!(" -");
         }
-        println!(" {}", row.reason);
+        println!(" {}", human_text(&row.reason));
     }
 }
 

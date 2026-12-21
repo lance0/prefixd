@@ -130,6 +130,100 @@ async fn doctor_expected_peers_compare_scope_not_session_state() {
 }
 
 #[tokio::test]
+async fn doctor_peer_admin_state_is_additive_and_preserves_expectations() {
+    let rows = json!([
+        {"check":"peer","peer":"192.0.2.1","state":"pass","reason":"established","admin_state":"enabled"},
+        {"check":"peer","peer":"192.0.2.2","state":"unobserved","reason":"admin_disabled","admin_state":"operator_disabled"},
+        {"check":"peer","peer":"192.0.2.3","state":"fail","reason":"max_prefix_latched","admin_state":"max_prefix_latched"}
+    ]);
+    let app = report("fail", rows);
+    let text = run(app.clone(), &["doctor"], 10).await;
+    assert!(
+        text.contains("pass peer 192.0.2.1 admin_state=enabled established"),
+        "{text}"
+    );
+    assert!(
+        text.contains("unobserved peer 192.0.2.2 admin_state=operator_disabled admin_disabled"),
+        "{text}"
+    );
+    assert!(
+        text.contains("fail peer 192.0.2.3 admin_state=max_prefix_latched max_prefix_latched"),
+        "{text}"
+    );
+    let json = run(app, &["-f", "json", "doctor"], 10).await;
+    let body: Value = serde_json::from_str(&json).unwrap();
+    let peer = |name: &str| {
+        body["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["check"] == "peer" && row["peer"] == name)
+            .unwrap()
+    };
+    assert_eq!(peer("192.0.2.1")["admin_state"], "enabled");
+    assert_eq!(peer("192.0.2.2")["admin_state"], "operator_disabled");
+    assert_eq!(peer("192.0.2.2")["reason"], "admin_disabled");
+    assert_eq!(peer("192.0.2.3")["admin_state"], "max_prefix_latched");
+
+    // A peer expectation still compares scope/reason, exits 10 here for the
+    // disabled peer, and leaves the reported admin state readable.
+    let text = run(
+        report(
+            "unobserved",
+            json!([
+                {"check":"peer","peer":"192.0.2.2","state":"unobserved","reason":"admin_disabled","admin_state":"operator_disabled"}
+            ]),
+        ),
+        &[
+            "doctor",
+            "--expect-peer",
+            "192.0.2.2=ipv4_flowspec",
+        ],
+        10,
+    )
+    .await;
+    assert!(
+        text.contains("unobserved peer 192.0.2.2 admin_state=operator_disabled admin_disabled"),
+        "{text}"
+    );
+    assert!(
+        text.contains("fail expected_peer 192.0.2.2 ipv4_flowspec admin_disabled"),
+        "{text}"
+    );
+
+    // Older controllers omit admin_state; the table and JSON stay unchanged.
+    let legacy = report(
+        "pass",
+        json!([{"check":"peer","peer":"192.0.2.1","state":"pass","reason":"established"}]),
+    );
+    let text = run(legacy.clone(), &["doctor"], 0).await;
+    assert_eq!(text.matches("admin_state").count(), 0, "{text}");
+    let json = run(legacy, &["-f", "json", "doctor"], 0).await;
+    let body: Value = serde_json::from_str(&json).unwrap();
+    assert!(body["checks"][0].get("admin_state").is_none());
+}
+
+#[tokio::test]
+async fn doctor_rejects_unsafe_admin_state_values() {
+    for rows in [
+        json!([{"check":"peer","peer":"192.0.2.1","state":"pass","reason":"established","admin_state":"operator_disabled\nseeded_next"}]),
+        json!([{"check":"peer","peer":"192.0.2.1","state":"pass","reason":"established","admin_state":"operator\u{1b}[31m"}]),
+        json!([{"check":"scope","peer":"192.0.2.1","family":"ipv4_flowspec","state":"pass","reason":"intended","admin_state":"operator_disabled"}]),
+    ] {
+        assert!(
+            run(report("pass", rows.clone()), &["doctor"], 1)
+                .await
+                .is_empty()
+        );
+        assert!(
+            run(report("pass", rows), &["-f", "json", "doctor"], 1)
+                .await
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
 async fn doctor_accepts_adapter_interface_names_in_roster_and_expectations() {
     let names = ["interface:wan+1", "fe80::1%uplink@1", "interface:wan=1"];
     let rows = names.map(|peer| json!({"check":"scope","peer":peer,"family":"ipv6_flowspec","state":"pass","reason":"intended"}));

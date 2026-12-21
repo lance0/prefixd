@@ -597,6 +597,10 @@ struct RouterSessionsHealth {
     disabled: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     established: Option<usize>,
+    /// Administrative or latch state by peer name; absent when unsupported,
+    /// failed or from an older controller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admin_state: Option<std::collections::HashMap<String, String>>,
     #[serde(default)]
     down: Vec<RouterDownPeer>,
 }
@@ -689,6 +693,11 @@ struct DaemonHealthObservation {
 }
 
 impl HealthResponse {
+    fn peer_admin_state(&self, peer: &str) -> Option<&str> {
+        let states = self.router_sessions.as_ref()?.admin_state.as_ref()?;
+        Some(states.get(peer).map_or("unknown", String::as_str))
+    }
+
     fn require_peer_observation(&self) -> Result<(), String> {
         match self.gobgp.status.as_str() {
             "connected" => Ok(()),
@@ -1814,8 +1823,15 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 println!("  (none configured)");
             } else {
                 for (peer, state) in &health.bgp_sessions {
-                    let indicator = if state == "established" { "●" } else { "○" };
-                    println!("  {} {} - {}", indicator, peer, state);
+                    let admin = health.peer_admin_state(peer);
+                    let up = state == "established"
+                        && matches!(admin, None | Some("enabled" | "unspecified"));
+                    let indicator = if up { "●" } else { "○" };
+                    print!("  {indicator} {} - {}", human_text(peer), human_text(state));
+                    if let Some(value) = admin {
+                        print!(" (admin_state: {})", human_text(value));
+                    }
+                    println!();
                 }
             }
         }
@@ -2379,11 +2395,19 @@ async fn cmd_peers(client: &Client, format: OutputFormat) -> Result<(), CliError
                 return Ok(());
             }
 
-            println!("{:<30}  {:<15}", "PEER", "STATE");
-            println!("{}", "-".repeat(50));
-
+            let has_admin = health
+                .router_sessions
+                .as_ref()
+                .is_some_and(|r| r.admin_state.is_some());
+            let heading = if has_admin { "  ADMIN STATE" } else { "" };
+            println!("{:<30}  {:<15}{heading}", "PEER", "STATE");
+            println!("{}", "-".repeat(if has_admin { 70 } else { 50 }));
             for (peer, state) in &health.bgp_sessions {
-                println!("{:<30}  {:<15}", peer, state);
+                print!("{:<30}  {:<15}", human_text(peer), human_text(state));
+                if let Some(value) = health.peer_admin_state(peer) {
+                    print!("  {}", human_text(value));
+                }
+                println!();
             }
         }
     }
@@ -2953,6 +2977,7 @@ mod tests {
             configured: Some(40),
             disabled: Some(0),
             established: Some(0),
+            admin_state: None,
             down,
         });
         assert_eq!(lines[0], "  Router sessions: 0/40 established (0 disabled)");
@@ -2965,6 +2990,55 @@ mod tests {
             32
         );
         assert_eq!(lines.last().unwrap(), "  and 8 more");
+    }
+
+    #[test]
+    fn router_session_admin_state_distinguishes_omitted_empty_and_observed() {
+        let health = |router_sessions: serde_json::Value| -> HealthResponse {
+            serde_json::from_value(serde_json::json!({
+                "status": "healthy", "bgp_sessions": {}, "active_mitigations": 0,
+                "database": "connected", "gobgp": { "status": "connected" },
+                "router_sessions": router_sessions
+            }))
+            .unwrap()
+        };
+        let omitted = health(serde_json::json!({
+            "status": "observed", "configured": 0, "disabled": 0,
+            "established": 0, "down": []
+        }));
+        let sessions = omitted.router_sessions.as_ref().unwrap();
+        assert!(sessions.admin_state.is_none());
+        let encoded = serde_json::to_value(sessions).unwrap();
+        assert!(encoded.get("admin_state").is_none());
+
+        let empty = health(serde_json::json!({
+            "status": "no_peers", "configured": 0, "disabled": 0,
+            "established": 0, "admin_state": {}, "down": []
+        }));
+        assert_eq!(
+            empty.router_sessions.as_ref().unwrap().admin_state,
+            Some(std::collections::HashMap::new())
+        );
+        assert_eq!(
+            serde_json::to_value(empty.router_sessions.unwrap()).unwrap()["admin_state"],
+            serde_json::json!({})
+        );
+
+        let observed = health(serde_json::json!({
+            "status": "observed", "configured": 1, "disabled": 1,
+            "established": 0, "admin_state": {"192.0.2.1": "operator_disabled"},
+            "down": []
+        }));
+        assert_eq!(
+            observed
+                .router_sessions
+                .as_ref()
+                .unwrap()
+                .admin_state
+                .as_ref()
+                .unwrap()["192.0.2.1"],
+            "operator_disabled"
+        );
     }
 
     #[test]

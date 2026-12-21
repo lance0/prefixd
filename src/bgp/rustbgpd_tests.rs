@@ -483,16 +483,20 @@ fn peer_status_decodes_description_admin_state_and_uptime() {
     assert_eq!(peer.admin_state, PeerAdminState::Enabled);
     assert_eq!(peer.session_age_seconds, Some(90.0));
     for (raw, expected) in [
-        (0, PeerAdminState::Unspecified),
-        (2, PeerAdminState::AdminDisabled),
-        (3, PeerAdminState::AdminDisabled),
-        (4, PeerAdminState::MaxPrefixLatched),
-        (5, PeerAdminState::SessionCrashLatched),
-        (6, PeerAdminState::AdminStateUnknown),
+        (0, "unspecified"),
+        (1, "enabled"),
+        (2, "operator_disabled"),
+        (3, "config_admin_down"),
+        (4, "max_prefix_latched"),
+        (5, "session_crash_latched"),
+        (99, "unknown"),
     ] {
-        assert_eq!(
-            decode_peer_status(neighbor(raw, None)).unwrap().admin_state,
-            expected
+        let peer = decode_peer_status(neighbor(raw, None)).unwrap();
+        assert_eq!(peer.admin_state.as_str(), expected);
+        assert_eq!(peer.is_admin_disabled(), matches!(raw, 2 | 3));
+        assert!(
+            peer.state.is_established(),
+            "admin state must not replace the FSM"
         );
     }
     let unknown = decode_peer_status(neighbor(6, None)).unwrap();

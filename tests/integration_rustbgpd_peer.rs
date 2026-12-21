@@ -535,6 +535,47 @@ async fn released_blackhole_export_dispositions_join_established_and_configured_
 /// the empty-list default; negotiation comes from its Established session.
 #[tokio::test]
 #[ignore = "requires isolated pinned Docker speakers; run scripts/test-rustbgpd.sh"]
+async fn released_peer_disable_reports_operator_disabled() {
+    use prefixd::bgp::rustbgpd_pb as pb;
+    use std::time::Duration;
+
+    let pair = peer_receipt::Pair::start().await;
+    let speaker = pair.rust.connect().await;
+    let address = &pair.rust.peer_address;
+    contract::wait_peer_state(&speaker, address, true)
+        .await
+        .unwrap();
+    let mut client = pb::neighbor_service_client::NeighborServiceClient::connect(
+        pair.rust.config.endpoint.clone(),
+    )
+    .await
+    .unwrap();
+    let mut request = tonic::Request::new(pb::DisableNeighborRequest {
+        address: address.clone(),
+        ..Default::default()
+    });
+    let token = std::env::var("PREFIXD_RUSTBGPD_TEST_TOKEN").unwrap();
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request.set_timeout(Duration::from_secs(5));
+    client.disable_neighbor(request).await.unwrap();
+    contract::wait_peer_state(&speaker, address, false)
+        .await
+        .unwrap();
+    let observed = speaker.doctor_peers().await.unwrap();
+    let peer = observed
+        .sessions
+        .iter()
+        .find(|p| &p.address == address)
+        .unwrap();
+    assert_eq!(peer.admin_state.as_str(), "operator_disabled");
+    assert!(peer.is_admin_disabled());
+    pair.remove().await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated pinned Docker speakers; run scripts/test-rustbgpd.sh"]
 async fn released_doctor_peers_report_effective_scope_and_negotiation() {
     use std::time::Duration;
 

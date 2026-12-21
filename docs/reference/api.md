@@ -3760,7 +3760,7 @@ A completed report returns `200`, even on standby or when a check fails.
 `schema_version` is `1`. The report includes `pop`, `backend`, `mode`,
 `checked_at` (RFC 3339), `leased_flowspec`, `result` and `checks`. Each check
 has `check`, `state`, `reason` (a code) and `observed_at` (RFC 3339 or null).
-Depending on the check it can include `peer`, `family`, `mitigation_id`,
+Depending on the check it can include `peer`, `admin_state`, `family`, `mitigation_id`,
 `version`, `minimum` or `count`. Versions are numeric `major.minor.patch`
 strings. A failed read has no count. `result` is `fail` if any check fails,
 otherwise `unobserved` if any evidence is missing, otherwise `pass`.
@@ -3770,7 +3770,10 @@ otherwise `unobserved` if any evidence is missing, otherwise `pass`.
   alone does not cover FlowSpec. Standby fails `fence` and cannot attest to
   current exports.
 - `speaker`, `version`, `roster` and `peer` distinguish daemon health from
-  session state. `scope` identifies enabled peers configured for each
+  session state. Only `peer` checks include the optional `admin_state` field.
+  Its values match [health detail](#health-detail-authenticated). A disabled
+  peer still has reason `admin_disabled`, regardless of who disabled it.
+  `scope` identifies enabled peers configured for each
   FlowSpec family. `family` checks negotiation only for those peers.
   `vpn_coverage` checks for a negotiated path per configured VPN family.
 - `inventory` counts retained local rustbgpd rules or accepted local GoBGP
@@ -3959,6 +3962,10 @@ unchanged.
     "configured": 2,
     "disabled": 0,
     "established": 2,
+    "admin_state": {
+      "172.30.30.3": "enabled",
+      "172.30.31.3": "enabled"
+    },
     "down": []
   },
   "reasons": [],
@@ -4006,6 +4013,22 @@ after-authentication budget. `status` is `observed` (read succeeded), `no_peers`
 (configured count is zero), `unknown` (peer observation is not supported by the
 speaker) or `error` (the read failed or timed out). Counters `configured`,
 `disabled` and `established` are absent for `unknown` and `error`, never zero.
+
+`router_sessions.admin_state` uses the same peer names as `bgp_sessions`,
+including scoped IPv6 addresses. It covers the full roster, not just `down`.
+It is `{}` for `no_peers` and absent for `unknown` or `error`. Older
+controllers omit it. A value of `unknown` for one peer means the speaker
+reported an unrecognized administrative state, not that the read failed.
+
+| Administrative state | Meaning |
+|---|---|
+| `enabled`, `unspecified` | Use the session FSM to determine availability. |
+| `operator_disabled`, `config_admin_down` | A rustbgpd operator disabled the peer at runtime or the configuration holds it down, respectively. |
+| `admin_disabled` | GoBGP reports a disabled peer without distinguishing the source. |
+| `max_prefix_latched`, `session_crash_latched` | rustbgpd holds the peer down after a prefix limit or session crash. |
+| `pfx_ct` | GoBGP holds the peer down at the prefix-count limit. |
+| `unknown` | Count the peer as down, with reason `admin_state_unknown`. |
+
 `configured` counts configured live peers; `disabled` counts peers an
 administrator disabled and excludes them from `down` and from the session-down
 condition; `established` counts enabled Established peers that are not held

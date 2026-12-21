@@ -601,6 +601,45 @@ mod tests {
     }
 
     #[test]
+    fn administrative_state_is_optional_on_router_sessions_and_doctor_checks() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        for name in ["RouterSessionsHealth", "DoctorCheck"] {
+            let schema = &schemas[name];
+            let admin = &schema["properties"]["admin_state"];
+            assert!(
+                admin
+                    .to_string()
+                    .contains("#/components/schemas/PeerAdminState"),
+                "{admin}"
+            );
+            assert!(
+                !schema["required"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&"admin_state".into())
+            );
+        }
+        let values = &schemas["PeerAdminState"]["enum"];
+        for value in [
+            "unspecified",
+            "enabled",
+            "operator_disabled",
+            "config_admin_down",
+            "admin_disabled",
+            "max_prefix_latched",
+            "session_crash_latched",
+            "pfx_ct",
+            "unknown",
+        ] {
+            assert!(
+                values.as_array().unwrap().contains(&value.into()),
+                "{values}"
+            );
+        }
+    }
+
+    #[test]
     fn schema_observation_is_required_only_in_detail() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let schemas = &doc["components"]["schemas"];

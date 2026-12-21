@@ -180,6 +180,10 @@ pub struct RouterSessionsHealth {
     /// Established enabled peers; absent for `unknown`/`error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     established: Option<usize>,
+    /// Administrative state keyed like bgp_sessions. Empty for no_peers, absent for unknown/error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<std::collections::HashMap<String, crate::bgp::PeerAdminState>>)]
+    admin_state: Option<std::collections::HashMap<String, &'static str>>,
     /// Enabled peers that are not Established, sorted by peer and capped at 32.
     down: Vec<RouterDownPeer>,
 }
@@ -199,6 +203,7 @@ impl RouterSessionsHealth {
             configured: None,
             disabled: None,
             established: None,
+            admin_state: None,
             down: Vec::new(),
         }
     }
@@ -234,6 +239,12 @@ impl RouterSessionsHealth {
             configured: Some(configured),
             disabled: Some(disabled),
             established: Some(established),
+            admin_state: Some(
+                peers
+                    .iter()
+                    .map(|peer| (peer.name.clone(), peer.admin_state.as_str()))
+                    .collect(),
+            ),
             down,
         }
     }

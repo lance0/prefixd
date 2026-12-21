@@ -1947,6 +1947,15 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
         assert_eq!(reasons.is_empty(), json["status"] != "degraded");
         let sessions = &json["router_sessions"];
         match mode {
+            0 | 1 | 6 => assert!(sessions.get("admin_state").is_none()),
+            2 => assert_eq!(sessions["admin_state"], serde_json::json!({})),
+            3..=5 => assert_eq!(
+                sessions["admin_state"],
+                serde_json::json!({"router":"enabled"})
+            ),
+            _ => unreachable!(),
+        }
+        match mode {
             0 => {
                 assert_eq!(sessions["status"], "unknown");
                 assert!(sessions.get("configured").is_none());

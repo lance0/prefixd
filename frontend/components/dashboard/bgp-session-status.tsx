@@ -4,7 +4,15 @@ import { useHealthDetail } from "@/hooks/use-api"
 import { cn } from "@/lib/utils"
 import { Skeleton } from "@/components/ui/skeleton"
 import { StatusPill, healthTone } from "@/components/dashboard/status-pill"
+import { heldPeerState, peerAdminState, type PeerAdminStateDescription } from "@/components/dashboard/peer-admin-state"
 import { useTimeFormat } from "@/components/time-zone-provider"
+
+interface PeerAdminNotice {
+  peer: string
+  description?: string
+  fsm?: string
+  admin: PeerAdminStateDescription
+}
 
 export function formatControllerUptime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "unavailable"
@@ -28,11 +36,28 @@ export function BgpSessionStatus() {
 
   const observed = error || stale ? undefined : health
   const router = observed?.router_sessions
+  const peerSessions = observed?.bgp_sessions ?? {}
   const routerConfigured = router?.configured ?? 0
   const routerDisabled = router?.disabled ?? 0
   const routerEnabled = Math.max(0, routerConfigured - routerDisabled)
   const routerEstablished = router?.established ?? 0
   const routerDown = router?.down ?? []
+  const adminNotices: PeerAdminNotice[] = []
+  const adminStates = router?.admin_state
+  const downByPeer = new Map(routerDown.map(peer => [peer.peer, peer]))
+
+  if (adminStates) {
+    for (const [peer, value] of Object.entries(adminStates)) {
+      const admin = peerAdminState(value)
+
+      if (!admin) continue
+
+      adminNotices.push({ peer, description: downByPeer.get(peer)?.description?.trim(), fsm: peerSessions[peer], admin })
+      downByPeer.delete(peer)
+    }
+  }
+
+  const hasHeldDownPeer = adminNotices.some(notice => notice.admin.heldDown)
 
   const status = error ? "error"
     : stale ? "stale"
@@ -42,13 +67,13 @@ export function BgpSessionStatus() {
       : router.status === "error" ? "error"
       : router.status === "no_peers" ? "no peers"
       : routerEnabled === 0 ? "disabled"
-      : routerEnabled === routerEstablished && routerDown.length === 0 ? "up" : "down"
+      : routerEnabled === routerEstablished && routerDown.length === 0 && !hasHeldDownPeer ? "up" : "down"
       : health.speaker?.capabilities.peer_observer === false || health.gobgp.status === "unsupported" ? "unsupported"
       : health.gobgp.status !== "connected" ? "error"
-      : Object.keys(health.bgp_sessions).length === 0 ? "no peers"
+      : Object.keys(peerSessions).length === 0 ? "no peers"
       : health.bgp_session_up ? "up" : "down"
 
-  const peers = observed ? Object.values(observed.bgp_sessions) : []
+  const peers = observed ? Object.values(peerSessions) : []
   const established = peers.filter(state => state === "established").length
 
   return (
@@ -75,13 +100,40 @@ export function BgpSessionStatus() {
           {router?.status === "observed" && routerEnabled > 0 && routerEstablished === 0 && (
             <span role="status" className="text-destructive">No router session established</span>
           )}
-          {router?.status === "observed" && routerDown.length > 0 && (
+          {router?.status === "observed" && downByPeer.size > 0 && (
             <span className="text-muted-foreground">
-              Not connected: <span className="text-foreground">{routerDown.map(peer => `${peer.description?.trim() || peer.peer} (${peer.state})`).join(", ")}</span>
+              Not connected: <span className="text-foreground">{Array.from(downByPeer.values(), peer => {
+                const held = heldPeerState(peer.state)
+                const fsm = peerSessions[peer.peer]
+                const name = peer.description?.trim() || peer.peer
+
+                return held
+                  ? `${name} (${fsm ? `FSM ${fsm}, ` : ""}${held.label})`
+                  : `${name} (${peer.state})`
+              }).join(", ")}</span>
             </span>
           )}
           {router?.status === "unknown" && <span role="status" className="text-muted-foreground">Router session state unknown</span>}
           {router?.status === "error" && <span role="status" className="text-destructive">Router session state unavailable</span>}
+          {adminNotices.length > 0 && (
+            <div role="status" aria-label="Peer administrative state" className="flex w-full flex-wrap items-center gap-x-4 gap-y-2 border-t pt-2 text-xs">
+              <span className="text-muted-foreground">Peer administrative state</span>
+              <ul className="flex max-h-32 flex-wrap gap-x-4 gap-y-2 overflow-y-auto">
+                {adminNotices.map(notice => {
+                  const name = notice.description && notice.description !== notice.peer ? notice.description : notice.peer
+
+                  return (
+                    <li key={notice.peer} className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-foreground">{name}</span>
+                      {name !== notice.peer ? <span className="font-mono text-muted-foreground">{notice.peer}</span> : null}
+                      {notice.fsm ? <span className="font-mono text-muted-foreground">FSM {notice.fsm}</span> : null}
+                      <StatusPill tone={notice.admin.tone}>{notice.admin.label}</StatusPill>
+                    </li>
+                  )
+                })}
+              </ul>
+            </div>
+          )}
           <span className="text-muted-foreground">
             Daemon <span className={cn(daemonAvailable && "font-mono", daemonAvailable && daemon?.ready === false ? "text-destructive" : "text-foreground")}>{daemonAvailable ? daemon.version ?? "version unavailable" : daemon?.status === "unsupported" ? "unsupported" : "unavailable"}</span>
             {daemonAvailable && <>{" · up "}<span className="text-foreground tabular-nums">{daemon.uptime_seconds === null ? "unavailable" : formatControllerUptime(daemon.uptime_seconds)}</span>{" · "}<span className={daemon.ready === false ? "font-medium text-destructive" : undefined}>{daemon.ready === true ? "ready" : daemon.ready === false ? "not ready" : "readiness unavailable"}</span>{daemon.observed_at && <>{" · observed "}<time dateTime={daemon.observed_at} className="tabular-nums">{formatTime(daemon.observed_at)}</time></>}</>}
