@@ -269,14 +269,33 @@ pub(crate) mod tests {
         address
     }
 
+    /// Fails after a wall-clock minute. A paused-time timeout would fire as soon
+    /// as the runtime idles, before the kernel delivers the event.
+    pub(crate) async fn within_a_wall_clock_minute<F: Future>(future: F, what: &str) -> F::Output {
+        let (expired, expiry) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            let _ = expired.send(());
+        });
+        tokio::select! {
+            output = future => output,
+            _ = expiry => panic!("{what}"),
+        }
+    }
+
     /// Reads until the listener closes the connection and returns how long
-    /// that took. The listener sends nothing first. Waiting for the close
-    /// itself, rather than a paused-time timeout, keeps auto-advance from
-    /// firing the guard before the server has installed its idle timer.
+    /// that took. The listener sends nothing first. Under host load, loopback
+    /// can deliver the server's FIN some time after its timer fired; the
+    /// runtime's I/O poll then sees nothing, and paused-time auto-advance would
+    /// fire any paused-time guard first. So the guard is a wall-clock one.
     pub(crate) async fn closed_after(stream: &mut (impl AsyncRead + Unpin)) -> Duration {
         let start = Instant::now();
         let mut buffer = [0; 64];
-        let read = stream.read(&mut buffer).await;
+        let read = within_a_wall_clock_minute(
+            stream.read(&mut buffer),
+            "the listener kept the connection open",
+        )
+        .await;
         // A close without TLS close_notify is an error for a TLS client.
         assert!(!matches!(read, Ok(n) if n > 0), "{read:?}");
         start.elapsed()
@@ -378,8 +397,7 @@ pub(crate) mod tests {
         frame.extend(b"hi".iter().zip(mask).map(|(byte, key)| byte ^ key));
         socket.write_all(&frame).await.unwrap();
         let mut echo = [0; 4];
-        socket
-            .read_exact(&mut echo)
+        within_a_wall_clock_minute(socket.read_exact(&mut echo), "no echo")
             .await
             .expect("the WebSocket closed");
         assert_eq!(echo, [0x81, 2, b'h', b'i']);

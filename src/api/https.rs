@@ -116,43 +116,6 @@ mod tests {
         root: String,
         leaf: String,
         key: String,
-        handshake_complete: tokio::sync::watch::Receiver<bool>,
-    }
-
-    /// Signals the test once the server side of a TLS connection has completed
-    /// its handshake and handed the stream back to the listener.
-    #[derive(Clone)]
-    struct HandshakeComplete {
-        inner: HttpsAcceptor,
-        done: Arc<tokio::sync::watch::Sender<bool>>,
-    }
-
-    impl<S> axum_server::accept::Accept<tokio::net::TcpStream, S> for HandshakeComplete
-    where
-        HttpsAcceptor: axum_server::accept::Accept<
-                tokio::net::TcpStream,
-                S,
-                Stream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-            >,
-        <HttpsAcceptor as axum_server::accept::Accept<tokio::net::TcpStream, S>>::Future:
-            Send + 'static,
-    {
-        type Stream = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
-        type Service =
-            <HttpsAcceptor as axum_server::accept::Accept<tokio::net::TcpStream, S>>::Service;
-        type Future = BoxFuture<'static, std::io::Result<(Self::Stream, Self::Service)>>;
-
-        fn accept(&self, stream: tokio::net::TcpStream, service: S) -> Self::Future {
-            let future = self.inner.accept(stream, service);
-            let done = self.done.clone();
-            Box::pin(async move {
-                let accepted = future.await;
-                if accepted.is_ok() {
-                    done.send_replace(true);
-                }
-                accepted
-            })
-        }
     }
 
     /// Serves through the acceptor startup uses, built from files as startup
@@ -172,12 +135,8 @@ mod tests {
         };
         let handle = axum_server::Handle::new();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let (handshake_sender, handshake_complete) = tokio::sync::watch::channel(false);
         let server = crate::api::bounded_server(listener)
-            .acceptor(HandshakeComplete {
-                inner: HttpsAcceptor::new(&tls, mtls).unwrap(),
-                done: Arc::new(handshake_sender),
-            })
+            .acceptor(HttpsAcceptor::new(&tls, mtls).unwrap())
             .handle(handle.clone());
         let router = Router::new().route("/", get(|| async { "ok" }));
         let server = tokio::spawn(server.serve(router.into_make_service()));
@@ -189,7 +148,6 @@ mod tests {
             root,
             leaf,
             key,
-            handshake_complete,
         }
     }
 
@@ -440,7 +398,7 @@ mod tests {
         let (_capture, _guard) = capture_logs();
         let handshake_delay = Duration::from_secs(5);
         for mtls in [false, true] {
-            let mut listener = listen(mtls).await;
+            let listener = listen(mtls).await;
             let config = client_config(&listener, mtls, &[&TLS13], aws_lc_rs::DEFAULT_KX_GROUPS);
             let socket = tokio::net::TcpStream::connect(listener.address)
                 .await
@@ -458,11 +416,6 @@ mod tests {
             tokio::time::sleep(handshake_delay).await;
             let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
                 .connect("127.0.0.1".try_into().unwrap(), socket)
-                .await
-                .unwrap();
-            listener
-                .handshake_complete
-                .wait_for(|complete| *complete)
                 .await
                 .unwrap();
             let closed = crate::api::listener::tests::closed_after(&mut tls).await;
