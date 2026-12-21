@@ -3465,6 +3465,12 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
+    /// The mock keeps no sessions. A cookie meets an unreachable session
+    /// store, so tests can keep the token store readable during that outage.
+    async fn session_data(&self, _id: &str) -> Result<Option<Vec<u8>>> {
+        Err(PrefixdError::CredentialStoreUnavailable)
+    }
+
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {
         #[cfg(test)]
         self.wait_for_lookup().await;
@@ -3473,7 +3479,7 @@ impl RepositoryTrait for MockRepository {
             .fail_token_reads
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(PrefixdError::Internal("token store unavailable".into()));
+            return Err(PrefixdError::CredentialStoreUnavailable);
         }
         Ok(self
             .api_tokens
