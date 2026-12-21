@@ -15,7 +15,7 @@ const row: Mitigation = {
   acknowledged_at: null, acknowledged_by: null, origin_mode: "enforced",
 }
 
-const empty: SpeakerRoutesResponse = { backend: "rustbgpd", observation_scope: "retained_local_flow_spec_intent", routes: [] }
+const empty: SpeakerRoutesResponse = { backend: "rustbgpd", read_at: "2026-10-18T11:59:30Z", observation_scope: "retained_local_flow_spec_intent", routes: [] }
 
 afterEach(cleanup)
 

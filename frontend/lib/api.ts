@@ -837,6 +837,7 @@ export interface LocalFlowSpecRule {
 
 export interface SpeakerRoutesResponse {
   backend: string
+  read_at: string
   observation_scope: "retained_local_flow_spec_intent" | "accepted_local_flow_spec_rib" | "adapter_local_flow_spec"
   routes: LocalFlowSpecRule[]
 }

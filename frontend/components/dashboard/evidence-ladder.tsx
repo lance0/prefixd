@@ -31,6 +31,7 @@ export type SpeakerInventoryEvidence =
   | { state: "error" }
   | {
       state: "ready"
+      read_at: string
       observation_scope: SpeakerRoutesResponse["observation_scope"]
       routes: LocalFlowSpecRule[]
       /** Whether this read was sent after the client first saw the row's current version. */
@@ -77,6 +78,7 @@ export function speakerInventoryFromQuery(
 
   return {
     state: "ready",
+    read_at: query.data.read_at,
     observation_scope: query.data.observation_scope,
     routes: query.data.routes,
     covers,
@@ -295,19 +297,13 @@ function isLive(mitigation: Pick<Mitigation, "status">): boolean {
   return mitigation.status === "active" || mitigation.status === "escalated"
 }
 
-/** A row is committed active before its bounded announcement RPC starts. */
-function announcementMayBeInFlight(mitigation: Pick<Mitigation, "updated_at">, now: number): boolean {
-  const updatedAt = Date.parse(mitigation.updated_at)
-
-  return Number.isFinite(updatedAt) && now >= updatedAt && now - updatedAt < GUARDED_RPC_DEADLINE_MS
-}
-
 const OWNER_NOT_CHECKED = "a rule with the same match and action is present (owner not checked)"
 
 type InventoryComparison =
   | { kind: "skip"; state: EvidenceState; detail: string }
   | { kind: "loading" | "unsupported" | "error" | "stale" }
-  | { kind: "match" | "miss"; scope: SpeakerRoutesResponse["observation_scope"] }
+  | { kind: "match"; scope: SpeakerRoutesResponse["observation_scope"] }
+  | { kind: "miss"; readAt: string }
 
 /**
  * The speaker inventory is this controller's speaker. Compare it only with live
@@ -352,12 +348,11 @@ function compareWithInventory(
 
   if (speaker.state !== "ready") return { kind: speaker.state }
 
-  if (speaker.covers && !speaker.covers(mitigation)) return { kind: "stale" }
+  if (!speaker.covers(mitigation)) return { kind: "stale" }
 
-  return {
-    kind: speaker.routes.some((rule) => speakerRuleMatchesMitigation(rule, mitigation)) ? "match" : "miss",
-    scope: speaker.observation_scope,
-  }
+  return speaker.routes.some((rule) => speakerRuleMatchesMitigation(rule, mitigation))
+    ? { kind: "match", scope: speaker.observation_scope }
+    : { kind: "miss", readAt: speaker.read_at }
 }
 
 function intentRung(mitigation: Mitigation): EvidenceRung {
@@ -446,7 +441,6 @@ function observedRung(
   mitigation: Mitigation,
   speaker: SpeakerInventoryEvidence | undefined,
   controllerPop: string | null | undefined,
-  now: number,
 ): EvidenceRung {
   const base = { id: "observed" as const, label: "Seen in speaker RIB", shortLabel: "Seen" }
 
@@ -480,12 +474,16 @@ function observedRung(
           state: "confirmed",
           detail: `In ${OBSERVATION_SCOPE_LABEL[comparison.scope]}, ${OWNER_NOT_CHECKED}. A local speaker observation does not prove export or router enforcement.`,
         }
-      case "miss":
-        if (announcementMayBeInFlight(mitigation, now)) {
-          return { ...base, state: "not_yet", detail: "The announcement may still be in flight; the speaker has not reported this rule yet." }
+      case "miss": {
+        // Both stamps come from the controller. A render tick is not a new read.
+        const elapsed = Date.parse(comparison.readAt) - Date.parse(mitigation.updated_at)
+
+        if (elapsed >= 0 && elapsed < GUARDED_RPC_DEADLINE_MS) {
+          return { ...base, state: "not_yet", detail: "The announcement may have been in flight at the last speaker read. Waiting for the next read." }
         }
 
         return { ...base, state: "failed", detail: "Not present in the speaker's complete local FlowSpec inventory." }
+      }
     }
   }
 
@@ -582,14 +580,12 @@ function retainedAfterFailedRefresh(rung: EvidenceRung, refreshFailed: boolean |
 
 export function buildEvidenceLadder(
   mitigation: Mitigation,
-  options: { speaker?: SpeakerInventoryEvidence; controllerPop?: string | null; refreshFailed?: boolean; now?: number } = {},
+  options: { speaker?: SpeakerInventoryEvidence; controllerPop?: string | null; refreshFailed?: boolean } = {},
 ): EvidenceRung[] {
-  const now = options.now ?? Date.now()
-
   return [
     intentRung(mitigation),
     sentRung(mitigation),
-    retainedAfterFailedRefresh(observedRung(mitigation, options.speaker, options.controllerPop, now), options.refreshFailed),
+    retainedAfterFailedRefresh(observedRung(mitigation, options.speaker, options.controllerPop), options.refreshFailed),
     retainedAfterFailedRefresh(exportedRung(mitigation), options.refreshFailed),
     enforcedRung(),
   ]

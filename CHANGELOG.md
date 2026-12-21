@@ -133,6 +133,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `GET /v1/speaker/routes` and `prefixdctl --format json speaker list-routes`
+  now include `read_at`, the controller time when the speaker read began.
 - **Monitor delivery, BGP sessions and quota headroom.** `prefixd_build_info`
   reports the running package version on active and standby scrapes. Active
   controllers publish `prefixd_quota_usage` and `prefixd_quota_limit` for
@@ -364,10 +366,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **An in-flight mitigation no longer flashes Failed in the evidence ladder.**
-  A speaker inventory miss within the controller's three-second announcement
-  deadline after the row's last update reads Not yet. After that window a miss
-  still reads Failed. Ready speaker evidence now requires its freshness check,
-  so a read that predates the row cannot be treated as covering it.
+  If the speaker read began in the first three seconds after the row's last
+  update, a miss stays Not yet until a new read. A later read that still
+  misses the rule shows Failed. Browser clock skew and page refresh ticks
+  no longer change the verdict.
 - **Reloading alerting settings no longer lets a trigger retry reopen a
   resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
   triggers and stop pending trigger retries across reloads, for both
