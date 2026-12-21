@@ -584,6 +584,10 @@ pub struct FaultyBlackholes {
     pub leased_flowspec_adds: std::sync::atomic::AtomicUsize,
     /// The owner every FlowSpec delete passed, in order.
     pub flowspec_delete_owners: std::sync::Mutex<Vec<String>>,
+    /// The next leased FlowSpec add waits for `release_flowspec_add`.
+    pub block_flowspec_adds: std::sync::atomic::AtomicBool,
+    pub flowspec_add_entered: tokio::sync::Notify,
+    pub release_flowspec_add: tokio::sync::Notify,
     /// Lost and taken back once the next mutation applied, before its reply.
     pub flicker_before_reply:
         std::sync::Mutex<Option<std::sync::Arc<crate::fence::ControllerFence>>>,
@@ -724,6 +728,10 @@ impl FlowSpecWriter for FaultyBlackholes {
         use std::sync::atomic::Ordering::SeqCst;
         self.leased_flowspec_adds.fetch_add(1, SeqCst);
         self.lease_seconds.lock().unwrap().push(lease_seconds);
+        if self.block_flowspec_adds.swap(false, SeqCst) {
+            self.flowspec_add_entered.notify_one();
+            self.release_flowspec_add.notified().await;
+        }
         if self.fail_adds.load(SeqCst) {
             // As UNIMPLEMENTED from a rolled-back daemon: nothing is created.
             return Err(PrefixdError::BgpAnnouncementFailed(

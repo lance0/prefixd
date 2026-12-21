@@ -14,9 +14,10 @@ use crate::correlation::engine::{
     SignalGroupStatus,
 };
 use crate::domain::{
-    AccessWriter, ActingSession, ApiToken, AttackEvent, ClaimedOidcLogin, Mitigation,
-    MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant, Operator, OperatorRole, Sha256Hash,
-    SsoAccount, WithdrawalBatchOutcome, WithdrawalConflict, WithdrawalRequest,
+    AccessWriter, ActingSession, ApiToken, AttackEvent, AutomationControl, AutomationGate,
+    ClaimedOidcLogin, Mitigation, MitigationStatus, NewOidcGrant, NewOidcLogin, OidcGrant,
+    Operator, OperatorRole, PausedEvent, Sha256Hash, SsoAccount, WithdrawalBatchOutcome,
+    WithdrawalConflict, WithdrawalRequest,
 };
 use crate::error::{PrefixdError, Result};
 use crate::observability::AuditEntry;
@@ -207,6 +208,9 @@ pub struct MockRepository {
     signal_groups: Mutex<Vec<SignalGroup>>,
     signal_group_events: Mutex<Vec<MockGroupEventLink>>,
     corroborating_signals: Mutex<Vec<CorroboratingSignal>>,
+    automation: Mutex<HashMap<String, AutomationControl>>,
+    /// POP, pause revision and event of each ban a pause refused.
+    paused_events: Mutex<Vec<(String, i64, Uuid)>>,
 }
 
 #[cfg(test)]
@@ -518,7 +522,43 @@ impl MockRepository {
             signal_groups: Mutex::new(Vec::new()),
             signal_group_events: Mutex::new(Vec::new()),
             corroborating_signals: Mutex::new(Vec::new()),
+            automation: Default::default(),
+            paused_events: Default::default(),
         }
+    }
+
+    fn automation_row(&self, pop: &str) -> AutomationControl {
+        self.automation
+            .lock()
+            .unwrap()
+            .get(pop)
+            .cloned()
+            .unwrap_or_else(|| AutomationControl::never_paused(pop))
+    }
+
+    /// Stands in for PostgreSQL's row lock; the mock's writes do not interleave.
+    fn hold_automation(&self, gates: &[AutomationGate<'_>]) -> Result<()> {
+        gates
+            .iter()
+            .try_for_each(|gate| gate.check(&self.automation_row(gate.pop)))
+    }
+
+    fn hold_automation_for(
+        &self,
+        pop: &str,
+        actor: &crate::observability::CreationActor,
+    ) -> Result<()> {
+        let crate::observability::CreationActor::Detector {
+            automation_revision,
+            ..
+        } = actor
+        else {
+            return Ok(());
+        };
+        self.hold_automation(&[AutomationGate {
+            pop,
+            revision: Some(*automation_revision),
+        }])
     }
 }
 
@@ -1355,6 +1395,142 @@ impl RepositoryTrait for MockRepository {
             .cloned())
     }
 
+    async fn begin_ban_admission(
+        &self,
+        pop: &str,
+        source: &str,
+        external_id: Option<&str>,
+    ) -> Result<(AutomationControl, Option<AttackEvent>)> {
+        let previous = match external_id {
+            Some(id) => self.find_ban_event_by_external_id(source, id).await?,
+            None => None,
+        };
+        Ok((self.automation_row(pop), previous))
+    }
+
+    async fn store_paused_ban(
+        &self,
+        event: &AttackEvent,
+        stored: bool,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        use crate::domain::{EventOutcome, EventOutcomeRecord};
+        let pop = event
+            .ban_admission_pop
+            .as_deref()
+            .ok_or_else(|| PrefixdError::Internal("a paused ban needs its admission POP".into()))?;
+        let control = self.automation_row(pop);
+        if !control.paused {
+            return Err(PrefixdError::AutomationChanged);
+        }
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut events = self.events.lock().unwrap();
+        let record = EventOutcomeRecord::new(
+            EventOutcome::Paused,
+            Some(super::repository::paused_reason(&control)),
+            Vec::new(),
+        );
+        if stored {
+            let row = events
+                .iter_mut()
+                .find(|row| {
+                    row.event_id == event.event_id
+                        && matches!(
+                            row.outcome.outcome,
+                            EventOutcome::NotRecorded | EventOutcome::Failed
+                        )
+                        && row.outcome.outcome_mitigation_ids.is_empty()
+                })
+                .ok_or(PrefixdError::BanAdmissionChanged)?;
+            row.outcome = record;
+        } else {
+            let mut row = event.clone();
+            row.outcome = record;
+            events.push(row);
+        }
+        self.paused_events
+            .lock()
+            .unwrap()
+            .push((pop.into(), control.revision, event.event_id));
+        Ok(())
+    }
+
+    async fn automation_control(&self, pop: &str) -> Result<AutomationControl> {
+        Ok(self.automation_row(pop))
+    }
+
+    async fn set_automation(
+        &self,
+        pop: &str,
+        paused: bool,
+        actor: &str,
+        reason: Option<&str>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<(AutomationControl, bool)> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let before = self.automation_row(pop);
+        if before.paused == paused {
+            return Ok((before, false));
+        }
+        let after = AutomationControl {
+            pop: pop.into(),
+            paused,
+            revision: before.revision + 1,
+            paused_at: paused.then(Utc::now),
+            paused_by: paused.then(|| actor.into()),
+            reason: reason.filter(|_| paused).map(Into::into),
+        };
+        self.automation
+            .lock()
+            .unwrap()
+            .insert(pop.into(), after.clone());
+        self.audit
+            .lock()
+            .unwrap()
+            .push(AuditEntry::automation_changed(
+                &before, &after, actor, reason,
+            ));
+        Ok((after, true))
+    }
+
+    async fn paused_events(
+        &self,
+        pop: &str,
+        revision: i64,
+        limit: u32,
+    ) -> Result<(u64, Vec<PausedEvent>)> {
+        let ids: Vec<Uuid> = self
+            .paused_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(at, during, _)| at == pop && *during == revision)
+            .map(|(_, _, id)| *id)
+            .collect();
+        let mut events: Vec<PausedEvent> = self
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| ids.contains(&event.event_id))
+            .map(|event| PausedEvent {
+                event_id: event.event_id,
+                external_event_id: event.external_event_id.clone(),
+                source: event.source.clone(),
+                victim_ip: event.victim_ip.clone(),
+                vector: event.vector.clone(),
+                ingested_at: event.ingested_at,
+            })
+            .collect();
+        events.sort_by_key(|event| std::cmp::Reverse((event.ingested_at, event.event_id)));
+        events.truncate(limit as usize);
+        Ok((ids.len() as u64, events))
+    }
+
     async fn list_events_filtered(
         &self,
         filters: &super::EventListParams,
@@ -1746,6 +1922,7 @@ impl RepositoryTrait for MockRepository {
         }
         #[cfg(test)]
         run_once(&self.before_admission);
+        self.hold_automation_for(&m.pop, actor)?;
         // Snapshot before the admission locks, as PostgreSQL reads events inside its lock.
         let detector_events = self.detector_event_ids();
         let mut mitigations = self.mitigations.lock().unwrap();
@@ -2105,6 +2282,7 @@ impl RepositoryTrait for MockRepository {
         actor: &crate::observability::CreationActor,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        self.hold_automation_for(&expected.pop, actor)?;
         let mut mitigations = self.mitigations.lock().unwrap();
         let withdrawals = self.withdrawals.lock().unwrap();
         let existing = mitigations
@@ -3090,10 +3268,47 @@ impl RepositoryTrait for MockRepository {
             if group.status == SignalGroupStatus::Resolved {
                 existing.status = SignalGroupStatus::Resolved;
             } else if existing.status == SignalGroupStatus::Open {
+                let met = existing.corroboration_met;
+                let mut pops = std::mem::take(&mut existing.primary_dimensions.pops);
                 *existing = group.clone();
+                existing.corroboration_met |= met;
+                // Like PostgreSQL: POPs only join a group.
+                pops.extend(group.primary_dimensions.pops.iter().cloned());
+                pops.sort();
+                pops.dedup();
+                existing.primary_dimensions.pops = pops;
             }
         }
         Ok(())
+    }
+
+    async fn corroborate_signal_group(
+        &self,
+        group: &SignalGroup,
+        gates: &[AutomationGate<'_>],
+        whole_group: bool,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        self.hold_automation(gates)?;
+        let uncovered = |stored: &SignalGroup| {
+            stored.status == SignalGroupStatus::Open
+                && stored
+                    .primary_dimensions
+                    .pops
+                    .iter()
+                    .any(|pop| !gates.iter().any(|gate| gate.pop == pop))
+        };
+        if whole_group
+            && self
+                .signal_groups
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|stored| stored.group_id == group.group_id && uncovered(stored))
+        {
+            return Err(PrefixdError::AutomationChanged);
+        }
+        self.update_signal_group(group, fence).await
     }
 
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>> {
@@ -3534,6 +3749,25 @@ mod unban_plan_tests {
         }
         assert_eq!(repo.count_open_groups().await.unwrap(), 1);
         assert!(repo.list_signal_group_events(id).await.unwrap().is_empty());
+    }
+
+    /// As in PostgreSQL, a stale write never clears `corroboration_met`.
+    #[tokio::test]
+    async fn corroboration_stays_met_like_postgres() {
+        let repo = MockRepository::new();
+        let mut group =
+            crate::correlation::CorrelationEngine::create_group("203.0.113.1", "v", 300);
+        repo.insert_signal_group(&group, None).await.unwrap();
+        group.corroboration_met = true;
+        repo.update_signal_group(&group, None).await.unwrap();
+        group.corroboration_met = false;
+        repo.update_signal_group(&group, None).await.unwrap();
+        let stored = repo
+            .get_signal_group(group.group_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.corroboration_met);
     }
 
     #[tokio::test]

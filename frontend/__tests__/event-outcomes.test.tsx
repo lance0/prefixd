@@ -17,6 +17,7 @@ const base = {
 const rows: Event[] = [
   { ...base, event_id: "00000000-0000-0000-0000-000000000003", victim_ip: "203.0.113.10", outcome: "mitigated", outcome_reason: null, outcome_mitigation_ids: ["11111111-1111-1111-1111-111111111111"] },
   { ...base, event_id: "00000000-0000-0000-0000-000000000002", victim_ip: "203.0.113.11", outcome: "safelisted", outcome_reason: "guardrail violation: IP 203.0.113.11 is safelisted", outcome_mitigation_ids: [] },
+  { ...base, event_id: "00000000-0000-0000-0000-000000000004", victim_ip: "203.0.113.13", outcome: "paused", outcome_reason: "automatic mitigations were paused at this POP (pause revision 1)", outcome_mitigation_ids: [] },
   // From before outcomes were recorded, or an older controller.
   { ...base, event_id: "00000000-0000-0000-0000-000000000001", victim_ip: "203.0.113.12" },
 ]
@@ -94,11 +95,14 @@ describe("event outcomes", () => {
     renderEvents()
     await screen.findByRole("link", { name: "203.0.113.10" })
     expect(screen.getByRole("columnheader", { name: "Outcome" })).toBeInTheDocument()
-    const [, mitigated, refused, legacy] = screen.getAllByRole("row")
+    const [, mitigated, refused, paused, legacy] = screen.getAllByRole("row")
     // A created mitigation is not proof of enforcement, so it is never shown as healthy.
     expect(within(mitigated).getByText("Mitigation created")).toHaveAttribute("data-tone", "info")
     expect(within(refused).getByText("Safelisted")).toHaveAttribute("data-tone", "warning")
     expect(within(refused).getByText("guardrail violation: IP 203.0.113.11 is safelisted")).toBeInTheDocument()
+    // A ban that acted on nothing needs attention, and it is not a failure.
+    expect(within(paused).getByText("Automation paused")).toHaveAttribute("data-tone", "warning")
+    expect(within(paused).getByText("automatic mitigations were paused at this POP (pause revision 1)")).toBeInTheDocument()
     expect(within(legacy).getByText("Outcome not recorded")).toHaveAttribute("data-tone", "neutral")
 
     fireEvent.click(within(mitigated).getByRole("button", { name: "View event details" }))
@@ -120,6 +124,11 @@ describe("event outcomes", () => {
     expect(query.has("cursor")).toBe(false)
 
     fireEvent.keyDown(screen.getByRole("combobox", { name: "Outcome" }), { key: "Enter" })
+    fireEvent.click(await screen.findByRole("option", { name: "Automation paused" }))
+    await screen.findByRole("link", { name: "203.0.113.13" })
+    expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("outcome")).toBe("paused")
+
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Outcome" }), { key: "Enter" })
     fireEvent.click(await screen.findByRole("option", { name: "Outcome not recorded" }))
     await screen.findByRole("link", { name: "203.0.113.12" })
     expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("outcome")).toBe("not_recorded")
@@ -134,7 +143,7 @@ describe("event outcomes", () => {
   it("maps every outcome to a labeled tone and unknown values to not recorded", () => {
     expect(EVENT_OUTCOMES.map(eventOutcomeTone)).toEqual([
       "info", "info", "info", "danger", "warning", "warning",
-      "neutral", "info", "danger", "danger", "neutral", "neutral", "neutral", "neutral",
+      "neutral", "info", "danger", "danger", "neutral", "neutral", "neutral", "warning", "neutral",
     ])
     // The rule stays installed until the hold ends, so a deferral is neither a failure nor a withdrawal.
     render(<EventOutcomePill outcome="unban_deferred" />)

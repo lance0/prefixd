@@ -502,7 +502,7 @@ export interface Event {
 export const EVENT_OUTCOMES = [
   "mitigated", "extended", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
   "not_owned", "awaiting_corroboration", "conflict", "failed", "withdrawn",
-  "no_active_mitigation", "unban_deferred", "not_recorded",
+  "no_active_mitigation", "unban_deferred", "paused", "not_recorded",
 ] as const
 
 export type EventOutcome = (typeof EVENT_OUTCOMES)[number]
@@ -638,6 +638,12 @@ export interface SafelistEntry {
   added_by: string
   added_at: string
   expires_at: string | null
+}
+
+export interface AddSafelistResponse {
+  withdrawn_mitigation_ids: string[]
+  /** Present when covered withdrawals did not all finish; the entry is still saved. */
+  withdrawal_error?: string
 }
 
 async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> {
@@ -1692,11 +1698,24 @@ export async function getSafelist(): Promise<SafelistEntry[]> {
   return fetchApi<SafelistEntry[]>("/v1/safelist")
 }
 
-export async function addSafelist(prefix: string, reason: string): Promise<void> {
-  await fetchApi("/v1/safelist", {
+export async function addSafelist(prefix: string, reason: string): Promise<AddSafelistResponse> {
+  const value = await fetchApi<JsonValue>("/v1/safelist", {
     method: "POST",
     body: JSON.stringify({ prefix, reason }),
   })
+
+  if (!isRecord(value)) return { withdrawn_mitigation_ids: [] }
+
+  const withdrawn = Array.isArray(value.withdrawn_mitigation_ids)
+    ? value.withdrawn_mitigation_ids.filter(isText)
+    : []
+
+  const withdrawalError = isText(value.withdrawal_error) ? value.withdrawal_error : undefined
+  const response: AddSafelistResponse = { withdrawn_mitigation_ids: withdrawn }
+
+  if (withdrawalError !== undefined) response.withdrawal_error = withdrawalError
+
+  return response
 }
 
 export async function removeSafelist(prefix: string): Promise<void> {

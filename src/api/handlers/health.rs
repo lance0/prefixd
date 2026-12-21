@@ -59,6 +59,9 @@ pub struct HealthResponse {
     /// same backlog query as the scheduler sample. A failed read is `unknown`,
     /// never zero or null.
     withdrawal_backlog: WithdrawalBacklogHealth,
+    /// Whether automatic mitigations are paused at this POP. A failed read is
+    /// `unknown`, never `active`. A pause does not change `status`.
+    automation: super::AutomationStatus,
     /// Enabled/disabled router session summary from health's fresh peer read.
     router_sessions: RouterSessionsHealth,
     /// Every cause currently making `status` degraded; empty otherwise.
@@ -472,7 +475,7 @@ pub async fn health_detail(
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
     let health_pop = state.settings.pop.clone();
-    let (peers, daemon, database_reads, scrubbers, withdrawal_backlog) = tokio::join!(
+    let (peers, daemon, database_reads, scrubbers, withdrawal_backlog, automation) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
         // Another binary can migrate a shared database while this one is
@@ -492,7 +495,8 @@ pub async fn health_detail(
                 None
             }
         },
-        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state))
+        tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state)),
+        super::automation::observe(&state, &principal, deadline)
     );
     let (applied, active_counts) = match database_reads {
         Ok(Ok((applied, counts))) => (
@@ -708,6 +712,7 @@ pub async fn health_detail(
         },
         auth_mode: resolve_auth_mode(&state),
         withdrawal_backlog,
+        automation,
         router_sessions: peers.router_sessions,
         reasons,
     }))

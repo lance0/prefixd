@@ -1928,3 +1928,61 @@ tests:
       - eval_time: 5m
         alertname: PrefixdReconciliationStalled
         exp_alerts: []
+  # A forgotten pause fires after 30 minutes and ends with the resume. A pause
+  # shorter than the hold and an active POP stay quiet.
+  - interval: 1m
+    input_series:
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a",fence_domain="pop-a",pop="a"}'
+        values: '0x4 1x45 0x40'
+      - series: 'prefixd_automation_paused{job="prefixd",instance="b",fence_domain="pop-b",pop="b"}'
+        values: '0x4 1x10 0x75'
+      - series: 'prefixd_automation_paused{job="prefixd",instance="c",fence_domain="pop-c",pop="c"}'
+        values: '0x90'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: PrefixdAutomationPaused
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: PrefixdAutomationPaused
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-a, pop: a}
+            exp_annotations:
+              summary: "Automatic mitigations are still paused"
+              description: "Automatic mitigations at POP a have been paused for 30 minutes or more. Detector bans are recorded and not acted on, and a pause has no end time. Read GET /v1/automation/review, then resume or create the missing mitigations by hand."
+      - eval_time: 60m
+        alertname: PrefixdAutomationPaused
+        exp_alerts: []
+  # A failover in the middle, with 8 minutes of unreadable state, does not
+  # restart the hold. A state that stays unknown ends the alert.
+  - interval: 1m
+    input_series:
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a1",fence_domain="pop-a",pop="a"}'
+        values: '1x15 _x80'
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a2",fence_domain="pop-a",pop="a"}'
+        values: '_x23 1x20 _x52'
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: PrefixdAutomationPaused
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-a, pop: a}
+            exp_annotations:
+              summary: "Automatic mitigations are still paused"
+              description: "Automatic mitigations at POP a have been paused for 30 minutes or more. Detector bans are recorded and not acted on, and a pause has no end time. Read GET /v1/automation/review, then resume or create the missing mitigations by hand."
+      - eval_time: 70m
+        alertname: PrefixdAutomationPaused
+        exp_alerts: []
+  # A failover and then a resume on the new controller: its fresh 0 wins over
+  # the old controller's last 1, so a pause shorter than 30 minutes stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a1",fence_domain="pop-a",pop="a"}'
+        values: '1x24 stale'
+      - series: 'prefixd_automation_paused{job="prefixd",instance="a2",fence_domain="pop-a",pop="a"}'
+        values: '_x26 0x60'
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: PrefixdAutomationPaused
+        exp_alerts: []
+      - eval_time: 33m
+        alertname: PrefixdAutomationPaused
+        exp_alerts: []

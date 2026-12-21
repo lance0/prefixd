@@ -9,9 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **[Upgrade controllers together for migration 029](docs/how-to/upgrading.md#record-event-port-coverage).**
+- **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
+- **[Keep detectors away before you go back to 0.30.0](docs/how-to/upgrading.md#schema-029-is-one-way).**
+  Migration 029 is one-way: 0.30.0 refuses this schema and `prefixdctl rollback`
+  does not handle it. Restoring an older backup loses an active pause, the event
+  IDs it used up and every token revocation since the backup.
+- **Upgrade every controller on a database together.** A running 0.30.0
+  controller that takes the fence ignores a pause.
+- **Accept the new ban status `paused`.** Scripts that read the status of a ban
+  or the outcome of an event must treat it as received and not acted on, and must
+  not resend it.
 - **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
   Startup, reload and `PUT /v1/config/playbooks` reject `min_sources: 0` and
   non-finite or out-of-range `confidence_threshold` values. Use a finite score
@@ -21,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `degraded` when any enabled router peer is not Established. Health detail
   adds `router_sessions` and a stable `reasons` list; `prefixdctl status`
   prints the reasons.
+- **[Handle exit code 9 from `prefixdctl safelist add`](docs/reference/cli.md#add-to-safelist).**
+  A safelist entry can be saved while `withdrawal_error` reports that covered
+  rules were not all withdrawn. The command now prints the warning on stderr,
+  lists withdrawn mitigation IDs on stdout, exits 9, and with `-f json` prints
+  the response body. Inspect active mitigations before treating the address as
+  clear.
 - **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
   Startup now refuses a dangling link instead of using inline settings.
 - **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
@@ -76,6 +91,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the duplicate ban's `409` `event_outcome` now include `port_coverage`.
   The dashboard flags partial admissions and admission errors. Event details
   list `omitted`, `refused` and `unknown` ports in detector order.
+- **Pause automatic mitigations at one POP.** When a detector sends bad data, an
+  Admin can [stop new automatic mitigations](docs/reference/api.md#automation-pause)
+  through `POST /v1/automation/pause` without a restart. Detector bans on every
+  route are stored with the outcome `paused` and create or extend nothing.
+  Unbans, expiry, reconciliation and manual actions continue. The pause needs a
+  reason, is in the audit log, holds across restarts and failovers and ends only
+  with `POST /v1/automation/resume`. Read `GET /v1/automation/review` first: an
+  attack that is still running under a paused event ID does not come back by
+  itself. Health detail and `prefixdctl status` show the pause, the Events page
+  shows paused bans and can filter them, `prefixd_automation_paused` reports it,
+  and a new alert fires after 30 minutes.
 - **[Check the running schema version](docs/how-to/upgrading.md#check-the-running-schema-version).**
   Authenticated health detail and `prefixdctl status` report the applied and
   expected migration versions, including on standby. A mismatch or unknown
@@ -124,6 +150,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
+  for migrating releases. It checks for lost withdrawals, detector event IDs,
+  token revocations and automation pauses when restoring a backup.
 - **Unowned-address warnings no longer promise creation.** The manual preview
   warning now says only that the address belongs to no customer in the
   inventory, and a refused preview offers no `Create anyway` confirmation.
@@ -208,6 +237,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A withdrawal or pause reason that contains NUL gets `400`.** It used to fail
+  in the database and answer with a database error that a retry could not fix.
+- **Safelist additions show when covered rules may remain in place.** The
+  dashboard and `prefixdctl safelist add` now surface `withdrawal_error` as a
+  warning instead of unqualified success, list withdrawn mitigation IDs, link
+  to mitigations of every status, and note that covered host FlowSpec rules are
+  not withdrawn. `prefixdctl` exits 9 on partial success and still accepts the
+  empty add body that older controllers send. See
+  [Add to Safelist](docs/reference/cli.md#add-to-safelist).
 - **`prefixdctl mitigations withdraw -f json` prints the withdrawal answer as JSON.**
   A pending answer includes the operation ID and still exits with status 1.
 - **Detector bans now report the standard database error** when the controller

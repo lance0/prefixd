@@ -164,8 +164,13 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
     ),
     (
         29,
+        "automation_controls",
+        include_str!("../../migrations/029_automation_controls.sql"),
+    ),
+    (
+        30,
         "event_port_coverage",
-        include_str!("../../migrations/029_event_port_coverage.sql"),
+        include_str!("../../migrations/030_event_port_coverage.sql"),
     ),
 ];
 
