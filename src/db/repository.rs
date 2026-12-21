@@ -4326,11 +4326,22 @@ impl RepositoryTrait for Repository {
         now: DateTime<Utc>,
         stale_before: DateTime<Utc>,
     ) -> Result<()> {
+        // A stamp is advisory. Like the withdrawal sampler, it takes an idle
+        // or newly opened connection only if one stays free, and never queues
+        // for a busy pool, so it cannot take capacity that credential reads
+        // and writers need. Otherwise it is skipped and the next due request
+        // stamps.
+        let Ok(mut connection) =
+            super::withdrawal_backlog::spare_connection(&self.pool, Duration::from_millis(500))
+                .await
+        else {
+            return Ok(());
+        };
         // One statement that never waits: a row another session holds locked
         // (a revocation in flight, an operator's open transaction) is skipped,
         // so stamps cannot queue on it and pin the pool. A revoked token is
         // never stamped.
-        sqlx::query(
+        let result = sqlx::query(
             "UPDATE api_tokens SET last_used_at = $2
              WHERE token_id = (
                  SELECT token_id FROM api_tokens
@@ -4342,8 +4353,12 @@ impl RepositoryTrait for Repository {
         .bind(token_id)
         .bind(now)
         .bind(stale_before)
-        .execute(&self.pool)
-        .await?;
+        .execute(&mut *connection)
+        .await;
+        // Return the connection before the caller drops the token's claim, so
+        // the next stamp never overlaps this one's release.
+        connection.return_to_pool().await;
+        result?;
         Ok(())
     }
 

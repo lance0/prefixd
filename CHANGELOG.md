@@ -306,7 +306,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Canceled authentication reads no longer tie up connections behind table
   locks.** PostgreSQL now limits session, operator, directory grant and API
   token lookups even after a client disconnects. `GET /v1/scrubbers` returns
-  `503` if it cannot read the profile snapshot within three seconds.
+  `503` if it cannot read the profile snapshot within three seconds. A burst
+  of requests with one API token now writes one `last_used_at` stamp at a
+  time, and a stamp is skipped rather than waiting for a connection, so
+  `last_used_at` can lag under load.
 - **A failed sign-out keeps you signed in on screen.** The dashboard used to
   clear the operator and go to the sign-in page even when the server failed to
   end the session, so the session cookie could still work. Now only a

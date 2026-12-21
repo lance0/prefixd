@@ -217,9 +217,15 @@ pub async fn verify(
     let token = match repo.get_api_token_by_hash(&hash).await {
         Ok(Some(token)) => token,
         Ok(None) => return Err(PrefixdError::Unauthorized("invalid API token".into())),
-        Err(_) => {
+        Err(error) if super::sessions::is_outage(&error) => {
             tracing::error!("API token lookup failed");
             return Err(PrefixdError::CredentialStoreUnavailable);
+        }
+        // A corrupt record, such as an unknown scope, is not an outage:
+        // retrying will not fix it.
+        Err(error) => {
+            tracing::error!(error = %error, "API token record is corrupt");
+            return Err(error);
         }
     };
     if token.revoked_at.is_some() {
@@ -249,6 +255,60 @@ pub fn use_due(token: &ApiToken, now: DateTime<Utc>) -> bool {
         .is_none_or(|used| used <= now - last_used_interval())
 }
 
+/// Tokens whose use stamp is in flight in this process.
+static STAMPING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<Uuid>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The right to stamp one token. Dropping it lets the next due request stamp.
+pub struct StampClaim(Uuid);
+
+impl Drop for StampClaim {
+    fn drop(&mut self) {
+        STAMPING.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// Claim the token's stamp, or `None` if another request already has it. A
+/// burst of requests for one due token then launches one stamp, not one per
+/// request, so stamps cannot fill the pool that credential reads need.
+pub fn claim_stamp(token_id: Uuid) -> Option<StampClaim> {
+    // Release the lock before building a claim: dropping one locks again.
+    let claimed = STAMPING.lock().unwrap().insert(token_id);
+    claimed.then(|| StampClaim(token_id))
+}
+
+/// Lets a test hold a token's claimed stamp before it touches the pool.
+#[cfg(test)]
+pub(crate) mod stamp_hook {
+    use std::sync::{Arc, Mutex, atomic::AtomicUsize};
+    use tokio::sync::Notify;
+    use uuid::Uuid;
+
+    #[derive(Clone, Default)]
+    pub(crate) struct Hook {
+        pub(crate) started: Arc<AtomicUsize>,
+        pub(crate) paused: Arc<Notify>,
+        pub(crate) resume: Arc<Notify>,
+    }
+
+    pub(crate) static HOOKS: Mutex<Vec<(Uuid, Hook)>> = Mutex::new(Vec::new());
+
+    pub(super) async fn pause(token_id: Uuid) {
+        let hook = HOOKS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _)| *id == token_id)
+            .map(|(_, hook)| hook.clone());
+        if let Some(hook) = hook {
+            hook.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            hook.paused.notify_one();
+            hook.resume.notified().await;
+        }
+    }
+}
+
 /// Stamp `last_used_at`, best-effort: a failure is logged and never fails a
 /// request. The repository repeats the throttle, so concurrent requests write
 /// at most once per interval. Only the active controller calls this; a standby
@@ -259,6 +319,8 @@ pub async fn record_use(
     name: &str,
     now: DateTime<Utc>,
 ) {
+    #[cfg(test)]
+    stamp_hook::pause(token_id).await;
     if let Err(error) = repo
         .touch_api_token(token_id, now, now - last_used_interval())
         .await

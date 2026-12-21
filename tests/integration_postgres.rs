@@ -9522,9 +9522,10 @@ mod api_tokens {
         for request in 0..10 {
             let (status, body) = get(&app, &secret).await;
             assert_eq!(status, StatusCode::OK, "request {request}: {body}");
-            // The stamp skips the locked row and returns its connection. A
-            // stamp still holding one would also count against the next
-            // token read's spare-capacity check.
+            // At most one stamp runs per token, and it skips the locked row.
+            // Wait for it and the handler's own connections to come back, so
+            // the next token read does not find the three-slot pool full of
+            // connections still being returned.
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 while pool.num_idle() < pool.size() as usize {
                     tokio::task::yield_now().await;

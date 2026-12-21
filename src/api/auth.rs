@@ -188,7 +188,12 @@ impl AuthPrincipal {
                     // Fire and forget, so a slow pool never delays the request.
                     // A standby mutates nothing: the fence is checked here and
                     // again right before the write, which may run after a loss.
-                    if state.fence.is_active() && crate::auth::token::use_due(&token, now) {
+                    // One stamp per token at a time: a burst's other requests
+                    // skip it, and the next due request stamps.
+                    if state.fence.is_active()
+                        && crate::auth::token::use_due(&token, now)
+                        && let Some(claim) = crate::auth::token::claim_stamp(token.token_id)
+                    {
                         let (repo, fence, id, name) = (
                             state.repo.clone(),
                             state.fence.clone(),
@@ -200,6 +205,7 @@ impl AuthPrincipal {
                         let span = tracing::Span::current();
                         tokio::spawn(
                             async move {
+                                let _claim = claim;
                                 if fence.is_active() {
                                     crate::auth::token::record_use(repo.as_ref(), id, &name, now)
                                         .await;

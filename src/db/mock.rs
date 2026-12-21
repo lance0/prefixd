@@ -3412,7 +3412,7 @@ impl RepositoryTrait for MockRepository {
             .fail_token_reads
             .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(PrefixdError::Internal("token store unavailable".into()));
+            return Err(PrefixdError::CredentialStoreUnavailable);
         }
         Ok(self
             .api_tokens

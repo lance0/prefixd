@@ -506,3 +506,130 @@ async fn a_credential_read_returns_a_last_slot_taken_after_its_check() {
     );
     warm(&pool, 1).await;
 }
+
+async fn operator_token(observer: &PgPool) -> (crate::domain::ApiToken, String) {
+    token::create(
+        &Repository::new(observer.clone()),
+        token::NewToken {
+            name: "automation".into(),
+            scope: TokenScope::Operator,
+            source: None,
+            pop: None,
+            expires_at: None,
+        },
+        "prefixdctl",
+        &AccessWriter::LocalCli,
+        chrono::Utc::now(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn last_used(observer: &PgPool, id: Uuid) -> Option<chrono::DateTime<chrono::Utc>> {
+    sqlx::query_scalar("SELECT last_used_at FROM api_tokens WHERE token_id = $1")
+        .bind(id)
+        .fetch_one(observer)
+        .await
+        .unwrap()
+}
+
+/// A corrupt token record, here a timestamp that will not decode, is not an
+/// outage: retrying will not fix it.
+#[tokio::test]
+async fn a_corrupt_token_row_is_an_internal_error_not_unavailable() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let (token, secret) = operator_token(&observer).await;
+    sqlx::query("UPDATE api_tokens SET created_at = 'infinity' WHERE token_id = $1")
+        .bind(token.token_id)
+        .execute(&observer)
+        .await
+        .unwrap();
+    let request = Request::get("/v1/mitigations")
+        .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+        .body(Body::empty())
+        .unwrap();
+    let answer = app.oneshot(request).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+/// A burst of requests for one due token launches one stamp, so stamps
+/// cannot fill the pool. Every request still authenticates.
+#[tokio::test]
+async fn a_token_burst_launches_one_stamp() {
+    use crate::api::auth::AuthPrincipal;
+    use crate::auth::token::stamp_hook::{HOOKS, Hook};
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 3).await;
+    warm(&pool, 3).await;
+    let mut settings: Settings = parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+    settings.http.auth.mode = AuthMode::Credentials;
+    let state = AppState::new(
+        settings,
+        Inventory::new(vec![]),
+        Playbooks { playbooks: vec![] },
+        Arc::new(Repository::new(pool.clone())),
+        Arc::new(crate::bgp::MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let (token, secret) = operator_token(&observer).await;
+    let hook = Hook::default();
+    HOOKS.lock().unwrap().push((token.token_id, hook.clone()));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        header::AUTHORIZATION,
+        format!("Bearer {secret}").parse().unwrap(),
+    );
+    // Six requests on a three-slot pool, all while the first stamp is held.
+    let burst = join_all((0..6).map(|_| AuthPrincipal::resolve(&state, &headers, None))).await;
+    for principal in burst {
+        assert!(principal.unwrap().has_role(OperatorRole::Viewer));
+    }
+    timeout(Duration::from_secs(2), hook.paused.notified())
+        .await
+        .expect("a stamp started");
+    assert_eq!(hook.started.load(std::sync::atomic::Ordering::SeqCst), 1);
+    hook.resume.notify_one();
+    timeout(Duration::from_secs(5), async {
+        while last_used(&observer, token.token_id).await.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the one stamp lands");
+    HOOKS
+        .lock()
+        .unwrap()
+        .retain(|(id, _)| *id != token.token_id);
+}
+
+/// A stamp takes only an idle connection and never the last one, so it is
+/// skipped, not queued, when the pool is full or at its last slot.
+#[tokio::test]
+async fn a_stamp_never_waits_for_or_takes_the_last_slot() {
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 2).await;
+    warm(&pool, 2).await;
+    let repo = Repository::new(pool.clone());
+    let (token, _) = operator_token(&observer).await;
+    let now = chrono::Utc::now();
+    let stamp = || repo.touch_api_token(token.token_id, now, now);
+    let first = pool.acquire().await.unwrap();
+    let second = pool.acquire().await.unwrap();
+    assert!(matches!(
+        futures_util::poll!(std::pin::pin!(stamp())),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    drop(second);
+    warm(&pool, 1).await;
+    stamp().await.unwrap();
+    assert_eq!(last_used(&observer, token.token_id).await, None);
+    assert_eq!(pool.num_idle(), 1, "the stamp kept the last slot");
+    // Control: with a spare connection, the stamp lands.
+    drop(first);
+    warm(&pool, 2).await;
+    stamp().await.unwrap();
+    assert!(last_used(&observer, token.token_id).await.is_some());
+}

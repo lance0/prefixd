@@ -18,10 +18,10 @@ seconds. A lookup that gets the last free connection, because other work
 holds the rest, returns it and answers `503` without running a query. A
 waiting lookup can get a released connection before a writer that waited
 less; it returns that connection at once if the pool is still full. A
-connection that other work is still returning counts as busy. A canceled lookup can hold its
-connection until PostgreSQL ends the query, within the three seconds. Other
-work, including session writes and cleanup, shares the pool. This limit does
-not reserve a connection for a particular writer.
+connection that other work is still returning counts as busy. A canceled
+lookup can hold its connection until PostgreSQL ends the query, within the
+three seconds. Other work, including session writes and cleanup, shares the
+pool. This limit does not reserve a connection for a particular writer.
 
 A failed lookup or a full pool returns `503`. A corrupt operator or
 directory account row, such as an unknown role or a value that will not
@@ -65,7 +65,11 @@ Each token has a name, one scope and optional bindings:
   every POP that shares the database.
 - **Expiry.** `expires_at` is optional; tokens do not expire by default.
 - **Last used.** The active controller records `last_used_at` at most once a
-  minute per token. A standby records nothing.
+  minute per token. A standby records nothing. The stamp is advisory: one
+  runs per token at a time, and it runs only if it can get a connection
+  without queueing and still leave one free, so `last_used_at` can lag under
+  load. The next due
+  request stamps it.
 
 Only `Authorization: Bearer` (the scheme is case-insensitive) is a token
 credential, and it replaces the session:
@@ -3701,7 +3705,9 @@ cookie can replace; native mTLS requires a client certificate. `none` requires
 no credentials. An ingest token gets 403.
 
 In credentials mode, an unreadable token store returns `503` with
-`credential store unavailable; retry`, without operational details. A token
+`credential store unavailable; retry`, without operational details. A
+corrupt token record, such as a value that will not decode, returns `500`.
+A token
 can authenticate during an isolated session-store failure only if the token
 store remains readable. A database failure loading a session cookie or its
 user returns `503`. Public liveness at `/v1/health` remains available; unknown
