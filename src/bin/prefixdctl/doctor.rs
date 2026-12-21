@@ -76,8 +76,13 @@ async fn fetch(client: &Client) -> Result<DoctorReport, CliError> {
             CliError::new(category, "doctor request failed")
         })?;
     if !response.status().is_success() {
+        let status = response.status();
+        // Parse only to classify by `code`; the body text is never printed.
+        // An unreadable or non-JSON body stays a bare HTTP response.
+        let body = response.bytes().await.unwrap_or_default();
+        let body = serde_json::from_slice(&body).unwrap_or_default();
         return Err(format_http_error(
-            HttpFailure::new(response.status(), &serde_json::Value::Null),
+            HttpFailure::new(status, &body),
             None,
             client.credential(),
         ));

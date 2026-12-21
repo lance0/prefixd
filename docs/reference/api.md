@@ -2018,9 +2018,10 @@ or `storage_unavailable` (503), or `internal_error` for stored-data failures
 (500). Authentication and body errors use the [standard codes](#error-codes).
 A refusal that carries no typed cause falls back to the generic code for its
 status, such as `conflict` (409) or `unavailable` (503).
-`ApiErrorCode::WITHDRAWAL_NOT_SAVED` in `src/error.rs` lists every code sent
-with `"withdrawal": "not_saved"`; the controller sends any other refusal code
-with `"withdrawal": "unknown"`. Treat a `not_saved` answer whose code is not in
+[`frontend/lib/withdrawal-not-saved.json`](../../frontend/lib/withdrawal-not-saved.json)
+maps every code sent with `"withdrawal": "not_saved"` to its status, and a test
+keeps it equal to the controller's list. The controller sends any other refusal
+code with `"withdrawal": "unknown"`. Treat a `not_saved` answer whose code is not in
 that list, or does not match its status, as unknown.
 On error, scripts must read `withdrawal`, not infer the outcome from HTTP
 status. A `429` includes `retry_after_seconds`.

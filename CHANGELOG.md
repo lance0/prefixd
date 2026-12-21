@@ -271,8 +271,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   controller sends `withdrawal: "unknown"` for a refusal code outside that
   set. A refused admission preview keeps its check and reason for any coded
   client refusal. A failed diversion withdrawal with no clear answer shows an
-  unknown outcome. FastNetMon retries `rate_limited` with a wait capped at 15
-  seconds by default and stops on HTTP errors without a recognized retry code.
+  unknown outcome, and a `fence_lost` or `conflict_scrubber_state` answer warns
+  that the withdrawal may already be saved and in progress. `prefixdctl doctor`
+  gives the credential hint only for a bare 401 or 403 or a matching
+  authentication code, and still never prints the response body. FastNetMon
+  retries `rate_limited` with a wait capped at 15 seconds by default and stops
+  on HTTP errors without a recognized retry code.
 - **Lifecycle database timeout logs distinguish client deadlines from pool
   timeouts.** When the lifecycle deadline expires during connection checkout,
   the log now reports `cause=client_deadline`. A timeout from the pool still

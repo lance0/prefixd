@@ -348,7 +348,10 @@ describe("diversion withdrawal", () => {
   })
 
   it.each([
-    ["a 409 refusal", () => json({ code: "conflict_scrubber_state", error: "withdrawal not accepted" }, 409), "withdrawal not accepted"],
+    ["a 409 refusal before any write", () => json({ code: "conflict_wrong_pop", error: "withdrawal not accepted" }, 409), "withdrawal not accepted"],
+    ["a standby refusal before the turn", () => json({ code: "standby", error: "controller is in standby" }, 503), "Controller standby."],
+    ["a fence loss after the intent was saved", () => json({ code: "fence_lost", error: "scrubber operation could not be confirmed" }, 503), "It may already be saved and in progress"],
+    ["a state conflict after deletes were sent", () => json({ code: "conflict_scrubber_state", error: "scrubber intent changed" }, 409), "It may already be saved and in progress"],
     ["a 500 unknown outcome", () => json({ code: "mutation_outcome_unknown", error: "withdrawal not accepted" }, 500), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
     ["a bare 502", () => new Response("bad gateway", { status: 502 }), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
     ["a bare 504", () => new Response("gateway timeout", { status: 504 }), REQUEST_OUTCOME_UNKNOWN_MESSAGE],
