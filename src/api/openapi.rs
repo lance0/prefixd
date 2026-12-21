@@ -538,6 +538,23 @@ mod tests {
     }
 
     #[test]
+    fn event_port_coverage_is_nullable_and_lists_all_groups() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let field = &schemas["EventOutcomeRecord"]["properties"]["port_coverage"];
+        assert!(
+            field.to_string().contains("PortCoverage") && field.to_string().contains("null"),
+            "{field}"
+        );
+        for group in ["omitted", "refused", "unknown"] {
+            assert_eq!(
+                schemas["PortCoverage"]["properties"][group]["type"],
+                "array"
+            );
+        }
+    }
+
+    #[test]
     fn vpn_family_capabilities_document_the_check_time() {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let family = &doc["components"]["schemas"]["VpnFamilyCapability"];

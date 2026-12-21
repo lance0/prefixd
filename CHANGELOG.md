@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
+  Back up PostgreSQL and stop all controllers sharing it first. The migration
+  is one-way. Older events show no port coverage.
 - **Expect new safelist status codes.** A safelist delete sent to a standby
   now answers `503` and leaves the entry; before, the standby deleted it. A
   safelist add or delete now answers `500` if its audit write fails, and the
@@ -89,6 +92,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See gaps in destination port coverage.** `GET /v1/events`, IP history
+  and the duplicate ban's `409` `event_outcome` now include `port_coverage`.
+  The dashboard flags partial admissions and admission errors. Event details
+  list `omitted`, `refused` and `unknown` ports in detector order.
 - **[Verify a signed upgrade before changing the host](docs/how-to/upgrading.md#verify-before-upgrading).**
   `prefixdctl update verify` checks a release online or offline with cosign
   3.1.6 and reports the signed path, image digests and local Compose evidence.

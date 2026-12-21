@@ -531,6 +531,12 @@ async fn failed_event_resent_during_a_pause_is_finished_and_reviewed() {
     let (status, _) = post(&ban.app, "/v1/events", body.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(outcome(&ban, "older").await, (Some("failed".into()), 0));
+    let coverage = "SELECT port_coverage FROM events WHERE external_event_id = 'older'";
+    let failed: Value = sqlx::query_scalar(coverage)
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap();
+    assert_eq!(failed["unknown"], json!([53]));
     let first: (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
         "SELECT victim_ip, ingested_at FROM events WHERE external_event_id = 'older'",
     )
@@ -545,6 +551,11 @@ async fn failed_event_resent_during_a_pause_is_finished_and_reviewed() {
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     assert_eq!(answer["status"], "paused");
     is_paused("older", outcome(&ban, "older").await);
+    let paused: Option<Value> = sqlx::query_scalar(coverage)
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap();
+    assert_eq!(paused, None, "paused retry retained stale admission gaps");
     let kept: (String, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
         "SELECT victim_ip, ingested_at FROM events WHERE external_event_id = 'older'",
     )
