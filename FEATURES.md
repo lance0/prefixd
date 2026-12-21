@@ -93,10 +93,14 @@ Policy uses equality matches, not port exclusions. For UDP/TCP floods, nonempty
 event ports are intersected with the service's `allowed_ports` when configured.
 Disjoint nonempty lists are rejected with `422` / `no_allowed_ports` before
 mitigation creation or owner TTL extension. Missing event ports are never filled
-from `allowed_ports`: a UDP/TCP detector discard without destination ports is
-refused with `422` / `destination_ports_required`, while police can use a
-protocol-only match. The adapters do not encode a rule such as "UDP except port
-53".
+from `allowed_ports`. A detector discard of a whole TCP or UDP protocol, with no
+destination port, source port, source prefix, fragment, packet-length or TCP
+flag match, is refused with `422` / `destination_ports_required`. A host
+`udp_amplification` discard can match reflector source ports without destination
+ports; a detector prefix discard still needs a destination port
+(`prefix_match_requires_ports`). Police can use a protocol-only match, which for
+a detector prefix rule means UDP only. The adapters do not encode a rule such
+as "UDP except port 53".
 
 ### Supported Attack Vectors
 
@@ -202,8 +206,8 @@ quotas:
   max_new_per_minute: 30
 ```
 
-The shipped `configs/prefixd.yaml` uses these values, and the code defaults
-match them. Detector prefix rules use the separate
+The `quotas` values are the shipped `configs/prefixd.yaml` values and the code
+defaults. Detector prefix rules use the separate
 `max_active_prefix_per_customer` default of 5.
 
 ---
