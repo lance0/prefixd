@@ -144,6 +144,10 @@ Handle `503` without a health report when the five-second request deadline
 expires, including during authentication. This is not a liveness failure.
 See [health detail](../reference/api.md#health-detail-authenticated).
 
+If you parse [shutdown logs](../reference/configuration.md#shutdown), treat a
+missing `active_mitigations` field as unknown. The controller omits the count
+when the database read fails or the drain is too short to take a sample.
+
 For multi-POP monitoring, assign one `fence_domain` scrape label per deployment,
 POP and speaker target, shared by its active and standby controllers. See
 [availability alerts](grafana.md#availability-alerts) before replacing the rules.
