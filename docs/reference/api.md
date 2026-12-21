@@ -4425,8 +4425,8 @@ three-second speaker deadline as health detail.
 
 `observed_at` is the controller time when the read started. `peers` rows are
 sorted by peer name and contain `peer`, `address`, raw BGP `state`, the
-speaker-reported `admin_state`, and `session_age_seconds` when reported.
-This endpoint omits free-text peer descriptions. A stale
+speaker-reported `admin_state`, and `session_age_seconds` for an established
+session when reported. This endpoint omits free-text peer descriptions. A stale
 controller receipt is determined by the client from local receipt age, not a
 server timestamp, and must not present peers as established. Peer session state
 is not evidence that mitigations are installed or enforced.

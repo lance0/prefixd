@@ -2239,6 +2239,94 @@ async fn health_distinguishes_unsupported_failed_empty_and_populated_peer_observ
 }
 
 #[tokio::test]
+async fn peer_projection_omits_session_age_for_down_peers() {
+    use prefixd::bgp::{FlowSpecAnnouncer, PeerObserver, PeerStatus, SessionState};
+    struct AgeSpeaker;
+
+    #[async_trait::async_trait]
+    impl FlowSpecWriter for AgeSpeaker {
+        async fn announce(
+            &self,
+            _: &prefixd::domain::FlowSpecRule,
+            _auth: prefixd::bgp::AddAuth<'_>,
+        ) -> prefixd::error::Result<()> {
+            panic!("peer projection must not mutate rules")
+        }
+        async fn withdraw(
+            &self,
+            _: &prefixd::domain::FlowSpecRule,
+            _turn: &prefixd::fence::Turn,
+        ) -> prefixd::error::Result<()> {
+            panic!("peer projection must not mutate rules")
+        }
+    }
+
+    impl FlowSpecAnnouncer for AgeSpeaker {
+        fn backend(&self) -> &'static str {
+            "age-test"
+        }
+        fn peer_observer(&self) -> Option<&dyn PeerObserver> {
+            Some(self)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl PeerObserver for AgeSpeaker {
+        async fn session_status(&self) -> prefixd::error::Result<Vec<PeerStatus>> {
+            Ok(vec![
+                PeerStatus {
+                    name: "down".into(),
+                    address: "192.0.2.1".into(),
+                    state: SessionState::Active,
+                    session_age_seconds: Some(90.5),
+                    ..PeerStatus::default()
+                },
+                PeerStatus {
+                    name: "up".into(),
+                    address: "192.0.2.2".into(),
+                    state: SessionState::Established,
+                    session_age_seconds: Some(90.5),
+                    ..PeerStatus::default()
+                },
+            ])
+        }
+    }
+
+    let state = AppState::new(
+        test_settings(),
+        test_inventory(),
+        test_playbooks(),
+        Arc::new(MockRepository::new()),
+        Arc::new(AgeSpeaker),
+        ".".into(),
+    )
+    .unwrap();
+    let app = create_test_router(state);
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/v1/health/peers")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let peers = json["peers"].as_array().unwrap();
+    assert_eq!(peers.len(), 2);
+    let down = peers.iter().find(|peer| peer["peer"] == "down").unwrap();
+    assert_eq!(down["state"], "active");
+    assert!(down.get("session_age_seconds").is_none());
+    let up = peers.iter().find(|peer| peer["peer"] == "up").unwrap();
+    assert_eq!(up["state"], "established");
+    assert_eq!(up["session_age_seconds"], 90.5);
+}
+
+#[tokio::test]
 async fn test_config_settings_endpoint() {
     let app = setup_app().await;
 
