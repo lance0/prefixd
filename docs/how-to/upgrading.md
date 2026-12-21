@@ -54,9 +54,10 @@ as `NO_MITIGATION` when no mitigation ID comes back.
 Before upgrading, run `prefixd --check --config <dir>`. In `playbooks.yaml`,
 set each `correlation.min_sources` to at least 1 and each
 `correlation.confidence_threshold` to a finite number from 0.0 through 1.0,
-or omit the field to inherit the global value. Startup and reload now reject
-invalid overrides and name the playbook. A failed reload keeps the running
-configuration.
+or omit the field to inherit the global value. Startup, reload and
+`PUT /v1/config/playbooks` reject invalid overrides and name the playbook.
+A failed reload or update keeps the running configuration. The PUT returns
+`400` and leaves the file unchanged.
 
 ### Withdrawal answers
 
@@ -2467,12 +2468,49 @@ receiving-peer state, and stop the controller before any supported downgrade.
 Keep history and immutable target references when changing backend or endpoint.
 
 A database restore does not undo speaker mutations. It can resurrect older
-Active rows or lose pending withdrawals. Treat database disaster recovery as a
+Active rows or lose pending withdrawals. The [restore drill](#one-way-restore-drill)
+shows a completed withdrawal lost when the same rule returns Active.
+Treat database disaster recovery as a
 separate coordinated restoration of controller and speaker state, with an
 explicitly reviewed version/state recovery plan; do not restore a backup as the
 routine undo step for a speaker switch.
 
+### One-way restore drill
+
+For later releases that add migrations, rehearse a restore, not an in-place
+downgrade. Run `python3 scripts/test-restore-live.py v0.30.0` for the first
+such release after 0.30.0. For subsequent migrations pass the previous
+release tag. The script builds that tag and the candidate commit, uses a
+private PostgreSQL container and runs controllers in dry-run mode with the
+in-process speaker. It prints the directory containing the logs.
+
+1. Start the older release with its own configuration on an empty database.
+   Create a working token and an active dry-run mitigation. Stop all writers.
+   Take a complete backup before upgrading and record its digest and schema.
+2. Start the candidate with its own configuration. Verify readiness and the
+   latest schema. Withdraw the original mitigation, submit a new detector ban
+   and confirm a retry conflicts. Revoke the original token and verify rejection.
+   Pause automation and submit another ban. Check that it was recorded as
+   `paused` without creating a rule. A missing pause table fails the drill
+   if the candidate ships the pause migration. Earlier development runs report
+   `pause=SKIPPED` and cannot qualify a pause release.
+3. Restart the candidate and check that the changes persist. Stop it.
+   **Only in this disposable drill**, verify that the older binary refuses
+   the upgraded database specifically because its schema is newer.
+4. Restore the backup into a fresh database with `pg_restore --exit-on-error`.
+   Check the original schema and start the older release there. Verify
+   readiness and authenticated health. Before replaying anything, verify that
+   the withdrawn mitigation is Active again under its original ID. The revoked
+   token works again, the pause is gone and replaying both post-backup event
+   IDs creates rules, including the ban previously held by the pause.
+
+In recovery, keep detectors and management clients isolated and follow the
+release-specific recovery procedure. The drill does not authorize reconnection.
+
 ### Rollback 0.30.0 to 0.29.1
+
+> Historical procedure for this release pair only. Later one-way migrations
+> use the [restore drill](#one-way-restore-drill), not `prefixdctl rollback`.
 
 The live rollback test covered rustbgpd 0.88.0 and GoBGP 4.10.0.
 The test ran the controller binaries on the host with a local scrubber readiness stub and no dashboard.
