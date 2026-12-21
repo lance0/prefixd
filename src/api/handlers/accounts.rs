@@ -636,7 +636,12 @@ pub async fn update_notification_preferences(
             )
                 .into_response());
         }
-        if !crate::alerting::AlertEventType::ALL_STRINGS.contains(&evt.as_str()) {
+        if !crate::alerting::AlertEventType::ALL_STRINGS.contains(&evt.as_str())
+            && !matches!(
+                evt.as_str(),
+                crate::domain::OPERATIONS_DEGRADED | crate::domain::OPERATIONS_RECOVERED
+            )
+        {
             return Err(StatusCode::BAD_REQUEST);
         }
     }

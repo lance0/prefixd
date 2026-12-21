@@ -9,10 +9,10 @@ use super::handlers::{
     CorrelationContext, CreateMitigationRequest, CreateOperatorRequest, ErrorResponse,
     EventResponse, EventsListResponse, FastNetMonAttackDetails, FastNetMonPayload, HealthResponse,
     IpHistoryResponse, LoginRequest, LoginResponse, MitigationResponse, MitigationsListResponse,
-    OperatorInfo, OperatorListResponse, PendingWithdrawalAnswer, PublicHealthResponse,
-    ReloadResponse, SignalGroupDetailResponse, SignalGroupsListResponse, TimeseriesResponse,
-    WebhookEventResult, WebhookResponse, WithdrawalBacklogHealth, WithdrawalError,
-    WithdrawalPendingResponse,
+    OperationsHealth, OperatorInfo, OperatorListResponse, PendingWithdrawalAnswer,
+    PublicHealthResponse, ReloadResponse, SignalGroupDetailResponse, SignalGroupsListResponse,
+    TimeseriesResponse, WebhookEventResult, WebhookResponse, WithdrawalBacklogHealth,
+    WithdrawalError, WithdrawalPendingResponse,
 };
 use crate::correlation::config::{CorrelationConfig, SourceConfig};
 use crate::correlation::engine::{
@@ -134,6 +134,8 @@ use crate::db::{GlobalStats, NotificationPreferences, PopInfo, PopStats, Safelis
             super::handlers::SsoAccountListResponse,
             crate::domain::SsoAccount,
             HealthResponse,
+            OperationsHealth,
+            crate::domain::OperationsIncident,
             super::handlers::SchemaHealth,
             WithdrawalBacklogHealth,
             super::handlers::AutomationState,

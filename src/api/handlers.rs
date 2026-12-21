@@ -74,8 +74,8 @@ pub use signals::{
 mod health;
 pub use health::{
     __path_health, __path_health_detail, __path_ready, ComponentHealth, DaemonHealthObservation,
-    HealthResponse, PublicHealthResponse, ReadinessResponse, ReadinessStatus, SchemaHealth,
-    SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, ready,
+    HealthResponse, OperationsHealth, PublicHealthResponse, ReadinessResponse, ReadinessStatus,
+    SchemaHealth, SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, ready,
 };
 
 mod manual_flowspec;
@@ -5940,6 +5940,148 @@ mod tests {
             assert_eq!(down["peer"], "192.0.2.30");
             assert_eq!(down["state"], "admin_state_unknown");
             assert_eq!(down["description"].as_str().unwrap().chars().count(), 64);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn health_operations_reports_each_incident_state() {
+            use crate::bgp::MockAnnouncer;
+            use crate::db::RepositoryTrait;
+            use crate::scheduler::operations::seed_incident_evaluation;
+            use std::sync::atomic::Ordering;
+            let operations = |state: &Arc<AppState>| {
+                let app = crate::api::create_test_router(state.clone());
+                async move { get(&app, "/v1/health/detail").await.1["operations"].clone() }
+            };
+            let repo = Arc::new(MockRepository::new());
+            let dry = state(
+                OperationMode::DryRun,
+                repo.clone(),
+                Arc::new(MockAnnouncer::new()),
+                AuthMode::None,
+            );
+            let state = state(
+                OperationMode::Enforced,
+                repo.clone(),
+                Arc::new(MockAnnouncer::new()),
+                AuthMode::None,
+            );
+            // Before the first pass nothing is evaluated.
+            assert_eq!(operations(&state).await["status"], "not_evaluated");
+            // A first pass alone is not enough: no evaluator step completed.
+            seed_incident_evaluation(&state, false);
+            let pending = operations(&state).await;
+            assert_eq!(pending["status"], "unknown");
+            assert_eq!(pending["reason"], "not_confirmed");
+            seed_incident_evaluation(&state, true);
+            let ok = operations(&state).await;
+            assert_eq!(ok["status"], "ok", "{ok}");
+            assert!(ok["incident"].is_null());
+            assert!(ok.get("reason").is_none(), "{ok}");
+            // A wedged evaluator stops confirming `ok` after three missed ticks.
+            tokio::time::advance(std::time::Duration::from_secs(15)).await;
+            assert_eq!(operations(&state).await["status"], "ok");
+            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            let stale = operations(&state).await;
+            assert_eq!(stale["status"], "unknown", "{stale}");
+            assert_eq!(stale["reason"], "not_confirmed");
+            seed_incident_evaluation(&state, true);
+
+            let pop = state.settings.pop.clone();
+            let open = repo
+                .record_operations_degraded(&pop, &["speaker_observation".into()], None, None, None)
+                .await
+                .unwrap()
+                .incident;
+            let degraded = operations(&state).await;
+            assert_eq!(degraded["status"], "degraded", "{degraded}");
+            assert_eq!(
+                degraded["incident"]["incident_id"],
+                open.incident_id.to_string()
+            );
+
+            repo.fail_operations_reads.store(true, Ordering::SeqCst);
+            let failed = operations(&state).await;
+            assert_eq!(failed["status"], "unknown");
+            assert_eq!(failed["reason"], "read_failed");
+            repo.fail_operations_reads.store(false, Ordering::SeqCst);
+            repo.stall_operations_reads.store(true, Ordering::SeqCst);
+            let timed_out = operations(&state).await;
+            assert_eq!(timed_out["status"], "unknown");
+            assert_eq!(timed_out["reason"], "read_failed");
+            repo.stall_operations_reads.store(false, Ordering::SeqCst);
+
+            state.fence.set(false);
+            assert_eq!(operations(&state).await["status"], "not_evaluated");
+
+            seed_incident_evaluation(&dry, true);
+            assert_eq!(operations(&dry).await["status"], "not_evaluated");
+        }
+
+        #[tokio::test]
+        async fn health_operations_never_reports_a_previous_tenure() {
+            use crate::bgp::MockAnnouncer;
+            use crate::db::MockPause;
+            use crate::scheduler::operations::seed_incident_evaluation;
+            for regain in [false, true] {
+                let repo = Arc::new(MockRepository::new());
+                let state = state(
+                    OperationMode::Enforced,
+                    repo.clone(),
+                    Arc::new(MockAnnouncer::new()),
+                    AuthMode::None,
+                );
+                seed_incident_evaluation(&state, true);
+                let pause = Arc::new(MockPause::default());
+                *repo.during_operations_read.lock().unwrap() = Some(pause.clone());
+                let app = crate::api::create_test_router(state.clone());
+                let request = get(&app, "/v1/health/detail");
+                let interleave = async {
+                    pause.entered.notified().await;
+                    // The fence changes while the incident read is in flight.
+                    state.fence.set(false);
+                    if regain {
+                        state.fence.set(true);
+                    }
+                    pause.release.notify_one();
+                };
+                let ((_, health), ()) = tokio::join!(request, interleave);
+                let expected = if regain { "unknown" } else { "not_evaluated" };
+                assert_eq!(health["operations"]["status"], expected, "{health}");
+            }
+        }
+
+        /// The incident read finishes in one tenure while a sibling probe is
+        /// still pending; the fence changes before the response is built.
+        #[tokio::test]
+        async fn health_operations_tenure_holds_across_sibling_probes() {
+            use crate::bgp::MockAnnouncer;
+            use crate::db::MockPause;
+            use crate::scheduler::operations::seed_incident_evaluation;
+            for regain in [false, true] {
+                let repo = Arc::new(MockRepository::new());
+                let state = state(
+                    OperationMode::Enforced,
+                    repo.clone(),
+                    Arc::new(MockAnnouncer::new()),
+                    AuthMode::None,
+                );
+                seed_incident_evaluation(&state, true);
+                let pause = Arc::new(MockPause::default());
+                *repo.during_health_count.lock().unwrap() = Some(pause.clone());
+                let app = crate::api::create_test_router(state.clone());
+                let request = get(&app, "/v1/health/detail");
+                let interleave = async {
+                    pause.entered.notified().await;
+                    state.fence.set(false);
+                    if regain {
+                        state.fence.set(true);
+                    }
+                    pause.release.notify_one();
+                };
+                let ((_, health), ()) = tokio::join!(request, interleave);
+                let expected = if regain { "unknown" } else { "not_evaluated" };
+                assert_eq!(health["operations"]["status"], expected, "{health}");
+            }
         }
 
         #[tokio::test]

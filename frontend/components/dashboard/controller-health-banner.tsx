@@ -1,6 +1,9 @@
 "use client"
 
 import type { HealthResponse } from "@/lib/api"
+import { operationsCauseText } from "@/components/dashboard/status-pill"
+import { useTimeFormat } from "@/components/time-zone-provider"
+import { formatRelative } from "@/lib/format"
 
 interface ControllerHealthBannerProps {
   health: HealthResponse | undefined
@@ -52,7 +55,27 @@ function degradedWarning(health: HealthResponse): string | null {
   return Object.entries(degradedText).find(([code]) => code === health.reasons![0].code)?.[1] ?? "Controller health is degraded."
 }
 
-function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerProps): string | null {
+function operationsWarning(health: HealthResponse, formatTime: (value: string) => string): string | null {
+  const operations = health.operations
+
+  if (operations?.status === "unknown") {
+    if (operations.reason !== "not_confirmed") return "Operations incident state is unavailable."
+    const oldest = health.withdrawal_backlog?.oldest_age_seconds ?? 0
+
+    // 120 s is the evaluator's withdrawal Degraded threshold (signals_for in
+    // src/scheduler/operations.rs); keep the two in step.
+    return oldest >= 120
+      ? `Operations state is not confirmed: evidence is missing or still being confirmed. Oldest pending withdrawal: ${Math.floor(oldest)}s.`
+      : "Operations state is not confirmed: evidence is missing or still being confirmed."
+  }
+
+  if (operations?.status !== "degraded" || !operations.incident) return null
+  const { opened_at: opened, causes } = operations.incident
+
+  return `Operations incident open since ${formatTime(opened)} (${formatRelative(opened)}): ${operationsCauseText(causes)}.`
+}
+
+function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerProps, formatTime: (value: string) => string): string | null {
   if (error) return "Controller health unavailable. Retrying automatically."
 
   if (!health) return "Checking controller health…"
@@ -102,11 +125,13 @@ function warning({ health, error, isStale, receiptAge }: ControllerHealthBannerP
 
   if (routerDown) return routerDown
 
-  return degradedWarning(health)
+  // Enforcement warnings outrank the incident: an incident must not hide them.
+  return degradedWarning(health) ?? operationsWarning(health, formatTime)
 }
 
 export function ControllerHealthBanner(props: ControllerHealthBannerProps) {
-  const message = warning(props)
+  const { formatTime } = useTimeFormat()
+  const message = warning(props, formatTime)
 
   return message ? <div role="status" aria-label="Controller warning" className="border-t border-warning/60 bg-warning/10 px-4 py-2 text-sm text-pretty tabular-nums sm:px-6">{message}</div> : null
 }

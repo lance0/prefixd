@@ -3725,7 +3725,7 @@ unchanged.
   },
   "active_mitigations": 12,
   "database": "connected",
-  "schema": {"applied": 30, "expected": 30},
+  "schema": {"applied": 31, "expected": 31},
   "withdrawal_backlog": {
     "status": "observed",
     "pending": 1,
@@ -3734,6 +3734,10 @@ unchanged.
   "automation": {
     "state": "active",
     "revision": 0
+  },
+  "operations": {
+    "status": "ok",
+    "incident": null
   },
   "gobgp": {
     "status": "connected"
@@ -3886,6 +3890,31 @@ or `unknown` when the read failed. A pause is a choice, not a fault: it does not
 change `status` and adds no entry to `reasons`. The `PrefixdAutomationPaused`
 alert reports a pause that lasts. `paused_by` and `reason` need the Operator
 role.
+
+`operations` is the active enforced controller's operational incident state for
+this POP.
+
+- `ok`: within the last 15 seconds, the incident evaluator finished a step in
+  the current fence tenure that read every supported input, and none confirmed
+  a degradation. No incident is open. A speaker without peer observation is a
+  supported state, not a missing input. For the inputs themselves, see
+  `withdrawal_backlog`, `router_sessions` and `reasons`.
+- `degraded`: an incident is open. `incident` carries its UUID, POP, active
+  causes and timestamps.
+- `unknown`, with a `reason`:
+  - `read_failed`: the bounded incident read failed or timed out.
+  - `not_confirmed`: no clean evaluator step within 15 seconds. The step has
+    not run yet in this tenure, failed or stalled; an input it needs was not
+    read (a failed or stale withdrawal sample, a speaker observation failure,
+    or a stale or failing reconciliation stream); or a pending-withdrawal
+    degradation is inside its 30-second confirmation hold. Evidence the
+    evaluator cannot read neither opens nor clears an incident.
+- `not_evaluated`: a standby, dry-run mode, or before the first reconciliation
+  pass of the current tenure.
+
+`causes` contains `withdrawal_pending`, `speaker_observation` and/or
+`reconciliation_failing`. An incident is kept across restarts and failover. It
+resolves only after positive evidence for every cause over the recovery hold.
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog
 query as the scheduler's withdrawal sample. `status` is `observed` when the read
@@ -4572,6 +4601,7 @@ Requires session authentication (send session cookie).
 {"type": "mitigation_withdrawn", "mitigation_id": "mit_abc123"}
 {"type": "diversion_updated", "diversion": {...}}
 {"type": "scrubber_updated", "profile": "scrubber-a", "state": {...}}
+{"type": "operations_incident", "incident": {"incident_id": "...", "pop": "pop-a", "status": "open", "causes": ["withdrawal_pending"], "opened_at": "...", "updated_at": "...", "resolved_at": null}}
 {"type": "resync_required"}
 ```
 
@@ -4587,7 +4617,9 @@ admission, withdrawal and each durable lifecycle transition, including
 `return_rule` and `return_export_observation` for a pair; a steady renewal
 sends nothing. `scrubber_updated` carries one profile's readiness and arm state,
 the same object as `GET /v1/scrubbers` `profiles`, after re-arm and each
-lifecycle pass. Neither replaces a refresh after `resync_required`.
+lifecycle pass. `operations_incident` carries the full incident snapshot after
+an incident opens, its active causes change, or it resolves; it is sent after
+the database commit. None replaces a refresh after `resync_required`.
 
 Event ingestion is not a frame type: the feed carries mitigation and scrubber
 lifecycle changes, and event lists retain their periodic API refresh.
@@ -5262,14 +5294,14 @@ Content-Type: application/json
 }
 ```
 
-Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events (`mitigation.created`) produce toasts. Set both to `null` to disable quiet hours.
+Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events produce toasts: `mitigation.created` and `operations.degraded`. `operations.recovered` obeys quiet hours. A muted event never produces a toast, critical or not. Set both to `null` to disable quiet hours.
 
 **Response:** `200 OK` with no body on success.
 
 **Validation:**
 - `quiet_hours_start` and `quiet_hours_end` must both be present or both be `null` (no half-configured state)
 - `quiet_hours_start`/`quiet_hours_end` must be 0-23 if present
-- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `config.reloaded`, `guardrail.rejected`). `mitigation.escalated` was removed and is refused, alone or mixed, with `400` and `{"errors": ["..."]}` guidance to remove it from `muted_events` while keeping the other mutes and settings. `guardrail.rejected` never fires and the dashboard does not offer it; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
+- `muted_events` entries must be valid event types (`mitigation.created`, `mitigation.withdrawn`, `mitigation.expired`, `operations.degraded`, `operations.recovered`, `config.reloaded`, `guardrail.rejected`). `mitigation.escalated` was removed and is refused, alone or mixed, with `400` and `{"errors": ["..."]}` guidance to remove it from `muted_events` while keeping the other mutes and settings. `guardrail.rejected` never fires and the dashboard does not offer it; `config.reloaded` mutes the dashboard's websocket resync toast, which fires when the client falls behind, not a controller configuration reload
 
 ---
 
