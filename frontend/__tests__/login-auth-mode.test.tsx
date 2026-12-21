@@ -5,6 +5,9 @@ import { deferred, failure, json, operatorResponse, renderApp, settle, useFakeCo
 
 const controller = useFakeController()
 
+/** Text of every alert that has any; the sign-in alert stays mounted empty until sign-in fails. */
+const alertTexts = () => screen.queryAllByRole("alert").map((alert) => alert.textContent).filter(Boolean)
+
 /** Routes /v1/health and /v1/auth/me: a mode, a pending or failed health check, and a retained operator. */
 function session({ mode, health = "ok", auth = "ok", authenticated = false }: {
   mode?: string
@@ -75,7 +78,7 @@ describe("login authentication mode", () => {
   ])("explains the %s SSO error beside a working form", async (code, text) => {
     session({ mode: "credentials" })
     renderApp(<LoginPage />, { url: `/login?sso_error=${code}` })
-    expect(await screen.findByRole("alert")).toHaveTextContent(text)
+    await waitFor(() => expect(alertTexts()).toEqual([expect.stringMatching(text)]))
     expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled()
   })
 
@@ -84,7 +87,7 @@ describe("login authentication mode", () => {
     async (code) => {
       session({ mode: "credentials" })
       renderApp(<LoginPage />, { url: `/login?sso_error=${code}&error_description=seed-provider-text` })
-      expect((await screen.findByRole("alert")).textContent).toBe("SSO sign-in failed. Try again.")
+      await waitFor(() => expect(alertTexts()).toEqual(["SSO sign-in failed. Try again."]))
       expect(document.body.textContent).not.toContain("seed-provider-text")
     },
   )
@@ -121,6 +124,97 @@ describe("login authentication mode", () => {
     await waitFor(() => expect(controller.calls("POST", "/v1/auth/login")).toHaveLength(1))
     expect(JSON.parse(controller.calls("POST", "/v1/auth/login")[0].body ?? "")).toEqual({ username: "alice", password: "correct-password" })
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/"))
+  })
+
+  it.each([
+    {
+      label: "invalid credentials",
+      respond: () => json({ error: "seed-server-detail", code: "invalid_credentials" }, 401),
+      expected: "Invalid username or password",
+    },
+    {
+      label: "a username or password the controller refuses before lookup",
+      respond: () => json({ error: "seed-server-detail", code: "validation_failed" }, 400),
+      expected: "Invalid username or password",
+    },
+    {
+      label: "a 401 whose body stream errors",
+      respond: () => new Response(new ReadableStream({ start: (stream) => stream.error(new TypeError("seed-network-detail")) }), { status: 401 }),
+      expected: "Invalid username or password",
+    },
+    {
+      label: "a 401 whose body never arrives",
+      respond: () => new Response(new ReadableStream(), { status: 401 }),
+      expected: "Invalid username or password",
+    },
+    {
+      label: "rate limiting",
+      respond: () => json({ error: "seed-server-detail", code: "rate_limited", retry_after_seconds: 7 }, 429),
+      expected: "Too many sign-in attempts. Wait a moment, then try again.",
+    },
+    {
+      label: "an unavailable sign-in store",
+      respond: () => json({ error: "seed-server-detail", code: "lookup_unavailable" }, 503),
+      expected: "Can't reach the sign-in store. Check the controller status and try again.",
+    },
+    {
+      label: "an unavailable session store",
+      respond: () => json({ error: "seed-server-detail", code: "storage_unavailable" }, 503),
+      expected: "Couldn't confirm your session. Reload to see whether you're signed in, then try again.",
+    },
+    {
+      label: "an unknown error code",
+      respond: () => json({ error: "seed-server-detail", code: "unexpected_code" }, 500),
+      expected: "Sign-in failed (HTTP 500). Try again.",
+    },
+    {
+      label: "a non-JSON error body",
+      respond: () => new Response("seed-server-detail", { status: 503 }),
+      expected: "Sign-in failed (HTTP 503). Try again.",
+    },
+    {
+      label: "a non-JSON success body",
+      respond: () => new Response("seed-server-detail", { status: 200 }),
+      expected: "Sign-in failed (HTTP 200). Try again.",
+    },
+    {
+      label: "the dashboard proxy failing to reach the controller",
+      respond: () => json({ error: "seed-server-detail", code: "upstream_unreachable" }, 502),
+      expected: "Can't reach the controller. Check your connection and try again.",
+    },
+    {
+      label: "a 502 the controller sent",
+      respond: () => json({ error: "seed-server-detail", code: "internal_error" }, 502),
+      expected: "Sign-in failed (HTTP 502). Try again.",
+    },
+    ...[200, 503].map((status) => ({
+      label: `a body read that fails after HTTP ${status} headers`,
+      respond: () => new Response(new ReadableStream({ start: (stream) => stream.error(new TypeError("seed-network-detail")) }), { status }),
+      expected: "Can't reach the controller. Check your connection and try again.",
+    })),
+  ])("shows a readable error for $label", async ({ respond, expected }) => {
+    session({ mode: "credentials" })
+    controller.route("POST", "/v1/auth/login", respond)
+    renderApp(<LoginPage />)
+    fireEvent.change(await screen.findByRole("textbox", { name: "Username" }), { target: { value: "alice" } })
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong-password" } })
+    expect(screen.getByRole("alert")).toBeEmptyDOMElement()
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(expected))
+    expect(document.body.textContent).not.toContain("seed-server-detail")
+    expect(document.body.textContent).not.toContain("seed-network-detail")
+  })
+
+  it("shows a readable error when the controller cannot be reached", async () => {
+    session({ mode: "credentials" })
+    controller.route("POST", "/v1/auth/login", () => Promise.reject(new TypeError("seed-network-detail")))
+    renderApp(<LoginPage />)
+    fireEvent.change(await screen.findByRole("textbox", { name: "Username" }), { target: { value: "alice" } })
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong-password" } })
+    expect(screen.getByRole("alert")).toBeEmptyDOMElement()
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Can't reach the controller. Check your connection and try again."))
+    expect(document.body.textContent).not.toContain("seed-network-detail")
   })
 
   it("keeps the form hidden until a known mode resolves, even with a retained operator", async () => {

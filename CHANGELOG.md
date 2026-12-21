@@ -162,6 +162,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Check FlowSpec bring-up without announcing a route.** `prefixdctl doctor`
+  and `GET /v1/doctor` report controller ownership, lease health, peer sessions,
+  family negotiation and export evidence. Use `--expect-peer` to catch missing
+  peers. Exit 10 means a failed check; 11 means incomplete evidence without a
+  failure. [Doctor](docs/reference/cli.md#doctor) does not prove enforcement.
 - `GET /v1/speaker/routes` and `prefixdctl --format json speaker list-routes`
   now include `read_at`, the controller time when the speaker read began.
 - **Monitor delivery, BGP sessions and quota headroom.** `prefixd_build_info`
@@ -263,6 +268,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exit codes but no longer treats an unrecognized code as proof that a
   withdrawal was not saved. FastNetMon retries `rate_limited` with a bounded
   wait and stops on HTTP errors without a recognized retry code.
+- **Lifecycle database timeout logs distinguish client deadlines from pool
+  timeouts.** When the lifecycle deadline expires during connection checkout,
+  the log now reports `cause=client_deadline`. A timeout from the pool still
+  reports `cause=pool_timeout`.
 - **Decode errors no longer include submitted values.** FastNetMon,
   Alertmanager and every JSON request body name the field, path and decode
   category instead.
@@ -412,6 +421,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Sign-in failures show readable messages instead of raw JSON.** `401` and
+  the `400 validation_failed` the controller returns for a malformed username or
+  an empty or over-long password show "Invalid username or password"; a `401`
+  shows it without waiting for the response body. Rate limiting, an unavailable
+  sign-in store or session store, and an unreachable controller have fixed
+  messages; any
+  other failure shows the HTTP status and asks the operator to try again.
+  Server error text is never displayed. A connection that drops while the
+  response body is read counts as unreachable. When the dashboard proxy cannot
+  reach the controller, its `502` body now also carries
+  `"code": "upstream_unreachable"`, so clients can tell it from a `502` the
+  controller sent. The code is registered in `ApiErrorCode` and the OpenAPI
+  document; the controller never emits it.
 - **API errors no longer repeat rejected path or query values.** If a
   parameter cannot be decoded, `details.reason` names the parameter and
   the problem. The HTTP status and error code stay the same.

@@ -8,6 +8,8 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
 
+#[path = "prefixdctl/doctor.rs"]
+mod doctor;
 #[path = "prefixdctl/rollback.rs"]
 mod rollback;
 #[path = "prefixdctl/update.rs"]
@@ -94,6 +96,17 @@ enum Commands {
 
     /// Show BGP peer status
     Peers,
+
+    /// Check controller and speaker evidence, not router enforcement (read-only; exits 10 on fail, 11 if unobserved)
+    Doctor {
+        /// Expect an intended FlowSpec peer for a family; repeatable
+        #[arg(
+            long = "expect-peer",
+            value_name = "ADDR=FAMILY",
+            value_parser = doctor::parse_expect_peer
+        )]
+        expect_peer: Vec<doctor::ExpectedPeer>,
+    },
 
     /// Observe the configured BGP speaker
     #[command(subcommand)]
@@ -1017,6 +1030,8 @@ enum ExitCategory {
     NotFound,
     BadRequest,
     PartialSuccess,
+    DoctorFail,
+    DoctorUnobserved,
 }
 
 impl ExitCategory {
@@ -1028,6 +1043,8 @@ impl ExitCategory {
             Self::NotFound => 5,
             Self::BadRequest => 6,
             Self::PartialSuccess => 9,
+            Self::DoctorFail => 10,
+            Self::DoctorUnobserved => 11,
         }
     }
 }
@@ -1454,6 +1471,9 @@ async fn main() -> ExitCode {
             Commands::Operators(cmd) => cmd_operators(cmd, format).await,
             Commands::Tokens(cmd) => cmd_tokens(cmd, format).await,
             Commands::Peers => cmd_peers(&client(cli.api)?, format).await,
+            Commands::Doctor { expect_peer } => {
+                doctor::cmd_doctor(&client(cli.api)?, expect_peer, format).await
+            }
             Commands::Speaker(SpeakerCommands::ListRoutes) => {
                 cmd_speaker_routes(&client(cli.api)?, format).await
             }
@@ -1500,6 +1520,15 @@ async fn main() -> ExitCode {
         Ok(code) => code,
         Err(e) if e.category == ExitCategory::PartialSuccess => {
             eprintln!("warning: {}", e);
+            e.exit_code()
+        }
+        Err(e)
+            if matches!(
+                e.category,
+                ExitCategory::DoctorFail | ExitCategory::DoctorUnobserved
+            ) =>
+        {
+            eprintln!("{}", e);
             e.exit_code()
         }
         Err(e) => {

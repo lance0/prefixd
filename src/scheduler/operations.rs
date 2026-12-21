@@ -774,6 +774,21 @@ fn alert_queue(state: &AppState) -> AlertQueue {
     sender
 }
 
+fn should_warn(error: &PrefixdError, last_busy_warning: &mut Option<Instant>) -> bool {
+    // Either the pool timer or the bounded-read deadline can win checkout.
+    if !matches!(
+        error,
+        PrefixdError::Database(sqlx::Error::PoolTimedOut) | PrefixdError::DatabaseBudgetExceeded
+    ) {
+        return true;
+    }
+    if last_busy_warning.is_some_and(|last| last.elapsed() < Duration::from_secs(60)) {
+        return false;
+    }
+    *last_busy_warning = Some(Instant::now());
+    true
+}
+
 pub async fn run_incident_evaluator(state: Arc<AppState>) {
     // One queue for the life of the runner: an old tenure's alerts still
     // waiting for the alerting lock reach it before the next tenure's.
@@ -835,14 +850,7 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
             }
             evaluator.publish_step(&state, &turn, &result);
             if let Err(error) = result {
-                let busy = matches!(error, PrefixdError::Database(sqlx::Error::PoolTimedOut));
-                if !busy
-                    || last_busy_warning
-                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
-                {
-                    if busy {
-                        last_busy_warning = Some(Instant::now());
-                    }
+                if should_warn(&error, &mut last_busy_warning) {
                     tracing::warn!(%error, "operations incident evaluation failed");
                 }
                 if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {
@@ -896,6 +904,23 @@ mod incident_evaluator_tests {
     use crate::db::RepositoryTrait;
     use crate::domain::OperationsIncident;
     use chrono::Utc;
+
+    #[tokio::test(start_paused = true)]
+    async fn busy_warnings_share_one_window_across_checkout_timers() {
+        let pool = PrefixdError::Database(sqlx::Error::PoolTimedOut);
+        let client = PrefixdError::DatabaseBudgetExceeded;
+        let mut last = None;
+        assert!(should_warn(&pool, &mut last));
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(!should_warn(&client, &mut last));
+        assert!(should_warn(
+            &PrefixdError::Database(sqlx::Error::PoolClosed),
+            &mut last
+        ));
+        tokio::time::advance(Duration::from_secs(55)).await;
+        assert!(should_warn(&client, &mut last));
+        assert!(!should_warn(&pool, &mut last));
+    }
 
     fn signals(
         withdrawal: ConditionSignal,

@@ -1,4 +1,4 @@
-import { DEFAULT_REQUEST_TIMEOUT_MS } from "./api"
+import { DEFAULT_REQUEST_TIMEOUT_MS, isRecord, isText, type JsonValue } from "./api"
 
 // Use relative URL to proxy through Next.js API route
 const API_BASE = "/api/prefixd"
@@ -32,27 +32,85 @@ export interface AuthState {
   isAuthenticated: boolean
 }
 
+const UNREACHABLE = "Can't reach the controller. Check your connection and try again."
+const INVALID_CREDENTIALS = "Invalid username or password"
+
+/** The parsed body, or undefined when it is not JSON. */
+function parseJson(text: string): JsonValue | undefined {
+  try {
+    // SAFETY: JSON.parse yields only JSON values; callers check each field before use.
+    return JSON.parse(text) as JsonValue
+  } catch {
+    return undefined
+  }
+}
+
 export async function login(credentials: LoginRequest): Promise<Operator> {
-  const res = await fetch(`${API_BASE}/v1/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    credentials: "include", // Send cookies
-    body: JSON.stringify(credentials),
-    signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
-  })
+  let res: Response
+  let text: string
 
-  if (!res.ok) {
-    if (res.status === 401) {
-      throw new Error("Invalid username or password")
-    }
-
-    const error = await res.text()
-    throw new Error(`Login failed: ${error}`)
+  try {
+    res = await fetch(`${API_BASE}/v1/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      credentials: "include", // Send cookies
+      body: JSON.stringify(credentials),
+      signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
+    })
+  } catch (cause) {
+    throw new Error(UNREACHABLE, { cause })
   }
 
-  const data: OperatorResponse = await res.json()
+  // The controller already refused the credentials; a stalled or broken body must not hide that.
+  if (res.status === 401) {
+    throw new Error(INVALID_CREDENTIALS)
+  }
 
-  return { id: data.operator_id, username: data.username, role: data.role }
+  // The body read is transport too: the connection can drop after the headers arrive.
+  try {
+    text = await res.text()
+  } catch (cause) {
+    throw new Error(UNREACHABLE, { cause })
+  }
+
+  const body = parseJson(text)
+  const fallback = `Sign-in failed (HTTP ${res.status}). Try again.`
+
+  if (!res.ok) {
+    const code = isRecord(body) && isText(body.code) ? body.code : undefined
+
+    // The controller refuses a malformed or reserved username, or an empty or
+    // over-long password, before lookup; the same input can never succeed.
+    if (code === "validation_failed") {
+      throw new Error(INVALID_CREDENTIALS)
+    }
+
+    if (code === "rate_limited") {
+      throw new Error("Too many sign-in attempts. Wait a moment, then try again.")
+    }
+
+    if (code === "lookup_unavailable") {
+      throw new Error("Can't reach the sign-in store. Check the controller status and try again.")
+    }
+
+    if (code === "storage_unavailable") {
+      throw new Error("Couldn't confirm your session. Reload to see whether you're signed in, then try again.")
+    }
+
+    // Set only by the dashboard proxy when the controller did not answer.
+    if (code === "upstream_unreachable") {
+      throw new Error(UNREACHABLE)
+    }
+
+    throw new Error(fallback)
+  }
+
+  if (!isRecord(body) || !isText(body.operator_id) || !isText(body.username) || !isText(body.role)) {
+    throw new Error(fallback)
+  }
+
+  // SAFETY: the controller's documented login role; the dashboard trusts its own controller.
+  return { id: body.operator_id, username: body.username, role: body.role as OperatorRole }
 }
 
 /** Ends the server session. Throws unless the server confirms it. A 401 is treated as already signed out. */

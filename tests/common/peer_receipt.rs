@@ -541,20 +541,31 @@ impl Pair {
     }
 
     pub async fn start_vpn() -> Self {
-        Self::start_mode(false, true, None).await
+        Self::start_mode(false, true, None, false).await
+    }
+
+    /// One peer inherits four FlowSpec families from a peer group while GoBGP
+    /// advertises only the global two, plus a default-family IPv4 peer.
+    pub async fn start_doctor_families() -> Self {
+        Self::start_mode(false, false, None, true).await
     }
 
     /// `go` is router A and `global_only` is router B; rustbgpd exports rules
     /// carrying `community` only to router B (ADR 030 R1).
     pub async fn start_return_leg(community: &str) -> Self {
-        Self::start_mode(false, false, Some(community)).await
+        Self::start_mode(false, false, Some(community), false).await
     }
 
     async fn start_with(unicast: bool) -> Self {
-        Self::start_mode(unicast, false, None).await
+        Self::start_mode(unicast, false, None, false).await
     }
 
-    async fn start_mode(unicast: bool, vpn: bool, return_leg: Option<&str>) -> Self {
+    async fn start_mode(
+        unicast: bool,
+        vpn: bool,
+        return_leg: Option<&str>,
+        inherited: bool,
+    ) -> Self {
         assert_ne!(
             std::env::var("TESTCONTAINERS_COMMAND").as_deref(),
             Ok("keep"),
@@ -600,6 +611,14 @@ impl Pair {
                     .await
                     .unwrap()
                     .to_string(),
+            )
+            .await
+        } else if inherited {
+            rustbgpd::Speaker::start_peered_doctor_families(
+                &network,
+                &go_ip.to_string(),
+                65010,
+                rustbgpd::DEFAULT_FAMILY_PEER,
             )
             .await
         } else if unicast {
