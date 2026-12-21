@@ -39,12 +39,12 @@ Use a flat JSON error body for API errors:
 
 `code` is required, snake_case and drawn from the OpenAPI `ApiErrorCode` enum.
 `error` is the human-readable, allowlisted message and may change. `details` is
-optional bounded context; boundary rejections put the framework message from
-the client's own JSON, query, path or body input in `details.reason`, stripped
-of control characters and bounded to 200 characters. Request-body decode
-errors on every route name the field, path and decode category, never the
-submitted value: handlers decode JSON bodies through one shared extractor,
-and a syntax error keeps only its position. Detector ingest refuses a repeated
+optional bounded context. The boundary strips control characters from
+`details.reason` and limits it to 200 characters. Shared extractors for JSON
+bodies, path parameters and query strings name the field or parameter and
+the decode category, never the submitted value. A JSON syntax error keeps
+only its position. Invalid path and query parameters still return `400`
+`validation_failed` on JSON routes. Detector ingest refuses a repeated
 object key at any depth rather than reading the last one, including inside
 `raw_details`, unknown members and vendor fields no mapping reads: detector
 events, single or per batch item, corroborator signals and the Alertmanager,
