@@ -60,12 +60,16 @@ pub async fn check_blackhole_startup(
 
 /// Owners recorded on this POP's live blackhole rows and pending blackhole
 /// withdrawals, by identity: the ledger's leased intent.
-async fn ledger_owners(repo: &dyn RepositoryTrait, pop: &str) -> Result<Vec<(String, String)>> {
+async fn ledger_owners(
+    active: &[Mitigation],
+    repo: &dyn RepositoryTrait,
+    pop: &str,
+) -> Result<Vec<(String, String)>> {
     let mut owners = Vec::new();
-    for mitigation in repo.active_mitigations_for_pop(pop).await? {
+    for mitigation in active {
         // A row without a frozen route has no recorded owner; reconciliation reports it.
         if mitigation.action_type == ActionType::Blackhole
-            && let Ok(rule) = crate::domain::blackhole_rule(&mitigation)
+            && let Ok(rule) = crate::domain::blackhole_rule(mitigation)
         {
             owners.push((rule.identity(), rule.owner));
         }
@@ -123,12 +127,13 @@ async fn is_terminal_leftover(
 
 /// FlowSpec counterpart of `ledger_owners`: (identity, recorded owner).
 async fn flowspec_ledger_owners(
+    active: &[Mitigation],
     repo: &dyn RepositoryTrait,
     pop: &str,
 ) -> Result<Vec<(String, String)>> {
     let mut owners = Vec::new();
-    for mitigation in repo.active_mitigations_for_pop(pop).await? {
-        if let MitigationRoute::FlowSpec(rule) = MitigationRoute::of(&mitigation) {
+    for mitigation in active {
+        if let MitigationRoute::FlowSpec(rule) = MitigationRoute::of(mitigation) {
             owners.push((rule.nlri_hash(), rule.owner));
         }
     }
@@ -153,6 +158,19 @@ pub async fn check_lease_startup(
     repo: &dyn RepositoryTrait,
     owner: &str,
 ) -> Result<()> {
+    check_lease_startup_snapshot(settings, speaker, repo, owner)
+        .await
+        .map(|_| ())
+}
+
+/// [`check_lease_startup`] returning the POP's active mitigation snapshot read
+/// once, so renewal can seed from the same inventory without another query.
+pub async fn check_lease_startup_snapshot(
+    settings: &Settings,
+    speaker: &dyn FlowSpecAnnouncer,
+    repo: &dyn RepositoryTrait,
+    owner: &str,
+) -> Result<Vec<Mitigation>> {
     let (config, pop) = (&settings.blackhole, settings.pop.as_str());
     let leased_flowspec = settings
         .bgp
@@ -178,7 +196,8 @@ pub async fn check_lease_startup(
             readable(&request)?;
         }
     }
-    let ledger = ledger_owners(repo, pop).await?;
+    let active = repo.active_mitigations_for_pop(pop).await?;
+    let ledger = ledger_owners(&active, repo, pop).await?;
     let leased = ledger.iter().filter(|(_, owner)| !owner.is_empty()).count();
     if leased > 0 && !(config.enabled && config.leased) {
         return Err(PrefixdError::Config(format!(
@@ -186,7 +205,7 @@ pub async fn check_lease_startup(
              keep blackhole.enabled and blackhole.leased until they are withdrawn or expire"
         )));
     }
-    let flowspec_ledger = flowspec_ledger_owners(repo, pop).await?;
+    let flowspec_ledger = flowspec_ledger_owners(&active, repo, pop).await?;
     let leased_rules = flowspec_ledger
         .iter()
         .filter(|(_, owner)| !owner.is_empty())
@@ -231,10 +250,10 @@ pub async fn check_lease_startup(
         }
     }
     if !(config.enabled && config.leased && lease) {
-        return Ok(());
+        return Ok(active);
     }
     let Some(blackholes) = speaker.blackhole() else {
-        return Ok(());
+        return Ok(active);
     };
     // A failed read refuses startup; it is never an empty speaker.
     let mut unexplained = Vec::new();
@@ -259,7 +278,7 @@ pub async fn check_lease_startup(
             unexplained.join(", ")
         )));
     }
-    Ok(())
+    Ok(active)
 }
 
 /// Playbook refusals (ADR 027 §2) at startup and on every playbook reload or

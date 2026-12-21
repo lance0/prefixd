@@ -265,7 +265,7 @@ async fn main() -> anyhow::Result<()> {
     };
     prefixd::guardrails::check_blackhole_startup(blackhole, announcer.as_ref(), repo.as_ref())
         .await?;
-    prefixd::guardrails::check_lease_startup(
+    let lease_rows = prefixd::guardrails::check_lease_startup_snapshot(
         &config.settings,
         announcer.as_ref(),
         repo.as_ref(),
@@ -273,13 +273,11 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     if let Some(keeper) = &lease {
-        prefixd::domain::start_lease_renewals(
+        prefixd::domain::start_lease_renewals_from_rows(
             keeper.clone(),
             announcer.clone(),
-            repo.as_ref(),
-            &config.settings.pop,
-        )
-        .await?;
+            &lease_rows,
+        );
     }
     let blackhole_lease = announcer.capabilities().blackhole_lease;
     prefixd::observability::metrics::update_speaker_metrics(announcer.as_ref());

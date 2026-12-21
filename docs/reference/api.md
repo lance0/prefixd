@@ -4055,11 +4055,14 @@ true. Only explicit false suppresses lease-specific health degradation and
 banner warnings, so a historical expired generation does not alarm forever on
 an idle controller. Unknown intent does not suppress a lease warning.
 `last_renewal_result` is `success`, `not_live` or `error`. `renew_until` is the
-latest `expires_at` among the leased routes this owner holds: the read at the
-start of each reconciliation pass (on a timer in standby) sets it, and every
-leased admission or TTL extension raises it. An empty leased set sets it to
-the read itself, and it is null before the first read or leased write.
-Renewal is unfenced but stops one margin after `renew_until`, the larger of
+latest `expires_at` among the leased routes this owner holds. A leased enforced
+controller sets it at startup from the POP's active leased rows before its
+first renewal; otherwise it is null before the first read or leased write. The
+read at the start of each reconciliation pass (on a timer in standby) sets it,
+and every leased admission or TTL extension raises it. An empty leased set
+sets it to the read itself. An already-past startup expiry or empty startup
+seed stops renewal at once. Renewal is unfenced but runtime reads stop one
+margin after `renew_until`, the larger of
 `blackhole.lease_seconds` and `timers.reconciliation_interval_seconds` plus a
 third of the lease: the last renewal is sent only if its deadline ends by then.
 A database outage therefore cannot renew leased routes past the owner's latest

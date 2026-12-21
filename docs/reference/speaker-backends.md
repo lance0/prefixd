@@ -654,7 +654,7 @@ active, `PrefixdLeasedMitigationsAtRisk` fire; see the
 [availability alerts](../how-to/grafana.md#availability-alerts). prefixd exports
 no restart counter, so a loop that serves metrics between crashes can keep
 `up` flapping without firing either. A restart loop that passes the startup
-checks now seeds its renewal bound from stored leased state, so it cannot keep
+checks seeds its renewal bound from stored leased state, so it cannot keep
 leased rules or routes past their TTL bound; repeated restarts still flap
 metrics and interrupt reconciliation. Alert on the supervisor's restart count
 as well, such as systemd's `NRestarts` or Docker's `RestartCount`.
@@ -664,15 +664,18 @@ even when `blackhole.enabled` is false. The value defaults to 60 and accepts
 5 through 3600. Any leased add moves the owner's whole deadline, and every
 leased rule and route of that owner counts toward one TTL bound. The margin is
 `max(blackhole.lease_seconds, timers.reconciliation_interval_seconds +
-blackhole.lease_seconds / 3)`. At startup, before the first renewal, the bound
-is seeded from the POP's stored active leased rows: no leased rows bounds
-renewal to that read plus the margin, and a latest expiry already past stops
-renewal at once. A failed startup read refuses to start. A read or write that
-refreshes the bound after a stop renews at once. A standby also reads leased
-intent on the reconciliation interval so a failover follows the same bound.
-Health reports
-`speaker.lease.renew_until` and `renewal_stopped: "ttl_bound"`; the full rule is
-in [ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
+blackhole.lease_seconds / 3)`. At startup, before the first renewal, an
+enforced controller seeds the bound from the POP's stored active leased rows: a
+future latest expiry uses the margin, an already-past latest expiry stops
+renewal at once, and an empty leased set stops renewal until a read or leased
+write confirms active intent. Dry-run controllers do not seed or renew. A
+failed startup read refuses to start. Reads after startup keep the margin
+above, including for already-past expiries, and a read or leased write with
+active intent resumes renewal at once. A standby seeds the same way and reads
+leased intent on the reconciliation interval so a failover follows the same
+bound. Health reports `speaker.lease.renew_until` and
+`renewal_stopped: "ttl_bound"`; the full rule is in
+[ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
 
 Before changing a lease setting, an operation mode or a release, read the
 upgrade guide's [leased mitigation outage alert](../how-to/upgrading.md#leased-mitigation-outage-alert),
@@ -922,10 +925,13 @@ can never add or resurrect one, so a database outage that puts the controller
 in standby does not let leased blackholes lapse mid-attack. Renewal is
 bounded, not unbounded: one margin after the latest `expires_at` of the rows
 this owner holds, from the last successful read or leased write, it stops so
-the speaker removes them within one more lease. At startup the bound is seeded
-from the stored active leased rows before the first renewal, so it does not
-reset on restart; an observed expiry already past stops renewal at once. A
-standby seeds the same way and reads leased intent to follow the same bound
+the speaker removes them within one more lease. At startup, before the first
+renewal, an enforced controller seeds the bound from the stored active leased
+rows: a future latest expiry uses the margin, an already-past latest expiry
+stops renewal at once, and an empty set stops renewal until a read or leased
+write confirms active intent. Reads after startup keep the margin above, so the
+bound does not reset on restart. A standby seeds the same way and reads leased
+intent to follow the same bound
 ([ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)).
 Adds, deletes and re-adds stay fenced. A reply past the deadline counts as a failed renewal.
 An in-time reply for a superseded generation records its RPC outcome but cannot

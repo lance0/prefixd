@@ -274,10 +274,11 @@ minimum at startup and no longer probes VPN support on each operation.
 
 If you monitor `speaker.vpn_families` or the `blackhole_lease` capability,
 treat them as backend support only. Check `speaker.lease` for the actual
-lease state. With leases configured, startup requires a successful lease
-listing and a successful read of the POP's stored active leased rows before
-renewal starts; a failed read refuses startup and nothing renews. Update log
-filters to match `injection lease recovered` and
+lease state. With leases configured in enforced mode (including standby),
+startup requires a successful lease listing and a successful read of the POP's
+stored active leased rows before renewal starts; a failed read refuses startup
+and nothing renews. Dry-run controllers do not seed renewal and never renew.
+Update log filters to match `injection lease recovered` and
 `injection lease recovery failed`.
 
 VPN FlowSpec preview can now pass while rustbgpd is unreachable. Previously

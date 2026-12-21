@@ -141,19 +141,26 @@ resets on restart. This supersedes the Startup bullet above, which bounded
 renewal to one margin after process start and let a start that failed later in
 startup rescue the lease again.
 
-Before the renewal task starts, startup reads the POP's active rows and seeds
-`renew_until` from the latest leased `expires_at` using the same owner predicate
-as reconciliation. With no leased rows, the empty-read rule applies: renewal is
-bounded to the startup read plus the margin. A latest expiry that is already
+Before the renewal task starts, an enforced controller reads the POP's active
+rows and seeds `renew_until` from the latest leased `expires_at` using the same
+owner predicate as reconciliation; a dry-run controller never seeds or renews.
+A future latest expiry uses the normal bound. A latest expiry that is already
 past stops renewal at once instead of granting a fresh margin, so rustbgpd
-withdraws overdue rules within one lease. A standby seeds the same way.
+withdraws overdue rules within one lease. An empty stored leased set also stops
+renewal at once: nothing stored is leased, so leftover speaker routes are not
+renewed until a later read or leased write confirms active intent. A standby
+seeds the same way.
 
-The startup read is required evidence. If it fails, startup fails before any
-renewal task exists, with a clear error that does not include storage connection
-details; production never falls back to a process-start bound. After the seed,
-reads, writes, the outage bound and the stored-margin rule above are unchanged.
-A restart loop therefore cannot extend leased rules and routes past the latest
-stored leased `expires_at` plus the margin and one lease.
+The startup read is required evidence for an enforced controller, standby
+included. If it fails, startup fails before any renewal task exists, with a
+clear error naming only a redacted cause class and not storage connection
+details; production never falls back to a process-start bound. After startup,
+reads and writes keep the stored-margin rule above: a runtime read of an
+already-past expiry still bounds renewal to expiry plus the margin, and a read
+or leased write with active intent raises the bound and resumes renewal at
+once. An empty runtime read does not clear a startup stop until active intent
+is confirmed. A restart loop therefore cannot extend leased rules and routes
+past the latest stored leased `expires_at` plus the margin and one lease.
 
 ## Consequences
 

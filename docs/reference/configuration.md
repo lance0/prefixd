@@ -1415,11 +1415,14 @@ routes the network holds can still apply.
   as long as the latest leased TTL during an outage. Unleased routes, pending
   rows and dry-run rows do not extend it. A read that succeeds again refreshes
   it and renewal resumes at once; expiry still withdraws a row whose TTL
-  passed, and nothing is re-added for it. Before the first read or leased
-  write, renewal is bounded to one margin after startup, so a controller that
-  starts while the database is unreachable lets the adopted lease lapse. New
-  adds and withdrawals wait for the fence. Health reports
-  `renewal_stopped: "ttl_bound"` and `renew_until`; a stop at the bound is not
+  passed, and nothing is re-added for it. At startup an enforced controller
+  seeds the bound from the stored active leased rows before its first renewal;
+  a failed startup read refuses startup, an already-past latest expiry stops
+  renewal at once, and an empty stored set stops renewal until a read or leased
+  write confirms active intent. A standby seeds the same way, and reads after
+  startup keep the margin above. New adds and withdrawals wait for the fence.
+  Health reports `renewal_stopped: "ttl_bound"` and `renew_until`; a stop at
+  the bound is not
   a renewal failure. See
   [leased TTLs](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
 - **Standby.** A standby controller reads active intent on the reconciliation
