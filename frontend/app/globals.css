@@ -223,8 +223,9 @@
   outline-offset: 3px;
 }
 
-/* Sonner sets outline: none on toast buttons; give them the same focus outline, and only that one. */
-[data-sonner-toast][data-styled="true"] :is([data-button], [data-close-button]):focus-visible {
+/* Sonner sets outline: none on toast buttons; give them the same focus outline, and only that one.
+   The toaster ancestor outranks sonner's focus box-shadow, which it injects after this sheet. */
+[data-sonner-toaster] [data-sonner-toast][data-styled="true"] :is([data-button], [data-close-button]):focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
   box-shadow: none;

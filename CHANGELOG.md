@@ -11,9 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Expect logout errors when the session is not deleted.**
   `POST /v1/auth/logout` now answers `503` when the session store is
-  unavailable and `500` when the delete fails for another reason; before, it
-  answered `200` and the session stayed valid. Clients should treat these as
-  "still signed in" and retry. See [Logout](docs/reference/api.md#logout).
+  unavailable (it was a generic `500`), and `500` when the delete fails for
+  another reason. In both cases the session stays valid; treat it as still
+  signed in and retry. See [Logout](docs/reference/api.md#logout).
 - **[Upgrade controllers together for migration 030](docs/how-to/upgrading.md#record-event-port-coverage).**
   Back up PostgreSQL and stop all controllers sharing it first. The migration
   is one-way. Older events show no port coverage.
